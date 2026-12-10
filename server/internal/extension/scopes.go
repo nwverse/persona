@@ -86,9 +86,10 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, Scop
 // conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations), and
 // style.write (which proposes changes to the owner's tone cards for the owner to allow).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret. agents.attention stays too: it is
-// event-only (opens no route) and tells less than agents.read, which every scope has. style.read stays as well: it
-// reads the tone card a place resolves to, less than assistant.read, which every scope has (and the built-in voice
-// program, which holds a token of every scope, reads its card through it).
+// event-only (opens no route) and tells less than agents.read, which every scope has. style.read stays as well: through
+// it a token of every scope reads only the tone card a place resolves to (style.resolve), less than assistant.read,
+// which every scope has (the built-in voice program reads its card that way); style.current, which reads every card and
+// binding, needs style.read granted by name.
 func InEveryScope(s string) bool {
 	if strings.HasPrefix(s, ScopeDeviceRelayPrefix) {
 		return false

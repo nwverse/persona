@@ -115,11 +115,8 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	pl.active.Add(1) // a redeploy waits for it as for a call (GET /health)
 	defer pl.active.Add(-1)
 	sp := &speech{pl: pl, id: pl.speaks.Add(1), began: time.Now(), runes: n, voice: req.Voice}
-	var name string // the assistant's name a call's tone read last answered ("" is Persona)
-	if n := pl.name.Load(); n != nil {
-		name = *n
-	}
-	instructions := prompts.RenderVoiceReadAloud(prompts.VoiceReadAloud{Lang: string(lang), Owner: pl.cfg.Owner, Assistant: name, TextLang: textLang})
+	instructions := prompts.RenderVoiceReadAloud(prompts.VoiceReadAloud{Lang: string(lang), Owner: pl.cfg.Owner,
+		Assistant: pl.assistantName(r.Context(), lang), TextLang: textLang})
 	sp.serve(w, r, req.Model, text, instructions)
 }
 

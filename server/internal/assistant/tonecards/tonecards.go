@@ -11,14 +11,17 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/tonecard"
 	"github.com/nwverse/persona/server/internal/assistant/tonecard/tonecardadapt"
 	"github.com/nwverse/persona/server/internal/assistant/tonecardstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Host is what the component takes from the rest of the assistant. The root's rulebooks_wire.go implements it.
@@ -45,7 +48,11 @@ type Host interface {
 type Sets interface {
 	Current(ctx context.Context) (assistantwire.ToneSet, error)
 	At(ctx context.Context, rev assistantwire.ToneRevision) (assistantwire.ToneSet, error)
-	Save(ctx context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, byExtension, reason string) (assistantwire.ToneSet, error)
+	Save(ctx context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, byExtension, reason string, approval assistantwire.ToneApprovalID) (assistantwire.ToneSet, error)
+	// SavedBy is the revision the owner's confirmation card approval saved, 0 for none.
+	SavedBy(ctx context.Context, approval assistantwire.ToneApprovalID) (assistantwire.ToneRevision, error)
+	// CardVersion is the highest version card id had in any revision, 0 when none held it.
+	CardVersion(ctx context.Context, id assistantwire.ToneCardID) (assistantwire.ToneCardVersion, error)
 }
 
 var _ Sets = (*tonecardstore.Store)(nil)
@@ -54,10 +61,12 @@ const (
 	// cacheFresh is how long the cached set is used before it is read again, so a save another manager process made
 	// arrives within it; a commit here refreshes it at once.
 	cacheFresh = time.Minute
-	// loadWait bounds one read of the current set on the speaking path.
+	// loadWait bounds one read of the current set.
 	loadWait = 2 * time.Second
-	// loadRetry is how long after a failed read the cached set (or none) is used before the next try.
+	// loadRetry is how long after a failed read the next one waits.
 	loadRetry = 10 * time.Second
+	// declineBackoff is how long after the owner declined an extension's proposal its next one is refused (tone_busy).
+	declineBackoff = time.Hour
 )
 
 // Component is the tone cards component. Its zero value is not usable; New makes one.
@@ -66,51 +75,80 @@ type Component struct {
 
 	mu       sync.Mutex
 	set      assistantwire.ToneSet
+	bindings tonecard.Bindings // set's, read once per revision (tonecardadapt.Bindings)
 	loaded   bool
 	loadedAt time.Time
 	failedAt time.Time
+	loading  chan struct{}        // a read under way, closed when it ends; nil when none is
+	declined map[string]time.Time // when the owner last declined each extension's proposal (Declined)
 }
 
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host) *Component { return &Component{host: h, bindings: tonecard.NewBindings()} }
 
-// current is the cached set, read again when it is older than cacheFresh. It never fails: a failed read keeps the
-// cached set (the empty one before the first read) and is logged.
-func (c *Component) current(ctx context.Context) assistantwire.ToneSet {
+// current is the cached set and its bindings. It never fails and never holds anyone up behind the database: a stale set
+// is served as it is while one read in the background refreshes it, and a failed read keeps the cached set and is
+// logged. Only the first read after a start is waited for (at most loadWait), so the first message after a restart
+// does not speak without the owner's card; while it fails, nothing waits again and the empty set answers.
+func (c *Component) current(ctx context.Context) (assistantwire.ToneSet, tonecard.Bindings) {
+	c.mu.Lock()
+	now := c.host.Now()
+	if c.loaded && now.Sub(c.loadedAt) < cacheFresh {
+		defer c.mu.Unlock()
+		return c.set, c.bindings
+	}
+	first := !c.loaded && c.failedAt.IsZero()
+	if store := c.host.Store(); store != nil && c.loading == nil && (c.failedAt.IsZero() || now.Sub(c.failedAt) >= loadRetry) {
+		c.loading = make(chan struct{})
+		go c.load(context.WithoutCancel(ctx), store, c.loading)
+	}
+	done := c.loading
+	c.mu.Unlock()
+	if first && done != nil {
+		<-done
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.host.Now()
-	if (c.loaded && now.Sub(c.loadedAt) < cacheFresh) || (!c.failedAt.IsZero() && now.Sub(c.failedAt) < loadRetry) {
-		return c.set
-	}
-	store := c.host.Store()
-	if store == nil {
-		return c.set
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), loadWait)
-	defer cancel()
-	set, err := store.Current(ctx)
-	if err != nil {
-		c.failedAt = now
-		log.Printf("tone cards: read the current set: %v", err)
-		return c.set
-	}
-	c.keep(set, now)
-	return c.set
+	return c.set, c.bindings
 }
 
-// keep caches set unless a newer revision is cached already. The caller holds c.mu.
+// load reads the current set into the cache and closes done.
+func (c *Component) load(ctx context.Context, store Sets, done chan struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, loadWait)
+	defer cancel()
+	set, err := store.Current(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer close(done)
+	c.loading = nil
+	if err != nil {
+		c.failedAt = c.host.Now()
+		log.Printf("tone cards: read the current set: %v", err)
+		return
+	}
+	c.keep(set, c.host.Now())
+}
+
+// keep caches set and its bindings unless a newer revision is cached already. The caller holds c.mu.
 func (c *Component) keep(set assistantwire.ToneSet, now time.Time) {
-	if !c.loaded || set.Revision >= c.set.Revision {
-		c.set = set
+	if !c.loaded || set.Revision > c.set.Revision || set.Revision == c.set.Revision && !c.parsed(set) {
+		c.set, c.bindings = set, tonecardadapt.Bindings(set)
 	}
 	c.loaded, c.loadedAt, c.failedAt = true, now, time.Time{}
+}
+
+// parsed says whether the cached bindings were read from set: the same revision with the same bindings. The caller
+// holds c.mu.
+func (c *Component) parsed(set assistantwire.ToneSet) bool {
+	return slices.Equal(c.set.Bindings, set.Bindings) && slices.EqualFunc(c.set.Cards, set.Cards, func(a, b assistantwire.ToneCard) bool {
+		return a.ID == b.ID && a.Version == b.Version
+	})
 }
 
 // Resolve is the card that speaks at place, rendered inside the guardrail, with the assistant's name. It reads the
 // cached set, never fails and never waits long: anything wrong resolves to no card.
 func (c *Component) Resolve(ctx context.Context, place assistantwire.TonePlace) assistantwire.ToneResolution {
-	set := c.current(ctx)
-	res := tonecardadapt.Resolve(set, place)
+	set, bindings := c.current(ctx)
+	res := tonecardadapt.ResolveIn(set, bindings, place)
 	res.AssistantName = c.host.AssistantName(ctx)
 	if res.Card == nil {
 		return res
@@ -127,7 +165,7 @@ func (c *Component) Resolve(ctx context.Context, place assistantwire.TonePlace) 
 		Name:      res.Card.Name,
 		Rules:     res.Card.Rules,
 		Examples:  examplesIn(*res.Card, lang),
-		Push:      c.coversPush(set, place, res),
+		Push:      coversPush(set, bindings, place, res),
 	}
 	res.Block = prompts.RenderToneCard(card)
 	// The bounds let a full card's examples outgrow a block: the last examples give way first.
@@ -139,6 +177,31 @@ func (c *Component) Resolve(ctx context.Context, place assistantwire.TonePlace) 
 		res.Card, res.Level = nil, assistantwire.ToneLevelNone
 	}
 	return res
+}
+
+// Declined notes that the owner declined a proposal from extension by: its next proposal within declineBackoff is
+// refused with tone_busy. The owner's own device ("") is never held back. It is kept in memory: a restart forgets it.
+func (c *Component) Declined(by string) {
+	if by == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.declined == nil {
+		c.declined = map[string]time.Time{}
+	}
+	c.declined[by] = c.host.Now()
+}
+
+// heldBack is the tone_busy refusal of a proposal from by while the owner's last decline of one is recent, else nil.
+func (c *Component) heldBack(by string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if at, ok := c.declined[by]; ok && by != "" && c.host.Now().Sub(at) < declineBackoff {
+		return &rpc.Error{Code: assistantwire.CodeToneBusy, Message: "the owner declined a tone card proposal from " + by +
+			" a short while ago; propose again later"}
+	}
+	return nil
 }
 
 // examplesIn are the card's examples written in lang (Chinese when lang is unknown).
@@ -157,21 +220,25 @@ func examplesIn(card assistantwire.ToneCard, lang assistantwire.ToneLang) []stri
 
 // coversPush says whether the card that speaks in a chat with the owner or a briefing also speaks in the
 // notification and card text the same conversation writes.
-func (c *Component) coversPush(set assistantwire.ToneSet, place assistantwire.TonePlace, res assistantwire.ToneResolution) bool {
+func coversPush(set assistantwire.ToneSet, bindings tonecard.Bindings, place assistantwire.TonePlace, res assistantwire.ToneResolution) bool {
 	if place.Surface != assistantwire.ToneSurfaceMainChat && place.Surface != assistantwire.ToneSurfaceBriefing {
 		return false
 	}
 	place.Surface = assistantwire.ToneSurfacePush
-	push := tonecardadapt.Resolve(set, place)
+	push := tonecardadapt.ResolveIn(set, bindings, place)
 	return push.Card != nil && push.Card.ID == res.Card.ID
 }
 
 // HasCards says whether the current set holds a card.
-func (c *Component) HasCards(ctx context.Context) bool { return len(c.current(ctx).Cards) > 0 }
+func (c *Component) HasCards(ctx context.Context) bool {
+	set, _ := c.current(ctx)
+	return len(set.Cards) > 0
+}
 
 // Revision is the current revision, 0 before the first save.
 func (c *Component) Revision(ctx context.Context) assistantwire.ToneRevision {
-	return c.current(ctx).Revision
+	set, _ := c.current(ctx)
+	return set.Revision
 }
 
 // Current is revision rev, or the current one (read afresh) when rev is 0.

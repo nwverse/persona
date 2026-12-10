@@ -11,9 +11,6 @@ const (
 	smallGroupMost = 10
 	// familiarDays is the fewest days in the last 30 with a line from the owner that make an internal chat familiar.
 	familiarDays = 3
-	// familiarDaysUnknownReach is the same where nothing says whether the chat stays inside the organisation: an
-	// unknown reach asks for more evidence, never less.
-	familiarDaysUnknownReach = 5
 )
 
 // Signals are the facts a setting is derived from: the chat's shape, its members, the days the owner wrote in it and
@@ -41,21 +38,20 @@ func NewSignals(chat opt.Option[ChatShape], members opt.Option[Members], ownerDa
 // DeriveSetting is the setting s describes, without a model. In order, the first rule that holds decides:
 //
 //  1. an announcement or broadcast chat is public and professional;
-//  2. so is a chat or address outside the owner's organisation;
-//  3. mail inside the organisation reads on as a direct chat, and mail of unknown reach is public and professional;
-//  4. so is a chat of unknown shape;
-//  5. a group or topic of unknown size, or of more than 10 members, is a large group;
-//  6. a direct chat, internal mail or small group is familiar when the owner wrote in it on at least 3 of the last 30
-//     days (5 where its reach is unknown), and a large group otherwise, unknown days included.
+//  2. so is a chat or address outside the owner's organisation, and one whose reach is unknown: only a chat known to
+//     stay inside the organisation can be less formal;
+//  3. so is a chat of unknown shape; internal mail reads on as a direct chat;
+//  4. a group or topic of unknown size, or of more than 10 members, is a large group;
+//  5. a direct chat, internal mail or small group is familiar when the owner wrote in it on at least 3 of the last 30
+//     days, and a large group otherwise, unknown days included.
 //
-// A missing signal always moves to the more formal setting, never the casual one.
+// Dropping or not knowing any one signal never makes the result more casual than it is with any value of that signal
+// known: each unknown signal reads as its most formal value.
 func DeriveSetting(s Signals) Setting {
 	switch {
 	case s.chat == opt.Some(ChatShapeAnnouncement()) || s.chat == opt.Some(ChatShapeBroadcast()):
 		return SettingPublicProfessional()
-	case s.reach == opt.Some(ReachExternal()):
-		return SettingPublicProfessional()
-	case s.chat == opt.Some(ChatShapeMail()) && s.reach.IsNone():
+	case s.reach != opt.Some(ReachInternal()):
 		return SettingPublicProfessional()
 	case s.chat.IsNone():
 		return SettingPublicProfessional()
@@ -74,12 +70,7 @@ func (s Signals) small() bool {
 		func() bool { return false })
 }
 
-// wroteOften says whether the owner is known to have written in the chat on enough days to make it familiar: the bar
-// is higher where the chat's reach is unknown.
+// wroteOften says whether the owner is known to have written in the chat on enough days to make it familiar.
 func (s Signals) wroteOften() bool {
-	need := familiarDays
-	if s.reach.IsNone() {
-		need = familiarDaysUnknownReach
-	}
-	return opt.Fold(s.ownerDays, func(d OwnerDays) bool { return d.ownerDays >= need }, func() bool { return false })
+	return opt.Fold(s.ownerDays, func(d OwnerDays) bool { return d.ownerDays >= familiarDays }, func() bool { return false })
 }

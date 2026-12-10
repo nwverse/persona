@@ -156,6 +156,9 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 	if s == nil || target.Empty() || target.IsBot || ctx.Err() != nil {
 		return Guidance{}
 	}
+	// The owner's card for this conversation or person is read before the lookup budget starts, so it never spends it;
+	// it is used only once the privacy checks below pass.
+	personal := s.toneCard(ctx, TonePlace(target), true)
 	lookupCtx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
 	defer cancel()
 
@@ -209,17 +212,17 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 	profile := func() (string, bool) {
 		return s.resolveOwnerStyleColdStartProfile(lookupCtx, e, target, chats, visCfg)
 	}
-	return s.styleChain(lookupCtx, target, samples, profile)
+	return s.styleChain(lookupCtx, target, personal, samples, profile)
 }
 
-// styleChain is the owner style chain once the privacy checks passed (tone.go lists its positions): samples reads the
-// owner's recent lines (with the distinct days they were written on, nil when they were not read, and whether a
+// styleChain is the owner style chain once the privacy checks passed (tone.go lists its positions): personal is the card
+// bound to this conversation or person (toneCard with personal set, "" for none), samples reads the owner's recent lines (with the distinct days they were written on, nil when they were not read, and whether a
 // lookup failed, which fails closed), profile the knowledge base's communication style (blocked: a privacy rule
 // refused it, which also refuses the card and the skeleton).
-func (c *Component) styleChain(ctx context.Context, target Target, samples func() ([]string, *int, bool), profile func() (string, bool)) Guidance {
+func (c *Component) styleChain(ctx context.Context, target Target, personal string, samples func() ([]string, *int, bool), profile func() (string, bool)) Guidance {
 	place := TonePlace(target)
-	if card := c.toneCard(ctx, place, true); card != "" {
-		return Guidance{Card: card}
+	if personal != "" {
+		return Guidance{Card: personal}
 	}
 	lines, ownerDays, failClosed := samples()
 	if failClosed {

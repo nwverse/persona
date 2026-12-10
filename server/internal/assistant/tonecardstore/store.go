@@ -55,8 +55,10 @@ func (s *Store) At(ctx context.Context, rev assistantwire.ToneRevision) (assista
 }
 
 // Save appends next as revision base + 1 when base is still the current revision, else ErrStale. Its At, when zero,
-// is now. byExtension names the extension that proposed it ("" for the owner's own device) and reason says why.
-func (s *Store) Save(ctx context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, byExtension, reason string) (assistantwire.ToneSet, error) {
+// is now. byExtension names the extension that proposed it ("" for the owner's own device), reason says why and
+// approval is the owner's confirmation card it comes from ("" for none); a card that already saved a revision is
+// ErrStale too.
+func (s *Store) Save(ctx context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, byExtension, reason string, approval assistantwire.ToneApprovalID) (assistantwire.ToneSet, error) {
 	if s == nil || s.database == nil {
 		return assistantwire.ToneSet{}, errNoDatabase
 	}
@@ -84,10 +86,10 @@ func (s *Store) Save(ctx context.Context, base assistantwire.ToneRevision, next 
 	}
 	// The head is read in the insert itself; two saves on one base that both read it meet at the primary key.
 	err = s.database.QueryRow(ctx, `
-		INSERT INTO assistant_tone_sets (revision, at, base, cards, bindings, by_extension, reason)
-		SELECT $1::bigint + 1, $2, $1::bigint, $3::jsonb, $4::jsonb, $5, $6
+		INSERT INTO assistant_tone_sets (revision, at, base, cards, bindings, by_extension, reason, approval)
+		SELECT $1::bigint + 1, $2, $1::bigint, $3::jsonb, $4::jsonb, $5, $6, $7
 		WHERE (SELECT coalesce(max(revision), 0) FROM assistant_tone_sets) = $1::bigint
-		RETURNING revision`, int64(base), next.At, cards, bindings, byExtension, reason).Scan(&next.Revision)
+		RETURNING revision`, int64(base), next.At, cards, bindings, byExtension, reason, string(approval)).Scan(&next.Revision)
 	var pg *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &pg) && pg.Code == "23505":
@@ -96,6 +98,36 @@ func (s *Store) Save(ctx context.Context, base assistantwire.ToneRevision, next 
 		return assistantwire.ToneSet{}, err
 	}
 	return next, nil
+}
+
+// SavedBy is the revision the owner's confirmation card approval saved, 0 when it saved none.
+func (s *Store) SavedBy(ctx context.Context, approval assistantwire.ToneApprovalID) (assistantwire.ToneRevision, error) {
+	if s == nil || s.database == nil {
+		return 0, errNoDatabase
+	}
+	if approval == "" {
+		return 0, nil
+	}
+	var rev int64
+	err := s.database.QueryRow(ctx, `SELECT revision FROM assistant_tone_sets WHERE approval = $1`, string(approval)).Scan(&rev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return assistantwire.ToneRevision(rev), err
+}
+
+// CardVersion is the highest version card id had in any revision, 0 when no revision ever held it. Versions only grow,
+// so it is the card's last version, also for a card retired since.
+func (s *Store) CardVersion(ctx context.Context, id assistantwire.ToneCardID) (assistantwire.ToneCardVersion, error) {
+	if s == nil || s.database == nil {
+		return 0, errNoDatabase
+	}
+	var v int64
+	err := s.database.QueryRow(ctx, `
+		SELECT coalesce(max((c->>'version')::bigint), 0)
+		FROM assistant_tone_sets, jsonb_array_elements(cards) AS c
+		WHERE c->>'id' = $1`, string(id)).Scan(&v)
+	return assistantwire.ToneCardVersion(v), err
 }
 
 func (s *Store) read(ctx context.Context, query string, args ...any) (assistantwire.ToneSet, error) {

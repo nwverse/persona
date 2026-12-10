@@ -402,6 +402,10 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 		Asks: caps.Asks != channel.AsksNone, ImagesOut: caps.ImagesOut, LocalImages: local, Public: v.Kind == channel.KindMention, Language: answerLanguage(hello.Locale),
 		Chat: m.Chat, Topic: m.Topic, Context: m.Context, Text: strings.TrimSpace(m.Text), Quote: m.Quote, Forward: m.Forward,
 		Unsupported: slices.Clone(m.Unsupported), ToneCard: s.tonecards().MentionBlock(ctx, v.Kind == channel.KindMention, v.ID, string(m.ChatKind), m.ChatID)}
+	if in.Public && !rt.isNew { // the main chat's card for the owner stays in its system layer: say it is not for this reply
+		_, owner, _ := s.toneSessionBlock(ctx, rt.machine, rt.session.SessionID, nil)
+		in.OwnerToneCard = owner != ""
+	}
 	var images []proto.Image
 	for _, img := range m.Images {
 		if len(images) >= channel.ImagesMost {

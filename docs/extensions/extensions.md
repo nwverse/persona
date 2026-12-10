@@ -689,7 +689,7 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `spaces` (#14574) | Manage domain-space metadata and SPACE.md, and list a space's chats (title and latest message) | List and create tracks, change a track and its `SPACE.md`, list a space's open conversations (`GET /api/v1/assistant/tracks/{slug}/conversations`, #15991: 404 for a space hidden from extensions, and each conversation the extension's information policy hides left out), read or change a visible conversation's categories, and read the latest words of one such open conversation or send the owner's message to it (`GET`/`POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages`, the same 404s); no custom-kind writes. Explicit by name only, never included in the legacy every-scope grant. Other conversation reads and starts still require `assistant.ask`; sensitive tracks remain hidden by their existing policy. |
 | `assistant.entries.read` | Read unified ledger entries and the calling memory extension's delivery ids | `assistant.entries.list` and `assistant.memory_deliveries.list` RPCs, and `GET /api/v1/assistant/entries`; see "Unified entries ledger" and "Memory delivery journal" |
 | `assistant.entries.write` | Add, replace and withdraw rules of the managed rulebooks the owner set up | `assistant.entries.write` and `assistant.entries.withdraw` RPCs only, no route; granted by name, never by the legacy full-hub grant; see "Managed rulebooks" |
-| `style.read` | Read your tone cards and which one applies where (read-only) | The `style.resolve` and `style.current` RPCs, and `GET /api/v1/style/resolve`; the legacy full-hub grant covers it too (it reads less than `assistant.read`); see "Tone cards (style.*)" |
+| `style.read` | Read your tone cards and which one applies where (read-only) | The `style.resolve` and `style.current` RPCs, and `GET /api/v1/style/resolve`; the legacy full-hub grant covers `style.resolve` and the route (they read less than `assistant.read`), while `style.current` needs the scope granted by name; see "Tone cards (style.*)" |
 | `style.write` | Propose changes to your tone cards and where they apply; each change waits for you to allow it | The `style.propose` and `style.proposal` RPCs only, no route; granted by name only. A proposal changes nothing until the owner allows it on the phone; see "Tone cards (style.*)" |
 | `assistant.memory.read` | Read what Persona remembers about you (read-only; another track's memory only as the user lets this extension read it) | No HTTP route: the `assistant.memory` RPC (see "Assistant memory"). Writing and deleting memory stay with full credentials; `assistant.read` does not include it |
 | `assistant.events` | Tell your Persona main chat what it observes (events it can pass on to you; it cannot start or change chats) | No HTTP route: the `assistant.event` RPC (see "Assistant events"). Neither `assistant.ask` nor `assistant.read` includes it |
@@ -1100,12 +1100,13 @@ they never change who speaks: Persona speaking to the owner (`main_chat`, `brief
 first person (`inbox_draft`, `tone_adapt`, `channel_reply`) is fixed by the surface. Supervision traffic, briefs for
 Agents and Agent-to-Agent messages are no surface, so no card reaches them. Bindings put cards at places; the manager
 stores every save as an immutable revision and resolves the most specific binding for a place. With no card stored,
-every prompt is what it was before.
+every prompt is what it was before (with the default assistant name and look; `docs/assistant/tone-cards.md`, "The
+assistant's name").
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
 | `style.resolve` | a place `{surface, audience?, channel?, setting?, signals?: {chat?, members?, owner_days?, reach?}, conversation?, contact?, lang?}` | `{revision, surface, speaker, audience?, setting?, level, card?, block?, assistant_name?}` | `style.read` |
-| `style.current` | `{revision?}` (absent: the current one) | `{revision, at?, cards: [{id, version, name, rules, examples?, voice?, source, default_use?}], bindings: [...]}` | `style.read` |
+| `style.current` | `{revision?}` (absent: the current one) | `{revision, at?, cards: [{id, version, name, rules, examples?, voice?, source, default_use?}], bindings: [...]}` | `style.read`, granted by name |
 | `style.propose` | `{base, cards?: [{id?, name, rules, examples?, voice?, source, default_use?}], retire?, bindings?: {bindings}, rollback_to?, conversation?, reason?}` | `{approval_id, status: "pending"}` | `style.write` |
 | `style.proposal` | `{approval_id}` | `{approval_id, status, revision?, reason?}`: `pending`, `applied`, `declined`, `expired` or `failed` | `style.write` |
 
@@ -1120,27 +1121,35 @@ the scopes. A full-token program, such as the voice program, reads the same reso
   matching binding decides; a binding without a card is an explicit "no card" that stops the levels below it. `level`
   says which decided, `none` when nothing did. A per-conversation binding always beats a setting.
 - **Setting**: outward messages (the `contact` and `group` audiences) have a setting, derived without a model call
-  unless the place names one. In order: an `announcement` or `broadcast` chat, an `external` reach, mail of unknown
-  reach, or an unknown chat is `public_professional`; a group or topic of unknown size or more than 10 members (the
-  owner included) is `large_group`; otherwise (a direct chat, internal mail or a small group) it is `familiar` when
-  the owner wrote in it on at least 3 of the last 30 days (5 when the reach is unknown) and `large_group` when not or
-  when that is unknown. A missing signal always goes the more formal way, never the casual one. `setting` in the answer
-  is the one used, so an extension that learns a register from history can group the history the same way, and a
-  channel that knows the chat type and member count passes them in `signals`.
+  unless the place names one. In order: an `announcement` or `broadcast` chat, an `external` or unknown reach, or an
+  unknown chat is `public_professional`; a group or topic of unknown size or more than 10 members (the owner included)
+  is `large_group`; otherwise (a direct chat, internal mail or a small group) it is `familiar` when the owner wrote in
+  it on at least 3 of the last 30 days and `large_group` when not or when that is unknown. Dropping or not knowing a
+  signal never makes the setting more casual than any known value of it would: only `reach: internal` opens `familiar`
+  and `large_group`. `setting` in the answer is the one used, so an extension that learns a register from history can
+  group the history the same way, and a channel that knows the chat type, member count, the owner's days and the reach
+  passes them in `signals` (`{"chat": "direct", "owner_days": 3, "reach": "internal"}` is `familiar`; over the route,
+  `chat=direct&owner_days=3&reach=internal`).
 - **Defaults**: the first save into a set without bindings, when the proposal brings none, binds each card by its
   `default_use`: `owner` to the owner, `outward_casual` to `familiar`, `outward_formal` to `large_group` and
   `public_professional`, `outward` to all three; and always no card for Agents. Two cards (casual and formal) rather
   than one card with sections keep each card plain text and let the owner rebind either.
 - **Proposals**: `base` must be the current revision, or the answer is `tone_conflict`. A proposal answers at once with
-  a pending `approval_id`: the owner's phone shows a confirmation card naming the extension, the cards added, changed
-  or retired, the binding changes in plain words, and the conversation when the proposal is about one. Only the owner
-  answers it, on a device of their own: no extension token, standing authorization or automatic approval does. Allowed,
-  it saves the next revision (a changed card gets its next version; a rollback makes a new revision equal to an earlier
-  one); declined or after 24 hours unanswered, nothing changes; `failed` means the cards changed in between. Poll
-  `style.proposal`.
+  a pending `approval_id`: the owner's phone shows a confirmation card with everything the change saves, nothing cut:
+  the extension and its reason, each card added or changed with all its rules, every example with its language and its
+  voice, the cards retired, every binding change in plain words, and the conversation when the proposal is about one.
+  A change whose card would pass 30,000 characters is `tone_too_large`: propose it in parts. Only the owner answers it,
+  on a device of their own: no extension token, standing authorization or automatic approval does. Allowed, it saves
+  the next revision (a changed card gets its next version; a rollback makes a new revision equal to an earlier one);
+  declined or after 24 hours unanswered, nothing changes; `failed` means the cards changed in between. Poll
+  `style.proposal`; `applied` is read by the approval, never by content. One extension has at most 2 proposals waiting,
+  and after the owner declines one its next proposal within an hour is refused (`tone_busy`).
 - **Errors**: `permission_denied` (`{scope: "style.read"}` or `{scope: "style.write"}`), `invalid_params` (params are
   strict), `tone_conflict` (two bindings at one level could match one place, or a stale `base`), `tone_invalid` (an
-  unknown value, a binding naming a card that does not exist, a name used twice, text over its limit), `not_found`,
+  unknown value, a binding naming a card that does not exist, a name used twice, text over its limit, a control or
+  invisible character such as a bidirectional control, a zero-width space or a tag character), `tone_too_large` (the
+  confirmation card could not show the whole change), `tone_busy` (2 proposals of the extension already wait, all
+  proposals together reached 8, or the owner declined one of its proposals within the last hour), `not_found`,
   `assistant_offline`.
 
 ```json

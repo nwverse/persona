@@ -551,28 +551,20 @@ func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
 	}
 }
 
-// toneTestHost is a tone cards Host over one fixed set, for the conversation-kind table below.
-type toneTestHost struct{ set assistantwire.ToneSet }
+// toneTestHost is a tone cards Host and store over one fixed set, for the conversation-kind table below: only what
+// resolving a place reads.
+type toneTestHost struct {
+	tonecards.Host
+	tonecards.Sets
+	set assistantwire.ToneSet
+}
 
-func (h toneTestHost) Store() tonecards.Sets                               { return h }
-func (h toneTestHost) Now() time.Time                                      { return time.Now() }
-func (h toneTestHost) Owner(context.Context) string                        { return "" }
-func (h toneTestHost) AssistantName(context.Context) string                { return "" }
-func (h toneTestHost) Lang(context.Context) assistantwire.ToneLang         { return assistantwire.ToneLangEN }
-func (h toneTestHost) Changed(context.Context, assistantwire.ToneRevision) {}
-func (h toneTestHost) AskOwner(context.Context, tonecards.Ask) (assistantwire.ToneApprovalID, error) {
-	return "", errors.New("not here")
-}
-func (h toneTestHost) Proposal(context.Context, assistantwire.ToneApprovalID) (assistantwire.ToneProposalStatus, error) {
-	return assistantwire.ToneProposalStatus{}, errors.New("not here")
-}
+func (h toneTestHost) Store() tonecards.Sets                                  { return h }
+func (h toneTestHost) Now() time.Time                                         { return time.Now() }
+func (h toneTestHost) Owner(context.Context) string                           { return "" }
+func (h toneTestHost) AssistantName(context.Context) string                   { return "" }
+func (h toneTestHost) Lang(context.Context) assistantwire.ToneLang            { return assistantwire.ToneLangEN }
 func (h toneTestHost) Current(context.Context) (assistantwire.ToneSet, error) { return h.set, nil }
-func (h toneTestHost) At(context.Context, assistantwire.ToneRevision) (assistantwire.ToneSet, error) {
-	return h.set, nil
-}
-func (h toneTestHost) Save(context.Context, assistantwire.ToneRevision, assistantwire.ToneSet, string, string) (assistantwire.ToneSet, error) {
-	return assistantwire.ToneSet{}, errors.New("read only")
-}
 
 // The sentinel cards: one bound to the owner audience, one to the public professional setting.
 const ownerSentinel, outwardSentinel = "TONE-SENTINEL-owner-7f3a", "TONE-SENTINEL-outward-7f3a"
@@ -581,7 +573,7 @@ func storeToneSentinels(s *Service) {
 	card := func(id, rules string) assistantwire.ToneCard {
 		return assistantwire.ToneCard{ID: assistantwire.ToneCardID(id), Version: 1, Name: id, Rules: rules, Source: assistantwire.ToneCardSourceHandWritten}
 	}
-	s.rulebooksComponent.tone.Store(tonecards.New(toneTestHost{assistantwire.ToneSet{Revision: 1,
+	s.rulebooksComponent.tone.Store(tonecards.New(toneTestHost{set: assistantwire.ToneSet{Revision: 1,
 		Cards: []assistantwire.ToneCard{card("tc_00000000000000b1", ownerSentinel), card("tc_00000000000000b2", outwardSentinel)},
 		Bindings: []assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000b1"},
 			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000b2"}}}}))
@@ -613,8 +605,9 @@ func (d styleNodes) NodeAnnounced(_, capability string) bool {
 }
 
 // A tone card rides style_instructions only into conversations whose words the owner reads or that write as the owner;
-// supervision, Agents, guests and every unknown conversation never get the key, and nothing else in a send, the
-// supervision policy, the shared CLAUDE.md or a task's start changes.
+// supervision, guests and the other assistant conversations get "" (clearing a card kept from before, as for a demoted
+// direction chat), Agents and unknown conversations never get the key, and nothing else in a send, the supervision
+// policy, the shared CLAUDE.md or a task's start changes.
 func TestStyleInstructionsNeverInjected(t *testing.T) {
 	s, f, _ := newSupervisedService(t)
 	ctx := context.Background()
@@ -623,8 +616,8 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server"
 	})
 	rows := map[string]string{"conv1": "owner", "lead1": "owner", "side": "owner", "aside": "owner", "routine": "owner",
-		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "", "taskworker": "", "guest": "",
-		"spawned": "", "worker": "", "gone": "", "noorigin": ""}
+		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "cleared", "taskworker": "cleared",
+		"guest": "cleared", "spawned": "cleared", "worker": "", "gone": "", "noorigin": "cleared"}
 	origins := map[string][3]string{"side": {OriginUser}, "aside": {OriginAside, "conv1"}, "routine": {OriginTask, "t1"},
 		"twin": {OriginInbox, "item1"}, "larkagent": {OriginLarkAgent, "", "example-lark"}, "ext": {OriginExtension, "", "notes"},
 		"background": {OriginTask}, "taskworker": {OriginTask}, "guest": {OriginChannel, "feishu"}, "spawned": {OriginSpawned}}
@@ -689,6 +682,10 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	if s.claudeMD(ctx, here, false) != plainMD {
 		t.Fatal("the shared CLAUDE.md changed with a card stored")
 	}
+	setSettings(t, s, func(v *Settings) { v.Leaders = nil }) // demoted, with no origin noted: its card is cleared
+	if style, ok := send("lead1")["style_instructions"].(string); !ok || style != "" {
+		t.Fatalf("a demoted direction chat kept its card: %q (%v)", style, ok)
+	}
 	if text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv1"}).Text; !strings.Contains(text, ownerSentinel) {
 		t.Fatal("the main chat's live context lacks its card (H4 bridge)")
 	}
@@ -746,8 +743,8 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 		if !strings.Contains(text, "Synthetic supervision "+to) || strings.Contains(text, "TONE-SENTINEL") {
 			t.Errorf("%s: the supervision event's text %q", to, text)
 		}
-		style, carried := p["style_instructions"].(string)
-		if to == "background" && carried {
+		style, _ := p["style_instructions"].(string)
+		if to == "background" && style != "" {
 			t.Errorf("the background supervisor's send carried style_instructions %q", style)
 		}
 		if to == "conv1" && !strings.Contains(style, ownerSentinel) { // the control: the card is live for the main chat

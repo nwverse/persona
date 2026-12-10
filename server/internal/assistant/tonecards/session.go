@@ -56,26 +56,26 @@ func (s Session) Origin(origin, ref, ext string) Session {
 // tells it from the owner's own chat on that channel once that turn is over, so it carries no card (fail closed).
 var ownerOrigins = map[string]bool{"user": true, "aside": true, "weekly_review": true, "meeting_followup": true}
 
-// place is where the conversation speaks, false for one that never carries a card. In order: anything unknown, a
-// guest, the background supervisor (its rounds too) and a turn answering a public mention never (that turn's message
-// carries its own card, so a conversation's system layer never flips for one mention); the main
-// and direction chats; an extension's conversation as the owner; then by origin. A task's conversation is a briefing
-// only when it runs a scheduled task (the owner-words worker and watch wakes are not); spawned, subagent and meeting
-// conversations and every origin not named here never.
-func (s Session) place() (assistantwire.TonePlace, bool) {
-	owner := func(surface assistantwire.ToneSurface) (assistantwire.TonePlace, bool) {
+// place is where the conversation speaks: ok false for one that never carries a card, known false where the manager
+// cannot tell (an unknown fact, or a turn answering a public mention, whose message carries its own card so the
+// conversation's system layer never flips for one mention). Never: a guest, the background supervisor (its rounds
+// too). Then the main and direction chats; an extension's conversation as the owner; then by origin. A task's
+// conversation is a briefing only when it runs a scheduled task (the owner-words worker and watch wakes are not);
+// spawned, subagent and meeting conversations and every origin not named here never.
+func (s Session) place() (p assistantwire.TonePlace, ok, known bool) {
+	owner := func(surface assistantwire.ToneSurface) (assistantwire.TonePlace, bool, bool) {
 		return assistantwire.TonePlace{Surface: surface, Audience: assistantwire.ToneAudienceOwner, Channel: "app",
-			Conversation: assistantwire.ToneConversation(s.id)}, true
+			Conversation: assistantwire.ToneConversation(s.id)}, true, true
 	}
 	// Outward places know no chat shape, members, days or reach here: the derived setting is the most formal one.
-	outward := func(surface assistantwire.ToneSurface, channel string) (assistantwire.TonePlace, bool) {
-		return assistantwire.TonePlace{Surface: surface, Audience: assistantwire.ToneAudienceGroup, Channel: toneChannel(channel)}, true
+	outward := func(surface assistantwire.ToneSurface, channel string) (assistantwire.TonePlace, bool, bool) {
+		return assistantwire.TonePlace{Surface: surface, Audience: assistantwire.ToneAudienceGroup, Channel: toneChannel(channel)}, true, true
 	}
 	switch {
-	case !s.known || s.guest || s.background:
-		return assistantwire.TonePlace{}, false
-	case s.public: // the mention's own message carries its card (MentionBlock); the system layer is left as it is
-		return assistantwire.TonePlace{}, false
+	case !s.known || s.public: // a public turn: the mention's own message carries its card (MentionBlock)
+		return p, false, false
+	case s.guest || s.background:
+		return p, false, true
 	case s.main:
 		return owner(assistantwire.ToneSurfaceMainChat)
 	case s.origin == "lark_agent" || s.origin == "extension" || s.ext != "" && ownerOrigins[s.origin]:
@@ -85,23 +85,28 @@ func (s Session) place() (assistantwire.TonePlace, bool) {
 	case s.origin == "task" && s.scheduled:
 		return owner(assistantwire.ToneSurfaceBriefing)
 	case s.origin == "inbox" && s.item.Surface != "": // the AI twin writes as the owner, at its item's place
-		return s.item, true
+		return s.item, true, true
 	case s.origin == "inbox": // its item is no longer known
 		return outward(assistantwire.ToneSurfaceInboxDraft, "")
 	}
-	return assistantwire.TonePlace{}, false
+	return p, false, true
 }
 
-// SessionBlock is the tone card block session's system layer carries (carries false: it never carries one, and the
-// send leaves the key out) and, for a conversation the owner reads, the same block for its live context (owner; ""
-// for the others). An owner-facing conversation also writes notification and card text, so push is resolved for the
+// SessionBlock is the tone card block session's system layer carries and, for a conversation the owner reads, the same
+// block for its live context (owner; "" for the others). carries false leaves the send's key out, so the node keeps
+// what it has: nothing was ever saved, the manager cannot tell where the conversation speaks, or a start or warm spare
+// that never carries one (it has nothing to clear). A conversation the manager knows never carries one gets "", which
+// clears a card it kept from before (a demoted direction chat, a card retired). An owner-facing conversation also writes notification and card text, so push is resolved for the
 // same place too: the same card is rendered once saying it covers both (Resolve); no push card leaves the
 // conversation's block as it is; a different push card (also when the conversation has none) follows the
 // conversation's block, rendered as covering only notification and card text, unless both together pass ToneBlockMost.
 func (c *Component) SessionBlock(ctx context.Context, s Session) (block, owner string, carries bool) {
-	place, ok := s.place()
-	if !ok || c.Revision(ctx) == 0 { // nothing ever saved; once a set was, an empty one clears with ""
+	place, ok, known := s.place()
+	if !known || c.Revision(ctx) == 0 { // nothing ever saved; once a set was, an empty one clears with ""
 		return "", "", false
+	}
+	if !ok {
+		return "", "", s.id != ""
 	}
 	res := c.Resolve(ctx, place)
 	if s.origin == "inbox" && res.Level != assistantwire.ToneLevelConversation && res.Level != assistantwire.ToneLevelContact {

@@ -2,8 +2,9 @@
 
 **Who it serves.** The owner. A tone card says how Persona words what it writes: terse or chatty in the main chat,
 casual with people the owner talks to every day, careful in large groups and with people outside the organisation. It
-never changes what Persona does. There is nothing to set up: with no cards stored, every prompt and every node
-parameter is byte-for-byte what it was before tone cards existed. Cards are authored by an extension (a persona
+never changes what Persona does. There is nothing to set up: with no cards stored, the default assistant name and the
+default look, every prompt and every node parameter is byte-for-byte what it was before tone cards existed (two
+exceptions, "No cards stored" below). Cards are authored by an extension (a persona
 extension drafts them from the owner's own history, shows previews and keeps versions); the core stores them,
 decides which one speaks where, wraps it in a guardrail and delivers it. Every change is applied only after the owner
 allows it on the phone. The rest of this page is for people building such an extension and for maintainers.
@@ -51,8 +52,10 @@ A **surface** is where Persona speaks. It also fixes **who** speaks; a card neve
 **Never a surface.** No card ever reaches: supervision traffic (the background supervisor, its round forks, supervision
 events, and `notify_user` from a supervision round); briefs for Agents (`agent_start`, `task_plan`, `dispatch_start`,
 `agent_send`, `task_instructions`); Agent-to-Agent messages; spawned, sub-agent and meeting conversations; Agent
-(non-assistant) sessions; guests; and a task-origin conversation that is not a scheduled task's own run. A conversation
-the manager cannot classify gets no card (fail closed). The guardrail also tells the model that a card never applies
+(non-assistant) sessions; guests; and a task-origin conversation that is not a scheduled task's own run. Such a
+conversation, once the manager knows it, gets an empty slot, which also clears a card it kept from before (a direction
+chat that was demoted); one the manager cannot classify gets nothing new and keeps what it had (fail closed: it never
+gets a card it did not have). The guardrail also tells the model that a card never applies
 to tool arguments, Agent briefs, supervision replies or messages to other Agents, so a conversation that does carry a
 card still writes those plainly.
 
@@ -92,8 +95,9 @@ Example set (card names are only illustrations):
 | The main chat (`main_chat`, owner, `app`) | "Chat with me" (audience) |
 | A scheduled task's own conversation (`briefing`, owner) | "Morning brief": the surface beats the audience |
 | A `voice` place (owner, channel `voice`) | "Spoken": the channel beats the audience |
-| An Inbox draft to a Lark direct chat the owner wrote in on 6 of the last 30 days | Setting `familiar`: "my tone – casual" |
-| An Inbox draft to a Lark group of 40 | Setting `large_group`: "my tone – formal" |
+| A Lark direct chat known to be internal (`reach: internal`) the owner wrote in on 6 of the last 30 days | Setting `familiar`: "my tone – casual" |
+| A Lark group of 40, known to be internal | Setting `large_group`: "my tone – formal" |
+| A Lark direct chat whose reach nobody said | Setting `public_professional`: "my tone – formal" |
 | A draft to a mail address outside the owner's organisation | Setting `public_professional`: "my tone – formal" |
 | A draft in the chat `lark:<chat id>` | No card: the conversation's "none" stops the setting bindings |
 
@@ -105,8 +109,8 @@ surface binding is reached. To give one chat or person its own wording, bind the
 Outward places (audience `contact` or `group`) get a **setting**, derived without a model call from facts the core
 already has (`tonecardadapt.Setting`, from `TonePlace.Signals`): the chat's shape (`direct`, `group`, `topic`,
 `announcement`, `broadcast`, `mail`), its member count (the owner included), the number of distinct days in the last 30
-on which the owner wrote in it, and its reach (`internal` or `external`, from the channel's external or cross-tenant
-flag or, for mail, the address's domain). A place that already names its `setting` keeps it. The `owner` and `agent`
+on which the owner wrote in it, and its reach (`internal` or `external`: what the caller knows from the channel's
+external or cross-tenant flag or, in the core, for mail from the address's domain). A place that already names its `setting` keeps it. The `owner` and `agent`
 audiences have no setting, and setting bindings never match them.
 
 | Setting | Meaning |
@@ -116,29 +120,30 @@ audiences have no setting, and setting bindings never match them.
 | `public_professional` | Announcement or broadcast channels, external or cross-organisation chats, mail outside the organisation |
 
 Thresholds (`server/internal/assistant/tonecard/signals.go`): a small group has at most **10** members
-(`smallGroupMost`); "often" is at least **3** distinct days in the last 30 (`familiarDays`) when the chat is known to
-be internal, and at least **5** (`familiarDaysUnknownReach`) when its reach is unknown. The rules, in order, first match wins:
+(`smallGroupMost`); "often" is at least **3** distinct days in the last 30 (`familiarDays`). The rules, in order, first
+match wins:
 
 1. An `announcement` or `broadcast` chat is `public_professional`.
-2. Reach `external` is `public_professional`.
-3. `mail`: internal mail goes on as a direct chat; mail of unknown reach is `public_professional`.
-4. An unknown chat shape is `public_professional`.
-5. A `group` or `topic` with an unknown member count, or more than 10 members, is `large_group`.
-6. A direct chat, internal mail or small group: unknown owner days is `large_group`; internal with at least 3 days is
-   `familiar`; unknown reach with at least 5 days is `familiar`; anything else is `large_group`.
+2. Reach `external` or unknown is `public_professional`: only a chat known to stay inside the organisation can be less
+   formal.
+3. An unknown chat shape is `public_professional`; internal `mail` goes on as a direct chat.
+4. A `group` or `topic` with an unknown member count, or more than 10 members, is `large_group`.
+5. A direct chat, internal mail or small group: at least 3 owner days is `familiar`; fewer, or unknown, is
+   `large_group`.
 
-**A missing signal always moves to the more formal setting, never the casual one.**
+**Dropping or not knowing a signal never makes the setting more casual** than it is with any value of that signal
+known: each unknown signal reads as its most formal value. `TestAMissingSignalNeverMakesASettingMoreCasual` checks every
+combination of shapes, member counts, days and reaches with each signal dropped in turn.
 
 | Signals | Setting |
 | --- | --- |
 | Direct, internal, 3 days | `familiar` |
 | Direct, internal, 2 days | `large_group` |
-| Direct, reach unknown, 5 days | `familiar` |
-| Direct, reach unknown, 4 days | `large_group` |
-| Direct, owner days unknown | `large_group` |
+| Direct, owner days unknown, internal | `large_group` |
+| Direct, reach unknown, any days | `public_professional` |
 | Group of 10, internal, 3 days | `familiar` |
-| Group of 11 | `large_group` |
-| Group, members unknown | `large_group` |
+| Group of 11, internal | `large_group` |
+| Group, members unknown, internal | `large_group` |
 | Mail, internal, 3 days | `familiar` |
 | Mail, reach unknown | `public_professional` |
 | Any chat, reach external | `public_professional` |
@@ -153,11 +158,16 @@ be internal, and at least **5** (`familiarDaysUnknownReach`) when its reach is u
   `{setting: familiar, channel: mail}` conflict; `{setting: familiar}` and `{setting: large_group}` do not. The refusal
   names both bindings. The resolver never has to guess.
 - **Rules (`tone_invalid`).** Unknown surfaces, audiences, settings, sources or default uses; a binding to a card that
-  is not in the set; a name, rules or examples over the limits above or in an unknown language; a reference over 256
-  bytes or with control characters; a channel outside its pattern; a binding naming both a conversation and a contact,
+  is not in the set; a name, rules or examples over the limits above or in an unknown language; a name, rules or
+  example with a control character or an invisible one (bidirectional controls, zero-width spaces, tag characters and
+  supplementary variation selectors; the zero-width joiner and non-joiner stay allowed), which the owner's card could
+  not show; a reference over 256 bytes or with control characters; a channel outside its pattern; a binding naming both a conversation and a contact,
   or a setting with the `owner` or `agent` audience; more than 16 cards or 200 bindings.
 - **Stale base (`tone_conflict`).** A proposal names the revision it started from; if another change was saved
   meanwhile, it is refused and the proposer reads the current set again.
+- **Too large to show (`tone_too_large`).** The owner's confirmation card shows the whole change ("The owner's
+  confirmation card" below). A change whose card would be longer than 30,000 characters in any language is refused, never
+  cut: propose it in smaller parts.
 
 ## Default bindings
 
@@ -190,7 +200,7 @@ The whole state (every card's current version and every binding) is one immutabl
 the manager's `assistant_tone_sets` table (`server/internal/db/migrations/manager/20261210045540_assistant_tone_cards.sql`,
 `server/internal/assistant/tonecardstore`); a trigger refuses updates and deletes. Revision 0 is the empty state.
 Each save is a compare-and-set: the next revision is the proposal's base plus one, recorded with the proposing
-extension and the reason.
+extension, the reason and the owner's confirmation card that allowed it (one card saves at most one revision).
 
 - A changed card (any field differs) gets its previous version plus one; an unchanged card keeps its version; a new
   card starts at version 1 with a fresh id.
@@ -229,9 +239,13 @@ neither rules nor examples renders nothing. One rendered block holds at most 600
 its place and sets the node parameter `style_instructions` to the rendered block. Owner-facing places are
 `{surface, audience: owner, channel: app, conversation: <session id>}` in the owner's language. The parameter is left
 out entirely (the node keeps what it had) while no set was ever saved, when the node does not announce
-`assistant_style_instructions`, for every conversation that is never a surface, and for the AI twin while the Inbox's
-book is busy. Once a set has been saved it is always sent, `""` included, so a removed card clears, the last card
-retired too. The key never enters a logical send's durable input or its idempotency hash.
+`assistant_style_instructions`, where the manager cannot classify the conversation (not listed as an assistant
+conversation, or its origin or the guest registry could not be read), for a start or warm spare that never carries a
+card (it has nothing to clear), for a turn answering a public mention, and for the AI twin while the Inbox's book is
+busy. Once a set has been saved, every other send carries it: the card's block, or `""` for a conversation the manager
+knows never carries one, so a removed card clears, the last card retired too, and a conversation that stops qualifying
+(a demoted direction chat, a manager rolled back to a build without tone cards and forward again) loses its card at its
+next send. The key never enters a logical send's durable input or its idempotency hash.
 
 The push surface rides the same block: when `{surface: push}` resolves to the conversation's own card, the block says
 it also covers notification and card text; when it resolves to no card, it does not; when it resolves to a different
@@ -239,7 +253,9 @@ card, that card's block follows the conversation's (or stands alone when the con
 only notification and card text and not the replies, as long as both fit in one block (6000 characters).
 
 A turn that answers a public mention leaves the conversation's slot as it is: the mention's own message carries the
-`channel_reply` card for that reply (below), so the slot of the main chat never flips for one mention. The AI twin's
+`channel_reply` card for that reply (below), so the slot of the main chat never flips for one mention. When the
+conversation's slot holds a card for the owner (the main chat's), the mention's public block adds one fixed line saying
+that card does not apply to this reply. The AI twin's
 slot carries only the owner's override for its item's conversation or person (the item's place, from
 `ownerstyle.TonePlace`); a less specific card reaches it through the owner-style chain in its first message, after the
 owner's own recent lines and the knowledge base's profile ("Outward drafting"), so its slot is `""` otherwise.
@@ -273,7 +289,11 @@ own context block right after the public caution (`channel/mention_message.md`),
 channel, the chat as the conversation and the chat shape as the only signal. A live voice call reads its block from
 `GET /api/v1/style/resolve` (`surface=voice`, audience owner, channel voice, the bound conversation) while its upstream
 socket connects, within the snapshot budget, and puts it before the owner's voice notes; meeting calls, dictation and
-read-aloud get no card, and a failed read keeps the call's last good answer. Extensions read a resolution with the
+read-aloud get no card, and a failed read keeps the call's last good answer. While the program's last read said no card
+was ever saved (revision 0), a session does not wait for its read: it starts with no card and the name it last heard,
+and the read lands for the next session, so the first card ever saved speaks from the session after the one that read
+it. Read-aloud names the assistant as the same reads heard it, and reads it itself (within the same budget) when
+nothing was heard yet. Extensions read a resolution with the
 block ready to use ("Extensions" below).
 
 ## Outward drafting
@@ -293,13 +313,17 @@ and `group` otherwise, the channel folded to its family (`lark`, `mail`, …), c
 contact `<channel>:<contact>`. Signals: the chat shape from the item; members unknown; owner days a lower bound counted
 from the owner's lines the sample extraction already collected; reach `internal` for mail only when the other address
 shares the owner's account domain and that domain is not a public mail provider, otherwise unknown (Lark is never
-guessed internal).
+guessed internal). An unknown reach derives `public_professional`, so in the core only internal mail reaches the
+`familiar` and `large_group` settings; a channel extension that knows a chat's reach passes it to `style.resolve`.
 
 ## When a change takes effect
 
-The manager's tone-card component (`server/internal/assistant/tonecards`) keeps the current set cached for at most a
-minute and refreshes it at once when a change is committed (after a restart it reads Postgres again), so the next
-resolve returns the new card.
+The manager's tone-card component (`server/internal/assistant/tonecards`) keeps the current set cached, its bindings
+read once per revision, and refreshes it at once when a change is committed, so the next resolve returns the new card.
+A save another manager process made arrives within about a minute: once the cache is a minute old, a resolve is
+answered from it at once and one read in the background brings the new revision in, so nothing that speaks ever waits
+on the database. Only the first read after a start is waited for (at most two seconds), so the first message after a
+restart does not lose the owner's card; while that read fails, nothing waits and no card applies.
 
 | Where | From when |
 | --- | --- |
@@ -317,31 +341,42 @@ resolve returns the new card.
 | Method | Scope | Params → answer |
 | --- | --- | --- |
 | `style.resolve` | `style.read` | A place `{surface, audience, channel, setting, signals: {chat, members, owner_days, reach}, conversation, contact, lang}` → `{revision, surface, speaker, audience, setting, level, card, block, assistant_name}` |
-| `style.current` | `style.read` | `{revision}` (0 or absent: the current one) → the set `{revision, at, cards, bindings}` |
+| `style.current` | `style.read`, granted by name | `{revision}` (0 or absent: the current one) → the set `{revision, at, cards, bindings}` |
 | `style.propose` | `style.write` | `{base, cards, retire, bindings, rollback_to, conversation, reason}` → `{approval_id, status: "pending"}` |
 | `style.proposal` | `style.write` | `{approval_id}` → `{approval_id, status, revision, reason}`, `status` one of `pending`, `applied`, `declined`, `expired`, `failed` |
 
 `GET /api/v1/style/resolve` answers the same as `style.resolve` for programs holding a full token (such as the voice
 program) or the `style.read` scope; its query parameters are `surface`, `audience`, `channel`, `setting`, `conversation`,
 `contact`, `lang`, `chat`, `members`, `owner_days` and `reach`. The hub lists `style_cards` in `hub.capabilities`
-when it answers these calls. `style.write` is granted by name only; `style.read` is also covered by the legacy
-full-hub grant, since it reads less than `assistant.read`, which that grant has (the built-in voice program reads its
-card that way) (`server/internal/extwire/style_scopes.go`, `server/internal/extension/scopes.go`). The answer's `setting` is the one the place resolved with, given or
-derived, and `block` is the card inside the guardrail, ready to put in a prompt verbatim; both are empty when they do
-not apply. A refused change carries `tone_conflict` or `tone_invalid`. The extension rows and every error are in
-`docs/extensions/extensions.md` ("Tone cards").
+when it answers these calls. `style.write` is granted by name only. `style.read` is also covered by the legacy
+full-hub grant for `style.resolve`, which reads only the card one place resolves to, less than `assistant.read`, which
+that grant has (the built-in voice program reads its card that way); `style.current` reads every card's text and every
+binding with the contacts and conversations they name, so it needs `style.read` granted by name
+(`server/internal/extmgr/extension_style.go`, `server/internal/extwire/style_scopes.go`,
+`server/internal/extension/scopes.go`). The answer's `setting` is the one the place resolved with, given or derived, and
+`block` is the card inside the guardrail, ready to put in a prompt verbatim; both are empty when they do not apply. A
+refused change carries `tone_conflict`, `tone_invalid`, `tone_too_large` or `tone_busy`. The extension rows and every
+error are in `docs/extensions/extensions.md` ("Tone cards").
 
 **The owner's confirmation card.** `style.propose` validates the change (versions, defaults, rollback, conflicts) and
-puts a confirmation card on the owner's phone that names the extension and says, in the owner's language, which cards
-are added or changed (name and version), which are retired, how the bindings change, whether it is a rollback, and
-which conversation it is about when it names one. It reuses the outward-settings card (reserved prefix
+puts a confirmation card on the owner's phone. The apps show the card's summary text (the iPhone app folds it after
+eight lines with Show All opening the whole text; the web shows it with the whole text under Details; Android shows it
+as it is), so the summary is everything the owner's Allow commits, in the owner's language, with nothing cut or folded
+away: the extension and its reason, the conversation it is about when it names one, whether it is a rollback, each card
+added or changed with its name, version, every line of its rules, every example with its language and its voice, each
+card retired, and every binding added, pointed at another card or removed, one line each. A change whose summary would
+pass 30,000 characters in any language is refused with `tone_too_large`. The card's stored input is the set the change
+saves and the revision it was planned on, not the base set. It reuses the outward-settings card (reserved prefix
 `ix_tone_proposal_`): its decision class is outward when the change reaches a surface that writes as the owner, and the
 owner-knows class otherwise. It is never approved by autonomy or by an extension: only the owner's own answer resolves
-it. Allow saves the change as the next revision; if another change was saved first, the card fails and
-`style.proposal` says why. A change that was saved but whose card was not finished (an Allow at the last moment, a
-failed write) reads as applied: allowing it again saves nothing more, and `style.proposal` answers `applied`. Deny saves
-nothing. An unanswered card expires after 24 hours. At most 8 tone proposals wait at once, on their own budget apart
-from the outward-message settings' cards.
+it. Allow saves the change as the next revision, recorded with the card's id; if another change was saved first, the
+card fails and `style.proposal` says why. Whether a proposal was applied is read by that id, never by content, so a
+declined proposal never reads as applied because the same change was saved another way. A change saved by its card
+whose card was not finished (an Allow at the last moment, a failed write) reads as applied, and the card then finishes
+as allowed whatever the next answer is, so it never reads declined while its change is in effect. Deny saves nothing
+and holds that extension's next proposal back for an hour (`tone_busy`; kept in memory, so a manager restart forgets
+it). An unanswered card expires after 24 hours. One extension has at most 2 proposals waiting at once, and at most 8 tone
+proposals wait in all, on their own budget apart from the outward-message settings' cards (`tone_busy`).
 
 **What a persona extension calls.** It reads `style.current` for the base revision and the existing cards. To learn
 each register from matching history it resolves the places its history comes from with `style.resolve` and sorts the
@@ -353,9 +388,12 @@ the current set and proposes again.
 **What a Lark channel extension calls.** Before it writes as the owner it calls `style.resolve` with
 `surface: channel_reply` (or `inbox_draft` for a draft), audience `contact` for a direct chat and `group` otherwise,
 `channel: lark`, `conversation: lark:<chat id>`, `contact: lark:<user id>` for a direct chat, and the signals it knows:
-the chat type as `chat` (`announcement` for an announcement or broadcast group), the member count, the owner's days and
-`reach: external` for an external or cross-tenant chat. It puts `block` into its prompt as it is, or nothing when the
-answer has no card. Whatever it leaves out counts as unknown and moves the setting toward the formal one. It does this
+the chat type as `chat` (`announcement` for an announcement or broadcast group), the member count, the owner's days
+(`owner_days`, distinct days in the last 30) and the reach: `internal` for a chat inside the owner's organisation,
+`external` for an external or cross-tenant one (over `GET /api/v1/style/resolve` these are the query parameters `chat`,
+`members`, `owner_days` and `reach`; over `style.resolve` the fields of `signals`). It puts `block` into its prompt as it
+is, or nothing when the answer has no card. Whatever it leaves out counts as unknown and moves the setting toward the
+formal one: without `reach: internal` no chat is `familiar`. It does this
 for prompts it renders outside a Persona conversation's system layer (an automatic reply in a guest conversation, a
 draft); a conversation it starts as `lark_agent` or `extension` already carries a card in its system layer (with no chat
 facts: the `public_professional` one), so its turns should not paste a second block, and it removes any hard-coded
@@ -364,19 +402,28 @@ style line (language, length, tone) from those prompts so the card and the owner
 ## The assistant's name
 
 The name the owner gave the assistant (a custom manager name, else the look's name) reaches every prompt that
-hard-codes the assistant's own identity as "Persona". The hub puts it in the manager's hello (`assistant_name`, empty
-while the name is the default) and tells the manager again after a rename or a look change, so the next message uses
-it. The self-identity templates (the assistant's, space, health and guest `CLAUDE.md`, the voice instructions, meeting
-and read-aloud prompts, the meeting room and answer prompts, the weekly review narrative and meeting, channel and bot
-messages) render `{{or .Assistant "Persona"}}`: an empty name keeps every golden byte-identical. References to the
-product stay: "Persona App", Persona's tools, `<persona-context>` and other markers clients or code match, and the
-knowledge base's minutes marker. A resolution's `assistant_name` carries the same name to extensions, and the
-guardrail names the assistant by it.
+hard-codes the assistant's own identity as "Persona". The design asks for the assistant's name in every prompt, so this
+holds with no tone card stored. The hub puts it in the manager's hello (`assistant_name`, empty while the name is the
+default) and tells the manager again after a rename or a look change, so the next message uses it. The self-identity
+templates (the assistant's, space, health and guest `CLAUDE.md`, the voice instructions, meeting and read-aloud prompts,
+the meeting room and answer prompts, the weekly review narrative and meeting, channel and bot messages) render
+`{{or .Assistant "Persona"}}`. References to the product stay: "Persona App", Persona's tools, `<persona-context>` and
+other markers clients or code match, and the knowledge base's minutes marker. A resolution's `assistant_name` carries
+the same name to extensions, and the guardrail names the assistant by it.
+
+**No cards stored.** With the default name and the default look and no card stored, every prompt and every node
+parameter is byte-for-byte what it was before: `TestDefaultIdentityPromptsUnchanged`
+(`server/internal/prompts/default_identity_test.go`) renders each prompt above with seeded random inputs in every field
+it had before and compares the hashes with ones the same test wrote on the code before tone cards, and
+`TestManagerHelloCarriesTheAssistantsName` keeps the default name out of the hello. Two exceptions hold without a card:
+
+- A renamed assistant, or a chosen look, names the assistant by that name in those prompts, as above.
+- The owner-style sample sanitizer (`prompts.StyleSampleBody`) also escapes a `<tone-card` tag spelled in the owner's
+  sample lines and style profile it wraps, so they can never open or close a card block.
 
 ## Limits in v0.1
 
-- A voice call on protocol 1 sends no conversation, so only bindings without a conversation reach it; read-aloud
-  takes the assistant's name from the last call's read.
+- A voice call on protocol 1 sends no conversation, so only bindings without a conversation reach it.
 - Meetings, guests and the Lark bot's proxy replies (Persona speaking to others for the owner) are not wired: those
   conversations and replies get no card.
 - A scheduled task delivered into an existing conversation (the main chat, a direction, a side chat) uses that
@@ -384,14 +431,14 @@ guardrail names the assistant by it.
 - Tone adapt sees only surface-level bindings: the web sends no conversation with the draft.
 - Notification and card text is covered only through the conversation that writes it; text the hub renders itself is
   fixed.
-- Inbox items carry no member count, so an Inbox group is `large_group` at least; and Lark is never guessed internal,
-  so a Lark direct chat needs 5 days of the owner's lines to be `familiar`.
+- Inbox items carry no member count and, except for mail, no reach, so an Inbox draft outside internal mail is
+  `public_professional` unless a conversation or contact binding, or a channel or surface binding with no setting
+  binding above it, says otherwise.
 - The AI twin's first message is where its chain runs, so after a compaction only an override (its slot) remains.
 - The assistant's name from a look package is cleaned to one line of at most 64 characters with no tags.
 - A `lark_agent` or `extension` conversation's first start does not know its extension's channel, so a binding that
   names only that channel applies from its second message (setting bindings, the defaults, apply from the first).
-- A public mention carries the chat shape only (no member count or reach), so its setting is `large_group` or
-  `public_professional`, never `familiar`.
+- A public mention carries the chat shape only (no member count or reach), so its setting is `public_professional`.
 - Conversations started by `lark_agent` and `extension` origins carry no chat facts: their place is audience `group`
   on the extension's channel with no conversation and no signals, so they resolve `public_professional`, and a
   conversation or contact binding cannot single one out.

@@ -7,9 +7,9 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// style.write (tone card proposals) is granted by name only; style.read is also in the legacy full-hub grant (it reads
-// less than assistant.read, and the built-in voice program reads its card with that grant). Each has a title, and only
-// style.read opens the resolve route.
+// style.write (tone card proposals) is granted by name only; style.read is also in the legacy full-hub grant (for
+// style.resolve, which reads less than assistant.read; the built-in voice program reads its card with that grant, and
+// style.current asks for the named grant: extmgr). Each has a title, and only style.read opens the resolve route.
 func TestStyleScopesAreGrantedByName(t *testing.T) {
 	for _, scope := range []string{ScopeStyleRead, ScopeStyleWrite} {
 		if !slices.Contains(HubScopes, scope) {

@@ -96,7 +96,7 @@ func TestStyleChainPositions(t *testing.T) {
 				c.SetTone(tone.resolve)
 			}
 			read := false
-			got := c.styleChain(context.Background(), en, func() ([]string, *int, bool) {
+			got := c.styleChain(context.Background(), en, c.toneCard(context.Background(), TonePlace(en), true), func() ([]string, *int, bool) {
 				read = true
 				return tc.samples, days(len(tc.samples)), tc.failClosed
 			}, func() (string, bool) { return tc.profile, tc.blocked })
@@ -120,7 +120,7 @@ func TestStyleChainPassesOwnerDays(t *testing.T) {
 	c := (&Component{}).SetTone(tone.resolve)
 	target := Target{Source: "mail", Conversation: "acc-bob@corp.example", ContactID: "bob@corp.example", IsDirect: true,
 		Chat: assistantwire.ToneChatMail, Account: "me@corp.example"}
-	got := c.styleChain(context.Background(), target, func() ([]string, *int, bool) { return lines(2), days(4), false },
+	got := c.styleChain(context.Background(), target, c.toneCard(context.Background(), TonePlace(target), true), func() ([]string, *int, bool) { return lines(2), days(4), false },
 		func() (string, bool) { return "", false })
 	if got.Card != "CARD" {
 		t.Fatalf("card = %q, want CARD", got.Card)
@@ -257,10 +257,10 @@ func TestTonePlaceSettingPicksTheDefaultRegister(t *testing.T) {
 		{"internal mail written on 2 days", mail("bob@corp.example", "me@corp.example"), days(2), assistantwire.ToneSettingLargeGroup, "my tone - formal"},
 		{"external mail", mail("bob@other.example", "me@corp.example"), days(30), assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
 		{"public provider mail", mail("bob@gmail.com", "me@gmail.com"), days(30), assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
-		{"direct chat written on 5 days", dm, days(5), assistantwire.ToneSettingFamiliar, "my tone - casual"},
-		{"direct chat written on 4 days", dm, days(4), assistantwire.ToneSettingLargeGroup, "my tone - formal"},
-		{"direct chat with days unknown", dm, nil, assistantwire.ToneSettingLargeGroup, "my tone - formal"},
-		{"group of unknown size", group, days(30), assistantwire.ToneSettingLargeGroup, "my tone - formal"},
+		// A chat's reach is known here only for mail: a Lark chat may be external, so it is as formal as an external one.
+		{"direct chat written on 30 days", dm, days(30), assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
+		{"direct chat with days unknown", dm, nil, assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
+		{"group of unknown size", group, days(30), assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
 		{"chat of unknown shape", Target{Source: "github", Conversation: "org/repo#1"}, days(30), assistantwire.ToneSettingPublicProfessional, "my tone - formal"},
 	}
 	for _, tc := range cases {
@@ -271,7 +271,7 @@ func TestTonePlaceSettingPicksTheDefaultRegister(t *testing.T) {
 				t.Fatalf("setting = %q, want %q", got, tc.setting)
 			}
 			c := (&Component{}).SetTone(resolve)
-			g := c.styleChain(context.Background(), tc.target, func() ([]string, *int, bool) { return nil, tc.days, false },
+			g := c.styleChain(context.Background(), tc.target, c.toneCard(context.Background(), TonePlace(tc.target), true), func() ([]string, *int, bool) { return nil, tc.days, false },
 				func() (string, bool) { return "", false })
 			if g.Card != tc.card {
 				t.Fatalf("card = %q, want %q", g.Card, tc.card)

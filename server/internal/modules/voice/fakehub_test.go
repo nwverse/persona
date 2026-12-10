@@ -70,6 +70,8 @@ type fakeHub struct {
 	style       *toneStyle
 	styleStatus int
 	styleReads  []string
+	styleHold   chan struct{} // non-nil: a read waits until it is closed
+
 	// rooms are the recordings' rooms GET /api/v1/recordings/{id}/live tells (a recording not in it: 404; nil: a
 	// recording without one); liveStatus answers it instead when set; liveReads are the paths and queries it was asked.
 	rooms      map[string]*liveRoom
@@ -319,8 +321,14 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 	mux.HandleFunc("GET /api/v1/style/resolve", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		h.styleReads = append(h.styleReads, r.URL.RawQuery)
-		style, status := h.style, h.styleStatus
+		style, status, hold := h.style, h.styleStatus, h.styleHold
 		h.mu.Unlock()
+		if hold != nil {
+			<-hold
+			h.mu.Lock()
+			style = h.style
+			h.mu.Unlock()
+		}
 		switch {
 		case status != 0:
 			http.Error(w, `{"error":"tone cards are unavailable"}`, status)

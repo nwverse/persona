@@ -51,16 +51,20 @@ func TestOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved, err := c.Commit(t.Context(), ask)
+	approval := assistantwire.ToneApprovalID("ix_tone_proposal_db_" + hex.EncodeToString(b[:]))
+	saved, err := c.Commit(t.Context(), ask, approval)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if saved.Revision != cur.Revision+1 || len(saved.Cards) != 1 || saved.Cards[0].ID != id || saved.Cards[0].Version != 1 {
 		t.Fatalf("commit = %+v, want revision %d with card %s at version 1", saved, cur.Revision+1, id)
 	}
-	// The same ask again (an Allow whose card was not finished): it stays saved, once, and reads as applied.
-	if again, err := c.Commit(t.Context(), ask); err != nil || again.Revision != saved.Revision || !c.Applied(t.Context(), ask) {
-		t.Fatalf("the same ask again: %+v, %v, want revision %d applied once", again, err, saved.Revision)
+	// The same card again (an Allow whose card was not finished): it stays saved, once, and reads as applied.
+	if again, err := c.Commit(t.Context(), ask, approval); err != nil || again.Revision != saved.Revision {
+		t.Fatalf("the same card again: %+v, %v, want revision %d applied once", again, err, saved.Revision)
+	}
+	if rev, ok := c.Applied(t.Context(), approval); !ok || rev != saved.Revision {
+		t.Fatalf("Applied(%s) = %d, %v; want revision %d", approval, rev, ok, saved.Revision)
 	}
 	restarted := tonecards.New(newHost(store))
 	res := restarted.Resolve(t.Context(), ownerPlace)
@@ -74,7 +78,7 @@ func TestOnPostgres(t *testing.T) {
 	// Retire it, then try to bring it back as new under the same id: versions would go back.
 	retire := assistantwire.ToneProposal{Base: saved.Revision, Retire: []assistantwire.ToneCardID{id},
 		Bindings: &assistantwire.ToneBindingsChange{}}
-	if _, err := restarted.Commit(t.Context(), mustPlan(t, restarted, retire)); err != nil {
+	if _, err := restarted.Commit(t.Context(), mustPlan(t, restarted, retire), ""); err != nil {
 		t.Fatal(err)
 	}
 	again := assistantwire.ToneProposal{Base: saved.Revision + 1, Cards: []assistantwire.ToneCardDraft{draft}}

@@ -27,15 +27,26 @@ func Check(set assistantwire.ToneSet) error {
 // and the setting the place resolved with (given, or derived from its signals for one person or a group). Block and
 // AssistantName are left for the caller. An invalid place, or a set Check refuses, resolves to no card.
 func Resolve(set assistantwire.ToneSet, place assistantwire.TonePlace) assistantwire.ToneResolution {
+	return ResolveIn(set, Bindings(set), place)
+}
+
+// Bindings is set's bindings, read and checked once, for ResolveIn to resolve many places with: none for a set Check
+// refuses.
+func Bindings(set assistantwire.ToneSet) tonecard.Bindings {
+	bs, err := parse(set)
+	if err != nil {
+		return tonecard.NewBindings()
+	}
+	return bs
+}
+
+// ResolveIn is Resolve with bs, set's own bindings as Bindings read them.
+func ResolveIn(set assistantwire.ToneSet, bs tonecard.Bindings, place assistantwire.TonePlace) assistantwire.ToneResolution {
 	res := assistantwire.ToneResolution{Revision: set.Revision, Surface: place.Surface, Speaker: Speaker(place.Surface),
 		Audience: place.Audience, Level: assistantwire.ToneLevelNone}
 	p, ok := placeOf(place)
 	if !ok {
 		return res
-	}
-	bs, err := parse(set)
-	if err != nil {
-		bs = tonecard.NewBindings()
 	}
 	var r resolution
 	tonecard.Resolve(bs, p).Accept(&r)
@@ -196,13 +207,13 @@ func cardProblem(c assistantwire.ToneCard) string {
 	case utf8.RuneCountInString(c.Name) > assistantwire.ToneCardNameMost:
 		return "name longer than " + strconv.Itoa(assistantwire.ToneCardNameMost) + " characters"
 	case !plain(c.Name, false):
-		return "name holds a control character"
+		return "name holds a control or invisible character"
 	case strings.TrimSpace(c.Rules) == "":
 		return "no rules"
 	case utf8.RuneCountInString(c.Rules) > assistantwire.ToneCardRulesMost:
 		return "rules longer than " + strconv.Itoa(assistantwire.ToneCardRulesMost) + " characters"
 	case !plain(c.Rules, true):
-		return "rules hold a control character"
+		return "rules hold a control or invisible character"
 	case len(c.Examples) > assistantwire.ToneCardExamplesMost:
 		return "more than " + strconv.Itoa(assistantwire.ToneCardExamplesMost) + " examples"
 	case len(c.Voice) > assistantwire.ToneRefMost || !plain(string(c.Voice), false):
@@ -222,16 +233,25 @@ func cardProblem(c assistantwire.ToneCard) string {
 		case utf8.RuneCountInString(e.Text) > assistantwire.ToneCardExampleMost:
 			return at + ": longer than " + strconv.Itoa(assistantwire.ToneCardExampleMost) + " characters"
 		case !plain(e.Text, true):
-			return at + ": holds a control character"
+			return at + ": holds a control or invisible character"
 		}
 	}
 	return ""
 }
 
-// plain says whether s is UTF-8 without control characters; lines allows line breaks and tabs.
+// plain says whether s is UTF-8 without control characters or invisible ones; lines allows line breaks and tabs. The
+// owner's confirmation card shows a card's text as it is, so nothing in it may be unseen there and read by a model:
+// format characters (bidirectional controls, zero-width spaces, tag characters) other than the zero-width joiner and
+// non-joiner that emoji and some scripts need, and the supplementary variation selectors, are refused.
 func plain(s string, lines bool) bool {
 	return utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
-		return unicode.IsControl(r) && !(lines && (r == '\n' || r == '\t' || r == '\r'))
+		switch {
+		case lines && (r == '\n' || r == '\t' || r == '\r'):
+			return false
+		case unicode.IsControl(r), r >= 0xE0100 && r <= 0xE01EF:
+			return true
+		}
+		return unicode.Is(unicode.Cf, r) && r != 0x200C && r != 0x200D
 	}) < 0
 }
 

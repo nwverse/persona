@@ -189,18 +189,40 @@ func (h tonecardsHost) Lang(ctx context.Context) assistantwire.ToneLang {
 func (h tonecardsHost) Changed(context.Context, assistantwire.ToneRevision) {}
 
 // AskOwner puts ask on the owner's phone: an outward decision when the change can reach what is written as the owner.
+// An extension has at most toneProposalsEach cards waiting at once, all of them toneProposalsMost (tone_busy).
 func (h tonecardsHost) AskOwner(ctx context.Context, ask tonecards.Ask) (assistantwire.ToneApprovalID, error) {
 	class, ix := proto.DecisionOwnerKnows, proto.Interaction{}
 	if ask.Outward() {
 		class = proto.DecisionOutward
 	}
+	if n := h.s.pendingToneProposals(ask.By()); n >= toneProposalsEach {
+		return "", &rpc.Error{Code: assistantwire.CodeToneBusy, Message: "tone card proposals from " + ask.By() + " already wait for the owner"}
+	}
 	raw, err := json.Marshal(ask)
 	if err == nil {
 		if ix, err = h.s.ownerSettingsCard(ctx, toneProposalCardPrefix, ask.Summary(h.s.lang(ctx)), raw, class); err == nil {
 			h.s.tellApps(ix)
+		} else if errors.Is(err, errOwnerCardsBusy) {
+			err = &rpc.Error{Code: assistantwire.CodeToneBusy, Message: "too many tone card proposals wait for the owner"}
 		}
 	}
 	return assistantwire.ToneApprovalID(ix.ID), err
+}
+
+// toneProposalsEach is how many tone card proposals of one extension may wait for the owner at once.
+const toneProposalsEach = 2
+
+// pendingToneProposals counts the tone card proposals from by still waiting for the owner.
+func (s *Service) pendingToneProposals(by string) (n int) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		var ask tonecards.Ask
+		if strings.HasPrefix(p.ix.ID, toneProposalCardPrefix) && time.Now().Before(p.ix.ExpiresAt) && json.Unmarshal(p.ix.ToolInput, &ask) == nil && ask.By() == by {
+			n++
+		}
+	}
+	return n
 }
 
 // Proposal is where the card for id stands, told only to the extension that proposed it (or the owner's device, for
@@ -217,34 +239,44 @@ func (h tonecardsHost) Proposal(ctx context.Context, id assistantwire.ToneApprov
 		return assistantwire.ToneProposalStatus{}, &rpc.Error{Code: proto.CodeNotFound, Message: "no such tone card proposal"}
 	}
 	out := assistantwire.ToneProposalStatus{Approval: id, State: assistantwire.ToneProposalDeclined}
+	rev, applied := h.s.tonecards().Applied(ctx, id)
 	switch late := !time.Now().Before(rec.Interaction.ExpiresAt); {
-	case h.s.tonecards().Applied(ctx, ask): // saved, whatever its card says (a late Allow, a failed finish)
-		out.State, out.Revision = assistantwire.ToneProposalApplied, ask.Next().Revision
+	case applied: // this card saved it, whatever the card says (a late Allow, a failed finish)
+		out.State, out.Revision = assistantwire.ToneProposalApplied, rev
 	case rec.Status == "pending" && !late:
 		out.State = assistantwire.ToneProposalPending
 	case rec.Status == "pending" || rec.Status == "expired" || rec.Status == "cancelled":
 		out.State = assistantwire.ToneProposalExpired
 	case rec.Status == "failed":
 		out.State, out.Reason = assistantwire.ToneProposalFailed, "the tone cards changed before the owner allowed this proposal"
-	case rec.Status == "resolved" && rec.Resolution != nil && rec.Resolution.UserAllowed():
-		out.State, out.Revision = assistantwire.ToneProposalApplied, ask.Next().Revision
 	}
 	return out, nil
 }
 
-// commit is the end status of the card ix answered with answer (outbound_settings_approval.go): for a tone card
-// proposal the owner allowed, once its change is committed, or failed when the cards changed since or the change no
-// longer holds; any other card ends as answered.
-func (h tonecardsHost) commit(ctx context.Context, ix proto.Interaction, answer proto.Resolution) (string, error) {
+// commit is the end status and answer the card ix finishes with, answered with answer (outbound_settings_approval.go).
+// A tone card proposal whose change this card already saved (an Allow whose finish failed) ends allowed whatever the
+// answer now, so the card never reads declined while its change is in effect; an allowed one ends once its change is
+// committed, or failed when the cards changed since or the change no longer holds; a denied one holds its extension's
+// next proposals back a while (tonecards.Declined). Any other card ends as answered.
+func (h tonecardsHost) commit(ctx context.Context, ix proto.Interaction, answer proto.Resolution) (string, proto.Resolution, error) {
 	var ask tonecards.Ask
-	if !answer.UserAllowed() || !strings.HasPrefix(ix.ID, toneProposalCardPrefix) {
-		return endStatus(answer), nil
+	if !strings.HasPrefix(ix.ID, toneProposalCardPrefix) {
+		return endStatus(answer), answer, nil
 	} else if err := json.Unmarshal(ix.ToolInput, &ask); err != nil {
-		return "", err
+		return "", answer, err
 	}
-	_, err := h.s.tonecards().Commit(ctx, ask)
+	tc, id, allow := h.s.tonecards(), assistantwire.ToneApprovalID(ix.ID), true
+	if _, saved := tc.Applied(ctx, id); saved {
+		return "resolved", proto.Resolution{Allow: &allow}, nil
+	} else if !answer.UserAllowed() {
+		if answer.UserDenied() {
+			tc.Declined(ask.By())
+		}
+		return endStatus(answer), answer, nil
+	}
+	_, err := tc.Commit(ctx, ask, id)
 	if re := (*rpc.Error)(nil); errors.As(err, &re) && (re.Code == assistantwire.CodeToneConflict || re.Code == assistantwire.CodeToneInvalid) {
-		return "failed", nil
+		return "failed", answer, nil
 	}
-	return endStatus(answer), err
+	return endStatus(answer), answer, err
 }

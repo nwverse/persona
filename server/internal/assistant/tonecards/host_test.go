@@ -18,8 +18,9 @@ func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
 // memSets is the store in memory: every revision saved, the same compare-and-set as Postgres.
 type memSets struct {
-	mu   sync.Mutex
-	sets []assistantwire.ToneSet // sets[i] is revision i+1
+	mu        sync.Mutex
+	sets      []assistantwire.ToneSet // sets[i] is revision i+1
+	approvals []assistantwire.ToneApprovalID
 }
 
 func (m *memSets) Current(context.Context) (assistantwire.ToneSet, error) {
@@ -43,17 +44,40 @@ func (m *memSets) At(ctx context.Context, rev assistantwire.ToneRevision) (assis
 	return m.sets[rev-1], nil
 }
 
-func (m *memSets) Save(_ context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, _, _ string) (assistantwire.ToneSet, error) {
+func (m *memSets) Save(_ context.Context, base assistantwire.ToneRevision, next assistantwire.ToneSet, _, _ string, approval assistantwire.ToneApprovalID) (assistantwire.ToneSet, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if int(base) != len(m.sets) {
+	if int(base) != len(m.sets) || approval != "" && slices.Contains(m.approvals, approval) {
 		return assistantwire.ToneSet{}, tonecardstore.ErrStale
 	}
+	m.approvals = append(m.approvals, approval)
 	next.Revision = base + 1
 	next.Cards = slices.Clone(next.Cards)
 	next.Bindings = slices.Clone(next.Bindings)
 	m.sets = append(m.sets, next)
 	return next, nil
+}
+
+func (m *memSets) SavedBy(_ context.Context, approval assistantwire.ToneApprovalID) (assistantwire.ToneRevision, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if k := slices.Index(m.approvals, approval); approval != "" && k >= 0 {
+		return assistantwire.ToneRevision(k + 1), nil
+	}
+	return 0, nil
+}
+
+func (m *memSets) CardVersion(_ context.Context, id assistantwire.ToneCardID) (v assistantwire.ToneCardVersion, _ error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, set := range m.sets {
+		for _, c := range set.Cards {
+			if c.ID == id {
+				v = max(v, c.Version)
+			}
+		}
+	}
+	return v, nil
 }
 
 // fakeHost is the component's Host in its tests: a store, a clock the test moves, the owner's card kept in a list.

@@ -31,6 +31,9 @@ type ChannelMessage struct {
 	// ToneCard is a public mention's tone card block (RenderToneCard, as the owner; docs/assistant/tone-cards.md), shown
 	// after the public caution, which wins over it; "" (no card, or a private message) adds nothing.
 	ToneCard string
+	// OwnerToneCard: the conversation a public mention runs in carries a tone card for what the owner reads (the main
+	// chat's); one line says it does not apply to this reply.
+	OwnerToneCard bool
 }
 
 func RenderChannelMessage(m ChannelMessage) string {

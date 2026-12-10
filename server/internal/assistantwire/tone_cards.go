@@ -43,6 +43,7 @@ const (
 	ToneRefMost          = 256   // bytes in a channel, conversation or contact reference
 	ToneReasonMost       = 500   // runes in a proposal's reason
 	ToneBlockMost        = 6000  // runes in one rendered block
+	ToneSummaryMost      = 30000 // runes in the owner's confirmation card, which shows the whole change
 	ToneRevisionMost     = 1<<53 - 1
 )
 
@@ -289,9 +290,9 @@ type ToneBinding struct {
 
 // ToneSet is one revision: every card's current version and every binding. Revisions never change.
 type ToneSet struct {
-	Revision ToneRevision `json:"revision"`
-	At       time.Time    `json:"at,omitzero"`
-	Cards    []ToneCard   `json:"cards"`
+	Revision ToneRevision  `json:"revision"`
+	At       time.Time     `json:"at,omitzero"`
+	Cards    []ToneCard    `json:"cards"`
 	Bindings []ToneBinding `json:"bindings"`
 }
 
@@ -389,6 +390,11 @@ type ToneCurrentQuery struct {
 const (
 	CodeToneConflict = "tone_conflict" // two bindings at one level could match one place, or the base is stale
 	CodeToneInvalid  = "tone_invalid"  // a card or binding broke a rule
+	// CodeToneTooLarge: the owner's card could not show the whole change (ToneSummaryMost); propose it in parts.
+	CodeToneTooLarge = "tone_too_large"
+	// CodeToneBusy: the extension already has its most proposals waiting for the owner, or the owner declined one of
+	// its proposals a short while ago; try later.
+	CodeToneBusy = "tone_busy"
 )
 
 type toneCallerKey struct{}

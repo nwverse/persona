@@ -11,8 +11,8 @@ import (
 // mention_message, after the public caution, which wins over it), "" when the turn is not public or no card applies.
 // The owner writes in someone else's chat, so the place is channel_reply as the owner: the channel id as a binding
 // names it (Lark's family is lark), the chat as <channel>:<chat id>, a group or topic chat as the group audience and any
-// other (a direct chat, or one the channel did not name) as a contact. The chat's shape is the setting's only signal
-// here, so it derives to large_group (direct, group, topic) or public_professional (unknown), never familiar. The
+// other (a direct chat, or one the channel did not name) as a contact. The chat's shape is the only signal here and
+// nothing says the chat stays inside the owner's organisation, so the setting derives to public_professional. The
 // message is pinned when the turn is checkpointed, so a changed card speaks from the next mention on.
 func (c *Component) MentionBlock(ctx context.Context, public bool, channelID, chatKind, chatID string) string {
 	if !public || !c.HasCards(ctx) {

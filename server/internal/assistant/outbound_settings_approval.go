@@ -23,6 +23,7 @@ const toneProposalCardPrefix = "ix_tone_proposal_" // a tone card proposal (rule
 const outboundSettingsCardTTL = 24 * time.Hour
 
 var errOutboundSettingsChanged = i18n.Err("assistant-outbound.settings_changed")
+var errOwnerCardsBusy = errors.New("too many pending outward-message approvals")
 
 var errOutboundOwnerAnswer = i18n.Err("assistant-standing_authorizations.full_access")
 
@@ -220,7 +221,7 @@ func (s *Service) ownerSettingsCard(ctx context.Context, prefix, summary string,
 	}
 	s.fleet.mu.Unlock()
 	if active >= 64 || prefix == toneProposalCardPrefix && active >= 8 { // an extension's tone proposals never crowd out settings
-		return ix, errors.New("too many pending outward-message approvals")
+		return ix, errOwnerCardsBusy
 	}
 	ix = s.ownCard(ctx, proto.Interaction{ID: prefix + rand.Text(),
 		Kind: proto.IxPermission, ToolName: "persona_settings", SessionTitle: "Persona", Summary: summary,
@@ -260,7 +261,7 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 		return errors.New("outward-message approvals need persistent settings")
 	}
 	answer := proto.Resolution{Allow: r.Allow, Dismiss: r.Dismiss}
-	status, err := tonecardsHost{s}.commit(ctx, ix, answer) // endStatus(answer), or failed: the tone cards changed
+	status, answer, err := tonecardsHost{s}.commit(ctx, ix, answer) // endStatus(answer), or a tone proposal's own end
 	if err != nil {
 		return err
 	}

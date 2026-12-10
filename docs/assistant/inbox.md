@@ -1015,9 +1015,10 @@ Reply drafts and the AI twin write as the owner, so the owner's tone card for th
 (`server/internal/assistant/ownerstyle`) without replacing it: a binding for this conversation or contact wins
 outright; otherwise the owner's own recent lines and the knowledge base's communication style come first, and a card
 bound by setting, channel, surface or audience fills in only when both are missing, ahead of the built-in English
-skeleton. The setting (familiar, large group, or public and professional) is derived from the item without a model:
-an Inbox item carries no member count, so a group is at least `large_group`, and a missing signal always picks the
-more formal setting. The draft prompt carries the card in its system prompt and the twin in its system layer; with no
+skeleton. The setting (familiar, large group, or public and professional) is derived from the item without a model,
+and a missing signal never makes it more casual: an Inbox item carries no member count, and its reach is known only
+for mail (internal when both addresses share the owner's organisation's domain), so everything but internal mail is
+`public_professional`. The draft prompt carries the card in its system prompt and the twin in its system layer; with no
 cards both are byte-identical to before. Details: `docs/assistant/tone-cards.md` ("Outward drafting").
 
 ## Relationships: parents and children (#2128)

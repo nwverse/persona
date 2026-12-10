@@ -17,9 +17,15 @@ func (s *sessionSets) Current(context.Context) (assistantwire.ToneSet, error) { 
 func (s *sessionSets) At(context.Context, assistantwire.ToneRevision) (assistantwire.ToneSet, error) {
 	return s.set, nil
 }
-func (s *sessionSets) Save(_ context.Context, _ assistantwire.ToneRevision, next assistantwire.ToneSet, _, _ string) (assistantwire.ToneSet, error) {
+func (s *sessionSets) Save(_ context.Context, _ assistantwire.ToneRevision, next assistantwire.ToneSet, _, _ string, _ assistantwire.ToneApprovalID) (assistantwire.ToneSet, error) {
 	s.set = next
 	return next, nil
+}
+func (s *sessionSets) SavedBy(context.Context, assistantwire.ToneApprovalID) (assistantwire.ToneRevision, error) {
+	return 0, nil
+}
+func (s *sessionSets) CardVersion(context.Context, assistantwire.ToneCardID) (assistantwire.ToneCardVersion, error) {
+	return 0, nil
 }
 
 // sessionHost is a Host over one set, in English.
@@ -63,8 +69,9 @@ var sessionBindings = []assistantwire.ToneBinding{
 	{Setting: assistantwire.ToneSettingLargeGroup, Card: "tc_00000000000000a2"},
 }
 
-// Every conversation kind gets the owner's card, the outward card or none (fail closed), and the outward places with
-// no chat facts take the formal setting.
+// Every conversation kind gets the owner's card, the outward card or none, and the outward places with no chat facts
+// take the formal setting. None is "" for a conversation the manager knows never carries one (it clears a card kept
+// from before), and left out where it cannot tell, for a public mention's turn and for a start (nothing to clear).
 func TestSessionBlockClassifiesConversations(t *testing.T) {
 	c := sessionComponent(sessionBindings...)
 	ctx := context.Background()
@@ -72,7 +79,7 @@ func TestSessionBlockClassifiesConversations(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		s    tonecards.Session
-		want string // "owner", "outward", "cleared" (carries an empty block) or "" (never)
+		want string // "owner", "outward", "cleared" (carries an empty block) or "" (left out)
 	}{
 		{"unknown", tonecards.NewSession("s1"), ""},
 		{"unknown main", tonecards.NewSession("s1").Main(true), ""},
@@ -82,18 +89,20 @@ func TestSessionBlockClassifiesConversations(t *testing.T) {
 		{"aside", known.Origin("aside", "conv1", ""), "owner"},
 		{"weekly review", known.Origin("weekly_review", "r1", ""), "owner"},
 		{"meeting follow-up", known.Origin("meeting_followup", "m1", ""), "owner"},
-		{"channel conversation (may answer mentions as the owner)", known.Origin("channel", "feishu", ""), ""},
+		{"channel conversation (may answer mentions as the owner)", known.Origin("channel", "feishu", ""), "cleared"},
 		{"scheduled task", known.Origin("task", "t1", "").Scheduled(true), "owner"},
-		{"task worker", known.Origin("task", "", ""), ""},
-		{"background supervisor", known.Origin("task", "", "").Background(true), ""},
-		{"background as main", known.Main(true).Background(true), ""},
-		{"round fork", known.Origin("task", "", "").Background(true).Scheduled(true), ""},
-		{"guest", known.Origin("channel", "feishu", "").Guest(true), ""},
+		{"task worker", known.Origin("task", "", ""), "cleared"},
+		{"background supervisor", known.Origin("task", "", "").Background(true), "cleared"},
+		{"background as main", known.Main(true).Background(true), "cleared"},
+		{"round fork", known.Origin("task", "", "").Background(true).Scheduled(true), "cleared"},
+		{"guest", known.Origin("channel", "feishu", "").Guest(true), "cleared"},
 		{"guest public", known.Origin("channel", "feishu", "").Guest(true).Public(true), ""},
-		{"spawned", known.Origin("spawned", "", ""), ""},
-		{"subagent", known.Origin("subagent", "", ""), ""},
-		{"meeting room", known.Origin("meeting", "", ""), ""},
-		{"no origin", known, ""},
+		{"spawned", known.Origin("spawned", "", ""), "cleared"},
+		{"subagent", known.Origin("subagent", "", ""), "cleared"},
+		{"meeting room", known.Origin("meeting", "", ""), "cleared"},
+		{"no origin", known, "cleared"},
+		{"task worker starting", tonecards.NewSession("").Known(true).Origin("task", "", ""), ""},
+		{"background starting", tonecards.NewSession("").Known(true).Background(true), ""},
 		{"public mention (its message carries the card)", known.Origin("channel", "feishu", "").Public(true), ""},
 		{"public mention in main", known.Main(true).Public(true), ""},
 		{"inbox twin (its first message's chain decides)", known.Origin("inbox", "item1", ""), "cleared"},

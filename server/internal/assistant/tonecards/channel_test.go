@@ -8,9 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// A public mention resolves as the owner at channel_reply: the chat's shape is its setting's only signal (direct, group
-// and topic chats are large_group without any history, an unnamed one public_professional, never familiar), Lark's
-// family folds to lark, a binding for the chat wins, and a private turn or an owner-only card never gives a block.
+// A public mention resolves as the owner at channel_reply: nothing says the chat stays inside the owner's organisation,
+// so every shape derives public_professional (never familiar or large_group), Lark's family folds to lark, a binding
+// for the chat wins, and a private turn or an owner-only card never gives a block.
 func TestMentionBlockPlaces(t *testing.T) {
 	ctx := context.Background()
 	defaults := []assistantwire.ToneBinding{
@@ -27,9 +27,9 @@ func TestMentionBlockPlaces(t *testing.T) {
 		want                string // the rules the block carries, "" for no block
 	}{
 		{"private turn", false, "examplechat", "group", "oc_1", ""},
-		{"direct chat", true, "examplechat", "direct", "oc_1", outwardRules},
-		{"group chat", true, "examplechat", "group", "oc_1", outwardRules},
-		{"topic chat", true, "examplechat", " topic ", "oc_1", outwardRules},
+		{"direct chat", true, "examplechat", "direct", "oc_1", pushRules},
+		{"group chat", true, "examplechat", "group", "oc_1", pushRules},
+		{"topic chat", true, "examplechat", " topic ", "oc_1", pushRules},
 		{"chat not named", true, "examplechat", "", "oc_1", pushRules},
 		{"chat shape unknown", true, "examplechat", "announcement-ish", "", pushRules},
 	} {

@@ -41,6 +41,9 @@ func (c *Component) Request(ctx context.Context, method string, params json.RawM
 		if err := strictParams(method, params, &p); err != nil {
 			return nil, true, err
 		}
+		if err := c.heldBack(assistantwire.ToneCaller(ctx)); err != nil {
+			return nil, true, err
+		}
 		ask, err := c.Plan(ctx, assistantwire.ToneCaller(ctx), p)
 		if err != nil {
 			return nil, true, err

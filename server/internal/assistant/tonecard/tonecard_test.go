@@ -344,10 +344,10 @@ func TestDeriveSettingEdges(t *testing.T) {
 		{"direct, 3 days", direct, 2, 3, internal, familiar},
 		{"direct, 2 days", direct, 2, 2, internal, large},
 		{"direct, unknown days", direct, 2, unknown, internal, large},
-		{"direct, unknown reach, 5 days", direct, 2, 5, noReach, familiar},
-		{"direct, unknown reach, 4 days", direct, 2, 4, noReach, large},
-		{"small group, unknown reach, 5 days", grp, 4, 5, noReach, familiar},
-		{"small group, unknown reach, 4 days", grp, 4, 4, noReach, large},
+		{"direct, unknown reach, 30 days", direct, 2, 30, noReach, public},
+		{"direct, unknown reach, 3 days", direct, 2, 3, noReach, public},
+		{"small group, unknown reach, 30 days", grp, 4, 30, noReach, public},
+		{"large group, unknown reach", grp, 40, 30, noReach, public},
 		{"nothing known", noChat, unknown, unknown, noReach, public},
 	}
 	for _, c := range cases {
@@ -362,6 +362,9 @@ func TestDeriveSettingEdges(t *testing.T) {
 	}
 }
 
+// Dropping any one signal never makes the setting more casual than any known value of that signal gives, whatever the
+// other signals are: every combination of shapes, member counts, days and reaches, each signal dropped in turn and
+// compared with every value it could have had.
 func TestAMissingSignalNeverMakesASettingMoreCasual(t *testing.T) {
 	rank := func(s tonecard.Setting) int {
 		switch s {
@@ -372,32 +375,83 @@ func TestAMissingSignalNeverMakesASettingMoreCasual(t *testing.T) {
 		}
 		return 2
 	}
-	// A missing signal is compared with the same signal at its most casual value: a direct chat, an internal reach,
-	// two members and a line from the owner on every day. External reach is more formal than an unknown one.
-	direct, internal := opt.Some(tonecard.ChatShapeDirect()), opt.Some(tonecard.ReachInternal())
-	chats := []opt.Option[tonecard.ChatShape]{direct, opt.Some(tonecard.ChatShapeGroup()),
-		opt.Some(tonecard.ChatShapeTopic()), opt.Some(tonecard.ChatShapeMail()), opt.Some(tonecard.ChatShapeAnnouncement())}
-	reaches := []opt.Option[tonecard.Reach]{internal, opt.Some(tonecard.ReachExternal()), opt.None[tonecard.Reach]()}
+	chats := []opt.Option[tonecard.ChatShape]{opt.None[tonecard.ChatShape]()}
+	for _, c := range []tonecard.ChatShape{tonecard.ChatShapeDirect(), tonecard.ChatShapeGroup(), tonecard.ChatShapeTopic(),
+		tonecard.ChatShapeMail(), tonecard.ChatShapeAnnouncement(), tonecard.ChatShapeBroadcast()} {
+		chats = append(chats, opt.Some(c))
+	}
+	reaches := []opt.Option[tonecard.Reach]{opt.None[tonecard.Reach](), opt.Some(tonecard.ReachInternal()), opt.Some(tonecard.ReachExternal())}
+	counts := []int{-1, 1, 2, 10, 11, 40}
+	days := []int{-1, 0, 2, 3, 4, 5, 30}
+	derive := func(chat opt.Option[tonecard.ChatShape], members, d int, reach opt.Option[tonecard.Reach]) int {
+		return rank(tonecard.DeriveSetting(signals(t, chat, members, d, reach)))
+	}
 	for _, chat := range chats {
 		for _, reach := range reaches {
-			for _, members := range []int{2, 10, 11} {
-				for _, days := range []int{0, 2, 3, 4, 5, 30} {
-					pairs := [][2]tonecard.Signals{
-						{signals(t, direct, members, days, reach), signals(t, opt.None[tonecard.ChatShape](), members, days, reach)},
-						{signals(t, chat, 2, days, reach), signals(t, chat, -1, days, reach)},
-						{signals(t, chat, members, 30, reach), signals(t, chat, members, -1, reach)},
-						{signals(t, chat, members, days, internal), signals(t, chat, members, days, opt.None[tonecard.Reach]())},
-					}
-					for i, p := range pairs {
-						known, missing := rank(tonecard.DeriveSetting(p[0])), rank(tonecard.DeriveSetting(p[1]))
-						if missing < known {
-							t.Errorf("chat %v reach %v members %d days %d: dropping signal %d went from %d to %d",
-								chat, reach, members, days, i, known, missing)
+			for _, members := range counts {
+				for _, d := range days {
+					got := derive(chat, members, d, reach)
+					// With this signal unknown, the setting is at least as formal as with each value it could take.
+					check := func(signal string, unknown bool, known func(i int) (int, bool)) {
+						if !unknown {
+							return
+						}
+						for i := 0; ; i++ {
+							k, ok := known(i)
+							if !ok {
+								return
+							}
+							if got < k {
+								t.Errorf("chat %v members %d days %d reach %v: unknown %s gives %d, a known one %d",
+									chat, members, d, reach, signal, got, k)
+							}
 						}
 					}
+					check("chat", chat.IsNone(), func(i int) (int, bool) {
+						if i+1 >= len(chats) {
+							return 0, false
+						}
+						return derive(chats[i+1], members, d, reach), true
+					})
+					check("reach", reach.IsNone(), func(i int) (int, bool) {
+						if i+1 >= len(reaches) {
+							return 0, false
+						}
+						return derive(chat, members, d, reaches[i+1]), true
+					})
+					check("members", members < 0, func(i int) (int, bool) {
+						if i+1 >= len(counts) {
+							return 0, false
+						}
+						return derive(chat, counts[i+1], d, reach), true
+					})
+					check("days", d < 0, func(i int) (int, bool) {
+						if i+1 >= len(days) {
+							return 0, false
+						}
+						return derive(chat, members, days[i+1], reach), true
+					})
 				}
 			}
 		}
+	}
+}
+
+// What an extension that knows a chat stays inside the organisation and counts the owner's days gets: a direct chat with
+// an explicit internal reach and 3 or more days is familiar, and the same chat with its reach unknown is public and
+// professional, whatever the days.
+func TestAnExplicitInternalReachStaysFamiliar(t *testing.T) {
+	direct, internal := opt.Some(tonecard.ChatShapeDirect()), opt.Some(tonecard.ReachInternal())
+	for _, d := range []int{3, 4, 10, 30} {
+		if got := tonecard.DeriveSetting(signals(t, direct, -1, d, internal)); got != tonecard.SettingFamiliar() {
+			t.Errorf("internal direct chat, %d days: %v, want familiar", d, got)
+		}
+		if got := tonecard.DeriveSetting(signals(t, direct, -1, d, opt.None[tonecard.Reach]())); got != tonecard.SettingPublicProfessional() {
+			t.Errorf("direct chat of unknown reach, %d days: %v, want public_professional", d, got)
+		}
+	}
+	if got := tonecard.DeriveSetting(signals(t, direct, -1, 2, internal)); got != tonecard.SettingLargeGroup() {
+		t.Errorf("internal direct chat, 2 days: %v, want large_group", got)
 	}
 }
 

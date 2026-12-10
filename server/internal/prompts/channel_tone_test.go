@@ -43,3 +43,25 @@ func TestChannelMentionToneCard(t *testing.T) {
 		})
 	}
 }
+
+// A public mention in a conversation that carries the owner's own tone card says, in the public block, that the card
+// does not apply to this reply; without one, not a byte changes.
+func TestChannelMentionOwnerToneCardLine(t *testing.T) {
+	lines := map[string]string{"English": "This conversation's tone card is for what the owner reads; it does not apply to this reply.\n",
+		"日本語": "この会話のトーンカードはオーナーが読む文章のためのもので、この返信には適用されません。\n",
+		"":    "这个对话的语气卡是写给用户本人看的，不适用于这条回复。\n"}
+	for language, line := range lines {
+		m := ChannelMessage{Persona: true, Name: "Example Chat", Owner: "Alex", Public: true, Language: language, Text: "What changed?"}
+		plain := RenderChannelMessage(m)
+		m.OwnerToneCard = true
+		got := RenderChannelMessage(m)
+		caution, _, _ := strings.Cut(got, "</persona-context>\n")
+		if !strings.HasSuffix(caution, line) || strings.Replace(got, line, "", 1) != plain {
+			t.Fatalf("%q: the line is not the public block's last:\n%s", language, got)
+		}
+		m.Public = false
+		if private := RenderChannelMessage(m); strings.Contains(private, line) {
+			t.Fatalf("%q: a private message says it:\n%s", language, private)
+		}
+	}
+}

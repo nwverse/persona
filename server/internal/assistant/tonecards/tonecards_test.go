@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +45,7 @@ func commit(t *testing.T, c *tonecards.Component, by string, p assistantwire.Ton
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	set, err := c.Commit(t.Context(), ask)
+	set, err := c.Commit(t.Context(), ask, "")
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
@@ -131,9 +133,9 @@ func TestFirstSaveMakesTheDefaultBindings(t *testing.T) {
 		{bigGroupPlace, "my tone – formal", assistantwire.ToneSettingLargeGroup},
 		{assistantwire.TonePlace{Surface: assistantwire.ToneSurfaceChannelReply, Audience: assistantwire.ToneAudienceGroup,
 			Signals: assistantwire.ToneSignals{Chat: assistantwire.ToneChatAnnouncement}}, "my tone – formal", assistantwire.ToneSettingPublicProfessional},
-		// A missing signal never makes a setting casual.
+		// A missing signal never makes a setting casual: an unknown reach is as formal as an external one.
 		{assistantwire.TonePlace{Surface: assistantwire.ToneSurfaceInboxDraft, Audience: assistantwire.ToneAudienceContact,
-			Signals: assistantwire.ToneSignals{Chat: assistantwire.ToneChatDirect}}, "my tone – formal", assistantwire.ToneSettingLargeGroup},
+			Signals: assistantwire.ToneSignals{Chat: assistantwire.ToneChatDirect, OwnerDays: intp(30)}}, "my tone – formal", assistantwire.ToneSettingPublicProfessional},
 	} {
 		res := c.Resolve(t.Context(), tc.place)
 		if res.Card == nil || res.Card.Name != tc.card || res.Setting != tc.setting {
@@ -271,10 +273,10 @@ func TestStaleBaseAndConflictsAreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Commit(t.Context(), first); err != nil {
+	if _, err := c.Commit(t.Context(), first, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Commit(t.Context(), second); code(err) != assistantwire.CodeToneConflict {
+	if _, err := c.Commit(t.Context(), second, ""); code(err) != assistantwire.CodeToneConflict {
 		t.Fatalf("committing on a stale base: %v, want tone_conflict", err)
 	}
 	if _, err := c.Plan(t.Context(), "", assistantwire.ToneProposal{Base: 0, Cards: []assistantwire.ToneCardDraft{casualDraft()}}); code(err) != assistantwire.CodeToneConflict {
@@ -318,14 +320,75 @@ func TestCommitRefreshesTheCache(t *testing.T) {
 	if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 {
 		t.Fatalf("a fresh cache read the store again: %+v", res)
 	}
+	// Once the cache is a minute old, a resolution is answered from it at once and a read in the background brings
+	// revision 3 in: the speaking path never waits on the store.
 	h.advance(2 * time.Minute)
-	if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 3 {
-		t.Fatalf("a stale cache kept revision 2: %+v", res)
+	if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 && res.Card.Version != 3 {
+		t.Fatalf("a stale cache answered %+v", res)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for c.Resolve(t.Context(), ownerPlace).Card.Version != 3 {
+		if time.Now().After(deadline) {
+			t.Fatal("the background read never brought revision 3 in")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// The owner's card names the extension, the reason, the cards added, changed and removed with their versions, and the
-// bindings changed in plain words, in each language; Outward tells a change that reaches what is written as the owner.
+// blockingSets is a store whose reads wait until released, as a database in trouble would.
+type blockingSets struct {
+	*memSets
+	release chan struct{}
+	reads   chan struct{}
+}
+
+func (b *blockingSets) Current(ctx context.Context) (assistantwire.ToneSet, error) {
+	b.reads <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return assistantwire.ToneSet{}, ctx.Err()
+	}
+	return b.memSets.Current(ctx)
+}
+
+// A stale cache is served at once while the store is slow: resolutions never queue behind the read, which only one
+// caller starts.
+func TestASlowStoreNeverHoldsUpAResolution(t *testing.T) {
+	mem := &memSets{}
+	h := newHost(mem)
+	commit(t, tonecards.New(h), "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+	slow := &blockingSets{memSets: mem, release: make(chan struct{}), reads: make(chan struct{}, 8)}
+	sh := newHost(slow)
+	c := tonecards.New(sh)
+	close(slow.release) // the first read after a start is waited for
+	if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil {
+		t.Fatalf("the first read: %+v", res)
+	}
+	<-slow.reads
+	slow.release = make(chan struct{})
+	sh.advance(2 * time.Minute)
+	began := time.Now()
+	for range 20 {
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil {
+			t.Fatalf("a stale cache answered no card: %+v", res)
+		}
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Fatalf("20 resolutions on a stale cache took %v while the store was slow", took)
+	}
+	<-slow.reads // the one read the stale cache started
+	select {
+	case <-slow.reads:
+		t.Fatal("a second read started while one was under way")
+	default:
+	}
+	close(slow.release)
+}
+
+// The owner's card names the extension, the reason, the cards added, changed and removed with their versions and
+// everything each says, and every binding changed in plain words, in each language; Outward tells a change that
+// reaches what is written as the owner.
 func TestSummaryAndOutward(t *testing.T) {
 	h := newHost(&memSets{})
 	c := tonecards.New(h)
@@ -336,8 +399,9 @@ func TestSummaryAndOutward(t *testing.T) {
 	}
 	en := ask.Summary(i18n.En)
 	for _, want := range []string{"persona.example asks to change your tone cards.", "Why: Learned from your chats.",
-		"New card “my tone – casual” (version 1)", "It says: Relaxed and short", "Use “my tone – formal” for large groups",
-		"Use “Briefly” for what you read", "Use no card for messages to Agents"} {
+		"New card “my tone – casual” (version 1)", "  Rules:\n    Relaxed and short, correct capitalization.",
+		"  Examples (1):\n    1. English: Done. Two things left.", "  No examples", "  Voice: the default voice",
+		"Use “my tone – formal” for large groups", "Use “Briefly” for what you read", "Use no card for messages to Agents"} {
 		if !strings.Contains(en, want) {
 			t.Fatalf("en summary lacks %q:\n%s", want, en)
 		}
@@ -351,7 +415,7 @@ func TestSummaryAndOutward(t *testing.T) {
 	if !ask.Outward() {
 		t.Fatal("binding outward registers is not Outward")
 	}
-	if _, err := c.Commit(t.Context(), ask); err != nil {
+	if _, err := c.Commit(t.Context(), ask, ""); err != nil {
 		t.Fatal(err)
 	}
 	set, _ := c.Current(t.Context(), 0)
@@ -370,10 +434,76 @@ func TestSummaryAndOutward(t *testing.T) {
 	}
 }
 
-// An Ask that went through JSON (a card persisted across a restart) commits what it showed.
+// What the owner's Allow commits is all on the card: rules that differ only after their 240th character, every
+// example in every language, the voice, and every binding however many change; a change the card could not show in
+// full is refused, never cut.
+func TestTheCardShowsEverythingItCommits(t *testing.T) {
+	c := tonecards.New(newHost(&memSets{}))
+	long := strings.Repeat("Keep it short. ", 20) // 300 runes
+	draft := func(tail string) assistantwire.ToneCardDraft {
+		d := ownerDraft()
+		d.Rules = long + tail + "\nSecond line."
+		d.Voice = "voice-calm"
+		d.Examples = []assistantwire.ToneExample{{Lang: assistantwire.ToneLangEN, Text: "Done.\nTwo things left."},
+			{Lang: assistantwire.ToneLangZHHans, Text: "好了，还剩两件。"}, {Lang: assistantwire.ToneLangJA, Text: "完了。残り二つ。"}}
+		return d
+	}
+	a, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{draft("Never say sorry.")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{draft("Always say sorry.")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	en := a.Summary(i18n.En)
+	if en == b.Summary(i18n.En) || !strings.Contains(en, "Never say sorry.") {
+		t.Fatalf("rules that differ after their 240th character read the same on the card:\n%s", en)
+	}
+	for _, want := range []string{"    Second line.", "  Examples (3):", "    1. English: Done.\n                Two things left.",
+		"    2. Chinese: 好了，还剩两件。", "    3. Japanese: 完了。残り二つ。", "  Voice: voice-calm"} {
+		if !strings.Contains(en, want) {
+			t.Fatalf("the card lacks %q:\n%s", want, en)
+		}
+	}
+	// Twenty bindings, one for each conversation: every one is a line of its own, none folded away.
+	var bindings []assistantwire.ToneBinding
+	for i := range 20 {
+		bindings = append(bindings, assistantwire.ToneBinding{Conversation: assistantwire.ToneConversation("app:session-" + itoa(i)), Card: "tc_00000000000000a1"})
+	}
+	withID := ownerDraft()
+	withID.ID = "tc_00000000000000a1"
+	many, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{withID},
+		Bindings: &assistantwire.ToneBindingsChange{Bindings: bindings}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(many.Summary(i18n.En), "Use “Briefly” for in conversation app:session-"); got != 20 {
+		t.Fatalf("%d of 20 binding lines on the card:\n%s", got, many.Summary(i18n.En))
+	}
+	// Sixteen cards at their limits cannot all be shown: refused as too large, with nothing planned.
+	var full []assistantwire.ToneCardDraft
+	for i := range assistantwire.ToneCardsMost {
+		d := ownerDraft()
+		d.Name, d.Rules, d.DefaultUse, d.Examples = "Card "+itoa(i), strings.Repeat("r", assistantwire.ToneCardRulesMost), "", nil
+		for range assistantwire.ToneCardExamplesMost {
+			d.Examples = append(d.Examples, assistantwire.ToneExample{Lang: assistantwire.ToneLangEN, Text: strings.Repeat("e", assistantwire.ToneCardExampleMost)})
+		}
+		full = append(full, d)
+	}
+	if _, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Cards: full}); code(err) != assistantwire.CodeToneTooLarge {
+		t.Fatalf("a change too large to show: %v, want tone_too_large", err)
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// An Ask that went through JSON (a card persisted across a restart) commits what it showed, and keeps only the set it
+// saves and the revision it was planned on, not the base set.
 func TestAskSurvivesJSON(t *testing.T) {
 	c := tonecards.New(newHost(&memSets{}))
-	ask, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Conversation: "lark:oc_example", Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+	commit(t, c, "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+	ask, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Base: 1, Conversation: "lark:oc_example", Cards: []assistantwire.ToneCardDraft{casualDraft()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,22 +511,45 @@ func TestAskSurvivesJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(b, &record); err != nil || string(record["base_revision"]) != "1" || record["base"] != nil {
+		t.Fatalf("the Ask's JSON holds the base set or lacks its revision: %s", b)
+	}
 	var back tonecards.Ask
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.Summary(i18n.En) != ask.Summary(i18n.En) || back.By() != "persona.example" || back.Conversation() != "lark:oc_example" || back.Base() != 0 {
+	if back.By() != "persona.example" || back.Conversation() != "lark:oc_example" || back.Base() != 1 || !reflect.DeepEqual(back.Next(), ask.Next()) {
 		t.Fatalf("the Ask changed through JSON: %s", b)
 	}
-	set, err := c.Commit(t.Context(), back)
+	set, err := c.Commit(t.Context(), back, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if set.Cards[0].ID != ask.Next().Cards[0].ID {
-		t.Fatal("the commit saved another card than the one shown")
+	if set.Revision != 2 || len(set.Cards) != 2 || set.Cards[1].ID != ask.Next().Cards[1].ID {
+		t.Fatal("the commit saved another set than the one shown")
 	}
-	if _, err := c.Commit(t.Context(), tonecards.Ask{}); code(err) != assistantwire.CodeToneInvalid {
+	if _, err := c.Commit(t.Context(), tonecards.Ask{}, ""); code(err) != assistantwire.CodeToneInvalid {
 		t.Fatalf("committing the zero Ask: %v, want tone_invalid", err)
+	}
+}
+
+// A proposal is applied only by its own card: a declined one never reads as applied when the same change is saved
+// through another card.
+func TestAppliedIsMatchedByTheCard(t *testing.T) {
+	c := tonecards.New(newHost(&memSets{}))
+	ask, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Commit(t.Context(), ask, "ix_tone_proposal_allowed"); err != nil {
+		t.Fatal(err)
+	}
+	if rev, ok := c.Applied(t.Context(), "ix_tone_proposal_allowed"); !ok || rev != 1 {
+		t.Fatalf("the allowed card: %d, %v", rev, ok)
+	}
+	if _, ok := c.Applied(t.Context(), "ix_tone_proposal_declined"); ok {
+		t.Fatal("a card that saved nothing reads as applied")
 	}
 }
 
@@ -421,7 +574,7 @@ func TestRequest(t *testing.T) {
 	if len(h.asks) != 1 || h.asks[0].By() != "persona.example" || c.Revision(t.Context()) != 0 {
 		t.Fatalf("the proposal was not asked of the owner alone: %d asks, revision %d", len(h.asks), c.Revision(t.Context()))
 	}
-	if _, err := c.Commit(t.Context(), h.asks[0]); err != nil {
+	if _, err := c.Commit(t.Context(), h.asks[0], ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := call(assistantwire.MethodStylePropose, `{"base":0,"bogus":1}`); code(err) != "invalid_params" {
@@ -468,9 +621,52 @@ func TestServeResolve(t *testing.T) {
 	if res.Setting != assistantwire.ToneSettingFamiliar || res.Card == nil || res.Card.Name != "my tone – casual" || res.Block == "" {
 		t.Fatalf("resolution = %+v, want the casual card in the familiar setting", res)
 	}
+	// What an extension that knows the chat is internal and counts the owner's days sends, over the route and over
+	// style.resolve: an explicit internal reach with 3 days is familiar; the same chat with its reach unknown is formal.
+	for q, want := range map[string]assistantwire.ToneSetting{
+		"surface=channel_reply&audience=contact&chat=direct&owner_days=3&reach=internal": assistantwire.ToneSettingFamiliar,
+		"surface=channel_reply&audience=contact&chat=direct&owner_days=30":               assistantwire.ToneSettingPublicProfessional,
+	} {
+		var got assistantwire.ToneResolution
+		if w := get(q); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Setting != want {
+			t.Fatalf("GET ?%s = %d %s, want setting %s", q, w.Code, w.Body, want)
+		}
+	}
+	out, _, err := c.Request(t.Context(), assistantwire.MethodStyleResolve,
+		json.RawMessage(`{"surface":"channel_reply","audience":"contact","signals":{"chat":"direct","owner_days":3,"reach":"internal"}}`))
+	if got, _ := out.(assistantwire.ToneResolution); err != nil || got.Setting != assistantwire.ToneSettingFamiliar || got.Card == nil || got.Card.Name != "my tone – casual" {
+		t.Fatalf("style.resolve with an internal reach and 3 days = %+v, %v; want the casual card", out, err)
+	}
 	for _, q := range []string{"surface=inbox_draft&bogus=1", "surface=inbox_draft&members=-1", "audience=group", "surface=voice&surface=push"} {
 		if w := get(q); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), assistantwire.CodeToneInvalid) {
 			t.Fatalf("GET ?%s = %d %s, want 400 tone_invalid", q, w.Code, w.Body)
 		}
+	}
+}
+
+// After the owner declines an extension's proposal, its next one is refused with tone_busy for a while; other
+// extensions and the owner's own device are not held back.
+func TestADeclineHoldsTheExtensionBack(t *testing.T) {
+	h := newHost(&memSets{})
+	c := tonecards.New(h)
+	propose := func(by string) error {
+		ctx := assistantwire.WithToneCaller(context.Background(), by)
+		_, _, err := c.Request(ctx, assistantwire.MethodStylePropose, json.RawMessage(`{"base":0,"cards":[{"name":"Briefly","rules":"Short.","source":"hand_written"}]}`))
+		return err
+	}
+	c.Declined("persona.example")
+	if err := propose("persona.example"); code(err) != assistantwire.CodeToneBusy {
+		t.Fatalf("right after a decline: %v, want tone_busy", err)
+	}
+	if err := propose("other.example"); err != nil {
+		t.Fatalf("another extension was held back: %v", err)
+	}
+	c.Declined("")
+	if err := propose(""); err != nil {
+		t.Fatalf("the owner's own device was held back: %v", err)
+	}
+	h.advance(2 * time.Hour)
+	if err := propose("persona.example"); err != nil {
+		t.Fatalf("two hours after a decline: %v", err)
 	}
 }

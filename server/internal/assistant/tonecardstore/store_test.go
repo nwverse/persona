@@ -2,8 +2,10 @@ package tonecardstore_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -68,14 +70,14 @@ func TestSaveAppendsRevisionsAndReadsThemBack(t *testing.T) {
 		t.Fatalf("At(0) = %+v, %v; want the empty set", zero, err)
 	}
 	base := head(t, s)
-	first, err := s.Save(ctx, base, sampleSet("Mine"), "", "first")
+	first, err := s.Save(ctx, base, sampleSet("Mine"), "", "first", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Revision != base+1 {
 		t.Fatalf("first save revision = %d, want %d", first.Revision, base+1)
 	}
-	second, err := s.Save(ctx, base+1, sampleSet("Mine, shorter"), "persona.example", "second")
+	second, err := s.Save(ctx, base+1, sampleSet("Mine, shorter"), "persona.example", "second", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,20 +107,54 @@ func TestSaveAppendsRevisionsAndReadsThemBack(t *testing.T) {
 	}
 }
 
+// A save names the owner's card it comes from: SavedBy finds its revision, the same card cannot save a second one, and
+// CardVersion is a card's highest version over every revision, after it was retired too.
+func TestSavedByAndCardVersion(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 16)
+	approval := assistantwire.ToneApprovalID("ix_tone_proposal_store_" + suffix)
+	id := assistantwire.ToneCardID("tc_" + fmt.Sprintf("%016x", time.Now().UnixNano()))
+	if rev, err := s.SavedBy(ctx, approval); err != nil || rev != 0 {
+		t.Fatalf("SavedBy before the save = %d, %v; want 0", rev, err)
+	}
+	if v, err := s.CardVersion(ctx, id); err != nil || v != 0 {
+		t.Fatalf("CardVersion of a card never saved = %d, %v; want 0", v, err)
+	}
+	set := sampleSet("Versioned")
+	set.Cards[0].ID, set.Cards[0].Version, set.Bindings = id, 3, nil
+	saved, err := s.Save(ctx, head(t, s), set, "persona.example", "", approval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev, err := s.SavedBy(ctx, approval); err != nil || rev != saved.Revision {
+		t.Fatalf("SavedBy = %d, %v; want %d", rev, err, saved.Revision)
+	}
+	if _, err := s.Save(ctx, saved.Revision, sampleSet("Again"), "", "", approval); !errors.Is(err, tonecardstore.ErrStale) {
+		t.Fatalf("a second save from one card: %v, want ErrStale", err)
+	}
+	if _, err := s.Save(ctx, saved.Revision, sampleSet("Without it"), "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.CardVersion(ctx, id); err != nil || v != 3 {
+		t.Fatalf("CardVersion after its card was retired = %d, %v; want 3", v, err)
+	}
+}
+
 // A save whose base is not the current revision is stale, whether behind it or ahead of it, and saves nothing.
 func TestSaveRefusesAStaleBase(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
 	base := head(t, s)
-	if _, err := s.Save(ctx, base, sampleSet("A"), "", ""); err != nil {
+	if _, err := s.Save(ctx, base, sampleSet("A"), "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, stale := range []assistantwire.ToneRevision{base, base + 2, base + 7} {
-		if _, err := s.Save(ctx, stale, sampleSet("B"), "", ""); !errors.Is(err, tonecardstore.ErrStale) {
+		if _, err := s.Save(ctx, stale, sampleSet("B"), "", "", ""); !errors.Is(err, tonecardstore.ErrStale) {
 			t.Fatalf("Save on base %d (head %d) error = %v, want ErrStale", stale, base+1, err)
 		}
 	}
-	if _, err := s.Save(ctx, -1, sampleSet("B"), "", ""); err == nil || errors.Is(err, tonecardstore.ErrStale) {
+	if _, err := s.Save(ctx, -1, sampleSet("B"), "", "", ""); err == nil || errors.Is(err, tonecardstore.ErrStale) {
 		t.Fatalf("Save on base -1 error = %v, want an out-of-range error", err)
 	}
 	cur, err := s.Current(ctx)
@@ -146,7 +182,7 @@ func TestConcurrentSavesOnOneBaseOneWins(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := s.Save(ctx, base, sampleSet("racer"), "", string(rune('a'+i)))
+			_, err := s.Save(ctx, base, sampleSet("racer"), "", string(rune('a'+i)), "")
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -169,7 +205,7 @@ func TestConcurrentSavesOnOneBaseOneWins(t *testing.T) {
 func TestRevisionsAreAppendOnly(t *testing.T) {
 	s, database := open(t)
 	ctx := t.Context()
-	if _, err := s.Save(ctx, head(t, s), sampleSet("A"), "", ""); err != nil {
+	if _, err := s.Save(ctx, head(t, s), sampleSet("A"), "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{

@@ -17,8 +17,9 @@ import (
 )
 
 // Ask is one planned change: what the owner's confirmation card shows (Summary) and what Commit saves. Plan makes it;
-// the zero Ask is no change, and Commit refuses it. It survives a restart as JSON (MarshalJSON), so a card the owner
-// answers after one still commits what it showed.
+// the zero Ask is no change, and Commit refuses it. It survives a restart as JSON (MarshalJSON): the set it saves and
+// the revision it was planned on, so a card the owner answers after one still commits what it showed. The base set
+// itself, which Summary and Outward compare with, is not kept: they are read when the card is made.
 type Ask struct {
 	base         assistantwire.ToneSet
 	next         assistantwire.ToneSet
@@ -43,9 +44,9 @@ func (a Ask) Reason() string { return a.reason }
 // Conversation is the one conversation the owner asked about, "" when the change is not about one.
 func (a Ask) Conversation() assistantwire.ToneConversation { return a.conversation }
 
-// askRecord is an Ask as JSON.
+// askRecord is an Ask as JSON: the base revision and the set it saves, not the base set.
 type askRecord struct {
-	Base         assistantwire.ToneSet          `json:"base"`
+	Base         assistantwire.ToneRevision     `json:"base_revision"`
 	Next         assistantwire.ToneSet          `json:"next"`
 	By           string                         `json:"by,omitempty"`
 	Reason       string                         `json:"reason,omitempty"`
@@ -54,7 +55,7 @@ type askRecord struct {
 }
 
 func (a Ask) MarshalJSON() ([]byte, error) {
-	return json.Marshal(askRecord{Base: a.base, Next: a.next, By: a.by, Reason: a.reason, Conversation: a.conversation, Rollback: a.rollback})
+	return json.Marshal(askRecord{Base: a.base.Revision, Next: a.next, By: a.by, Reason: a.reason, Conversation: a.conversation, Rollback: a.rollback})
 }
 
 func (a *Ask) UnmarshalJSON(b []byte) error {
@@ -62,7 +63,7 @@ func (a *Ask) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
-	*a = Ask{base: r.Base, next: r.Next, by: r.By, reason: r.Reason, conversation: r.Conversation, rollback: r.Rollback}
+	*a = Ask{base: assistantwire.ToneSet{Revision: r.Base}, next: r.Next, by: r.By, reason: r.Reason, conversation: r.Conversation, rollback: r.Rollback}
 	return nil
 }
 
@@ -70,7 +71,8 @@ func (a *Ask) UnmarshalJSON(b []byte) error {
 // the change the owner is asked to allow: new cards get an id and version 1, a changed card its next version, an
 // unchanged one keeps its version; the first save that starts with no bindings and brings none gets the default
 // bindings; a rollback makes a new revision equal to the earlier one. Errors are coded tone_conflict (a stale base or
-// two bindings that could meet) or tone_invalid.
+// two bindings that could meet), tone_invalid, or tone_too_large when the owner's card could not show the whole change
+// (Summary longer than ToneSummaryMost in any language): nothing is ever cut from what the owner allows.
 func (c *Component) Plan(ctx context.Context, by string, p assistantwire.ToneProposal) (Ask, error) {
 	store := c.host.Store()
 	if store == nil {
@@ -107,6 +109,9 @@ func (c *Component) Plan(ctx context.Context, by string, p assistantwire.TonePro
 	}
 	if sameSet(cur, ask.next) {
 		return Ask{}, toneInvalid("the proposal changes nothing")
+	}
+	if err := ask.showable(); err != nil {
+		return Ask{}, err
 	}
 	return ask, nil
 }
@@ -197,15 +202,15 @@ func (c *Component) rollback(ctx context.Context, store Sets, cur assistantwire.
 	}
 	next := assistantwire.ToneSet{Cards: slices.Clone(old.Cards), Bindings: slices.Clone(old.Bindings)}
 	for i, card := range next.Cards {
-		last, err := lastVersion(ctx, store, cur, p.RollbackTo, card.ID)
+		if k := cardIndex(cur.Cards, card.ID); k >= 0 && sameContent(cur.Cards[k], card) {
+			next.Cards[i].Version = cur.Cards[k].Version
+			continue
+		}
+		last, err := store.CardVersion(ctx, card.ID) // its last version, also when it was retired since
 		if err != nil {
 			return assistantwire.ToneSet{}, err
 		}
-		if k := cardIndex(cur.Cards, card.ID); k >= 0 && sameContent(cur.Cards[k], card) {
-			next.Cards[i].Version = cur.Cards[k].Version
-		} else {
-			next.Cards[i].Version = max(last, card.Version) + 1
-		}
+		next.Cards[i].Version = max(last, card.Version) + 1
 	}
 	if next.Bindings == nil {
 		next.Bindings = []assistantwire.ToneBinding{}
@@ -213,44 +218,16 @@ func (c *Component) rollback(ctx context.Context, store Sets, cur assistantwire.
 	return next, nil
 }
 
-// lastVersion is the last version card id had in a revision after from: its current one, or for a card retired
-// since, the one it had in the last revision that held it (versions only grow, so the latest is the highest).
-func lastVersion(ctx context.Context, store Sets, cur assistantwire.ToneSet, from assistantwire.ToneRevision, id assistantwire.ToneCardID) (assistantwire.ToneCardVersion, error) {
-	if k := cardIndex(cur.Cards, id); k >= 0 {
-		return cur.Cards[k].Version, nil
-	}
-	for rev := cur.Revision - 1; rev > from; rev-- {
-		set, err := store.At(ctx, rev)
-		if err != nil {
-			return 0, err
-		}
-		if k := cardIndex(set.Cards, id); k >= 0 {
-			return set.Cards[k].Version, nil
-		}
-	}
-	return 0, nil
-}
-
 // freshIDs refuses a new card under an id the proposer chose that an earlier revision used: its versions would go back.
 func (c *Component) freshIDs(ctx context.Context, store Sets, cur assistantwire.ToneSet, drafts []assistantwire.ToneCardDraft) error {
-	var chosen []assistantwire.ToneCardID
 	for _, d := range drafts {
-		if d.ID != "" && cardIndex(cur.Cards, d.ID) < 0 {
-			chosen = append(chosen, d.ID)
+		if d.ID == "" || cardIndex(cur.Cards, d.ID) >= 0 {
+			continue
 		}
-	}
-	if len(chosen) == 0 {
-		return nil
-	}
-	for rev := cur.Revision - 1; rev > 0; rev-- {
-		set, err := store.At(ctx, rev)
-		if err != nil {
+		if last, err := store.CardVersion(ctx, d.ID); err != nil {
 			return err
-		}
-		for _, id := range chosen {
-			if cardIndex(set.Cards, id) >= 0 {
-				return toneInvalid("card " + string(id) + " was retired; a new card needs a new id")
-			}
+		} else if last > 0 {
+			return toneInvalid("card " + string(d.ID) + " was retired; a new card needs a new id")
 		}
 	}
 	return nil
@@ -262,9 +239,11 @@ func cardIDValid(id assistantwire.ToneCardID) bool {
 	return ok && len(s) == 16 && !strings.ContainsFunc(s, func(r rune) bool { return (r < '0' || r > '9') && (r < 'a' || r > 'f') })
 }
 
-// Commit saves ask as the next revision when its base is still the current one (else tone_conflict), refreshes the
-// cached set so the next resolution speaks with it, and tells the Host.
-func (c *Component) Commit(ctx context.Context, ask Ask) (assistantwire.ToneSet, error) {
+// Commit saves ask as the next revision when its base is still the current one (else tone_conflict), recording
+// approval, the owner's confirmation card that allowed it, refreshes the cached set so the next resolution speaks with
+// it, and tells the Host. A card that already saved its change (a late Allow, a finish that failed) gets that revision
+// again, once.
+func (c *Component) Commit(ctx context.Context, ask Ask, approval assistantwire.ToneApprovalID) (assistantwire.ToneSet, error) {
 	store := c.host.Store()
 	if store == nil {
 		return assistantwire.ToneSet{}, errUnavailable()
@@ -277,10 +256,10 @@ func (c *Component) Commit(ctx context.Context, ask Ask) (assistantwire.ToneSet,
 	}
 	next := ask.next
 	next.At = c.host.Now()
-	saved, err := store.Save(ctx, ask.base.Revision, next, ask.by, ask.reason)
+	saved, err := store.Save(ctx, ask.base.Revision, next, ask.by, ask.reason, approval)
 	if errors.Is(err, tonecardstore.ErrStale) {
-		if done, ok := c.applied(ctx, ask); ok { // saved before, its card not finished: it stays saved, once
-			return done, nil
+		if rev, ok := c.Applied(ctx, approval); ok { // saved before, its card not finished: it stays saved, once
+			return store.At(ctx, rev)
 		}
 		return assistantwire.ToneSet{}, toneConflict("the tone cards changed since this change was prepared")
 	}
@@ -294,21 +273,15 @@ func (c *Component) Commit(ctx context.Context, ask Ask) (assistantwire.ToneSet,
 	return saved, nil
 }
 
-// Applied says whether ask's change is saved: the revision after its base holds exactly its cards and bindings. A change
-// saved whose confirmation card was not finished (a late Allow, a failed write) reads as applied, never as failed.
-func (c *Component) Applied(ctx context.Context, ask Ask) bool {
-	_, ok := c.applied(ctx, ask)
-	return ok
-}
-
-// applied is the revision ask's change made, when it is saved (Applied).
-func (c *Component) applied(ctx context.Context, ask Ask) (assistantwire.ToneSet, bool) {
+// Applied is the revision the owner's confirmation card approval saved, false when it saved none: matched by the card,
+// never by content, so a declined proposal never reads as applied because the same change was saved another way.
+func (c *Component) Applied(ctx context.Context, approval assistantwire.ToneApprovalID) (assistantwire.ToneRevision, bool) {
 	store := c.host.Store()
-	if store == nil || ask.next.Revision == 0 {
-		return assistantwire.ToneSet{}, false
+	if store == nil || approval == "" {
+		return 0, false
 	}
-	got, err := store.At(ctx, ask.next.Revision)
-	return got, err == nil && got.Revision == ask.next.Revision && sameSet(got, ask.next)
+	rev, err := store.SavedBy(ctx, approval)
+	return rev, err == nil && rev > 0
 }
 
 // checked is tonecardadapt.Check with its failure coded for the caller.

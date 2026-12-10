@@ -493,8 +493,8 @@ func TestMentionChannelMainTurnCarriesOriginContextAndPublicCaution(t *testing.T
 	}
 }
 
-// mentionTones is a tone cards Host and store over one set, the owner's card and an outward one for large_group: only
-// what resolving a place reads.
+// mentionTones is a tone cards Host and store over one set, the owner's card and an outward one for
+// public_professional: only what resolving a place reads.
 type mentionTones struct {
 	tonecards.Host
 	tonecards.Sets
@@ -510,11 +510,12 @@ func (h mentionTones) Current(context.Context) (assistantwire.ToneSet, error) {
 		{ID: "tc_00000000000000c1", Version: 1, Name: "mine", Rules: "OWNER-TONE", Source: assistantwire.ToneCardSourceHandWritten},
 		{ID: "tc_00000000000000c2", Version: 1, Name: "formal", Rules: "OUTWARD-TONE", Source: assistantwire.ToneCardSourceHandWritten}},
 		Bindings: []assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000c1"},
-			{Setting: assistantwire.ToneSettingLargeGroup, Card: "tc_00000000000000c2"}}}, nil
+			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000c2"}}}, nil
 }
 
-// A public mention's turn carries the outward tone card for its chat (a direct chat with no history is large_group)
-// after the public caution; the owner's private message into main never carries one.
+// A public mention's turn carries the outward tone card for its chat (nothing says it stays inside the organisation:
+// public_professional) after the public caution, and says the main chat's own card is not for this reply; the owner's
+// private message into main never carries either.
 func TestMentionChannelTurnCarriesItsToneCard(t *testing.T) {
 	for _, kind := range []channel.Kind{channel.KindMention, channel.KindIM} {
 		s, f, _ := channelServiceForKind(t, kind)
@@ -531,7 +532,9 @@ func TestMentionChannelTurnCarriesItsToneCard(t *testing.T) {
 		f.mu.Lock()
 		text, _ := f.sentOnce[len(f.sentOnce)-1]["text"].(string)
 		f.mu.Unlock()
-		if _, after, _ := strings.Cut(text, "</persona-context>"); strings.Contains(text, "OWNER-TONE") || strings.Contains(after, "OUTWARD-TONE") != (kind == channel.KindMention) {
+		caution, after, _ := strings.Cut(text, "</persona-context>")
+		notHere := strings.Contains(caution, "不适用于这条回复") || strings.Contains(caution, "does not apply to this reply")
+		if strings.Contains(text, "OWNER-TONE") || strings.Contains(after, "OUTWARD-TONE") != (kind == channel.KindMention) || notHere != (kind == channel.KindMention) {
 			t.Errorf("%s turn:\n%s", kind, text)
 		}
 	}

@@ -13,9 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The tone-card calls (extension_style.go): style.resolve and style.current only with style.read (the legacy full-hub
-// grant covers it), style.propose and style.proposal only with style.write granted by name, forwarded to the manager as
-// they came with the caller's id out of band.
+// The tone-card calls (extension_style.go): style.resolve only with style.read (the legacy full-hub grant covers it),
+// style.current only with style.read granted by name (it reads every card and binding), style.propose and
+// style.proposal only with style.write granted by name, forwarded to the manager as they came with the caller's id out
+// of band.
 func TestExtensionStyleCallsNeedTheirGrant(t *testing.T) {
 	h := newTestManager(t)
 	reader := kbExtensionSpec(t, h, "example-style-reader", extension.Permissions{Hub: []string{extension.ScopeStyleRead}})
@@ -45,6 +46,7 @@ func TestExtensionStyleCallsNeedTheirGrant(t *testing.T) {
 		}
 	}
 	denied("full-hub", full.Handle, writes, extension.ScopeStyleWrite)
+	denied("full-hub", full.Handle, []string{assistantwire.MethodStyleCurrent}, extension.ScopeStyleRead)
 	denied("entries", entries.Handle, reads, extension.ScopeStyleRead)
 	denied("entries", entries.Handle, writes, extension.ScopeStyleWrite)
 	denied("style.read", reader.Handle, writes, extension.ScopeStyleWrite)
@@ -58,10 +60,8 @@ func TestExtensionStyleCallsNeedTheirGrant(t *testing.T) {
 			t.Fatalf("%s: %T %s (%v)", method, out, raw, err)
 		}
 	}
-	for _, method := range reads {
-		if _, err := full.Handle(context.Background(), method, params); err != nil {
-			t.Fatalf("full-hub %s: %v", method, err)
-		}
+	if _, err := full.Handle(context.Background(), assistantwire.MethodStyleResolve, params); err != nil {
+		t.Fatalf("full-hub style.resolve: %v", err)
 	}
 	for _, method := range writes {
 		if _, err := writer.Handle(context.Background(), method, params); err != nil {
@@ -72,7 +72,6 @@ func TestExtensionStyleCallsNeedTheirGrant(t *testing.T) {
 		`example-style-reader style.resolve {"surface":"main_chat"}`,
 		`example-style-reader style.current {"surface":"main_chat"}`,
 		`example-full style.resolve {"surface":"main_chat"}`,
-		`example-full style.current {"surface":"main_chat"}`,
 		`example-style-writer style.propose {"surface":"main_chat"}`,
 		`example-style-writer style.proposal {"surface":"main_chat"}`,
 	}

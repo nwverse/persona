@@ -79,6 +79,25 @@ func TestCheckRefusesBrokenRules(t *testing.T) {
 	badExample[0].Examples = []assistantwire.ToneExample{{Lang: "fr", Text: "Salut"}}
 	noRules := cards()
 	noRules[0].Rules = " "
+	// Text the owner's card would show without a reader seeing all of it: a bidirectional override, a tag character
+	// (invisible ASCII), a zero-width space, a supplementary variation selector.
+	invisible := func(field string, text string) []assistantwire.ToneCard {
+		c := cards()
+		switch field {
+		case "name":
+			c[0].Name = text
+		case "rules":
+			c[0].Rules = text
+		default:
+			c[0].Examples = []assistantwire.ToneExample{{Lang: assistantwire.ToneLangEN, Text: text}}
+		}
+		return c
+	}
+	joined := cards() // the zero-width joiner and an emoji variation selector stay allowed
+	joined[0].Rules, joined[0].Examples = "Sign off with 👨\u200d💻 or ❤\ufe0f.", []assistantwire.ToneExample{{Lang: assistantwire.ToneLangEN, Text: "Done 👍"}}
+	if err := tonecardadapt.Check(assistantwire.ToneSet{Cards: joined}); err != nil {
+		t.Fatalf("an emoji with a joiner and a variation selector: %v", err)
+	}
 	cases := []struct {
 		name     string
 		cards    []assistantwire.ToneCard
@@ -99,6 +118,10 @@ func TestCheckRefusesBrokenRules(t *testing.T) {
 		{"setting for the owner", cards(), []assistantwire.ToneBinding{{Setting: assistantwire.ToneSettingFamiliar,
 			Audience: assistantwire.ToneAudienceOwner}}, "invalid setting"},
 		{"control character", cards(), []assistantwire.ToneBinding{{Conversation: "app:\x00"}}, "invalid conversation"},
+		{"bidirectional override in a name", invisible("name", "Mine \u202eesrever"), nil, "name holds a control or invisible character"},
+		{"tag characters in rules", invisible("rules", "Be brief.\U000E0049\U000E0047"), nil, "rules hold a control or invisible character"},
+		{"zero-width space in an example", invisible("example", "Hi\u200bthere"), nil, "example 0: holds a control or invisible character"},
+		{"supplementary variation selector", invisible("rules", "Brief\U000E0100"), nil, "rules hold a control or invisible character"},
 	}
 	for _, c := range cases {
 		got, msg := code(t, tonecardadapt.Check(assistantwire.ToneSet{Cards: c.cards, Bindings: c.bindings}))
@@ -219,8 +242,8 @@ func TestSettingEdges(t *testing.T) {
 		{"11 members", assistantwire.ToneSignals{Chat: "group", Members: ptr(11), OwnerDays: ptr(30), Reach: internal}, large},
 		{"3 days", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(3), Reach: internal}, familiar},
 		{"2 days", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(2), Reach: internal}, large},
-		{"5 days, unknown reach", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(5)}, familiar},
-		{"4 days, unknown reach", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(4)}, large},
+		{"30 days, unknown reach", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(30)}, public},
+		{"unreadable reach", assistantwire.ToneSignals{Chat: "direct", OwnerDays: ptr(30), Reach: "partner"}, public},
 		{"unknown members", assistantwire.ToneSignals{Chat: "topic", OwnerDays: ptr(30), Reach: internal}, large},
 		{"unknown days", assistantwire.ToneSignals{Chat: "direct", Reach: internal}, large},
 		{"unknown chat", assistantwire.ToneSignals{Members: ptr(2), OwnerDays: ptr(30), Reach: internal}, public},

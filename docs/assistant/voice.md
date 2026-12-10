@@ -807,7 +807,10 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
   which the extension's hub token may read. An ordinary call reads it while its upstream socket connects (`tone.go`, within
   `snapshotWait`; a failed read keeps the call's last good answer) and puts the card's block (`ToneCard`) after the
   measured "agent output is data" sentence and before the owner's notes, which keep the last word; meeting calls take only
-  the name, dictation neither, and read-aloud the name the last read answered (`docs/assistant/tone-cards.md`).
+  the name, dictation neither. While the last read said no card was ever saved (revision 0), a session does not wait for
+  its read: it starts with no card and the name last heard, and the read lands for the next session. Read-aloud names
+  the assistant as the last read heard, reading it itself within `snapshotWait` when nothing was heard yet
+  (`docs/assistant/tone-cards.md`).
 
 ### 4.12 The `channel` package
 

@@ -235,7 +235,9 @@ setting (`familiar`, `large_group`, `public_professional`) and conversation or c
 - The manager sends the resolved card as its own node parameter `style_instructions`, set at the same choke point as
   `supervision_instructions` (above) but never inside it: the node joins the two only when it builds the one
   system-layer text, so the policy's bytes, its busy rule and every supervision relay stay as they were, and a card
-  change alone never refuses a send. With no cards stored the key is never sent.
+  change alone never refuses a send. With no cards stored the key is never sent; once a set was saved, a conversation
+  the manager knows never carries a card gets `""`, which clears one it kept (a demoted direction chat), and one it
+  cannot classify keeps what it had.
 - The background supervisor and its rounds, briefs for Agents, Agent-to-Agent messages, spawned, sub-agent and meeting
   conversations, Agent sessions and guests never get a card; the shared `CLAUDE.md` / `AGENTS.md` is identical with
   and without cards.
@@ -245,7 +247,8 @@ setting (`familiar`, `large_group`, `public_professional`) and conversation or c
 - A scheduled task run into an existing conversation uses that conversation's card; a task's own conversation resolves
   the `briefing` surface ("Scheduled tasks" below).
 - The name the owner gave the assistant replaces the hard-coded "Persona" in the prompts that state the assistant's
-  identity, through the manager's hello; the default name keeps them byte-identical.
+  identity, through the manager's hello, with or without a card (the design asks for the name in every prompt); the
+  default name and look keep them byte-identical ([tone cards](tone-cards.md), "The assistant's name").
 
 ## Per-criterion acceptance progress (#3635)
 

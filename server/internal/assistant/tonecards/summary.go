@@ -4,72 +4,124 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/tonecard/tonecardadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// What the owner's card shows at most: changes listed, and runes of a reason, a card's rules and a reference.
-const (
-	summaryChangesMost = 12
-	summaryReasonMost  = 200
-	summaryRulesMost   = 240
-	summaryRefMost     = 60
-)
-
-// Summary is the owner's confirmation card text in l: who asks and why, the one conversation it is about, a rollback,
-// then the cards added, changed and removed and the bindings changed, in plain words.
+// Summary is the owner's confirmation card text in l, the whole change with nothing cut or folded: who asks and why,
+// the one conversation it is about, a rollback, then each card added or changed with everything it says (its rules,
+// every example with its language, its voice), each card removed, and every binding added, pointed at another card or
+// removed, in plain words. A card's text is shown as it is saved, its line breaks kept and indented under its card;
+// the adapter refuses text a reader could not see (tonecardadapt.Check). Plan refuses a change whose Summary would be
+// longer than ToneSummaryMost in any language (showable), so what the owner allows is always all on the card.
 func (a Ask) Summary(l i18n.Lang) string {
 	var lines []string
 	if a.by != "" {
-		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_extension", i18n.Args{"extension": clip(a.by, summaryRefMost)}))
+		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_extension", i18n.Args{"extension": a.by}))
 	} else {
 		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_owner"))
 	}
 	if r := oneLine(a.reason); r != "" {
-		lines = append(lines, i18n.T(l, "assistant-tone.reason", i18n.Args{"reason": clip(r, summaryReasonMost)}))
+		lines = append(lines, i18n.T(l, "assistant-tone.reason", i18n.Args{"reason": r}))
 	}
 	if a.conversation != "" {
-		lines = append(lines, i18n.T(l, "assistant-tone.conversation", i18n.Args{"conversation": clip(string(a.conversation), summaryRefMost)}))
+		lines = append(lines, i18n.T(l, "assistant-tone.conversation", i18n.Args{"conversation": string(a.conversation)}))
 	}
 	if a.rollback != 0 {
 		lines = append(lines, i18n.T(l, "assistant-tone.rollback", i18n.Args{"revision": int64(a.rollback)}))
 	}
-	changes := append(a.cardChanges(l), a.bindingChanges(l)...)
-	if len(changes) > summaryChangesMost {
-		more := len(changes) - summaryChangesMost + 1
-		changes = append(changes[:summaryChangesMost-1], i18n.T(l, "assistant-tone.more", i18n.Args{"count": more}))
+	lines = append(lines, a.cardChanges(l)...)
+	if bindings := a.bindingChanges(l); len(bindings) > 0 {
+		lines = append(append(lines, ""), bindings...)
 	}
-	return strings.Join(append(lines, changes...), "\n")
+	return strings.Join(lines, "\n")
 }
 
-// cardChanges are the cards the change adds, changes and removes, each added or changed one with what it says.
+// showable is nil when the owner's card shows the whole change in every language, else the tone_too_large refusal.
+func (a Ask) showable() error {
+	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		if n := utf8.RuneCountInString(a.Summary(l)); n > assistantwire.ToneSummaryMost {
+			return &rpc.Error{Code: assistantwire.CodeToneTooLarge, Message: "the owner's confirmation card would need " +
+				itoa(n) + " characters to show the whole change, more than " + itoa(assistantwire.ToneSummaryMost) +
+				": propose it in smaller parts"}
+		}
+	}
+	return nil
+}
+
+// cardChanges are the cards the change adds, changes and removes: each added or changed one with everything it says,
+// set off by an empty line.
 func (a Ask) cardChanges(l i18n.Lang) []string {
 	var out []string
 	for _, card := range a.next.Cards {
 		k := cardIndex(a.base.Cards, card.ID)
-		name := clip(oneLine(card.Name), summaryRefMost)
 		switch {
 		case k < 0:
-			out = append(out, i18n.T(l, "assistant-tone.card_added", i18n.Args{"name": name, "version": int64(card.Version)}))
+			out = append(out, "", i18n.T(l, "assistant-tone.card_added", i18n.Args{"name": card.Name, "version": int64(card.Version)}))
 		case a.base.Cards[k].Version != card.Version:
-			out = append(out, i18n.T(l, "assistant-tone.card_changed", i18n.Args{"name": name,
+			out = append(out, "", i18n.T(l, "assistant-tone.card_changed", i18n.Args{"name": card.Name,
 				"from": int64(a.base.Cards[k].Version), "to": int64(card.Version)}))
 		default:
 			continue
 		}
-		out = append(out, "  "+i18n.T(l, "assistant-tone.card_rules", i18n.Args{"rules": clip(oneLine(card.Rules), summaryRulesMost)}))
+		out = append(out, "  "+i18n.T(l, "assistant-tone.card_rules"))
+		out = append(out, indented(card.Rules, "    ", "    ")...)
+		if len(card.Examples) == 0 {
+			out = append(out, "  "+i18n.T(l, "assistant-tone.card_examples_none"))
+		} else {
+			out = append(out, "  "+i18n.T(l, "assistant-tone.card_examples", i18n.Args{"count": len(card.Examples)}))
+		}
+		for i, e := range card.Examples {
+			lead := "    " + itoa(i+1) + ". " + langWord(l, e.Lang) + " "
+			out = append(out, indented(e.Text, lead, strings.Repeat(" ", utf8.RuneCountInString(lead)))...)
+		}
+		if card.Voice != "" {
+			out = append(out, "  "+i18n.T(l, "assistant-tone.card_voice", i18n.Args{"voice": string(card.Voice)}))
+		} else {
+			out = append(out, "  "+i18n.T(l, "assistant-tone.card_voice_default"))
+		}
 	}
 	for _, card := range a.base.Cards {
 		if cardIndex(a.next.Cards, card.ID) < 0 {
-			out = append(out, i18n.T(l, "assistant-tone.card_retired", i18n.Args{"name": clip(oneLine(card.Name), summaryRefMost)}))
+			out = append(out, "", i18n.T(l, "assistant-tone.card_retired", i18n.Args{"name": card.Name}))
 		}
 	}
 	return out
 }
 
-// bindingChanges are the bindings the change adds, points at another card and removes, by the place each names.
+// indented is text's lines, the first after first and every other after rest, its line breaks (\r\n and \r too) kept
+// as lines; an empty line stays empty.
+func indented(text, first, rest string) []string {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	var out []string
+	for i, line := range strings.Split(text, "\n") {
+		prefix := rest
+		if i == 0 {
+			prefix = first
+		}
+		out = append(out, strings.TrimRight(prefix+line, " "))
+	}
+	return out
+}
+
+// langWord is the language an example is written in, as the owner reads it in l.
+func langWord(l i18n.Lang, lang assistantwire.ToneLang) string {
+	switch lang {
+	case assistantwire.ToneLangEN:
+		return i18n.T(l, "assistant-tone.lang_en")
+	case assistantwire.ToneLangZHHans:
+		return i18n.T(l, "assistant-tone.lang_zh_hans")
+	case assistantwire.ToneLangJA:
+		return i18n.T(l, "assistant-tone.lang_ja")
+	}
+	return string(lang)
+}
+
+// bindingChanges are every binding the change adds, points at another card and removes, by the place each names.
 func (a Ask) bindingChanges(l i18n.Lang) []string {
 	var out []string
 	for _, b := range a.next.Bindings {
@@ -100,7 +152,7 @@ func (a Ask) bindingChanges(l i18n.Lang) []string {
 func (a Ask) cardName(id assistantwire.ToneCardID) string {
 	for _, cards := range [][]assistantwire.ToneCard{a.next.Cards, a.base.Cards} {
 		if k := cardIndex(cards, id); k >= 0 {
-			return clip(oneLine(cards[k].Name), summaryRefMost)
+			return cards[k].Name
 		}
 	}
 	return string(id)
@@ -150,13 +202,13 @@ func placeWords(l i18n.Lang, b assistantwire.ToneBinding) string {
 		parts = append(parts, i18n.T(l, "assistant-tone.setting_public_professional"))
 	}
 	if b.Channel != "" {
-		parts = append(parts, i18n.T(l, "assistant-tone.place_channel", i18n.Args{"channel": clip(string(b.Channel), summaryRefMost)}))
+		parts = append(parts, i18n.T(l, "assistant-tone.place_channel", i18n.Args{"channel": string(b.Channel)}))
 	}
 	if b.Conversation != "" {
-		parts = append(parts, i18n.T(l, "assistant-tone.place_conversation", i18n.Args{"conversation": clip(string(b.Conversation), summaryRefMost)}))
+		parts = append(parts, i18n.T(l, "assistant-tone.place_conversation", i18n.Args{"conversation": string(b.Conversation)}))
 	}
 	if b.Contact != "" {
-		parts = append(parts, i18n.T(l, "assistant-tone.place_contact", i18n.Args{"contact": clip(string(b.Contact), summaryRefMost)}))
+		parts = append(parts, i18n.T(l, "assistant-tone.place_contact", i18n.Args{"contact": string(b.Contact)}))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -200,13 +252,4 @@ func oneLine(s string) string {
 		return r
 	}, s)
 	return strings.Join(strings.Fields(s), " ")
-}
-
-// clip is s cut to at most n runes, an ellipsis marking the cut.
-func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n-1]) + "…"
 }
