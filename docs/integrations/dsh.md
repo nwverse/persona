@@ -45,7 +45,7 @@ Install on the computer running `dsh web`, which must appear in the hub's machin
           interactions: auto
   ```
 
-The plugin works only in the web profile (requires `sessionController`); without a listening node it keeps retrying (once per second while the socket file exists, at most every 30 seconds otherwise), without affecting DSH.
+The plugin works only in the web profile (requires `sessionController`); without a listening node it keeps retrying (once per second while the socket file exists, at most every 30 seconds otherwise), without affecting DSH. It logs `persona: cannot reach the node at <path> (<error>); retrying` once for each kind of failure, and again after it has reconnected and lost the node.
 The persistent node's `runtime.sock` is independent of its hub connection: the plugin stays connected during hub reconnection, and questions go directly to the Web GUI while the hub is absent.
 
 For a second DSH on the same computer (another profile or `DSH_HOME`), configure distinct `runtime`, `name`, and `launcher`: node rejects two processes with the same runtime id

@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createRuntime, interactionId, light, PAGE_TEXT, Peer, RpcError } from '../index.js'
 import { startFakeNode, until } from '../testing/fake-node.js'
 import { createEchoRuntime } from '../examples/echo-runtime.mjs'
@@ -2290,4 +2292,25 @@ test('hostPids, caps.verify_session, and caps.resolve_call flow across hello, up
   n.peer.close(new Error('drop for reconnect'))
   await until('reconnected with updated host_pids in hello', () => n.hellos > prevHellos)
   assert.deepEqual(n.hello.host_pids, [4300])
+})
+
+test('a runtime that cannot reach the node says so once per kind of failure, and again after it reconnects (#28600)', async (t) => {
+  const dir = await mkdtemp('/tmp/rt-dial-') // unix socket paths are short on macOS
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'missing.sock')
+  const lines = []
+  const rt = createRuntime(minimal(), { runtime: 'toy', name: 'Toy', socketPath: path, retryMs: 5, log: (line) => lines.push(line) })
+  t.after(() => rt.stop())
+  rt.start()
+  await until('the first failure', () => lines.length > 0)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const dial = lines.filter((line) => line.startsWith('persona: cannot reach the node'))
+  assert.equal(dial.length, 1, lines.join('\n'))
+  assert.match(dial[0], /missing\.sock \(ENOENT\); retrying$/)
+
+  const n = await startFakeNode(t, { path })
+  await n.ready
+  n.close()
+  for (const p of n.peers) p.close(new Error('node stopped'))
+  await until('the failure after a reconnect', () => lines.filter((line) => line.startsWith('persona: cannot reach the node')).length === 2)
 })
