@@ -26,9 +26,15 @@ func TestCapabilityCatalogRelayAndRosterAreManagerScoped(t *testing.T) {
 	const primary, other = assistantwire.AssistantID, "m-other"
 	const path = assistantwire.CapabilitiesCatalogPath
 	var primaryReads atomic.Int32
+	extensions := fakeExtOf(h)
 	connect := func(id string, supports bool) *rawBus {
 		t.Helper()
-		peer := dialRawBusWith(t, srv, busToken(t, h, id, id), func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		peer := dialRawBusWith(t, srv, busToken(t, h, id, id), func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if id == primary {
+				if out, handled, err := extensions.Request(ctx, method, params); handled {
+					return out, err
+				}
+			}
 			if method == assistantwire.MethodTools {
 				return json.RawMessage(`{"tools":[]}`), nil
 			}
@@ -150,7 +156,7 @@ func TestCapabilityCatalogRelayAndRosterAreManagerScoped(t *testing.T) {
 	if reads := primaryReads.Load(); reads != 0 {
 		t.Fatalf("targeted requests were relayed to the default manager %d times", reads)
 	}
-	scoped := extTokensOf(t, h).issue("example", "Example", []string{extwire.ScopeAssistantAsk})
+	scoped := extensions.issue("example", "Example", []string{extwire.ScopeAssistantAsk})
 	if got := get(scoped, path, http.StatusOK); strings.TrimSpace(string(got)) != `{"guest_conversations":true}` {
 		t.Fatalf("scoped caller saw more than the guest probe: %s", got)
 	}

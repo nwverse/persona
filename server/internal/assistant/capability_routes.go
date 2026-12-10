@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func (s *Service) capabilityRoutes() {
+func (s *Service) capabilityCatalogRoutes() {
 	s.handle(assistantwire.CapabilitiesCatalogRoute, s.readCapabilities)
 	s.handle(assistantwire.CapabilitiesDetailRoute, s.readCapabilities)
 }

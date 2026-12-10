@@ -595,13 +595,9 @@ func TestCapabilityCatalogHTTPAndLegacyProjection(t *testing.T) {
 func TestIntegrationProjectionCapabilityInHello(t *testing.T) {
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"})
 	params := b.client.HelloParams().(map[string]any)
-	for _, capability := range []string{assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1} {
+	for _, capability := range []string{assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityNavigationTabs} {
 		if !slices.Contains(params["capabilities"].([]string), capability) {
 			t.Fatalf("manager.hello does not advertise %s", capability)
 		}
-	}
-	// and that it keeps the pages pinned to a phone's tab bar (#24479), so the hub lists navigation_tabs
-	if !slices.Contains(params["capabilities"].([]string), assistantwire.CapabilityNavigationTabs) {
-		t.Fatal("manager.hello does not advertise navigation_tabs")
 	}
 }

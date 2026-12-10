@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -98,6 +97,17 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 			t.Errorf("%s/%s resolved to %+v", alias.kind, alias.id, item.Ref)
 		}
 	}
+	noMac := input
+	noMac.connectors.values = slices.DeleteFunc(slices.Clone(input.connectors.values), func(c assistantwire.IntegrationConnectorRead) bool {
+		return c.ID == "imessage"
+	})
+	waiting := NewCapabilities("m-example", noMac, modules, nil, i18n.En)
+	if setup := capabilityDetail(t, waiting, "extension", "imessage"); setup.Item.ModuleLifecycle == nil || len(setup.Sections) == 0 {
+		t.Fatalf("Messages has no setup entry before the Mac is selected: %+v", setup)
+	}
+	if _, ok := waiting.Root(Resource("connector", "imessage")); ok {
+		t.Fatal("Messages exposes a connector before a Mac has been selected")
+	}
 	bot := capabilityDetail(t, c, "service", "feishu-bot")
 	if !slices.ContainsFunc(bot.Sections, func(s assistantwire.CapabilitySection) bool {
 		return s.Kind == assistantwire.CapabilitySectionKindConnection && s.Ref == bot.Item.Ref &&
@@ -188,6 +198,13 @@ func TestCapabilityCatalogDormantAndUncompiled(t *testing.T) {
 			Provider: assistantwire.IntegrationModuleProvider{Module: "imessage", Official: true, Loaded: true}},
 		{ID: "iphone", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable()},
 	}, nil)
+	failed := NewCapabilities("assistant", input, []ModuleState{
+		NewModuleState(manifestFor(t, "recording"), true, false, false, true),
+	}, nil, i18n.En)
+	if item := capabilityDetail(t, failed, builtinModuleKind, "recording").Item; item.ModuleLifecycle == nil ||
+		item.ModuleLifecycle.RestartRequired || item.ModuleLifecycle.Reason == "" || item.Availability.State != "unavailable" {
+		t.Fatalf("a failed registration was treated as a pending switch: %+v", item)
+	}
 	core := NewCapabilities("assistant", input, nil, nil, i18n.En)
 	if list := core.Catalog(); list.Total != 2 {
 		t.Fatalf("build exclusion invented built-in objects: %+v", list)
@@ -215,7 +232,7 @@ func TestCapabilityCatalogReadFailurePreservesOwnershipBoundary(t *testing.T) {
 	}
 	detail := capabilityDetail(t, c, "connector", "imessage")
 	want := assistantwire.CapabilityAvailability{State: assistantwire.CapabilityStateUnavailable, Reason: assistantwire.CapabilityAvailabilityReasonReadFailed}
-	if !reflect.DeepEqual(detail.Item.Availability, want) || detail.Item.RelationshipIssue != assistantwire.CapabilityRelationshipIssueOwnerUnavailable ||
+	if detail.Item.Availability != want || detail.Item.RelationshipIssue != assistantwire.CapabilityRelationshipIssueOwnerUnavailable ||
 		detail.Item.ModuleLifecycle != nil || len(detail.Sections) == 0 || detail.Sections[0].Edit != assistantwire.CapabilitySectionEditReadOnly {
 		t.Fatalf("unread owner gained settings: %+v", detail)
 	}
