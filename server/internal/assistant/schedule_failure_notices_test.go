@@ -293,17 +293,6 @@ func TestPreDispatchFailureCoveredByTheStreakDoesNotDuplicate(t *testing.T) {
 	}
 }
 
-type failureNoticeReadFailStore struct {
-	*memStore
-}
-
-func (s *failureNoticeReadFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == schedule.FailureNoticesKey {
-		return false, errors.New("failure notices are unreadable")
-	}
-	return s.memStore.Setting(ctx, key, out)
-}
-
 func TestTierUnreadableCatalogStaysUnknown(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
