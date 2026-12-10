@@ -19,10 +19,12 @@
 # leader_rulebooks.go calls); rulebooks/host.go (the package doc, the layer, the Host over platform.Base, Component,
 # New, and Change, the settings change the root's settings tool turns into its ownChange); rulebooks/shared.go (the
 # copies below); the moved tests without the root's shard tag, with copies of the root's example rulebook and rule
-# (rulebooks/shared_test.go); doc comments and comments that name a moved file or symbol; and rulebooks/hooks.go, for
-# what only the root's view tests take (the views' push, pending state and debounce, sendRulebookView and
-# rulebookViewChanged, and the three reasons), which this map keeps unexported. A later commit makes LoadFactbooks
-# loadFactbooks, which only a root test read outside the component, and gives that test the hook FactbookConfigs.
+# (rulebooks/shared_test.go); doc comments and comments that name a moved file or symbol; leader_rulebooks.go,
+# leader_rulebooks_test.go and settings_tool.go, which the rewrite edits, come back from the commit before the move
+# (they read the forwarders below); and rulebooks/hooks.go, for what only the root's view tests take (the views' push,
+# pending state and debounce, sendRulebookView and rulebookViewChanged, and the three reasons), which this map keeps
+# unexported. A later commit makes LoadFactbooks loadFactbooks, which only a root test read outside the component, and
+# gives that test the hook FactbookConfigs.
 #
 # What stays in the root, and why: leader_rulebooks.go (a leader's rulebooks in its context; #19908's lane owns it)
 # and the settings tool's list (settings_tool.go), which read the rulebooks through one-line forwarders in
