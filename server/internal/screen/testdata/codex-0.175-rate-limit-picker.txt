@@ -3,8 +3,11 @@
   Approaching rate limits
   Switch to example-mini for lower credit usage?
 
-› 1. Switch to example-mini                  Uses fewer credits for upcoming turns
-  2. Keep current model
-  3. Keep current model (never show again)  Hide future rate limit reminders about switching models
 
-  Press enter to confirm or esc to go back
+› 1. Switch to example-mini                 Fast and affordable model for easier
+                                            tasks.
+  2. Keep current model
+  3. Keep current model (never show again)  Hide future rate limit reminders
+                                            about switching models
+
+  enter select · esc back

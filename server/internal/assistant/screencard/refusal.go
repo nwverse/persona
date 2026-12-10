@@ -17,7 +17,7 @@ import (
 // Refusal preserves a node's refusal and identifies the terminal that kept the message out.
 func Refusal(ctx context.Context, host platform.Base, c proto.Session, err error) error {
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != screen.DialogOpen {
+	if c.SessionID == "" || !errors.As(err, &re) || re.Code != screen.DialogOpen {
 		return err
 	}
 	data := map[string]any{}
