@@ -19,6 +19,7 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -2861,48 +2862,18 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 	open := false
 	edit := db.TodoEdit{Done: &open}
 	if userCheck {
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		bumpAfter := func(at time.Time) {
-			if at.IsZero() {
-				return
-			}
-			floor := at.UTC().Truncate(time.Microsecond)
-			if !now.After(floor) {
-				now = floor.Add(time.Microsecond)
-			}
-		}
-		bumpAfter(cur.Supervision.UpdatedAt)
+		anchors := []time.Time{cur.Supervision.UpdatedAt}
 		if userCheckAsked(cur) {
-			bumpAfter(cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1].At)
+			anchors = append(anchors, cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1].At)
 		}
 		if ask, ok := s.askCopy(id); ok {
-			bumpAfter(ask.AskedAt)
+			anchors = append(anchors, ask.AskedAt)
 		}
-		edit.RestartWorkAt = &now
+		restart := taskapp.RestartWorkTime(time.Now().UTC(), anchors...)
+		edit.RestartWorkAt = &restart
 	}
 	_, err := s.editTodo(ctx, id, edit)
 	return err
-}
-
-// reopenUserCheckForNewWork returns the task back to ongoing when new work starts on a user_check task (#28527):
-// reopenTodo resets the ledger round and stamps ReopenedAt, so the old To verify ask turns stale and its Pass dies;
-// askChanged pushes the card withdrawal. No-op (false) outside user_check; the fresh todo lets callers drop a copy.
-func (s *Service) reopenUserCheckForNewWork(ctx context.Context, id string) (Todo, bool, error) {
-	cur, ok := s.todoNow(id)
-	if !ok {
-		return Todo{}, false, db.ErrTodoNotFound
-	}
-	if cur.Supervision == nil || cur.Supervision.State != reviewUserCheck {
-		return cur, false, nil
-	}
-	if err := s.reopenTodo(ctx, id); err != nil {
-		return cur, false, err
-	}
-	s.askChanged(ctx)
-	if fresh, ok := s.todoNow(id); ok {
-		return fresh, true, nil
-	}
-	return cur, true, nil
 }
 
 // reopenFailedTodo reopens a task whose agent did not start, for its start again (retryTask): its error cleared, the

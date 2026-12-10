@@ -295,13 +295,7 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
-	// A new turn on a task waiting for the owner's personal verification is new work: leave user_check and withdraw
-	// its To verify card (#28527). Reopen is a no-op in every other state; refresh t so the rest sees the reset ledger.
-	if fresh, reopened, err := s.reopenUserCheckForNewWork(ctx, t.ID); err != nil {
-		s.logf("task %s: reopen user_check for the Agent's new turn: %v", t.ID, err)
-	} else if reopened {
-		t = fresh
-	}
+	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {

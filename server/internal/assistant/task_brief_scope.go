@@ -308,10 +308,12 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			return TaskBrief{}, fmt.Errorf("updating task title failed, scope change rolled back: %w", err)
 		}
 	}
-	// Any committed scope change is new work: invalidate the personal-verification round and its stale Pass card
-	// (#28527), not only a done_when change. Reaching here means at least one field or the change text differs.
-	if _, _, err := s.reopenUserCheckForNewWork(ctx, t.ID); err != nil {
-		return TaskBrief{}, fmt.Errorf("scope saved, but restarting personal verification failed: %w; retry task_scope", err)
+	// Invalidate the previous review round and its stale Pass card. Any committed scope change on a user_check
+	// task reopens it (#28527), including estimate/title/change-only edits, not just a done_when change.
+	if criteriaChanged || contractChanged || t.Supervision.state(t) == reviewUserCheck {
+		if err := s.reopenTodo(ctx, t.ID); err != nil {
+			return TaskBrief{}, fmt.Errorf("scope saved, but restarting personal verification failed: %w; retry task_scope", err)
+		}
 	}
 	if c.afterCommit != nil {
 		c.afterCommit()
