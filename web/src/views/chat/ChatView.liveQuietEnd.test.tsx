@@ -40,7 +40,6 @@ vi.mock("../assistant/Tasks", () => ({
 
 const store = await import("../../lib/store");
 const { setToken } = await import("../../lib/api");
-const { t } = await import("../../i18n");
 const { ChatView } = await import("./ChatView");
 const { resetStalePullsForTests } = await import("./useTranscript");
 const { loadPages } = await import("../../lib/lazy-page");
@@ -56,6 +55,8 @@ const turnEnd = { id: "d#12", seq: 12, role: "system", kind: "turn_duration", tu
 const PREVIEW = "PREVIEW half of the";
 const QUIET_MS = 10_000;
 
+const startSession: Partial<Session> = { status: "working", assistant: true };
+
 function makeCase(): SyncCase {
   return {
     name: "live_quiet_end",
@@ -68,7 +69,7 @@ function makeCase(): SyncCase {
         lines: [question, thinking],
         to_seq: 11,
         interactions: [],
-        session: { state: "working", status: "working", assistant: true },
+        session: { state: "working", ...startSession },
         event_stream: "e1",
         event_seq: 0,
       },
