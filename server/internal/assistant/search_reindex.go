@@ -58,8 +58,8 @@ func builtinDatabaseNow(home, shared string) (string, error) {
 }
 
 // SearchReindex empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
-// who names the manager. A manager that runs reads its chats again from the start at its next sweep (searchLoad),
-// one that is stopped when it starts.
+// who names the manager. A manager that runs reads its chats again from the start at its next sweep
+// (searchindex's searchLoad), one that is stopped when it starts.
 func SearchReindex(ctx context.Context, url, who string, out io.Writer) error {
 	d, err := db.Attach(ctx, url, db.ManagerSet)
 	if err != nil {
