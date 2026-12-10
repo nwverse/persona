@@ -634,7 +634,7 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 		if !hold.holding() {
 			return nil
 		}
-		if hold.due(time.Now()) {
+		if hold.due(hold.now()) {
 			return hold.releaseCapped(true)
 		}
 		if b.prerollReady(t, speed, hold, head, ahead, headAudio) {
@@ -998,10 +998,18 @@ type ttsHold struct {
 	emit    func(frame []byte) error
 	frames  [][]byte
 	bytes   int
-	since   time.Time     // when the current hold first kept audio back (zero: nothing held yet)
-	waited  time.Duration // ready audio kept back in this turn's finished holds
-	capped  bool          // a hold ran out of budget; no further hold this turn
-	playEnd time.Time     // when the audio sent so far finishes playing, in real time
+	since   time.Time        // when the current hold first kept audio back (zero: nothing held yet)
+	waited  time.Duration    // ready audio kept back in this turn's finished holds
+	capped  bool             // a hold ran out of budget; no further hold this turn
+	playEnd time.Time        // when the audio sent so far finishes playing, in real time
+	clock   func() time.Time // nil: time.Now (tests set their own)
+}
+
+func (h *ttsHold) now() time.Time {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
 }
 
 // send emits a frame and advances the estimate of when playback runs out.
@@ -1009,7 +1017,7 @@ func (h *ttsHold) send(frame []byte) error {
 	if err := h.emit(frame); err != nil {
 		return err
 	}
-	now := time.Now()
+	now := h.now()
 	if h.playEnd.Before(now) {
 		h.playEnd = now
 	}
@@ -1018,7 +1026,7 @@ func (h *ttsHold) send(frame []byte) error {
 }
 
 // dry says whether everything sent so far has played out.
-func (h *ttsHold) dry() bool { return !time.Now().Before(h.playEnd) }
+func (h *ttsHold) dry() bool { return !h.now().Before(h.playEnd) }
 
 // left is the turn's hold budget still unspent at now.
 func (h *ttsHold) left(now time.Time) time.Duration {
@@ -1031,7 +1039,7 @@ func (h *ttsHold) left(now time.Time) time.Duration {
 
 // rehold starts holding frames again, if the turn has budget left; it reports whether it did.
 func (h *ttsHold) rehold() bool {
-	if h.on || h.capped || h.left(time.Now()) <= 0 {
+	if h.on || h.capped || h.left(h.now()) <= 0 {
 		return false
 	}
 	h.on = true
@@ -1044,7 +1052,7 @@ func (h *ttsHold) push(frame []byte) error {
 		return h.send(frame)
 	}
 	if h.since.IsZero() {
-		h.since = time.Now()
+		h.since = h.now()
 	}
 	h.frames = append(h.frames, frame)
 	h.bytes += len(frame)
@@ -1063,7 +1071,7 @@ func (h *ttsHold) capTimer() (<-chan time.Time, func()) {
 	if !h.on || h.since.IsZero() {
 		return nil, func() {}
 	}
-	t := time.NewTimer(max(h.left(time.Now()), 0))
+	t := time.NewTimer(max(h.left(h.now()), 0))
 	return t.C, func() { t.Stop() }
 }
 
@@ -1075,7 +1083,7 @@ func (h *ttsHold) releaseCapped(capped bool) error {
 	}
 	h.on = false
 	if !h.since.IsZero() {
-		h.waited += time.Since(h.since)
+		h.waited += h.now().Sub(h.since)
 		h.since = time.Time{}
 		h.capped = h.capped || capped
 	}
@@ -1105,7 +1113,7 @@ func (h *ttsHold) heldWall() time.Duration {
 	if h.since.IsZero() {
 		return h.waited
 	}
-	return h.waited + time.Since(h.since)
+	return h.waited + h.now().Sub(h.since)
 }
 
 // ttsSynthStats measures the endpoint over a call, recent pieces weighing more: a fixed cost per

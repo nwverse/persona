@@ -1314,10 +1314,10 @@ func runSlowTTSText(t *testing.T, srv *httptest.Server, cfg ttsBridgeConfig, tex
 	defer b.Close()
 	start = time.Now()
 	gen := b.StartTurn("voice-a")
-	// The model's text streams in a few characters at a time, faster than speech.
-	for _, r := range []rune(text) {
-		b.Feed(gen, string(r))
-		time.Sleep(2 * time.Millisecond)
+	// The model's text streams in a few characters at a time (the chunker sees partial sentences).
+	runes := []rune(text)
+	for i := 0; i < len(runes); i += 3 {
+		b.Feed(gen, string(runes[i:min(i+3, len(runes))]))
 	}
 	b.EndText(gen)
 	if done := waitDone(t, doneCh, 60*time.Second); done.cancelled {

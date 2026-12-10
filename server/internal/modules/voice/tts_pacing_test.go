@@ -75,13 +75,15 @@ func TestTTSBridgePrerollNeverExceedsItsBudget(t *testing.T) {
 }
 
 func TestTTSHoldBudgetIsPerTurn(t *testing.T) {
+	now := time.Unix(1000, 0)
+	clock := func() time.Time { return now }
 	var sent int
-	h := &ttsHold{on: true, rate: 24000, max: 80 * time.Millisecond, emit: func([]byte) error { sent++; return nil }}
+	h := &ttsHold{on: true, rate: 24000, max: 80 * time.Millisecond, clock: clock, emit: func([]byte) error { sent++; return nil }}
 	frame := make([]byte, 960)
 	if err := h.push(frame); err != nil || sent != 0 {
 		t.Fatalf("push while holding: err %v, sent %d", err, sent)
 	}
-	time.Sleep(50 * time.Millisecond)
+	now = now.Add(50 * time.Millisecond)
 	if err := h.release(); err != nil || sent != 1 {
 		t.Fatalf("release: err %v, sent %d", err, sent)
 	}
@@ -92,27 +94,27 @@ func TestTTSHoldBudgetIsPerTurn(t *testing.T) {
 	if c, stop := h.capTimer(); c == nil {
 		t.Fatal("no deadline for a hold that keeps audio back")
 	} else {
-		select {
-		case <-c:
-		case <-time.After(time.Second):
-			t.Fatal("the deadline did not fire with the rest of the budget")
-		}
 		stop()
 	}
-	if !h.due(time.Now()) {
-		t.Fatal("hold not due after its budget ran out")
+	now = now.Add(29 * time.Millisecond)
+	if h.due(now) {
+		t.Fatal("due with 1 ms of budget left")
+	}
+	now = now.Add(time.Millisecond)
+	if !h.due(now) {
+		t.Fatal("not due once the turn's 80 ms were used up across both holds")
 	}
 	_ = h.releaseCapped(true)
 	if h.rehold() {
 		t.Fatal("rehold after the budget was used up")
 	}
-	if w := h.heldWall(); w < 75*time.Millisecond || w > 110*time.Millisecond {
-		t.Fatalf("held %v in all, want the 80 ms budget across both holds", w)
+	if w := h.heldWall(); w != 80*time.Millisecond {
+		t.Fatalf("held %v in all, want exactly the 80 ms budget", w)
 	}
 
 	// Never more audio than the budget is kept back, however fast it arrives.
 	sent = 0
-	h = &ttsHold{on: true, rate: 24000, max: 100 * time.Millisecond, emit: func([]byte) error { sent++; return nil }}
+	h = &ttsHold{on: true, rate: 24000, max: 100 * time.Millisecond, clock: clock, emit: func([]byte) error { sent++; return nil }}
 	for range 5 { // 5 x 20 ms reaches the 100 ms budget
 		_ = h.push(frame)
 	}
@@ -386,20 +388,13 @@ func TestTTSBridgeCancelWhileHoldingOrBackingOff(t *testing.T) {
 		g2 := b.StartTurn("voice-a")
 		b.Feed(g2, slowTTSReply)
 		b.EndText(g2)
-		deadline := time.Now().Add(10 * time.Second)
-		for {
+		// Turn 2's second piece is answered only after its first reached the bridge, which holds it: the
+		// measured endpoint is far too slow to start playing.
+		waitForWithin(t, 10*time.Second, "turn 2's second piece answered", func() bool {
 			s.mu.Lock()
-			n := len(s.answered)
-			s.mu.Unlock()
-			if n > answered {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("turn 2's first piece never arrived")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		time.Sleep(20 * time.Millisecond)
+			defer s.mu.Unlock()
+			return len(s.answered) >= answered+2
+		})
 		if frames.Load() != before {
 			t.Fatal("turn 2 played at once: the test needs it holding")
 		}
@@ -409,9 +404,9 @@ func TestTTSBridgeCancelWhileHoldingOrBackingOff(t *testing.T) {
 		if ev.gen != g2 || !ev.cancelled || time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("done %+v after %v, want turn 2 cancelled at once", ev, time.Since(start))
 		}
-		time.Sleep(50 * time.Millisecond)
+		// The turn is over once onDone ran: a frame sent from now on would come after it.
 		if frames.Load() != before {
-			t.Fatalf("%d held frames were sent after the cancel", frames.Load()-before)
+			t.Fatalf("%d held frames were sent for the cancelled turn", frames.Load()-before)
 		}
 	})
 	t.Run("while backing off", func(t *testing.T) {
@@ -421,21 +416,28 @@ func TestTTSBridgeCancelWhileHoldingOrBackingOff(t *testing.T) {
 			return http.StatusTooManyRequests, "5"
 		})
 		doneCh := make(chan ttsDoneEvent, 1)
+		pausing := make(chan struct{}, 1)
 		b := newTTSBridge(ttsBridgeConfig{
 			client:     newTTSClient(ttsClientConfig{speechURL: srv.URL + "/v1/audio/speech", httpClient: srv.Client(), noStream: true}),
 			outputRate: 24000,
 			onDone: func(gen uint64, cancelled bool, err error) {
 				doneCh <- ttsDoneEvent{gen: gen, cancelled: cancelled, err: err}
 			},
+			logf: func(format string, args ...any) {
+				if strings.Contains(fmt.Sprintf(format, args...), "sending it again") {
+					signalChan(pausing) // logged right before the 5 s Retry-After pause
+				}
+			},
 		})
 		defer b.Close()
 		gen := b.StartTurn("voice-a")
 		b.Feed(gen, "Busy for a while.")
 		b.EndText(gen)
-		for sent.Load() == 0 {
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-pausing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no resend after the 429")
 		}
-		time.Sleep(50 * time.Millisecond) // inside the 5 s Retry-After pause now
 		start := time.Now()
 		b.Cancel()
 		ev := waitDone(t, doneCh, time.Second)
@@ -466,7 +468,11 @@ func TestTTSBridgeLogNeverShowsNegativeTimes(t *testing.T) {
 			for range 3 {
 				_, _ = w.Write(buildTestPCM(1600, 1))
 				fl.Flush()
-				time.Sleep(100 * time.Millisecond)
+				select {
+				case <-time.After(100 * time.Millisecond): // the next clause's synthesis
+				case <-r.Context().Done():
+					return
+				}
 			}
 			return
 		}

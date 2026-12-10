@@ -939,7 +939,11 @@ func TestTTSClientAsksToStreamAndFallsBackWhenRefused(t *testing.T) {
 func TestTTSClientFirstAudioClockStartsLate(t *testing.T) {
 	// The endpoint answers after 300 ms; the limit is 200 ms, but its clock only starts 150 ms in.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-time.After(300 * time.Millisecond): // synthesis
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "audio/pcm")
 		_, _ = w.Write(buildTestPCM(10, 1))
 	}))
