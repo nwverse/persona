@@ -138,7 +138,7 @@ describe("a socket the hub refused", () => {
     expect(signedOut).not.toHaveBeenCalled();
   });
 
-  it("starts the backoff over once a socket opens", async () => {
+  it("starts the backoff over once the hub says hello", async () => {
     answers["/api/v1/health"] = () => Promise.resolve(json({ ok: true }));
     answers["/api/v1/machines"] = () => Promise.resolve(json({ machines: [] }));
     connect();
