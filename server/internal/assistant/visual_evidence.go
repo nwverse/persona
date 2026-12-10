@@ -343,18 +343,14 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 	return out, nil
 }
 
-// preparedVisualShot holds bytes admitted before the review commit for the immediate card
-// send. It is deliberately separate from visualScreenshot: review/ledger copies must not carry
-// unexported byte slices into the in-memory supervision book.
+// preparedVisualShot keeps admitted bytes out of ledger JSON and in-memory review copies.
 type preparedVisualShot struct {
-	name string
-	mime string
-	data []byte
+	name, mime string
+	data       []byte
 }
 
-// preflightTaskVisualEvidence rejects deterministic caller-fixable screenshot failures before
-// a needs_user review is appended or its previous decision is superseded. Privacy-blocked tasks
-// are not probed. Transient node/RPC/read failures return no refusal and keep fail-open.
+// preflightTaskVisualEvidence refuses deterministic bad sources before commit. Privacy blocks
+// all probes; transient failures stay fail-open.
 func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decision reviewDecision) (map[int]preparedVisualShot, string, error) {
 	ve := decision.VisualEvidence
 	if ve == nil || len(ve.Screenshots) == 0 {
@@ -366,7 +362,6 @@ func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decis
 		privacyAsk.MachineID, privacyAsk.SessionID = ag.MachineID, ag.SessionID
 	}
 	if s.askPolicyBlocked(ctx, t, privacyAsk) {
-		s.logf("task %s: visual evidence preflight skipped by privacy/isolation policy", t.ID)
 		return nil, "", nil
 	}
 	prepared := make(map[int]preparedVisualShot)
@@ -893,55 +888,11 @@ func readContainedLocalImage(root, relOrAbs string) (string, []byte, string, err
 // readTaskMachineImage reads a bounded image file from machine via Persona's node file.chunk RPC
 // (which applies node pathguard rules), enforcing <= 5 MiB size and real image magic bytes.
 func (s *Service) readTaskMachineImage(ctx context.Context, machine, p string) (string, []byte, string, error) {
-	var head proto.FileChunk
-	if err := s.call(ctx, machine, "file.chunk", proto.FileChunkRequest{Path: p}, &head); err != nil {
-		return "", nil, visualEvidenceRemoteReadCode(ctx, err), err
+	name, data, code, err := visualevidence.ReadTaskImage(ctx, machine, p, visualEvidenceMaxImageBytes, s.call)
+	if err != nil {
+		return name, data, code, err
 	}
-	if head.Size <= 0 {
-		return "", nil, "invalid_format", errors.New("image file is empty")
-	}
-	if head.Size > visualEvidenceMaxImageBytes {
-		return "", nil, "too_large", fmt.Errorf("image exceeds %d MiB limit", visualEvidenceMaxImageBytes>>20)
-	}
-	data := make([]byte, 0, min(head.Size, int64(proto.FileDownloadChunkBytes)))
-	for int64(len(data)) < head.Size {
-		var chunk proto.FileChunk
-		remaining := head.Size - int64(len(data))
-		req := proto.FileChunkRequest{
-			Path:     p,
-			Offset:   int64(len(data)),
-			Length:   int(min(int64(proto.FileDownloadChunkBytes), remaining)),
-			Revision: head.Revision,
-		}
-		if err := s.call(ctx, machine, "file.chunk", req, &chunk); err != nil {
-			return "", nil, visualEvidenceRemoteReadCode(ctx, err), err
-		}
-		if len(chunk.Data) == 0 {
-			return "", nil, visualevidence.CodeRemoteUnavailable, errors.New("image stream ended early")
-		}
-		if int64(len(chunk.Data)) > visualEvidenceMaxImageBytes-int64(len(data)) || int64(len(chunk.Data)) > remaining {
-			return "", nil, "too_large", errors.New("image exceeded size limit while reading")
-		}
-		data = append(data, chunk.Data...)
-	}
-	if _, _, ok := botcard.DetectImageMIME(data); !ok {
-		return "", nil, "invalid_format", errors.New("file bytes are not PNG, JPEG, WebP, or GIF")
-	}
-	name := sanitizeAttachmentName(head.Name)
-	if name == "" {
-		name = sanitizeAttachmentName(p)
-	}
-	if name == "" {
-		name = "evidence.png"
-	}
-	return name, data, "", nil
-}
-
-// visualEvidenceRemoteReadCode separates a confirmed missing remote file from a node/RPC
-// outage. Permission, pathguard and malformed-response failures are not classified as missing:
-// they remain environmental and fail-open unless the caller already proved containment.
-func visualEvidenceRemoteReadCode(ctx context.Context, err error) string {
-	return visualevidence.RemoteReadCode(ctx, err)
+	return sanitizeAttachmentName(name), data, code, err
 }
 
 // ---- Card & Plain-Text Rendering ----
@@ -950,64 +901,24 @@ func visualEvidenceSummary(l i18n.Lang, ve *visualEvidence) string {
 	if !ve.HasAny() {
 		return ""
 	}
-	var parts []string
-	if n := min(len(ve.Screenshots), visualEvidenceMaxScreenshots); n > 0 {
-		parts = append(parts, i18n.T(l, "assistant-reports.decision_visual_count_screenshots", i18n.Args{"count": n}))
+	links := make([]string, len(ve.Links))
+	for i, lk := range ve.Links {
+		links[i] = lk.URL
 	}
-	if n := len(visualMetricRowsFiltered(ve)); n > 0 {
-		parts = append(parts, i18n.T(l, "assistant-reports.decision_visual_count_metrics", i18n.Args{"count": n}))
-	}
-	validLinks := 0
-	seen := map[string]bool{}
-	for _, lk := range ve.Links {
-		if validLinks >= visualEvidenceMaxLinks {
-			break
-		}
-		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(lk.URL)); ok && !seen[u] {
-			seen[u] = true
-			validLinks++
-		}
-	}
-	if validLinks > 0 {
-		parts = append(parts, i18n.T(l, "assistant-reports.decision_visual_count_links", i18n.Args{"count": validLinks}))
-	}
-	return strings.Join(parts, " · ")
+	return visualevidence.Summary(l, min(len(ve.Screenshots), visualEvidenceMaxScreenshots),
+		len(visualMetricRowsFiltered(ve)), visualevidence.UniqueLinkCount(links, visualEvidenceMaxLinks))
 }
 
 func visualEvidenceMetaCue(l i18n.Lang, ve *visualEvidence) string {
-	summary := visualEvidenceSummary(l, ve)
-	if summary == "" {
-		return ""
-	}
-	return i18n.T(l, "assistant-reports.decision_visual_cue", i18n.Args{"summary": summary})
+	return visualevidence.MetaCue(l, visualEvidenceSummary(l, ve))
 }
 
 func visualEvidencePanelTitle(l i18n.Lang, ve *visualEvidence, hasFollowUp bool) string {
-	if hasFollowUp {
-		return i18n.T(l, "assistant-reports.decision_details_visual_with_send_title")
-	}
-	summary := visualEvidenceSummary(l, ve)
-	if summary == "" {
-		return i18n.T(l, "assistant-reports.decision_details_title")
-	}
-	return i18n.T(l, "assistant-reports.decision_details_visual_title", i18n.Args{"summary": summary})
+	return visualevidence.PanelTitle(l, visualEvidenceSummary(l, ve), hasFollowUp)
 }
 
 func visualLinkKindLabel(l i18n.Lang, kind proto.TodoCardLinkKind) string {
-	switch visualevidence.NormalizeLinkKind(kind) {
-	case "preview":
-		return i18n.T(l, "assistant-reports.decision_visual_link_kind_preview")
-	case "recording":
-		return i18n.T(l, "assistant-reports.decision_visual_link_kind_recording")
-	case "report":
-		return i18n.T(l, "assistant-reports.decision_visual_link_kind_report")
-	case "dashboard":
-		return i18n.T(l, "assistant-reports.decision_visual_link_kind_dashboard")
-	case "diff":
-		return i18n.T(l, "assistant-reports.decision_visual_link_kind_diff")
-	default:
-		return ""
-	}
+	return visualevidence.LinkKindLabel(l, kind)
 }
 
 func visualMetricRowsFiltered(ve *visualEvidence) []visualMetricRow {
