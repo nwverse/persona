@@ -191,6 +191,17 @@ func TestReplyBoxDrafts(t *testing.T) {
 // not.
 func TestMadeFromNeedsEvidence(t *testing.T) {
 	quote := "> On Friday the invoice for the November work was sent to the old address, and the date on it was wrong.\n> Could you check?\n\n"
+	// The history a mail app writes under a reply without ">": after an attribution line (one the app wrapped onto two
+	// lines too), or under an Outlook-style header block, in English and in Chinese.
+	original := "The invoice for the November work was sent to the old address, and the date on it was wrong. Could you check it and send it again?"
+	wrote := "\n\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\n" + original
+	wrapped := "\n\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <\nbilling@example.com> wrote:\n" + original
+	outlook := "\n\nFrom: Billing <billing@example.com>\nSent: Monday, December 7, 2026 9:00 AM\nTo: Owner <me@example.com>\nSubject: November invoice\n\n" + original
+	// i18n-ignore: a Chinese mail app's header block and the message under it
+	chinese := "\n\n发件人：财务部 <billing@example.com>\n发送时间：2026年12月7日 9:00\n收件人：me@example.com\n主题：十一月发票\n\n十一月的发票寄到了旧地址，上面的日期也写错了。请核对一下再重新寄一次，谢谢。"
+	answer, other := "I will send the invoice and confirm the date tomorrow.", "Please wait for my approval before sending anything; Friday is better."
+	// i18n-ignore: two different answers in Chinese
+	answerZH, otherZH := "我明天上午把更新后的发票发给你，并确认一下日期。", "先别寄任何东西，等我批准；周五更合适。"
 	for _, c := range []struct{ suggestion, sent string }{
 		{"OK", "Okay"},
 		{"OK", "OK"},
@@ -204,6 +215,11 @@ func TestMadeFromNeedsEvidence(t *testing.T) {
 		{quote + "I will send the invoice and confirm the date tomorrow.", quote + "Please wait for my approval before sending anything; Friday is better."},
 		{"I will send the invoice and confirm the date tomorrow.\n\n---------- Forwarded message ----------\nFrom: billing@example.com\nThe invoice for November is attached; the total is due on the 15th of December.",
 			"Do not pay it yet.\n\n---------- Forwarded message ----------\nFrom: billing@example.com\nThe invoice for November is attached; the total is due on the 15th of December."},
+		{answer + wrote, other + wrote},
+		{answer + wrapped, other + wrapped},
+		{answer + outlook, other + outlook},
+		{answerZH + chinese, otherZH + chinese},
+		{answer + outlook, outlook[2:] + "\n\n" + other}, // the owner's answer under the history is cut with it: a miss, never a mark
 	} {
 		if d := ReplyDraft(false, "", ReplyBoxDrafts(c.suggestion, nil, nil), c.sent); d != nil {
 			t.Errorf("%q sent for the suggestion %q was taken for the model's: %+v", c.sent, c.suggestion, d.Sent())
@@ -217,14 +233,30 @@ func TestMadeFromNeedsEvidence(t *testing.T) {
 		{"I will send the invoice and confirm the date tomorrow.", "I'll send the invoice and confirm the date tomorrow morning.", proto.SentAuthoredModelEdited},
 		{quote + "I will send the invoice and confirm the date tomorrow.", quote + "I will send the invoice and confirm the date on Monday.", proto.SentAuthoredModelEdited},
 		{"我明天上午把更新后的发票发给你，并确认一下日期。", "我明天上午把更新后的发票发给你，再确认日期。", proto.SentAuthoredModelEdited}, // i18n-ignore: an edited draft
+		{answer + wrote, answer + wrote, proto.SentAuthoredModel},
+		{answer + wrote, "I'll send the invoice and confirm the date tomorrow morning." + wrote, proto.SentAuthoredModelEdited},
+		{answer + wrapped, "I'll send the invoice and confirm the date tomorrow morning." + wrapped, proto.SentAuthoredModelEdited},
+		{answer + outlook, "I'll send the invoice and confirm the date tomorrow morning." + outlook, proto.SentAuthoredModelEdited},
+		{answerZH + chinese, "我明天上午把更新后的发票发给你，再确认日期。" + chinese, proto.SentAuthoredModelEdited}, // i18n-ignore: an edited draft
 	} {
 		d := ReplyDraft(false, "", ReplyBoxDrafts(c.suggestion, nil, nil), c.sent)
 		if got := d.Sent(); got == nil || got.Surface != assistantwire.InboxDraftSuggestion || got.Authored != c.authored {
 			t.Errorf("%q sent for the suggestion %q: %+v, want %s", c.sent, c.suggestion, got, c.authored)
 		}
 	}
-	if got := ownWords("Yes, please.\r\n\r\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\r\n> The invoice is attached."); got != "Yes, please." {
-		t.Errorf("ownWords: %q", got)
+	for in, want := range map[string]string{
+		"Yes, please.\r\n\r\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\r\n> The invoice is attached.": "Yes, please.",
+		"Yes, please." + wrote:   "Yes, please.",
+		"Yes, please." + wrapped: "Yes, please.",
+		"Yes, please." + outlook: "Yes, please.",
+		"好的。" + chinese:          "好的。", // i18n-ignore: an owner's reply over a Chinese header block
+		// A From line that opens no header block is the owner's own words.
+		"From: the team's side, this is fine.\nTo be safe, send it on Friday.": "From: the team's side, this is fine.\nTo be safe, send it on Friday.",
+		"From: me\n\nThanks, that works.":                                      "From: me\n\nThanks, that works.",
+	} {
+		if got := ownWords(in); got != want {
+			t.Errorf("ownWords(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

@@ -64,7 +64,7 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	// /draft handed the composer since the last send is still the model's (#28305); short words, or another answer under the same quote, are the owner's.
 	ai, quote := "Thanks for the report, I will send the updated invoice tomorrow morning.", "> The invoice for November went to the old address and its date was wrong. Could you check?\n\n"
 	for i, c := range [][2]string{{quote + ai, "map[authored:model surface:inbox_suggestion]"}, {"Thanks for the report! I'll send the updated invoice tomorrow.", "map[authored:model_edited surface:inbox_suggestion]"},
-		{"Can we move the call to Friday afternoon?", "map[authored:model_edited surface:inbox_draft]"}, {"Something else entirely.", "<nil>"}, {"OK", "<nil>"}, {quote + "Please hold the payment until I approve it.", "<nil>"}} {
+		{"Can we move the call to Friday afternoon?", "map[authored:model_edited surface:inbox_draft]"}, {"Something else entirely.", "<nil>"}, {"OK", "<nil>"}, {quote + "Please hold the payment until I approve it.", "<nil>"}, {"Please hold the payment until I approve it.\n\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\n" + ai, "<nil>"}} {
 		item.Suggestion, item.Agent, item.HandedDrafts = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: quote + ai}, &InboxAgent{State: AgentDrafted, Draft: quote + ai}, []string{"OK", "Can we move the call to Friday afternoon instead?"}
 		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", fmt.Sprintf(`{"text":%q}`, c[0])); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
 			t.Fatalf("legacy reply %q: %d %v, sent %v", c[0], code, out, h.in.mail.sent[i+1:])

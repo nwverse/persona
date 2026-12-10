@@ -208,29 +208,58 @@ func charPairs(s string) map[[2]rune]bool {
 	return out
 }
 
-// What a reply quotes or forwards rather than says, by the rules ownerwords/pasted reads the owner's words with: a
-// line quoted with ">", a mail app's line introducing the quote, and a forwarded message from its header to the end.
+// What a reply quotes or forwards rather than says, by the rules ownerwords/pasted reads the owner's words with, and
+// the ways mail apps open the history under a reply: a line quoted with ">" anywhere; and from its first line to the
+// end, a forwarded message, the history a mail app's attribution line introduces ("On … wrote:", quoted with ">" or
+// not), and the history an Outlook-style header block opens (a From line followed by Sent, Date, To, Cc or Subject).
 var (
 	quotedLine = regexp.MustCompile(`^ {0,3}>`)
-	// i18n-ignore: the lines mail apps write
+	// i18n-ignore: the attribution lines mail apps write
 	quoteHeadLine = regexp.MustCompile(`^\s*(?:On\s.+\swrote:|在.+写道[:：]|.+が書きました[:：])\s*$`)
 	// i18n-ignore: the headers mail apps write
 	forwardLine = regexp.MustCompile(`^\s*(?:-{2,}\s*(?:Forwarded message|Original Message|转发的(?:邮件|消息)|原始邮件|転送されたメッセージ|元のメッセージ)\s*-{2,}|Begin forwarded message:)`)
+	// i18n-ignore: the header names mail apps write
+	headerFromLine = regexp.MustCompile(`^\s*\**\s*(?:From|发件人|寄件者|差出人)\s*\**\s*[:：]`)
+	// i18n-ignore: the header names mail apps write
+	headerFieldLine = regexp.MustCompile(`^\s*\**\s*(?:Sent|Date|To|Cc|Subject|发送时间|发送日期|日期|时间|收件人|收件者|抄送|主题|主旨|寄件日期|送信日時|日時|宛先|件名)\s*\**\s*[:：]`)
 )
 
 // ownWords is s without what it quotes or forwards, line endings "\n" and the space around it trimmed: two answers to
-// one quoted message share the quote, not each other's words.
+// one quoted message share the quote, not each other's words. An answer written under the quoted history is cut off
+// with it, so it is never taken for a draft's: a miss, the lesser fault (madeFromPairsLeast).
 func ownWords(s string) string {
+	lines := strings.Split(normalizeLineEndings(s), "\n")
 	var keep []string
-	for _, line := range strings.Split(normalizeLineEndings(s), "\n") {
-		if forwardLine.MatchString(line) {
+	for i, line := range lines {
+		if historyStarts(lines, i) {
 			break
 		}
-		if !quotedLine.MatchString(line) && !quoteHeadLine.MatchString(line) {
+		if i > 0 && !quotedLine.MatchString(lines[i-1]) && quoteHeadLine.MatchString(lines[i-1]+" "+line) {
+			keep = keep[:len(keep)-1] // an attribution line the mail app wrapped onto two: the line before was kept
+			break
+		}
+		if !quotedLine.MatchString(line) {
 			keep = append(keep, line)
 		}
 	}
 	return strings.TrimSpace(strings.Join(keep, "\n"))
+}
+
+// historyStarts says whether lines[i] opens the history under a reply: a forwarded message's header, an attribution
+// line, or a From line whose next line with words is another header (Sent, Date, To, Cc, Subject).
+func historyStarts(lines []string, i int) bool {
+	if forwardLine.MatchString(lines[i]) || quoteHeadLine.MatchString(lines[i]) {
+		return true
+	}
+	if !headerFromLine.MatchString(lines[i]) {
+		return false
+	}
+	for _, next := range lines[i+1:] {
+		if strings.TrimSpace(next) != "" {
+			return headerFieldLine.MatchString(next)
+		}
+	}
+	return false
 }
 
 // HandedDraftSent is the draft an audited send's authorship (StampSentAuthorship) is told of for a send from the reply

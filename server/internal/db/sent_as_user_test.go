@@ -611,7 +611,8 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 }
 
 // Who wrote a row's text and the tone card it used (#28305) are kept and read back by every reader; an older row and
-// a row that names neither keep them NULL, and a value the ledger cannot keep is refused before and by Postgres.
+// a row that names neither keep them NULL. The Go writer refuses a value the ledger cannot keep; Postgres takes any,
+// as the columns carry no CHECK for N-1 compatibility.
 func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 	d := open(t)
 	ctx := context.Background()
