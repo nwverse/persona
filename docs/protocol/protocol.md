@@ -3389,7 +3389,9 @@ calls, with zero for an empty row.
 Persona tool rows carry a compact `description` when their current definition supplies one. `visibility` is `allowed`
 when the owner visibility policy for `loading_scene` permits the tool, or `disabled` when it denies the tool or leaves
 it out of an allowlist. Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this
-field. An unreadable policy leaves the field absent, as do non-Persona-tool rows.
+field. During rolling upgrades, known decisions also emit `visibility_disabled: false` for `allowed` and
+`visibility_disabled: true` for `disabled`. Readers prefer `visibility` when present and fall back to the legacy
+boolean only when it is absent. An unreadable policy leaves both fields absent, as do non-Persona-tool rows.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available
