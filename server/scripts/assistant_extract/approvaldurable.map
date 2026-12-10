@@ -15,7 +15,9 @@
 # applyDurableOwnSetting, livePreparedCreatedAt, durableRestoresItself, hasApprovalJournal and finishDurableJournal
 # go); approvaldurable/host.go (the package doc, the layer, the Host over platform.Base, Component and New); the error
 # ErrExecutionUncertain, which the root's errApprovalExecutionUncertain (approval_journal.go) becomes; the comments that
-# name a moved name.
+# name a moved name. A later commit of the same change replaces the Host's Hub with HubKeepsSettings, ApplyHubSetting
+# and DiscardHubSetting, which the adapter answers through the root's hubPreparedBridge, so BusHub's applyPreparedHub
+# and discardPreparedHub, which the replay exports, are unexported again.
 #
 # What stays in the root, and why (approvaldurable_wire.go): the pending card, its prepared approval and the fleet's
 # lock, which the deadline's update, the restored card's rehydration and the live-card check of the reconcile read

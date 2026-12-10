@@ -46,13 +46,6 @@ type extDurableExecutor interface {
 	ExecuteDurableApproval(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error)
 }
 
-// hubPreparedBridge is implemented by the root's BusHub to apply or discard hub-retained settings across manager
-// restarts.
-type hubPreparedBridge interface {
-	ApplyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
-	DiscardPreparedHub(ctx context.Context, interactionID, status string)
-}
-
 type preparedExecutor func(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error)
 type preparedDiscarder func(ctx context.Context, d approvalops.Durable, status string)
 
@@ -83,7 +76,7 @@ func (c *Component) ensurePreparedExecutorsLocked() {
 		execute: c.host.ExecuteMessageSend,
 		discard: c.host.DiscardMessageSend,
 	}
-	if _, ok := c.host.Hub().(hubPreparedBridge); ok {
+	if c.host.HubKeepsSettings() {
 		b.entries[approvalops.FamilyHubSetting] = preparedExecutorEntry{
 			execute: c.executeDurableHubSetting,
 			discard: c.discardDurableHubSetting,
@@ -705,17 +698,9 @@ func (c *Component) executeDurableHubSetting(ctx context.Context, d approvalops.
 	if !r.UserAllowed() || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
 	}
-	bridge, ok := c.host.Hub().(hubPreparedBridge)
-	if !ok {
-		return "", fmt.Errorf("%w: hub prepared approval bridge is unavailable", approvalops.ErrNotApplied)
-	}
-	return bridge.ApplyPreparedHub(ctx, d.InteractionID(), r)
+	return c.host.ApplyHubSetting(ctx, d.InteractionID(), r)
 }
 
 func (c *Component) discardDurableHubSetting(ctx context.Context, d approvalops.Durable, status string) {
-	bridge, ok := c.host.Hub().(hubPreparedBridge)
-	if !ok {
-		return
-	}
-	bridge.DiscardPreparedHub(ctx, d.InteractionID(), status)
+	c.host.DiscardHubSetting(ctx, d.InteractionID(), status)
 }

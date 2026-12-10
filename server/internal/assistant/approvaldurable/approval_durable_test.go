@@ -352,22 +352,27 @@ func TestAssistantSettingNeedsTheOwnersYes(t *testing.T) {
 	}
 }
 
-// A setting the hub keeps is applied or discarded by the hub, by card.
+// A setting the hub keeps is applied or discarded by the hub, by card, and only an owner's own allow applies it.
 func TestHubSettingGoesToTheHub(t *testing.T) {
-	hub := &bridgeHub{}
 	h := newFakeHost(t)
-	h.hub = hub
+	h.hubKeeps = true
 	c := New(h)
 	d := BuildHubSetting(proto.Interaction{ID: "ix1", MachineID: "m1", SessionID: "s1"}, "", "", "")
 	if d == nil || d.ToolName() != "persona_settings" {
 		t.Fatalf("descriptor %+v", d)
+	}
+	if _, err := run(c, *d, proto.Resolution{Dismiss: true}); !errors.Is(err, approvalops.ErrNotApplied) {
+		t.Fatalf("a dismissed card: %v, want ErrNotApplied", err)
+	}
+	if len(h.asked) != 0 {
+		t.Fatalf("a dismissed card asked %q", h.asked)
 	}
 	if out, err := run(c, *d, allow()); err != nil || out != "applied" {
 		t.Fatalf("applied %q %v", out, err)
 	}
 	entry, _ := c.preparedExecutorFor(approvalops.FamilyHubSetting)
 	entry.discard(context.Background(), *d, "expired")
-	if want := []string{"apply ix1", "discard ix1 expired"}; !slices.Equal(hub.asked, want) {
-		t.Fatalf("hub asked %q, want %q", hub.asked, want)
+	if want := []string{"hub apply ix1", "hub discard ix1 expired"}; !slices.Equal(h.asked, want) {
+		t.Fatalf("asked %q, want %q", h.asked, want)
 	}
 }

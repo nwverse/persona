@@ -19,19 +19,22 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the durable approvals take from the rest of the assistant: the platform's base, the hub as its port,
-// and what they ask of the other parts, each one narrow question in values (docs/server/architecture.md "The
+// Host is what the durable approvals take from the rest of the assistant: the platform's base and what they ask of
+// the other parts, the hub among them, each one narrow question in values (docs/server/architecture.md "The
 // assistant root package"). The fleet's pending cards and the approval journal stay the root's. The root's
 // approvaldurable_wire.go implements it.
 type Host interface {
 	platform.Base
 
+	// ApplyHubSetting carries out the setting the hub keeps for prepared card interactionID once the owner answered r
+	// (fleet.approval_apply): approvalops.ErrStale when the hub finds it stale, approvalops.ErrNotApplied when the
+	// hub keeps no settings (see HubKeepsSettings).
+	ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
 	// ApplyOwnSetting applies a persona_settings card's change to the assistant's own setting key, asked from call,
 	// once the owner allowed it: approvalops.ErrStale when the change no longer reads as the card proposed it
 	// (proposal, in lang, else the owner's language) or no longer has its effect (expectedDigest).
@@ -41,6 +44,9 @@ type Host interface {
 	ApprovalWaitingWindow() time.Duration
 	// BatchSettingsHooks are the settings tool's hooks for a batch of the assistant's own settings asked from call.
 	BatchSettingsHooks(call assistantwire.ToolCall) settings.BatchHooks
+	// DiscardHubSetting drops the setting the hub keeps for prepared card interactionID, which ended (status) without
+	// its answer being carried out (fleet.approval_discard); nothing when the hub keeps no settings.
+	DiscardHubSetting(ctx context.Context, interactionID string, status string)
 	// DiscardMessageSend is told that a card of the message send's family ended (status) without its answer being
 	// carried out (the root's outbound sender, which records an owner's decline).
 	DiscardMessageSend(ctx context.Context, d approvalops.Durable, status string)
@@ -58,8 +64,9 @@ type Host interface {
 	HasApprovalJournal(ctx context.Context, ix proto.Interaction) (bool, error)
 	// HistoryTimeout bounds one read or write of a card's rows (the root's historyTimeout, which tests shorten).
 	HistoryTimeout() time.Duration
-	// Hub is the hub; the one that keeps settings for prepared cards (the root's BusHub) carries out their answers.
-	Hub() ports.Hub
+	// HubKeepsSettings says whether the hub keeps the settings of prepared cards (the root's BusHub), so that a card
+	// of the hub setting's family can be carried out or dropped after a restart.
+	HubKeepsSettings() bool
 	// LivePreparedCreatedAt is when card id, which this manager holds with a durable prepared approval, was created;
 	// false when it holds no such card.
 	LivePreparedCreatedAt(id string) (time.Time, bool)

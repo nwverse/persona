@@ -513,6 +513,20 @@ type approvaldurableHost struct {
 
 var _ approvaldurable.Host = approvaldurableHost{}
 
+// hubPreparedBridge is implemented by BusHub to apply or discard hub-retained settings across manager restarts.
+type hubPreparedBridge interface {
+	applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
+	discardPreparedHub(ctx context.Context, interactionID, status string)
+}
+
+func (h approvaldurableHost) ApplyHubSetting(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
+	bridge, ok := h.s.hub.(hubPreparedBridge)
+	if !ok {
+		return "", fmt.Errorf("%w: hub prepared approval bridge is unavailable", approvalops.ErrNotApplied)
+	}
+	return bridge.applyPreparedHub(ctx, interactionID, r)
+}
+
 func (h approvaldurableHost) ApplyOwnSetting(ctx context.Context, call ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
 	s := h.s
 	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value}); err != nil {
@@ -547,6 +561,12 @@ func (h approvaldurableHost) ApprovalWaitingWindow() time.Duration { return appr
 
 func (h approvaldurableHost) BatchSettingsHooks(call ToolCall) settings.BatchHooks {
 	return h.s.batchSettingsHooks(call)
+}
+
+func (h approvaldurableHost) DiscardHubSetting(ctx context.Context, interactionID, status string) {
+	if bridge, ok := h.s.hub.(hubPreparedBridge); ok {
+		bridge.discardPreparedHub(ctx, interactionID, status)
+	}
 }
 
 func (h approvaldurableHost) DiscardMessageSend(ctx context.Context, d approvalops.Durable, status string) {
@@ -594,7 +614,10 @@ func (h approvaldurableHost) HasApprovalJournal(ctx context.Context, ix proto.In
 
 func (h approvaldurableHost) HistoryTimeout() time.Duration { return historyTimeout }
 
-func (h approvaldurableHost) Hub() Hub { return h.s.hub }
+func (h approvaldurableHost) HubKeepsSettings() bool {
+	_, ok := h.s.hub.(hubPreparedBridge)
+	return ok
+}
 
 func (h approvaldurableHost) LivePreparedCreatedAt(id string) (time.Time, bool) {
 	h.s.fleet.mu.Lock()

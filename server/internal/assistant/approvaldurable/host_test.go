@@ -8,27 +8,32 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeHost is the component's Host in its tests: the platform's fake, a hub (none unless a test gives one), a
-// waiting window, and what the component asked of the rest of the assistant, kept in the order it asked.
+// fakeHost is the component's Host in its tests: the platform's fake, whether the hub keeps the settings of prepared
+// cards (not unless a test says so), a waiting window, and what the component asked of the rest of the assistant,
+// kept in the order it asked.
 type fakeHost struct {
 	*platformtest.FakeBase
-	hub     ports.Hub
-	window  time.Duration
-	live    map[string]time.Time
-	journal bool
-	asked   []string
+	hubKeeps bool
+	window   time.Duration
+	live     map[string]time.Time
+	journal  bool
+	asked    []string
 }
 
 var _ Host = (*fakeHost)(nil)
 
 func newFakeHost(t *testing.T) *fakeHost {
 	return &fakeHost{FakeBase: platformtest.NewBase(t), live: map[string]time.Time{}}
+}
+
+func (h *fakeHost) ApplyHubSetting(_ context.Context, interactionID string, _ proto.Resolution) (string, error) {
+	h.asked = append(h.asked, "hub apply "+interactionID)
+	return "applied", nil
 }
 
 func (h *fakeHost) ApplyOwnSetting(_ context.Context, call assistantwire.ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
@@ -40,6 +45,10 @@ func (h *fakeHost) ApprovalWaitingWindow() time.Duration { return h.window }
 
 func (h *fakeHost) BatchSettingsHooks(assistantwire.ToolCall) settings.BatchHooks {
 	return settings.BatchHooks{}
+}
+
+func (h *fakeHost) DiscardHubSetting(_ context.Context, interactionID, status string) {
+	h.asked = append(h.asked, "hub discard "+interactionID+" "+status)
 }
 
 func (h *fakeHost) DiscardMessageSend(_ context.Context, d approvalops.Durable, status string) {
@@ -71,7 +80,7 @@ func (h *fakeHost) HasApprovalJournal(context.Context, proto.Interaction) (bool,
 
 func (h *fakeHost) HistoryTimeout() time.Duration { return time.Second }
 
-func (h *fakeHost) Hub() ports.Hub { return h.hub }
+func (h *fakeHost) HubKeepsSettings() bool { return h.hubKeeps }
 
 func (h *fakeHost) LivePreparedCreatedAt(id string) (time.Time, bool) {
 	at, ok := h.live[id]
@@ -92,21 +101,6 @@ func (h *fakeHost) RestoresItself(ix proto.Interaction) bool { return ix.ToolNam
 
 func (h *fakeHost) TellResolved(done assistantwire.FleetResolved) {
 	h.asked = append(h.asked, "resolved "+string(done.ID))
-}
-
-// bridgeHub is a hub that keeps settings for prepared cards (the root's BusHub): it applies or discards them by card.
-type bridgeHub struct {
-	ports.Hub
-	asked []string
-}
-
-func (b *bridgeHub) ApplyPreparedHub(_ context.Context, interactionID string, _ proto.Resolution) (string, error) {
-	b.asked = append(b.asked, "apply "+interactionID)
-	return "applied", nil
-}
-
-func (b *bridgeHub) DiscardPreparedHub(_ context.Context, interactionID, status string) {
-	b.asked = append(b.asked, "discard "+interactionID+" "+status)
 }
 
 // extensions are the extensions' tools when they execute a durable approval themselves (extmgr.Manager).
@@ -133,7 +127,7 @@ func TestNewTakesNoService(t *testing.T) {
 	if plain.hasPreparedExecutor(approvalops.FamilyHubSetting) {
 		t.Error("a hub that keeps no settings has an executor for them")
 	}
-	if !New(&fakeHost{FakeBase: platformtest.NewBase(t), hub: &bridgeHub{}}).hasPreparedExecutor(approvalops.FamilyHubSetting) {
+	if !New(&fakeHost{FakeBase: platformtest.NewBase(t), hubKeeps: true}).hasPreparedExecutor(approvalops.FamilyHubSetting) {
 		t.Error("no executor for the settings a hub keeps")
 	}
 
