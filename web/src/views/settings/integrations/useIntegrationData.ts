@@ -39,8 +39,8 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
   const capabilities = mode.mode === "capabilities";
   const projected = mode.mode === "projection";
   const moduleId = view.kind === "builtin_module" ? view.id : undefined;
-  const needsCatalog = view.kind === "list" || split || view.kind === "source" || view.kind === "builtin" || !!moduleId;
-  const projectCapabilitiesCatalog = capabilities && needsCatalog;
+  const needsCatalog = view.kind === "list" || split || view.kind === "source" || view.kind === "builtin";
+  const projectCapabilitiesCatalog = capabilities && (needsCatalog || !!moduleId);
   const projectV1Catalog = projected && needsCatalog;
   const projectCatalog = projectCapabilitiesCatalog || projectV1Catalog;
   const needsLegacyModules = (legacy || projected) && (view.kind === "list" || split || !!moduleId);
@@ -50,7 +50,8 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
 
   const { client } = useScopedAssistant(ownedAssistant(manager), "integrations", "catalog");
   const legacyCatalog = useLegacyCatalogAdapter(legacy, client);
-  const legacyAccess = useIntegrationRead(manager, "legacy-integration-access", "", legacy && showDetail ? readLegacySettingsAccess : undefined);
+  const checkLegacyAccess = legacy && showDetail && !moduleId;
+  const legacyAccess = useIntegrationRead(manager, "legacy-integration-access", "", checkLegacyAccess ? readLegacySettingsAccess : undefined);
   const legacyModules = useIntegrationRead(manager, "legacy-module-switches", "", needsLegacyModules ? readLegacyModules : undefined);
   const capCatalog = useCapabilitiesCatalogProjection(manager, projectCapabilitiesCatalog);
   const v1Catalog = useIntegrationCatalogProjection(manager, projectV1Catalog);
@@ -79,10 +80,10 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
     if (useV1Detail) refreshV1Detail();
     if (projectCapabilitiesCatalog) refreshCapCatalog();
     if (projectV1Catalog) refreshV1Catalog();
-    if (legacy && showDetail) refreshAccess();
+    if (checkLegacyAccess) refreshAccess();
     if (needsLegacyModules) refreshLegacyModules();
   }, [
-    legacy, showDetail, useCapabilityDetail, useV1Detail, projectCapabilitiesCatalog, projectV1Catalog,
+    checkLegacyAccess, useCapabilityDetail, useV1Detail, projectCapabilitiesCatalog, projectV1Catalog,
     needsLegacyModules, refreshLegacyModules, refreshCapDetail, refreshV1Detail, refreshCapCatalog, refreshV1Catalog, refreshAccess,
   ]);
   const reloadCatalog = useCallback(() => {

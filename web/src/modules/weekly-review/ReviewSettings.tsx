@@ -1,4 +1,4 @@
-// Settings › Weekly review (docs/assistant/weekly-review.md "Settings"): whether Persona prepares a review on its own
+// Settings › Integrations › Weekly review (docs/assistant/weekly-review.md "Settings"): whether Persona prepares a review on its own
 // each week and when, what it may read, Review my week, and the past reviews. Off by default; every change is the whole
 // settings object, saved at once (the hub answers the settings now in force).
 import { useEffect, useRef, useState } from "react";
