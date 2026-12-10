@@ -28,7 +28,9 @@
 # What stays in the root, and why: convattention_wire.go (the accessor, the Host, the forwarder), the fan-out of
 # conversation_fanout.go (it reaches the relay book's types), and the tests that run the scan through the whole
 # Service's session lists (conversation_attention_readloop_test.go, conversation_attention_scope_test.go's
-# TestMainConversationAttentionPrecomputedOnSessionList) on the hooks.
+# TestMainConversationAttentionPrecomputedOnSessionList) on the hooks, and conversation_attention_scope_test.go's
+# TestMainConversationWaitingCountAndExactItems, which counts the main row's waiting cards through the root's
+# inventory decoration and the fleet's interactions.
 
 # The main conversation's row as its node lists it: platform.SessionLookup, which the Host embeds beside platform.Base.
 base nodeSession NodeSession
