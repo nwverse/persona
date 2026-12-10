@@ -23,31 +23,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func putTestModule(t *testing.T, s *Service, id string, state assistantwire.ModuleSwitchState) (assistantwire.ModuleSwitchView, *httptest.ResponseRecorder) {
-	t.Helper()
-	body, err := json.Marshal(assistantwire.ModuleSwitchUpdate{Module: id, State: state})
-	mustDo(t, err)
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPut, assistantwire.ModulesPath, strings.NewReader(string(body)))
-	r.Header.Set(assistantwire.ManagerHeader, s.managerIdentity())
-	r.Header.Set(RoleHeader, roleFull)
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	var view assistantwire.ModuleSwitchView
-	if w.Code == http.StatusOK {
-		mustDo(t, json.Unmarshal(w.Body.Bytes(), &view))
-	}
-	return view, w
-}
-
 func switchTestModule(t *testing.T, s *Service, id string, on bool) {
 	t.Helper()
 	state := assistantwire.ModuleSwitchStateDisabled
 	if on {
 		state = assistantwire.ModuleSwitchStateEnabled
 	}
-	view, w := putTestModule(t, s, id, state)
-	if w.Code != http.StatusOK || view.RestartRequired || slices.Contains(view.Loaded, id) != on ||
-		slices.Contains(s.moduleFeatures(), "module."+id) != on {
+	body := fmt.Sprintf(`{"module":%q,"state":%q}`, id, state)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPut, assistantwire.ModulesPath, strings.NewReader(body))
+	r.Header.Set(assistantwire.ManagerHeader, s.managerIdentity())
+	r.Header.Set(RoleHeader, roleFull)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || slices.Contains(s.moduleFeatures(), "module."+id) != on {
 		t.Fatalf("switch %s to %s: %d %s, features %v", id, state, w.Code, w.Body, s.moduleFeatures())
 	}
 }

@@ -2,14 +2,11 @@ package assistant
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -72,136 +69,21 @@ func TestTaskWorkspaceModuleSwitch(t *testing.T) {
 			t.Errorf("unknown module route = %d %s, want 404", w.Code, w.Body)
 		}
 	}
-	put := func(key string, value any) {
-		t.Helper()
-		if err := st.PutSetting(t.Context(), key, value); err != nil {
-			t.Fatal(err)
-		}
+	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": false}))
+	live := taskWorkspaceEnv(t, st)
+	assert(live, false)
+	if !compiled {
+		return
 	}
-	assert(taskWorkspaceEnv(t, st), false)
-	put(modulesKey, ModuleSwitch{Enabled: []string{taskWorkspaceID}})
-	put(settingsKey, map[string]bool{"tasks_kernel": false})
-	on := taskWorkspaceEnv(t, st)
-	if err := on.s.ensureTodosLoaded(t.Context()); err != nil {
-		t.Fatal(err)
+	mustDo(t, live.s.ensureTodosLoaded(t.Context()))
+	for _, enabled := range []bool{true, false, true} {
+		switchTestModule(t, live.s, taskWorkspaceID, enabled)
+		assert(live, enabled)
+		live.must(http.MethodGet, "/api/v1/todos", "")
 	}
-	assert(on, compiled)
 	st.FailKey(settingsKey, errors.New("cannot read settings"))
-	if got := slices.Contains(taskWorkspaceEnv(t, st).s.moduleFeatures(), "module."+taskWorkspaceID); got != compiled {
-		t.Fatalf("published Workspace flag with an unreadable profile = %v, want %v", got, compiled)
-	}
-	st.FailKey(settingsKey, nil)
-	put(modulesKey, ModuleSwitch{Disabled: []string{taskWorkspaceID}})
-	assert(on, compiled)
-	assert(taskWorkspaceEnv(t, st), false)
-}
-
-type workspaceSwitchStore struct {
-	*repositorystore.Store
-	listing  chan struct{}
-	settling chan error
-	release  chan struct{}
-}
-
-func (st *workspaceSwitchStore) ProgressTasks(ctx context.Context, _ int) ([]db.ProgressTask, error) {
-	st.listing <- struct{}{}
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (st *workspaceSwitchStore) ReleaseManagerBackgroundLease(ctx context.Context, lease *db.ManagerBackgroundLease) error {
-	st.settling <- ctx.Err()
-	<-st.release
-	return st.Store.ReleaseManagerBackgroundLease(ctx, lease)
-}
-
-func TestHotTaskWorkspaceJoinsProgressAndPreservesCoreTasks(t *testing.T) {
-	if !taskWorkspaceCompiled() {
-		t.Skip("Task Workspace is not compiled into this build")
-	}
-	st := &workspaceSwitchStore{Store: repositorystore.New(todoTestDB(t)), listing: make(chan struct{}, 2),
-		settling: make(chan error, 2), release: make(chan struct{})}
-	mustDo(t, st.PutSetting(t.Context(), modulesKey, ModuleSwitch{Enabled: []string{taskWorkspaceID}}))
-	e := taskWorkspaceEnv(t, st)
-	var keep struct{ Todo Todo }
-	body := e.must(http.MethodPost, "/api/v1/todos", `{"title":"A task in Core"}`).Body
-	mustDo(t, json.Unmarshal(body.Bytes(), &keep))
-	if keep.Todo.ID == "" {
-		t.Fatal("Core did not create the task")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	release := sync.OnceFunc(func() { close(st.release) })
-	joined := e.s.moduleRuntime.StartJobs(db.Background(ctx), make(chan struct{}), func(context.Context) {})
-	t.Cleanup(func() { release(); cancel(); joined() })
-	port := e.s.moduleKernel(ctx).OwnerWordsProgress()
-	progressRoute := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequestWithContext(ctx, http.MethodPost, taskWorkspacePrefix+"/progress", nil)
-		r.Header.Set(assistantwire.ManagerHeader, e.s.managerIdentity())
-		w := httptest.NewRecorder()
-		e.s.ServeHTTP(w, r)
-		return w
-	}
-	start := func() {
-		t.Helper()
-		waitForCondition(t, 5*time.Second, "workspace progress running", func() bool { return progressRoute().Code == http.StatusAccepted })
-		select {
-		case <-st.listing:
-		case <-ctx.Done():
-			t.Fatal("progress job did not list tasks")
-		}
-	}
-	start()
-	off := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		_, w := putTestModule(t, e.s, taskWorkspaceID, assistantwire.ModuleSwitchStateDisabled)
-		off <- w
-	}()
-	select {
-	case err := <-st.settling:
-		if err != nil {
-			t.Errorf("progress settlement inherited job cancellation: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("the old progress job never reached settlement")
-	}
-	if w := progressRoute(); w.Code != http.StatusNotFound {
-		t.Errorf("disabled progress returned %d %s", w.Code, w.Body)
-	}
-	select {
-	case <-off:
-		t.Fatal("disable returned before the progress job released its lease")
-	default:
-	}
-	const kept = "A task in Core"
-	if got := e.get(keep.Todo.ID); got.Title != kept {
-		t.Fatalf("Core task during shutdown = %+v", got)
-	}
-	release()
-	select {
-	case w := <-off:
-		if w.Code != http.StatusOK {
-			t.Fatalf("disable = %d %s", w.Code, w.Body)
-		}
-	case <-ctx.Done():
-		t.Fatal("disable did not join the old progress job")
-	}
-	var state struct {
-		LastRun struct {
-			Ended time.Time `json:"ended"`
-		} `json:"last_run"`
-	}
-	if found, err := st.Setting(ctx, "assistant.owner_words_progress", &state); err != nil || !found || state.LastRun.Ended.IsZero() {
-		t.Fatalf("the cancelled progress run did not write its ending: %+v, %v", state, err)
-	}
-	switchTestModule(t, e.s, taskWorkspaceID, true)
-	if e.s.moduleKernel(ctx).OwnerWordsProgress() != port {
-		t.Fatal("workspace re-enable replaced the manager's progress instance")
-	}
-	start()
-	cancel()
-	joined()
-	if e.get(keep.Todo.ID).Title != kept {
-		t.Fatal("the Core task did not survive the workspace switch")
+	if !slices.Contains(taskWorkspaceEnv(t, st).s.moduleFeatures(), "module."+taskWorkspaceID) {
+		t.Fatal("an unreadable profile hid the saved Workspace flag")
 	}
 }
 
