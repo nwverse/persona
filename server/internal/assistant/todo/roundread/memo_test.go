@@ -1,7 +1,6 @@
 package roundread
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
