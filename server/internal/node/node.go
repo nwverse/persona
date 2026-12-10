@@ -3846,13 +3846,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
-			Dir               string                           `json:"dir"`
-			MCPMounts         assistantwire.AssistantMCPMounts `json:"mcp_mounts"`
-			ClaudeMD          string                           `json:"claude_md"`
-			WorkGuideMD       string                           `json:"work_guide_md"`
-			WorkGuideFeatures nodeproto.WorkGuideFeatures      `json:"work_guide_features"`
-			ViewsGuideMD      string                           `json:"views_guide_md"`
-			SettingsV2        bool                             `json:"settings_v2"`
+			Dir               string                             `json:"dir"`
+			MCPMounts         assistantwire.AssistantMCPMounts   `json:"mcp_mounts"`
+			PinnedSkills      assistantwire.PinnedSkillSelection `json:"pinned_skills"`
+			ClaudeMD          string                             `json:"claude_md"`
+			WorkGuideMD       string                             `json:"work_guide_md"`
+			WorkGuideFeatures nodeproto.WorkGuideFeatures        `json:"work_guide_features"`
+			ViewsGuideMD      string                             `json:"views_guide_md"`
+			SettingsV2        bool                               `json:"settings_v2"`
 			// NonClaude carries runtime-neutral instructions.
 			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// ExtensionInstructionsIndex carries opt-in indexed extension instructions and managed reference files.
@@ -3954,6 +3955,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				// Keep the complete view procedure until its own managed skill is ready.
 				a.ClaudeMD = a.WorkGuideMD
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
+			}
+		}
+		if section, _ := assistantskills.PinnedSection(a.PinnedSkills); section != "" {
+			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
+				if *instructions != "" {
+					*instructions += section
+				}
 			}
 		}
 		if a.Space != nil {

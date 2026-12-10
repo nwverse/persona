@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -32,16 +34,16 @@ const (
 
 // ManagedMCPServer is the public view, distinct from the launch configuration that contains secrets.
 type ManagedMCPServer struct {
-	Name        string            `json:"name"`
-	Source      MCPServerSource   `json:"source"`
-	ExtensionID string            `json:"extension_id,omitempty"`
-	Transport   MCPTransport      `json:"transport"`
-	Command     string            `json:"command,omitempty"`
-	URLHost     string            `json:"url_host,omitempty"`
-	Enabled     bool              `json:"enabled"`
-	PinMode     CapabilityPinMode `json:"pin_mode"`
-	EnvKeys     []string          `json:"env_keys"`
-	HasSecrets  bool              `json:"has_secrets"`
+	Name        string              `json:"name"`
+	Source      MCPServerSource     `json:"source"`
+	ExtensionID wireids.ExtensionID `json:"extension_id,omitempty"`
+	Transport   MCPTransport        `json:"transport"`
+	Command     string              `json:"command,omitempty"`
+	URLHost     string              `json:"url_host,omitempty"`
+	Enabled     bool                `json:"enabled"`
+	PinMode     CapabilityPinMode   `json:"pin_mode"`
+	EnvKeys     []string            `json:"env_keys"`
+	HasSecrets  bool                `json:"has_secrets"`
 }
 
 type ManagedMCPServers struct {
@@ -52,23 +54,23 @@ type ManagedMCPServers struct {
 // MCPServerUpdate patches a single entry. A missing field preserves the saved value, and a null env value deletes
 // that key. Extension entries accept a pin choice only, addressed by their contribution name and extension ID.
 type MCPServerUpdate struct {
-	Name        string             `json:"name"`
-	Source      MCPServerSource    `json:"source"`
-	ExtensionID string             `json:"extension_id,omitempty"`
-	Transport   MCPTransport       `json:"transport,omitempty"`
-	Command     *string            `json:"command,omitempty"`
-	Args        []string           `json:"args,omitempty"`
-	URL         *string            `json:"url,omitempty"`
-	Env         map[string]*string `json:"env,omitempty"`
-	Enabled     *bool              `json:"enabled,omitempty"`
-	PinMode     CapabilityPinMode  `json:"pin_mode,omitempty"`
-	Delete      bool               `json:"delete,omitempty"`
+	Name        string              `json:"name"`
+	Source      MCPServerSource     `json:"source"`
+	ExtensionID wireids.ExtensionID `json:"extension_id,omitempty"`
+	Transport   MCPTransport        `json:"transport,omitempty"`
+	Command     *string             `json:"command,omitempty"`
+	Args        []string            `json:"args,omitempty"`
+	URL         *string             `json:"url,omitempty"`
+	Env         map[string]*string  `json:"env,omitempty"`
+	Enabled     *bool               `json:"enabled,omitempty"`
+	PinMode     CapabilityPinMode   `json:"pin_mode,omitempty"`
+	Delete      bool                `json:"delete,omitempty"`
 }
 
 type ExtensionMCPPin struct {
-	ExtensionID string            `json:"extension_id"`
-	Name        string            `json:"name"`
-	Mode        CapabilityPinMode `json:"mode"`
+	ExtensionID wireids.ExtensionID `json:"extension_id"`
+	Name        string              `json:"name"`
+	Mode        CapabilityPinMode   `json:"mode"`
 }
 
 // MCPServerMount is private to Manager -> Node preparation. The node gives Env only to the stdio server.
@@ -87,8 +89,37 @@ type AssistantMCPMounts struct {
 }
 
 type CLICapabilitiesRequest struct {
-	Launcher string `json:"launcher"`
-	Cwd      string `json:"cwd,omitempty"`
+	Launcher     string               `json:"launcher"`
+	Cwd          string               `json:"cwd,omitempty"`
+	Language     string               `json:"language,omitempty"`
+	PinnedSkills PinnedSkillSelection `json:"pinned_skills,omitzero"`
+}
+
+type PinnedSkillSelection struct {
+	Names    []string `json:"names,omitempty"`
+	Language string   `json:"language,omitempty"`
+}
+
+type PinnedSkillStatus string
+
+const (
+	PinnedSkillIncluded    PinnedSkillStatus = "included"
+	PinnedSkillTruncated   PinnedSkillStatus = "truncated"
+	PinnedSkillOverBudget  PinnedSkillStatus = "over_budget"
+	PinnedSkillUnavailable PinnedSkillStatus = "unavailable"
+)
+
+type PinnedSkillSummary struct {
+	Name   string            `json:"name"`
+	Bytes  int               `json:"bytes"`
+	Status PinnedSkillStatus `json:"status"`
+}
+
+type PinnedSkillSummaries struct {
+	Bytes     int                  `json:"bytes"`
+	Limit     int                  `json:"limit_bytes"`
+	ItemLimit int                  `json:"item_limit_bytes"`
+	Items     []PinnedSkillSummary `json:"items"`
 }
 
 type CLICapabilitiesStatus string
@@ -135,13 +166,14 @@ type LocalMCPServer struct {
 }
 
 type CLICapabilities struct {
-	Launcher   string                `json:"launcher"`
-	Engine     CLIEngine             `json:"engine,omitempty"`
-	Status     CLICapabilitiesStatus `json:"status"`
-	StatusText string                `json:"status_text,omitempty"`
-	Tools      []CLIBuiltinTool      `json:"tools"`
-	Servers    []LocalMCPServer      `json:"mcp_servers"`
-	Files      []CLIConfigFile       `json:"config_files"`
+	Launcher       string                `json:"launcher"`
+	Engine         CLIEngine             `json:"engine,omitempty"`
+	Status         CLICapabilitiesStatus `json:"status"`
+	StatusText     string                `json:"status_text,omitempty"`
+	Tools          []CLIBuiltinTool      `json:"tools"`
+	Servers        []LocalMCPServer      `json:"mcp_servers"`
+	Files          []CLIConfigFile       `json:"config_files"`
+	SkillSummaries *PinnedSkillSummaries `json:"pinned_skill_summaries,omitempty"`
 }
 
 // MCPCommandLabel drops paths and accepts only bare executable names. In particular a shell command line,
@@ -223,6 +255,40 @@ type CLIBuiltinTool struct {
 	Name        string          `json:"name"`
 	Category    CLIToolCategory `json:"category"`
 	Description string          `json:"description,omitempty"`
+}
+
+// DescriptionKey is the localization key for a built-in tool.
+func (t CLIBuiltinTool) DescriptionKey() string {
+	return "cli-capabilities.tool_" + t.descriptionName()
+}
+
+func (t CLIBuiltinTool) descriptionName() string {
+	switch t.Name {
+	case "Bash", "PowerShell", "exec_command", "run_command":
+		return "command"
+	case "Read", "read_file":
+		return "read"
+	case "Edit", "edit_file":
+		return "edit"
+	case "Write", "write_file":
+		return "write"
+	case "NotebookEdit", "notebook_edit":
+		return "notebook"
+	case "Grep", "grep_search":
+		return "grep"
+	case "Glob", "find_by_name":
+		return "find"
+	case "WebSearch", "web_search", "search_web":
+		return "search_web"
+	case "WebFetch", "read_url_content":
+		return "fetch"
+	case "Agent", "spawn_agent", "invoke_subagent":
+		return "spawn_agent"
+	case "AskUserQuestion", "request_user_input", "ask_question":
+		return "question"
+	default:
+		return t.Name
+	}
 }
 
 type cliToolGroup struct {

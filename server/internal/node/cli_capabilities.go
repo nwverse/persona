@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -53,6 +55,11 @@ func (n *Node) cliCapabilities(in assistantwire.CLICapabilitiesRequest) assistan
 	engine := n.cliCapabilityEngine(in.Launcher)
 	out := assistantwire.CLICapabilities{Launcher: in.Launcher, Engine: engine, Tools: assistantwire.CLIBuiltins(engine),
 		Status: assistantwire.CLICapabilitiesNoConfig, Servers: []assistantwire.LocalMCPServer{}, Files: []assistantwire.CLIConfigFile{}}
+	lang := i18n.Resolve(in.Language)
+	for i, tool := range out.Tools {
+		out.Tools[i].Description = i18n.T(lang, tool.DescriptionKey())
+	}
+	_, out.SkillSummaries = assistantskills.PinnedSection(in.PinnedSkills)
 	var files []string
 	switch engine {
 	case assistantwire.CLIClaude:

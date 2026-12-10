@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const mcpServersSetting = "assistant.custom_mcp_servers"
@@ -99,13 +100,13 @@ func (s savedMCPServers) public(extensions []proto.AssistantMCPServer, available
 	for _, server := range extensions {
 		mode := assistantwire.CapabilityPinDefault
 		for _, pin := range s.ExtensionPins {
-			if pin.ExtensionID == server.Plugin && pin.Name == server.ID {
+			if pin.ExtensionID == wireids.ExtensionID(server.Plugin) && pin.Name == server.ID {
 				mode = pin.Mode
 				break
 			}
 		}
 		out.Servers = append(out.Servers, assistantwire.ManagedMCPServer{Name: server.ID, Source: assistantwire.MCPServerExtension,
-			ExtensionID: server.Plugin, Transport: assistantwire.MCPStdio, Command: assistantwire.MCPCommandLabel(server.Command),
+			ExtensionID: wireids.ExtensionID(server.Plugin), Transport: assistantwire.MCPStdio, Command: assistantwire.MCPCommandLabel(server.Command),
 			Enabled: true, PinMode: mode, EnvKeys: []string{}})
 	}
 	return out
@@ -201,7 +202,7 @@ func validMCPUpdate(in assistantwire.MCPServerUpdate, extensions []proto.Assista
 		return in.ExtensionID == "" && (!in.Delete || !customFields && in.PinMode == "")
 	case assistantwire.MCPServerExtension:
 		return !in.Delete && !customFields && in.PinMode != "" && slices.ContainsFunc(extensions, func(s proto.AssistantMCPServer) bool {
-			return s.ID == in.Name && s.Plugin == in.ExtensionID
+			return s.ID == in.Name && wireids.ExtensionID(s.Plugin) == in.ExtensionID
 		})
 	default:
 		return false
