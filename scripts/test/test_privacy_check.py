@@ -1701,6 +1701,7 @@ class StagedScanTestBase(unittest.TestCase):
     run_command = PrivacyCheckIntegrationTests.run_command
     git = PrivacyCheckIntegrationTests.git
     scan = PrivacyCheckIntegrationTests.scan
+    write_lock = PrivacyCheckIntegrationTests.write_lock
     HIT = "private value (9 chars) from private-words.txt"
 
     def setUp(self):
