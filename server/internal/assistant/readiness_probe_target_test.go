@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// "Try it" checks the main conversation's next turn (readiness_probe_target.go, #10365): the launcher and model a
+// "Try it" checks the main conversation's next turn (readiness/readiness_probe_target.go, #10365): the launcher and model a
 // message would run, shaped as a turn of that conversation; a pass on another model, or from a node that ran the plain
 // check, never clears what the conversation's own turn said.
 
