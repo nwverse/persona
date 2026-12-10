@@ -174,15 +174,6 @@ func pageItem(v *wire.View, key string) wire.Component {
 	return wire.Component{}
 }
 
-func pageSection(v *wire.View, key string) (wire.Section, bool) {
-	for _, s := range v.Sections {
-		if s.Key == key {
-			return s, true
-		}
-	}
-	return wire.Section{}, false
-}
-
 func pagesRefused(err error, status int) bool {
 	var pe *extmgr.PagesError
 	return errors.As(err, &pe) && pe.Status == status
