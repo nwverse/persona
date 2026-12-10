@@ -98,8 +98,10 @@ type notifylogHost struct {
 
 var _ notifylog.Host = notifylogHost{}
 
+// NotificationsChanged sends through s, not h.s: hub's TestBroadcastTypes reads the root's sends by that receiver.
 func (h notifylogHost) NotificationsChanged(ctx context.Context) {
-	h.s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	s := h.s
+	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 }
 
 func (h notifylogHost) DeliveryFollowUp(ctx context.Context, id assistantwire.NotificationID) {
