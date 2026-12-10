@@ -88,6 +88,21 @@ describe("Mermaid scheduler", () => {
     expect(render).toHaveBeenCalledOnce();
   });
 
+  it("wakes an idle queue when a visible subscriber joins an offscreen job", async () => {
+    const render = vi.fn(draw);
+    renderFrames(render);
+    const scheduler = createMermaidScheduler();
+    const offscreen = scheduler.renderMermaid("shared", false, undefined, { current: "offscreen" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readMermaidSvg).toHaveBeenCalledExactlyOnceWith("shared", false);
+    expect(render).not.toHaveBeenCalled();
+
+    const visible = scheduler.renderMermaid("shared", false, undefined, { current: "visible" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(render).toHaveBeenCalledOnce();
+    await expect(Promise.all([visible, offscreen])).resolves.toEqual([svgFor("shared"), svgFor("shared")]);
+  });
+
   it("releases the queue at the deadline, removes the old document and ignores a late SVG", async () => {
     let finish!: (svg: string) => void;
     let renderSignal!: AbortSignal;

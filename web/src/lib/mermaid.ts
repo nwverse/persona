@@ -183,6 +183,7 @@ export function createMermaidScheduler({ timeoutMs = RENDER_TIMEOUT_MS } = {}) {
       const subscriber: Subscriber = { priority, resolve, reject, unsubscribe: () => signal?.removeEventListener("abort", abort) };
       pending.subscribers.add(subscriber);
       signal?.addEventListener("abort", abort, { once: true });
+      if (pending.state === "queued") notifyMermaidPriorityChanged();
     });
   }
 
