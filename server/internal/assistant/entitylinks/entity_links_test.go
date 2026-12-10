@@ -125,7 +125,6 @@ func TestAttachSessionStartLinksAutoIDsDoNotCollide(t *testing.T) {
 }
 
 // The links a start asks for are kept together or not at all, and each is new: a start never replaces a link.
-
 func TestAttachSessionStartLinksAreAllOrNothing(t *testing.T) {
 	c, _ := newFake(t)
 	if _, _, err := c.upsertEntityResource(t.Context(), proto.ResourceEntity{ID: "rfc-pools", Title: "Pools design"}); err != nil {
@@ -172,7 +171,6 @@ func TestAttachSessionStartLinksAreAllOrNothing(t *testing.T) {
 }
 
 // A resource's status is one of a closed set: another value is refused, and nothing is written.
-
 func TestEntityResourceStatusIsAClosedSet(t *testing.T) {
 	_, h := newFake(t)
 	for body, want := range map[string]int{
