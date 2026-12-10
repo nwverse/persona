@@ -17,7 +17,8 @@
 # (#19908's lane), profile.go (Settings v2) and feed_scope_test.go come back from the commit before the move and keep
 # the root's names, which feed_wire.go forwards (feedHiddenFromExtension, extensionViewConversations, openFeed,
 # extensionViewHidden, and the aliases extBriefBody and extBriefAcceptRow); feed/host_test.go and feed/feed_test.go,
-# on the platform's fake base; and the comments that name a moved name.
+# on the platform's fake base; the comments that name a moved name; and OpenFeed's receiver, which the codemod names
+# c, is s like the component's other methods', whose c is a cursor or a session.
 #
 # What stays in the root, and why: what tasks.go's feed route reads besides the component (the 404 an extension's
 # token gets, the clear window's type, context key and method, whose fields the route reads), and the feed as the
@@ -25,8 +26,9 @@
 # archived cards left out), which is #19908's presentation and logical history's archive; the narrow reads of the
 # to-dos, the later asks, the routines and the feed kept without a database, in the adapter; and the integration
 # tests, which read the feed through the whole Service (feed_scope_test.go, feed_pagination_test.go,
-# feed_plans_test.go, conversation_branches_test.go, start_defaults_test.go). The debt: the root's forwarders above,
-# and ExtBriefBody and ExtBriefAcceptRow, exported only because feed_scope_test.go builds and reads a brief's body.
+# feed_plans_test.go, conversation_branches_test.go, start_defaults_test.go). The debt: the root's forwarders above;
+# ExtBriefBody and ExtBriefAcceptRow, exported only because feed_scope_test.go builds and reads a brief's body; and
+# the comment on tasks.go's feed route (#19908's file) that still names feed_scope.go, which should name feed_wire.go.
 
 # The Service members the component reaches through its Host, under the names it gives them.
 host feedMachineAllowed MachineAllowed

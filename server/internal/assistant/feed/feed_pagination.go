@@ -63,13 +63,13 @@ func (s *Component) Page(ctx context.Context, conversation string, since time.Ti
 // OpenFeed is page with what a bounded feed read adds from before its window: the cards in (floor, before] that
 // still ask something of the owner (feedwindow.Open), at most the newest feedPage, as the apps read them, all in
 // (at, id) order. A card page already has (an older one changed in the window) is not repeated.
-func (c *Component) OpenFeed(ctx context.Context, conversation string, before time.Time, floor *time.Time, page []assistantwire.FeedItem) ([]assistantwire.FeedItem, error) {
+func (s *Component) OpenFeed(ctx context.Context, conversation string, before time.Time, floor *time.Time, page []assistantwire.FeedItem) ([]assistantwire.FeedItem, error) {
 	var after time.Time
 	if floor != nil {
 		after = *floor
 	}
 	var items []assistantwire.FeedItem
-	if st := c.host.Store(); st != nil {
+	if st := s.host.Store(); st != nil {
 		fo, ok := st.(feedOpenStore)
 		if !ok {
 			return page, nil
@@ -83,7 +83,7 @@ func (c *Component) OpenFeed(ctx context.Context, conversation string, before ti
 		}
 	} else {
 		openPlans := map[string]bool{}
-		items = c.host.KeptFeed(conversation, func(it assistantwire.FeedItem, _ *time.Time, open bool) bool {
+		items = s.host.KeptFeed(conversation, func(it assistantwire.FeedItem, _ *time.Time, open bool) bool {
 			if it.At.After(after) && !it.At.After(before) {
 				openPlans[it.Ref] = open
 				return true
@@ -91,10 +91,10 @@ func (c *Component) OpenFeed(ctx context.Context, conversation string, before ti
 			return false
 		})
 		items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
-			return !feedwindow.Open(it.Kind, openPlans[it.Ref], c.host.TodoOpen(it.Ref), it.Body)
+			return !feedwindow.Open(it.Kind, openPlans[it.Ref], s.host.TodoOpen(it.Ref), it.Body)
 		})
 		feedwindow.SortItems(items)
 		items = items[max(0, len(items)-feedPage):]
 	}
-	return feedwindow.MergeOpen(c.host.Shown(ctx, conversation, items), page), nil
+	return feedwindow.MergeOpen(s.host.Shown(ctx, conversation, items), page), nil
 }
