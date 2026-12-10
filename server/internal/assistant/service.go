@@ -524,7 +524,7 @@ type Service struct {
 	agentNative   agentNativeBook           // the tools' own archives (agent_archive_native.go)
 	switchQ       switchQueue               // agents_switch's switches waiting for their agents' turns to end (agents_switch.go)
 	fleet         fleetBook                 // what comes from the nodes (fleet.go)
-	convAttention conversationAttentionBook // the main conversation's silent-round unread cache
+	convAttention convAttentionComponentRef // the main conversation's silent-round unread cache (convattention_wire.go)
 	nextSug       nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
@@ -1125,6 +1125,12 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	cctx, cancel, bounded := s.toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
 	res, err := s.callDevice(cctx, p)
+	if err != nil && sessionSend {
+		if sent, ok := params.(map[string]any); ok {
+			id, _ := sent["session_id"].(string)
+			err = s.dialogRefusal(ctx, proto.Session{MachineID: device, SessionID: id}, err)
+		}
+	}
 	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {
 		err = s.nodeSilent(device, method, err)
 	}
