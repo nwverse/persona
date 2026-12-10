@@ -19,10 +19,10 @@ import (
 func readyStore(t *testing.T) Store {
 	t.Helper()
 	st := scheduleStore(t)
-	if err := st.PutSetting(context.Background(), readinessKey, nil); err != nil {
+	if err := st.PutSetting(context.Background(), readinessRecordKey, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.PutSetting(context.Background(), readinessKey, nil) })
+	t.Cleanup(func() { _ = st.PutSetting(context.Background(), readinessRecordKey, nil) })
 	return st
 }
 
@@ -30,7 +30,7 @@ func readyStore(t *testing.T) Store {
 func storedWaiting(t *testing.T, st Store) *time.Time {
 	t.Helper()
 	var rec readinessRecord
-	if _, err := st.Setting(context.Background(), readinessKey, &rec); err != nil {
+	if _, err := st.Setting(context.Background(), readinessRecordKey, &rec); err != nil {
 		t.Fatal(err)
 	}
 	return rec.RoutinesWaiting

@@ -18,7 +18,7 @@ type stuckProbeStore struct {
 }
 
 func (s *stuckProbeStore) PutSetting(ctx context.Context, key string, v any) error {
-	if rec, ok := v.(readinessRecord); ok && key == readinessKey && rec.Probe != nil && s.stuck.CompareAndSwap(false, true) {
+	if rec, ok := v.(readinessRecord); ok && key == readinessRecordKey && rec.Probe != nil && s.stuck.CompareAndSwap(false, true) {
 		_, has := ctx.Deadline()
 		s.deadline.Store(has)
 		select {

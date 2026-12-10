@@ -245,7 +245,7 @@ func TestAGY503CapacityQueuedStatusProjectionAndReadiness(t *testing.T) {
 	rs := withKnowledge(&Service{})
 	titles := map[string]bool{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		st := rs.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorCapacityUnavailable, "mac", "agy", "test_assistant")
+		st := rs.readinessStepFor(lang, StepModel, StepProblem, proto.TurnErrorCapacityUnavailable, "mac", "agy", "test_assistant")
 		if st.Title == "" || strings.Contains(st.Title, "capacity_unavailable") || st.Detail == "" || st.Action == nil || st.Action.ID != "test_assistant" {
 			t.Fatalf("%s readiness step invalid: %+v", lang, st)
 		}

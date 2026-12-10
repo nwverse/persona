@@ -46,7 +46,7 @@ func TestReadinessRecoverySurvivesOfflineAndReload(t *testing.T) {
 				}
 			}
 			var kept readinessRecord
-			if _, err := st.Setting(context.Background(), readinessKey, &kept); err != nil || kept.Probe != nil {
+			if _, err := st.Setting(context.Background(), readinessRecordKey, &kept); err != nil || kept.Probe != nil {
 				t.Fatalf("superseded failed probe was retained: %+v, %v", kept.Probe, err)
 			}
 			f.mu.Lock()

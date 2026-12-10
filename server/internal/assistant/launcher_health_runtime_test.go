@@ -246,9 +246,9 @@ func TestReadinessProbeRefreshesTheMainChatsHealthRecord(t *testing.T) {
 		t.Fatalf("before: %+v", r)
 	}
 
-	old := readinessProbeReuse
-	readinessProbeReuse = 0
-	t.Cleanup(func() { readinessProbeReuse = old })
+	old := *readinessProbeReuseWindow()
+	*readinessProbeReuseWindow() = 0
+	t.Cleanup(func() { *readinessProbeReuseWindow() = old })
 	f.mu.Lock()
 	f.checks = map[string]proto.LauncherCheck{"server/agy": {Agent: "agy", Error: "context deadline exceeded"}}
 	f.mu.Unlock()

@@ -237,7 +237,7 @@ func TestReadinessProbePickRefusal(t *testing.T) {
 	if err := s.models().SetModelPick(context.Background(), "main", &models.ModelPick{MachineID: "server", Launcher: "far", Model: "m", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	res := s.readinessProbe(context.Background(), "server", s.settings(context.Background()).Main)
+	res := s.readinessProbeNow(context.Background(), "server", s.settings(context.Background()).Main)
 	if res == nil || res.OK || !strings.Contains(res.Error, "far") {
 		t.Fatalf("probe: %+v", res)
 	}
@@ -259,7 +259,7 @@ func TestReadinessProbeExternalPickIsNotChecked(t *testing.T) {
 	f.checks = map[string]proto.LauncherCheck{"server/" + l.Name: {Agent: "claude", Error: "adapter_probe_unsupported"}} // the node's answer
 	f.mu.Unlock()
 	ctx := i18n.With(context.Background(), i18n.En)
-	res := s.readinessProbe(ctx, "server", s.settings(ctx).Main)
+	res := s.readinessProbeNow(ctx, "server", s.settings(ctx).Main)
 	if res == nil || res.OK || res.Error != i18n.T(i18n.En, "assistant-readiness.probe_external") {
 		t.Fatalf("probe: %+v", res)
 	}
