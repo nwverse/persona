@@ -1,11 +1,14 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -62,6 +65,7 @@ func (s *Service) skillCatalogFor(ctx context.Context, machine, sid string, para
 }
 
 func (s *Service) skillRoutes() {
+	tooltelemetry.CLIInventoryRoute(s.handle, s.localCLICapabilities)
 	// Full credentials only (no extension scope): this is the person's explicit per-message picker.
 	s.handle("GET /api/v1/assistant/skills", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -93,6 +97,34 @@ func (s *Service) skillRoutes() {
 		}
 		apierr.WriteJSON(w, catalog)
 	})
+}
+
+func (s *Service) localCLICapabilities(ctx context.Context, machine, sid, launcher string) assistantwire.CLICapabilities {
+	settings := s.settings(ctx)
+	machine = cmp.Or(machine, settings.MachineID)
+	launcher = cmp.Or(launcher, settings.Launcher, "claude")
+	d, ok := s.device(ctx, machine)
+	if !ok || !d.Online {
+		return tooltelemetry.UnavailableCLIInventory(launcher, assistantwire.CLICapabilitiesOffline)
+	}
+	cwd := s.assistantCwd(d)
+	if sid != "" {
+		row, ok := s.session(ctx, machine, sid)
+		if !ok || s.isGuest(ctx, machine, sid) {
+			return tooltelemetry.UnavailableCLIInventory(launcher, assistantwire.CLICapabilitiesUnavailable)
+		}
+		cwd = cmp.Or(row.Cwd, cwd)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var out assistantwire.CLICapabilities
+	in := assistantwire.CLICapabilitiesRequest{Launcher: launcher, Cwd: cwd}
+	if err := s.call(ctx, machine, assistantwire.DeviceCLICapabilities, in, &out); err == nil && out.Status != "" {
+		return out
+	} else if errors.Is(err, apierr.ErrOffline) {
+		return tooltelemetry.UnavailableCLIInventory(launcher, assistantwire.CLICapabilitiesOffline)
+	}
+	return tooltelemetry.UnavailableCLIInventory(launcher, assistantwire.CLICapabilitiesUnavailable)
 }
 
 // validateSkillSelections runs only for explicit selections. Ordinary messages never depend on inventory availability.

@@ -1,5 +1,120 @@
 package assistantwire
 
+import (
+	"net/url"
+	"path"
+	"strings"
+)
+
+const (
+	CLICapabilitiesPath   = "/api/v1/assistant/cli-capabilities"
+	RouteCLICapabilities  = "GET " + CLICapabilitiesPath
+	DeviceCLICapabilities = "assistant.cli_capabilities"
+)
+
+func init() { Routes = append(Routes, RouteCLICapabilities) }
+
+type CLICapabilitiesRequest struct {
+	Launcher string `json:"launcher"`
+	Cwd      string `json:"cwd,omitempty"`
+}
+
+type CLICapabilitiesStatus string
+
+const (
+	CLICapabilitiesReady       CLICapabilitiesStatus = "ready"
+	CLICapabilitiesPartial     CLICapabilitiesStatus = "partial"
+	CLICapabilitiesNoConfig    CLICapabilitiesStatus = "no_config"
+	CLICapabilitiesOffline     CLICapabilitiesStatus = "offline"
+	CLICapabilitiesUnavailable CLICapabilitiesStatus = "unavailable"
+	CLICapabilitiesUnsupported CLICapabilitiesStatus = "unsupported"
+)
+
+type CLIConfigStatus string
+
+const (
+	CLIConfigRead       CLIConfigStatus = "read"
+	CLIConfigMissing    CLIConfigStatus = "missing"
+	CLIConfigInvalid    CLIConfigStatus = "invalid"
+	CLIConfigUnreadable CLIConfigStatus = "unreadable"
+)
+
+type CLIConfigFile struct {
+	Path   string          `json:"path"`
+	Status CLIConfigStatus `json:"status"`
+}
+
+type MCPTransport string
+
+const (
+	MCPStdio MCPTransport = "stdio"
+	MCPHTTP  MCPTransport = "http"
+)
+
+// LocalMCPServer is a read-only, redacted projection. It cannot carry process arguments or credential values.
+type LocalMCPServer struct {
+	Name       string       `json:"name"`
+	Transport  MCPTransport `json:"transport"`
+	Command    string       `json:"command,omitempty"`
+	URLHost    string       `json:"url_host,omitempty"`
+	SourcePath string       `json:"source_path"`
+	EnvKeys    []string     `json:"env_keys"`
+	Enabled    bool         `json:"enabled"`
+}
+
+type CLICapabilities struct {
+	Launcher   string                `json:"launcher"`
+	Engine     CLIEngine             `json:"engine,omitempty"`
+	Status     CLICapabilitiesStatus `json:"status"`
+	StatusText string                `json:"status_text,omitempty"`
+	Tools      []CLIBuiltinTool      `json:"tools"`
+	Servers    []LocalMCPServer      `json:"mcp_servers"`
+	Files      []CLIConfigFile       `json:"config_files"`
+}
+
+// MCPCommandLabel drops paths and accepts only bare executable names. In particular a shell command line,
+// inline assignment, interpolation, or URL must not become part of a public configuration projection.
+func MCPCommandLabel(command string) string {
+	if command == "" || strings.ContainsAny(command, " \t\r\n\v\f") {
+		return ""
+	}
+	name := path.Base(strings.ReplaceAll(command, `\`, "/"))
+	if strings.Contains(command, "://") || strings.ContainsAny(command, "$=?!#&%") || name == "." || name == ".." || len(name) > 255 {
+		return ""
+	}
+	for _, char := range name {
+		if !mcpASCIIWord(char) && char != '.' && char != '-' {
+			return ""
+		}
+	}
+	return name
+}
+
+// MCPURLHost keeps the hostname from a literal HTTP URL. User info, paths, query parameters and fragments stay local.
+func MCPURLHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return u.Hostname()
+}
+
+func MCPEnvKey(name string) bool {
+	if name == "" || len(name) > 255 || name[0] >= '0' && name[0] <= '9' {
+		return false
+	}
+	for _, char := range name {
+		if !mcpASCIIWord(char) {
+			return false
+		}
+	}
+	return true
+}
+
+func mcpASCIIWord(char rune) bool {
+	return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '_'
+}
+
 // CLIEngine identifies the tool catalog a launcher uses.
 type CLIEngine string
 
@@ -8,6 +123,19 @@ const (
 	CLICodex  CLIEngine = "codex"
 	CLIAgy    CLIEngine = "agy"
 )
+
+// EngineForCLIName resolves the built-in launchers without starting a CLI or probing a shell profile.
+func EngineForCLIName(name string) CLIEngine {
+	switch name {
+	case "claude":
+		return CLIClaude
+	case "codex":
+		return CLICodex
+	case "agy", "antigravity", "agy-remote-cli":
+		return CLIAgy
+	}
+	return ""
+}
 
 type CLIToolCategory string
 
