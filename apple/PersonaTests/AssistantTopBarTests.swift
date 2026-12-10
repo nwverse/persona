@@ -329,6 +329,32 @@ struct AssistantTopBarTests {
         #expect(waiting.foldAt == .waiting)
         #expect(waiting.folded == [.waiting: 1, .running: 3, .unread: 2])
         #expect(AssistantSidebarGroups.attentionLimit == 5)
+
+        // at every limit, what folds is what is past it, each chat counted once under one kind
+        let attention = ids(roomy.waiting).count + roomy.recent.filter { AssistantSidebarGroups.attention(of: $0) != nil }.count
+        for limit in 0...8 {
+            let p = plan(limit: limit)
+            let folded = p.folded.values.reduce(0, +)
+            #expect(folded == max(0, attention - limit), "limit \(limit)")
+            #expect(p.waiting.count + p.recent.filter { AssistantSidebarGroups.attention(of: $0) != nil }.count + folded == attention, "limit \(limit)")
+            #expect((p.foldAt == nil) == (folded == 0), "limit \(limit)")
+        }
+    }
+
+    /// The fold row's total is the sum of the kinds it names (#28606), for one kind and for several, in every mix: the
+    /// first number in its words is the total, and the ones after it are each kind's count, in its order.
+    @Test func attentionFoldRowTotalIsTheSumOfItsKinds() {
+        let numbers = { (text: String) in text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) } }
+        for w in 0...3 { for r in 0...3 { for u in 0...3 where w + r + u > 0 {
+            var folded: [AssistantSidebarGroups.Attention: Int] = [:]
+            if w > 0 { folded[.waiting] = w }
+            if r > 0 { folded[.running] = r }
+            if u > 0 { folded[.unread] = u }
+            let shown = numbers(AssistantSidebarGroups.Attention.foldedText(folded))
+            let parts = [w, r, u].filter { $0 > 0 }
+            #expect(shown.first == w + r + u, "\(folded)")
+            #expect(parts.count == 1 ? shown.count == 1 : Array(shown.dropFirst()) == parts, "\(folded)")
+        } } }
     }
 
     /// The fold row names how many it holds and of which kinds (#28606).
