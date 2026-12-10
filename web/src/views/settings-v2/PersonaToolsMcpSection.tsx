@@ -134,7 +134,7 @@ export function PersonaToolsMcpSection({
     const list = toolEntries.filter((entry) => {
       if (toolFilter === "eager" && entry.effective_state !== "eager") return false;
       if (toolFilter === "recommended" && entry.recommendation === "none") return false;
-      if (toolFilter === "disabled" && entry.visibility_disabled !== true) return false;
+      if (toolFilter === "disabled" && entry.visibility !== "disabled") return false;
       if (!q) return true;
       const hay = `${entry.name} ${entry.source} ${entry.description ?? ""}`.toLowerCase();
       return hay.includes(q);
@@ -291,7 +291,7 @@ export function PersonaToolsMcpSection({
                   <div className="divide-y divide-line">
                     {filteredTools.map((entry) => {
                       const expanded = expandedTool === entry.name;
-                      const isDisabled = entry.visibility_disabled === true;
+                      const isDisabled = entry.visibility === "disabled";
                       const pinBusy = busyKey === `pin:tool:${entry.name}`;
                       const visBusy = busyKey === `vis:${entry.name}`;
                       const stateBadgeText =
@@ -387,7 +387,7 @@ export function PersonaToolsMcpSection({
                             </button>
 
                             <div className="sv2-cap-row-actions">
-                              {entry.visibility_disabled !== undefined && (
+                              {entry.visibility !== undefined && (
                                 <div className="sv2-cap-switch-wrap">
                                   <Switch
                                     on={!isDisabled}
@@ -856,7 +856,7 @@ function CustomMCPDialog({
             disabled={isEdit}
             onChange={(e) => setName(e.target.value)}
             placeholder="my-mcp-server"
-            className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
+            className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60"
           />
         </div>
 
@@ -908,7 +908,7 @@ function CustomMCPDialog({
                     ? t("settings-v2.cap_mcp_keep_current", { current: server.command })
                     : "npx"
                 }
-                className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
               />
             </div>
 
@@ -923,7 +923,7 @@ function CustomMCPDialog({
                 value={argsText}
                 onChange={(e) => setArgsText(e.target.value)}
                 placeholder={isEdit ? t("settings-v2.cap_mcp_args_keep_placeholder") : t("settings-v2.cap_mcp_args_placeholder")}
-                className="w-full rounded-control bg-field px-2.5 py-1.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                className="w-full rounded-control bg-field px-2.5 py-1.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
               />
             </div>
 
@@ -968,7 +968,7 @@ function CustomMCPDialog({
                               : t("settings-v2.cap_mcp_env_leave_blank")
                           }
                           aria-label={key}
-                          className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-50"
+                          className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-50"
                         />
                         <Button
                           tone="quiet"
@@ -996,7 +996,7 @@ function CustomMCPDialog({
                     }
                     placeholder="API_TOKEN"
                     aria-label={t("settings-v2.cap_mcp_env_key_aria")}
-                    className="h-8 w-36 shrink-0 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                    className="h-8 w-36 shrink-0 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
                   />
                   <input
                     {...SECRET_INPUT}
@@ -1010,7 +1010,7 @@ function CustomMCPDialog({
                     }
                     placeholder={t("settings-v2.cap_mcp_env_value_placeholder")}
                     aria-label={t("settings-v2.cap_mcp_env_value_aria")}
-                    className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                    className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
                   />
                   <Button
                     tone="quiet"
@@ -1040,7 +1040,7 @@ function CustomMCPDialog({
                   ? t("settings-v2.cap_mcp_keep_current", { current: server.url_host })
                   : "https://mcp.example.com/sse"
               }
-              className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+              className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
             />
             <p className="text-submeta text-ink-3">{t("settings-v2.cap_mcp_http_hint")}</p>
           </div>
