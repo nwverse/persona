@@ -20,7 +20,7 @@ func TestEmbeddedMigrationsAreExpandOnly(t *testing.T) {
 
 func TestCheckMigrationSourcesExpandOnlyContractRules(t *testing.T) {
 	t.Run("expand-only statements pass", func(t *testing.T) {
-		violations := CheckMigrationSources("manager", []MigrationSource{
+		violations := expandOnlyViolations("manager", []MigrationSource{
 			{Name: "20261204000001_init.sql", SQL: `
 				-- DROP TABLE in comment is ignored.
 				/* ALTER TABLE items DROP COLUMN x; */
@@ -133,7 +133,7 @@ func TestCheckMigrationSourcesExpandOnlyContractRules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			violations := CheckMigrationSources("manager", []MigrationSource{
+			violations := expandOnlyViolations("manager", []MigrationSource{
 				{Name: "20261204000001_setup.sql", SQL: tc.setup},
 				{Name: "20261204000002_bad.sql", SQL: tc.mig},
 			})
@@ -251,4 +251,14 @@ func TestGrandfatheredListNamesEmbeddedMigrations(t *testing.T) {
 			t.Errorf("migrationGrandfathered lists %s, which is not an embedded migration: %v", key, err)
 		}
 	}
+}
+
+// expandOnlyViolations checks sources for the expand-only rules alone: every source counts as shipped, so the gap
+// rules (tested separately) do not apply.
+func expandOnlyViolations(part string, sources []MigrationSource) []MigrationContractViolation {
+	shipped := map[string]bool{}
+	for _, src := range sources {
+		shipped[part+"/"+src.Name] = true
+	}
+	return checkMigrationSourcesAgainst(part, sources, shipped)
 }
