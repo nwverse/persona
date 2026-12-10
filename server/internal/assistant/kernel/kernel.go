@@ -69,7 +69,7 @@ func served(info modapi.Info) error {
 	return fmt.Errorf("declares slots this host does not serve yet: %v", names)
 }
 
-// Kernel is the loaded modules and what they added.
+// Kernel is an immutable index of the loaded modules and what they added.
 type Kernel struct {
 	loaded     []modapi.Info
 	optIn      []string          // ids of valid built-in modules handed to NewWithOptions with "default": "off"
@@ -82,7 +82,6 @@ type Kernel struct {
 	toolOrder  []string
 	jobs       map[string]modapi.BackgroundJob
 	jobOrder   []string
-	check      func(routes, tools []string) error
 	ports      modapi.Ports
 }
 
@@ -109,11 +108,29 @@ func NewWithPorts(mods []modapi.Module, off func(id string) bool, ports modapi.P
 
 // NewWithOptions is New with the host's core-namespace checks and runtime ports.
 func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
-	off, logf := o.Off, o.Logf
+	return NewLoader(mods, o.Ports, o.Logf).Load(o.Off, o.Check)
+}
+
+// Loader keeps a manager's module instances, ports and successful registrations. Only the manager's serialized
+// publisher uses it after startup. Each Load builds a separate index over those contributions.
+type Loader struct {
+	modules       []modapi.Module
+	ports         modapi.Ports
+	logf          func(string, ...any)
+	registrations map[string]*host
+}
+
+func NewLoader(mods []modapi.Module, ports modapi.Ports, logf func(string, ...any)) *Loader {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, check: o.Check, ports: o.Ports}
+	return &Loader{modules: slices.Clone(mods), ports: ports, logf: logf, registrations: make(map[string]*host)}
+}
+
+// Load admits the enabled modules in dependency order and checks their contributions against the host namespace.
+func (l *Loader) Load(off func(string) bool, check func(routes, tools []string) error) *Kernel {
+	logf := l.logf
+	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, ports: l.ports}
 	skip := func(id, why string) {
 		k.skipped[id] = why
 		if why != "switched off" {
@@ -126,7 +143,7 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 	}
 	var pending []candidate
 	seen := map[string]bool{}
-	for _, m := range mods {
+	for _, m := range l.modules {
 		info := m.Info()
 		why := ""
 		switch {
@@ -190,12 +207,16 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 		}
 		c := pending[next]
 		pending = slices.Delete(pending, next, next+1)
-		h := &host{info: c.info, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, ports: o.Ports, logf: logf}
-		if err := c.m.Register(h); err != nil {
-			skip(c.info.ID, "register: "+err.Error())
-			continue
+		h := l.registrations[c.info.ID]
+		if h == nil {
+			h = &host{info: c.info, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, ports: l.ports, logf: logf}
+			if err := c.m.Register(h); err != nil {
+				skip(c.info.ID, "register: "+err.Error())
+				continue
+			}
+			l.registrations[c.info.ID] = h
 		}
-		if err := k.take(h); err != nil {
+		if err := k.take(h, check); err != nil {
 			skip(c.info.ID, err.Error())
 			continue
 		}
@@ -205,7 +226,7 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 }
 
 // take keeps what h was given, all of it or nothing.
-func (k *Kernel) take(h *host) error {
+func (k *Kernel) take(h *host, check func(routes, tools []string) error) error {
 	for key := range h.settings {
 		if _, ok := k.settings[key]; ok {
 			return fmt.Errorf("setting %s is another module's", key)
@@ -229,8 +250,8 @@ func (k *Kernel) take(h *host) error {
 			return fmt.Errorf("background job %s is another module's", name)
 		}
 	}
-	if k.check != nil {
-		if err := k.check(h.routeOrder, h.toolOrder); err != nil {
+	if check != nil {
+		if err := check(h.routeOrder, h.toolOrder); err != nil {
 			return err
 		}
 	}
@@ -505,7 +526,7 @@ func (h *host) AddBackgroundJob(name string, run func(context.Context) error) er
 	if _, ok := h.jobs[name]; ok {
 		return fmt.Errorf("background job %q added twice", name)
 	}
-	h.jobs[name] = modapi.BackgroundJob{Name: name, Run: run}
+	h.jobs[name] = modapi.BackgroundJob{Owner: h.info.ID, Name: name, Run: run}
 	h.jobOrder = append(h.jobOrder, name)
 	return nil
 }
