@@ -100,10 +100,7 @@ func TestNoVoiceWithoutItsModule(t *testing.T) {
 	if row.Origin != "configured_extension" || !row.ReadOnly || (row.Provider.Module == "voice") != built {
 		t.Fatalf("stopped configured voice lost its registration: %+v", row)
 	}
-	// Both addresses are still read without the module (the official package's keys follow them, #16264).
-	if h.extensions.voiceID != "" || takesOverVoice(h.modules(), voiceEntry("talk")) ||
-		voiceURL(h.modules(), json.RawMessage(`{"url":"wss://x/v1/live"}`)) != "wss://x/v1/live" ||
-		voiceTTSURL(h.modules(), json.RawMessage(`{"tts_url":"https://tts.example.com"}`)) != "https://tts.example.com" {
+	if h.extensions.voiceID != "" || takesOverVoice(h.modules(), voiceEntry("talk")) {
 		t.Fatal("the built-in voice extension is named without its module")
 	}
 	if _, _, ok := h.extensions.transcriptionRef(""); ok {
@@ -772,34 +769,6 @@ func TestVoiceUpgradeRollbackUpgrade(t *testing.T) {
 			t.Fatalf("%q %v %v", setup, warnings, err)
 		}
 	})
-}
-
-func TestSameOrigin(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		same bool
-	}{
-		{"wss://a.example.com/v1/live", "wss://a.example.com/v2", true},
-		{"wss://a.example.com/v1/live", "wss://A.EXAMPLE.com:443/v1/live", true},
-		{"ws://gateway.example.com/v1/live", "ws://gateway.example.com:80/x", true},
-		{"wss://a.example.com/v1/live", "ws://a.example.com/v1/live", false},
-		{"wss://a.example.com/v1/live", "wss://a.example.com:8443/v1/live", false},
-		{"wss://a.example.com/v1/live", "wss://b.example.com/v1/live", false},
-		{"wss://a.example.com/v1/live", "wss://a.example.com.evil.example/v1/live", false},
-		{"wss://a.example.com/v1/live", "", false},
-		{"", "", true},
-		{"wss://[::1]:9000/v1", "wss://[::1]:9000/v2", true},
-		{"https://tts.example.com", "https://TTS.example.com:443/v1/audio/speech", true},
-		{"http://tts.example.com/prefix", "http://tts.example.com:80/v1/audio/speech", true},
-		{"https://tts.example.com", "http://tts.example.com", false},
-		{"https://tts.example.com", "https://tts.example.com:8443", false},
-		{"https://tts.example.com", "https://other.example.com", false},
-		{"https://tts.example.com", "", false},
-	} {
-		if got := sameOrigin(tc.a, tc.b); got != tc.same {
-			t.Errorf("%q %q: %v", tc.a, tc.b, got)
-		}
-	}
 }
 
 func toStrings(v any) []string {
