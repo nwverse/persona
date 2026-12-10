@@ -217,7 +217,7 @@ func TestTellContinuesTheDaysTrainingChat(t *testing.T) {
 	r, _, _ := st.InsertHealthTell(ctx, db.HealthTell{ID: "tell_a", ClientID: "client-a", Text: "bench 60kg"})
 	h.open["mac/train-1"] = true
 	c.KeepTrainingChat(ctx, r.CreatedAt.UTC().Format("2006-01-02"), assistantwire.SessionRef{MachineID: "mac", SessionID: "train-1"}, true)
-	c.TellRound(ctx, st)
+	c.healthTellRound(ctx, st)
 	if got := st.only(t); got.Status != assistantwire.HealthTellDelivered || got.SessionID != "train-1" || got.MachineID != "mac" {
 		t.Fatalf("row %+v", got)
 	}
@@ -238,7 +238,7 @@ func TestTellStartsAHealthChatWhenTheTrainingChatIsGone(t *testing.T) {
 	if _, ok := c.TrainingChat(ctx, day); ok {
 		t.Fatal("a chat that is no longer open is still the training chat")
 	}
-	c.TellRound(ctx, st)
+	c.healthTellRound(ctx, st)
 	got := st.only(t)
 	if len(h.starts) != 1 || h.starts[0].Space != identity.SpaceHealth || h.starts[0].MachineID != "mac" || h.starts[0].NewSessionID != got.NewSessionID || h.starts[0].Text != "ran 5k" {
 		t.Fatalf("starts %+v, row %+v", h.starts, got)
@@ -258,7 +258,7 @@ func TestTellGivesUpAnUncertainStartOnlyOutsideClaude(t *testing.T) {
 		ctx := t.Context()
 		h.claude, h.startErr = claude, context.DeadlineExceeded
 		st.InsertHealthTell(ctx, db.HealthTell{ID: "tell_c", ClientID: "client-c", Text: "rest day"})
-		c.TellRound(ctx, st)
+		c.healthTellRound(ctx, st)
 		got := st.only(t)
 		want, unconfirmed := assistantwire.HealthTellFailed, 1
 		if claude {
@@ -275,7 +275,7 @@ func TestTellWaitsWhileTheComputerIsOffline(t *testing.T) {
 	ctx := t.Context()
 	h.SetDevices(assistantwire.Device{ID: "mac"})
 	st.InsertHealthTell(ctx, db.HealthTell{ID: "tell_d", ClientID: "client-d", Text: "stretch"})
-	if c.TellRound(ctx, st) {
+	if c.healthTellRound(ctx, st) {
 		t.Fatal("an offline round asked for another")
 	}
 	if got := st.only(t); got.Status != assistantwire.HealthTellReceived || got.Attempts != 0 || len(h.starts)+len(h.sent) != 0 {
@@ -284,7 +284,7 @@ func TestTellWaitsWhileTheComputerIsOffline(t *testing.T) {
 	// Listed as online, the computer may still answer the start as offline: that is no attempt either.
 	h.SetDevices(assistantwire.Device{ID: "mac", Online: true})
 	h.startErr = apierr.ErrOffline
-	if c.TellRound(ctx, st) {
+	if c.healthTellRound(ctx, st) {
 		t.Fatal("an offline start asked for another round")
 	}
 	if got := st.only(t); got.Status != assistantwire.HealthTellReceived || got.Attempts != 0 || len(h.starts) != 1 || h.unconfirm != 0 {

@@ -36,7 +36,8 @@ type Host interface {
 	// NoteReportTurn notes that a sentence was just sent into conversation session, so the turn it starts is pushed
 	// whatever its length.
 	NoteReportTurn(session string)
-	// SendText sends text into the conversation ref once, under clientMsgID, as the user's own words.
+	// SendText sends text into the conversation ref once, under clientMsgID, as a user turn the owner did not type: not
+	// vouched as the owner's and never an approval reply.
 	SendText(ctx context.Context, ref assistantwire.SessionRef, text, clientMsgID string) error
 	// SendUnknown is whether a failed node write may have taken effect.
 	SendUnknown(err error) bool
