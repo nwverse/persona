@@ -194,7 +194,7 @@ func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p ma
 			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || machine == cfg.MachineID && s.isLeader(ctx, id)).
 			Background(s.isBackgroundSession(ctx, id) || s.isBackgroundCallerOn(ctx, machine, id)).
 			Scheduled(origin == OriginTask && s.runsScheduledTask(ctx, id))
-		if place, known, busy := s.inbox.twinPlace(id, origin == OriginInbox); busy {
+		if place, known, busy := s.twinPlace(id, origin == OriginInbox); busy {
 			return "", "", false // the Inbox's book is held: leave the twin's card as it is
 		} else if known {
 			v = v.Item(place)

@@ -933,13 +933,13 @@ func (b *inboxBook) inboxAgentForIn(it *InboxItem, owner string, linked *prompts
 
 // twinPlace is the tone-card place the AI twin in conversation sessionID writes at (its item's target) when twin; busy
 // while the book is held (TryLock: a send made under b.mu must not wait for it), known false for an unknown item.
-func (b *inboxBook) twinPlace(sessionID string, twin bool) (p assistantwire.TonePlace, known, busy bool) {
-	if !twin || !b.mu.TryLock() {
+func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePlace, known, busy bool) {
+	if !twin || !s.inbox.mu.TryLock() {
 		return p, false, twin
 	}
-	defer b.mu.Unlock()
-	if it := b.itemOfAgent(sessionID); it != nil {
-		return ownerstyle.TonePlace(b.ownerStyleTargetLocked(it)), true, false
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.itemOfAgent(sessionID); it != nil {
+		return ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(it)), true, false
 	}
 	return p, false, false
 }
