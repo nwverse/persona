@@ -98,6 +98,18 @@ describe("the hub's sidebar total", () => {
     await pending;
     expect(getState().assistant?.sidebar?.unarchived_chat_count).toBe(0);
   });
+  it("keeps a count pushed before the first assistant response arrives", async () => {
+    reset();
+    let release!: () => void;
+    assistantHeld = new Promise<void>((resolve) => { release = resolve; });
+    connect();
+    await settle();
+    Socket.last.push({ type: "assistant_settings", manager: "assistant", sidebar: { unarchived_chat_count: 7 } });
+    release();
+    await settle();
+    await settle();
+    expect(getState().assistant?.sidebar?.unarchived_chat_count).toBe(7);
+  });
   it("ignores another manager and invalid totals", async () => {
     await connectAndSettle();
     for (const [manager, count] of [["other", 5], ["assistant", -1], ["assistant", 0.5], ["assistant", "2"], ["assistant", null]]) {

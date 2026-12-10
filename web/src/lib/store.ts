@@ -1338,8 +1338,10 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "assistant_settings": {
       if ("sidebar" in msg) {
         const count = (msg.sidebar as { unarchived_chat_count?: unknown } | null)?.unarchived_chat_count;
-        if (fromShownManager(msg) && state.assistant && typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
-          set({ assistant: { ...state.assistant, sidebar: { unarchived_chat_count: count } } });
+        if (typeof msg.manager === "string" && msg.manager && typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+          const sidebar = { unarchived_chat_count: count };
+          sidebarUpdates.set(msg.manager, { revision: ++sidebarRevision, sidebar });
+          if (fromShownManager(msg) && state.assistant) set({ assistant: { ...state.assistant, sidebar } });
         }
         break;
       }
@@ -2069,8 +2071,11 @@ const assistantAsked = numbered("/assistant");
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
 const keptAssistants = new Map<string, KeptAssistant>();
 let shownAssistantRead: KeptAssistant | undefined;
+let sidebarRevision = 0;
+const sidebarUpdates = new Map<string, { revision: number; sidebar: NonNullable<AssistantInfo["sidebar"]> }>();
 function clearAssistantReads() {
   keptAssistants.clear();
+  sidebarUpdates.clear();
   shownAssistantRead = undefined;
 }
 onCredentialChange(clearAssistantReads);
@@ -2425,7 +2430,7 @@ export async function refreshAssistant(opts?: { coalesce?: boolean }): Promise<b
 
 async function readAssistant(from: string, coalesce: boolean, acceptDictation?: (info: AssistantInfo) => void): Promise<boolean> {
   const owner = credentialOwner();
-  const sidebarBefore = state.assistant?.sidebar;
+  const sidebarBefore = sidebarRevision;
   const route = managerHeaderFor("/assistant") ?? "";
   const routedManager = () => route || (defaultKnown() ? defaultManager() : "");
   const requested = routedManager();
@@ -2483,7 +2488,8 @@ async function readAssistant(from: string, coalesce: boolean, acceptDictation?: 
     const view = (accepted && (accepted === shownAssistantRead ? state.assistant : accepted.view)) ?? a;
     const assistant = { ...view, conversations: (view.conversations ?? []).filter(availableConversation) };
     // A sidebar push received during this request is newer than its snapshot.
-    if (sameManager(state.assistant?.manager, manager) && state.assistant?.sidebar !== sidebarBefore && state.assistant?.sidebar) assistant.sidebar = state.assistant.sidebar;
+    const pushedSidebar = sidebarUpdates.get(manager || messageManager({}));
+    if (pushedSidebar && pushedSidebar.revision > sidebarBefore) assistant.sidebar = pushedSidebar.sidebar;
     // Older profiles can omit the owner. The response still belongs to the manager we requested.
     if (!assistant.manager && manager) assistant.manager = manager;
     if (assistant.labs_seen) assistant.labs_seen = keepLabsSeen(manager || shownManager(), assistant.labs_seen);
