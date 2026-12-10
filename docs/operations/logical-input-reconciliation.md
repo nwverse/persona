@@ -119,4 +119,4 @@ retention/deletion. Historical settlement never confirms the new target's first
 turn; the new target still needs its own receipt or independent idle acceptance.
 
 This code migration requires the normal Hub schema migration on a future
-deployment.
+deployment. The implementation does not modify production data.
