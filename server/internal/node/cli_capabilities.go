@@ -30,7 +30,7 @@ type localMCPConfigEntry struct {
 	ServerURL string         `json:"serverUrl" toml:"-"`
 	HTTPURL   string         `json:"httpUrl" toml:"-"`
 	Env       map[string]any `json:"env" toml:"env"`
-	EnvVars   []string       `json:"-" toml:"env_vars"`
+	EnvVars   []any          `json:"-" toml:"env_vars"`
 	Enabled   *bool          `json:"enabled" toml:"enabled"`
 	Disabled  bool           `json:"disabled" toml:"-"`
 }
@@ -157,7 +157,12 @@ func localMCPEntry(name, file string, entry localMCPConfigEntry, disabled []stri
 			server.EnvKeys = append(server.EnvKeys, key)
 		}
 	}
-	for _, key := range entry.EnvVars {
+	for _, item := range entry.EnvVars {
+		key, _ := item.(string)
+		if named, ok := item.(map[string]any); ok {
+			// Codex accepts either an env name or a table giving its name and execution source.
+			key, _ = named["name"].(string)
+		}
 		if assistantwire.MCPEnvKey(key) {
 			server.EnvKeys = append(server.EnvKeys, key)
 		}

@@ -179,10 +179,14 @@ type CLICapabilities struct {
 // MCPCommandLabel drops paths and accepts only bare executable names. In particular a shell command line,
 // inline assignment, interpolation, or URL must not become part of a public configuration projection.
 func MCPCommandLabel(command string) string {
-	if command == "" || strings.ContainsAny(command, " \t\r\n\v\f") {
+	if command == "" || strings.TrimSpace(command) != command || strings.ContainsAny(command, "\x00\t\r\n\v\f") {
 		return ""
 	}
-	name := path.Base(strings.ReplaceAll(command, `\`, "/"))
+	normal := strings.ReplaceAll(command, `\`, "/")
+	if strings.ContainsRune(normal, ' ') && (!strings.HasPrefix(normal, "/") && !strings.Contains(normal, ":/") || strings.Contains(normal, " -")) {
+		return ""
+	}
+	name := path.Base(normal)
 	if strings.Contains(command, "://") || strings.ContainsAny(command, "$=?!#&%") || name == "." || name == ".." || len(name) > 255 {
 		return ""
 	}

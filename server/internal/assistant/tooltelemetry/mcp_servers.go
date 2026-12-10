@@ -153,7 +153,8 @@ func editMCPServer(previous savedMCPServer, in assistantwire.MCPServerUpdate, se
 	switch view.Transport {
 	case assistantwire.MCPStdio:
 		view.Command = assistantwire.MCPCommandLabel(mount.Command)
-		if view.Command == "" || mount.URL != "" || slices.ContainsFunc(mount.Args, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
+		if strings.TrimSpace(mount.Command) == "" || strings.ContainsAny(mount.Command, "\x00\r\n") || mount.URL != "" ||
+			slices.ContainsFunc(mount.Args, func(arg string) bool { return strings.ContainsRune(arg, 0) }) {
 			return savedMCPServer{}, errMCPServerInput
 		}
 	case assistantwire.MCPHTTP:

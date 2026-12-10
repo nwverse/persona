@@ -29,9 +29,9 @@ func TestCLICapabilitiesReadsRedactedLocalConfig(t *testing.T) {
 	projectFile := put(filepath.Join(project, ".mcp.json"), `{"mcpServers":{"project-http":{"type":"http","url":"https://private-user:private-password@example.com/private-path?token=private-query","headers":{"Authorization":"private-header"}}}}`)
 	codexFile := put(filepath.Join(home, ".codex", "config.toml"), `
 [mcp_servers.lookup]
-command = 'C:\example\lookup.exe'
+command = 'C:\Program Files\example\lookup.exe'
 args = ['private-arg']
-env_vars = ['EXTRA_KEY', 'EXTRA_KEY']
+env_vars = ['EXTRA_KEY', 'EXTRA_KEY', { name = 'REMOTE_KEY', source = 'remote' }]
 enabled = false
 [mcp_servers.lookup.env]
 API_TOKEN = 'private-env'
@@ -50,7 +50,7 @@ Authorization = 'private-header'
 			{Name: "project-http", Transport: assistantwire.MCPHTTP, URLHost: "example.com", SourcePath: projectFile, EnvKeys: []string{}, Enabled: false},
 		}},
 		{"codex", "exec_command", []assistantwire.LocalMCPServer{
-			{Name: "lookup", Transport: assistantwire.MCPStdio, Command: "lookup.exe", SourcePath: codexFile, EnvKeys: []string{"API_TOKEN", "EXTRA_KEY"}},
+			{Name: "lookup", Transport: assistantwire.MCPStdio, Command: "lookup.exe", SourcePath: codexFile, EnvKeys: []string{"API_TOKEN", "EXTRA_KEY", "REMOTE_KEY"}},
 			{Name: "remote", Transport: assistantwire.MCPHTTP, URLHost: "example.com", SourcePath: codexFile, EnvKeys: []string{}, Enabled: true},
 		}},
 		{"agy", "run_command", []assistantwire.LocalMCPServer{

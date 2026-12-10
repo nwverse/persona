@@ -29,7 +29,7 @@ func CLIInventoryRoute(handle func(string, http.HandlerFunc), inventory func(con
 	}))
 }
 
-// UnavailableCLIInventory still answers the built-in list for a named engine when the computer cannot be read.
+// unavailableCLIInventory still answers the built-in list for a named engine when the computer cannot be read.
 func unavailableCLIInventory(launcher string, status assistantwire.CLICapabilitiesStatus) assistantwire.CLICapabilities {
 	engine := assistantwire.EngineForCLIName(launcher)
 	tools := assistantwire.CLIBuiltins(engine)
