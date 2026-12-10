@@ -17,8 +17,8 @@ import (
 // The independent session review's side of the root package (internal/assistant/sessionreview): the component on
 // first use and its Host; what the review reads of the fleet's book, which stays with the book (the review cards
 // already published, the waiter of a card being listed); and the root's names for what the rest of the package calls,
-// so that supervise_autoreview.go and supervise_signals.go (#19908's) and fleet_events.go, fleet_ix.go, tools.go and
-// service.go, which open PRs edit, stay as they are.
+// so that supervise_autoreview.go and supervise_signals.go (#19908's) and fleet_events.go, fleet_ix.go and tools.go,
+// which open PRs edit, stay as they are, and service.go changes only its field's line (Service.sessionReviews).
 
 // sessionReviewRef is the Service field that holds the component (Service.sessionReviews), made on first use.
 type sessionReviewRef = atomic.Pointer[sessionreview.Component]

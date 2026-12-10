@@ -1932,10 +1932,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the fleet's locks: the review cards already published, kept while the book cannot be read
   (`sessionReviewInteractions`), and the listing of a card among the phone's asks with its waiter
   (`startListedReviewWaiter`, behind the `Host`'s `AwaitListed`). `supervise_autoreview.go`, `supervise_signals.go`,
-  `fleet_events.go`, `fleet_ix.go`, `tools.go` and `service.go` compile unchanged through one-line forwarders in the
-  wire file. archguard's start-path and terminal-close checks read the component as they read the root. The root's
-  integration tests run the review through a whole `Service` and reach the book's state through `hooks.go`; the
-  component's own tests run on a `platformtest.FakeBase`.
+  `fleet_events.go`, `fleet_ix.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, and
+  `service.go` changes only that field's line. archguard's start-path and terminal-close checks read the component as
+  they read the root. The root's integration tests run the review through a whole `Service` and reach the book's state
+  through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
