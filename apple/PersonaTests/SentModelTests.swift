@@ -313,7 +313,7 @@ struct SentModelTests {
 
     @Test func a404WithNoCodeIsAHubFromBeforeTheLedgerAndOneWithACodeIsAnOrdinaryFailure() {
         let old = SentText.problem(APIError(status: 404, message: "404 page not found"))
-        #expect(old.kind == .unsupported && old.text.contains("升级 hub"))
+        #expect(old.kind == .unsupported && old.text.contains("升级 Persona 服务器"))
         #expect(SentText.problem(APIError(status: 404, message: "no such thing", fields: ["code": "not_found"])).kind == .error)
     }
 

@@ -1052,8 +1052,8 @@ struct AgentSharingTests {
         switch localeID {
         case "en":
             #expect(unboundWhy.contains("more than one person"))
-            #expect(unboundNext.contains("Hub Admin › Sharing"))
-            #expect(enrollNext.contains("Hub Admin › Devices"))
+            #expect(unboundNext.contains("Server admin › Sharing"))
+            #expect(enrollNext.contains("Server admin › Devices"))
             #expect(notOwner.contains("belongs to"))
             for rendered in [unboundTitle, unboundWhy, unboundNext, enrollTitle, enrollNext, notOwner, unboundFlat, enrollFlat] {
                 #expect(!rendered.localizedCaseInsensitiveContains("enrolled"))
@@ -1063,12 +1063,12 @@ struct AgentSharingTests {
             }
         case "zh-Hans":
             #expect(unboundWhy.contains("多人"))
-            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会话分享"))
+            #expect(unboundNext.contains("服务器管理 › 会话分享") || unboundNext.contains("会话分享"))
             #expect(enrollNext.contains("设备"))
             #expect(notOwner.contains("所属") || notOwner.contains("归属") || notOwner.contains("创建") || notOwner.contains("本人"))
         case "ja":
             #expect(unboundWhy.contains("複数"))
-            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会話共有") || unboundNext.contains("共有"))
+            #expect(unboundNext.contains("サーバー管理 › 会話共有") || unboundNext.contains("会話共有") || unboundNext.contains("共有"))
             #expect(enrollNext.contains("デバイス"))
             #expect(notOwner.contains("本人") || notOwner.contains("所有者") || notOwner.contains("持ち主"))
         default:
@@ -1588,16 +1588,16 @@ struct AgentSharingTests {
         switch localeID {
         case "en":
             #expect(emptyErr.localizedCaseInsensitiveContains("nothing here can be shared"))
-            #expect(managerUnboundErr.contains("Hub Admin › Sharing"))
-            #expect(localized(unbound.nextStep).contains("Hub Admin › Sharing"))
+            #expect(managerUnboundErr.contains("Server admin › Sharing"))
+            #expect(localized(unbound.nextStep).contains("Server admin › Sharing"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("archived"))
             #expect(unsupportedErr == "This kind of conversation can't be shared.")
             #expect(hubOutdatedErr.localizedCaseInsensitiveContains("Persona server") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
         case "zh-Hans":
             #expect(emptyErr.contains("可分享") || emptyErr.contains("分享"))
-            #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("Hub Admin"))
-            #expect(localized(unbound.nextStep).contains("分享") || localized(unbound.nextStep).contains("Hub Admin"))
+            #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("服务器管理"))
+            #expect(localized(unbound.nextStep).contains("分享") || localized(unbound.nextStep).contains("服务器管理"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("归档"))
             #expect(unsupportedErr == "这类会话不支持分享。")
@@ -1605,8 +1605,8 @@ struct AgentSharingTests {
             #expect(hubOutdatedErr.contains("更新"))
         case "ja":
             #expect(emptyErr.contains("共有"))
-            #expect(managerUnboundErr.contains("共有") || managerUnboundErr.contains("Hub Admin"))
-            #expect(localized(unbound.nextStep).contains("共有") || localized(unbound.nextStep).contains("Hub Admin"))
+            #expect(managerUnboundErr.contains("共有") || managerUnboundErr.contains("サーバー管理"))
+            #expect(localized(unbound.nextStep).contains("共有") || localized(unbound.nextStep).contains("サーバー管理"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("アーカイブ"))
             #expect(unsupportedErr == "この種類の会話は共有できません。")
