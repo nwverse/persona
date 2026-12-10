@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## Route public layout invalidations by their own source (#28869)
+
+The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
+Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
+assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
+current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+
 ## Resolve source references before sending file paths to a node (#28699)
 
 Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
