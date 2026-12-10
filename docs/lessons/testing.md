@@ -537,6 +537,15 @@ limit also cut off that log (#8962, fixed by #8968).
   `panic:`, and count a test the PR renamed by its old and new names. A test that fails only with the patch and is
   already known to be flaky counts as unrelated only when its failure rate, run alone many times on each side, matches.
 
+## A package-level name in a test file hides a removed one from `go vet` and `go test` (2026-12-10, #28466, #28537)
+
+#28466 turned the hub's `const devicesOwner` into the method `(*Hub).devicesOwner()` and kept the old name for its tests
+as a package-level `const devicesOwner` in `devices_link_test.go`. Eight references in non-test files still used the
+constant. `go vet` and `go test` compile a package together with its test files, so they resolved it and passed;
+`go build ./...`, which compiles the non-test files alone, failed with `undefined: devicesOwner`, and `main` did not
+build until #28537. When a rename keeps the old name in a test file, run `go build ./...` too, or give the test's name
+a spelling the non-test code cannot use by accident (`testDevicesOwner`).
+
 ## A capability test over a shared fake breaks when the fake gains the method (2026-12-09, #27100)
 
 Code that offers a feature only on a store with an optional method (`b.h.Store().(revisionedSettings)`) is tested
@@ -1500,6 +1509,9 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
   session: a one-shot job in `gui/$(id -u)` (`launchctl bootstrap`, then `bootout`); `launchctl managername` says `Aqua`
   there.
 
+- Set the temporary HOME before calling `node.New` (#28491). Its argument is the node version, and changing a Node's
+  home field later does not move the shared socket paths. A regression test can run the real serve path inside a second
+  HOME and check that both sentinel listeners in the outer HOME still have the same inode and answer requests.
 - A temporary HOME does not keep a real node to its own transcripts (#8129). Besides its own config directory, a node takes the `CLAUDE_CONFIG_DIR` of every running claude process of the user (`server/internal/node/claudedirs.go`), so an end-to-end check that runs `personad node --stdio` beside the developer's own claudes lists their transcripts too, read-only, and can match sessions it never made. Pick out the run's own sessions (by ID, folder or engine, as `integrations/paseo/e2e/run.mjs` does), or run the node with the session scope (`PERSONA_NODE_SESSION_DIR`, as `integrations/paseo/e2e/codex.mjs` does) when every session it should see is under one folder. Keeping the node from that scan is no fix either: tried for the Paseo e2e (an environment switch, since dropped), it changed the node's timing enough that races elsewhere (the node tying a message's echo before the runtime's list named its transcript, a check reading the list before the node pushed it after the bridge left) failed four runs in five on Paseo 0.15.4, where the same bridge with the scan on passed five of five.
 
 ## Fleet Live Activity tests need a live request and prompt waits (2026-11-18, #9693)
