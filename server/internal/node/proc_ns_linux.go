@@ -13,14 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 )
 
-type pidNSState int
-
-const (
-	pidNSSame    pidNSState = iota // peer is confirmed in this node's own PID namespace
-	pidNSForeign                   // peer is confirmed in a different, inspectable PID namespace (ns != "")
-	pidNSUnknown                   // peer's PID namespace could not be determined (e.g. sibling namespace cred.Pid==0 or unreadable /proc/<peer>/ns/pid)
-)
-
 var (
 	selfPIDNSOnce  sync.Once
 	selfPIDNSValue string
@@ -226,11 +218,8 @@ func translatePeerPID(connPeerHostPID, reportedPID int, reportedStart string) (i
 		if hostPID <= 0 {
 			return 0, ""
 		}
-		start := procStartMark(hostPID)
-		if start == "" {
-			start = reportedStart
-		}
-		return hostPID, start
+		// Translating the PID must not replace the reported process identity after PID reuse.
+		return hostPID, reportedStart
 	default:
 		return 0, ""
 	}
