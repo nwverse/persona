@@ -348,7 +348,7 @@ func TestSearchIndexKeepsUp(t *testing.T) {
 	// rewritten: a new history token, read again from 0, and what is gone from the transcript goes from the index
 	feed.history["trip"] = "h1"
 	store.cursors[searchKey{"server", "trip"}] = db.SearchCursorRow{MachineID: "server", SessionID: "trip", History: "h0", AfterSeq: 7}
-	s.searchIndex().SetIndexCursor("server", "trip", searchindex.IndexCursor{History: "h0", AfterSeq: 7})
+	s.searchIndex().SetIndexCursor("server", "trip", searchindex.IndexCursorAt("h0", 7))
 	feed.items["trip"] = []proto.Item{msg(1, "user", "重新开始的行程")}
 	list.edit(t, "trip", func(c *proto.Session) { c.Rev = 3 })
 	feed.reads = nil
@@ -403,14 +403,14 @@ func TestSearchIndexStartsOverWhenTheHistoryMovedUnderARead(t *testing.T) {
 	feed.history["trip"] = "h0"
 	for s.searchIndex().SweepIndex(ctx) == 0 {
 	}
-	if c := cursor(); c != (searchindex.IndexCursor{History: "h0", AfterSeq: 6}) {
+	if c := cursor(); c != searchindex.IndexCursorAt("h0", 6) {
 		t.Fatalf("trip read to %+v", c)
 	}
 
 	feed.fail = errors.New("the node did not answer")
 	list.edit(t, "trip", func(c *proto.Session) { c.Rev = 2 })
 	s.searchIndex().SweepIndex(ctx)
-	if c := cursor(); c != (searchindex.IndexCursor{History: "h0", AfterSeq: 6}) {
+	if c := cursor(); c != searchindex.IndexCursorAt("h0", 6) {
 		t.Fatalf("an ordinary failure moved the cursor to %+v", c)
 	}
 
@@ -420,7 +420,7 @@ func TestSearchIndexStartsOverWhenTheHistoryMovedUnderARead(t *testing.T) {
 	feed.items["trip"] = []proto.Item{msg(1, "user", "the rewritten trip FernGate")}
 	list.edit(t, "trip", func(c *proto.Session) { c.Rev = 3 })
 	s.searchIndex().SweepIndex(ctx)
-	if c := cursor(); c != (searchindex.IndexCursor{History: "h0"}) {
+	if c := cursor(); c != searchindex.IndexCursorAt("h0", 0) {
 		t.Fatalf("after the history moved under a read: %+v", c)
 	}
 	retryNow()

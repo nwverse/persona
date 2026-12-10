@@ -45,11 +45,10 @@ const (
 // searchKey is one conversation, by its computer and its id.
 type searchKey struct{ machine, session string }
 
-// searchCursor is how far the index has read a conversation: its history and the last seq read. The fields are
-// exported for the root's tests, which set and read a cursor through hooks.go.
+// searchCursor is how far the index has read a conversation: its history and the last seq read.
 type searchCursor struct {
-	History  string
-	AfterSeq int
+	history  string
+	afterSeq int
 }
 
 // searchPage is a session.items answer read after a seq.
@@ -190,7 +189,7 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 			continue
 		}
-		c.search.cursors[searchKey{r.MachineID, r.SessionID}] = searchCursor{History: r.History, AfterSeq: r.AfterSeq}
+		c.search.cursors[searchKey{r.MachineID, r.SessionID}] = searchCursor{history: r.History, afterSeq: r.AfterSeq}
 	}
 	c.search.loaded, c.search.reset = true, reset
 	return true
@@ -346,25 +345,25 @@ func (s *Component) searchRead(ctx context.Context, st searchStore, c proto.Sess
 		if err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID); err != nil {
 			return cur, false, err
 		}
-		page, err := s.searchFetch(ctx, c.MachineID, c.SessionID, cur.AfterSeq)
+		page, err := s.searchFetch(ctx, c.MachineID, c.SessionID, cur.afterSeq)
 		if err != nil {
 			if errors.Is(err, db.ErrConversationHistoryChanged) {
 				// The history moved under every try of the read, so the cursor may be from its earlier numbering.
 				// The next read starts over; the page that brings the new history clears the old one's rows.
-				cur.AfterSeq = 0
+				cur.afterSeq = 0
 			}
 			return cur, false, err
 		}
-		if !reset && cur.History != "" && page.History != "" && page.History != cur.History {
+		if !reset && cur.history != "" && page.History != "" && page.History != cur.history {
 			// the transcript was replaced or rewritten: its seqs start over, and so does the index of it
-			cur, reset = searchCursor{History: page.History}, true
+			cur, reset = searchCursor{history: page.History}, true
 			continue
 		}
 		rows, last, live := aisearch.IndexRows(page.Items, page.CommittedToSeq)
-		after := max(cur.AfterSeq, last)
+		after := max(cur.afterSeq, last)
 		history := page.History
 		if history == "" {
-			history = cur.History
+			history = cur.history
 		}
 		s.host.DeletionFence().Lock()
 		err = s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID)
@@ -379,7 +378,7 @@ func (s *Component) searchRead(ctx context.Context, st searchStore, c proto.Sess
 		if err != nil {
 			return cur, false, err
 		}
-		cur, reset = searchCursor{History: history, AfterSeq: after}, false
+		cur, reset = searchCursor{history: history, afterSeq: after}, false
 		if !page.MoreAfter || len(page.Items) == 0 || live {
 			return cur, true, nil
 		}

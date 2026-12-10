@@ -47,12 +47,12 @@ func TestSearchIndexStartsOverWhenAgyRenumbersASwitchedConversation(t *testing.T
 	ctx := t.Context()
 	chat := proto.Session{MachineID: "server", SessionID: "side-chat"}
 	cur, done, err := x.s.searchIndex().ReadIntoIndex(ctx, x.d, chat, searchindex.IndexCursor{}, false)
-	if err != nil || !done || cur.AfterSeq != 14 || x.searchHits(t, "LiveDraftWord") != 1 {
+	if err != nil || !done || cur.IndexAfterSeq() != 14 || x.searchHits(t, "LiveDraftWord") != 1 {
 		t.Fatalf("indexing the live turn: %+v done %v: %v", cur, done, err)
 	}
 	x.renumber()
 	next, done, err := x.s.searchIndex().ReadIntoIndex(ctx, x.d, chat, cur, false)
-	if err != nil || !done || next.History == cur.History || next.AfterSeq != 11 {
+	if err != nil || !done || next.IndexHistory() == cur.IndexHistory() || next.IndexAfterSeq() != 11 {
 		t.Fatalf("after the export: %+v done %v: %v", next, done, err)
 	}
 	if x.searchHits(t, "ExportWord") != 1 || x.searchHits(t, "LiveDraftWord") != 0 {

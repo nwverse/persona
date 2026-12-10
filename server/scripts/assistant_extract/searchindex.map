@@ -13,9 +13,9 @@
 # preparation's root methods searchConversationList, searchFence, searchDeleted, searchDeletionLedger, searchDurable,
 # searchMachineID and searchOwnerLines go) and embeds platform.Routes; searchindex/host.go (the package doc, the layer,
 # the Host over platform.Base and platform.Routes, New); the component's own searchKey, declared where the root's was
-# (search_index.go); the cursor's two fields exported, for the root's tests; searchindex/hooks.go, for what only the
-# root's integration tests take of the component (the fakes they read through, a sweep, a read, a search, the
-# cursors, the retries and the index's lock, and the four types they name); those tests on the hooks; and the
+# (search_index.go); searchindex/hooks.go, for what only the root's integration tests take of the component (the
+# fakes they read through, a sweep, a read, a search, the cursors, a cursor made and read, which keeps its fields
+# unexported, the retries and the index's lock, and the four types they name); those tests on the hooks; and the
 # comments that name a moved file.
 #
 # What stays in the root, and why: search_reindex.go, `personad assistant search-reindex` and the built-in manager's

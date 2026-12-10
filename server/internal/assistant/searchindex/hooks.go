@@ -49,10 +49,22 @@ func (c *Component) AnswerQuery(ctx context.Context, q string) searchAnswer {
 	return c.searchChats(ctx, q, searchLimit)
 }
 
+// IndexCursorAt is a cursor that has read history up to seq afterSeq.
+func IndexCursorAt(history string, afterSeq int) searchCursor {
+	return searchCursor{history: history, afterSeq: afterSeq}
+}
+
+// IndexHistory is the history cursor c has read.
+func (c searchCursor) IndexHistory() string { return c.history }
+
+// IndexAfterSeq is the last seq cursor c has read.
+func (c searchCursor) IndexAfterSeq() int { return c.afterSeq }
+
 // SetIndexCursor sets how far the index has read machine's conversation session.
 func (c *Component) SetIndexCursor(machine, session string, cur searchCursor) {
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
+	c.search.init()
 	c.search.cursors[searchKey{machine, session}] = cur
 }
 
@@ -75,6 +87,7 @@ func (c *Component) IndexCursorCount() int {
 func (c *Component) RetryIndexAt(machine, session string, at time.Time) {
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
+	c.search.init()
 	c.search.retry[searchKey{machine, session}] = at
 }
 
