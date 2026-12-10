@@ -67,8 +67,9 @@ var (
 	SensitivityNormal = Sensitivity{level: sensitivityNormal}
 	// SensitivityOutward is an outward-sending or writing tool (mail_send, message_send…): it may stay in a core set.
 	SensitivityOutward = Sensitivity{level: sensitivityOutward}
-	// SensitivityHigh is a high-sensitivity tool: privileged execution, credential stores, network operations, desktop/device
-	// control or endpoint probing. High-sensitivity tools never enter a fixed core set and is excluded by default in unrelated scenes.
+	// SensitivityHigh is a high-sensitivity tool: privileged execution, credential stores,
+	// network operations, desktop/device control or endpoint probing. High-sensitivity tools
+	// never enter a fixed core set and are excluded by default in unrelated scenes.
 	SensitivityHigh = Sensitivity{level: sensitivityHigh}
 )
 

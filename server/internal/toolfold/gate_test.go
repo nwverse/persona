@@ -75,7 +75,8 @@ func TestDecideFoldingKeepsAgentCommunicationDirect(t *testing.T) {
 	}
 }
 
-// TestDecideFoldingHighSensitivityNeverEagerEvenWithAllSwitches: the hard invariant — a high-sensitivity tool is never direct in a folding
+// TestDecideFoldingHighSensitivityNeverEagerEvenWithAllSwitches: the hard invariant — a
+// high-sensitivity tool is never direct in a folding
 // plan even when TaskKernel/PageRoutine/Leader overrides are all on and a declaration callback is absent.
 func TestDecideFoldingHighSensitivityNeverEagerEvenWithAllSwitches(t *testing.T) {
 	s2 := []string{"secret_run", "computer_run", "browser_run", "iphone_do", "cloud_host_action",

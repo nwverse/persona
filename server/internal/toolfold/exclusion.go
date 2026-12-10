@@ -38,9 +38,10 @@ func ParseSensitivity(raw string) (Sensitivity, bool) {
 //     SensitiveModeFold is the fallback that keeps high-sensitivity tools folded and discoverable instead of excluding it).
 //   - declared is the extension manifest sensitivity callback (nil means the built-in exact table only). The
 //     stronger class wins inside SensitivityOf, so a built-in high-sensitivity name can never be downgraded by a declaration.
-//   - allowlist is the effective owner visibility decision's allowlist (the intersection of every active role and
-//     session allowlist, canonicalized). A name in it is an explicit owner grant that overrides the scene default;
-//     the granted high-sensitivity tool still never enters a fixed Core(scene) (Decide keeps the high-sensitivity-never-eager invariant).
+//   - allowlist is the effective owner visibility decision's allowlist (the intersection of every
+//     active role and session allowlist, canonicalized). A name in it is an explicit owner grant
+//     that overrides the scene default; the granted high-sensitivity tool still never enters a
+//     fixed Core(scene) (Decide keeps the high-sensitivity-never-eager invariant).
 //
 // The rule is a pure function so the assistant root only wires facts and the whole matrix is tested in this package.
 func BaselineDenied(scene Scene, mode, name string, declared func(string) Sensitivity, allowlist []string) bool {

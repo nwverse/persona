@@ -21,7 +21,7 @@ import (
 // measured-impact table. The catalog uses generic names and synthetic data only: shipped English prompt definitions,
 // the checked-in phone fixture and generated generic extension tools.
 
-// impactCatalog is one synthetic extension tool in the impact catalog.
+// impactCatalogTool is one synthetic extension tool in the impact catalog.
 type impactCatalogTool struct {
 	name        string
 	description string
@@ -30,7 +30,7 @@ type impactCatalogTool struct {
 }
 
 // impactHeavyExtensions builds 120 generic extension tools at a realistic ~1.2 KB compact definition each, including
-// six declared high-sensitivity credential/ops tools and four outward send tools. Names are generic and carry no product data.
+// six declared high-sensitivity credential/ops tools and four outward send tools. Names are generic and use synthetic values.
 func impactHeavyExtensions() []impactCatalogTool {
 	pad := strings.Repeat("x", 900)
 	schema := json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"` + pad + `"}},"required":["query"]}`)
@@ -86,8 +86,9 @@ func impactBaseCatalog(t *testing.T) []foldNodeTool {
 	return catalog
 }
 
-// impactDeclCallback builds the toolfold sensitivity callback from the synthetic manifest declarations composed with
-// the hub's exact built-in table (SensitivityOf takes the stronger class, so built-in high-sensitivity tool can never be downgraded).
+// impactDeclCallback builds the toolfold sensitivity callback from the synthetic manifest
+// declarations composed with the hub's exact built-in table (SensitivityOf takes the stronger
+// class, so built-in high-sensitivity tool can never be downgraded).
 func impactDeclCallback(exts []impactCatalogTool) func(string) toolfold.Sensitivity {
 	decl := map[string]string{}
 	for _, e := range exts {
@@ -114,13 +115,13 @@ type impactMeasureRow struct {
 	onTools      int
 	onBytes      int
 	reductionPct float64
-	s2Advertised int
+	sensitiveCnt int
 	stable       bool
 }
 
-// impactBuildManagerReply reproduces the root manager folding wiring for one scene: the sensitive-tool baseline filter (exclude mode
-// unless modeFold) with the effective allowlist, then the toolfold folding plan marks. It returns the reply
-// tools in catalog order and the kept names.
+// impactBuildManagerReply reproduces the root manager folding wiring for one scene: the
+// sensitive-tool baseline filter (exclude mode unless modeFold) with the effective allowlist, then
+// the toolfold folding plan marks. It returns the reply tools in catalog order and the kept names.
 func impactBuildManagerReply(t *testing.T, scene toolfold.Scene, catalog []foldNodeTool, exts []impactCatalogTool, mode string, allowlist []string, opts ...toolfold.Option) ([]foldNodeTool, []string) {
 	t.Helper()
 	decl := impactDeclCallback(exts)
@@ -191,10 +192,11 @@ func impactIsHighSensitivity(name string, decl func(string) toolfold.Sensitivity
 	return toolfold.SensitivityOf(name, decl) == toolfold.SensitivityHigh
 }
 
-// TestFoldMeasuredImpact runs the reproducible multi-scene measurement through the mcpserver list path and
-// asserts the folding acceptance line (>= 70% fixed-declaration reduction in every scene/config, zero high-sensitivity advertised in
-// the excluded scenes, canonical stability across shuffled reply order). The FOLDIMPACT log lines are the source for
-// the measured-impact table.
+// TestFoldMeasuredImpact runs the reproducible multi-scene measurement through the mcpserver list
+// path and asserts the folding acceptance line (>= 70% fixed-declaration reduction in every
+// scene/config, zero high-sensitivity tools advertised in the excluded scenes, canonical stability
+// across shuffled reply order). The FOLDIMPACT log lines are the source for the measured-impact
+// table.
 func TestFoldMeasuredImpact(t *testing.T) {
 	base := impactBaseCatalog(t)
 	exts := impactHeavyExtensions()
@@ -235,10 +237,10 @@ func TestFoldMeasuredImpact(t *testing.T) {
 			shufBytes, _ := impactListBytes(t, shuffleBody)
 			stable := shufBytes == onBytes
 
-			s2Advertised := 0
+			sensitiveCnt := 0
 			for _, tool := range advertised {
 				if impactIsHighSensitivity(tool["name"].(string), decl) {
-					s2Advertised++
+					sensitiveCnt++
 				}
 			}
 			row := impactMeasureRow{
@@ -246,23 +248,23 @@ func TestFoldMeasuredImpact(t *testing.T) {
 				offTools: len(offTools), offBytes: offBytes,
 				onTools: len(advertised), onBytes: onBytes,
 				reductionPct: 100 * (1 - float64(onBytes)/float64(offBytes)),
-				s2Advertised: s2Advertised, stable: stable,
+				sensitiveCnt: sensitiveCnt, stable: stable,
 			}
 			rows = append(rows, row)
 			// Tokens use the design's compact-JSON estimate (~3.5 bytes/token); integer for the %d log verb.
 			offTokens := int(float64(row.offBytes) / 3.5)
 			onTokens := int(float64(row.onBytes) / 3.5)
-			t.Logf("FOLDIMPACT scene=%s config=%s off_tools=%d off_bytes=%d off_tokens~%d on_tools=%d on_bytes=%d on_tokens~%d reduction_pct=%.2f s2_advertised=%d stable=%t",
+			t.Logf("FOLDIMPACT scene=%s config=%s off_tools=%d off_bytes=%d off_tokens~%d on_tools=%d on_bytes=%d on_tokens~%d reduction_pct=%.2f sensitive_cnt=%d stable=%t",
 				scene.Name(), config, row.offTools, row.offBytes, offTokens,
-				row.onTools, row.onBytes, onTokens, row.reductionPct, row.s2Advertised, row.stable)
+				row.onTools, row.onBytes, onTokens, row.reductionPct, row.sensitiveCnt, row.stable)
 			if row.reductionPct < 70 {
 				t.Errorf("%s/%s reduction %.2f%% below the 70%% target (off=%d on=%d)", scene.Name(), config, row.reductionPct, offBytes, onBytes)
 			}
 			if !stable {
 				t.Errorf("%s/%s advertised bytes changed with reply order", scene.Name(), config)
 			}
-			if s2Advertised != 0 {
-				t.Errorf("%s/%s advertised %d high-sensitivity tools; they must never be in the core advertisement", scene.Name(), config, s2Advertised)
+			if sensitiveCnt != 0 {
+				t.Errorf("%s/%s advertised %d high-sensitivity tools; they must never be in the core advertisement", scene.Name(), config, sensitiveCnt)
 			}
 		}
 	}
@@ -281,7 +283,7 @@ func TestST4AssistantTaskToolsStayDirect(t *testing.T) {
 		t.Run(scene.Name(), func(t *testing.T) {
 			reply, _ := impactBuildManagerReply(t, scene, catalog, nil,
 				toolfold.SensitiveModeExclude, nil, toolfold.WithTaskKernel(true))
-			body := foldReplyBody(t, "impact-task-tools", true, reply)
+			body := foldReplyBody(t, "st4-task-tools", true, reply)
 			listBytes, advertised := impactListBytes(t, body)
 			t.Logf("%s with Task Kernel: %d declarations, %d compact JSON bytes", scene, len(advertised), listBytes)
 			var names []string
@@ -316,15 +318,17 @@ func TestST4AssistantTaskToolsStayDirect(t *testing.T) {
 	}
 }
 
-// TestFoldSensitiveSearchAndCallMatrix drives the meta-tools against manager-shaped replies for the folding scenes: excluded
-// scenes expose no high-sensitivity in search and reject a high-sensitivity meta-call at the fold edge; Main discovers and dispatches high-sensitivity tools; an
-// explicit allowlist grant restores search/call without putting high-sensitivity tools in the core; fold mode keeps high-sensitivity tools discoverable.
+// TestFoldSensitiveSearchAndCallMatrix drives the meta-tools against manager-shaped replies for the
+// folding scenes: excluded scenes expose no high-sensitivity tools in search and reject a
+// high-sensitivity tool meta-call at the fold edge; Main discovers and dispatches high-sensitivity
+// tools; an explicit allowlist grant restores search/call without putting high-sensitivity tools in
+// the core; fold mode keeps high-sensitivity tools discoverable.
 func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 	base := impactBaseCatalog(t)
 	exts := impactHeavyExtensions()
 	decl := impactDeclCallback(exts)
-	const s2Builtin = "secret_run"
-	const s2Declared = "ext_vault_op_00"
+	const sensitiveBuiltin = "secret_run"
+	const sensitiveDeclared = "ext_vault_op_00"
 
 	searchNames := func(t *testing.T, body []byte, args map[string]any) []string {
 		t.Helper()
@@ -357,9 +361,10 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 			t.Setenv("PERSONA_ASSISTANT", "")
 			reply, _ := impactBuildManagerReply(t, scene, base, exts, toolfold.SensitiveModeExclude, nil)
 			body := foldReplyBody(t, "impact-matrix", true, reply)
-			// Exact-name fetch for the built-in and declared high-sensitivity must return neither (absent from snapshot).
-			names := searchNames(t, body, map[string]any{"names": []string{s2Builtin, s2Declared}, "limit": 10})
-			if slices.Contains(names, s2Builtin) || slices.Contains(names, s2Declared) {
+			// Exact-name fetch for the built-in and declared high-sensitivity tools
+			// must return neither (absent from snapshot).
+			names := searchNames(t, body, map[string]any{"names": []string{sensitiveBuiltin, sensitiveDeclared}, "limit": 10})
+			if slices.Contains(names, sensitiveBuiltin) || slices.Contains(names, sensitiveDeclared) {
 				t.Errorf("%s search returned excluded high-sensitivity tool: %v", scene.Name(), names)
 			}
 			// Query search also must not surface them.
@@ -369,10 +374,11 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 					t.Errorf("%s query search surfaced excluded high-sensitivity tool %s", scene.Name(), n)
 				}
 			}
-			// A meta-call naming the excluded high-sensitivity is rejected at the fold edge without reaching the node.
+			// A meta-call naming the excluded high-sensitivity tool is rejected at the
+			// fold edge without reaching the node.
 			rec := installFoldRecorder(t, body, nil)
 			res, rerr := handle(context.Background(), "test", foldCallRequest(t, foldCallTool,
-				map[string]any{"name": s2Builtin, "arguments": map[string]any{}}))
+				map[string]any{"name": sensitiveBuiltin, "arguments": map[string]any{}}))
 			if rerr != nil {
 				t.Fatalf("meta call: %+v", rerr)
 			}
@@ -386,25 +392,25 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("main keeps high-sensitivity tools folded and discoverable and dispatches it", func(t *testing.T) {
+	t.Run("main keeps high-sensitivity tools folded and discoverable and dispatches them", func(t *testing.T) {
 		t.Setenv("PERSONA_ASSISTANT", "1")
 		reply, _ := impactBuildManagerReply(t, toolfold.SceneMain, base, exts, toolfold.SensitiveModeExclude, nil)
 		body := foldReplyBody(t, "impact-main", true, reply)
-		names := searchNames(t, body, map[string]any{"names": []string{s2Builtin, s2Declared}, "limit": 10})
-		if !slices.Contains(names, s2Builtin) || !slices.Contains(names, s2Declared) {
+		names := searchNames(t, body, map[string]any{"names": []string{sensitiveBuiltin, sensitiveDeclared}, "limit": 10})
+		if !slices.Contains(names, sensitiveBuiltin) || !slices.Contains(names, sensitiveDeclared) {
 			t.Fatalf("Main search must return folded high-sensitivity tools, got %v", names)
 		}
 		// The high-sensitivity tool names are not in the advertised core.
 		_, advertised := impactListBytes(t, body)
 		for _, tool := range advertised {
-			if tool["name"] == s2Builtin || tool["name"] == s2Declared {
+			if tool["name"] == sensitiveBuiltin || tool["name"] == sensitiveDeclared {
 				t.Fatal("high-sensitivity tools must never be advertised directly in the core list")
 			}
 		}
 		// The meta-call unpacks and reaches the node under the original name.
 		rec := installFoldRecorder(t, body, nil)
 		res, rerr := handle(context.Background(), "test", foldCallRequest(t, foldCallTool,
-			map[string]any{"name": s2Builtin, "arguments": map[string]any{}}))
+			map[string]any{"name": sensitiveBuiltin, "arguments": map[string]any{}}))
 		if rerr != nil {
 			t.Fatalf("main high-sensitivity tool meta call: %+v", rerr)
 		}
@@ -412,40 +418,40 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 			t.Fatal("Main high-sensitivity tool meta-call should dispatch through the fold chain")
 		}
 		calls := rec.callRequests()
-		if len(calls) != 1 || calls[0]["name"] != s2Builtin {
+		if len(calls) != 1 || calls[0]["name"] != sensitiveBuiltin {
 			t.Fatalf("Main high-sensitivity tool call must unpack to original name, got %+v", calls)
 		}
 	})
 
 	t.Run("allowlist grant restores search and call but not core", func(t *testing.T) {
 		t.Setenv("PERSONA_ASSISTANT", "1")
-		reply, _ := impactBuildManagerReply(t, toolfold.SceneOrdinary, base, exts, toolfold.SensitiveModeExclude, []string{s2Builtin})
+		reply, _ := impactBuildManagerReply(t, toolfold.SceneOrdinary, base, exts, toolfold.SensitiveModeExclude, []string{sensitiveBuiltin})
 		body := foldReplyBody(t, "impact-allow", true, reply)
-		names := searchNames(t, body, map[string]any{"names": []string{s2Builtin}, "limit": 10})
-		if !slices.Contains(names, s2Builtin) {
+		names := searchNames(t, body, map[string]any{"names": []string{sensitiveBuiltin}, "limit": 10})
+		if !slices.Contains(names, sensitiveBuiltin) {
 			t.Fatal("allowlisted high-sensitivity tools must be searchable")
 		}
 		_, advertised := impactListBytes(t, body)
 		for _, tool := range advertised {
-			if tool["name"] == s2Builtin {
+			if tool["name"] == sensitiveBuiltin {
 				t.Fatal("allowlisted high-sensitivity tools still must not enter the fixed core advertisement")
 			}
 		}
 		rec := installFoldRecorder(t, body, nil)
 		res, rerr := handle(context.Background(), "test", foldCallRequest(t, foldCallTool,
-			map[string]any{"name": s2Builtin, "arguments": map[string]any{}}))
+			map[string]any{"name": sensitiveBuiltin, "arguments": map[string]any{}}))
 		if rerr != nil {
 			t.Fatalf("allowlisted high-sensitivity tool meta call: %+v", rerr)
 		}
 		if _, isError := foldResultText(t, res); isError {
 			t.Fatal("allowlisted high-sensitivity tool call should dispatch")
 		}
-		if calls := rec.callRequests(); len(calls) != 1 || calls[0]["name"] != s2Builtin {
+		if calls := rec.callRequests(); len(calls) != 1 || calls[0]["name"] != sensitiveBuiltin {
 			t.Fatalf("allowlisted high-sensitivity tool call must reach the node by original name: %+v", calls)
 		}
 		// A non-granted declared high-sensitivity tool stays excluded.
-		other := searchNames(t, body, map[string]any{"names": []string{s2Declared}, "limit": 10})
-		if slices.Contains(other, s2Declared) {
+		other := searchNames(t, body, map[string]any{"names": []string{sensitiveDeclared}, "limit": 10})
+		if slices.Contains(other, sensitiveDeclared) {
 			t.Fatal("un-granted declared high-sensitivity tool must remain excluded")
 		}
 	})
@@ -454,9 +460,9 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		t.Setenv("PERSONA_ASSISTANT", "1")
 		reply, _ := impactBuildManagerReply(t, toolfold.SceneOrdinary, base, exts, toolfold.SensitiveModeFold, nil)
 		body := foldReplyBody(t, "impact-fold", true, reply)
-		names := searchNames(t, body, map[string]any{"names": []string{s2Builtin, s2Declared}, "limit": 10})
-		if !slices.Contains(names, s2Builtin) || !slices.Contains(names, s2Declared) {
-			t.Fatalf("fold mode must keep high-sensitivity searchable, got %v", names)
+		names := searchNames(t, body, map[string]any{"names": []string{sensitiveBuiltin, sensitiveDeclared}, "limit": 10})
+		if !slices.Contains(names, sensitiveBuiltin) || !slices.Contains(names, sensitiveDeclared) {
+			t.Fatalf("fold mode must keep high-sensitivity tools searchable, got %v", names)
 		}
 	})
 }

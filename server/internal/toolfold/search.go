@@ -23,9 +23,10 @@ const (
 	compactEnumMaxBytes     = 120
 )
 
-// Entry is one searchable tool: its stable name, the stable group name used by the meta-tool description, the
-// English description and the portable compact input schema. The caller (the MCP server in the protocol layer) builds entries from
-// the session's permitted snapshot; Search is a pure function over them.
+// Entry is one searchable tool: its stable name, the stable group name used by the meta-tool
+// description, the English description and the portable compact input schema. The caller (the MCP
+// server in the protocol layer) builds entries from the session's permitted snapshot; Search is a
+// pure function over them.
 type Entry struct {
 	name        string
 	group       string

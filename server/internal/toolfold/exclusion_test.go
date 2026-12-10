@@ -56,40 +56,41 @@ func highDecl(name string) Sensitivity {
 }
 
 // TestBaselineDeniedSceneMatrix is the list/search/call policy matrix in the pure library:
-// Ordinary/Space/Agent (and the design's AgentLeader/Aside) deny built-in and declared high-sensitivity tools by default; Main/Leader
-// keep high-sensitivity tools folded-and-discoverable; Normal/Outward are never baseline-denied; the fold mode is the fallback; an
-// explicit allowlist grant overrides the scene default.
+// Ordinary/Space/Agent (and the design's AgentLeader/Aside) deny built-in and declared
+// high-sensitivity tools by default; Main/Leader keep high-sensitivity tools
+// folded-and-discoverable; Normal/Outward are never baseline-denied; the fold mode is the fallback;
+// an explicit allowlist grant overrides the scene default.
 func TestBaselineDeniedSceneMatrix(t *testing.T) {
-	s2Builtin := "secret_run"
-	s2Declared := "ext_vault_read"
+	sensitiveBuiltin := "secret_run"
+	sensitiveDeclared := "ext_vault_read"
 	normal := "todo_list"
 
 	denyScenes := []Scene{SceneOrdinary, SceneSpace, SceneAgent, SceneAgentLeader, SceneAside}
 	keepScenes := []Scene{SceneMain, SceneLeader, SceneBackground, SceneGuest}
 
 	for _, scene := range denyScenes {
-		if !BaselineDenied(scene, SensitiveModeExclude, s2Builtin, nil, nil) {
+		if !BaselineDenied(scene, SensitiveModeExclude, sensitiveBuiltin, nil, nil) {
 			t.Errorf("%s: built-in high-sensitivity tool must be baseline-denied in exclude mode", scene.Name())
 		}
-		if !BaselineDenied(scene, "", s2Builtin, nil, nil) { // empty mode resolves to the default exclude
+		if !BaselineDenied(scene, "", sensitiveBuiltin, nil, nil) { // empty mode resolves to the default exclude
 			t.Errorf("%s: empty mode must resolve to exclude", scene.Name())
 		}
-		if !BaselineDenied(scene, SensitiveModeExclude, s2Declared, highDecl, nil) {
+		if !BaselineDenied(scene, SensitiveModeExclude, sensitiveDeclared, highDecl, nil) {
 			t.Errorf("%s: manifest-declared high-sensitivity tool must be baseline-denied", scene.Name())
 		}
 		// fold mode: high-sensitivity tools stay in the folded snapshot, discoverable and callable.
-		if BaselineDenied(scene, SensitiveModeFold, s2Builtin, nil, nil) {
+		if BaselineDenied(scene, SensitiveModeFold, sensitiveBuiltin, nil, nil) {
 			t.Errorf("%s: fold mode must not baseline-exclude high-sensitivity tools", scene.Name())
 		}
 		// An explicit owner allowlist grant overrides the scene default (the tool stays folded, never core).
-		if BaselineDenied(scene, SensitiveModeExclude, s2Builtin, nil, []string{s2Builtin}) {
+		if BaselineDenied(scene, SensitiveModeExclude, sensitiveBuiltin, nil, []string{sensitiveBuiltin}) {
 			t.Errorf("%s: explicit allowlist grant must override the high-sensitivity baseline", scene.Name())
 		}
-		if BaselineDenied(scene, SensitiveModeExclude, s2Declared, highDecl, []string{s2Declared}) {
+		if BaselineDenied(scene, SensitiveModeExclude, sensitiveDeclared, highDecl, []string{sensitiveDeclared}) {
 			t.Errorf("%s: allowlist grant must override a declared high-sensitivity baseline", scene.Name())
 		}
 		// A different allowlisted name does not grant this high-sensitivity tool (intersection semantics).
-		if !BaselineDenied(scene, SensitiveModeExclude, s2Builtin, nil, []string{"other_tool"}) {
+		if !BaselineDenied(scene, SensitiveModeExclude, sensitiveBuiltin, nil, []string{"other_tool"}) {
 			t.Errorf("%s: an unrelated allowlist entry must not override a high-sensitivity tool", scene.Name())
 		}
 		// Non-high classes are never baseline-denied.
@@ -98,10 +99,10 @@ func TestBaselineDeniedSceneMatrix(t *testing.T) {
 		}
 	}
 	for _, scene := range keepScenes {
-		if BaselineDenied(scene, SensitiveModeExclude, s2Builtin, nil, nil) {
+		if BaselineDenied(scene, SensitiveModeExclude, sensitiveBuiltin, nil, nil) {
 			t.Errorf("%s: high-sensitivity tools must remain folded-but-discoverable (not excluded)", scene.Name())
 		}
-		if BaselineDenied(scene, SensitiveModeExclude, s2Declared, highDecl, nil) {
+		if BaselineDenied(scene, SensitiveModeExclude, sensitiveDeclared, highDecl, nil) {
 			t.Errorf("%s: declared high-sensitivity tool must remain discoverable in this scene", scene.Name())
 		}
 	}

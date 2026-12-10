@@ -694,10 +694,12 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
 			continue
 		case res.Folding:
-			// Protocol-layer folding (#23568): the manager plan marks the fixed scene core eager and every other permitted tool
-			// deferred. The advertisement is the eager core (sorted below) plus the two synthesized meta-tools;
-			// deferred definitions are kept only in the local search snapshot with these exact Portable schemas.
-			// A reply that somehow carries a meta/alias name never duplicates the synthesized advertisement.
+			// Protocol-layer folding (#23568): the manager plan marks the fixed scene
+			// core eager and every other permitted tool deferred. The advertisement is
+			// the eager core (sorted below) plus the two synthesized meta-tools;
+			// deferred definitions are kept only in the local search snapshot with
+			// these exact Portable schemas. A reply that somehow carries a meta/alias
+			// name never duplicates the synthesized advertisement.
 			if foldMetaNames[t.Name] {
 				continue
 			}
