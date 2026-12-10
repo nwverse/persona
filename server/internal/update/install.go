@@ -120,7 +120,7 @@ type Pending struct {
 	// (an older edge or watchdog) runs personad, which serves the same hub (RunPath).
 	Run string `json:"run,omitempty"`
 	// DeployedCommits describes history already verified and staged for this build.
-	DeployedCommits *DeployedCommitsAsset `json:"deployed_commits,omitempty"`
+	DeployedCommits *File `json:"deployed_commits,omitempty"`
 }
 
 // RunPath is the binary the hub runs after the update and again after going back: Run, or Target for a pending

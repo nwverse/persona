@@ -86,8 +86,9 @@ func addReleaseHistory(t *testing.T, files map[string][]byte, head, history stri
 		t.Fatal(err)
 	}
 	manifest.Commit = head
-	manifest.DeployedCommits = &update.DeployedCommitsAsset{
-		Name: update.DeployedCommitsName, Size: int64(len(history)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(history))),
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(history)))
+	manifest.DeployedCommits = &update.File{
+		Name: update.DeployedCommitsName, Size: int64(len(history)), SHA256: digest, BinarySHA256: digest,
 	}
 	files[feed], err = json.Marshal(manifest)
 	if err != nil {

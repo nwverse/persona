@@ -400,7 +400,8 @@ class ReleasePRTests(unittest.TestCase):
                     "links": {},
                     "nodes": {},
                     "programs": {},
-                    "deployed_commits": {"name": release.DEPLOYED_COMMITS, "size": len(history), "sha256": history_digest},
+                    "deployed_commits": {"name": release.DEPLOYED_COMMITS, "size": len(history),
+                                         "sha256": history_digest, "binary_sha256": history_digest},
                 }
                 sums = [f"{history_digest}  {release.DEPLOYED_COMMITS}\n"]
                 for name, raw in sorted(raw_map.items()):

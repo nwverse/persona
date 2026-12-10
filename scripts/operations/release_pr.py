@@ -462,7 +462,8 @@ def check_deployed_commits(manifest, by_name):
         raise ReleaseError("the release's deployed-commits.txt is missing or has an invalid descriptor")
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    if digest != item.get("sha256") or _parse_sha256sums(sums.read_text()).get(DEPLOYED_COMMITS) != digest:
+    published_digest = _parse_sha256sums(sums.read_text()).get(DEPLOYED_COMMITS)
+    if digest != item.get("sha256") or digest != item.get("binary_sha256") or digest != published_digest:
         raise ReleaseError("deployed-commits.txt does not match the release digests")
     header, _, rows = data.partition(b"\n")
     first = next((row.split(b" ", 1)[0] for row in rows.splitlines() if row and not row.startswith(b"#")), b"")

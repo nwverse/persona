@@ -34,14 +34,11 @@ func VerifyRelease(ctx context.Context, dir string, m *Manifest) error {
 		return err
 	}
 	if a := m.DeployedCommits; a != nil {
-		if a.Name != DeployedCommitsName {
-			return fmt.Errorf("invalid %s descriptor", DeployedCommitsName)
-		}
 		history, err := readReleaseDeployedCommits(dir)
 		if err != nil {
 			return err
 		}
-		if err := a.validate(history, m.Commit); err != nil {
+		if err := validateReleaseDeployedCommits(a, history, m.Commit); err != nil {
 			return err
 		}
 	}

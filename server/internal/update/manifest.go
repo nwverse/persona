@@ -36,8 +36,8 @@ type Manifest struct {
 	// "core" for Persona Core alone, which is served as core-latest.json and never read by a full install.
 	Edition string          `json:"edition,omitempty"`
 	Files   map[string]File `json:"files"` // "linux-amd64" -> its download
-	// DeployedCommits describes the optional history for this exact commit.
-	DeployedCommits *DeployedCommitsAsset `json:"deployed_commits,omitempty"`
+	// DeployedCommits describes the optional plain-text history for this exact commit.
+	DeployedCommits *File `json:"deployed_commits,omitempty"`
 	// Ancestors is every commit the release's code contains (EncodeAncestors of git rev-list <commit>): a hub installs
 	// it by itself only when its own commit is one of them (Build.Hold).
 	Ancestors string `json:"ancestors,omitempty"`
@@ -147,12 +147,12 @@ func (m *Manifest) Contains(commit string) (bool, error) {
 	return i < n && at(i) == k, nil
 }
 
-// File is one platform's download.
+// File describes a release download.
 type File struct {
-	Name         string `json:"name"`   // personad-linux-amd64.gz, next to latest.json
-	Size         int64  `json:"size"`   // of the .gz
-	SHA256       string `json:"sha256"` // of the .gz
-	BinarySHA256 string `json:"binary_sha256"`
+	Name         string `json:"name"`          // download next to latest.json
+	Size         int64  `json:"size"`          // of the served bytes
+	SHA256       string `json:"sha256"`        // of the served bytes
+	BinarySHA256 string `json:"binary_sha256"` // after decompression, or the same SHA-256 for a plain file
 	// Served is the name the download is fetched under when that is not Name (Remote): the core edition's
 	// core-personad-linux-amd64.gz. Left out in a full release's manifest.
 	Served string `json:"served,omitempty"`
@@ -270,8 +270,9 @@ func BuildManifest(dir string, m Manifest) (*Manifest, error) {
 		if releaseDeploymentHistory(string(history), m.Commit) == nil {
 			return nil, fmt.Errorf("%s does not start at the release commit", DeployedCommitsName)
 		}
-		m.DeployedCommits = &DeployedCommitsAsset{
-			Name: DeployedCommitsName, Size: int64(len(history)), SHA256: fmt.Sprintf("%x", sha256.Sum256(history)),
+		digest := fmt.Sprintf("%x", sha256.Sum256(history))
+		m.DeployedCommits = &File{
+			Name: DeployedCommitsName, Size: int64(len(history)), SHA256: digest, BinarySHA256: digest,
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err

@@ -553,7 +553,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	}
 }
 
-func (u *updater) stageReleaseHistory(ctx context.Context, r *update.Published, staged string) *update.DeployedCommitsAsset {
+func (u *updater) stageReleaseHistory(ctx context.Context, r *update.Published, staged string) *update.File {
 	m := r.Manifest
 	if r.Development != nil || m.DeployedCommits == nil {
 		return nil

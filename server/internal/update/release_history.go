@@ -14,15 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
-// DeployedCommitsAsset is the release's optional, uncompressed deployment history.
-type DeployedCommitsAsset struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
-}
-
-func (a *DeployedCommitsAsset) validate(data []byte, head string) error {
-	if int64(len(data)) != a.Size || fmt.Sprintf("%x", sha256.Sum256(data)) != a.SHA256 {
+func validateReleaseDeployedCommits(a *File, data []byte, head string) error {
+	if a.Name != DeployedCommitsName || a.BinarySHA256 != a.SHA256 ||
+		int64(len(data)) != a.Size || fmt.Sprintf("%x", sha256.Sum256(data)) != a.SHA256 {
 		return fmt.Errorf("%w: %s", errMismatch, DeployedCommitsName)
 	}
 	if releaseDeploymentHistory(string(data), head) == nil {
@@ -82,7 +76,7 @@ func StageReleaseDeployedCommits(ctx context.Context, client *http.Client, base 
 	if err != nil {
 		return err
 	}
-	if err := a.validate(data, m.Commit); err != nil {
+	if err := validateReleaseDeployedCommits(a, data, m.Commit); err != nil {
 		return err
 	}
 	return managerconf.WriteFileAtomic(filepath.Join(dir, DeployedCommitsName), data, 0o600)
@@ -90,12 +84,12 @@ func StageReleaseDeployedCommits(ctx context.Context, client *http.Client, base 
 
 // InstallReleaseDeployedCommits publishes verified history after the new Hub
 // confirms. The old build keeps its local history while rollback is possible.
-func InstallReleaseDeployedCommits(dir, staged, head string, a *DeployedCommitsAsset) error {
+func InstallReleaseDeployedCommits(dir, staged, head string, a *File) error {
 	data, err := readReleaseDeployedCommits(staged)
 	if err != nil {
 		return err
 	}
-	if err := a.validate(data, head); err != nil {
+	if err := validateReleaseDeployedCommits(a, data, head); err != nil {
 		return err
 	}
 	return managerconf.WriteFileAtomic(filepath.Join(dir, DeployedCommitsName), data, 0o600)

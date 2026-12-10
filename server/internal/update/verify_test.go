@@ -92,7 +92,8 @@ func TestVerifyReleaseBindsDeployedCommitsToItsFullSHA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := DeployedCommitsAsset{Name: DeployedCommitsName, Size: int64(len(content)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(content)))}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	want := File{Name: DeployedCommitsName, Size: int64(len(content)), SHA256: digest, BinarySHA256: digest}
 	if m.DeployedCommits == nil || *m.DeployedCommits != want {
 		t.Fatalf("release history descriptor = %+v, want %+v", m.DeployedCommits, want)
 	}
