@@ -1333,7 +1333,9 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return .failed }
         var refusal: String?
-        let ok = await run(preservingDraft: true, refused: { refusal = $0 }) { api in try await api.setExtension(self.id, secret: name, value: value) }
+        let ok = await run(preservingDraft: true, refused: { refusal = $0 }, refusalOf: Self.secretRefusal) { api in
+            try await api.setExtension(self.id, secret: name, value: value)
+        }
         return ok ? .saved : refusal.map(ExtensionSecretSave.refused) ?? .failed
     }
 
@@ -1342,7 +1344,9 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         let reference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !reference.isEmpty else { return .failed }
         var refusal: String?
-        let ok = await run(preservingDraft: true, refused: { refusal = $0 }) { api in try await api.setExtension(self.id, secret: name, reference: reference) }
+        let ok = await run(preservingDraft: true, refused: { refusal = $0 }, refusalOf: Self.secretRefusal) { api in
+            try await api.setExtension(self.id, secret: name, reference: reference)
+        }
         return ok ? .saved : refusal.map(ExtensionSecretSave.refused) ?? .failed
     }
 
@@ -1383,9 +1387,10 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     }
 
     /// Takes the new configuration on save; reloading and non-configuration actions keep the unsaved draft.
-    /// `refused` takes the extension's own word when its check stopped the change (`refusal`); without it that is the
-    /// page's error.
+    /// `refused` takes the extension's own word when its check stopped the change (`refusal`, or for a secret
+    /// `secretRefusal`); without it that is the page's error.
     @discardableResult private func run(preservingDraft: Bool = false, refused: ((String) -> Void)? = nil,
+                                        refusalOf: (Error) -> String? = ExtensionModel.refusal,
                                         _ call: @escaping (APIClient) async throws -> HubExtensionDetail) async -> Bool {
         do {
             guard let api else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
@@ -1405,7 +1410,7 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
             error = nil
             return false
         } catch {
-            if let refused, let words = Self.refusal(error) {
+            if let refused, let words = refusalOf(error) {
                 refused(words)
                 self.error = nil
             } else {
@@ -1421,6 +1426,18 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     nonisolated static func refusal(_ error: Error) -> String? {
         guard let e = error as? APIError, let code = e.code,
               ["check_failed", "check_rate_limited", "settings_moved"].contains(code) else { return nil }
+        let words = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? String(localized: "The extension didn't accept this change") : words
+    }
+
+    /// The words a secret's sheet shows, under what was typed, when the hub did not save it: an extension's
+    /// `refusal`, or the hub's own answer about this secret. `needs_url`: a key that is only ever sent to an address
+    /// still empty in the settings (the realtime voice extension's Key and TTS Key before their addresses, a direct
+    /// usage source's key); `invalid_secret`: a value or reference it does not take. They were the page's error under
+    /// the sheet, so Save seemed to do nothing. nil for any other error, which stays the page's.
+    nonisolated static func secretRefusal(_ error: Error) -> String? {
+        if let words = refusal(error) { return words }
+        guard let e = error as? APIError, let code = e.code, ["needs_url", "invalid_secret"].contains(code) else { return nil }
         let words = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
         return words.isEmpty ? String(localized: "The extension didn't accept this change") : words
     }
