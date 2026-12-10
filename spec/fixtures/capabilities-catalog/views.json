@@ -109,6 +109,30 @@
           ]
         }
       }
+    },
+    {
+      "name": "an unresolved connector remains independently addressable",
+      "expected": {
+        "detail": {
+          "item": {
+            "ref": {"manager": "m-example", "kind": "connector", "id": "notes-library"},
+            "name": "Notes library",
+            "origin": "standalone_connector",
+            "categories": ["data"],
+            "tier": "featured",
+            "availability": {"state": "unavailable", "reason": "read_failed"},
+            "relationship_issue": "owner_unavailable"
+          },
+          "sections": [
+            {
+              "kind": "connection",
+              "ref": {"manager": "m-example", "kind": "connector", "id": "notes-library"},
+              "availability": {"state": "unavailable", "reason": "read_failed"},
+              "edit": "read_only"
+            }
+          ]
+        }
+      }
     }
   ]
 }

@@ -65,6 +65,14 @@ func (f *integrationFixture) recordRead(source string) {
 	}
 }
 
+func (f *integrationFixture) CapabilityExtensions(ctx context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
+	return f.IntegrationExtensions(ctx)
+}
+
+func (f *integrationFixture) CapabilityConnectors(ctx context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
+	return f.IntegrationConnectors(ctx)
+}
+
 func (f *integrationFixture) IntegrationExtensions(context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
 	f.recordRead("extensions")
 	return f.input.Extensions, f.input.ExtensionsErr

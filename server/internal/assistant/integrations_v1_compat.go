@@ -5,29 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/integrationcatalog"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/extmgr"
 )
-
-// The projection reads the settings of the manager in this process. The request can select an owner at the hub,
-// while every ref here is stamped with the identity this assistant was started with.
-type integrationReads interface {
-	IntegrationExtensions(context.Context) ([]assistantwire.IntegrationExtensionRead, error)
-	IntegrationChannels(context.Context) ([]channel.View, error)
-	IntegrationConnectors(context.Context) ([]assistantwire.IntegrationConnectorRead, error)
-	IntegrationSubscriptions(context.Context) ([]assistantwire.IntegrationSubscriptionRead, error)
-	IntegrationServices(context.Context) []assistantwire.IntegrationServiceRead
-	IntegrationServiceRegistrations(context.Context) []assistantwire.IntegrationServiceRegistration
-	IntegrationConfiguration(context.Context, string) ([]string, error)
-}
-
-var _ integrationReads = (*extmgr.Manager)(nil)
 
 type integrationsV1Compat struct{ s *Service }
 
@@ -58,7 +42,7 @@ func (x integrationsV1Compat) Register(k seam.Kernel) {
 func (x integrationsV1Compat) catalog(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), integrationReadTimeout)
 	defer cancel()
-	reads := x.reader()
+	reads := x.s.integrationReader(false)
 	reads.load(ctx, integrationcatalog.CollectionReads|integrationcatalog.ReadServiceStatus)
 	apierr.WriteJSON(w, integrationcatalog.NewBook(reads.manager, reads.input).LegacyCatalog())
 }
@@ -69,7 +53,7 @@ func (x integrationsV1Compat) detail(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
 		return
 	}
-	reads := x.reader()
+	reads := x.s.integrationReader(false)
 	ctx, cancel := context.WithTimeout(r.Context(), integrationReadTimeout)
 	book, availability := reads.detail(ctx, key)
 	cancel()
@@ -82,72 +66,6 @@ func (x integrationsV1Compat) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	apierr.Write(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
-}
-
-func (r *integrationReader) configuration(ctx context.Context, root integrationcatalog.Key) integrationcatalog.Configuration {
-	var config integrationcatalog.Configuration
-	if root.Kind == assistantwire.IntegrationKindExtension {
-		ctx, cancel := context.WithTimeout(ctx, integrationReadTimeout)
-		defer cancel()
-		config.Groups, config.Err = r.source.IntegrationConfiguration(ctx, string(root.ID))
-	}
-	return config
-}
-
-// Each source reads independently with a shorter deadline than the hub relay. The connector and channel readers
-// pass the deadline to their status calls.
-const integrationReadTimeout = 4 * time.Second
-
-// integrationReader owns a request's inputs. A dependent read reuses the results of earlier reads in the same request.
-type integrationReader struct {
-	manager  assistantwire.IntegrationManagerID
-	source   integrationReads
-	loaded   uint8
-	input    integrationcatalog.Input
-	services []assistantwire.IntegrationServiceRegistration
-}
-
-func (x integrationsV1Compat) reader() integrationReader {
-	id := x.s.managerIdentity()
-	out := integrationReader{manager: assistantwire.IntegrationManagerID(id), source: x.s.integrationReads}
-	if out.source == nil {
-		out.input = integrationcatalog.Input{ExtensionsErr: integrationcatalog.ErrRead, ChannelsErr: integrationcatalog.ErrRead,
-			ConnectorsErr: integrationcatalog.ErrRead, SubscriptionsErr: integrationcatalog.ErrRead}
-	}
-	return out
-}
-
-func (r *integrationReader) load(ctx context.Context, wanted uint8) {
-	needed := wanted &^ r.loaded
-	r.loaded |= needed
-	if r.source == nil {
-		return
-	}
-	var reads sync.WaitGroup
-	if needed&integrationcatalog.ReadExtensions != 0 {
-		reads.Go(func() { r.input.Extensions, r.input.ExtensionsErr = r.source.IntegrationExtensions(ctx) })
-	}
-	if needed&integrationcatalog.ReadChannels != 0 {
-		reads.Go(func() { r.input.Channels, r.input.ChannelsErr = r.source.IntegrationChannels(ctx) })
-	}
-	if needed&integrationcatalog.ReadConnectors != 0 {
-		reads.Go(func() { r.input.Connectors, r.input.ConnectorsErr = r.source.IntegrationConnectors(ctx) })
-	}
-	if needed&integrationcatalog.ReadSubscriptions != 0 {
-		reads.Go(func() { r.input.Subscriptions, r.input.SubscriptionsErr = r.source.IntegrationSubscriptions(ctx) })
-	}
-	if needed&integrationcatalog.ReadServiceStatus != 0 {
-		reads.Go(func() { r.input.Services = r.source.IntegrationServices(ctx) })
-	} else if needed&integrationcatalog.ReadServiceRegistrations != 0 {
-		reads.Go(func() {
-			r.services = r.source.IntegrationServiceRegistrations(ctx)
-			r.input.Services = make([]assistantwire.IntegrationServiceRead, 0, len(r.services))
-			for _, service := range r.services {
-				r.input.Services = append(r.input.Services, service.IntegrationServiceRead)
-			}
-		})
-	}
-	reads.Wait()
 }
 
 func (r *integrationReader) detail(ctx context.Context, key integrationcatalog.Key) (*integrationcatalog.Book, uint8) {
