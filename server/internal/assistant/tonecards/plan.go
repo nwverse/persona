@@ -317,8 +317,14 @@ func newCardID() assistantwire.ToneCardID {
 }
 
 // refValid says whether a channel, conversation or contact reference fits: at most ToneRefMost bytes, valid UTF-8,
-// no control characters.
+// nothing the owner's card would not show (as tonecard's references): no control or format character, line or
+// paragraph separator, variation selector or character that draws as blank.
 func refValid(s string) bool {
-	return s != "" && len(s) <= assistantwire.ToneRefMost && utf8.ValidString(s) &&
-		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
+	return s != "" && len(s) <= assistantwire.ToneRefMost && utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool {
+		switch r {
+		case 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0:
+			return true
+		}
+		return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) || unicode.Is(unicode.Variation_Selector, r)
+	})
 }

@@ -239,20 +239,35 @@ func cardProblem(c assistantwire.ToneCard) string {
 	return ""
 }
 
-// plain says whether s is UTF-8 without control characters or invisible ones; lines allows line breaks and tabs. The
-// owner's confirmation card shows a card's text as it is, so nothing in it may be unseen there and read by a model:
-// format characters (bidirectional controls, zero-width spaces, tag characters) other than the zero-width joiner and
-// non-joiner that emoji and some scripts need, and the supplementary variation selectors, are refused.
+// plain says whether s is UTF-8 a reader sees all of; lines allows line breaks (\n, \r) and tabs. The owner's
+// confirmation card shows a card's text as it is, so nothing in it may be unseen there, read by a model, or start a
+// line that looks like the card's own: control characters; format characters (bidirectional controls, zero-width
+// spaces, tag characters) other than the zero-width joiner and non-joiner that emoji and some scripts need; line and
+// paragraph separators; characters that draw as blank (the Hangul fillers, the braille blank, the combining grapheme
+// joiner, the Khmer inherent vowels); the supplementary variation selectors; and a variation selector that does not
+// directly follow a character it can vary (at the start, or after another selector).
 func plain(s string, lines bool) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	prev := rune(-1)
+	for _, r := range s {
 		switch {
 		case lines && (r == '\n' || r == '\t' || r == '\r'):
+		case unicode.IsControl(r), unicode.In(r, unicode.Zl, unicode.Zp), r >= 0xE0100 && r <= 0xE01EF:
 			return false
-		case unicode.IsControl(r), r >= 0xE0100 && r <= 0xE01EF:
-			return true
+		case r == 0x034F, r == 0x115F, r == 0x1160, r == 0x17B4, r == 0x17B5, r == 0x2800, r == 0x3164, r == 0xFFA0:
+			return false
+		case unicode.Is(unicode.Variation_Selector, r):
+			if prev < 0 || unicode.Is(unicode.Variation_Selector, prev) || unicode.IsSpace(prev) || unicode.IsControl(prev) {
+				return false
+			}
+		case unicode.Is(unicode.Cf, r) && r != 0x200C && r != 0x200D:
+			return false
 		}
-		return unicode.Is(unicode.Cf, r) && r != 0x200C && r != 0x200D
-	}) < 0
+		prev = r
+	}
+	return true
 }
 
 // bindingOf is the binding w describes; a word this adapter does not know goes in as the zero value, which tonecard

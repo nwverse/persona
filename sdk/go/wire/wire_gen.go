@@ -11992,11 +11992,11 @@ type MCPToolDescribeResult struct {
 // "style.write"}) and invalid_params: tone_conflict (two bindings at one level could match one place, or the
 // proposal's base is not the current revision: read style.current and propose again); tone_invalid (a card or binding
 // broke a rule: an unknown value, a card a binding names that does not exist, a name used twice, text over its limit,
-// a control or invisible character); tone_too_large (the owner's confirmation card could not show the whole change,
-// more than 30000 characters: propose it in smaller parts); tone_busy (two proposals of this extension already wait
-// for the owner, all extensions' proposals together reached their limit, or the owner declined one of its proposals
-// within the last hour: try later); not_found (style.proposal: no such approval); assistant_offline (the manager is
-// away: try again).
+// a control or invisible character, a line or paragraph separator, a character that draws as blank); tone_too_large
+// (the owner's confirmation card could not show the whole change, more than 30000 characters: propose it in smaller
+// parts); tone_busy (two proposals of this extension already wait for the owner, all extensions' proposals together
+// reached their limit, or the owner declined one of its proposals within the last hour: try later); not_found
+// (style.proposal: no such approval); assistant_offline (the manager is away: try again).
 const (
 	StyleErrorCodeToneConflict     = "tone_conflict"
 	StyleErrorCodeToneInvalid      = "tone_invalid"

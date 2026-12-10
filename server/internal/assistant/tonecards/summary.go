@@ -12,8 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Summary is the owner's confirmation card text in l, the whole change with nothing cut or folded: who asks and why,
-// the one conversation it is about, a rollback, then each card added or changed with everything it says (its rules,
+// Summary is the owner's confirmation card text in l, the whole change with nothing cut or folded. Its first line is
+// the server's own outline (who asks; how many cards are added, changed and removed; how many bindings change, those
+// at places that write as the owner counted apart), so the few lines a list row shows are never the proposer's words;
+// then the one conversation it is about, a rollback, the proposer's reason as its own statement, then each card added or changed with everything it says (its rules,
 // every example with its language, its voice), each card removed, and every binding added, pointed at another card or
 // removed, in plain words. A card's text is shown as it is saved, its line breaks kept and indented under its card;
 // the adapter refuses text a reader could not see (tonecardadapt.Check). Plan refuses a change whose Summary would be
@@ -21,12 +23,9 @@ import (
 func (a Ask) Summary(l i18n.Lang) string {
 	var lines []string
 	if a.by != "" {
-		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_extension", i18n.Args{"extension": a.by}))
+		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_extension", i18n.Args{"extension": a.by, "outline": a.outline(l)}))
 	} else {
-		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_owner"))
-	}
-	if r := oneLine(a.reason); r != "" {
-		lines = append(lines, i18n.T(l, "assistant-tone.reason", i18n.Args{"reason": r}))
+		lines = append(lines, i18n.T(l, "assistant-tone.summary_by_owner", i18n.Args{"outline": a.outline(l)}))
 	}
 	if a.conversation != "" {
 		lines = append(lines, i18n.T(l, "assistant-tone.conversation", i18n.Args{"conversation": string(a.conversation)}))
@@ -34,11 +33,58 @@ func (a Ask) Summary(l i18n.Lang) string {
 	if a.rollback != 0 {
 		lines = append(lines, i18n.T(l, "assistant-tone.rollback", i18n.Args{"revision": int64(a.rollback)}))
 	}
+	if r := oneLine(a.reason); r != "" && a.by != "" { // the proposer's own words, after what the server says
+		lines = append(lines, i18n.T(l, "assistant-tone.reason_by_extension", i18n.Args{"extension": a.by, "reason": r}))
+	} else if r != "" {
+		lines = append(lines, i18n.T(l, "assistant-tone.reason", i18n.Args{"reason": r}))
+	}
 	lines = append(lines, a.cardChanges(l)...)
 	if bindings := a.bindingChanges(l); len(bindings) > 0 {
 		lines = append(append(lines, ""), bindings...)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// outline is the change counted in l: cards added, changed and removed, and bindings changed with those at places
+// that write as the owner (asOwnerPlace) counted apart; a part with nothing is left out.
+func (a Ask) outline(l i18n.Lang) string {
+	var added, changed, retired, bindings, asOwner int
+	for _, card := range a.next.Cards {
+		if k := cardIndex(a.base.Cards, card.ID); k < 0 {
+			added++
+		} else if a.base.Cards[k].Version != card.Version {
+			changed++
+		}
+	}
+	for _, card := range a.base.Cards {
+		if cardIndex(a.next.Cards, card.ID) < 0 {
+			retired++
+		}
+	}
+	a.eachBindingChange(func(b assistantwire.ToneBinding) {
+		bindings++
+		if asOwnerPlace(b) {
+			asOwner++
+		}
+	})
+	var parts []string
+	for _, p := range []struct {
+		key string
+		n   int
+	}{{"outline_added", added}, {"outline_changed", changed}, {"outline_retired", retired}} {
+		if p.n > 0 {
+			parts = append(parts, i18n.T(l, "assistant-tone."+p.key, i18n.Args{"count": p.n}))
+		}
+	}
+	if bindings > 0 {
+		part := i18n.T(l, "assistant-tone.outline_bindings", i18n.Args{"count": bindings})
+		if asOwner > 0 {
+			part = i18n.T(l, "assistant-tone.outline_with_owner", i18n.Args{"bindings": part,
+				"as_owner": i18n.T(l, "assistant-tone.outline_as_owner", i18n.Args{"count": asOwner})})
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, i18n.T(l, "assistant-tone.outline_separator"))
 }
 
 // showable is nil when the owner's card shows the whole change in every language, else the tone_too_large refusal.
@@ -124,28 +170,44 @@ func langWord(l i18n.Lang, lang assistantwire.ToneLang) string {
 // bindingChanges are every binding the change adds, points at another card and removes, by the place each names.
 func (a Ask) bindingChanges(l i18n.Lang) []string {
 	var out []string
-	for _, b := range a.next.Bindings {
-		k := slices.IndexFunc(a.base.Bindings, func(o assistantwire.ToneBinding) bool { return samePlace(o, b) })
-		if k >= 0 && a.base.Bindings[k].Card == b.Card {
-			continue
-		}
-		if b.Card == "" {
+	a.eachBindingChange(func(b assistantwire.ToneBinding) {
+		_, kept := a.bindingAt(a.next.Bindings, b)
+		switch {
+		case !kept && b.Card == "":
+			out = append(out, i18n.T(l, "assistant-tone.binding_stop_none", i18n.Args{"place": placeWords(l, b)}))
+		case !kept:
+			out = append(out, i18n.T(l, "assistant-tone.binding_stop", i18n.Args{"name": a.cardName(b.Card), "place": placeWords(l, b)}))
+		case b.Card == "":
 			out = append(out, i18n.T(l, "assistant-tone.binding_none", i18n.Args{"place": placeWords(l, b)}))
-		} else {
+		default:
 			out = append(out, i18n.T(l, "assistant-tone.binding_use", i18n.Args{"name": a.cardName(b.Card), "place": placeWords(l, b)}))
+		}
+	})
+	return out
+}
+
+// eachBindingChange calls f with every binding of the next set that is new at its place or points at another card,
+// then with every binding of the base set whose place the next set no longer names.
+func (a Ask) eachBindingChange(f func(assistantwire.ToneBinding)) {
+	for _, b := range a.next.Bindings {
+		if old, ok := a.bindingAt(a.base.Bindings, b); !ok || old.Card != b.Card {
+			f(b)
 		}
 	}
 	for _, b := range a.base.Bindings {
-		if slices.ContainsFunc(a.next.Bindings, func(o assistantwire.ToneBinding) bool { return samePlace(o, b) }) {
-			continue
-		}
-		if b.Card == "" {
-			out = append(out, i18n.T(l, "assistant-tone.binding_stop_none", i18n.Args{"place": placeWords(l, b)}))
-		} else {
-			out = append(out, i18n.T(l, "assistant-tone.binding_stop", i18n.Args{"name": a.cardName(b.Card), "place": placeWords(l, b)}))
+		if _, ok := a.bindingAt(a.next.Bindings, b); !ok {
+			f(b)
 		}
 	}
-	return out
+}
+
+// bindingAt is the binding of set at b's place, if any.
+func (a Ask) bindingAt(set []assistantwire.ToneBinding, b assistantwire.ToneBinding) (assistantwire.ToneBinding, bool) {
+	k := slices.IndexFunc(set, func(o assistantwire.ToneBinding) bool { return samePlace(o, b) })
+	if k < 0 {
+		return assistantwire.ToneBinding{}, false
+	}
+	return set[k], true
 }
 
 // cardName is the card's name as the change leaves it, or as it was for a card the change removes.

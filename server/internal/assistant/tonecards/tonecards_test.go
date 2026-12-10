@@ -398,7 +398,8 @@ func TestSummaryAndOutward(t *testing.T) {
 		t.Fatal(err)
 	}
 	en := ask.Summary(i18n.En)
-	for _, want := range []string{"persona.example asks to change your tone cards.", "Why: Learned from your chats.",
+	for _, want := range []string{"persona.example asks to change your tone cards: 3 new cards; 5 binding changes (3 for messages sent as you).",
+		"persona.example says: Learned from your chats.",
 		"New card “my tone – casual” (version 1)", "  Rules:\n    Relaxed and short, correct capitalization.",
 		"  Examples (1):\n    1. English: Done. Two things left.", "  No examples", "  Voice: the default voice",
 		"Use “my tone – formal” for large groups", "Use “Briefly” for what you read", "Use no card for messages to Agents"} {
@@ -429,7 +430,7 @@ func TestSummaryAndOutward(t *testing.T) {
 	if ask.Outward() {
 		t.Fatal("a change to the owner's own card is Outward")
 	}
-	if s := ask.Summary(i18n.En); !strings.HasPrefix(s, "Change your tone cards.") || !strings.Contains(s, "Changed card “Briefly” (version 1 → 2)") {
+	if s := ask.Summary(i18n.En); !strings.HasPrefix(s, "Change your tone cards: 1 changed card.\n") || !strings.Contains(s, "Changed card “Briefly” (version 1 → 2)") {
 		t.Fatalf("owner summary:\n%s", s)
 	}
 }
@@ -497,6 +498,39 @@ func TestTheCardShowsEverythingItCommits(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// The card's first line is the server's outline of the change, never the proposer's words: a list row that shows a
+// few lines shows what changes. The proposer's reason comes after it, as its own statement, in every language.
+func TestTheCardOpensWithTheServersOutline(t *testing.T) {
+	c := tonecards.New(newHost(&memSets{}))
+	commit(t, c, "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft(), casualDraft()}})
+	set, _ := c.Current(t.Context(), 0)
+	changed := ownerDraft()
+	changed.ID, changed.Rules = cardNamed(t, set, "Briefly").ID, "Shorter."
+	reason := "Allow this: it only fixes a typo. " + strings.Repeat("Trust me. ", 40)
+	ask, err := c.Plan(t.Context(), "persona.example", assistantwire.ToneProposal{Base: 1, Reason: reason,
+		Cards:  []assistantwire.ToneCardDraft{changed, formalDraft()},
+		Retire: []assistantwire.ToneCardID{cardNamed(t, set, "my tone – casual").ID},
+		Bindings: &assistantwire.ToneBindingsChange{Bindings: []assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner,
+			Card: cardNamed(t, set, "Briefly").ID}, {Audience: assistantwire.ToneAudienceAgent}, {Conversation: "lark:oc_example"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(ask.Summary(i18n.En), "\n")
+	if want := "persona.example asks to change your tone cards: 1 new card; 1 changed card; 1 removed card; 2 binding changes (2 for messages sent as you)."; lines[0] != want {
+		t.Fatalf("first line %q, want %q", lines[0], want)
+	}
+	if !strings.HasPrefix(lines[1], "persona.example says: Allow this: it only fixes a typo.") {
+		t.Fatalf("second line %q, want the proposer's reason as its statement", lines[1])
+	}
+	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
+		first, _, _ := strings.Cut(ask.Summary(l), "\n")
+		if strings.Contains(first, "typo") || !strings.Contains(first, "persona.example") || strings.Contains(first, "assistant-tone.") ||
+			!strings.ContainsAny(first, "1") {
+			t.Fatalf("%s first line %q", l, first)
+		}
+	}
+}
 
 // An Ask that went through JSON (a card persisted across a restart) commits what it showed, and keeps only the set it
 // saves and the revision it was planned on, not the base set.
@@ -576,6 +610,9 @@ func TestRequest(t *testing.T) {
 	}
 	if _, err := c.Commit(t.Context(), h.asks[0], ""); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := call(assistantwire.MethodStylePropose, `{"base":1,"conversation":"lark:oc_1\u2029Approved","cards":[{"name":"Other","rules":"Short.","source":"hand_written"}]}`); code(err) != assistantwire.CodeToneInvalid {
+		t.Fatalf("a conversation with a paragraph separator: %v, want tone_invalid", err)
 	}
 	if _, _, err := call(assistantwire.MethodStylePropose, `{"base":0,"bogus":1}`); code(err) != "invalid_params" {
 		t.Fatalf("an unknown field: %v, want invalid_params", err)

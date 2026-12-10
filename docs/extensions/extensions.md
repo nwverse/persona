@@ -1142,8 +1142,9 @@ the scopes. A full-token program, such as the voice program, reads the same reso
   than one card with sections keep each card plain text and let the owner rebind either.
 - **Proposals**: `base` must be the current revision, or the answer is `tone_conflict`. A proposal answers at once with
   a pending `approval_id`: the owner's phone shows a confirmation card with everything the change saves, nothing cut:
-  the extension and its reason, each card added or changed with all its rules, every example with its language and its
-  voice, the cards retired, every binding change in plain words, and the conversation when the proposal is about one.
+  first the server's outline of the change (cards added, changed and removed, bindings changed), then the conversation
+  when the proposal is about one, the extension's reason as its own statement, each card added or changed with all its
+  rules, every example with its language and its voice, the cards retired and every binding change in plain words.
   A change whose card would pass 30,000 characters is `tone_too_large`: propose it in parts. Only the owner answers it,
   on a device of their own: no extension token, standing authorization or automatic approval does. Allowed, it saves
   the next revision (a changed card gets its next version; a rollback makes a new revision equal to an earlier one);
@@ -1153,7 +1154,8 @@ the scopes. A full-token program, such as the voice program, reads the same reso
 - **Errors**: `permission_denied` (`{scope: "style.read"}` or `{scope: "style.write"}`), `invalid_params` (params are
   strict), `tone_conflict` (two bindings at one level could match one place, or a stale `base`), `tone_invalid` (an
   unknown value, a binding naming a card that does not exist, a name used twice, text over its limit, a control or
-  invisible character such as a bidirectional control, a zero-width space or a tag character), `tone_too_large` (the
+  invisible character such as a bidirectional control, a zero-width space or a tag character, a line or paragraph
+  separator, or a character that draws as blank), `tone_too_large` (the
   confirmation card could not show the whole change), `tone_busy` (2 proposals of the extension already wait, all
   proposals together reached 8, or the owner declined one of its proposals within the last hour), `not_found`,
   `assistant_offline`.

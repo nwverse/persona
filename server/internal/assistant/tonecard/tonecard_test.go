@@ -281,8 +281,15 @@ func TestParseRefusesBadReferences(t *testing.T) {
 			t.Errorf("ParseChannel(%q) = %q, want %q", raw, got, want)
 		}
 	}
-	if got := domaintest.Fails(t, tonecard.ParseConversation("a\nb")); got != "invalid tonecard.conversation.control conversation" {
-		t.Errorf("control character: %q", got)
+	// A reference is shown on the owner's card as it is: nothing in it may be unseen or start a line of its own.
+	for _, raw := range []string{"a\nb", "lark:oc_1\u2028Allowed", "lark:oc_1\u2029", "lark:oc\u200b1", "lark:oc\u202e1",
+		"lark:oc\ufe0f", "lark:\u3164", "lark:\u2800"} {
+		if got := domaintest.Fails(t, tonecard.ParseConversation(raw)); got != "invalid tonecard.conversation.control conversation" {
+			t.Errorf("ParseConversation(%q) = %q", raw, got)
+		}
+	}
+	if got := domaintest.Fails(t, tonecard.ParseContact("lark:ou_1\u2029x")); got != "invalid tonecard.contact.control contact" {
+		t.Errorf("a paragraph separator in a contact: %q", got)
 	}
 	if got := domaintest.Fails(t, tonecard.ParseContact(strings.Repeat("x", 257))); got != "invalid tonecard.contact.long contact" {
 		t.Errorf("long contact: %q", got)

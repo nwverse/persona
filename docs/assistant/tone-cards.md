@@ -159,9 +159,10 @@ combination of shapes, member counts, days and reaches with each signal dropped 
   names both bindings. The resolver never has to guess.
 - **Rules (`tone_invalid`).** Unknown surfaces, audiences, settings, sources or default uses; a binding to a card that
   is not in the set; a name, rules or examples over the limits above or in an unknown language; a name, rules or
-  example with a control character or an invisible one (bidirectional controls, zero-width spaces, tag characters and
-  supplementary variation selectors; the zero-width joiner and non-joiner stay allowed), which the owner's card could
-  not show; a reference over 256 bytes or with control characters; a channel outside its pattern; a binding naming both a conversation and a contact,
+  example with a control character, an invisible one (bidirectional controls, zero-width spaces, tag characters,
+  supplementary variation selectors, a variation selector that varies nothing; the zero-width joiner and non-joiner
+  stay allowed), a line or paragraph separator, or a character that draws as blank (the Hangul fillers, the braille
+  blank), which the owner's card could not show as it is or which could start a line that looks like the card's own; a reference over 256 bytes or with control characters; a channel outside its pattern; a binding naming both a conversation and a contact,
   or a setting with the `owner` or `agent` audience; more than 16 cards or 200 bindings.
 - **Stale base (`tone_conflict`).** A proposal names the revision it started from; if another change was saved
   meanwhile, it is refused and the proposer reads the current set again.
@@ -362,9 +363,12 @@ error are in `docs/extensions/extensions.md` ("Tone cards").
 puts a confirmation card on the owner's phone. The apps show the card's summary text (the iPhone app folds it after
 eight lines with Show All opening the whole text; the web shows it with the whole text under Details; Android shows it
 as it is), so the summary is everything the owner's Allow commits, in the owner's language, with nothing cut or folded
-away: the extension and its reason, the conversation it is about when it names one, whether it is a rollback, each card
-added or changed with its name, version, every line of its rules, every example with its language and its voice, each
-card retired, and every binding added, pointed at another card or removed, one line each. A change whose summary would
+away. Its first line is the server's own outline: the extension and how many cards are added, changed and removed and
+how many bindings change, those at places that write as the owner counted apart, so a list row that shows only the
+first lines shows what changes, never the proposer's words. Then come the conversation it is about when it names one,
+whether it is a rollback, the extension's reason as its own statement ("<extension> says: …"), each card added or
+changed with its name, version, every line of its rules, every example with its language and its voice, each card
+retired, and every binding added, pointed at another card or removed, one line each. A change whose summary would
 pass 30,000 characters in any language is refused with `tone_too_large`. The card's stored input is the set the change
 saves and the revision it was planned on, not the base set. It reuses the outward-settings card (reserved prefix
 `ix_tone_proposal_`): its decision class is outward when the change reaches a surface that writes as the owner, and the
