@@ -160,7 +160,7 @@ func (s *Service) inboxModelRefusal(ctx context.Context, machine, session, origi
 				source, kind, _, known := s.inboxVisibilityTool(name)
 				visibility := fullCfg.Visibility
 				if !known || kind != "search" || visibility == nil || !visibility.DirectChats && len(visibility.Chats) == 0 ||
-					!inboxVisibilitySource(visibility, source) {
+					!visibility.AppliesTo(source) {
 					return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
 				}
 			}

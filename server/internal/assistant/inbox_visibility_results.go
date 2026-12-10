@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -165,10 +166,10 @@ func inboxVisibilityResultRowExcluded(raw json.RawMessage, source string, cfg *a
 			kind = KindGroup
 		}
 	}
-	item := &InboxItem{Source: source, Kind: kind, Connector: &InboxConnector{Tags: []connector.Tag{{
+	// The row reads as a connector item with no Lark block whose one chat tag is the row's chat (inboxVisibilityMatch).
+	return inboxview.VisibilityMatch(cfg, source, kind, false, "", false, true, []connector.Tag{{
 		Key: connector.TagChat, Value: row.ChatID,
-	}}}}
-	return inboxVisibilityMatch(item, cfg)
+	}})
 }
 
 func inboxVisibilityDirectChatType(chatType, chatMode string) (direct, known bool) {
