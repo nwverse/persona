@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package northstar
 
 import (
 	"strings"
@@ -30,24 +28,24 @@ func TestNorthStarHelpers(t *testing.T) {
 		}
 	}
 	for dir, want := range map[string]bool{"/tmp": true, "/tmp/x/y": true, "/private/tmp/a": true, "/var/folders/ab/T/x": true, "/tmpfoo": false, "/home/me/code": false, "": false} {
-		if probeDir(dir) != want {
+		if ProbeDir(dir) != want {
 			t.Errorf("probeDir(%q) != %v", dir, want)
 		}
 	}
-	if percent(1) != "100%" || percent(2.0/3) != "66.7%" || signedPoints(0.25) != "+25 pp" || signedPoints(-0.0001) != "0 pp" || signed(-2) != "-2" {
+	if Percent(1) != "100%" || Percent(2.0/3) != "66.7%" || signedPoints(0.25) != "+25 pp" || signedPoints(-0.0001) != "0 pp" || signed(-2) != "-2" {
 		t.Fatal("formatting")
 	}
 }
 
 // Failure reasons are said in the briefing's language; a node's own code without a text is named as it is.
 func TestNorthStarFailureReasonsAreLocalized(t *testing.T) {
-	b := briefNorthStar{todayOK: true, Today: NorthStar{Availability: Availability{Failures: []FailureReason{{"conversation_not_found", 2}, {"claude_missing", 1}}}}}
+	b := Brief{todayOK: true, Today: Readout{Availability: Availability{Failures: []FailureReason{{"conversation_not_found", 2}, {"claude_missing", 1}}}}}
 	for l, want := range map[i18n.Lang]string{
 		"en":        "Failures by reason: conversation not found 2, other (claude_missing) 1",
 		i18n.ZhHans: "失败原因：找不到对话 2, 其他（claude_missing） 1",
 		"ja":        "失敗の理由：会話が見つかりません 2, その他（claude_missing） 1",
 	} {
-		lines := b.lines(l)
+		lines := b.Lines(l)
 		if lines[2] != want {
 			t.Errorf("%s: %q, want %q", l, lines[2], want)
 		}
@@ -231,7 +229,7 @@ func TestNorthStarProactiveSyncCaliber(t *testing.T) {
 
 // TestNorthStarBriefSyncAndNoiseLines composes every new line in all three locales and asserts placeholders are filled.
 func TestNorthStarBriefSyncAndNoiseLines(t *testing.T) {
-	rich := briefNorthStar{todayOK: true, Today: NorthStar{
+	rich := Brief{todayOK: true, Today: Readout{
 		Interruptions: Interruptions{
 			RepeatedItems: 3, RepeatedSources: 2,
 			PendingAuthorization: assistantwire.PendingAuthBacklog{Count: 2, OldestWaitSeconds: 3*3600 + 600},
@@ -241,7 +239,7 @@ func TestNorthStarBriefSyncAndNoiseLines(t *testing.T) {
 	}}
 	const enSync = "Proactive direction updates in the last 24h:"
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		lines := rich.lines(l)
+		lines := rich.Lines(l)
 		joined := strings.Join(lines, "\n")
 		if strings.Contains(joined, "{") || strings.Contains(joined, "}") {
 			t.Fatalf("%s line has an unreplaced placeholder:\n%s", l, joined)
@@ -250,7 +248,7 @@ func TestNorthStarBriefSyncAndNoiseLines(t *testing.T) {
 			t.Fatalf("%s expected 6 lines (interrupt/repeat/pending/availability/sync/source), got %d:\n%s", l, len(lines), joined)
 		}
 	}
-	en := strings.Join(rich.lines(i18n.En), "\n")
+	en := strings.Join(rich.Lines(i18n.En), "\n")
 	for _, want := range []string{enSync, "1 of 2 reported progress", "blockers needing you: 1",
 		"Repeated items from the same session or task and kind: 3 extra",
 		"Authorization cards still waiting: 2; oldest 3h"} {
@@ -258,7 +256,7 @@ func TestNorthStarBriefSyncAndNoiseLines(t *testing.T) {
 			t.Fatalf("English lines missing %q:\n%s", want, en)
 		}
 	}
-	zh := strings.Join(rich.lines(i18n.ZhHans), "\n")
+	zh := strings.Join(rich.Lines(i18n.ZhHans), "\n")
 	for _, want := range []string{"活跃方向近 24 小时主动同步", "重复项", "仍待审批的授权卡"} {
 		if !strings.Contains(zh, want) {
 			t.Fatalf("zh-Hans lines missing %q:\n%s", want, zh)
