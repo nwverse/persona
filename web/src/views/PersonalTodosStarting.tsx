@@ -1,7 +1,7 @@
 // Personal To-dos' page while its module is not up, with To-dos already split (#24893, lib/todos-split.ts): never
 // To-dos again, never a blank or "not found" page. It says how far Personal To-dos is, in plain words, with the one
-// step left: show it again when hidden only in this browser (#24955), turn it on (saved, then the assistant restarts),
-// or restart the assistant; while the assistant restarts, a spinner; if it does not come up, why, with Try again. Once
+// step left: show it again when hidden only in this browser (#24955), turn it on, or restart an assistant that has
+// yet to load it. While the page gets ready it shows a spinner, with Try again on failure. Once
 // the module is up the page itself takes over (views/TodosSplitGate.tsx, PersonalTodosGate). A lazy page: only this
 // address loads it.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -12,6 +12,7 @@ import { setModuleSwitchedOff } from "../core/module-switch-write";
 import { t } from "../i18n";
 import { ApiError, errorText, isAbort } from "../lib/api";
 import { useShownManager } from "../lib/manager-choice";
+import { loadRoster } from "../lib/managers";
 import { isOpen, reconnectNow, refreshAssistant } from "../lib/store";
 import { PERSONAL_TODOS_PAGE } from "../lib/todos-split";
 import { Button, IconButton, Spinner } from "../ui/atoms";
@@ -92,8 +93,12 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
     if (moduleSwitchedOff(PERSONAL_TODOS_PAGE)) setModuleSwitchedOff(PERSONAL_TODOS_PAGE, false);
     setPhase({ k: "starting" });
     try {
-      await setAssistantModuleState(manager, PERSONAL_TODOS_PAGE, "enabled");
-      if (run.current === mine) await restart();
+      const view = await setAssistantModuleState(manager, PERSONAL_TODOS_PAGE, "enabled");
+      if (run.current !== mine) return;
+      if (!view.loaded.includes(PERSONAL_TODOS_PAGE)) return await restart();
+      serverLoaded.current = true;
+      if (moduleSwitchedOff(PERSONAL_TODOS_PAGE)) return setPhase({ k: "hidden" });
+      void loadRoster();
     } catch (e) {
       if (run.current === mine && !isAbort(e)) setPhase({ k: "failed", why: errorText(e) });
     }
