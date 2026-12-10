@@ -1832,20 +1832,28 @@ struct ChatView: View {
     @ViewBuilder private func lineView(_ line: ChatLine) -> some View {
         switch line.content {
         case .supervision(let id, _, let live, let source):
-            SupervisionRecordLine(live: live, open: openSupervision.contains(id) != Self.debugOpenSupervision,
-                                  source: source, summary: line.backgroundSummary) {
-                Haptics.tap()
-                toggleInPlace(pin, id, animation: Theme.Motion.state, closing: openSupervision.contains(id) != Self.debugOpenSupervision) {
-                    if openSupervision.contains(id) { openSupervision.remove(id) } else { openSupervision.insert(id) }
+            if let activity = line.supervisionActivity {
+                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: id,
+                                        expanded: isSupervisionOpen(id)) {
+                    toggleInPlace(pin, id, animation: Theme.Motion.state, closing: isSupervisionOpen(id)) { flipSupervision(id) }
                 }
+            } else {
+                SupervisionRecordLine(live: live, open: isSupervisionOpen(id), source: source, summary: line.backgroundSummary) {
+                    Haptics.tap()
+                    toggleInPlace(pin, id, animation: Theme.Motion.state, closing: isSupervisionOpen(id)) { flipSupervision(id) }
+                }
+                .chatPinned(id)
             }
-            .chatPinned(id)
         case .supervisionInput(let item):
             SupervisionInputLine(item: item)
         case .collaboration(let collaboration):
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
-            if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
+            if let activity = line.supervisionActivity {
+                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
+                    .messageActionBar(id: activity.item.id, text: activity.rawText, isUser: false, date: activity.item.ts,
+                                      from: MessageSource(kind: "supervision").displayLabel, starItem: activity.item)
+            } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
             } else if minimalReplies, case .assistant = r {
                 rowView(r, isLatest: false, live: true)
@@ -4347,20 +4355,27 @@ struct ChatView: View {
         .scrollEdgeEffectHiddenWhenSupported(true, for: .all)
         .scrollPosition($position)
         // The part over the footer: what the page shows of the list, as the follow, the landings and the navigator take it.
-        .onGeometryChange(for: CGRect.self, of: { g in
-            var f = g.frame(in: .global)
+        .onGeometryChange(for: ListFrame.self, of: { g in
+            let whole = g.frame(in: .global)
+            var f = whole
             f.size.height = max(0, f.height - under)
-            return f
-        }) { rect in
-            let old = scratch.listFrame
+            return ListFrame(shown: f, edge: whole.maxY)
+        }) { frame in
+            let rect = frame.shown
+            let old = scratch.listFrame, oldEdge = scratch.listEdge
             scratch.listFrame = rect
+            scratch.listEdge = frame.edge
             pin.riseTop = riseTop
             // Drawn upside down from its bottom edge, the list moves everything on it when that edge moves: what sits
             // under it came or went (the queue strip taken as the next turn started moved the rows the user had open
             // 60 pt down, #3005). The pin puts a held row back. Only that edge: its top edge moving moves nothing on
             // it, and going by the list's height the pin moved a work line's header 40 pt by itself (`UnfoldTests`).
+            // The list's own edge, not the foot of the part over the footer: under a floating composer the footer's
+            // height changing moves that foot and not the list (#28118). The list's edge went 40 pt down and back in
+            // two passes as the footer changed, the room under the footer changed with the second, and only the first
+            // reached the pin: the tapped row moved 40 pt, and a work line opened at the newest end rose past the bar.
             // Not for the keyboard: the newest stays above it, as it always has.
-            if old.height > 0, !KeyboardState.shared.isUp { pin.resized(by: rect.maxY - old.maxY) }
+            if old.height > 0, !KeyboardState.shared.isUp { pin.resized(by: frame.edge - oldEdge) }
             #if os(iOS)
             scratch.observeQuestionReads(questionLayout)
             #endif
@@ -8891,6 +8906,7 @@ struct ChatLine: Identifiable {
     /// block shows the one-line notice, never the prompt (`ChatLines.hidesPrompt`).
     var hidesPrompt = false
     var backgroundSummary: String?
+    var supervisionActivity: SupervisionActivity?
     /// Friendly names computed by the model-change factory, never by a row's body.
     var modelNames: (from: String, to: String)?
     /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).
@@ -9741,6 +9757,13 @@ private struct WorkHeadReport: ViewModifier {
 
 
 /// The chat list's offset and visible height, watched together (see `scrolled`).
+/// Where the list is on the page (`ChatView.chatScroll`): the part over the footer, as the follow, the landings and the
+/// navigator take it, and where the list itself ends, which is what moves its rows (`ChatPin.resized`).
+private nonisolated struct ListFrame: Equatable, Sendable {
+    var shown: CGRect
+    var edge: CGFloat
+}
+
 private struct ListScroll: Equatable {
     var offset: CGFloat
     var height: CGFloat
@@ -10197,6 +10220,8 @@ final class ChatScratch {
     /// the header keeps the header under the finger.
     var workHeadY: [String: CGFloat] = [:]
     var listFrame: CGRect = .zero
+    /// Where the list itself ends on the window (`listFrame` is the part of it over the footer).
+    var listEdge: CGFloat = 0
     /// The bottom on screen of the line being landed on (`ChatView.landing`).
     var landingMaxY: CGFloat?
     /// The list's horizontal offset at rest (-16: the side margins are content margins). Vertical jumps keep it:
