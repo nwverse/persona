@@ -14,40 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {
-	if file == "" {
-		return segmentrotate.Config{}, nil
-	}
-	c, err := readOwnConfig(file)
-	if err != nil {
-		return segmentrotate.Config{}, err
-	}
-	if c.Assistant == nil || c.Assistant.AutoFreshSegment == nil {
-		return segmentrotate.Config{}, nil
-	}
-	return *c.Assistant.AutoFreshSegment, nil
-}
-
-func (s *Service) autoFreshSegmentPolicy() segmentrotate.Policy {
-	book := s.convswitch().Rotations()
-	if override, ok := book.OverridePolicy(); ok {
-		return override
-	}
-	v, ok := s.savedSettings(s.runCtx())
-	if !ok {
-		return segmentrotate.Policy{}
-	}
-	policy, err := s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
-	if err != nil {
-		if book.NoteConfigWarning(err.Error()) {
-			s.logf("assistant: auto_fresh_segment disabled due to invalid config: %v", err)
-		}
-		return segmentrotate.Policy{}
-	}
-	book.NoteConfigWarning("")
-	return policy
-}
-
 func (s *Service) autoFreshSegmentLoop(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
@@ -68,7 +34,7 @@ func (s *Service) sweepAutoFreshSegments(ctx context.Context, now time.Time) {
 type autoFreshHost struct{ s *Service }
 
 func (h autoFreshHost) Ready(ctx context.Context) bool {
-	if h.s.store() == nil || h.s.stopping.Load() || h.s.hello(ctx).Assistant.Standby {
+	if h.s.store() == nil || h.s.isStopping() || h.s.hello(ctx).Assistant.Standby {
 		return false
 	}
 	if _, ok := h.s.store().(logicalSwitchStore); !ok {
@@ -82,18 +48,11 @@ func (h autoFreshHost) Policy() segmentrotate.Policy {
 }
 
 func (h autoFreshHost) Targets(ctx context.Context, policy segmentrotate.Policy) []segmentrotate.Ref {
-	cfg := h.s.settings(ctx)
-	sids := segmentrotate.SelectTargetSessions(policy, cfg.Main, cfg.Leaders, func(sid string) bool {
-		d := h.s.directionOf(sid)
-		return d != nil && (d.Outside != nil || d.EndedAt != nil)
-	})
+	roles := h.s.autoFreshRolesNow(ctx)
+	sids := segmentrotate.SelectTargetSessions(policy, roles.main, roles.leaders, nil)
 	out := make([]segmentrotate.Ref, 0, len(sids))
 	for _, sid := range sids {
-		machine := h.s.directionMachine(ctx, cfg, sid)
-		if sid == cfg.Main {
-			machine = cfg.mainRouteMachine()
-		}
-		if machine != "" {
+		if machine := h.s.autoFreshTargetMachine(ctx, sid); machine != "" {
 			ref := segmentrotate.NewRef(machine, sid)
 			if !slices.Contains(out, ref) {
 				out = append(out, ref)
@@ -128,7 +87,7 @@ func (h autoFreshHost) ProbeMetrics(ctx context.Context, seg segmentrotate.Activ
 			if policy.MinCompactions() <= 0 || itemCount == 0 {
 				return 0, itemCount, true
 			}
-			readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+			readCtx, cancel := context.WithTimeout(ctx, h.s.autoFreshHistoryTimeout())
 			rows, readErr := hs.ConversationItems(readCtx, phys.Machine(), phys.Session(), hist.History, 0, *hist.TailSeq, segmentrotate.ProbeItemsLimit, true)
 			cancel()
 			if readErr == nil {
@@ -142,7 +101,7 @@ func (h autoFreshHost) ProbeMetrics(ctx context.Context, seg segmentrotate.Activ
 		}
 	}
 
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, h.s.autoFreshHistoryTimeout())
 	defer cancel()
 	var page historyPage
 	if err := h.s.logicalHistory().PhysicalCall(readCtx, phys.Machine(), DeviceSessionItems, map[string]any{
@@ -186,9 +145,8 @@ func (s *Service) autoFreshEligibleSession(ctx context.Context, st logicalSwitch
 	if started := row.StartedAt(); started.After(last) {
 		last = started
 	}
-	cfg := s.settings(ctx)
-	if isMainSession(cfg, logicalMachine, sid) {
-		compacting, lastIn, lastEnd := s.mainAutoCompact.Activity(maincompact.NewRef(logicalMachine, sid))
+	if s.autoFreshRolesNow(ctx).isMain(logicalMachine, sid) {
+		compacting, lastIn, lastEnd := s.autoFreshMainCompact().Activity(maincompact.NewRef(logicalMachine, sid))
 		if lastIn.After(last) {
 			last = lastIn
 		}
@@ -235,7 +193,7 @@ func (s *Service) autoFreshEligibleSession(ctx context.Context, st logicalSwitch
 	if unresolved, err := st.ConversationUnresolvedInput(ctx, logicalMachine, sid); err != nil || unresolved != nil {
 		return row, nil, models.ConversationExecution{}, segmentrotate.Ref{}, false, false
 	}
-	current := conversationExecutionNow(logicalMachine, row, c)
+	current := s.autoFreshExecutionNow(logicalMachine, row, c)
 	if current.Machine == "" || current.Launcher == "" {
 		return row, nil, models.ConversationExecution{}, segmentrotate.Ref{}, false, false
 	}
@@ -373,12 +331,7 @@ type autoFreshSegmentReceiptStore interface {
 func (s *Service) lastAutoFreshSegment(ctx context.Context, c *db.LogicalConversation) int {
 	st, ok := s.store().(autoFreshSegmentReceiptStore)
 	a, active := c.Active()
-	if !ok || !active || a.Ordinal <= max(1, c.ClearFloorOrdinal) {
-		return 0
-	}
-	v := s.settings(ctx)
-	policy, err := s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
-	if err != nil || !policy.Enabled() || !policy.AllowsSession(c.SessionID, isMainSession(v, c.MachineID, c.SessionID), slices.Contains(v.Leaders, c.SessionID)) {
+	if !ok || !active || a.Ordinal <= max(1, c.ClearFloorOrdinal) || !s.autoFreshRotates(ctx, c.MachineID, c.SessionID) {
 		return 0
 	}
 	ordinal, err := st.LastAutoFreshSegment(ctx, c.MachineID, c.SessionID, c.ClearFloorOrdinal, a.Ordinal, nil)
@@ -416,4 +369,21 @@ func pruneAutoFreshSegments(state *convswitch.ConversationSwitchState, now time.
 		return convswitch.ItemsSettled(b.Items)
 	})
 	return len(state.Batches) != before
+}
+
+// autoFreshRoles is what the rotation reads of the owner's settings: the main conversation, the machine its route runs
+// on, and the direction leaders.
+type autoFreshRoles struct {
+	main, mainMachine string
+	leaders           []string
+}
+
+// newAutoFreshRoles is the owner's settings as the rotation reads them.
+func newAutoFreshRoles(main, mainMachine string, leaders []string) autoFreshRoles {
+	return autoFreshRoles{main: main, mainMachine: mainMachine, leaders: leaders}
+}
+
+// isMain says whether conversation sid on machine is the owner's main conversation (the root's isMainSession).
+func (r autoFreshRoles) isMain(machine, sid string) bool {
+	return sid != "" && r.main == sid && machine != "" && r.mainMachine == machine
 }
