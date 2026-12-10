@@ -223,28 +223,21 @@ func clientModuleInEdition(id string) bool {
 	return update.ThisEdition != nodeproto.EditionCore || !slices.Contains(modapi.FullEditionClientModules(), id)
 }
 
-// StartJobs runs the module jobs under the manager's context. The shared reminder waits for startup recovery;
-// whichever owner supplies it (including Core when absent) uses the same lifecycle.
+// StartJobs runs the module jobs and the manager's one Core reminder loop. The reminder waits for startup recovery
+// and keeps its owner through every module switch.
 func (r *Runtime) StartJobs(ctx context.Context, recovered <-chan struct{}, remind func(context.Context)) func() {
-	return r.jobs.Start(ctx, func() []modapi.BackgroundJob {
-		jobs := r.Current().Kernel().BackgroundJobs()
-		i := slices.IndexFunc(jobs, func(job modapi.BackgroundJob) bool { return job.Name == modapi.TodoRemindersJob })
-		if i == -1 {
-			i = len(jobs)
-			jobs = append(jobs, modapi.BackgroundJob{Name: modapi.TodoRemindersJob, Run: func(ctx context.Context) error {
-				remind(ctx)
-				return ctx.Err()
-			}})
-		}
-		run := jobs[i].Run
-		jobs[i].Run = func(ctx context.Context) error {
+	coreReminder := modapi.BackgroundJob{
+		Name: "todo-reminders",
+		Run: func(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
 			case <-recovered:
-				return run(ctx)
+				remind(ctx)
 			}
-		}
-		return jobs
+			return ctx.Err()
+		},
+	}
+	return r.jobs.Start(ctx, func() []modapi.BackgroundJob {
+		return append(r.Current().Kernel().BackgroundJobs(), coreReminder)
 	}, r.logf)
 }

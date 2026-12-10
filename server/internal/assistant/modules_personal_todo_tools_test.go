@@ -59,11 +59,19 @@ func TestPersonalTodoToolsStayDeferred(t *testing.T) {
 		return
 	}
 	setPersonalModule(t, st, true, ModuleSwitch{})
-	baseline := check(list(personalTodoEnv(t, st)), nil, true)
-	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
-	if standing := check(list(personalTodoEnv(t, st)), names, true); !slices.Equal(standing, baseline) {
+	live := personalTodoEnv(t, st)
+	baseline := check(list(live), nil, true)
+	switchTestModule(t, live.s, personalModuleID, true)
+	if standing := check(list(live), names, true); !slices.Equal(standing, baseline) {
 		t.Fatalf("enabling Personal To-dos changed the standing tools: %v -> %v", baseline, standing)
 	}
+	switchTestModule(t, live.s, personalModuleID, false)
+	check(list(live), nil, true)
+	if _, err := live.s.runTool(t.Context(), "macbook", "owner", "personal_todo_list", nil); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("hot-disabled tool call error = %v", err)
+	}
+	switchTestModule(t, live.s, personalModuleID, true)
+	check(list(live), names, true)
 	if err := st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": true, "load_all_tools": true}); err != nil {
 		t.Fatal(err)
 	}
