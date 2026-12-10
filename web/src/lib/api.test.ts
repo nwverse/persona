@@ -74,7 +74,7 @@ describe("readable hub errors", () => {
 
   // #28383: a live Agent whose history its computer can't find: the hub's sentence says why, not "update the app".
   it("gives the hub's words for a computer's history not found with a reason", () => {
-    const words = "This computer has a record of this conversation, but Persona can't find its history there.";
+    const words = "Persona can't find the record of this conversation on the computer it's on.";
     expect(errorText(new ApiError(404, words, { code: "not_found", reason: "no_transcript", detail: "transcript for session s not found" }))).toBe(words);
     // only words, never the computer's detail; and without a reason (the hub's own 404) the generic explanation stays
     expect(errorText(new ApiError(404, "transcript for session s not found", { code: "not_found", detail: "transcript for session s not found" })))
