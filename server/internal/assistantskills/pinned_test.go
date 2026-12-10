@@ -10,6 +10,37 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
+func TestPinnedSharedSkillLanguageGolden(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PERSONA_SKILLS_DIR", root)
+	skillDir := filepath.Join(root, "review")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const skill = "---\nname: review\ndescription: Check the evidence.\n---\nInspect the change.\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skill), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, locale := range []string{"en", "zh-Hans", "ja"} {
+		t.Run(locale, func(t *testing.T) {
+			got, _ := PinnedSection(assistantwire.PinnedSkillSelection{Names: []string{"review"}, Language: locale})
+			path := filepath.Join("testdata", "pinned_shared_skills."+locale+".golden")
+			if os.Getenv("UPDATE_GOLDEN") == "1" {
+				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != string(want) {
+				t.Fatalf("pinned shared skill wording changed for %s:\n%s", locale, got)
+			}
+		})
+	}
+}
+
 func TestPinnedSharedSkillBudgetAndRoot(t *testing.T) {
 	root, other := t.TempDir(), t.TempDir()
 	t.Setenv("PERSONA_SKILLS_DIR", root)
