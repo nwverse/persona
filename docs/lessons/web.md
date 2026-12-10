@@ -1,11 +1,13 @@
 # Lessons: web UI and interactions
 
-## Route public layout invalidations by their own source (#28869)
+## A suffix Range on an empty file is a malformed 206, not a failure (#28980)
 
-The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
-Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
-assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
-current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+The hub serves files through Go's `http.ServeContent`. For a 0-byte file and `Range: bytes=-N` it answers `206` with
+`Content-Range: bytes 0--1/0`, `Content-Length: 0` and no body. Background tasks read a command's output that way and
+showed "Couldn't load output" for every command that had printed nothing yet. Accept exactly that answer, with no
+body, as empty output; a server that ignores Range and every other malformed range still fail. The mock hub
+answered such a file with `416`, so screenshots and UI tests could not show the bug: make a mock answer what the hub
+answers, not what a range handler ought to.
 
 ## Resolve source references before sending file paths to a node (#28699)
 
@@ -1593,6 +1595,13 @@ Nothing may float under a page's header assuming its height: the connection-stat
 ## Full-list consumer handoffs (#739)
 
 A narrow shell can unmount its sidebar list and mount the same list in the Agents page in one React commit. A hook-local snapshot and cooldown make every handoff download the whole inventory again. Share the credential-scoped snapshot, in-flight request and refresh deadline; a one-second last-consumer grace permits handoff but does not keep the full inventory indefinitely. Reset must synchronously abort and invalidate even when the same credentials reload in one commit. Test simultaneous consumers, StrictMode, expiry, late responses and local-edit overlays. An 8,356-row synthetic fixture with 20 handoffs went from 21 GETs (159,636,834 response bytes) to one (7,601,754 bytes); those are uncompressed test response bytes, not production transfer bytes.
+
+## Route public layout invalidations by their own source (#28869)
+
+The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
+Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
+assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
+current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
 
 ## Cache the main page without trusting old identity (#5025)
 
