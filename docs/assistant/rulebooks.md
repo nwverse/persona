@@ -95,9 +95,10 @@ them all. Personal rules go in only where the owner's personal memory may.
 ## A read-only copy on a computer
 
 With `materialize.enabled`, the hub has the node of `materialize.machine_id` write the rendered rulebook with
-`assistant.view_materialize` (`docs/protocol/protocol.md`, "hub ↔ node RPC"; `assistant/rulebook_materialize.go`,
-`node/view_materialize.go`). The request names only `materialize.target_slug`; which files it writes is that computer's
-own `view-targets.json` in its data folder, and a slug not listed there is refused:
+`assistant.view_materialize` (`docs/protocol/protocol.md`, "hub ↔ node RPC";
+`assistant/rulebooks/rulebook_materialize.go`, `node/view_materialize.go`). The request names only
+`materialize.target_slug`; which files it writes is that computer's own `view-targets.json` in its data folder, and a
+slug not listed there is refused:
 
 ```json
 {"view_targets": {"team-rules": {"active_path": "/path/to/RULES.md", "history_path": "/path/to/HISTORY.md", "git_commit": true}}}
