@@ -222,7 +222,10 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	if pid <= 0 {
 		return claudeProc{}, false
 	}
-	name := filepath.Join("sessions", strconv.Itoa(pid)+".json")
+	filePIDs := []int{pid}
+	if inner := procInnerNSPID(pid); inner > 0 {
+		filePIDs = append(filePIDs, inner)
+	}
 	var dirs []string
 	if n.sessionScope != nil {
 		dirs = []string{n.sessionScope.claude}
@@ -236,25 +239,28 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 		}
 	}
 	seen := map[string]bool{}
-	for _, dir := range dirs {
-		f := n.claudeSessionFileIn(dir, name)
-		if f == "" || seen[f] {
-			continue
+	for _, filePID := range filePIDs {
+		name := filepath.Join("sessions", strconv.Itoa(filePID)+".json")
+		for _, dir := range dirs {
+			f := n.claudeSessionFileIn(dir, name)
+			if f == "" || seen[f] {
+				continue
+			}
+			seen[f] = true
+			st, err := os.Stat(f)
+			if err != nil || st.Size() > claudeFileMaxBytes {
+				continue
+			}
+			c, ok := n.cfiles.parse(f, st)
+			if !ok || c.Spare || c.SessionID == "" {
+				continue
+			}
+			c.pid, c.dir = pid, filepath.Dir(f)
+			if !sameProcess(pid, claudeFileStart(c.ProcStart)) {
+				continue
+			}
+			return c, true
 		}
-		seen[f] = true
-		st, err := os.Stat(f)
-		if err != nil || st.Size() > claudeFileMaxBytes {
-			continue
-		}
-		c, ok := n.cfiles.parse(f, st)
-		if !ok || c.Spare || c.SessionID == "" {
-			continue
-		}
-		c.pid, c.dir = pid, filepath.Dir(f)
-		if !sameProcess(pid, claudeFileStart(c.ProcStart)) {
-			continue
-		}
-		return c, true
 	}
 	return claudeProc{}, false
 }

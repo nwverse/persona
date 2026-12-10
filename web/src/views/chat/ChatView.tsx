@@ -4726,7 +4726,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         ) : readOnlyContinue && session ? (
           <Suspense fallback={null}><ReadOnlyAgentLine session={session} onResumed={retryDetail} /></Suspense>
         ) : stoppedLine && !stoppedTakeover ? (
-          <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} /></Suspense>
+          <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} session={session} /></Suspense>
         ) : !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat ? (
           <div role="status" data-subagent-readonly-line className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{sourceSubtitle(session) || session.read_only_reason || t("chat-chatview.view_only")}</span>

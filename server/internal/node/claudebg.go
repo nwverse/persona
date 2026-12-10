@@ -934,6 +934,11 @@ func (n *Node) drivenClaudePane(id string) (string, bool) {
 		}
 		refs = append(refs, n.enginePaneRefs(paneEnvOfPID(c.pid))...)
 	}
+	if len(refs) == 0 {
+		if proc := n.findLiveClaudeBySessionID(id, "", ""); proc.pid > 0 {
+			refs = append(refs, n.enginePaneRefs(paneEnvOfPID(proc.pid))...)
+		}
+	}
 	enabled := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		kind := host.ParsePane(ref).Kind

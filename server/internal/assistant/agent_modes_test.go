@@ -287,6 +287,47 @@ func TestAgentModesPermissionConfirmation(t *testing.T) {
 			t.Fatalf("node called after decline: %+v", nodeCalls(ft.f))
 		}
 	})
+	t.Run("stopped Claude terminal saves for next start and requires owner phone approval for bypass", func(t *testing.T) {
+		ft := agentModesRig(t)
+		ft.f.hello.Locale = "en"
+		stopped := runningAgentSession("s8abcdef01")
+		stopped.Status, stopped.State = proto.StatusOffline, proto.StateOffline
+		stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
+		ft.sessions("mac", stopped)
+		ft.f.nodes = map[string]nodeAnswer{DeviceSessionModes: func(string, json.RawMessage) (any, error) {
+			return map[string]any{"ok": true, "changed": true, "applied": "resume"}, nil
+		}}
+		if res, err := runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s8abcdef", "model": "opus", "effort": "high"}); err != nil || !strings.Contains(res, "saved to take effect on next start") {
+			t.Fatalf("stopped model/effort = %q, err = %v", res, err)
+		}
+		for _, tc := range []struct {
+			mode  string
+			allow bool
+			want  string
+		}{{proto.ModeBypass, true, "saved to take effect on next start"}, {"plan", false, "declined"}} {
+			callsBefore := len(nodeCalls(ft.f))
+			var res string
+			var err error
+			done := make(chan struct{})
+			go func() {
+				res, err = runAgentModes(t, ft, "conv1", map[string]any{"machine": "mac", "session_id": "s8abcdef", "permission_mode": tc.mode})
+				close(done)
+			}()
+			ix := waitAgentModesCard(t, ft.s)
+			if !ix.OwnerProposal || ix.ToolName != "agent_modes" || ix.Kind != proto.IxPermission {
+				t.Fatalf("card = %+v", ix)
+			}
+			allow := tc.allow
+			answerAgentModesCard(t, ft.s, ix.ID, proto.Resolution{Allow: &allow})
+			<-done
+			if err != nil || !strings.Contains(res, tc.want) {
+				t.Fatalf("stopped %s allow=%v = %q, err = %v", tc.mode, tc.allow, res, err)
+			}
+			if !tc.allow && len(nodeCalls(ft.f)) != callsBefore {
+				t.Fatalf("node called after owner decline on stopped session")
+			}
+		}
+	})
 }
 
 func TestAgentModesNoOpDeduplication(t *testing.T) {
@@ -367,6 +408,7 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 		asst.Assistant = true
 
 		stopped := runningAgentSession("s2abcdef01")
+		stopped.Agent = "codex"
 		stopped.Status = proto.StatusOffline
 
 		ext := runningAgentSession("s3abcdef01")
@@ -600,8 +642,9 @@ func TestAgentModesPrivacySpaceAndTOCTOU(t *testing.T) {
 		}()
 
 		ix := waitAgentModesCard(t, ft.s)
-		// While the owner card is pending, the target stops.
+		// While the owner card is pending, the target stops on an engine that does not persist offline modes.
 		stopped := s
+		stopped.Agent = "codex"
 		stopped.Status = proto.StatusOffline
 		ft.sessions("mac", stopped)
 

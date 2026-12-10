@@ -291,8 +291,15 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	// One at a time with the messages: a send in flight is typing into the same box.
 	defer n.typing.lock(id)()
 	pane, err := n.paneFor(ctx, id)
-	if err != nil {
-		return n.noPaneForModes(id)
+	if err != nil || n.paneProcessStopped(ctx, id, pane) {
+		if saved, _, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, "", ""); saveErr != nil {
+			return saveErr
+		} else if saved {
+			return nil
+		}
+		if err != nil {
+			return n.noPaneForModes(id)
+		}
 	}
 	if a, ok := n.agent(id); ok {
 		if a.Agent != "" && a.Agent != "claude" {
@@ -460,6 +467,15 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		}
 	}
 	if model != "" {
+		if !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.codexPath(id) == "" && n.traexPath(id) == "" {
+			if pane, pErr := n.paneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
+				if saved, changedAny, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, mode, effort); saveErr != nil {
+					return false, false, "", saveErr
+				} else if saved {
+					return false, changedAny, "resume", nil
+				}
+			}
+		}
 		if err := n.setModel(ctx, id, model); err != nil {
 			return false, false, "", err
 		}

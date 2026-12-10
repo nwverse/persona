@@ -169,6 +169,8 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 	var notes []string
 	if reply.Applied == "restart" {
 		notes = append(notes, "permission_mode restart queued for the end of the current turn")
+	} else if reply.Applied == "resume" {
+		notes = append(notes, "saved to take effect on next start")
 	}
 	if reply.PendingEffort != "" {
 		notes = append(notes, fmt.Sprintf("effort %s queued for the end of the current turn", reply.PendingEffort))
@@ -188,7 +190,9 @@ func (s *Service) validateAgentModesTarget(ctx context.Context, self string, am 
 		return "", false, errors.New("that is an assistant conversation, not a coding agent: change its model or settings in Model settings or conversations_switch")
 	}
 	if stoppedAgent(c) || c.Status == proto.StatusOffline {
-		return "", false, fmt.Errorf("%s on %s has stopped or is offline: session.modes only adjusts running Agents. Nothing changed", label, am.Name)
+		if !stoppedClaudeModesTarget(c) {
+			return "", false, fmt.Errorf("%s on %s has stopped or is offline: session.modes only adjusts running Agents or stopped Claude Code terminal sessions. Nothing changed", label, am.Name)
+		}
 	}
 	if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
 		return "", false, err
@@ -216,6 +220,15 @@ func (s *Service) validateAgentModesTarget(ctx context.Context, self string, am 
 		return "", false, err
 	}
 	return effPerm, false, nil
+}
+
+// stoppedClaudeModesTarget reports whether a stopped or offline session is a Claude Code terminal session
+// whose permission_mode, model, and effort can be persisted on the node for its next start.
+func stoppedClaudeModesTarget(c proto.Session) bool {
+	if c.Assistant || c.SourceKind != "" || c.AgentSurface == "desktop" {
+		return false
+	}
+	return c.Agent == "" || c.Agent == "claude"
 }
 
 // isReadonlyTaskSession reports whether machine/sid is currently executing an open read-only task from a started plan.
