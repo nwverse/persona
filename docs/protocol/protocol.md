@@ -8250,6 +8250,26 @@ every device of theirs follows it.
   change, keeps the sections' order in the browser (laid over the cards the hub sends by `keepSections`' rule), says so, and
   asks again with the sections at each hello until the manager takes them. iOS and Android do not read the record yet.
 
+### Optional UI placements
+
+`GET` and `PATCH /api/v1/navigation/placements` serve the Hub's shared layout (#28869).
+The Hub always sends them to its configured public owner. Use
+`GET` and `PATCH /api/v1/managers/{id}/navigation/placements` for the named assistant's private layout.
+Both resources require full access, use `Cache-Control: private, no-store`, and identify the owner in the wire body by
+`kind`, `hub_scope` and `manager_id`. A device can use the public owner's cached layout while that owner is offline.
+The Hub returns 503 `assistant_offline` when it cannot reach the owner and 503 `ui_placements_unavailable` when
+the current Manager cannot serve the contract.
+
+- GET returns `layout` (the accepted baseline, explicit overrides and opaque revision), `recommendation` (including
+  its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
+- PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
+  operations. The server accepts at most 256 confirmed leaves per batch, a 64 KiB request, and a 256 KiB JSON record.
+  `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
+  A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
+  A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
+- Start page, sidebar arrangement, Overview arrangement and phone tabs still use `/api/v1/navigation`.
+  Read placements again after reconnect and match invalidations to the full owner reference.
+
 ## Tags in messages (parsed by clients)
 
 | Tag | Written by | Meaning / display |

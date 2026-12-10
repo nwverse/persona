@@ -69,6 +69,29 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	return Record{Stored: encoded, Receipt: &assistantwire.UIPlacementReceipt{Layout: wire.value}}, nil
 }
 
+// Read prepares the canonical layout and effective form-factor buckets from one committed setting.
+func Read(current Record, recommendation assistantwire.UIPlacementRecommendation) (assistantwire.UIPlacementState, error) {
+	row, layout, err := decodeRow(current.Stored)
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	rec, err := readRecommendation(recommendation)
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	state := assistantwire.UIPlacementState{
+		Layout: row.Value().wire(), Recommendation: recommendation, Effective: []assistantwire.UIPlacementBucket{},
+	}
+	for _, scope := range assistantwire.UIPlacementScopes {
+		buckets, err := project(layout, rec, scope)
+		if err != nil {
+			return assistantwire.UIPlacementState{}, err
+		}
+		state.Effective = append(state.Effective, buckets...)
+	}
+	return state, nil
+}
+
 // Project returns the effective view for the requested scope using the current recommendation.
 func Project(current Record, recommendation assistantwire.UIPlacementRecommendation, scope assistantwire.UIPlacementScope) ([]assistantwire.UIPlacementBucket, error) {
 	_, layout, err := decodeRow(current.Stored)
@@ -79,6 +102,10 @@ func Project(current Record, recommendation assistantwire.UIPlacementRecommendat
 	if err != nil {
 		return nil, err
 	}
+	return project(layout, rec, scope)
+}
+
+func project(layout uiplacements.Layout, rec uiplacements.Recommendation, scope assistantwire.UIPlacementScope) ([]assistantwire.UIPlacementBucket, error) {
 	view, failure := outcome.Unpack(uiplacements.Project(layout, rec, uiplacements.ParseScope(string(scope))))
 	if failure != nil {
 		return nil, failureError("projection", failure)

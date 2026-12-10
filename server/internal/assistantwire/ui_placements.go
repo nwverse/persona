@@ -23,9 +23,12 @@ func init() {
 
 // UIPlacementChangedEvent invalidates one owner's state. Clients reread the owner named in the event.
 type UIPlacementChangedEvent struct {
-	Type string `json:"type"`
+	Type UIPlacementEventType `json:"type"`
 	UIPlacementInvalidation
 }
+
+// UIPlacementEventType identifies the placement invalidation envelope on the WebSocket.
+type UIPlacementEventType string
 
 // UIPlacementState contains the accepted layout, the previewable recommendation and the effective
 // Manager projection for every form factor. The buckets identify their own scopes.
