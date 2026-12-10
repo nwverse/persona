@@ -4,15 +4,34 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The memory dreaming's side of the root package (memory_dream.go, memory_dream_style.go): the switch the settings
-// read, the narrow reads of the settings and the conversations the passes make, and the two privacy gates, which read
-// the guests, the origins, the to-dos, the info tags and the categories, and so stay with them.
+// The memory dreaming's side of the root package (internal/assistant/memorydream): the component and its Host; the two
+// privacy gates the Host answers (the origin isolation and the knowledge base write check), which read the guests',
+// the origins' and the to-dos' books under their locks, the info tags and the categories, and so stay with them; the
+// switch the settings' view and tool read; and the root's names for what service_run.go and profile.go call.
+
+// memoryDreams is the Service's memory dreaming (internal/assistant/memorydream). It holds no state, so each use makes
+// it on the Service, a Service a test builds as a literal too.
+func (s *Service) memoryDreams() *memorydream.Component {
+	return memorydream.New(memoryDreamHost{s, s, s})
+}
+
+// memoryDreamLoop runs the memory dreaming until ctx ends (service_run.go).
+func (s *Service) memoryDreamLoop(ctx context.Context) { s.memoryDreams().Loop(ctx) }
+
+// memoryDreamRoutes serves the memory dreaming's review routes (profile.go).
+func (s *Service) memoryDreamRoutes() { s.memoryDreams().Routes() }
 
 // memoryDreamingOn says whether memory dreaming is on in settings v: a saved choice wins over the manager's default,
 // which is false unless configured.
@@ -28,40 +47,6 @@ func (s *Service) memoryDreaming(ctx context.Context) bool {
 	return s.memoryDreamingOn(ctx, s.settings(ctx))
 }
 
-// memoryDreamBinding is the settings as a memory dreaming pass reads them: the computer, the main conversation,
-// whether dreaming is on, and the computer confirmed to hold the main conversation by the same settings, worked out
-// only when the pass asks.
-func (s *Service) memoryDreamBinding(ctx context.Context) dreamBinding {
-	cfg := s.settings(ctx)
-	return newDreamBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
-		return s.confirmedMainMachine(ctx, cfg)
-	})
-}
-
-// memoryDreamShadowed says whether conversation id on machine is an assistant conversation another row shadows, by
-// the settings now.
-func (s *Service) memoryDreamShadowed(ctx context.Context, machine, id string) bool {
-	return s.isShadowedAssistant(s.settings(ctx), machine, id)
-}
-
-// memoryDreamHoldDeletes holds conversation deletions off (conversationWrites' read lock) until the func it returns
-// runs.
-func (s *Service) memoryDreamHoldDeletes() func() {
-	s.conversationWrites.RLock()
-	return s.conversationWrites.RUnlock
-}
-
-// memoryDreamSessionBusy says whether the schedule has a turn running in session on machine.
-func (s *Service) memoryDreamSessionBusy(ctx context.Context, machine, session string) bool {
-	return s.schedule().SessionBusy(ctx, machine, session)
-}
-
-// memoryDreamLogicalIndex is the logical conversations by machine and session, as last read.
-func (s *Service) memoryDreamLogicalIndex() (map[[2]string]*db.LogicalConversation, error) {
-	_, rows, err := s.readLogicalIndex(false)
-	return rows, err
-}
-
 // memoryDreamUserText is the text the owner typed in item it, as a conversation's extension reads it; false for
 // anything else.
 func memoryDreamUserText(it proto.Item) (string, bool) {
@@ -69,11 +54,116 @@ func memoryDreamUserText(it proto.Item) (string, bool) {
 	return msg.Text, ok
 }
 
-// checkDreamStyleOriginBlocked is the memory dreaming's origin isolation (memorydream's style pass and its sources'
-// filter ask it through memoryDreamOriginBlocked), failing closed: the session must be on the owner's own assistant
-// computer and positively verified as personal, not a guest's, an extension's or a Lark agent's, not in a space, not
-// Health, not Just me, with no info tag pending, no excluded Inbox item as its origin, no to-do tied to it in a space
-// or isolated, and no sensitive conversation category. It reads the settings when it runs.
+// memoryDreamHost is the memory dreaming's Host: the Service it forwards to, held in a field (platform_host.go says
+// why).
+type memoryDreamHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+var _ memorydream.Host = memoryDreamHost{}
+
+// Binding reads the settings once: the confirmed main computer is worked out from that same read, when a pass asks.
+func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
+	s := h.s
+	cfg := s.settings(ctx)
+	return memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
+		return s.confirmedMainMachine(ctx, cfg)
+	})
+}
+
+func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {
+	return h.s.conversationAvailable(ctx, machine, id)
+}
+
+func (h memoryDreamHost) ConversationIDAvailable(ctx context.Context, id string) error {
+	return h.s.conversationIDAvailable(ctx, id)
+}
+
+func (h memoryDreamHost) ConversationRowSpace(ctx context.Context, row proto.Session) (string, bool) {
+	return h.s.conversationRowSpace(ctx, row)
+}
+
+func (h memoryDreamHost) HasBotInboxItem(ctx context.Context, target ownerstyle.Target, chats []*kb.Chat, targetIDs map[string]bool) bool {
+	return h.s.ownerStyleHasBotInboxItem(ctx, target, chats, targetIDs)
+}
+
+func (h memoryDreamHost) HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	return h.s.historySession(ctx, machine, sid)
+}
+
+func (h memoryDreamHost) HoldDeletes() func() {
+	h.s.conversationWrites.RLock()
+	return h.s.conversationWrites.RUnlock
+}
+
+func (h memoryDreamHost) InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.inboxConfigFresh(ctx)
+}
+
+func (h memoryDreamHost) IsAssistantRow(c proto.Session) bool { return h.s.isAssistantRow(c) }
+
+func (h memoryDreamHost) JustMeNow(machine, session string) bool {
+	return h.s.justMeNow(machine, session)
+}
+
+func (h memoryDreamHost) KBWriteAllowed(ctx context.Context, text, session string) bool {
+	return h.s.memoryDreamStyleKBWriteAllowed(ctx, text, session)
+}
+
+func (h memoryDreamHost) Knowledge() *knowledge.Component { return h.s.knowledge }
+
+func (h memoryDreamHost) LogicalIndex() (map[[2]string]*db.LogicalConversation, error) {
+	_, rows, err := h.s.readLogicalIndex(false)
+	return rows, err
+}
+
+func (h memoryDreamHost) ManagerID() string { return h.s.id }
+
+func (h memoryDreamHost) Models() *models.Component { return h.s.models() }
+
+func (h memoryDreamHost) OriginBlocked(ctx context.Context, machine, session string, visCfg *assistantwire.InboxVisibilityConfig, devices []Device) bool {
+	return h.s.checkDreamStyleOriginBlocked(ctx, machine, session, visCfg, devices)
+}
+
+func (h memoryDreamHost) OwnerStyle() *ownerstyle.Component { return h.s.ownerstyle() }
+
+func (h memoryDreamHost) PhysicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
+	return h.s.physicalLogicalIndex(index, machine, session)
+}
+
+func (h memoryDreamHost) QueryInboxConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.queryInboxConfig(ctx)
+}
+
+func (h memoryDreamHost) ReadNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
+	return h.s.readNotedSpaces(ctx, ids)
+}
+
+func (h memoryDreamHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
+
+func (h memoryDreamHost) SessionBusy(ctx context.Context, machine, session string) bool {
+	return h.s.schedule().SessionBusy(ctx, machine, session)
+}
+
+// ShadowedAssistant reads the settings when it runs.
+func (h memoryDreamHost) ShadowedAssistant(ctx context.Context, machine, id string) bool {
+	s := h.s
+	return s.isShadowedAssistant(s.settings(ctx), machine, id)
+}
+
+func (h memoryDreamHost) SpaceCwd(ctx context.Context, d Device, space string) string {
+	return h.s.spaceCwd(ctx, d, space)
+}
+
+func (h memoryDreamHost) UserText(it proto.Item) (string, bool) { return memoryDreamUserText(it) }
+
+// checkDreamStyleOriginBlocked is the memory dreaming's origin isolation (the Host's OriginBlocked: the style pass, and
+// the filter of the sources the status and the proposals show, ask it), failing closed: the session must be on the
+// owner's own assistant computer and positively verified as personal, not a guest's, an extension's or a Lark agent's,
+// not in a space, not Health, not Just me, with no info tag pending, no excluded Inbox item as its origin, no to-do
+// tied to it in a space or isolated, and no sensitive conversation category. It reads the settings when it runs.
 func (s *Service) checkDreamStyleOriginBlocked(
 	ctx context.Context,
 	machine, session string,

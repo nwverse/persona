@@ -176,11 +176,11 @@ func (env *dreamStyleTestEnv) addEditedCard(id int64, conn, chat, before, after 
 func (env *dreamStyleTestEnv) ageCheckedAt(t *testing.T) {
 	t.Helper()
 	var p memorydream.StyleProgress
-	if _, err := env.st.Setting(context.Background(), dreamStyleCheckpointKey, &p); err != nil {
+	if _, err := env.st.Setting(context.Background(), memorydream.DreamStyleCheckpointKey, &p); err != nil {
 		t.Fatal(err)
 	}
 	p.CheckedAt = time.Now().UTC().Add(-25 * time.Hour)
-	if err := env.st.PutSetting(context.Background(), dreamStyleCheckpointKey, p); err != nil {
+	if err := env.st.PutSetting(context.Background(), memorydream.DreamStyleCheckpointKey, p); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -188,7 +188,7 @@ func (env *dreamStyleTestEnv) ageCheckedAt(t *testing.T) {
 func (env *dreamStyleTestEnv) progress(t *testing.T) memorydream.StyleProgress {
 	t.Helper()
 	var p memorydream.StyleProgress
-	if _, err := env.st.Setting(context.Background(), dreamStyleCheckpointKey, &p); err != nil {
+	if _, err := env.st.Setting(context.Background(), memorydream.DreamStyleCheckpointKey, &p); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -264,12 +264,12 @@ func TestMemoryDreamStyleFourWayRoutingProposalApproveRejectAndUndo(t *testing.T
 	}
 
 	// 1. 0 edits and 1 tone edit -> 0 proposals and 0 KB writes (threshold >= 2).
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	if resp := env.pendingProposals(t); len(resp.Proposals) != 0 {
 		t.Fatalf("0 edits created proposals: %+v", resp.Proposals)
 	}
 	env.addEditedCard(10, "lark", "f_team", "您好，我已经帮您确认了进度。", "收到，我看下") // i18n-ignore: test fixture
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	if resp := env.pendingProposals(t); len(resp.Proposals) != 0 {
 		t.Fatalf("1 tone edit created proposals: %+v", resp.Proposals)
 	}
@@ -303,7 +303,7 @@ func TestMemoryDreamStyleFourWayRoutingProposalApproveRejectAndUndo(t *testing.T
 		LetThrough: mustMarshalDreamJSON(map[string]string{"kind": "card", "interaction_id": "ix_1", "edited_from": "非常感谢，我们就按照这个方案推进。"}), // i18n-ignore: test fixture
 	})
 
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 
 	// Zero LLM calls and ZERO automatic KB writes without human confirmation!
 	if env.f.judged != 0 {
@@ -428,7 +428,7 @@ func TestMemoryDreamStyleFourWayRoutingProposalApproveRejectAndUndo(t *testing.T
 			LetThrough: mustMarshalDreamJSON(map[string]string{"kind": "card", "outcome": "sent", "edited_from": pair[0]}),
 		})
 	}
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	pending := env.pendingProposals(t).Proposals
 	if len(pending) != 3 {
 		t.Fatalf("crosswalk + lark person + mail person pending = %d, want 3 (%+v)", len(pending), pending)
@@ -456,7 +456,7 @@ func TestMemoryDreamStyleFourWayRoutingProposalApproveRejectAndUndo(t *testing.T
 	}
 	// Next day re-run must NOT re-propose the rejected crosswalk edits!
 	env.ageCheckedAt(t)
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	if afterReRun := env.pendingProposals(t).Proposals; len(afterReRun) != 0 {
 		t.Fatalf("rejected proposal was re-proposed: %+v", afterReRun)
 	}
@@ -510,7 +510,7 @@ func TestMemoryDreamStyleFilteringRules(t *testing.T) {
 		db.SentAsUser{ID: 21, At: time.Now(), Connector: "lark", Text: "收到", Target: userTarget, Origin: origin, LetThrough: json.RawMessage(`{bad`)},
 	)
 
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	if resp := env.pendingProposals(t); len(resp.Proposals) != 0 || resp.RegressionCount != 0 {
 		t.Fatalf("filtered-out rows leaked proposals/regressions: %+v", resp)
 	}
@@ -536,7 +536,7 @@ func TestMemoryDreamStyleWatermarksAndCaps(t *testing.T) {
 	env.addEditedCard(40, "lark", "f_b", "您好，请查收文档。", "文档放这了") // i18n-ignore: test fixture
 	env.addEditedCard(50, "lark", "f_a", "非常感谢，稍后跟进。", "回头看")  // i18n-ignore: test fixture
 
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	resp := env.pendingProposals(t)
 	if len(resp.Proposals) != 1 || resp.Proposals[0].EntityKey != kb.KindChat+":"+chatA {
 		t.Fatalf("run 1 proposals = %+v, want only Entity A", resp.Proposals)
@@ -552,7 +552,7 @@ func TestMemoryDreamStyleWatermarksAndCaps(t *testing.T) {
 	// Add 2nd edit for Entity B at ID=60: earlier ID 40 must NOT have been swallowed by Entity A's 50!
 	env.addEditedCard(60, "lark", "f_b", "非常感谢您的配合。", "多谢") // i18n-ignore: test fixture
 	env.ageCheckedAt(t)
-	env.s.dreamStyleNow(ctx)
+	env.s.memoryDreams().DreamStyleNow(ctx)
 	resp2 := env.pendingProposals(t)
 	if len(resp2.Proposals) != 1 || resp2.Proposals[0].EntityKey != kb.KindChat+":"+chatB || len(resp2.Proposals[0].Pairs) != 2 {
 		t.Fatalf("Entity B 2nd edit proposals = %+v", resp2.Proposals)
@@ -561,7 +561,7 @@ func TestMemoryDreamStyleWatermarksAndCaps(t *testing.T) {
 	// Verify per-run proposal cap (<= 5).
 	envCap := newDreamStyleTestEnv(t)
 	rowID := int64(100)
-	for i := range dreamStyleMaxEntities + 2 {
+	for i := range memorydream.DreamStyleMaxEntities + 2 {
 		fid := fmt.Sprintf("f_cap_%d", i)
 		if err := envCap.e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", fid), Source: "lark", SourceID: fid, Kind: "group", Name: fid}); err != nil {
 			t.Fatal(err)
@@ -571,9 +571,9 @@ func TestMemoryDreamStyleWatermarksAndCaps(t *testing.T) {
 			envCap.addEditedCard(rowID, "lark", fid, fmt.Sprintf("Dear team, please review formal draft %d-%d.", i, j), fmt.Sprintf("Short edit %d-%d", i, j))
 		}
 	}
-	envCap.s.dreamStyleNow(ctx)
-	if got := len(envCap.pendingProposals(t).Proposals); got != dreamStyleMaxEntities {
-		t.Fatalf("per-run entity proposal cap = %d, want %d", got, dreamStyleMaxEntities)
+	envCap.s.memoryDreams().DreamStyleNow(ctx)
+	if got := len(envCap.pendingProposals(t).Proposals); got != memorydream.DreamStyleMaxEntities {
+		t.Fatalf("per-run entity proposal cap = %d, want %d", got, memorydream.DreamStyleMaxEntities)
 	}
 
 }
@@ -593,7 +593,7 @@ func TestMemoryDreamStyleLockConflictsAndEntityGuards(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_locked", "Dear team, formal draft one.", "Casual edit one")
 		env.addEditedCard(20, "lark", "f_locked", "Dear team, formal draft two.", "Casual edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		if len(env.pendingProposals(t).Proposals) != 0 {
 			t.Fatal("locked entity unexpectedly created proposal")
 		}
@@ -610,7 +610,7 @@ func TestMemoryDreamStyleLockConflictsAndEntityGuards(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_race", "Dear team, formal draft one.", "Casual edit one")
 		env.addEditedCard(20, "lark", "f_race", "Dear team, formal draft two.", "Casual edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		props := env.pendingProposals(t).Proposals
 		if len(props) != 1 {
 			t.Fatalf("proposals = %d, want 1", len(props))
@@ -658,7 +658,7 @@ func TestMemoryDreamStyleLockConflictsAndEntityGuards(t *testing.T) {
 				LetThrough: mustMarshalDreamJSON(map[string]string{"kind": "card", "outcome": "sent", "edited_from": "Dear Bob, formal draft"}),
 			})
 		}
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		if len(env.pendingProposals(t).Proposals) != 0 {
 			t.Fatal("forbidden entity mappings created proposals")
 		}
@@ -721,7 +721,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 			}
 		}
 
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		props := env.pendingProposals(t).Proposals
 		if len(props) != 1 || props[0].EntityKey != kb.KindChat+":"+gClean {
 			t.Fatalf("only gClean should propose; got %+v", props)
@@ -773,7 +773,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 			}
 			return nil
 		})
-		env.s.dreamStyleNow(checkedCtx)
+		env.s.memoryDreams().DreamStyleNow(checkedCtx)
 		if len(env.pendingProposals(t).Proposals) != 0 {
 			t.Fatal("isolated/sensitive origins created proposals")
 		}
@@ -808,7 +808,7 @@ func TestMemoryDreamTickStyleIndependentOfQuietMainSession(t *testing.T) {
 	env.addEditedCard(10, "lark", "f_indep", "您好，麻烦查收一下", "发你了")    // i18n-ignore: test fixture
 	env.addEditedCard(20, "lark", "f_indep", "非常感谢，随时沟通", "收到，回头聊") // i18n-ignore: test fixture
 
-	env.s.dreamTickNow(ctx)
+	env.s.memoryDreams().DreamTickNow(ctx)
 
 	if env.h.reads != 0 || len(env.h.writes) != 0 {
 		t.Fatalf("main preferences pass unexpectedly ran: reads=%d writes=%d", env.h.reads, len(env.h.writes))
@@ -840,7 +840,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_race_ar", "Dear team, formal draft one.", "Short edit one")
 		env.addEditedCard(20, "lark", "f_race_ar", "Dear team, formal draft two.", "Short edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		props := env.pendingProposals(t).Proposals
 		if len(props) != 1 {
 			t.Fatalf("proposals = %d, want 1", len(props))
@@ -900,7 +900,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_race_aa", "Dear team, formal draft one.", "Short edit one")
 		env.addEditedCard(20, "lark", "f_race_aa", "Dear team, formal draft two.", "Short edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		propID := env.pendingProposals(t).Proposals[0].ID
 
 		start := make(chan struct{})
@@ -934,7 +934,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_crash", "Dear team, formal draft one.", "Short edit one")
 		env.addEditedCard(20, "lark", "f_crash", "Dear team, formal draft two.", "Short edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		propID := env.pendingProposals(t).Proposals[0].ID
 
 		now := time.Now().UTC()
@@ -956,7 +956,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 			StyleKind: assistantwire.MemoryDreamStyleChat, StyleID: assistantwire.MemoryDreamStyleEntityID(chatID), StyleRevision: rev,
 			ProposalID: propID, StyleWatermarkKey: memorydream.StyleLangWatermarkKey(rec.EntityKey, rec.Lang), StyleWatermark: rec.MaxRowID,
 		}
-		if err := env.s.prepareDreamChangeNow(ctx, run, change); err != nil {
+		if err := env.s.memoryDreams().PrepareDreamChangeNow(ctx, run, change); err != nil {
 			t.Fatalf("prepare: %v", err)
 		}
 		if state, err := env.e.ApplyCommunicationStyleDream(string(assistantwire.MemoryDreamStyleChat), chatID, string(runID), rev, "", rec.After); err != nil || state != kb.CommunicationStyleDreamApplied {
@@ -964,7 +964,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		}
 
 		// Simulate restart before finishMemoryDreamRun ran.
-		env.s.recoverDreamRunsNow(ctx)
+		env.s.memoryDreams().RecoverDreamRunsNow(ctx)
 
 		got, ok, err := memorydream.ProposalsAt(env.st).Get(ctx, propID)
 		if err != nil || !ok || got.Status != assistantwire.MemoryDreamProposalStatusApproved || got.AppliedRunID != runID || got.ApplyingRunID != "" {
@@ -989,7 +989,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		env.addEditedCard(10, "lark", "f_bi", "您好，非常感谢您的支持。", "多谢") // i18n-ignore: test fixture
 		env.addEditedCard(20, "lark", "f_bi", "Dear team, formal draft one.", "Short edit one")
 		env.addEditedCard(30, "lark", "f_bi", "Dear team, formal draft two.", "Short edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 
 		props := env.pendingProposals(t).Proposals
 		if len(props) != 1 || props[0].Lang != assistantwire.MemoryDreamProposalLangEn {
@@ -1003,7 +1003,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		// Adding 2nd ZH edit (id=40) must combine with held id=10 -> ZH proposal created!
 		env.addEditedCard(40, "lark", "f_bi", "好的，麻烦您查收一下！", "发你了") // i18n-ignore: test fixture
 		env.ageCheckedAt(t)
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		props2 := env.pendingProposals(t).Proposals
 		if len(props2) != 1 || props2[0].Lang != assistantwire.MemoryDreamProposalLangZh || len(props2[0].Pairs) != 2 {
 			t.Fatalf("expected 1 ZH proposal combining id=10 and id=40, got %+v", props2)
@@ -1018,7 +1018,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 		}
 		env.addEditedCard(10, "lark", "f_vis", "Dear team, formal draft one.", "Short edit one")
 		env.addEditedCard(20, "lark", "f_vis", "Dear team, formal draft two.", "Short edit two")
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		if len(env.pendingProposals(t).Proposals) != 1 {
 			t.Fatal("expected initial pending proposal")
 		}
@@ -1056,7 +1056,7 @@ func TestMemoryDreamStylePass1Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		env.ageCheckedAt(t)
-		env.s.dreamStyleNow(ctx)
+		env.s.memoryDreams().DreamStyleNow(ctx)
 		if pending, err := memorydream.ProposalsAt(env.st).ListPending(ctx); err != nil || len(pending) != 0 {
 			t.Fatalf("stale proposal not dismissed for locked entity: pending=%d err=%v", len(pending), err)
 		}

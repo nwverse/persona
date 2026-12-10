@@ -93,20 +93,20 @@ func TestMemoryDreamProcessesIdleMainOnce(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 {
 		t.Fatal("disabled dreaming called the model")
 	}
 	f.mu.Lock()
 	f.hello.Assistant.MemoryDreaming = true
 	f.mu.Unlock()
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 || len(h.writes) != 0 {
 		t.Fatal("a transcript with only injected text triggered memory dreaming")
 	}
 	f.items = append(f.items, proto.Item{Seq: 7, Role: "user", Kind: proto.KindText, Text: "I always prefer tea."})
-	s.dreamPreferencesNow(ctx)
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	calls := f.judged
 	if calls != 1 || len(h.writes) != 1 || h.writes[0].Content != "Prefers tea." || h.writes[0].Cwd == "" {
 		t.Fatalf("model calls = %d, writes = %+v", calls, h.writes)
@@ -149,7 +149,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 
 	t.Run("saved setting true enables dreaming without manager.json", func(t *testing.T) {
 		s, f, h, _ := setup(t, true, func(f *fakeHub, _ *memStore) { f.judge = `{"body":"Prefers tea."}` })
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 1 || len(h.writes) != 1 || h.writes[0].Content != "Prefers tea." {
 			t.Fatalf("model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -159,7 +159,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 			f.hello.Assistant.MemoryDreaming = true
 			f.judge = `{"body":"Prefers tea."}`
 		})
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 0 || len(h.writes) != 0 {
 			t.Fatalf("saved false still ran dreaming: model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -167,7 +167,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 	t.Run("turning off mid-flight aborts dream-write and skips checkpoint", func(t *testing.T) {
 		s, f, h, st := setup(t, true, nil)
 		f.judgeBy = disableOnJudge(t, s, `{"body":"Prefers tea."}`)
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 1 || len(h.writes) != 0 {
 			t.Fatalf("aborted pass wrote memory: model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -182,7 +182,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 			}
 		})
 		f.judgeBy = disableOnJudge(t, s, `{"body":""}`)
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 1 || len(h.writes) != 0 {
 			t.Fatalf("aborted empty-body pass unexpected: model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -196,7 +196,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 			f.setHello(func(h *Hello) { h.Assistant.Standby = true })
 			return `{"body":"Prefers tea."}`
 		}
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 1 || len(h.writes) != 0 {
 			t.Fatalf("mid-flight standby wrote memory: model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -209,7 +209,7 @@ func TestMemoryDreamSettingsPrecedenceAndMidFlightAbort(t *testing.T) {
 			f.hello.Assistant.Standby = true
 			f.judge = `{"body":"Prefers tea."}`
 		})
-		s.dreamPreferencesNow(ctx)
+		s.memoryDreams().DreamPreferencesNow(ctx)
 		if f.judged != 0 || len(h.writes) != 0 {
 			t.Fatalf("standby ran dreaming: model calls = %d, writes = %+v", f.judged, h.writes)
 		}
@@ -414,7 +414,7 @@ func TestMemoryDreamReviewRouteRecoversLostApplyAndUndoReplies(t *testing.T) {
 			return nil, nil
 		}
 	}
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if got := read()["current"].(map[string]any)["state"]; got != "running" {
 		t.Fatalf("state while receipt is missing = %v", got)
 	}
@@ -423,8 +423,8 @@ func TestMemoryDreamReviewRouteRecoversLostApplyAndUndoReplies(t *testing.T) {
 	if progress.Seq != 0 {
 		t.Fatalf("checkpoint advanced before receipt: %d", progress.Seq)
 	}
-	s.recoverDreamRunsNow(ctx)
-	s.recoverDreamRunsNow(ctx)
+	s.memoryDreams().RecoverDreamRunsNow(ctx)
+	s.memoryDreams().RecoverDreamRunsNow(ctx)
 	last := read()["last"].(map[string]any)
 	change := last["change"].(map[string]any)
 	sources := change["sources"].([]any)
@@ -489,7 +489,7 @@ func TestMemoryDreamReviewRouteRecoversLostApplyAndUndoReplies(t *testing.T) {
 	} else {
 		assertDeleted(body, "pending")
 	}
-	s.recoverDreamRunsNow(ctx)
+	s.memoryDreams().RecoverDreamRunsNow(ctx)
 	if code, body := serveJSON(t, s, http.MethodPost, undoPath, "", ""); code != http.StatusOK || undos != 2 {
 		t.Fatalf("settled retry: HTTP %d, undo calls=%d", code, undos)
 	} else {

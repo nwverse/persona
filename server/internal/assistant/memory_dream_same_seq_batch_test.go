@@ -59,7 +59,7 @@ func TestMemoryDreamServiceProcessesWholeSameSequenceGroup(t *testing.T) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
 
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 1 || len(f.judgeAsked) != 1 {
 		t.Fatalf("model calls = %d, inputs = %d; want 1", f.judged, len(f.judgeAsked))
 	}
@@ -84,7 +84,7 @@ func TestMemoryDreamServiceProcessesWholeSameSequenceGroup(t *testing.T) {
 	if err := st.PutSetting(ctx, memorydream.ProgressKey, progress); err != nil {
 		t.Fatal(err)
 	}
-	s.dreamPreferencesNow(ctx)
+	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 1 {
 		t.Fatalf("aging the checkpoint replayed the sequence: model calls = %d, want 1", f.judged)
 	}
