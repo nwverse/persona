@@ -438,6 +438,38 @@ func TestCoverParts(t *testing.T) {
 	if _, _, gaps := coverParts(full, all, parts); len(gaps) != 0 {
 		t.Errorf("covered: gaps %+v", gaps)
 	}
+	// The same task for two people is two actions; for the same person (any case), or with nobody named, one.
+	owners := []partAnswer{{lines: lines(1, 40), ans: parse(`{"actions":[{"who":"Bob","what":"Update the dashboard","line":31},
+	  {"who":"alice","what":"Update the dashboard.","line":32},{"who":"","what":"update the dashboard","line":33}]}`)}}
+	got, _, _ = coverParts(parse(`{"actions":[{"who":"Alice","what":"Update the dashboard","line":1}]}`), read, owners)
+	var who []string
+	for _, a := range got.Actions {
+		who = append(who, a.Who)
+	}
+	if !slices.Equal(who, []string{"Alice", "Bob"}) {
+		t.Errorf("actions for %q", who)
+	}
+	// A merged topic that keeps nothing (it cites a line no note carries) takes no room on the card until a kept item
+	// joins it, and once the card is full a new title joins the closest topic (#28751).
+	withBeta := minutesAnswer{}
+	for i := range minutesTopics - 1 {
+		withBeta.Topics = append(withBeta.Topics, answerTopic{Title: modelText(fmt.Sprint("T", i)), Points: []answerPoint{{Text: "x", Line: 1}}})
+	}
+	withBeta.Topics = append(withBeta.Topics, answerTopic{Title: "Beta", Points: []answerPoint{{Text: "y", Line: 2}}})
+	betaGamma := []partAnswer{{lines: lines(1, 40), ans: parse(`{"topics":[{"title":"Beta","points":[{"text":"b","line":26}]},
+	  {"title":"Gamma","points":[{"text":"c","line":33}]}]}`)}}
+	got, gotRead, _ = coverParts(withBeta, read, betaGamma)
+	titled := map[string]bool{}
+	for _, tp := range got.Topics {
+		for _, p := range tp.Points {
+			if slices.ContainsFunc(gotRead, func(l minutesLine) bool { return l.N == int(p.Line) }) {
+				titled[strings.ToLower(string(tp.Title))] = true
+			}
+		}
+	}
+	if len(titled) > minutesTopics || !titled["beta"] || len(got.Topics) != minutesTopics {
+		t.Errorf("%d topics keep items, %d topics: %v", len(titled), len(got.Topics), titled)
+	}
 	// No room for another topic: the kept items join the closest one.
 	crowded := minutesAnswer{}
 	for i := range minutesTopics {
@@ -552,20 +584,36 @@ func TestMinutesAttendeesAreWhoJoined(t *testing.T) {
 }
 
 // A meeting read in one call whose answer stops well before its end has the rest asked for as part 2 of 2, then both
-// merged; when that merge fails, the first answer is kept as it was (#28751).
+// merged (#28751). A rest whose answer can't be used (refused) leaves the first answer as the minutes; a rest or a
+// merge that can't be had now (the gateway overloaded) leaves the minutes pending for a later round, as any part does,
+// rather than storing them without their end.
 func TestMinutesOneCallStoppedEarly(t *testing.T) {
-	for _, mergeFails := range []bool{false, true} {
+	overloaded := errors.New("ai: HTTP 503: overloaded")
+	for _, c := range []struct {
+		name            string
+		restErr, mrgErr error
+		calls           int
+		wrote           bool
+		tail            bool
+	}{
+		{"merged", nil, nil, 3, true, true},
+		{"rest refused", ai.ErrRefused, nil, 2, true, false},
+		{"rest unreachable", overloaded, nil, 2, false, false},
+		{"merge unreachable", nil, overloaded, 3, false, false},
+	} {
 		var users []string
 		model := &funcModel{f: func(n int, system, user string) (string, error) {
 			users = append(users, user)
 			switch {
 			case strings.Contains(system, "已经分段整理过"): // i18n-ignore: the merging prompt's words
-				if mergeFails {
-					return "", fmt.Errorf("ai: HTTP 503: overloaded")
+				if c.mrgErr != nil {
+					return "", c.mrgErr
 				}
 				return mergeAll(user), nil
 			case n == 1:
 				return partReply(user, 40), nil // stops at minute 6 of 20
+			case c.restErr != nil:
+				return "", c.restErr
 			}
 			return partReply(user, 0), nil
 		}}
@@ -579,18 +627,24 @@ func TestMinutesOneCallStoppedEarly(t *testing.T) {
 		u.Segments[110].Text = "Cleo owns the capacity report end to end and sends it by Thursday."
 		u.Duration = 1200
 		putRecording(t, e, recID, u, start.Add(2*time.Hour))
-		if n := e.WriteMinutes(context.Background(), 1); n != 1 {
-			t.Fatalf("merge fails %v: wrote %d", mergeFails, n)
+		if n := e.WriteMinutes(context.Background(), 1); (n == 1) != c.wrote {
+			t.Fatalf("%s: wrote %d", c.name, n)
 		}
-		if len(users) != 3 || !strings.Contains(users[1], "这是第 2 / 2 段") || lineNumRe.FindStringSubmatch(users[1])[1] != "41" { // i18n-ignore: the prompt's words
-			t.Fatalf("merge fails %v: %d calls", mergeFails, len(users))
+		if len(users) != c.calls || !strings.Contains(users[1], "这是第 2 / 2 段") || lineNumRe.FindStringSubmatch(users[1])[1] != "41" { // i18n-ignore: the prompt's words
+			t.Fatalf("%s: %d calls", c.name, len(users))
+		}
+		if !c.wrote {
+			if r := recordingNow(t, e, recID); r.MinutesState != MinutesPending || r.MinutesFails != 0 {
+				t.Errorf("%s: %q after %d unusable answers", c.name, r.MinutesState, r.MinutesFails)
+			}
+			continue
 		}
 		m, err := e.Store.ReadMinutes(recID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := len(m.Actions) == 1 && m.Actions[0].Who == "Cleo"; got == mergeFails {
-			t.Errorf("merge fails %v: actions %+v", mergeFails, m.Actions)
+		if got := len(m.Actions) == 1 && m.Actions[0].Who == "Cleo"; got != c.tail {
+			t.Errorf("%s: actions %+v", c.name, m.Actions)
 		}
 	}
 }
@@ -649,6 +703,67 @@ func TestMinutesMergeUnusableKeepsTheParts(t *testing.T) {
 		}
 		if !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "the parts' own notes are the minutes") }) {
 			t.Errorf("logs %q", logs)
+		}
+	}
+}
+
+// A merging call whose answer cites none of the notes (an unrelated or made-up one) is unusable, not a frame to fill
+// in from the parts: the first two tries count as before, and the last leaves the minutes to the parts' own answers,
+// without the made-up headline or title (#28751).
+func TestMinutesMergeCitesNothing(t *testing.T) {
+	model := &funcModel{f: func(n int, system, user string) (string, error) {
+		if strings.Contains(system, "已经分段整理过") { // i18n-ignore: the merging prompt's words
+			return `{"title":"Made up","headline":"A made-up headline","topics":[{"title":"Bogus","points":[{"text":"fake","line":9999}]}]}`, nil
+		}
+		return partReply(user, 0), nil
+	}}
+	e := goldenEngine(t, model)
+	start := time.Date(2026, 11, 10, 19, 30, 0, 0, goldenZone)
+	u := longMeeting(start)
+	u.Title = ""
+	putRecording(t, e, recID, u, start.Add(2*time.Hour))
+	for try := 1; try < minutesTries; try++ {
+		if n := e.WriteMinutes(context.Background(), 1); n != 0 {
+			t.Fatalf("try %d: wrote %d", try, n)
+		}
+		if r := recordingNow(t, e, recID); r.MinutesState != MinutesPending || r.MinutesFails != try {
+			t.Fatalf("try %d: %q after %d unusable answers", try, r.MinutesState, r.MinutesFails)
+		}
+	}
+	if n := e.WriteMinutes(context.Background(), 1); n != 1 {
+		t.Fatalf("last try: wrote %d", n)
+	}
+	m, err := e.Store.ReadMinutes(recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ModelTitle == "Made up" || m.Overview != nil && m.Overview.Headline != "" || len(m.Decisions) != 1 || len(m.Actions) != 1 {
+		t.Errorf("title %q model title %q card %+v decisions %+v actions %+v", m.Title, m.ModelTitle, m.Overview, m.Decisions, m.Actions)
+	}
+	for _, p := range m.Points {
+		if p.Text == "fake" {
+			t.Errorf("a made-up point: %+v", p)
+		}
+	}
+}
+
+// Each capture upload says who joined as the capture knows it then: a room named before it was known as one is gone
+// from the stored participants once a later upload leaves it out, even when nobody else is left (#28751).
+func TestCaptureParticipantsAreReplaced(t *testing.T) {
+	e := goldenEngine(t, &funcModel{f: func(int, string, string) (string, error) { return "{}", nil }})
+	start := time.Date(2026, 11, 10, 19, 30, 0, 0, goldenZone)
+	for rev, participants := range [][]string{{"Room 4F-12"}, nil} {
+		u := meetingUpload(int64(rev+1), start, "first line")
+		u.Complete, u.EndedAt = false, nil
+		u.Device = recordingwire.DeviceLark
+		u.Capture = &recordingwire.MeetingCapture{Kind: recordingwire.CaptureKindLark, MeetingID: "70001", Participants: participants}
+		putRecording(t, e, recID, u, start.Add(time.Minute))
+		m, _, err := e.MeetingRead(recID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Capture == nil || !slices.Equal(m.Capture.Participants, participants) {
+			t.Errorf("revision %d: capture %+v", rev+1, m.Capture)
 		}
 	}
 }

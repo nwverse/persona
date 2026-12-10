@@ -142,118 +142,126 @@ type coverGap struct {
 }
 
 // coverParts adds to merged, the merging call's answer, the parts' own items in each minutesCoverWindow of the meeting
-// the parts cite something in and merged cites nothing in, with the lines they cite added to read. A point or decision
-// joins the merged topic titled as its part's topic, else a topic of its own while the summary card has room for one
-// (minutesTopics, in the group of the merged topic closest in time when the merged topics are grouped), else the topic
-// closest in time; one from a part answered in the old shape (no topics) joins the closest topic. A decision, action or
-// open question the merged answer has in about the same words is left out (sameText). The items keep their part's
-// words and marks.
+// the parts cite something in and merged cites nothing in (counting only what it cites of read, the lines the notes
+// carried), with the lines they cite added to read. A point or decision joins the merged topic titled as its part's
+// topic, else a topic of their own while the summary card has room for one (minutesTopics titles of topics that keep
+// an item, as buildOverview counts them; in the group of the merged topic closest in time when the merged topics are
+// grouped), else the titled topic closest in time; one from a part answered in the old shape (no topics) joins the
+// closest one. A decision or open question the merged answer has in about the same words is left out (sameText), and
+// so is an action for the same person or for nobody named; the same task for two people is two actions. The items
+// keep their part's words and marks.
 func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (minutesAnswer, []minutesLine, []coverGap) {
-	var all []minutesLine
-	for _, p := range parts {
-		all = append(all, p.lines...)
-	}
-	times := timesOf(all)
-	// What the merged answer cites counts only when it was in the notes (read): buildMinutes drops anything else.
-	mergedAt, _ := timesOf(read).cited(merged)
+	readTimes := timesOf(read)
+	mergedAt, _ := readTimes.cited(merged)
 	covered := map[int]bool{}
 	for _, sec := range mergedAt {
 		covered[coverSlot(sec)] = true
 	}
-	bare := func(sec float64, ok bool) bool { return ok && !covered[coverSlot(sec)] }
 
-	// The merged answer's topics with when their items are, so a kept item can join the closest one.
+	// The merged answer's topics with when their items kept are, so a kept item can join the closest one.
 	type topicAt struct {
 		title, group string
 		at           []float64
 	}
 	var topics []topicAt
-	grouped := len(merged.Topics) > 0
 	for _, tp := range merged.Topics {
 		t := topicAt{title: cardLine(string(tp.Title), minutesTopicRunes), group: cardLine(string(tp.Group), minutesGroupRunes)}
 		for _, x := range tp.Points {
-			if sec, ok := times.at(x.Line, x.Photo, x.Artifact); ok {
+			if sec, ok := readTimes.at(x.Line, x.Photo, x.Artifact); ok {
 				t.at = append(t.at, sec)
 			}
 		}
 		for _, x := range tp.Decisions {
-			if sec, ok := times.at(x.Line, x.Photo, x.Artifact); ok {
+			if sec, ok := readTimes.at(x.Line, x.Photo, x.Artifact); ok {
 				t.at = append(t.at, sec)
 			}
 		}
-		grouped = grouped && t.group != ""
 		topics = append(topics, t)
 	}
-	room := minutesTopics
-	seenTitles := map[string]bool{}
+	// counted is the titles (any case) of the topics that keep an item; grouped: every such topic names a group.
+	counted, grouped := map[string]bool{}, false
 	for _, t := range topics {
-		if t.title != "" && len(t.at) > 0 && !seenTitles[strings.ToLower(t.title)] {
-			seenTitles[strings.ToLower(t.title)] = true
-			room--
+		if len(t.at) == 0 {
+			continue
 		}
+		if len(counted) == 0 {
+			grouped = true
+		}
+		counted[strings.ToLower(t.title)] = true
+		grouped = grouped && t.group != ""
 	}
+	room := minutesTopics - len(counted)
+	// closest is the titled topic keeping an item closest in time to sec (-1 none).
 	closest := func(sec float64) int {
 		best, gap := -1, math.Inf(1)
 		for i, t := range topics {
+			if t.title == "" {
+				continue
+			}
 			for _, a := range t.at {
 				if d := math.Abs(a - sec); d < gap {
 					best, gap = i, d
 				}
 			}
 		}
-		if best < 0 && len(topics) > 0 {
-			best = len(topics) - 1
-		}
 		return best
 	}
-	// topicFor is the index in merged.Topics a point or decision at sec from a part's topic titled title joins (-1: none,
-	// the answer has no topics).
-	topicFor := func(title, icon string, sec float64) int {
-		if title != "" {
-			if i := slices.IndexFunc(topics, func(t topicAt) bool { return strings.EqualFold(t.title, title) }); i >= 0 {
-				topics[i].at = append(topics[i].at, sec)
-				return i
+	joinAt := func(i int, sec float64) int {
+		topics[i].at = append(topics[i].at, sec)
+		if grouped && topics[i].group == "" { // an empty merged topic taken up: grouped as its neighbour
+			if j := closest(sec); j >= 0 && j != i {
+				topics[i].group = topics[j].group
+				merged.Topics[i].Group = modelText(topics[j].group)
 			}
-			if room > 0 && len(merged.Topics) > 0 {
+		}
+		return i
+	}
+	// topicFor is the index in merged.Topics a point or decision at sec from a part's topic titled title joins (-1: none,
+	// it stays outside topics).
+	topicFor := func(title, icon string, sec float64) int {
+		if title != "" && len(merged.Topics) > 0 {
+			key := strings.ToLower(title)
+			if counted[key] || room > 0 {
+				if i := slices.IndexFunc(topics, func(t topicAt) bool { return strings.EqualFold(t.title, title) }); i >= 0 {
+					if !counted[key] {
+						counted[key] = true
+						room--
+					}
+					return joinAt(i, sec)
+				}
+			}
+			if room > 0 {
 				room--
+				counted[key] = true
 				group := ""
-				if grouped {
-					group = topics[closest(sec)].group
+				if j := closest(sec); grouped && j >= 0 {
+					group = topics[j].group
 				}
 				merged.Topics = append(merged.Topics, answerTopic{Title: modelText(title), Group: modelText(group), Icon: modelText(icon)})
 				topics = append(topics, topicAt{title: title, group: group, at: []float64{sec}})
 				return len(topics) - 1
 			}
 		}
-		i := closest(sec)
-		if i >= 0 {
-			topics[i].at = append(topics[i].at, sec)
+		if i := closest(sec); i >= 0 {
+			return joinAt(i, sec)
 		}
-		return i
+		return -1
 	}
-	var gaps []coverGap
 	type citation struct {
 		line     modelLine
 		photo    modelPhoto
 		artifact modelArtifact
 	}
+	var keptAt []float64
 	var kept []citation
 	keep := func(sec float64, line modelLine, photo modelPhoto, artifact modelArtifact) {
+		keptAt = append(keptAt, sec)
 		kept = append(kept, citation{line, photo, artifact})
-		slot := coverSlot(sec)
-		for i := range gaps {
-			if coverSlot(gaps[i].from)-1 <= slot && slot <= coverSlot(gaps[i].to)+1 {
-				gaps[i].from, gaps[i].to = min(gaps[i].from, sec), max(gaps[i].to, sec)
-				gaps[i].items++
-				return
-			}
-		}
-		gaps = append(gaps, coverGap{from: sec, to: sec, items: 1})
 	}
-	same := func(texts []string, text string) bool {
+	sameAs := func(texts []string, text string) bool {
 		return slices.ContainsFunc(texts, func(t string) bool { return sameText(t, text) >= minutesSameText })
 	}
-	var decisionTexts, actionTexts, openTexts []string
+	var decisionTexts, openTexts []string
 	for _, tp := range merged.Topics {
 		for _, x := range tp.Decisions {
 			decisionTexts = append(decisionTexts, x.Text)
@@ -262,15 +270,18 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 	for _, x := range merged.Decisions {
 		decisionTexts = append(decisionTexts, x.Text)
 	}
-	for _, x := range merged.Actions {
-		actionTexts = append(actionTexts, x.What)
-	}
 	for _, x := range merged.Open {
 		openTexts = append(openTexts, x.Text)
 	}
-	addPoint := func(x answerPoint, title, icon string) {
-		sec, ok := times.at(x.Line, x.Photo, x.Artifact)
-		if !bare(sec, ok) {
+	actions := slices.Clone(merged.Actions)
+	sameAction := func(x answerAction) bool {
+		return slices.ContainsFunc(actions, func(y answerAction) bool {
+			a, b := plainLine(x.Who), plainLine(y.Who)
+			return (a == "" || b == "" || strings.EqualFold(a, b)) && sameText(x.What, y.What) >= minutesSameText
+		})
+	}
+	addPoint := func(x answerPoint, title, icon string, sec float64) {
+		if covered[coverSlot(sec)] {
 			return
 		}
 		if i := topicFor(title, icon, sec); i >= 0 {
@@ -280,9 +291,8 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		}
 		keep(sec, x.Line, x.Photo, x.Artifact)
 	}
-	addDecision := func(x answerItem, title, icon string) {
-		sec, ok := times.at(x.Line, x.Photo, x.Artifact)
-		if !bare(sec, ok) || same(decisionTexts, x.Text) {
+	addDecision := func(x answerItem, title, icon string, sec float64) {
+		if covered[coverSlot(sec)] || sameAs(decisionTexts, x.Text) {
 			return
 		}
 		decisionTexts = append(decisionTexts, x.Text)
@@ -298,77 +308,88 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		for _, tp := range p.ans.Topics {
 			title, icon := cardLine(string(tp.Title), minutesTopicRunes), string(tp.Icon)
 			for _, x := range tp.Points {
-				if _, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
-					addPoint(x, title, icon)
+				if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
+					addPoint(x, title, icon, sec)
 				}
 			}
 			for _, x := range tp.Decisions {
-				if _, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
-					addDecision(x, title, icon)
+				if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
+					addDecision(x, title, icon, sec)
 				}
 			}
 		}
 		for _, x := range p.ans.Points {
-			if _, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
-				addPoint(x, "", "")
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
+				addPoint(x, "", "", sec)
 			}
 		}
 		for _, x := range p.ans.Decisions {
-			if _, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
-				addDecision(x, "", "")
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok {
+				addDecision(x, "", "", sec)
 			}
 		}
 		for _, x := range p.ans.Actions {
-			sec, ok := pt.at(x.Line, x.Photo, x.Artifact)
-			if bare(sec, ok) && !same(actionTexts, x.What) {
-				actionTexts = append(actionTexts, x.What)
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && !covered[coverSlot(sec)] && !sameAction(x) {
+				actions = append(actions, x)
 				merged.Actions = append(merged.Actions, x)
 				keep(sec, x.Line, x.Photo, x.Artifact)
 			}
 		}
 		for _, x := range p.ans.Open {
-			sec, ok := pt.at(x.Line, x.Photo, x.Artifact)
-			if bare(sec, ok) && !same(openTexts, x.Text) {
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && !covered[coverSlot(sec)] && !sameAs(openTexts, x.Text) {
 				openTexts = append(openTexts, x.Text)
 				merged.Open = append(merged.Open, x)
 				keep(sec, x.Line, x.Photo, x.Artifact)
 			}
 		}
 	}
-	if len(gaps) == 0 {
+	if len(kept) == 0 {
 		return merged, read, nil
 	}
-	slices.SortFunc(gaps, func(a, b coverGap) int { return cmp.Compare(a.from, b.from) })
+	// The stretches for the log: the kept items in time order, neighbouring windows together.
+	slices.Sort(keptAt)
+	var gaps []coverGap
+	for _, sec := range keptAt {
+		if n := len(gaps); n > 0 && coverSlot(sec) <= coverSlot(gaps[n-1].to)+1 {
+			gaps[n-1].to = sec
+			gaps[n-1].items++
+			continue
+		}
+		gaps = append(gaps, coverGap{from: sec, to: sec, items: 1})
+	}
 	// The lines, photos and artifacts the kept items cite become readable too (only theirs: a merged item citing a line
 	// no note cites still goes).
-	inRead := timesOf(read)
-	cite := func(line modelLine, photo modelPhoto, artifact modelArtifact) {
-		for _, l := range all {
-			switch {
-			case l.Photo > 0:
-				if l.Photo == int(photo) {
-					if _, ok := inRead.photo[l.Photo]; !ok {
-						inRead.photo[l.Photo] = l.At
-						read = append(read, l)
-					}
-				}
-			case l.Artifact > 0:
-				if l.Artifact == artifact.n {
-					if _, ok := inRead.artifact[l.Artifact]; !ok {
-						inRead.artifact[l.Artifact] = l.At
-						read = append(read, l)
-					}
-				}
-			case l.N == int(line):
-				if _, ok := inRead.line[l.N]; !ok {
-					inRead.line[l.N] = l.At
-					read = append(read, l)
-				}
-			}
-		}
+	var all []minutesLine
+	for _, p := range parts {
+		all = append(all, p.lines...)
 	}
 	for _, c := range kept {
-		cite(c.line, c.photo, c.artifact)
+		for _, l := range all {
+			var have bool
+			switch {
+			case l.Photo > 0:
+				if l.Photo != int(c.photo) {
+					continue
+				}
+				_, have = readTimes.photo[l.Photo]
+				readTimes.photo[l.Photo] = l.At
+			case l.Artifact > 0:
+				if l.Artifact != c.artifact.n {
+					continue
+				}
+				_, have = readTimes.artifact[l.Artifact]
+				readTimes.artifact[l.Artifact] = l.At
+			default:
+				if l.N != int(c.line) {
+					continue
+				}
+				_, have = readTimes.line[l.N]
+				readTimes.line[l.N] = l.At
+			}
+			if !have {
+				read = append(read, l)
+			}
+		}
 	}
 	slices.SortStableFunc(read, func(a, b minutesLine) int { return cmp.Compare(a.At, b.At) })
 	return merged, read, gaps
