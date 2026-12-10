@@ -354,6 +354,12 @@ func (sess *session) SupportsSpeak() bool {
 // endpoint again, the voice extension answers with continuous meeting mode), tells the capture feed (the live view's
 // reason and whether it can speak, and the captions fallback) and refreshes the live card when it changed.
 func (sess *session) setSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	sess.changeSpeakUnavailable(why, true)
+}
+
+// changeSpeakUnavailable is setSpeakUnavailable, saying it in the log only with logIt: a reason cleared because nothing
+// can learn it any more (a Listener makes no voice call) is not news.
+func (sess *session) changeSpeakUnavailable(why recordingwire.SpeakUnavailable, logIt bool) {
 	sess.mu.Lock()
 	was := sess.speakWhy
 	if was == why {
@@ -373,6 +379,7 @@ func (sess *session) setSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 		}
 	}
 	switch {
+	case !logIt:
 	case why != "":
 		sess.svc.logf("meetingbot: meeting can only be listened to recording=%s reason=%s", recordingID, why)
 	case was == recordingwire.SpeakVoiceOutdated:
@@ -383,11 +390,19 @@ func (sess *session) setSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 	sess.notifyCardUpdate()
 }
 
-// clearSpeakUnavailable clears why the bot cannot speak only while it is why: the realtime endpoint granted again
-// does not clear an outdated voice extension, and the reverse.
+// clearSpeakUnavailable clears why the bot cannot speak only while it is why, saying so in the log: the realtime
+// endpoint granted again does not clear an outdated voice extension, and the reverse.
 func (sess *session) clearSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 	if sess.speakUnavailable() == why {
-		sess.setSpeakUnavailable("")
+		sess.changeSpeakUnavailable("", true)
+	}
+}
+
+// forgetSpeakUnavailable is clearSpeakUnavailable without a log line: nothing was learned, the reason only no longer
+// holds what the page shows (a Listener makes no voice call to find the voice extension updated).
+func (sess *session) forgetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	if sess.speakUnavailable() == why {
+		sess.changeSpeakUnavailable("", false)
 	}
 }
 

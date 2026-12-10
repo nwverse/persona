@@ -1229,28 +1229,41 @@ ported before #27582, ignored a meeting bot's `continuous: true` and ran a push-
 frame the bot sent, so the bot never spoke.
 
 - **The record.** `server/internal/modules/voice/official_package.json` names the package version that carries the
-  module's code as it is now, and a digest of that code: the module's production Go files and `module.json`, and the
-  templates under `server/internal/prompts/voice/` and `server/internal/prompts/mcp/voice/` (not tests, `voicetest`,
-  `testdata` or the record's own files). `TestOfficialPackageRecordsThisCode` fails when the code no longer matches the
-  digest, and `scripts/ci/voice_package_record.py` (run by `scripts/hooks/merge-pr.sh` and by CI's guards with a base)
-  refuses a change to those files, or to the digest, that does not raise the version above the merge base's and
-  `main`'s. A port of a later revision is published under at least the version the record names at that revision.
+  ported code as it is now, and a digest of that code: the module's production Go files and `module.json`, the templates
+  under `server/internal/prompts/voice/` and `server/internal/prompts/mcp/voice/`, `server/internal/prompts/shared/mcp_language.md`
+  and the voice locale catalogs (`server/internal/i18n/locales/*/voice-*.json`); not tests, `voicetest`, `testdata` or
+  the record's own files. The port's minimal copies of other packages' declarations (`channel`, `transcript`, `proto`,
+  `nodeproto`, `compat`) are not covered: they change for other reasons, and a port checks them against its source
+  revision itself. `TestOfficialPackageRecordsThisCode` fails when the code no longer matches the digest.
+  `scripts/ci/voice_package_record.py` (run by `scripts/hooks/merge-pr.sh` and by CI's guards with a base) reads the
+  merge as it would be made (`git merge-tree --write-tree`), not the change's head, so a change branched before the
+  record, or one that keeps a stale digest, is held to the record `main` has: it refuses a merge whose record digest is
+  not the merged code's, and one that changes the covered files without raising the version above both `main`'s and the
+  merge base's.
+- **The rule for the package.** A port is published under **exactly** the version the record names at its `port.json`
+  `source` revision, never another: a higher one would let a later persona change, recorded under a lower patch version,
+  pass for code the package carries. A packaging-only republish therefore re-ports from a newer revision.
+  `nwverse/persona-extensions`'s `tools/portcheck` is the place to check it (nwverse/persona-extensions#1809).
 - **The built-in stands in.** On a build with the module, an installed official voice package (the built-in's verified
   successor or a fresh install from the official marketplace) whose version is below the record runs older voice code
-  than the hub's own. The host then starts `personad voice` in the package's slot (`voiceStandIn`,
-  `server/internal/extmgr/voice_standin.go`): the same row, settings, key and socket, with the built-in's runtime, its
-  full hub credential (the program is the hub's own binary, as before the owner's upgrade) and what `voiceSpec` gives
-  the built-in. Nothing is written: the row stays the package's, the catalog and the extension's page still show the
-  package's version, and its log says once per start that the built-in runs in its place. The choice is made each time
-  the extension's program starts, so a hub deploy, a restart of the extension or an upgrade of the package applies it
-  without a hub restart: once the marketplace's version reaches the record, the automatic upgrade restarts the
-  extension and the package's own program runs again, with no owner step and no setting. A package the owner sandboxed
-  runs as installed (the built-in never runs in a sandbox), and a package at the record's version or newer always runs
-  itself.
+  than the hub's own (`voicePackageOlder`: an installed version the host cannot read as one, malformed or with build
+  metadata, counts as older; a pre-release counts as older than its own release and newer than the release before). The
+  host then starts `personad voice` in the package's slot (`voiceStandIn`, `server/internal/extmgr/voice_standin.go`): the
+  same row, settings, key and socket, with the built-in's runtime, its full hub credential (the program is the hub's own
+  binary, as before the owner's upgrade) and what `voiceSpec` gives the built-in (a quota gateway's and Volcengine
+  Speech's upstreams; a change of either restarts it, as it restarts the built-in). The package's own command-line tools
+  are not put on its `PATH`, and it is never confined to the package's sandbox: the sandbox state is read once when it is
+  chosen, and a package the owner sandboxed runs as installed (the built-in never runs in a sandbox). Nothing is written:
+  the row stays the package's, the catalog and the extension's page still show the package's version, and its log says
+  once per start that the built-in runs in its place. The choice is made each time the extension's program starts, so a
+  hub deploy, a restart of the extension or an upgrade of the package applies it without a hub restart: once the
+  marketplace's version reaches the record, the automatic upgrade restarts the extension and the package's own program
+  runs again, with no owner step and no setting. A package at the record's version or newer always runs itself.
 - **The meeting bot checks.** Where neither runs continuous meeting calls (a build without the module, a sandboxed
-  package), the meeting bot finds out from the call's `ready` (no `meeting_duplex`), ends that call before any meeting
-  audio goes to it and says why (`voice_outdated`, [meeting-minutes.md](./meeting-minutes.md), "Phase 5: hub
-  transcription").
+  package), the meeting bot reads the extension's `GET /info` before it dials (`Manager.VoiceFeatures`; a call starts an
+  upstream session before its `ready`): without `meeting_duplex` it makes no call. The call's `ready` has the last word
+  (no `meeting_duplex` there either: the call ends before any meeting audio goes to it). Either way it says why
+  (`voice_outdated`, [meeting-minutes.md](./meeting-minutes.md), "Phase 5: hub transcription").
 
 ## 6. iOS design
 

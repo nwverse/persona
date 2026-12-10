@@ -630,10 +630,13 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   when its marketplace publishes a newer version, and the port is published from another repository on its own cycle.
   Nothing tied the module's code to the package's version.
 - **What holds it now.** `server/internal/modules/voice/official_package.json` records the package version that carries
-  the module's code; a change to the code must raise it (`TestOfficialPackageRecordsThisCode`,
-  `scripts/ci/voice_package_record.py`), and a hub runs its built-in voice in place of an older package
-  (`docs/assistant/voice.md`, "The official package and this module"). When you change the module, raise the version, and
-  ask for a re-port in `nwverse/persona-extensions` when the change matters to hubs that run the package.
+  the ported code; a change to that code must raise it (`TestOfficialPackageRecordsThisCode`, and
+  `scripts/ci/voice_package_record.py` on the merge result, not the head: a gate that reads only the head lets a branch
+  from before the record, or a stale digest, through). A port is published under exactly the version the record names
+  at its `port.json` source revision ("at least" would let a later patch-level change hide behind a higher package
+  version), and a hub runs its built-in voice in place of an older package (`docs/assistant/voice.md`, "The official
+  package and this module"). When you change the module, raise the version, and ask for a re-port in
+  `nwverse/persona-extensions` when the change matters to hubs that run the package.
 - **A caller of a feature checks it.** A host feature that needs something newer of an extension reads the extension's
   `features` (here `ready`'s `meeting_duplex`) and says what is missing, instead of trusting the frame it sent to be
   understood: an older extension ignores fields it does not know, and the call looks healthy.

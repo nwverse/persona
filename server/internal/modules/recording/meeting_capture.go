@@ -812,6 +812,7 @@ func (f *captureFeed) SetCanSpeak(canSpeak bool) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 
@@ -830,6 +831,7 @@ func (f *captureFeed) SetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 

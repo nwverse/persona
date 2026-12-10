@@ -95,9 +95,13 @@ type MeetingRoomHeader struct {
 
 func RenderMeetingRoomHeader(d MeetingRoomHeader) string { return render("meeting/room_header", d) }
 
-// MeetingRoomRole tells a meeting's room that its role changed (meeting/room_role): the meeting's title and the role
-// now, worded as the header words it.
-type MeetingRoomRole struct{ Title, Role string }
+// MeetingRoomRole tells a meeting's room its role (meeting/room_role): the meeting's title and the role now, worded as
+// the header words it; Why, for a participant the meeting bot cannot let speak now, the reason (a
+// recordingwire.SpeakUnavailable value); Changed when it was told another role before.
+type MeetingRoomRole struct {
+	Title, Role, Why string
+	Changed          bool
+}
 
 func RenderMeetingRoomRole(d MeetingRoomRole) string { return render("meeting/room_role", d) }
 

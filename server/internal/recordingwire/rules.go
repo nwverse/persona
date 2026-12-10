@@ -535,13 +535,13 @@ func MeetingParts(before, after Meeting) []string {
 }
 
 // roomShown is room without what only the manager reads (its batching and a lean room's bookkeeping, #8253, the role
-// it was told, #28665), whose changes raise no revision: the apps see nothing new of it.
+// it was told and the count of role messages, #28665), whose changes raise no revision: the apps see nothing new of it.
 func roomShown(room *MeetingRoom) *MeetingRoom {
 	if room == nil {
 		return nil
 	}
 	r := *room
-	r.Batching, r.Lean, r.Told = 0, MeetingRoomLean{}, ""
+	r.Batching, r.Lean, r.Told, r.ToldN = 0, MeetingRoomLean{}, "", 0
 	return &r
 }
 

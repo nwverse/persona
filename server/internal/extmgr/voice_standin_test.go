@@ -37,6 +37,13 @@ func TestVoiceBuiltinStandsInForAnOlderOfficialPackage(t *testing.T) {
 	if code, info := call(t, h.routes(), "GET", "/api/v1/extensions/voice/info", h.cfg.Token, ""); code != 200 {
 		t.Fatalf("/info %d %v", code, info)
 	}
+	// What the meeting bot reads before it dials (Manager.VoiceFeatures): the stand-in has continuous meeting calls.
+	if features, err := h.VoiceFeatures(ctx); err != nil || !slices.Contains(features, "meeting_duplex") {
+		t.Fatalf("the stand-in's features %v %v", features, err)
+	}
+	if !h.extensions.get(voiceExtensionID).standIn.Load() {
+		t.Fatal("the running entry is not marked as the stand-in")
+	}
 	q := h.extensions.voiceStandIn(ctx, cur)
 	if q == nil || q.Record.Source != extension.SourceBuiltin || !q.Record.Granted.FullHub() || q.Manifest.Runtime.SpeaksRPC() ||
 		q.Record.StorageKey() != cur.Record.StorageKey() || !h.extensions.isVoice(q) {
@@ -80,5 +87,62 @@ func TestVoicePackageAtOrAboveTheRecordRunsItself(t *testing.T) {
 				t.Fatalf("the package's own program does not run: %s clean=%v", spec.Command, spec.CleanEnv)
 			}
 		})
+	}
+}
+
+// Which installed versions the built-in stands in for, against the record 1.0.2.
+func TestVoicePackageOlder(t *testing.T) {
+	for _, c := range []struct {
+		installed string
+		older     bool
+	}{
+		{"1.0.1", true}, {"0.9.9", true}, {"1.0.2", false}, {"1.0.3", false}, {"1.1.0", false}, {"2.0.0", false},
+		{"1.0.2-rc.1", true}, {"1.0.3-rc.1", false}, {"1.0.1-rc.1", true},
+		{"1.0.2+build.7", true}, {"1.0.3+build.7", true}, {"one", true}, {"", true}, {"v1.0.3", true},
+	} {
+		if got := voicePackageOlder("1.0.2", c.installed); got != c.older {
+			t.Errorf("record 1.0.2, installed %q: older %v, want %v", c.installed, got, c.older)
+		}
+	}
+	if voicePackageOlder("", "0.0.1") {
+		t.Error("no record: nothing is older")
+	}
+}
+
+// The built-in standing in for a package is given the quota gateway's upstream as the built-in is, so a change of the
+// gateway restarts it (the package's own program is not restarted: TestGatewayChangeDoesNotRestartInstalledVoice).
+func TestGatewayChangeRestartsTheStandIn(t *testing.T) {
+	needsVoiceModule(t)
+	ctx := context.Background()
+	h, phone := voiceMarketHub(t)
+	setUpBuiltinVoice(t, h, true)
+	addQuotaGateway(t, h, false) // no key yet: no upstream, so the upgrade is offered
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "0.0.1", false, false))
+	handoffVoice(t, h, phone, mid)
+	waitLong(t, "the built-in standing in", func() bool {
+		hp := h.extensions.get(voiceExtensionID)
+		return hp != nil && hp.proc != nil && hp.healthy(ctx)
+	})
+	hp := h.extensions.get(voiceExtensionID)
+	if !hp.standIn.Load() || !h.extensions.voiceStandingIn(voiceExtensionID) || h.extensions.voiceUpstreamsID() != voiceExtensionID {
+		t.Fatalf("stand-in %v, upstreams id %q", hp.standIn.Load(), h.extensions.voiceUpstreamsID())
+	}
+	if err := h.extensions.reg.SetSecret(ctx, "quota-relay", gatewaySecretKey, "gw-api-key-123456", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if h.extensions.voiceGatewaySpec(ctx) == nil {
+		t.Fatal("the gateway gives no upstream")
+	}
+	if now := h.extensions.get(voiceExtensionID); now == hp {
+		t.Fatal("the stand-in was not restarted for the gateway's upstream")
+	}
+	waitLong(t, "the stand-in again", func() bool {
+		hp := h.extensions.get(voiceExtensionID)
+		return hp != nil && hp.standIn.Load() && hp.proc != nil && hp.healthy(ctx)
+	})
+	cur := h.extensions.reg.SnapshotExact(voiceExtensionID)
+	spec, err := h.extensions.specOf(ctx, cur, &hubExtension{id: voiceExtensionID})
+	if err != nil || !slices.ContainsFunc(spec.Env, func(e string) bool { return strings.HasPrefix(e, "PERSONA_VOICE_GATEWAY_CONFIG=") }) {
+		t.Fatalf("the stand-in's spec lacks the gateway's upstream: %v", err)
 	}
 }

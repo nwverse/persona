@@ -36,6 +36,13 @@ const (
 
 var errVoiceFatalConfig = errors.New("voice session cannot start due to configuration or room state")
 
+// voiceFeaturer is the host's read of the voice extension's GET /info features, which starts no call (the extension
+// manager's host has it: extmgr's larkMeetingHost.VoiceFeatures). A host without it, or a read that fails, leaves the
+// call's ready frame alone to decide.
+type voiceFeaturer interface {
+	VoiceFeatures(ctx context.Context) ([]string, error)
+}
+
 // errVoiceOutdated: the voice extension answered the start without voiceFeatureMeetingDuplex, so it cannot talk in a
 // meeting; the call is ended before any meeting audio goes to it.
 var errVoiceOutdated = errors.New("the voice extension has no continuous meeting mode (meeting_duplex)")
@@ -102,7 +109,7 @@ func (sess *session) setAttendance(attendance string) {
 	if normalized == recordingwire.AttendanceListener {
 		// A listener makes no voice call, so nothing would ever find the extension updated: the reason is learned
 		// again from the next call once Persona takes part.
-		sess.clearSpeakUnavailable(recordingwire.SpeakVoiceOutdated)
+		sess.forgetSpeakUnavailable(recordingwire.SpeakVoiceOutdated)
 	}
 	sess.reconcileVoice()
 }
@@ -212,7 +219,10 @@ func (sess *session) runVoiceLoop(ctx context.Context) {
 		if !ok || ctx.Err() != nil {
 			return
 		}
-		err := sess.runVoiceAttempt(ctx, room)
+		err := sess.voiceFeaturesOutdated(ctx)
+		if err == nil {
+			err = sess.runVoiceAttempt(ctx, room)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -250,6 +260,23 @@ func (sess *session) runVoiceLoop(ctx context.Context) {
 			delay = voiceRetryMaxDelay
 		}
 	}
+}
+
+// voiceFeaturesOutdated reads the voice extension's features before a call is dialed (#28665): a voice call starts an
+// upstream session before its ready frame comes, so an extension whose /info has no meeting_duplex is not called at all
+// (errVoiceOutdated). nil when it has it, or when they cannot be read: the ready frame still has the last word.
+func (sess *session) voiceFeaturesOutdated(ctx context.Context) error {
+	vf, ok := sess.svc.host.(voiceFeaturer)
+	if !ok {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, meetingCallTimeout)
+	features, err := vf.VoiceFeatures(rctx)
+	cancel()
+	if err != nil || slices.Contains(features, voiceFeatureMeetingDuplex) {
+		return nil
+	}
+	return fmt.Errorf("%w: its /info lists features %v", errVoiceOutdated, features)
 }
 
 func (sess *session) waitForReadyRoom(ctx context.Context, poll time.Duration) (recordingwire.RoomView, bool) {

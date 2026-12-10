@@ -28,6 +28,7 @@ func TestMeetingBotOutdatedVoiceExtensionListensAndSaysWhy(t *testing.T) {
 	feishu := newFakeFeishuServer(t)
 	feishu.realtimeEndpoint = "wss://realtime.example.com/ws"
 
+	askEndpoint, endpointGot := make(chan struct{}, 1), make(chan string, 1)
 	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -41,9 +42,25 @@ func TestMeetingBotOutdatedVoiceExtensionListensAndSaysWhy(t *testing.T) {
 		readyRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFReady, Protocol: extwire.MeetingAudioProtocolV2,
 			UplinkSampleRate: 24000, UplinkFrameMs: 20})
 		_ = c.Write(ctx, websocket.MessageText, readyRaw)
+		go func() { // the audio extension asks for a fresh realtime endpoint when the test says
+			select {
+			case <-askEndpoint:
+				raw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFGetEndpoint, RequestID: "ep-outdated"})
+				_ = c.Write(ctx, websocket.MessageText, raw)
+			case <-ctx.Done():
+			}
+		}()
 		for {
-			if _, _, err := c.Read(ctx); err != nil {
+			_, raw, err := c.Read(ctx)
+			if err != nil {
 				return
+			}
+			var f extwire.MeetingAudioFrame
+			if json.Unmarshal(raw, &f) == nil && f.Type == extwire.MAFEndpoint {
+				select {
+				case endpointGot <- f.URL:
+				default:
+				}
 			}
 		}
 	}))
@@ -170,6 +187,21 @@ func TestMeetingBotOutdatedVoiceExtensionListensAndSaysWhy(t *testing.T) {
 		t.Fatalf("start = %+v, want a continuous meeting call", first)
 	}
 
+	// Feishu granting the realtime endpoint again (the audio extension's next get_endpoint) clears only its own reason
+	// (audio_ext.go): the voice extension is still outdated.
+	askEndpoint <- struct{}{}
+	select {
+	case url := <-endpointGot:
+		if url == "" {
+			t.Fatal("no endpoint granted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no endpoint answer")
+	}
+	if got := sess.speakUnavailable(); got != recordingwire.SpeakVoiceOutdated {
+		t.Fatalf("a granted endpoint cleared %q", got)
+	}
+
 	// The extension is upgraded during the meeting: the next call talks, and the reason clears.
 	upgraded.Store(true)
 	select {
@@ -185,6 +217,137 @@ func TestMeetingBotOutdatedVoiceExtensionListensAndSaysWhy(t *testing.T) {
 	if data, _, _ := sess.buildLiveCardData(t.Context(), larkmeetingwire.MeetingCardRecording); !data.CanSpeak || data.SpeakUnavailable != "" {
 		t.Fatalf("live card data after the upgrade = can_speak %v, reason %q", data.CanSpeak, data.SpeakUnavailable)
 	}
+	if !host.logged("the voice extension can talk in meetings again") {
+		t.Fatal("the ready frame's clearing was not logged")
+	}
+	cancel()
+	svc.Wait(t.Context())
+}
+
+// logged says whether any log line holds part.
+func (h *fakeHost) logged(part string) bool {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return slices.ContainsFunc(h.logs, func(l string) bool { return strings.Contains(l, part) })
+}
+
+// featuresHost is fakeHost with the extension manager's read of the voice extension's /info (voiceFeaturer).
+type featuresHost struct {
+	*fakeHost
+	features func() ([]string, error)
+}
+
+func (h featuresHost) VoiceFeatures(context.Context) ([]string, error) { return h.features() }
+
+// Before it dials, the bot reads the voice extension's /info (#28665): an extension without meeting_duplex is never
+// called (each call starts an upstream session), the bot says why all the same, and once /info lists it the call is
+// dialed and its ready frame has the last word.
+func TestMeetingBotReadsVoiceFeaturesBeforeDialing(t *testing.T) {
+	feishu := newFakeFeishuServer(t)
+	feishu.realtimeEndpoint = "wss://realtime.example.com/ws"
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		readyRaw, _ := json.Marshal(extwire.MeetingAudioFrame{Type: extwire.MAFReady, Protocol: extwire.MeetingAudioProtocolV2,
+			UplinkSampleRate: 24000, UplinkFrameMs: 20})
+		_ = c.Write(ctx, websocket.MessageText, readyRaw)
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(extSrv.Close)
+	voiceReady := make(chan struct{}, 4)
+	voiceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"ready","protocol":2,"features":["meeting","meeting_duplex"],"input_rate":16000,"output_rate":24000}`))
+		select {
+		case voiceReady <- struct{}{}:
+		default:
+		}
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(voiceSrv.Close)
+
+	capPort := newFakeCapturePort(true)
+	capPort.liveRooms[RecordingID(feishu.joinMeetingID)] = &recordingwire.RoomView{State: recordingwire.RoomReady, MachineID: "m1", SessionID: "room-sess-4"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var (
+		dials, reads atomic.Int32
+		hasDuplex    atomic.Bool
+	)
+	base := &fakeHost{
+		t: t, runCtx: ctx, client: feishu.client(), ownerOpenID: "ou_owner", botOpenID: "ou_bot_self", enabled: true, cap: capPort,
+		prefTr: recordingwire.TranscriptionHub, prefAtt: recordingwire.AttendanceParticipant,
+		dialAudio: func(dctx context.Context, _ string) (meetingAudioConn, error) {
+			c, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(extSrv.URL, "http"), nil)
+			if err != nil {
+				return nil, err
+			}
+			return &testWSMeetingAudioConn{conn: c}, nil
+		},
+		dialVoice: func(dctx context.Context) (meetingVoiceConn, error) {
+			dials.Add(1)
+			c, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(voiceSrv.URL, "http"), nil)
+			if err != nil {
+				return nil, err
+			}
+			return &testVoiceWSConn{conn: c}, nil
+		},
+	}
+	host := featuresHost{fakeHost: base, features: func() ([]string, error) {
+		reads.Add(1)
+		if hasDuplex.Load() {
+			return []string{"meeting", "meeting_duplex"}, nil
+		}
+		return []string{"target", "runs", "meeting", "hold"}, nil
+	}}
+	svc := NewService(host)
+	svc.SetIntervals(20*time.Millisecond, 50*time.Millisecond)
+	svc.SetAudioRetryDelay(20 * time.Millisecond)
+	svc.SetVoiceTimings(20*time.Millisecond, 20*time.Millisecond)
+	svc.SetVoiceOutdatedDelays(100 * time.Millisecond)
+	svc.Start(ctx)
+	svc.OnInvite(ctx, larkmeetingwire.Invite{EventID: "evt_features_1", MeetingNo: "777888111", CallID: "call_features_1",
+		Topic: "Features First", InviterOpenID: "ou_owner", InviterName: "Alex"})
+	<-capPort.lastFeedOpened
+	sess := svc.activeSessionForMeeting(feishu.joinMeetingID)
+	waitUntil(t, "voice_outdated from /info", func() bool { return sess.speakUnavailable() == recordingwire.SpeakVoiceOutdated })
+	waitUntil(t, "/info read again", func() bool { return reads.Load() >= 3 })
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("an extension whose /info lacks meeting_duplex was called %d times", n)
+	}
+	if !base.logged("its /info lists features") {
+		t.Fatal("the reason does not say where it was read")
+	}
+	hasDuplex.Store(true)
+	select {
+	case <-voiceReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not dialed once /info lists meeting_duplex")
+	}
+	waitUntil(t, "the reason cleared by the ready frame", func() bool { return sess.speakUnavailable() == "" })
 	cancel()
 	svc.Wait(t.Context())
 }
@@ -211,6 +374,9 @@ func TestSpeakUnavailableClearsOnlyItsOwnReason(t *testing.T) {
 	sess.setAttendance(recordingwire.AttendanceListener)
 	if got := sess.speakUnavailable(); got != "" {
 		t.Fatalf("listener kept %q", got)
+	}
+	if svc.host.(*fakeHost).logged("can talk in meetings again") {
+		t.Fatal("switching to Listener claimed the voice extension can talk again")
 	}
 	if !recordingwire.SpeakVoiceOutdated.Valid() || !recordingwire.SpeakRealtimeRefused.Valid() || recordingwire.SpeakUnavailable("other").Valid() {
 		t.Fatal("Valid")

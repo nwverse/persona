@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""A change to the voice module's code raises the official voice package version it records (#28665).
+"""The merge keeps the official voice package record true to the voice code (#28665).
 
 The official voice package (nwverse/persona-extensions, extensions/voice) is a port of server/internal/modules/voice
-pinned to a persona revision and published on its own cycle. server/internal/modules/voice/official_package.json
-records the package version that carries the module's code as it is, and a digest of that code
-(TestOfficialPackageRecordsThisCode fails until the digest is the code's). A hub runs its built-in voice in place of an
-installed official package older than that version (server/internal/extmgr/voice_standin.go), so a change to the
-code that kept the version would let a package ported before the change pass for one that has it. This refuses that:
-when the change touches the module's production code or its prompts (the files the digest covers), or the digest, the
-version must rise above the merge base's and the base's.
+pinned to a persona revision (its port.json `source`), published on its own cycle under exactly the version
+server/internal/modules/voice/official_package.json names at that revision. A hub runs its built-in voice in place of an
+installed official package older than the version its own record names (server/internal/extmgr/voice_standin.go), so
+the record must say which code each version is: its `digest` is the digest of the files the port takes from persona
+(covered() below, the same rule as official_package_test.go), and a change to those files raises its `version`.
+
+This reads the merge as merge-pr.sh would make it (git merge-tree --write-tree), not the change's head: a change
+branched before the record existed, or one that keeps a stale digest, is held to the record main has. It fails when
+
+- the merge's record digest is not the digest of the merge's covered files (TestOfficialPackageRecordsThisCode would
+  fail on main once it merges), unless main is already off and the change touches none of them;
+- the merge's covered files differ from the base's and its version is not above both the base's and the merge base's.
 
   python3 scripts/ci/voice_package_record.py --base <sha> [--head <sha>] [--root <repository>]
 
 Without --base, CI_BASE_SHA; with neither there is nothing to compare (a main run) and it passes. Exit codes: 0 pass,
-1 the version did not rise, 2 the check could not run.
+1 the record is wrong for the merge, 2 the check could not run (a merge with conflicts, an unreadable record).
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,27 +29,37 @@ import re
 import subprocess
 import sys
 
-RECORD = "server/internal/modules/voice/official_package.json"
-MODULE = "server/internal/modules/voice/"
-PROMPTS = ("server/internal/prompts/voice/", "server/internal/prompts/mcp/voice/")
+INTERNAL = "server/internal/"
+RECORD = INTERNAL + "modules/voice/official_package.json"
+MODULE = INTERNAL + "modules/voice/"
+PROMPT_DIRS = (INTERNAL + "prompts/voice/", INTERNAL + "prompts/mcp/voice/")
+PROMPT_FILES = (INTERNAL + "prompts/shared/mcp_language.md",)
+LOCALES = INTERNAL + "i18n/locales/"
+LISTED = (MODULE, *PROMPT_DIRS, *PROMPT_FILES, LOCALES)
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+DOC = 'docs/assistant/voice.md, "The official package and this module"'
 
 
 class CannotRun(Exception):
     pass
 
 
-def git(root, *args):
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        raise CannotRun(f"git {' '.join(args)}: {r.stderr.strip()}")
-    return r.stdout
+def git(root, *args, check=True):
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+    if check and r.returncode != 0:
+        raise CannotRun(f"git {' '.join(args)}: {r.stderr.decode(errors='replace').strip()}")
+    return r
 
 
 def covered(path):
-    """Whether path is one of the files the record's digest covers (official_package_test.go)."""
-    if path.startswith(PROMPTS):
+    """Whether path (from the repository root) is a file the port takes from persona: the module's production Go files
+    and module.json (not tests, voicetest, testdata or the record's own files), the voice prompts and tool descriptions,
+    the shared MCP language line, and the voice locale catalogs. The same rule as official_package_test.go."""
+    if path.startswith(PROMPT_DIRS) or path in PROMPT_FILES:
         return True
+    if path.startswith(LOCALES):
+        rest = path[len(LOCALES):].split("/")
+        return len(rest) == 2 and rest[1].startswith("voice-") and rest[1].endswith(".json")
     if not path.startswith(MODULE):
         return False
     name = path[len(MODULE):]
@@ -52,16 +68,36 @@ def covered(path):
     return name.endswith(".go") or name == "module.json"
 
 
+def digest(root, rev):
+    """The record's digest of the covered files at rev (a commit or a tree): sha256 over each one's path under
+    server/internal, a NUL, the hex sha256 of its bytes and a newline, in path order."""
+    out = git(root, "ls-tree", "-r", "-z", rev, "--", *LISTED).stdout
+    entries = []
+    for item in out.split(b"\0"):
+        if not item:
+            continue
+        meta, path = item.split(b"\t", 1)
+        path = path.decode()
+        if meta.split()[1] == b"blob" and covered(path):
+            entries.append((path[len(INTERNAL):], meta.split()[2].decode()))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel, blob in entries:
+        data = git(root, "cat-file", "blob", blob).stdout
+        h.update(f"{rel}\0{hashlib.sha256(data).hexdigest()}\n".encode())
+    return "sha256:" + h.hexdigest()
+
+
 def record_at(root, rev):
-    """The record at rev, or None where it is not."""
-    listed = git(root, "ls-tree", "--name-only", rev, "--", RECORD).strip()
-    if not listed:
+    """The record at rev (a commit or a tree), or None where it is not."""
+    r = git(root, "cat-file", "-p", f"{rev}:{RECORD}", check=False)
+    if r.returncode != 0:
         return None
     try:
-        rec = json.loads(git(root, "show", f"{rev}:{RECORD}"))
+        rec = json.loads(r.stdout)
     except json.JSONDecodeError as e:
         raise CannotRun(f"{RECORD} at {rev[:12]}: {e}")
-    version = rec.get("version", "")
+    version = rec.get("version") if isinstance(rec, dict) else None
     if not isinstance(version, str) or not VERSION.match(version):
         raise CannotRun(f"{RECORD} at {rev[:12]}: version {version!r} is not MAJOR.MINOR.PATCH")
     return rec
@@ -71,24 +107,36 @@ def key(version):
     return tuple(int(p) for p in version.split("."))
 
 
+def merged_tree(root, base, head):
+    """The tree merge-pr.sh's merge would have, without touching the work tree."""
+    r = git(root, "merge-tree", "--write-tree", base, head, check=False)
+    if r.returncode != 0:
+        raise CannotRun("the change does not merge with the base cleanly; merge the base into it first")
+    return r.stdout.decode().split("\n", 1)[0].strip()
+
+
 def check(root, base, head):
-    """The failures, one line each ([] when the change passes)."""
-    merge_base = git(root, "merge-base", base, head).strip()
-    changed = [p for p in git(root, "diff", "--no-renames", "--name-only", merge_base, head).splitlines() if covered(p)]
-    before, after, main = record_at(root, merge_base), record_at(root, head), record_at(root, base)
-    if after is None:
-        return [f"{RECORD} is gone: the hub reads the version that carries its voice code from it"] if before else []
-    if before is None:
-        return []  # the record is new
-    if not changed and after.get("digest") == before.get("digest"):
-        return []
-    floor = max((r["version"] for r in (before, main) if r), key=key)
-    if key(after["version"]) > key(floor):
-        return []
-    what = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "") if changed else "its digest"
-    return [f"{RECORD}: the change touches the voice module's code ({what}) but keeps version {after['version']}: raise it "
-            f"above {floor}. The official voice package at {floor} or below does not carry this code, and hubs run their "
-            f"built-in voice in place of an older package (docs/assistant/voice.md, \"The official package and this module\")"]
+    """The failures, one line each ([] when the merge passes)."""
+    merge_base = git(root, "merge-base", base, head).stdout.decode().strip()
+    tree = merged_tree(root, base, head)
+    rec, rec_base, rec_mb = record_at(root, tree), record_at(root, base), record_at(root, merge_base)
+    if rec is None:
+        return [f"{RECORD} is gone: the hub reads the version that carries its voice code from it ({DOC})"] if rec_base else []
+    now, before = digest(root, tree), digest(root, base)
+    failures = []
+    if rec.get("digest") != now:
+        base_off = rec_base is not None and rec_base.get("digest") != before
+        if not (base_off and now == before):  # main already off and the change touches none of it: main's own fix
+            failures.append(f"{RECORD}: \"digest\" is not the merged voice code's: set it to {now!r} ({DOC})")
+    if now != before:
+        floors = [r["version"] for r in (rec_base, rec_mb) if r]
+        floor = max(floors, key=key) if floors else None
+        if floor and key(rec["version"]) <= key(floor):
+            failures.append(f"{RECORD}: the change alters the code the official voice package ports but keeps version "
+                            f"{rec['version']}: raise it above {floor}. A package is published under exactly the version "
+                            f"the record names at its port's source revision, so this code needs a version of its own "
+                            f"({DOC})")
+    return failures
 
 
 def main(argv=None):
