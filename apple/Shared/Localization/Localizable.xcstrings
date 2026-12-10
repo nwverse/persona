@@ -103008,19 +103008,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Get a new code from setting up the Persona server, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
+            "value": "Get a new code from setting up the Persona server, or on a connected device under Devices › Connect a new device in Settings (under Devices & Persona Server › Devices & Pairing on Apple, or directly in Settings on the web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーのセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）から新しいコードを出してください。"
+            "value": "Persona サーバーのセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）から新しいコードを出してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 Persona 服务器装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）再生成一个码。"
+            "value": "在 Persona 服务器装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」）再生成一个码。"
           }
         }
       }
@@ -204984,19 +204984,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scan the QR code shown when the Persona server was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
+            "value": "Scan the QR code shown when the Persona server was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Devices & Persona Server › Devices & Pairing on Apple, or directly in Settings on the web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーのセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）のコードを読み取ってください。"
+            "value": "Persona サーバーのセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）のコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "扫 Persona 服务器装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）。"
+            "value": "扫 Persona 服务器装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」）。"
           }
         }
       }
@@ -212767,19 +212767,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setting up the Persona server shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device."
+            "value": "Setting up the Persona server shows a QR code; or, on a device that's already connected, open Devices in Settings (under Devices & Persona Server › Devices & Pairing on Apple, or directly in Settings on the web) and choose Connect a new device."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーをセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
+            "value": "Persona サーバーをセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「デバイス」、Android では「デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "装好 Persona 服务器时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」），选择「连接新设备」。"
+            "value": "装好 Persona 服务器时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设备」，Android 在「设备」），选择「连接新设备」。"
           }
         }
       }
@@ -239849,19 +239849,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Persona server no longer accepts this device's credentials. They may have been revoked in Devices settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web), or the last pairing didn't finish. Generate a new pairing code on the computer running the Persona server and scan it again to fix it."
+            "value": "The Persona server no longer accepts this device's credentials. They may have been revoked in Devices settings (under Devices & Persona Server › Devices & Pairing on Apple, or directly in Settings on the web), or the last pairing didn't finish. Generate a new pairing code on the computer running the Persona server and scan it again to fix it."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーはこのデバイスの認証情報を受け付けなくなりました。デバイス設定（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）で取り消されたか、前回のペアリングが完了していない可能性があります。Persona サーバーを動かしているコンピューターで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
+            "value": "Persona サーバーはこのデバイスの認証情報を受け付けなくなりました。デバイス設定（Apple デバイスでは「設定 › デバイスと Persona サーバー › デバイスとペアリング › デバイス」、Web では「設定 › デバイス」、Android では「設定 › デバイス」）で取り消されたか、前回のペアリングが完了していない可能性があります。Persona サーバーを動かしているコンピューターで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona 服务器不再认这台设备的凭据：它可能在设备设置里被撤销了（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」），或者上次配对没有完成。在运行 Persona 服务器的电脑上生成新的配对码，重新扫码就能恢复。"
+            "value": "Persona 服务器不再认这台设备的凭据：它可能在设备设置里被撤销了（Apple 设备在「设置 › 设备与 Persona 服务器 › 设备与配对 › 设备」，网页端在「设置 › 设备」，Android 在「设置 › 设备」），或者上次配对没有完成。在运行 Persona 服务器的电脑上生成新的配对码，重新扫码就能恢复。"
           }
         }
       }
@@ -257609,19 +257609,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This version of the app can't show this step. Update the app and tap Start Over, or scan the code on the Persona server's web page in Settings › Connectors › %1$@."
+            "value": "This version of the app can't show this step. Update the app and tap Start Over, or scan the code on the Persona server's web page in Settings › Integrations › %1$@."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このバージョンのアプリではこのステップを表示できません。アプリをアップデートして「最初からやり直す」をタップするか、Persona サーバーのWeb版の設定 › コネクタ › %1$@でコードを読み取ってください。"
+            "value": "このバージョンのアプリではこのステップを表示できません。アプリをアップデートして「最初からやり直す」をタップするか、Persona サーバーのWeb版の「設定 › 連携 › %1$@」でコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这一步这个版本的 App 显示不了。更新 App 后点「重新开始」再试，或在 Persona 服务器的网页版 设置 › 连接器 › %1$@ 里扫码。"
+            "value": "这一步这个版本的 App 显示不了。更新 App 后点「重新开始」再试，或在 Persona 服务器网页版的「设置 › 集成 › %1$@」里扫码。"
           }
         }
       }
