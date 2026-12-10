@@ -1750,7 +1750,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			assistantwire.UserSpokeParams{
 				SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID},
 				At:         time.Now().UTC(),
-				ByPerson:   new(true),
+				Sender:     assistantwire.UserSpokeSenderPerson,
 			})
 	}
 	if poolReservation != "" {

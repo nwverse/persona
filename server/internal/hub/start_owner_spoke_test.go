@@ -55,7 +55,7 @@ func firstSpoke(t *testing.T, h *Hub, spoke chan assistantwire.UserSpokeParams) 
 	t.Helper()
 	h.asst().userSpoke(context.Background(), assistantwire.UserSpokeParams{
 		SessionRef: assistantwire.SessionRef{MachineID: "box", SessionID: "marker"},
-		ByPerson:   new(false),
+		Sender:     assistantwire.UserSpokeSenderOther,
 	})
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -114,8 +114,8 @@ func TestStartWithFirstMessageTellsManagerTheOwnerSpoke(t *testing.T) {
 			if got.MachineID != "box" || got.SessionID != "s-new" || got.At.IsZero() {
 				t.Fatalf("owner start: %+v, want box/s-new with a time", got)
 			}
-			if got.ByPerson == nil || !*got.ByPerson {
-				t.Fatalf("owner start: want explicit by_person=true, got %+v", got)
+			if got.Sender != assistantwire.UserSpokeSenderPerson {
+				t.Fatalf("owner start: want explicit sender %q, got %+v", assistantwire.UserSpokeSenderPerson, got)
 			}
 			// The words stay with the start itself; the event only says the owner wrote to the session.
 			if got.Text != "" || got.Source != "" || got.ClientMsgID != "" {

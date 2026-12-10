@@ -38,7 +38,7 @@ func TestAgentsHighlightsOwnerInput(t *testing.T) {
 		t.Fatalf("Focused before input = %v, want empty", got)
 	}
 
-	// Older hubs omit by_person. The two sends below exercise explicit true and false through sendMessage.
+	// Older hubs omit sender. The two sends below exercise explicit person and other values through sendMessage.
 	h.asst().userSpoke(t.Context(), assistantwire.UserSpokeParams{
 		SessionRef: assistantwire.SessionRef{MachineID: "server", SessionID: "legacy"},
 		At:         updated,

@@ -24,16 +24,16 @@ func TestAgentSendTellsManagerTheOwnerSpoke(t *testing.T) {
 		text     string
 		source   string
 		terminal bool
-		byPerson bool
+		sender   assistantwire.UserSpokeSender
 	}{
-		{"owner app", &principal{ID: "device-1", Role: roleFull}, "B", assistantwire.OwnerInputApp, false, true},
+		{"owner app", &principal{ID: "device-1", Role: roleFull}, "B", assistantwire.OwnerInputApp, false, assistantwire.UserSpokeSenderPerson},
 		// Any full device opens the Agent-message route, so its send names the route, never the owner (#22055).
-		{"agent-message route", &principal{ID: "device-2", Role: roleFull}, "B", assistantwire.InputAgentMessage, true, false},
-		{"hub token", &principal{Role: roleFull}, "", "", false, false},
-		{"extension", &principal{ID: "extension-1", Role: roleExtension, Extension: "helper", Scopes: []string{extwire.ScopeAgentsControl}}, "", "", false, false},
-		{"scoped token", &principal{ID: "scoped-1", Role: roleScoped, Scopes: []string{extwire.ScopeAgentsControl}}, "", "", false, false},
-		{"link", &principal{ID: "link-1", Role: roleLink, Machine: "box"}, "", "", false, false},
-		{"no credential", nil, "", "", false, false},
+		{"agent-message route", &principal{ID: "device-2", Role: roleFull}, "B", assistantwire.InputAgentMessage, true, assistantwire.UserSpokeSenderOther},
+		{"hub token", &principal{Role: roleFull}, "", "", false, assistantwire.UserSpokeSenderOther},
+		{"extension", &principal{ID: "extension-1", Role: roleExtension, Extension: "helper", Scopes: []string{extwire.ScopeAgentsControl}}, "", "", false, assistantwire.UserSpokeSenderOther},
+		{"scoped token", &principal{ID: "scoped-1", Role: roleScoped, Scopes: []string{extwire.ScopeAgentsControl}}, "", "", false, assistantwire.UserSpokeSenderOther},
+		{"link", &principal{ID: "link-1", Role: roleLink, Machine: "box"}, "", "", false, assistantwire.UserSpokeSenderOther},
+		{"no credential", nil, "", "", false, assistantwire.UserSpokeSenderOther},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
@@ -109,8 +109,8 @@ func TestAgentSendTellsManagerTheOwnerSpoke(t *testing.T) {
 				if got.Source != tc.source || got.At.IsZero() {
 					t.Fatalf("owner provenance for %s: %+v, want source %q", tc.name, got, tc.source)
 				}
-				if got.ByPerson == nil || *got.ByPerson != tc.byPerson {
-					t.Fatalf("%s: want explicit by_person=%t, got %+v", tc.name, tc.byPerson, got)
+				if got.Sender != tc.sender {
+					t.Fatalf("%s: want explicit sender %q, got %+v", tc.name, tc.sender, got)
 				}
 				// The spoke names the send with its text (#13041), as the send's session.assistant_sent does.
 				want := ""

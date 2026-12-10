@@ -10,16 +10,21 @@ func TestUserSpokePersonInputCompatibility(t *testing.T) {
 		name           string
 		raw            string
 		wireValue      string
+		wantValid      bool
 		wantEngagement bool
 	}{
-		{"older hub", `{"session_id":"s1"}`, "", true},
-		{"person", `{"session_id":"s1","by_person":true}`, "true", true},
-		{"other sender", `{"session_id":"s1","by_person":false}`, "false", false},
+		{"older hub", `{"session_id":"s1"}`, "", false, true},
+		{"person", `{"session_id":"s1","sender":"person"}`, `"person"`, true, true},
+		{"other sender", `{"session_id":"s1","sender":"other"}`, `"other"`, true, false},
+		{"unknown sender", `{"session_id":"s1","sender":"future"}`, `"future"`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var p UserSpokeParams
 			if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
 				t.Fatal(err)
+			}
+			if got := p.Sender.Valid(); got != tc.wantValid {
+				t.Fatalf("Sender.Valid() = %t, want %t", got, tc.wantValid)
 			}
 			if got := p.CountsAsPersonInput(); got != tc.wantEngagement {
 				t.Fatalf("CountsAsPersonInput() = %t, want %t", got, tc.wantEngagement)
@@ -32,8 +37,8 @@ func TestUserSpokePersonInputCompatibility(t *testing.T) {
 			if err := json.Unmarshal(raw, &fields); err != nil {
 				t.Fatal(err)
 			}
-			if got := string(fields["by_person"]); got != tc.wireValue {
-				t.Fatalf("by_person = %q, want %q in %s", got, tc.wireValue, raw)
+			if got := string(fields["sender"]); got != tc.wireValue {
+				t.Fatalf("sender = %q, want %q in %s", got, tc.wireValue, raw)
 			}
 		})
 	}

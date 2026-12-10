@@ -420,7 +420,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		spoke := assistantwire.UserSpokeParams{
 			SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid},
 			At:         time.Now().UTC(),
-			ByPerson:   new(person && !terminal),
+			Sender:     assistantwire.UserSpokeSenderOther,
+		}
+		if person && !terminal {
+			spoke.Sender = assistantwire.UserSpokeSenderPerson
 		}
 		// A person's own app supplies the text for every conversation, including a supervisor / direction
 		// conversation: its needs_user decision cards are answered there too, and this event reaches the manager
