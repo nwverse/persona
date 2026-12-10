@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
@@ -67,7 +68,11 @@ func (c *Component) usageRows(ctx context.Context, window assistantwire.Capabili
 func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, rows map[capabilityKey]dailyRow, catalog Catalog,
 	p pins, declared func(string) toolfold.Sensitivity, now time.Time) assistantwire.CapabilityUsage {
 	sizes := foldadapt.Sizes(catalog.tools)
-	states := catalog.states(scene, p, declared, now)
+	states, visibility := catalog.loadingStates(scene, p, declared, now)
+	descriptions := make(map[string]string, len(catalog.tools))
+	for _, tool := range catalog.tools {
+		descriptions[tool.Name] = tool.Description
+	}
 	keys := make(map[capabilityKey]bool)
 	var total dailyRow
 	for key, row := range rows {
@@ -104,6 +109,11 @@ func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, r
 		case assistantwire.CapabilityTool:
 			item.SchemaBytes = sizes[key.name]
 			item.Source = catalog.source(key.name, item.SchemaBytes > 0)
+			item.Description = toolfold.CompactDescription(descriptions[key.name])
+			if visibility.Mode != assistantwire.ToolVisibilityFailClosed {
+				disabled := !visibility.Allows(compat.MCPToolIdentity(key.name))
+				item.VisibilityDisabled = &disabled
+			}
 			item.EffectiveState = cmp.Or(states[key.name], assistantwire.CapabilityStateExcluded)
 			item.SensitiveLocked = toolfold.SensitivityOf(key.name, declared) == toolfold.SensitivityHigh
 			if catalog.folding && !catalog.loadAll {
@@ -113,6 +123,8 @@ func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, r
 			item.Source = "external_mcp"
 		case assistantwire.CapabilitySkill:
 			item.Source = "skill"
+		case assistantwire.CapabilityCLITool:
+			item.Source = "cli"
 		}
 		reply.Items = append(reply.Items, item)
 	}

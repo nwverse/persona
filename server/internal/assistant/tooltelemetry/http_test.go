@@ -20,13 +20,17 @@ import (
 
 func capabilityHTTP(c *Component, changed func(context.Context)) *http.ServeMux {
 	tools := []proto.Tool{
-		{Name: "ask_user", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "ask_user", Description: "Ask a question.\nWait for the answer.", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "inbox_move", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "secret_run", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "example_high", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "example_large", Description: strings.Repeat("a", 48<<10), InputSchema: json.RawMessage(`{"type":"object"}`)},
 	}
-	catalog := NewCatalog(tools, tools[:3], &assistantwire.ToolVisibilityPolicies{}, true, false, "exclude", tools[3:])
+	visibility := &assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{
+		assistantwire.ToolRoleOrdinary: {Denylist: []string{"ask_user"}},
+		assistantwire.ToolRoleLeader:   {Allowlist: []string{"inbox_move"}},
+	}}
+	catalog := NewCatalog(tools, tools[:3], visibility, true, false, "exclude", tools[3:])
 	mux := http.NewServeMux()
 	register := func(pattern string, handle http.HandlerFunc) { mux.HandleFunc(pattern, handle) }
 	c.Routes(register, func(context.Context) Catalog { return catalog }, func() func(string) toolfold.Sensitivity {
@@ -63,6 +67,7 @@ func TestCapabilityPinningUpdatesAreAtomicAndSceneScoped(t *testing.T) {
 	}
 	for _, invalid := range []string{
 		`{"kind":"other","name":"ask_user","mode":"folded"}`,
+		`{"kind":"cli_tool","name":"Bash","mode":"pinned"}`,
 		`{"kind":"tool","name":"ask_user","mode":"folded","scene":"agent"}`,
 		`{"kind":"tool","name":"ask_user","mode":"always"}`,
 		`{"reset_all":true,"updates":[]}`,
@@ -125,6 +130,7 @@ func TestCapabilityUsageWindowsScenesAndRecommendations(t *testing.T) {
 	record("example_high", toolfold.SceneMain, true, false, time.Millisecond, now)
 	c.Record(assistantwire.CapabilityMCPServer, "example", toolfold.SceneSpace, false, false, 0, now)
 	c.Record(assistantwire.CapabilitySkill, "example", toolfold.SceneSpace, false, false, 0, now)
+	c.Record(assistantwire.CapabilityCLITool, "Bash", toolfold.SceneSpace, false, false, 4*time.Millisecond, now)
 	c.flush(true)
 	other := New("other", func() Database { return store }, t.Errorf)
 	other.Record(assistantwire.CapabilityTool, "ask_user", toolfold.SceneMain, false, false, 0, now)
@@ -159,20 +165,35 @@ func TestCapabilityUsageWindowsScenesAndRecommendations(t *testing.T) {
 		t.Fatalf("frequently folded tool = %+v", move)
 	}
 	unused := item(seven, assistantwire.CapabilityTool, "ask_user")
-	if unused.CallsTotal != 0 || unused.EffectiveState != assistantwire.CapabilityStateEager || unused.Recommendation != assistantwire.CapabilityRecommendFold {
+	if unused.CallsTotal != 0 || unused.EffectiveState != assistantwire.CapabilityStateEager || unused.Recommendation != assistantwire.CapabilityRecommendFold ||
+		unused.Description != "Ask a question. Wait for the answer." || unused.VisibilityDisabled == nil || *unused.VisibilityDisabled {
 		t.Fatalf("unused eager tool = %+v", unused)
+	}
+	if large := item(seven, assistantwire.CapabilityTool, "example_large"); !strings.HasSuffix(large.Description, "...") || len(large.Description) > 160 {
+		t.Fatalf("long description was not compacted: %d bytes", len(large.Description))
 	}
 	locked := item(seven, assistantwire.CapabilityTool, "example_high")
 	if !locked.SensitiveLocked || locked.EffectiveState != assistantwire.CapabilityStateFolded || locked.Recommendation != assistantwire.CapabilityRecommendNone || locked.Source != "extension" {
 		t.Fatalf("manifest-sensitive tool = %+v", locked)
 	}
 	ordinary := get("?scene=ordinary")
-	if ordinary.Totals.CallsTotal != 0 || item(ordinary, assistantwire.CapabilityTool, "example_high").EffectiveState != assistantwire.CapabilityStateExcluded {
-		t.Fatalf("ordinary scene includes another scene's calls or sensitive availability: %+v", ordinary)
+	locked = item(ordinary, assistantwire.CapabilityTool, "example_high")
+	if ordinary.Totals.CallsTotal != 0 || locked.EffectiveState != assistantwire.CapabilityStateExcluded ||
+		locked.VisibilityDisabled == nil || *locked.VisibilityDisabled {
+		t.Fatalf("ordinary scene conflated S2 exclusion with a visibility restriction: %+v", locked)
+	}
+	for _, scene := range []string{"ordinary", "space", "leader"} {
+		row := item(get("?scene="+scene), assistantwire.CapabilityTool, "ask_user")
+		if row.EffectiveState != assistantwire.CapabilityStateExcluded || row.VisibilityDisabled == nil || !*row.VisibilityDisabled || row.Description != unused.Description {
+			t.Fatalf("%s visibility restriction = %+v", scene, row)
+		}
 	}
 	all := get("?window=30d")
-	if all.Totals.CallsTotal != 10 || all.Scene != "all" || all.LoadingScene != "main" || all.EagerContextBytes != seven.EagerContextBytes {
+	if all.Totals.CallsTotal != 11 || all.Scene != "all" || all.LoadingScene != "main" || all.EagerContextBytes != seven.EagerContextBytes {
 		t.Fatalf("30-day all-scenes summary = %+v", all)
+	}
+	if cli := item(all, assistantwire.CapabilityCLITool, "Bash"); cli.Source != "cli" || cli.CallsTotal != 1 || cli.CallsDirect != 1 || cli.AvgDurationMS != 4 || cli.VisibilityDisabled != nil {
+		t.Fatalf("native CLI tool usage = %+v", cli)
 	}
 	for _, kind := range []assistantwire.CapabilityKind{assistantwire.CapabilityMCPServer, assistantwire.CapabilitySkill} {
 		if got := item(all, kind, "example"); got.CallsTotal != 1 || got.EffectiveState != assistantwire.CapabilityStateExcluded {

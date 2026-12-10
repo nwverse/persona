@@ -51,7 +51,7 @@ func normalizePin(p assistantwire.CapabilityPin) (assistantwire.CapabilityPin, e
 	if p.Kind == assistantwire.CapabilityTool {
 		p.Name = compat.MCPToolIdentity(p.Name)
 	}
-	if !p.Kind.Valid() || !validName(p.Name) || (p.Scene != "*" && !entryScene(scene)) {
+	if !p.Kind.Valid() || p.Kind == assistantwire.CapabilityCLITool || !validName(p.Name) || (p.Scene != "*" && !entryScene(scene)) {
 		return p, i18n.Err("assistant-capabilities.invalid_pin")
 	}
 	switch p.Mode {

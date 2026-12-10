@@ -21,12 +21,13 @@ const (
 	CapabilityTool      CapabilityKind = "tool"
 	CapabilityMCPServer CapabilityKind = "mcp_server"
 	CapabilitySkill     CapabilityKind = "skill"
+	CapabilityCLITool   CapabilityKind = "cli_tool"
 )
 
 // Valid reports whether k is a supported capability kind.
 func (k CapabilityKind) Valid() bool {
 	switch k {
-	case CapabilityTool, CapabilityMCPServer, CapabilitySkill:
+	case CapabilityTool, CapabilityMCPServer, CapabilitySkill, CapabilityCLITool:
 		return true
 	default:
 		return false
@@ -97,6 +98,11 @@ type CapabilityUsageEntry struct {
 	PinOverride     CapabilityPinMode        `json:"pin_override"`
 	SensitiveLocked bool                     `json:"sensitive_locked"`
 	Recommendation  CapabilityRecommendation `json:"recommendation"`
+
+	// Description comes from the current Persona tool definition, shortened for the report.
+	Description string `json:"description,omitempty"`
+	// VisibilityDisabled is the owner's role visibility decision for the loading scene, when known.
+	VisibilityDisabled *bool `json:"visibility_disabled,omitempty"`
 }
 
 // CapabilityUsage covers inclusive UTC calendar days. For scene=all, LoadingScene identifies the baseline used

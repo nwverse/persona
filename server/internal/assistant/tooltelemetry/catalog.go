@@ -37,10 +37,9 @@ func (c Catalog) hasTool(name string) bool {
 	return slices.ContainsFunc(c.tools, func(tool proto.Tool) bool { return tool.Name == name })
 }
 
-func (c Catalog) states(scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) map[string]assistantwire.CapabilityLoadingState {
-	states := make(map[string]assistantwire.CapabilityLoadingState)
+func (c Catalog) loadingStates(scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (map[string]assistantwire.CapabilityLoadingState, assistantwire.ToolVisibilityDecision) {
 	if c.visibility == nil {
-		return states
+		return nil, assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityFailClosed}
 	}
 	tools := c.tools
 	role := assistantwire.ToolVisibilityRole(scene.Name())
@@ -57,6 +56,7 @@ func (c Catalog) states(scene toolfold.Scene, p pins, declared func(string) tool
 		toolfold.WithFolding(c.folding), toolfold.WithLoadAll(c.loadAll), toolfold.WithDeferring(!c.loadAll),
 		toolfold.WithLeader(scene == toolfold.SceneLeader), toolfold.WithTaskKernel(true),
 		toolfold.WithSizes(foldadapt.Sizes(tools)), toolfold.WithSensitivity(declared), p.option(scene)))
+	states := make(map[string]assistantwire.CapabilityLoadingState, len(tools))
 	for i, tool := range tools {
 		state := assistantwire.CapabilityStateEager
 		if plan.DeferAt(i) {
@@ -64,5 +64,5 @@ func (c Catalog) states(scene toolfold.Scene, p pins, declared func(string) tool
 		}
 		states[tool.Name] = state
 	}
-	return states
+	return states, decision
 }

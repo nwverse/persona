@@ -24,8 +24,9 @@ func TestCapabilityRoutesRelayPersistAndRefreshDiscovery(t *testing.T) {
 	const session = "capabilities-main"
 	requireNoError(t, store.PutSetting(t.Context(), "assistant", assistant.Settings{MachineID: "server", Main: session}))
 	const extName = "example_extension_tool"
+	const extDescription = "Find a matching record."
 	fakeExtOf(h).on(fakeConnectorTools, func(json.RawMessage) (any, error) {
-		return map[string]any{"tools": []proto.Tool{{Name: extName, InputSchema: json.RawMessage(`{"type":"object"}`)}}}, nil
+		return map[string]any{"tools": []proto.Tool{{Name: extName, Description: extDescription, InputSchema: json.RawMessage(`{"type":"object"}`)}}}, nil
 	})
 	fakeExtOf(h).on(fakeConnectorTool, func(raw json.RawMessage) (any, error) {
 		var in struct{ Name string }
@@ -75,6 +76,10 @@ func TestCapabilityRoutesRelayPersistAndRefreshDiscovery(t *testing.T) {
 	// The prior Manager's Run drains and flushes as it stops. The new process serves the committed rows and choices.
 	restartAssistant(t, h)
 	mux := h.routes()
+	visibility := `{"tool_visibility":{"roles":{"main":{"denylist":["` + extName + `"]}}}}`
+	if status, body := call(t, mux, http.MethodPut, assistantwire.ToolVisibilityRoute, h.cfg.Token, visibility); status != http.StatusOK {
+		t.Fatalf("manager visibility PUT returned %d %v", status, body)
+	}
 	status, body := call(t, mux, http.MethodGet, assistantwire.CapabilityUsagePath+"?window=7d&scene=main&manager="+assistantwire.AssistantID, h.cfg.Token, "")
 	if status != http.StatusOK {
 		t.Fatalf("manager usage returned %d %v", status, body)
@@ -86,9 +91,10 @@ func TestCapabilityRoutesRelayPersistAndRefreshDiscovery(t *testing.T) {
 		t.Fatalf("Manager execution totals after restart = %+v", usage.Totals)
 	}
 	if !slices.ContainsFunc(usage.Items, func(row assistantwire.CapabilityUsageEntry) bool {
-		return row.Name == extName && row.Source == "extension" && row.CallsFolded == 1 && row.CallsError == 1
+		return row.Name == extName && row.Source == "extension" && row.CallsFolded == 1 && row.CallsError == 1 &&
+			row.Description == extDescription && row.VisibilityDisabled != nil && *row.VisibilityDisabled && row.EffectiveState == assistantwire.CapabilityStateExcluded
 	}) {
-		t.Fatal("usage omitted the folded extension error")
+		t.Fatal("usage omitted the extension error, description, or updated visibility decision")
 	}
 	status, body = call(t, mux, http.MethodGet, path, h.cfg.Token, "")
 	raw, _ = json.Marshal(body)

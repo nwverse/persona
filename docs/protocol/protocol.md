@@ -3365,8 +3365,8 @@ by `X-Persona-Manager` or `manager`. Older Hubs and Managers answer 404 for rout
 | GET | `/api/v1/assistant/capabilities/pinning` | Returns `overrides` with the saved choices in this Manager. |
 | PUT | `/api/v1/assistant/capabilities/pinning` | Accepts `{kind,name,scene?,mode}`, `{updates:[...]}`, or `{reset_all:true}`. Commits the complete change and returns `overrides`. |
 
-`kind` is `tool`, `mcp_server`, or `skill`. An omitted `scene` saves `*`, which applies in all four Assistant entry
-scenes. An explicit scene choice takes precedence. `default` removes the choice at that scope, so a scene inherits
+Pinning accepts `kind` values `tool`, `mcp_server`, and `skill`. An omitted `scene` saves `*`, which applies in all four
+Assistant entry scenes. An explicit scene choice takes precedence. `default` removes the choice at that scope, so a scene inherits
 any `*` choice. `pinned` keeps a permitted tool loaded, and `folded` loads it on demand. The global folding and load-all
 switches still govern tool lists. A high-sensitivity built-in or manifest tool returns `422 sensitive_tool_locked`
 when pinned. All writes leave the existing visibility rules in force and refresh running MCP discovery after commit.
@@ -3374,6 +3374,7 @@ External MCP server and skill choices are stored here for their respective loadi
 
 Counters include admitted Persona MCP tool executions by name, with `direct` and `folded` attribution and the
 execution result and elapsed duration. A replayed receipt adds no call. The fold marker passes through updated nodes.
+The usage contract also recognizes `cli_tool` for native CLI tool telemetry from future observers.
 Rows contain daily rollups only and are written in batches every 30 seconds and on orderly shutdown. A failed batch
 is logged and discarded. Usage reads include committed batches. By design, `all` counts every recorded scene, while
 `loading_scene` reports which scene supplies the loading states and byte budget (`main` for `all`). Loading reports
@@ -3381,6 +3382,10 @@ use the Manager's current base tool catalog and scene policy. Individual convers
 restrictions, available tools, or routine behavior. `schema_bytes` measures the compact tool definition including its
 name, description, and input schema, in the same units as the scene budget. A tool can be `eager`, `folded`, or
 `excluded`. Rows with no execution have no `last_used_at`. Rates are fractions of total calls, with zero for an empty row.
+Persona tool rows carry a compact `description` when their current definition supplies one. `visibility_disabled`
+reports whether the owner visibility policy for `loading_scene` denies the tool or leaves it out of an allowlist.
+Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this field. An unreadable
+policy leaves the field absent.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available

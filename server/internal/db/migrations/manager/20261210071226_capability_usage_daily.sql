@@ -1,7 +1,7 @@
 CREATE TABLE capability_usage_daily (
     manager_id        text        NOT NULL,
     day               date        NOT NULL,
-    kind              text        NOT NULL CHECK (kind IN ('tool', 'mcp_server', 'skill')),
+    kind              text        NOT NULL CHECK (kind IN ('tool', 'mcp_server', 'skill', 'cli_tool')),
     name              text        NOT NULL,
     scene             text        NOT NULL,
     calls_total       bigint      NOT NULL,
