@@ -35,6 +35,8 @@ const (
 	maxBranchPreviewRunes   = 160
 )
 
+// RewindInnerKey marks the context of a rewind that Rewind already handles, so the root's device-call path sends it on
+// to the node instead of routing it back here.
 type RewindInnerKey struct{}
 type branchSnapshotReadKey struct{}
 
