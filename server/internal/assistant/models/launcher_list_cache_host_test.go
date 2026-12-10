@@ -193,7 +193,7 @@ func TestLauncherListCacheSingleflightDeduplicatesConcurrentRequests(t *testing.
 	const callers = 10
 	var entered atomic.Int32
 	allEntered := make(chan struct{})
-	s.ModelsConfigState().LauncherLists.OnFlightEnter(func(launcherlist.Key) {
+	s.models.LauncherLists.OnFlightEnter(func(launcherlist.Key) {
 		if entered.Add(1) == callers {
 			close(allEntered)
 		}
@@ -257,7 +257,7 @@ func TestLauncherListCacheSingleflightCancelIsolation(t *testing.T) {
 
 		var entered atomic.Int32
 		bothEntered := make(chan struct{})
-		s.ModelsConfigState().LauncherLists.OnFlightEnter(func(launcherlist.Key) {
+		s.models.LauncherLists.OnFlightEnter(func(launcherlist.Key) {
 			if entered.Add(1) == 2 {
 				close(bothEntered)
 			}

@@ -351,9 +351,9 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	}()
 	<-entered
 	waitForT5(t, "the in-flight probe", func() bool {
-		s.HealthState().Mu.Lock()
-		n := len(s.HealthState().Recheck)
-		s.HealthState().Mu.Unlock()
+		s.health.Mu.Lock()
+		n := len(s.health.Recheck)
+		s.health.Mu.Unlock()
 		return n == 1
 	})
 	wg.Add(1)
@@ -365,10 +365,10 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	// Both callers must be parked in recheckLauncherNow before the probe is allowed to finish, or the second one
 	// could arrive after the cleanup and take the throttle branch instead of joining the probe.
 	waitForT5(t, "the second caller to join the probe", func() bool {
-		s.HealthState().Mu.Lock()
-		rc := s.HealthState().Recheck[HealthKey("l4", "work")]
+		s.health.Mu.Lock()
+		rc := s.health.Recheck[HealthKey("l4", "work")]
 		joined := rc != nil && rc.Waiters >= 1
-		s.HealthState().Mu.Unlock()
+		s.health.Mu.Unlock()
 		return joined
 	})
 	close(release)
@@ -379,9 +379,9 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 			t.Fatalf("caller %d got %+v", i, a)
 		}
 	}
-	s.HealthState().Mu.Lock()
-	left := len(s.HealthState().Recheck)
-	s.HealthState().Mu.Unlock()
+	s.health.Mu.Lock()
+	left := len(s.health.Recheck)
+	s.health.Mu.Unlock()
 	if left != 0 {
 		t.Fatalf("in-flight entries left: %d", left)
 	}
@@ -683,7 +683,7 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}
-	s.ExecChannelState().Set(catalog)
+	s.execChannels.Set(catalog)
 
 	// Trigger POST /api/v1/execution/health/check for channel=relay on worker.
 	raw := postJSON(t, s, "/api/v1/execution/health/check?machine=worker&channel=relay")
@@ -849,7 +849,7 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}
-	s.ExecChannelState().Set(catalog)
+	s.execChannels.Set(catalog)
 
 	reset1 := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 	reset2 := reset1.Add(time.Hour)

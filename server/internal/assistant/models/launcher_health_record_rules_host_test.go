@@ -32,9 +32,9 @@ func expireRecheckThrottle(s *Component, machine string) {
 	editHealth(s, machine, "work", func(r *LauncherHealth) {
 		r.CheckedAt = time.Now().Add(-HealthRecheckThrottle - time.Second)
 	})
-	s.HealthState().Mu.Lock()
-	s.HealthState().RecheckAt[HealthKey(machine, "work")] = time.Now().Add(-HealthRecheckThrottle - time.Second)
-	s.HealthState().Mu.Unlock()
+	s.health.Mu.Lock()
+	s.health.RecheckAt[HealthKey(machine, "work")] = time.Now().Add(-HealthRecheckThrottle - time.Second)
+	s.health.Mu.Unlock()
 }
 
 // reloadHealthService is the root's: the component made again on f with s's store (a restart, newComponentOn).
@@ -472,11 +472,11 @@ func TestUsageLimitRuleUnknownResetTurnLifetime(t *testing.T) {
 		settle := func(sid string) LauncherHealth {
 			t.Helper()
 			target := s.ResolveHealthTarget(ctx, "l4", "work")
-			s.HealthState().Mu.Lock()
-			if r, _ := s.HealthState().RecordFor("l4", "work", target); r != nil {
+			s.health.Mu.Lock()
+			if r, _ := s.health.RecordFor("l4", "work", target); r != nil {
 				r.State = HealthOK // the limit before is over: the turn starts a record of its own
 			}
-			s.HealthState().Mu.Unlock()
+			s.health.Mu.Unlock()
 			s.LauncherLimitTurnSettled(ctx, "l4", sid)
 			return healthState(s, "l4", "work")
 		}
