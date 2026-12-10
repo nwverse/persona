@@ -804,11 +804,15 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       deltas.current.flush("");
       setStreamEndedThrough(undefined);
     };
+    const noteLiveEnd = (how: "end delta" | "reply item" | "fallback") => {
+      if (assistant) console.debug(`[live] ${mid}/${sid}: live text ended by ${how}`);
+    };
     expireIdlePreview.current = (preview) => {
       // The stream throttle may already hold newer text than the value that armed this timer.
       if (dead || liveShown.current !== preview || handoffTimer !== undefined) return;
       itemCoalescer.flush();
       endLive();
+      noteLiveEnd("fallback");
       // A newest-page read can recover a missing reply even at an already covered sequence.
       if (replacing.current || pageHub.reading.size) return;
       const reply = assistant ? savedReply(latest) : undefined;
@@ -851,7 +855,10 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       if (assistant) {
         if (liveRaw.current && batch?.length) {
           const reply = savedReply(latest, livePriorAnswer);
-          if (reply && batch.some((i) => i.id === reply.id)) endLive();
+          if (reply && batch.some((i) => i.id === reply.id)) {
+            endLive();
+            noteLiveEnd("reply item");
+          }
         }
         return;
       }
@@ -885,6 +892,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         setStreamEndedThrough(liveThrough);
         deltas.current.flush(liveShown.current);
         handoffTimer = window.setTimeout(endLive, READ_TIMEOUT_MS);
+        noteLiveEnd("end delta");
         return;
       }
       if (!liveRaw.current || handoffTimer !== undefined) {

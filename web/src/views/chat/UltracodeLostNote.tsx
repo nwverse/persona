@@ -21,11 +21,11 @@ export function UltracodeLostNote({ session }: { session: Session }) {
     if (!r.ok) toast(t("ultracode.dismiss_failed", { error: r.error }), "error");
   };
   return (
-    <div role="status" data-testid="ultracode-lost" className="flex h-9 shrink-0 items-center gap-2 rounded-[12px] bg-surface pr-1 pl-3 text-[12.5px] shadow-hairline" style={{ animation: "fade-up 200ms ease-out both" }}>
+    <div role="status" data-testid="ultracode-lost" className="flex h-9 shrink-0 items-center gap-2 rounded-xl bg-surface pr-1 pl-3 text-tree-row shadow-hairline" style={{ animation: "fade-up 200ms ease-out both" }}>
       <Icon name="layers" size={13} stroke={2.2} className="shrink-0 text-ai" />
       <span className="min-w-0 flex-1 truncate text-ink-2" title={t("ultracode.lost")}>{t("ultracode.lost")}</span>
       {waiting ? (
-        <span className="shrink-0 whitespace-nowrap text-[12px] text-ink-3">{t("ultracode.pending")}</span>
+        <span className="shrink-0 whitespace-nowrap text-label text-ink-3">{t("ultracode.pending")}</span>
       ) : (
         <button
           type="button"
