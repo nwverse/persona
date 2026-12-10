@@ -690,9 +690,9 @@ A point-in-time record of the iOS change for #28743: every value it rewords in `
 | `Off by default. When on, you can send this phone's clipboard to this computer and get the computer's here. Nothing is kept on the hub.` | computer page › clipboard section footer (Machines/ClipboardSection.swift:24) | en | Off by default. When on, you can send this phone's clipboard to this computer and get the computer's here. Nothing is kept on the hub. | Off by default. When on, you can send this phone's clipboard to this computer and get the computer's here. Nothing is kept on the Persona server. |
 |  |  | zh-Hans | 默认关闭。打开后，可以把手机的剪贴板发到这台电脑，也能把电脑的剪贴板取到手机上；内容不会留在 hub 上。 | 默认关闭。打开后，可以把手机的剪贴板发到这台电脑，也能把电脑的剪贴板取到手机上；内容不会留在 Persona 服务器上。 |
 |  |  | ja | 既定ではオフです。オンにすると、このスマートフォンのクリップボードをこのコンピュータに送ったり、コンピュータのクリップボードをここに取り込んだりできます。内容は hub に残りません。 | 既定ではオフです。オンにすると、このスマートフォンのクリップボードをこのコンピュータに送ったり、コンピュータのクリップボードをここに取り込んだりできます。内容は Persona サーバーに残りません。 |
-| `Off on this hub` | watch complication / Control Center control / home widget second line, very short (PersonaWatchWidgets/MeetingRecordingComplicationView.swift:39, PersonaWidgets/MeetingRecordingControl.swift:24, Shared/HomeWidgets/HomeWidgetViews.swift:1697) | en | Off on this hub | Off on the Persona server |
-|  |  | zh-Hans | 这台 hub 已关闭 | Persona 服务器上已关闭 |
-|  |  | ja | このhubではオフ | Persona サーバーでオフ |
+| `Off on this hub` | watch complication / Control Center control / home widget second line, very short (PersonaWatchWidgets/MeetingRecordingComplicationView.swift:39, PersonaWidgets/MeetingRecordingControl.swift:24, Shared/HomeWidgets/HomeWidgetViews.swift:1697) | en | Off on this hub | Off |
+|  |  | zh-Hans | 这台 hub 已关闭 | 已关闭 |
+|  |  | ja | このhubではオフ | オフ |
 | `On the Hub [Meeting Transcription]` | meeting transcription mode name, start menu and Settings › Meetings (Recording/MeetingTranscriptionViews.swift:12) | en | On the Hub | On the Persona Server |
 |  |  | zh-Hans | 在 hub 上 | 在 Persona 服务器上 |
 |  |  | ja | ハブで | Persona サーバーで |
