@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_models
-
-package assistant
+package models
 
 import (
 	"context"
@@ -9,18 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -31,10 +23,10 @@ import (
 )
 
 // The model configuration (models.go, models_launchers.go): its records, providers and keys are the assistant's; the
-// hub's facts (the machines' launchers, the plugins') come from the fake hub.
+// hub's facts (the machines' launchers, the plugins') come from the host's fake hub (serviceHost).
 
 func TestModelConfigurationReadFailureIsNotAnOldHub(t *testing.T) {
-	s, _, st := modelService(t)
+	s, _, st := downModelServiceL1(t)
 	st.failing(true)
 	for _, method := range []string{"GET", "PATCH"} {
 		body := ""
@@ -63,7 +55,7 @@ func TestModelConfigurationPatchIsSparseAndVersioned(t *testing.T) {
 	if r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	b, err := s.models().ResolveModel(ctx, "inbox.triage")
+	b, err := s.ResolveModel(ctx, "inbox.triage")
 	if err != nil || b.Model != "selected" || b.Effort != "high" {
 		t.Fatalf("%+v %v", b, err)
 	}
@@ -73,14 +65,14 @@ func TestModelConfigurationPatchIsSparseAndVersioned(t *testing.T) {
 	if r := modelRequest(s, "PATCH", "inbox.triage", `{"revision":2,"model":null}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	b, _ = s.models().ResolveModel(ctx, "inbox.triage")
+	b, _ = s.ResolveModel(ctx, "inbox.triage")
 	if b.Model != "original" || b.Effort != "high" {
 		t.Fatalf("restore inheritance: %+v", b)
 	}
 	if r := modelRequest(s, "PATCH", "kb", `{"revision":0,"model":"knowledge"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if b, _ = s.models().ResolveModel(ctx, "inbox.triage"); b.Model != "original" {
+	if b, _ = s.ResolveModel(ctx, "inbox.triage"); b.Model != "original" {
 		t.Fatal("another purpose overwrote triage")
 	}
 	for _, body := range []string{`{"revision":3,"model":""}`, `{"revision":3,"temperature":0.1}`, `{"model":"x"}`} {
@@ -102,7 +94,7 @@ func TestModelConfigurationKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, _ := modelService(t)
-			launcher := models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", Model: original}}
+			launcher := StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", Model: original}}
 			putLaunchers(t, s, launcher)
 			body := fmt.Sprintf(`{"revision":0,"provider":"launcher.cx","model":%s}`, tc.modelJSON)
 			if r := modelRequest(s, "PATCH", purpose, body); r.Code != http.StatusOK {
@@ -111,7 +103,7 @@ func TestModelConfigurationKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
 			check := func(want string) {
 				t.Helper()
 				p := purposeOf(t, s, purpose)
-				if p.Override != (ModelBinding{Provider: "launcher.cx", Model: tc.override}) || p.Effective.Model != want {
+				if p.Override != (assistantwire.ModelBinding{Provider: "launcher.cx", Model: tc.override}) || p.Effective.Model != want {
 					t.Fatalf("override = %+v, effective model = %q, want override %q and effective model %q", p.Override, p.Effective.Model, tc.override, want)
 				}
 			}
@@ -126,34 +118,34 @@ func TestModelConfigurationKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
 func TestModelConfigurationPreservesLegacyBaselines(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	f.hello.Models = HubModels{AI: ai.Config{Model: "base", ReasoningEffort: "low"}, TriageAI: &ai.Config{Model: "triage"},
+	f.hello.Models = assistantwire.HubModels{AI: ai.Config{Model: "base", ReasoningEffort: "low"}, TriageAI: &ai.Config{Model: "triage"},
 		JudgeAI: &ai.Config{Model: "judge"}, KBAI: &ai.Config{Model: "knowledge"}}
 	f.hello.Assistant.Launcher = "conversation"
 	s := newTestService(t, f)
 	ctx := context.Background()
 	for id, want := range map[string]string{"inbox.triage": "triage", "inbox.judge": "triage", "translate": "triage", "kb.compress": "knowledge", "assistant.title": "knowledge"} {
-		b, err := s.models().ResolveModel(ctx, id)
+		b, err := s.ResolveModel(ctx, id)
 		if err != nil || b.Model != want {
 			t.Errorf("%s: %+v %v", id, b, err)
 		}
 	}
 	for id, want := range map[string]string{"assistant": "conversation", "lark.agent": "conversation", "inbox.agent": "claude"} {
-		b, err := s.models().ResolveModel(ctx, id)
-		if err != nil || b.Provider != models.LauncherProvider(want) {
+		b, err := s.ResolveModel(ctx, id)
+		if err != nil || b.Provider != LauncherProvider(want) {
 			t.Errorf("%s: %+v %v", id, b, err)
 		}
 	}
-	for id, want := range map[string]string{models.PurposeLarkAgent: "launcher.conversation", models.PurposeAgent: "launcher.claude"} {
-		if err := s.models().PutSetting(ctx, models.ModelKey(id), models.ModelRecord{Revision: 9, Binding: ModelBinding{Provider: "launcher.old"}}); err != nil {
+	for id, want := range map[string]string{PurposeLarkAgent: "launcher.conversation", PurposeAgent: "launcher.claude"} {
+		if err := s.PutSetting(ctx, ModelKey(id), ModelRecord{Revision: 9, Binding: assistantwire.ModelBinding{Provider: "launcher.old"}}); err != nil {
 			t.Fatal(err)
 		}
-		if b, _ := s.models().ResolveModel(ctx, id); b.Provider != want {
+		if b, _ := s.ResolveModel(ctx, id); b.Provider != want {
 			t.Fatalf("%s: deprecated use override still applied", id)
 		}
 	}
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.new"}) // Lark /agent follows the Conversation defaults (#25834)
-	for id, want := range map[string]string{models.PurposeLarkAgent: "launcher.conversation", models.PurposeAgent: "launcher.new"} {
-		if b, _ := s.models().ResolveModel(ctx, id); b.Provider != want {
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{Provider: "launcher.new"}) // Lark /agent follows the Conversation defaults (#25834)
+	for id, want := range map[string]string{PurposeLarkAgent: "launcher.conversation", PurposeAgent: "launcher.new"} {
+		if b, _ := s.ResolveModel(ctx, id); b.Provider != want {
 			t.Fatalf("%s: %s after the Agents selection, want %s", id, b.Provider, want)
 		}
 	}
@@ -186,23 +178,23 @@ func TestAllAPIModelPurposesReachTheSelectedModel(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": "{}"}}})
 	}))
 	defer srv.Close()
-	key, err := s.models().SealKey("private-test-key")
+	key, err := s.SealKey("private-test-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
 	revisions := map[string]int{}
-	for _, p := range models.ModelPurposes {
+	for _, p := range ModelPurposes {
 		if p.Kind != "api" {
 			continue
 		}
-		category := models.ModelCategoryID(p.ID)
+		category := ModelCategoryID(p.ID)
 		r := modelRequest(s, "PATCH", category, fmt.Sprintf(`{"revision":%d,"provider":"launcher.direct","model":"%s"}`, revisions[category], p.ID))
 		revisions[category]++
 		if r.Code != 200 {
 			t.Fatalf("%s: %d %s", p.ID, r.Code, r.Body.String())
 		}
-		if _, err := s.models().PurposeModel(p.ID).Complete(ctx, "", "x", 10); err != nil {
+		if _, err := s.PurposeModel(p.ID).Complete(ctx, "", "x", 10); err != nil {
 			t.Fatal(err)
 		}
 		mu.Lock()
@@ -250,7 +242,7 @@ func TestBearerLauncherSavedSentAndCalled(t *testing.T) {
 	if len(given) != 1 || !given[0].BearerAuth() || given[0].APIKey != "private-test-key" {
 		t.Fatalf("sent to nodes: %+v", given)
 	}
-	config, err := s.models().ApiConfig(ctx, ModelBinding{Provider: "launcher.gw"})
+	config, err := s.ApiConfig(ctx, assistantwire.ModelBinding{Provider: "launcher.gw"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +267,7 @@ func TestBearerLauncherSavedSentAndCalled(t *testing.T) {
 }
 
 func TestModelProviderSwitchDoesNotInheritAnotherProvidersModel(t *testing.T) {
-	b := models.MergeModel(ModelBinding{Provider: "legacy.ai", Model: "old-model", Effort: "high"}, ModelBinding{Provider: "launcher.other"})
+	b := MergeModel(assistantwire.ModelBinding{Provider: "legacy.ai", Model: "old-model", Effort: "high"}, assistantwire.ModelBinding{Provider: "launcher.other"})
 	if b.Model != "" || b.Effort != "" {
 		t.Fatalf("mixed provider fields: %+v", b)
 	}
@@ -284,16 +276,16 @@ func TestModelProviderSwitchDoesNotInheritAnotherProvidersModel(t *testing.T) {
 func TestExplicitLauncherResetsPurposeSpecificModel(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.original", Model: "specific", Effort: "high"})
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{Provider: "launcher.original", Model: "specific", Effort: "high"})
 	params := map[string]any{"launcher": "different"}
-	if err := s.models().ApplyModel(ctx, "agent.new", params); err != nil {
+	if err := s.ApplyModel(ctx, "agent.new", params); err != nil {
 		t.Fatal(err)
 	}
 	if params["model"] != nil || params["effort"] != nil {
 		t.Fatalf("old provider options inherited: %+v", params)
 	}
 	params = map[string]any{"launcher": "different", "model": "request-model"}
-	if err := s.models().ApplyModel(ctx, "agent.new", params); err != nil {
+	if err := s.ApplyModel(ctx, "agent.new", params); err != nil {
 		t.Fatal(err)
 	}
 	if params["model"] != "request-model" {
@@ -302,10 +294,10 @@ func TestExplicitLauncherResetsPurposeSpecificModel(t *testing.T) {
 }
 
 func TestModelDatabaseFailureDoesNotFallback(t *testing.T) {
-	s, f, st := modelService(t)
+	s, f, st := downModelServiceL1(t)
 	f.hello.Models.AI = ai.Config{BaseURL: "https://api.example.com", Model: "old", APIKeyFile: "/tmp/key"}
 	st.failing(true)
-	if _, err := s.models().PurposeModel("inbox.triage").Complete(context.Background(), "", "", 1); err == nil {
+	if _, err := s.PurposeModel("inbox.triage").Complete(context.Background(), "", "", 1); err == nil {
 		t.Fatal("database failure silently treated as unconfigured")
 	}
 }
@@ -331,16 +323,16 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 	}))
 	defer srv.Close()
 	sent := func() string { mu.Lock(); defer mu.Unlock(); return model }
-	key, err := s.models().SealKey("private-test-key")
+	key, err := s.SealKey("private-test-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Nothing to call: the status and the error say where to fix it, not only hub.json.
-	if p := purposeOf(t, s, "inbox.draft"); p.Status != models.Mc(i18n.Default, models.ModelNoAPIStatus) {
+	if p := purposeOf(t, s, "inbox.draft"); p.Status != Mc(i18n.Default, ModelNoAPIStatus) {
 		t.Fatalf("unconfigured status: %+v", p)
 	}
-	if _, err := s.models().PurposeModel("inbox.draft").Complete(ctx, "", "", 10); err == nil || !strings.Contains(err.Error(), "设置 › 模型配置") {
+	if _, err := s.PurposeModel("inbox.draft").Complete(ctx, "", "", 10); err == nil || !strings.Contains(err.Error(), "设置 › 模型配置") {
 		t.Fatalf("unconfigured error: %v", err)
 	}
 	if triageUsableOf(t, s) {
@@ -348,7 +340,7 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 	}
 
 	// Keyless, hidden, Responses and model-less launchers are not candidates; a keyed Messages launcher is.
-	launchers := []models.StoredLauncher{
+	launchers := []StoredLauncher{
 		{ManagedLauncher: proto.ManagedLauncher{Name: "nokey", BaseURL: srv.URL, Model: "m"}},
 		{ManagedLauncher: proto.ManagedLauncher{Name: "hidden", BaseURL: srv.URL, Model: "m"}, KeySealed: key},
 		{ManagedLauncher: proto.ManagedLauncher{Name: "responses", API: "responses", BaseURL: srv.URL, Model: "m"}, KeySealed: key},
@@ -356,7 +348,7 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 		{ManagedLauncher: proto.ManagedLauncher{Name: "claude-gw", BaseURL: srv.URL, Model: "gateway-default"}, KeySealed: key},
 	}
 	putLaunchers(t, s, launchers...)
-	if err := s.models().PutSetting(ctx, models.LaunchersHiddenKey, []string{"hidden"}); err != nil {
+	if err := s.PutSetting(ctx, LaunchersHiddenKey, []string{"hidden"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"inbox.triage", "inbox.judge", "inbox.draft", "translate", "kb.compress", "assistant.title", "agent.title"} {
@@ -364,7 +356,7 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 		if p.Effective.Provider != "launcher.claude-gw" || p.Effective.Model != "gateway-default" || p.Status != "未验证" {
 			t.Fatalf("%s did not fall back: %+v", id, p)
 		}
-		if _, err := s.models().PurposeModel(id).Complete(ctx, "", "", 10); err != nil || sent() != "gateway-default" {
+		if _, err := s.PurposeModel(id).Complete(ctx, "", "", 10); err != nil || sent() != "gateway-default" {
 			t.Fatalf("%s: sent %q, %v", id, sent(), err)
 		}
 	}
@@ -379,12 +371,12 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 	}
 
 	// A direct API provider comes before a launcher; nothing is written as an override.
-	launchers = append(launchers, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api", API: "responses", BaseURL: srv.URL, Model: "api-default"}, KeySealed: key})
+	launchers = append(launchers, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api", API: "responses", BaseURL: srv.URL, Model: "api-default"}, KeySealed: key})
 	putLaunchers(t, s, launchers...)
-	if b, _ := s.models().ResolveModel(ctx, "inbox.draft"); b.Provider != "launcher.direct" {
+	if b, _ := s.ResolveModel(ctx, "inbox.draft"); b.Provider != "launcher.direct" {
 		t.Fatalf("API provider not preferred: %+v", b)
 	}
-	if r, _ := s.models().ModelRecord(ctx, "inbox.draft"); r.Revision != 0 || r.Binding != (ModelBinding{}) {
+	if r, _ := s.ModelRecord(ctx, "inbox.draft"); r.Revision != 0 || r.Binding != (assistantwire.ModelBinding{}) {
 		t.Fatalf("fallback was stored: %+v", r)
 	}
 
@@ -392,11 +384,11 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 	if r := modelRequest(s, "PATCH", "kb", `{"revision":0,"provider":"launcher.claude-gw","model":"picked"}`); r.Code != 200 {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
-	if b, _ := s.models().ResolveModel(ctx, "inbox.draft"); b.Provider != "launcher.claude-gw" || b.Model != "picked" {
+	if b, _ := s.ResolveModel(ctx, "inbox.draft"); b.Provider != "launcher.claude-gw" || b.Model != "picked" {
 		t.Fatalf("explicit choice lost: %+v", b)
 	}
 	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKeyFile: "/tmp/test-key", Model: "hub-json"}
-	if b, _ := s.models().ResolveModel(ctx, "inbox.triage"); b.Provider != "legacy.triage" || b.Model != "hub-json" {
+	if b, _ := s.ResolveModel(ctx, "inbox.triage"); b.Provider != "legacy.triage" || b.Model != "hub-json" {
 		t.Fatalf("hub.json baseline replaced: %+v", b)
 	}
 }
@@ -408,14 +400,14 @@ func TestRuntimeLauncherKeepsItsSource(t *testing.T) {
 	ctx := context.Background()
 	list := []proto.Launcher{{Name: "cc_ds", Model: "m1"}, {Name: "dsh", Model: "DeepSeek Harness", Source: "dsh"}}
 	f.launcherList = list
-	got, err := s.models().MachineLaunchers(ctx, "server")
+	got, err := s.MachineLaunchers(ctx, "server")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 2 || got[0].Source != "zshrc" || got[1].Name != "dsh" || got[1].Source != "dsh" {
 		t.Fatalf("picker %+v", got)
 	}
-	views := s.models().LauncherViews(ctx)
+	views := s.LauncherViews(ctx)
 	if len(views) != 1 || views[0].Name != "cc_ds" || len(views[0].Machines) != 1 {
 		t.Fatalf("设置 › 模型 lists %+v", views)
 	}
@@ -429,7 +421,7 @@ func TestLaunchersListHideRestoreDelete(t *testing.T) {
 	ctx := context.Background()
 	f.mu.Lock()
 	f.sessions["laptop"] = nil
-	f.devices = []Device{{ID: "server", Name: "server", Online: true}, {ID: "laptop", Name: "laptop", Online: true}}
+	f.devices = []assistantwire.Device{{ID: "server", Name: "server", Online: true}, {ID: "laptop", Name: "laptop", Online: true}}
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "work", BaseURL: "https://gw.example.com"}, {Name: "claude"}},
 		"laptop": {{Name: "work"}, {Name: "alpha"}, {Name: "claude-demo", BaseURL: "https://gw2.example.com", Source: "path"}}}
 	f.mu.Unlock()
@@ -441,7 +433,7 @@ func TestLaunchersListHideRestoreDelete(t *testing.T) {
 		t.Fatalf("a name taken by a ~/.zshrc launcher: %d", rec.Code)
 	}
 	var list struct {
-		Launchers []models.LauncherView `json:"launchers"`
+		Launchers []LauncherView `json:"launchers"`
 	}
 	rec := request(s, "GET", "/api/v1/launchers", "")
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
@@ -459,19 +451,19 @@ func TestLaunchersListHideRestoreDelete(t *testing.T) {
 	if rec := request(s, "DELETE", "/api/v1/launchers/alpha", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"hidden":true`) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
-	picker, _ := s.models().MachineLaunchers(ctx, "laptop")
+	picker, _ := s.MachineLaunchers(ctx, "laptop")
 	if fmt.Sprint(picker) != fmt.Sprint([]proto.Launcher{{Name: "work", Source: "zshrc"}, {Name: "claude-demo", BaseURL: "https://gw2.example.com", Source: "path"},
 		{Name: "mine", BaseURL: "https://gw.example.com", Model: "m", Source: "persona", Pi: true}}) {
 		t.Fatalf("picker: %+v", picker)
 	}
-	if rec := request(s, "POST", "/api/v1/launchers/alpha/restore", ""); rec.Code != 200 || slices.Contains(s.models().HiddenLaunchers(ctx), "alpha") {
-		t.Fatalf("%d %v", rec.Code, s.models().HiddenLaunchers(ctx))
+	if rec := request(s, "POST", "/api/v1/launchers/alpha/restore", ""); rec.Code != 200 || slices.Contains(s.HiddenLaunchers(ctx), "alpha") {
+		t.Fatalf("%d %v", rec.Code, s.HiddenLaunchers(ctx))
 	}
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.mine"})
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{Provider: "launcher.mine"})
 	if rec := request(s, "DELETE", "/api/v1/launchers/mine", ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Agents") {
 		t.Fatalf("deleted under its category: %d %s", rec.Code, rec.Body.String())
 	}
-	setModel(t, s, "agent.new", ModelBinding{})
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{})
 	if rec := request(s, "DELETE", "/api/v1/launchers/mine", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"deleted":true`) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
@@ -487,17 +479,17 @@ func TestLaunchersListHideRestoreDelete(t *testing.T) {
 // explicit choice still protects the provider underneath it (#3198).
 func TestAutomaticProviderDeletionDoesNotCountAsExplicitUse(t *testing.T) {
 	s, _, _ := modelService(t)
-	key, err := s.models().SealKey("synthetic-provider-key")
+	key, err := s.SealKey("synthetic-provider-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	putLaunchers(t, s,
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "first", Kind: "api", BaseURL: "https://api.example.com", Model: "first-model"}, KeySealed: key},
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "second", Kind: "api", BaseURL: "https://api.example.com", Model: "second-model"}, KeySealed: key})
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "first", Kind: "api", BaseURL: "https://api.example.com", Model: "first-model"}, KeySealed: key},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "second", Kind: "api", BaseURL: "https://api.example.com", Model: "second-model"}, KeySealed: key})
 	ctx := context.Background()
 	for _, id := range []string{"kb", "inbox.triage", "agent.delegate"} {
 		p := purposeOf(t, s, id)
-		if p.Override != (ModelBinding{}) || p.Effective.Provider != "launcher.first" {
+		if p.Override != (assistantwire.ModelBinding{}) || p.Effective.Provider != "launcher.first" {
 			t.Fatalf("%s did not start on the automatic provider: %+v", id, p)
 		}
 	}
@@ -505,11 +497,11 @@ func TestAutomaticProviderDeletionDoesNotCountAsExplicitUse(t *testing.T) {
 		t.Fatalf("automatic selection blocked deletion: %d %s", rec.Code, rec.Body.String())
 	}
 	for _, id := range []string{"kb", "inbox.triage", "agent.delegate"} {
-		if b, err := s.models().ResolveModel(ctx, id); err != nil || b.Provider != "launcher.second" {
+		if b, err := s.ResolveModel(ctx, id); err != nil || b.Provider != "launcher.second" {
 			t.Fatalf("%s did not move to the next automatic provider: %+v %v", id, b, err)
 		}
 	}
-	setModel(t, s, "kb", ModelBinding{Provider: "launcher.second"})
+	setModel(t, s, "kb", assistantwire.ModelBinding{Provider: "launcher.second"})
 	use := purposeOf(t, s, "kb").Name
 	if rec := request(s, http.MethodDelete, "/api/v1/launchers/second", ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), use) {
 		t.Fatalf("an explicit provider was not protected: %d %s", rec.Code, rec.Body.String())
@@ -520,12 +512,12 @@ func TestAutomaticProviderDeletionDoesNotCountAsExplicitUse(t *testing.T) {
 // still refused with 409 Conflict naming the affected purposes.
 func TestDeletingLastAutomaticProviderStillProtectsBuiltinPurposes(t *testing.T) {
 	s, _, _ := modelService(t)
-	key, err := s.models().SealKey("synthetic-provider-key")
+	key, err := s.SealKey("synthetic-provider-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	putLaunchers(t, s,
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "only", Kind: "api", BaseURL: "https://api.example.com", Model: "only-model"}, KeySealed: key})
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "only", Kind: "api", BaseURL: "https://api.example.com", Model: "only-model"}, KeySealed: key})
 	p := purposeOf(t, s, "kb")
 	if p.Effective.Provider != "launcher.only" {
 		t.Fatalf("kb did not start on the automatic provider: %+v", p)
@@ -541,9 +533,9 @@ func TestDeletingLastAutomaticProviderStillProtectsBuiltinPurposes(t *testing.T)
 func TestANodeThatReconnectsGetsTheManagedLaunchers(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
-	key, _ := s.models().SealKey("sk-node")
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example.com", Model: "m"}, KeySealed: key},
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "api", Kind: "api", API: "responses", BaseURL: "https://api.example.com", Model: "m"}, KeySealed: key})
+	key, _ := s.SealKey("sk-node")
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example.com", Model: "m"}, KeySealed: key},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "api", Kind: "api", API: "responses", BaseURL: "https://api.example.com", Model: "m"}, KeySealed: key})
 	if g := mustManagedForNodes(t, s, ctx); len(g) != 1 || g[0].Name != "gw" || g[0].APIKey != "sk-node" {
 		t.Fatalf("given %+v", g)
 	}
@@ -566,13 +558,13 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"key":"sk-gw","today":3}`)
 	}))
 	defer gw.Close()
-	key, _ := s.models().SealKey("sk-gw")
-	headers, _ := s.models().SealKey("User-Agent: provider/1\nX-Provider: private")
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: gw.URL, Model: "m"}, KeySealed: key, HeadersSealed: headers})
-	if out, err := s.models().LauncherHTTP(ctx, "gw", "", nil); err != nil || fmt.Sprint(out) != "map[base_url:"+gw.URL+" machine:]" {
+	key, _ := s.SealKey("sk-gw")
+	headers, _ := s.SealKey("User-Agent: provider/1\nX-Provider: private")
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: gw.URL, Model: "m"}, KeySealed: key, HeadersSealed: headers})
+	if out, err := s.LauncherHTTP(ctx, "gw", "", nil); err != nil || fmt.Sprint(out) != "map[base_url:"+gw.URL+" machine:]" {
 		t.Fatalf("%v %v", out, err)
 	}
-	out, err := s.models().LauncherHTTP(ctx, "gw", "", &quota.Request{Method: "GET", URL: "/me", Headers: map[string]string{"Authorization": "Bearer " + quota.KeyPlaceholder}})
+	out, err := s.LauncherHTTP(ctx, "gw", "", &quota.Request{Method: "GET", URL: "/me", Headers: map[string]string{"Authorization": "Bearer " + quota.KeyPlaceholder}})
 	resp, _ := out.(quota.Response)
 	if err != nil || resp.Status != 200 || strings.Contains(resp.Body, "sk-gw") || !strings.Contains(resp.Body, quota.KeyPlaceholder) {
 		t.Fatalf("%+v %v", out, err)
@@ -580,11 +572,11 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 	if gotAgent != modelhttp.UserAgent() || gotProviderHeader != "" {
 		t.Fatalf("quota inherited provider headers: User-Agent %q, X-Provider %q", gotAgent, gotProviderHeader)
 	}
-	if _, err = s.models().LauncherHTTP(ctx, "gw", "", &quota.Request{URL: "/me", Headers: map[string]string{"Authorization": "Bearer " + quota.KeyPlaceholder, "User-Agent": "plugin/1"}}); err != nil || gotAgent != "plugin/1" || gotProviderHeader != "" {
+	if _, err = s.LauncherHTTP(ctx, "gw", "", &quota.Request{URL: "/me", Headers: map[string]string{"Authorization": "Bearer " + quota.KeyPlaceholder, "User-Agent": "plugin/1"}}); err != nil || gotAgent != "plugin/1" || gotProviderHeader != "" {
 		t.Fatalf("quota plugin headers: User-Agent %q, X-Provider %q, error %v", gotAgent, gotProviderHeader, err)
 	}
 	var re *rpc.Error
-	if _, err := s.models().LauncherHTTP(ctx, "zshrc-one", "", nil); !errors.As(err, &re) || re.Code != assistantwire.CodeNoLauncher {
+	if _, err := s.LauncherHTTP(ctx, "zshrc-one", "", nil); !errors.As(err, &re) || re.Code != assistantwire.CodeNoLauncher {
 		t.Fatalf("%v", err)
 	}
 }
@@ -593,10 +585,10 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 // addresses, never a key; one without an address of its own is left out.
 func TestModelsLaunchersListsTheGatewaysWithoutKeys(t *testing.T) {
 	s, _, _ := modelService(t)
-	key, _ := s.models().SealKey("sk-listed")
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example.com/v1", Model: "m"}, KeySealed: key},
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "official", Model: "m"}, KeySealed: key})
-	out, ok, err := s.models().ModelsRequest(context.Background(), assistantwire.MethodModelsLaunchers, json.RawMessage(`{}`))
+	key, _ := s.SealKey("sk-listed")
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example.com/v1", Model: "m"}, KeySealed: key},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "official", Model: "m"}, KeySealed: key})
+	out, ok, err := s.ModelsRequest(context.Background(), assistantwire.MethodModelsLaunchers, json.RawMessage(`{}`))
 	if !ok || err != nil {
 		t.Fatalf("models.launchers: %v %v", ok, err)
 	}
@@ -609,21 +601,21 @@ func TestModelsLaunchersListsTheGatewaysWithoutKeys(t *testing.T) {
 // A preset's models count for a send's check too: a model picked from the gateway's list is not dropped.
 func TestPresetModelsCountForTheSendCheck(t *testing.T) {
 	s, f, _ := modelService(t)
-	f.presets = []models.LauncherPreset{{ID: "gw/team", Kind: "launcher", BaseURL: "https://gw.example.com", Models: []extension.ProviderModel{{ID: "gw-small"}}}}
+	f.presets = []LauncherPreset{{ID: "gw/team", Kind: "launcher", BaseURL: "https://gw.example.com", Models: []extension.ProviderModel{{ID: "gw-small"}}}}
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "gw-alias", BaseURL: "https://gw.example.com/"}}}
 	f.agentModels = map[string][]proto.AgentModel{"gw-alias": {{ID: "default", Default: true}}}
-	if !s.models().LauncherHasModel(context.Background(), "server", "gw-alias", "gw-small") {
+	if !s.LauncherHasModel(context.Background(), "server", "gw-alias", "gw-small") {
 		t.Fatal("a send with a preset model is checked against the list that offered it")
 	}
-	if s.models().LauncherHasModel(context.Background(), "server", "gw-alias", "gw-gone") {
+	if s.LauncherHasModel(context.Background(), "server", "gw-alias", "gw-gone") {
 		t.Fatal("a model in no list")
 	}
 }
 
 // triageUsableOf is models.usable inbox.triage, as the hub asks it.
-func triageUsableOf(t *testing.T, s *Service) bool {
+func triageUsableOf(t *testing.T, s *Component) bool {
 	t.Helper()
-	out, ok, err := s.models().ModelsRequest(context.Background(), assistantwire.MethodModelsUsable, json.RawMessage(`{"purpose":"inbox.triage"}`))
+	out, ok, err := s.ModelsRequest(context.Background(), assistantwire.MethodModelsUsable, json.RawMessage(`{"purpose":"inbox.triage"}`))
 	if !ok || err != nil {
 		t.Fatalf("models.usable: %v %v", ok, err)
 	}
@@ -631,11 +623,11 @@ func triageUsableOf(t *testing.T, s *Service) bool {
 }
 
 func TestSessionLauncherTypes(t *testing.T) {
-	list := models.SessionLaunchers([]ConfiguredLauncher{
+	list := SessionLaunchers([]assistantwire.ConfiguredLauncher{
 		{Launcher: proto.Launcher{Name: "claude", Model: "default"}},
 		{Launcher: proto.Launcher{Name: "codex"}},
 		{Launcher: proto.Launcher{Name: "wrapper", Model: "configured-model"}},
-	}, []ConfiguredLauncher{
+	}, []assistantwire.ConfiguredLauncher{
 		{Launcher: proto.Launcher{Name: "wrapper"}, AgentType: "traex"},
 		{Launcher: proto.Launcher{Name: "other-wrapper"}, AgentType: "codex"},
 	})
@@ -653,26 +645,17 @@ func TestSessionLauncherTypes(t *testing.T) {
 
 func TestUpdateManagedLauncherPreservesAgentWhenOmitted(t *testing.T) {
 	s, _, _ := modelService(t)
-	if w := serve(s, "POST", "/api/v1/launchers", `{"name":"my-codex","kind":"launcher","agent":"codex","model":"gpt-5.4"}`); w.Code != 200 {
+	if w := request(s, "POST", "/api/v1/launchers", `{"name":"my-codex","kind":"launcher","agent":"codex","model":"gpt-5.4"}`); w.Code != 200 {
 		t.Fatalf("create codex launcher: %d %s", w.Code, w.Body)
 	}
 	// An older client (such as iOS/Mac LauncherInput without an agent field) omits agent and base_url on PUT.
-	if w := serve(s, "PUT", "/api/v1/launchers/my-codex", `{"name":"my-codex","kind":"launcher","model":"gpt-5.5"}`); w.Code != 200 {
+	if w := request(s, "PUT", "/api/v1/launchers/my-codex", `{"name":"my-codex","kind":"launcher","model":"gpt-5.5"}`); w.Code != 200 {
 		t.Fatalf("update codex launcher without agent: %d %s", w.Code, w.Body)
 	}
-	got := s.models().StoredLaunchers(context.Background())
+	got := s.StoredLaunchers(context.Background())
 	if len(got) != 1 || got[0].Agent != "codex" || got[0].Model != "gpt-5.5" {
 		t.Fatalf("expected agent=codex preserved, got %+v", got)
 	}
-}
-
-func mustManagedForNodes(t *testing.T, s *Service, ctx context.Context) []proto.ManagedLauncher {
-	t.Helper()
-	list, err := s.models().ManagedForNodes(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return list
 }
 
 func TestAskLauncherModelsAddsOnlyExactCatalogPrices(t *testing.T) {
@@ -685,7 +668,7 @@ func TestAskLauncherModelsAddsOnlyExactCatalogPrices(t *testing.T) {
 		{ID: "claude-opus-5-6", Price: own},
 		{ID: "private-model", Price: &proto.ModelPrice{Input: 4}},
 	}}
-	res, err := s.models().AskLauncherModels(context.Background(), "server", "relay", false)
+	res, err := s.AskLauncherModels(context.Background(), "server", "relay", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,10 +687,10 @@ func TestAskLauncherModelsAddsOnlyExactCatalogPrices(t *testing.T) {
 // and count for a send's check: one picked in "New Agent" is not dropped.
 func TestProviderModelsListedAndCountForTheSendCheck(t *testing.T) {
 	s, f, _ := modelService(t)
-	putLaunchers(t, s, models.StoredLauncher{DisplayName: "Relay", ManagedLauncher: proto.ManagedLauncher{Name: "relay", Model: "gw/a",
+	putLaunchers(t, s, StoredLauncher{DisplayName: "Relay", ManagedLauncher: proto.ManagedLauncher{Name: "relay", Model: "gw/a",
 		Models: []proto.ProviderModel{{ID: "gw/a"}, {ID: "gw/b", Name: "Model B", Efforts: []string{"low", "high"}}, {ID: ""}, {ID: "gw/c"}, {ID: "gw/b"}}}})
 	f.agentModels = map[string][]proto.AgentModel{"relay": {{ID: "default", Default: true, Resolved: "gw/a"}, {ID: "opus", Resolved: "gw/a"}}}
-	res, err := s.models().AskLauncherModels(context.Background(), "server", "relay", false)
+	res, err := s.AskLauncherModels(context.Background(), "server", "relay", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,10 +704,10 @@ func TestProviderModelsListedAndCountForTheSendCheck(t *testing.T) {
 	if b := res.Models[2]; b.Name != "Model B" || b.Description != "Relay" || fmt.Sprint(b.Efforts) != "[low high]" || res.Models[3].Name != "gw/c" {
 		t.Fatalf("%+v", res.Models[2:])
 	}
-	if !s.models().LauncherHasModel(context.Background(), "server", "relay", "gw/c") {
+	if !s.LauncherHasModel(context.Background(), "server", "relay", "gw/c") {
 		t.Fatal("a send with the provider's model is checked against the list that offered it")
 	}
-	if s.models().LauncherHasModel(context.Background(), "server", "relay", "gw/gone") {
+	if s.LauncherHasModel(context.Background(), "server", "relay", "gw/gone") {
 		t.Fatal("a model in no list")
 	}
 }
@@ -733,7 +716,7 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
 
-	b, err := s.models().ResolveModel(ctx, "inbox.triage")
+	b, err := s.ResolveModel(ctx, "inbox.triage")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -741,16 +724,16 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 		t.Fatalf("expected triage default effort off, got %q", b.Effort)
 	}
 
-	key, err := s.models().SealKey("test-key")
+	key, err := s.SealKey("test-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	putLaunchers(t, s,
-		models.StoredLauncher{
+		StoredLauncher{
 			ManagedLauncher: proto.ManagedLauncher{Name: "anthropic", Kind: "api", API: "messages", BaseURL: "https://api.anthropic.com", Model: "claude-haiku-5-5"},
 			KeySealed:       key,
 		},
-		models.StoredLauncher{
+		StoredLauncher{
 			ManagedLauncher: proto.ManagedLauncher{Name: "other", Kind: "api", API: "messages", BaseURL: "https://api.example.com", Model: "claude-haiku-5-5"},
 			KeySealed:       key,
 		})
@@ -764,11 +747,11 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 	if r.Code != http.StatusOK {
 		t.Fatalf("select Messages provider: %d %s", r.Code, r.Body.String())
 	}
-	b, err = s.models().ResolveModel(ctx, "inbox.triage")
+	b, err = s.ResolveModel(ctx, "inbox.triage")
 	if err != nil || b.Provider != "launcher.other" || b.Effort != "off" {
 		t.Fatalf("provider-only selection must keep triage's default off: %+v, %v", b, err)
 	}
-	cfg, err := s.models().ApiConfig(ctx, b)
+	cfg, err := s.ApiConfig(ctx, b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +764,7 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 	if r.Code != http.StatusOK {
 		t.Fatalf("save Messages effort: %d %s", r.Code, r.Body.String())
 	}
-	b, err = s.models().ResolveModel(ctx, "inbox.triage")
+	b, err = s.ResolveModel(ctx, "inbox.triage")
 	if err != nil || b.Effort != "low" {
 		t.Fatalf("explicit Messages effort was not preserved: %+v, %v", b, err)
 	}
