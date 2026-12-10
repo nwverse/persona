@@ -242,7 +242,7 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		kept = append(kept, citation{line, photo, artifact})
 		slot := coverSlot(sec)
 		for i := range gaps {
-			if coverSlot(gaps[i].from) <= slot && slot <= coverSlot(gaps[i].to)+1 {
+			if coverSlot(gaps[i].from)-1 <= slot && slot <= coverSlot(gaps[i].to)+1 {
 				gaps[i].from, gaps[i].to = min(gaps[i].from, sec), max(gaps[i].to, sec)
 				gaps[i].items++
 				return
@@ -338,6 +338,7 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 	if len(gaps) == 0 {
 		return merged, read, nil
 	}
+	slices.SortFunc(gaps, func(a, b coverGap) int { return cmp.Compare(a.from, b.from) })
 	// The lines, photos and artifacts the kept items cite become readable too (only theirs: a merged item citing a line
 	// no note cites still goes).
 	inRead := timesOf(read)
