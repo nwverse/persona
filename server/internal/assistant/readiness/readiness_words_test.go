@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_conversation
-
-package assistant
+package readiness
 
 import (
 	"strings"
@@ -8,28 +6,29 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The readiness's words and bounds, which need no Service: the probe's bound the clients wait past, and the steps the
+// The readiness's words and bounds, which need no Host: the probe's bound the clients wait past, and the steps the
 // turn errors that are nobody's setup to fix give (each in every language, none holding the main conversation in
 // setup).
 
 // What a probe may take on the hub, which the clients wait past: web/src/lib/readiness.ts PROBE_HUB_MS and the probe's
 // line in docs/protocol/protocol.md ("Main chat readiness") say 202 s. A change here needs them changed too.
 func TestReadinessProbeBoundIsWhatClientsWait(t *testing.T) {
-	if got := readinessTargetWait + models.HealthCheckTimeout + readinessWaitGet; got != 202*time.Second {
+	if got := readinessTargetWait + models.HealthCheckTimeout + WaitGet; got != 202*time.Second {
 		t.Fatalf("a probe takes up to %v on the hub: change PROBE_HUB_MS and the protocol doc to match", got)
 	}
 }
 
 func TestImageLimitReadinessDoesNotBlock(t *testing.T) {
-	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorImagesTooLarge}) {
+	if Blocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorImagesTooLarge}) {
 		t.Fatal("images_too_large must not hold the main conversation in setup mode")
 	}
-	s := withKnowledge(&Service{})
+	s := New(nil)
 	titles := map[string]bool{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		st := s.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorImagesTooLarge, "mac", "gw", "")
@@ -49,10 +48,10 @@ func TestImageLimitReadinessDoesNotBlock(t *testing.T) {
 // context_too_long mirrors images_too_large in readiness: the StepProblem does not block setup, the localized step
 // has real copy in every language and no model-settings action.
 func TestContextTooLongReadinessDoesNotBlock(t *testing.T) {
-	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorContextTooLong}) {
+	if Blocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorContextTooLong}) {
 		t.Fatal("context_too_long must not hold the main conversation in setup mode")
 	}
-	s := withKnowledge(&Service{})
+	s := New(nil)
 	titles := map[string]bool{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		st := s.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorContextTooLong, "mac", "gw", "")
@@ -70,10 +69,10 @@ func TestContextTooLongReadinessDoesNotBlock(t *testing.T) {
 }
 
 func TestUpstreamUnavailableReadinessStaysNonBlockingInAllLocales(t *testing.T) {
-	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorUpstreamUnavailable}) {
+	if Blocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorUpstreamUnavailable}) {
 		t.Fatal("upstream_unavailable must not put readiness into setup mode or block sending")
 	}
-	s := withKnowledge(&Service{})
+	s := New(nil)
 	titles := map[string]bool{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		st := s.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorUpstreamUnavailable, "mac", "gw", "test_assistant")
@@ -93,15 +92,15 @@ func TestUpstreamUnavailableReadinessStaysNonBlockingInAllLocales(t *testing.T) 
 // main conversation in setup. Only a node that announces assistant_tool_search_fallback sends every tool there from
 // now on, so only for one the words say so; an older node's (or one the manager cannot ask) are plain retry advice.
 func TestToolSearchRefusalReadinessStep(t *testing.T) {
-	d := Device{ID: "mac", Name: "mac"}
+	d := assistantwire.Device{ID: "mac", Name: "mac"}
 	for _, tc := range []struct {
 		name     string
-		s        *Service
+		s        *Component
 		fallback bool
 	}{
-		{"a node that falls back", withKnowledge(&Service{devs: toolSearchDevs{announced: true}}), true},
-		{"an older node", withKnowledge(&Service{devs: toolSearchDevs{}}), false},
-		{"no node to ask", withKnowledge(&Service{}), false},
+		{"a node that falls back", New(toolSearchHost{announced: true}), true},
+		{"an older node", New(toolSearchHost{}), false},
+		{"no node to ask (the Host says no)", New(toolSearchHost{}), false},
 	} {
 		details := map[string]bool{}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -118,22 +117,23 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 			t.Errorf("%s: not worded in each language: %v", tc.name, details)
 		}
 	}
-	other := (withKnowledge(&Service{devs: toolSearchDevs{announced: true}})).toolSearchWords(i18n.En, d,
-		(withKnowledge(&Service{})).readinessStep(i18n.En, StepModel, StepProblem, proto.TurnErrorModelRoute, "mac", "gw", "connect_model"))
+	other := New(toolSearchHost{announced: true}).toolSearchWords(i18n.En, d,
+		New(nil).readinessStep(i18n.En, StepModel, StepProblem, proto.TurnErrorModelRoute, "mac", "gw", "connect_model"))
 	if strings.Contains(other.Detail, "every tool") {
 		t.Errorf("another code took the tool-search words: %q", other.Detail)
 	}
-	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorToolSearchUnsupported}) {
+	if Blocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorToolSearchUnsupported}) {
 		t.Error("a tool-search refusal holds the main conversation in setup")
 	}
 }
 
-// toolSearchDevs are the manager's computers, whose nodes announced assistant_tool_search_fallback when announced.
-type toolSearchDevs struct {
-	Devices
+// toolSearchHost is a Host whose computer's node announced assistant_tool_search_fallback when announced; the words
+// ask it nothing else.
+type toolSearchHost struct {
+	Host
 	announced bool
 }
 
-func (d toolSearchDevs) NodeAnnounced(_, capability string) bool {
-	return d.announced && capability == nodeproto.AssistantToolSearchFallback
+func (h toolSearchHost) NodeAnnounced(_, capability string) bool {
+	return h.announced && capability == nodeproto.AssistantToolSearchFallback
 }
