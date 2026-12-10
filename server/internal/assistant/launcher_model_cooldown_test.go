@@ -5,10 +5,8 @@ package assistant
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAGYPartialQuotaRecoveryNotifiesModelCatalog(t *testing.T) {

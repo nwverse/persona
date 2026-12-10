@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 

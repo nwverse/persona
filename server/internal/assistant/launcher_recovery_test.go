@@ -4,14 +4,10 @@ package assistant
 
 import (
 	"context"
-	"errors"
-	"maps"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

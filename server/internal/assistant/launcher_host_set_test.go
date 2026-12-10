@@ -4,10 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"

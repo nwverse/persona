@@ -7,10 +7,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Test availability (the apps' button) runs the same check as a health check: once it passes on a machine, a record of

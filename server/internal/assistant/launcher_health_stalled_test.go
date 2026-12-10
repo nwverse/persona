@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"testing"
