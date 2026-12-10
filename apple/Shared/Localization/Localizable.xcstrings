@@ -103743,19 +103743,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Go back to Settings › Devices & Persona Server to pair again."
+            "value": "Go back to Settings › Devices & Persona Server › Devices & Pairing to pair again."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「設定 › デバイスと Persona サーバー」に戻って再度ペアリングしてください。"
+            "value": "「設定 › デバイスと Persona サーバー › デバイスとペアリング」に戻って再度ペアリングしてください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回到「设置 › 设备与 Persona 服务器」重新配对。"
+            "value": "回到「设置 › 设备与 Persona 服务器 › 设备与配对」重新配对。"
           }
         }
       },
