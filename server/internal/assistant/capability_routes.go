@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/integrationcatalog"
+	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -54,10 +55,11 @@ func (s *Service) readCapabilities(w http.ResponseWriter, r *http.Request) {
 		writeCapabilityUnavailable(w)
 		return
 	}
-	off := sw.OffFor(s.optInModules())
+	snapshot := s.moduleRuntime.For(ctx)
+	off := sw.OffFor(settings.ModuleOptIns(snapshot.Kernel().OptIn()))
 	reads := s.integrationReader(true)
 	reads.load(ctx, integrationcatalog.CollectionReads|integrationcatalog.ReadServiceStatus)
-	catalog := integrationcatalog.NewCapabilities(reads.manager, reads.input.snapshot(), s.capabilityModules(off), off, lang)
+	catalog := integrationcatalog.NewCapabilities(reads.manager, reads.input.snapshot(), capabilityModules(snapshot, off), off, lang)
 	if !detail {
 		if catalog.Incomplete() {
 			writeCapabilityUnavailable(w)
@@ -87,13 +89,14 @@ func writeCapabilityUnavailable(w http.ResponseWriter) {
 	apierr.WriteCode(w, http.StatusServiceUnavailable, "unavailable", errors.New(http.StatusText(http.StatusServiceUnavailable)))
 }
 
-func (s *Service) capabilityModules(off []string) []integrationcatalog.ModuleState {
-	manifests := s.modules.Manifests()
+func capabilityModules(snapshot *modruntime.Snapshot, off []string) []integrationcatalog.ModuleState {
+	modules := snapshot.Kernel()
+	manifests := modules.Manifests()
 	out := make([]integrationcatalog.ModuleState, 0, len(manifests))
 	for _, manifest := range manifests {
 		id := manifest.ID
-		out = append(out, integrationcatalog.NewModuleState(manifest, !slices.Contains(off, id), s.modules.Loaded(id),
-			slices.Contains(s.moduleSettings.offAtStart, id), s.modules.Rejected(id)))
+		out = append(out, integrationcatalog.NewModuleState(manifest, !slices.Contains(off, id), modules.Loaded(id),
+			snapshot.SwitchedOff(id), modules.Rejected(id)))
 	}
 	return out
 }

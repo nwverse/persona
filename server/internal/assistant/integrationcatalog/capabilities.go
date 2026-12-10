@@ -16,15 +16,15 @@ const builtinModuleKind = assistantwire.IntegrationKind(assistantwire.Capability
 
 // ModuleState pairs a compiled manifest with the saved switch and its admission to the running kernel.
 type ModuleState struct {
-	manifest modapi.Info
-	enabled  bool
-	loaded   bool
-	bootOff  bool
-	rejected bool
+	manifest   modapi.Info
+	enabled    bool
+	loaded     bool
+	appliedOff bool
+	rejected   bool
 }
 
-func NewModuleState(manifest modapi.Info, enabled, loaded, bootOff, rejected bool) ModuleState {
-	return ModuleState{manifest: manifest, enabled: enabled, loaded: loaded, bootOff: bootOff, rejected: rejected}
+func NewModuleState(manifest modapi.Info, enabled, loaded, appliedOff, rejected bool) ModuleState {
+	return ModuleState{manifest: manifest, enabled: enabled, loaded: loaded, appliedOff: appliedOff, rejected: rejected}
 }
 
 // Capabilities is the view of a single manager's integration graph and module state.
@@ -141,7 +141,7 @@ func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.Integrat
 		}
 	}
 	switch {
-	case !m.loaded && m.bootOff:
+	case !m.loaded && m.appliedOff:
 		state = assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}
 	case !m.loaded:
 		state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
@@ -161,7 +161,7 @@ func (c *Capabilities) attachModule(key Key, m ModuleState, provider assistantwi
 	if provider.Official {
 		lifecycle.Loaded = provider.Loaded
 	}
-	lifecycle.RestartRequired = compiled && !lifecycle.HotReload && !m.rejected && m.enabled == m.bootOff
+	lifecycle.RestartRequired = compiled && !lifecycle.HotReload && !m.rejected && m.enabled == m.appliedOff
 	switch {
 	case !compiled:
 		lifecycle.Reason = assistantwire.CapabilityLifecycleReason(i18n.T(c.lang, "extension-catalog.module_from_extension"))
