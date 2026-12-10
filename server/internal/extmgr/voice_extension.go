@@ -260,7 +260,7 @@ func voiceModule() (modapi.ExtensionModule, bool) {
 // isVoiceProvider says whether p provides the voice extension the host keeps its guarantees for: the built-in, or the
 // official package of its id (approvedModuleProvider), which the owner may have upgraded the built-in to or installed
 // fresh in a build without it. A local upload or a private market's package of the id never is. It may take the
-// markets' lock, so it is never called while the registry's is held.
+// markets' lock.
 func (ps *extensions) isVoiceProvider(p *extension.Extension) bool {
 	if p == nil {
 		return false
