@@ -173,8 +173,9 @@ func (h *Hub) setupPeerHTTP(l *peerLink) {
 			compat.SetHeader(pr.Out.Header, hdrPeerTTL, strconv.Itoa(meshTTLOf(pr.In.Context())-1))
 			pr.Out.Header.Del("X-Forwarded-For")
 		},
-		Transport:     l.transport,
-		FlushInterval: -1,
+		Transport:      l.transport,
+		FlushInterval:  -1,
+		ModifyResponse: nameWSProtocol,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
@@ -370,10 +371,15 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		kind := "lan"
 		if public {
 			kind = "public"
-			if retry := h.devtok.failures.retry(authSourceKey(r), time.Now(), h.cfg.Security); retry > 0 {
-				retryAfter(w, retry)
-				h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
-				return
+			// A request with a credential goes on to the center even from a blocked source: the center checks it
+			// first, as its own auth layer does (http.go authFailure), so a valid token next to whatever tripped the
+			// block is served and a refused one gets 429 below (#28863). Nothing else is worth asking the center.
+			if !presentsCredential(r) {
+				if retry := h.devtok.failures.retry(authSourceKey(r), time.Now(), h.cfg.Security); retry > 0 {
+					retryAfter(w, retry)
+					h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
+					return
+				}
 			}
 		}
 		ip := remoteIP(r)
@@ -409,6 +415,8 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			// The primary can verify this member's mesh identity. The member keeps its own master token local.
 			compat.SetHeader(forward.Header, hdrPeerLocal, h.hubID())
 			forward.Header.Del("Authorization")
+		} else {
+			forward = wsAuthForCenter(forward)
 		}
 		tok := requestToken(r)
 		cw := &codeWriter{
@@ -417,6 +425,10 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 				h.cachePeerAuth(tok, p)
 			},
 		}
+		// A published page's routes answer 401 to visitors with an ended sign-in: that is no device-token guess.
+		if public && !isPublicArtifactRoute(r.URL.Path) {
+			cw.onRefused = func() bool { return h.chargeRefusal(w, r) }
+		}
 		if extID, leaf, ok := isVoiceExtensionPath(r.URL.Path); ok {
 			h.serveMemberVoiceRoute(cw, r, forward, next, extID, leaf)
 		} else if key, ok := isExtensionListRequest(r); ok {
@@ -424,11 +436,74 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		} else {
 			h.forwardToCenter(cw, forward)
 		}
-		// A published page's routes answer 401 to visitors with an ended sign-in: that is no device-token guess.
-		if public && cw.code == http.StatusUnauthorized && !isPublicArtifactRoute(r.URL.Path) {
-			h.devtok.failures.fail(authSourceKey(r), time.Now(), h.cfg.Security)
-		}
 	})
+}
+
+// presentsCredential: r carries a credential in a form some hub version reads (the Authorization header, ?token=,
+// ?sig=, a persona-auth. WebSocket subprotocol), read the way the auth layer reads them (http.go auth).
+func presentsCredential(r *http.Request) bool {
+	if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") != "" || r.URL.Query().Get("token") != "" ||
+		hasQueryParam(r.URL.RawQuery, urlSignParam) {
+		return true
+	}
+	tok, _, ok := extractWSSubprotocolToken(r)
+	return ok && tok != ""
+}
+
+// chargeRefusal: the center refused the credential a public request presented (peerAuthRefused on its 401). A
+// source blocked already is answered 429 in the center's stead, as the center answers its own (authFailure), and
+// true says the center's answer is dropped; otherwise the failure counts against the source.
+func (h *Hub) chargeRefusal(w http.ResponseWriter, r *http.Request) bool {
+	key, now := authSourceKey(r), time.Now()
+	if retry := h.devtok.failures.retry(key, now, h.cfg.Security); retry > 0 {
+		for _, name := range [...]string{"Content-Length", "Content-Encoding", "Content-Type", "Content-Range", "Etag", "Last-Modified", "Trailer"} {
+			w.Header().Del(name) // the center's 401 body is not the one written
+		}
+		retryAfter(w, retry)
+		h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
+		return true
+	}
+	h.devtok.failures.fail(key, now, h.cfg.Security)
+	return false
+}
+
+// wsProtocolKey marks a request whose WebSocket token wsAuthForCenter moved: the value is the subprotocol the
+// browser offered besides it, which the 101 must name (the link proxy's ModifyResponse).
+type wsProtocolKey struct{}
+
+// wsAuthForCenter moves the token of a persona-auth. subprotocol (url_sign.go) on /api/v1/ws into the Authorization
+// header, which every center version reads. A web app as new as this member sends its token only in the subprotocol,
+// and a center older than that (#27877) refused the socket with 401 although the token was valid (#28863). Such a
+// center also names no subprotocol in its 101, and a browser that offered one fails the handshake without it: the
+// request carries the one to name (wsProtocolKey). A request with an Authorization header of its own goes as it is.
+func wsAuthForCenter(r *http.Request) *http.Request {
+	if r.URL.Path != "/api/v1/ws" || r.Header.Get("Authorization") != "" {
+		return r
+	}
+	tok, moved, ok := extractWSSubprotocolToken(r)
+	if !ok || tok == "" {
+		return r
+	}
+	moved.Header.Set("Authorization", "Bearer "+tok)
+	for _, offered := range moved.Header.Values("Sec-WebSocket-Protocol") {
+		for item := range strings.SplitSeq(offered, ",") {
+			if strings.TrimSpace(item) == wsAuthSubprotocol {
+				return moved.WithContext(context.WithValue(moved.Context(), wsProtocolKey{}, wsAuthSubprotocol))
+			}
+		}
+	}
+	return moved
+}
+
+// nameWSProtocol names the subprotocol wsAuthForCenter kept for the browser when the center's 101 names none.
+func nameWSProtocol(res *http.Response) error {
+	if res.StatusCode != http.StatusSwitchingProtocols || res.Request == nil || res.Header.Get("Sec-WebSocket-Protocol") != "" {
+		return nil
+	}
+	if want, _ := res.Request.Context().Value(wsProtocolKey{}).(string); want != "" {
+		res.Header.Set("Sec-WebSocket-Protocol", want)
+	}
+	return nil
 }
 
 // forwardToCenter passes a request on toward the center, or answers 503 center_unreachable.
@@ -487,12 +562,22 @@ type codeWriter struct {
 	http.ResponseWriter
 	code       int
 	onPeerAuth func(principal)
+	// onRefused runs on a 401 whose verdict is peerAuthRefused; true: it answered instead, and the center's answer is
+	// dropped.
+	onRefused func() bool
+	answered  bool
 }
 
 func (c *codeWriter) WriteHeader(code int) {
+	if c.answered {
+		return
+	}
+	refused := false
 	if raw := c.Header().Get(hdrPeerAuth); raw != "" {
 		c.Header().Del(hdrPeerAuth)
-		if c.onPeerAuth != nil {
+		if raw == peerAuthRefused {
+			refused = true
+		} else if c.onPeerAuth != nil {
 			if p, ok := decodePeerAuth(raw); ok {
 				c.onPeerAuth(p)
 			}
@@ -500,6 +585,10 @@ func (c *codeWriter) WriteHeader(code int) {
 	}
 	if c.code == 0 {
 		c.code = code
+		if refused && code == http.StatusUnauthorized && c.onRefused != nil && c.onRefused() {
+			c.answered = true
+			return
+		}
 	}
 	c.ResponseWriter.WriteHeader(code)
 }
@@ -507,6 +596,9 @@ func (c *codeWriter) WriteHeader(code int) {
 func (c *codeWriter) Write(b []byte) (int, error) {
 	if c.code == 0 {
 		c.WriteHeader(http.StatusOK)
+	}
+	if c.answered {
+		return len(b), nil
 	}
 	return c.ResponseWriter.Write(b)
 }

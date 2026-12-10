@@ -499,7 +499,7 @@ func (h *Hub) tokenRoutes(api *http.ServeMux) {
 				// A failed trade is a failed credential, refused and counted as the auth middleware does (http.go
 				// authFailure): a blocked source gets 429. A member that forwarded the request already counts the 401
 				// against the source (peer_http.go memberForward).
-				failures, refused := h.authFailure(w, r, false)
+				failures, refused := h.authFailure(w, r, false, true)
 				if refused {
 					return
 				}
