@@ -4741,6 +4741,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.reconnected()
                 MeetingArtifacts.shared.reconnected()
+                HubMeetingAttendance.shared.reconnected()
             }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
@@ -4977,6 +4978,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
                 MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+                HubMeetingAttendance.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
             }
         #else
         case .meetingLive:
