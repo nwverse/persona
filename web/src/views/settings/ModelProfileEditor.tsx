@@ -667,17 +667,30 @@ function PurposeBindingCard({
     model: (runsOn === inherited.provider ? inherited.model : undefined) || chosen?.model || (sameResolvedProvider ? resolved?.model : undefined),
     effort: (runsOn === inherited.provider ? inherited.effort : undefined) || chosen?.effort || (sameResolvedProvider ? resolved?.effort : undefined),
   };
-  const resolvedDefaultEffort = resolvedEffortFallback(
-    followed.effort,
-    sameResolvedProvider ? resolved : undefined,
-    launcherList.list?.local_default,
-  );
   const allowOff = purpose.kind === "api" || id === "inbox.triage";
+  // For allow-off purposes with no saved effort, the hub resolution (often "off" for agent.delegate)
+  // is the truthful follow-default label. An inherited/provider effort must not make an empty choice
+  // look like a concrete variant level.
+  const resolvedEffort = sameResolvedProvider ? resolved?.effort?.trim() : undefined;
+  const resolvedDefaultEffort = allowOff && !entry.effort && resolvedEffort
+    ? resolvedEffort
+    : resolvedEffortFallback(
+        followed.effort,
+        sameResolvedProvider ? resolved : undefined,
+        launcherList.list?.local_default,
+      );
   const allowed = profilePurposeEfforts(purpose.kind, chosen, chosenAgent);
   const binding = launcherBindingState(launcherList.list, entry, followed, {
     allowed: allowOff ? ["off", ...allowed] : allowed,
     allowUnknown: allowOff || takesEffort(chosenAgent ?? "claude", chosen),
+    // Purpose bindings keep the chosen level as its own field and leave empty/off untouched;
+    // launcher overrides and tier candidates intentionally keep the suffix-only normalization.
+    keepEffortField: true,
+    preserveEmptyEffort: allowOff,
   });
+  // ProfileEffortSelect prefers the helper's variant-recommended default effort over the parent
+  // default. For an empty allow-off choice the resolved default (e.g. Off) must win instead.
+  const effortBinding = allowOff && !entry.effort ? { ...binding, defaultEffort: undefined } : binding;
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
   const activeModel = (binding.model || followed.model || "").trim();
@@ -831,7 +844,7 @@ function PurposeBindingCard({
           {(effortAllowed || entry.effort) && !isOrch && (
             <ProfileEffortSelect
               chosen={chosen}
-              launcherBinding={binding}
+              launcherBinding={effortBinding}
               discoveredModels={apiModels.models}
               model={entry.model}
               followed={followed}

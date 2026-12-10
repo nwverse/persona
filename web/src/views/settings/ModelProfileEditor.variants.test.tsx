@@ -21,6 +21,12 @@ const purpose: ModelPurpose = {
   override: {}, effective: { provider: "launcher.agy", model: `${neon}-medium` }, fields: ["provider", "model", "effort"],
   provider_ids: providers.map((provider) => provider.id),
 };
+// The hub catalog classifies agent.delegate as an API/background purpose that allows an explicit off state.
+const delegatePurpose: ModelPurpose = {
+  id: "agent.delegate", name: "Agent delegate", group: "group_default", kind: "api", revision: 1,
+  override: {}, effective: {}, fields: ["provider", "model", "effort"],
+  provider_ids: providers.map((provider) => provider.id),
+};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -31,12 +37,36 @@ const effort = (scope: ParentNode, label = t("settings-modelconfiguration.effort
 const launcherEffort = (name: string) => effort(card(`launcher-${name}`), t("settings-modelprofiles.field_effort"));
 const modelPicker = (scope: ParentNode) =>
   [...scope.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].filter((node) => !node.closest("[data-launcher-extra-fields]")).at(-1)!;
+const saveButton = () =>
+  [...host.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === t("settings-modelprofiles.save"))!;
 
-async function render(profile: Partial<ModelProfile>) {
-  await act(async () => root.render(<ModelProfileEditor manager="assistant" revision={2}
+async function render(profile: Partial<ModelProfile>, revision = 2) {
+  await act(async () => root.render(<ModelProfileEditor manager="assistant" revision={revision}
     profile={{ id: "test-profile", name: "Test profile", changes: [], ...profile }}
-    purposes={[purpose]} providers={providers} busy={false} error="" conflict={false}
+    purposes={[purpose, delegatePurpose]} providers={providers} busy={false} error="" conflict={false}
     onSave={saved} onReload={async () => {}} onCancel={() => {}} />));
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function setProfileName(value: string) {
+  const input = host.querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelprofiles.name")}"]`)!;
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setValue.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function pickModelByPrefix(scope: ParentNode, prefix: string) {
+  if (modelPicker(scope).getAttribute("aria-expanded") !== "true") await act(async () => modelPicker(scope).click());
+  const option = [...scope.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((node) => node.textContent?.startsWith(prefix));
+  expect(option).toBeDefined();
+  await act(async () => option!.click());
 }
 
 async function choose(select: HTMLSelectElement, value: string) {
@@ -100,7 +130,7 @@ it("hydrates purpose, managed launcher, and preset variants and cleans legacy fi
   expect([effort(purposeCard).value, launcherEffort("agy").value, effort(presetCard).value]).toEqual(["high", "high", "medium"]);
   await save();
   expect(saved).toHaveBeenLastCalledWith(expect.objectContaining({
-    purposes: { assistant: { provider: "launcher.agy", model: `${neon}-high` } },
+    purposes: { assistant: { provider: "launcher.agy", model: `${neon}-high`, effort: "high" } },
     launchers: { agy: { model: `${neon}-high`, effort: "" } },
     tiers: { review: { launcher: "agy", model: `${neon}-medium` } },
   }));
@@ -108,7 +138,7 @@ it("hydrates purpose, managed launcher, and preset variants and cleans legacy fi
   for (const select of [effort(purposeCard), launcherEffort("agy"), effort(presetCard)]) await choose(select, "xhigh");
   await save();
   expect(saved).toHaveBeenLastCalledWith(expect.objectContaining({
-    purposes: { assistant: { provider: "launcher.agy", model: `${neon}-xhigh` } },
+    purposes: { assistant: { provider: "launcher.agy", model: `${neon}-xhigh`, effort: "xhigh" } },
     launchers: { agy: { model: `${neon}-xhigh`, effort: "" } },
     tiers: { review: { launcher: "agy", model: `${neon}-xhigh` } },
   }));
@@ -130,7 +160,7 @@ it("maps inherited effort edits and defaults a newly picked preset to Medium", a
   expect(effort(preset).value).toBe("medium");
   await save();
   expect(saved).toHaveBeenLastCalledWith(expect.objectContaining({
-    purposes: { assistant: { model: `${neon}-high` } },
+    purposes: { assistant: { model: `${neon}-high`, effort: "high" } },
     tiers: { review: { launcher: "agy", model: `${neon}-medium` } },
   }));
 });
@@ -268,4 +298,94 @@ it("clears stale speed when switching a tier candidate from codex to agy", async
     tiers: { review: { launcher: "agy" } },
   }));
   expect(saved.mock.calls.at(-1)?.[0]?.tiers?.review).not.toHaveProperty("speed");
+});
+
+it("does not materialize an empty agent.delegate effort when an unrelated field is saved", async () => {
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium` } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  });
+  await settle();
+  const scope = card("purpose-agent.delegate");
+  const select = effort(scope);
+  expect(select.value).toBe("");
+  expect(select.selectedOptions[0]?.textContent).toBe(
+    t("settings-modelconfiguration.api_effort_inherit", { effort: t("settings-modelconfiguration.api_effort_off") }),
+  );
+  // Catalog canonicalization must not rewrite the untouched card or mark the profile dirty.
+  expect(saveButton().disabled).toBe(true);
+
+  await setProfileName("Renamed profile");
+  await save();
+  const binding = saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"];
+  expect(binding).toEqual({ provider: "launcher.agy", model: `${neon}-medium` });
+  expect(binding).not.toHaveProperty("effort");
+});
+
+it("keeps an empty agent.delegate effort empty when only the model is changed", async () => {
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium` } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  });
+  await settle();
+  const scope = card("purpose-agent.delegate");
+  await pickModelByPrefix(scope, "Gemini 4 Flash");
+  await settle();
+  const select = effort(scope);
+  expect(select.value).toBe("");
+  expect(select.selectedOptions[0]?.textContent).toContain(t("settings-modelconfiguration.api_effort_off"));
+
+  await save();
+  const binding = saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"];
+  expect(binding).toEqual({ provider: "launcher.agy", model: "gemini-4-flash" });
+  expect(binding).not.toHaveProperty("effort");
+});
+
+it("keeps an explicit agent.delegate off token when the model is changed", async () => {
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  });
+  await settle();
+  const scope = card("purpose-agent.delegate");
+  expect(effort(scope).value).toBe("off");
+  await pickModelByPrefix(scope, "Gemini 4 Flash");
+  await settle();
+  expect(effort(scope).value).toBe("off");
+
+  await save();
+  expect(saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"]).toEqual({
+    provider: "launcher.agy", model: "gemini-4-flash", effort: "off",
+  });
+});
+
+it("saves an explicitly chosen agent.delegate level and stays stable after reopening", async () => {
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium` } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-medium`, effort: "off" } },
+  });
+  await settle();
+  const scope = card("purpose-agent.delegate");
+  await choose(effort(scope), "high");
+  await settle();
+  await save();
+  expect(saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"]).toEqual({
+    provider: "launcher.agy", model: `${neon}-high`, effort: "high",
+  });
+
+  // Reopen the saved binding with a fresh revision; catalog normalization must not dirty it again.
+  saved.mockClear();
+  await render({
+    purposes: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-high`, effort: "high" } },
+    purposes_resolved: { "agent.delegate": { provider: "launcher.agy", model: `${neon}-high`, effort: "high" } },
+  }, 3);
+  await settle();
+  expect(effort(card("purpose-agent.delegate")).value).toBe("high");
+  expect(saveButton().disabled).toBe(true);
+
+  await setProfileName("Renamed again");
+  await save();
+  expect(saved.mock.calls.at(-1)?.[0]?.purposes?.["agent.delegate"]).toEqual({
+    provider: "launcher.agy", model: `${neon}-high`, effort: "high",
+  });
 });
