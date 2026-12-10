@@ -809,18 +809,3 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 	}
 	return err
 }
-
-// Execution controls may only refer to the active physical source. A retired
-// reference must never select an unrelated same-ID item in the new engine.
-func activeLogicalItemID(active conversationlog.Segment, ref string) (string, error) {
-	if id, source, ok := proto.ParseSegmentItemID(ref); ok {
-		if active.Ordinal > 1 && active.ID == id {
-			return source, nil
-		}
-		return "", db.ErrConversationEpoch
-	}
-	if active.Ordinal == 1 {
-		return ref, nil
-	}
-	return "", db.ErrConversationEpoch
-}

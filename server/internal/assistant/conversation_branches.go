@@ -137,8 +137,7 @@ func (s *Service) isRewindAssistantConversation(ctx context.Context, machine, si
 	if c, ok := s.historySession(ctx, machine, sid); ok {
 		return c.Assistant
 	}
-	cfg := s.settings(ctx)
-	if sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine()) {
+	if s.branchIsMain(ctx, machine, sid) {
 		return true
 	}
 	if s.supervises(ctx, sid) {
@@ -194,11 +193,6 @@ func (s *Service) clearEditGroup(machine, sid string, groupID proto.BranchGroupI
 	}
 }
 
-func (s *Service) markHistoryDirtyForRewind(machine, sid string) {
-	s.historyChanged(machine, sid)
-	s.historyWake()
-}
-
 // handleSessionRewind intercepts session.rewind for both Assistant conversations and Agent sessions:
 // enforces the operational kill switch on Assistant conversations, snapshots [target .. tail] into
 // conversation_branches as pending BEFORE forwarding to the node, commits on success (or discards
@@ -225,7 +219,7 @@ func (s *Service) handleSessionRewind(ctx context.Context, machine string, call 
 				return nil, db.ErrConversationDeleted
 			}
 			if c.MachineID != machine || c.SessionID != sid {
-				return nil, logicalRefusal(ctx, "private_segment")
+				return nil, s.historyRefusal(ctx, "private_segment")
 			}
 			if c.Switch != nil && c.Switch.Phase != "active" {
 				return nil, &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
@@ -343,7 +337,7 @@ func (s *Service) handleSessionRewind(ctx context.Context, machine string, call 
 
 func (s *Service) dispatchSessionRewind(ctx context.Context, machine string, call devicewire.NodeCall, logicalConv *db.LogicalConversation) (json.RawMessage, error) {
 	if logicalConv != nil {
-		out, handled, err := s.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
+		out, handled, err := s.logicalRewindCall(ctx, machine, call)
 		if handled {
 			return out, err
 		}
@@ -1092,7 +1086,7 @@ func (s *Service) fetchNodeBranchPoints(ctx context.Context, machine, sid string
 	}
 	var raw json.RawMessage
 	if logicalSegID != "" || targetMachine != machine || targetSID != sid {
-		raw, err = s.logicalPhysical(readOnlyPhysical(cctx), targetMachine, assistantwire.DeviceSessionBranches, json.RawMessage(params))
+		raw, err = s.readOnlyLogicalPhysical(cctx, targetMachine, assistantwire.DeviceSessionBranches, json.RawMessage(params))
 	} else if d := s.physicalDevices(); d != nil {
 		raw, err = d.CallNode(cctx, targetMachine, assistantwire.DeviceSessionBranches, params)
 	} else if s.hub != nil {
@@ -1182,24 +1176,10 @@ func (s *Service) branchFeedItems(ctx context.Context, conversation string, ids 
 			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
 		}
 	} else {
-		want := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			want[string(id)] = true
-		}
-		s.tasks.mu.Lock()
-		for _, it := range s.tasks.feed[conversation] {
-			if want[it.ID] {
-				items = append(items, it)
-			}
-		}
-		s.tasks.mu.Unlock()
+		items = s.branchCachedFeed(conversation, ids)
 		slices.SortFunc(items, func(a, b FeedItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
 	}
-	for i, item := range items {
-		items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
-	}
-	s.settleCards(ctx, items)
-	s.fileCards(ctx, items)
+	s.presentBranchFeed(ctx, items)
 	if items == nil {
 		return []FeedItem{}
 	}
@@ -1220,9 +1200,7 @@ func (s *Service) handleGetConversationBranch(w http.ResponseWriter, r *http.Req
 		apierr.Write(w, http.StatusBadRequest, errors.New("machine_id, session_id, and branch_id are required"))
 		return
 	}
-	if s.devs != nil {
-		mid = s.devs.Canonical(mid)
-	}
+	mid = s.canonicalMachine(mid)
 	if r.Header.Get(RoleHeader) == roleExtension && s.feedHiddenFromExtension(ctx, sid) {
 		apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 		return
@@ -1429,7 +1407,7 @@ func (s *Service) serveNodeBranchSubtree(w http.ResponseWriter, ctx context.Cont
 	}
 	var raw json.RawMessage
 	if logicalSeg != nil {
-		raw, err = s.logicalPhysical(readOnlyPhysical(ctx), targetMachine, assistantwire.DeviceSessionBranchSubtree, json.RawMessage(params))
+		raw, err = s.readOnlyLogicalPhysical(ctx, targetMachine, assistantwire.DeviceSessionBranchSubtree, json.RawMessage(params))
 	} else if d := s.physicalDevices(); d != nil {
 		raw, err = d.CallNode(ctx, targetMachine, assistantwire.DeviceSessionBranchSubtree, params)
 	} else if s.hub != nil {

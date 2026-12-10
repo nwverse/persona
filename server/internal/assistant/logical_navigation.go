@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,7 +54,7 @@ func (s *Service) logicalInputPreviews(ctx context.Context, st logicalConversati
 		if !source.Matches(scoped) {
 			return nil, errors.New("invalid source input previews")
 		}
-		if err := observeNavigationSource(ctx, st, seg, source.History); err != nil {
+		if err := s.observeReadSource(ctx, st, seg, source.History); err != nil {
 			return nil, err
 		}
 		for _, pos := range source.Inputs {
@@ -119,7 +118,7 @@ func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversation
 		if !source.Matches(scoped) {
 			return nil, errors.New("invalid source item window")
 		}
-		if err := observeNavigationSource(ctx, st, seg, source.History); err != nil {
+		if err := s.observeReadSource(ctx, st, seg, source.History); err != nil {
 			return nil, err
 		}
 		from, to, err := seg.Span(source.FromSeq, source.ToSeq)
@@ -165,8 +164,4 @@ func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversation
 		return nil, errors.New("invalid logical item window")
 	}
 	return json.Marshal(out)
-}
-
-func observeNavigationSource(ctx context.Context, st logicalConversationStore, seg conversationlog.Segment, history string) error {
-	return observeReadSource(ctx, st, seg, history)
 }

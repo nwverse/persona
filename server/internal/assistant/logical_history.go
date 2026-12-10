@@ -51,9 +51,9 @@ func historySegments(c *db.LogicalConversation, includeBeforeClear bool) []conve
 // Unchanged generations skip Postgres entirely to avoid needless transactions and NOWAIT locks;
 // transient ErrConversationSwitchBusy contention during read-path metadata updates is treated
 // as non-fatal because checkLogicalRead enforces snapshot consistency at the end of the read.
-func observeReadSource(ctx context.Context, st logicalConversationStore, seg conversationlog.Segment, history string) error {
+func (s *Service) observeReadSource(ctx context.Context, st logicalConversationStore, seg conversationlog.Segment, history string) error {
 	if history == "" {
-		return logicalRefusal(ctx, "missing_generation")
+		return s.historyRefusal(ctx, "missing_generation")
 	}
 	if seg.SourceHistory == history {
 		return nil
@@ -73,7 +73,7 @@ func (s *Service) physicalHistoryCall(ctx context.Context, machine, method strin
 	}
 	data, handled, err := s.historyCall(ctx, machine, method, raw)
 	if !handled {
-		data, err = s.logicalPhysical(readOnlyPhysical(ctx), machine, method, p)
+		data, err = s.readOnlyLogicalPhysical(ctx, machine, method, p)
 	}
 	if err != nil {
 		return err
@@ -104,7 +104,8 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 		if err != nil {
 			return nil, err
 		}
-		h := mainHandoff{Partial: page.Partial}
+		partial, summary := page.Partial, ""
+		var recent []prompts.HandoffTurn
 		if hs, ok := s.store().(conversationHistoryStore); ok {
 			segs := historySegments(c, false)
 			for i := len(segs) - 1; i >= 0; i-- {
@@ -114,7 +115,7 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 					return nil, e
 				}
 				if source != nil && source.SummaryKnown {
-					h.Summary = source.Summary
+					summary = source.Summary
 					break
 				}
 			}
@@ -126,7 +127,7 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 				continue
 			}
 			if it.Stored != nil && !it.Stored.Complete {
-				h.Partial = true
+				partial = true
 				continue
 			}
 			if p.SkipBackground && background {
@@ -136,12 +137,9 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 			if text == "" {
 				continue
 			}
-			h.Recent = append(h.Recent, struct {
-				Role string `json:"role"`
-				Text string `json:"text"`
-			}{it.Role, clip(text, 800)})
+			recent = append(recent, prompts.HandoffTurn{Role: it.Role, Text: clip(text, 800)})
 		}
-		return json.Marshal(boundLogicalHandoff(h))
+		return s.logicalHandoffJSON(summary, recent, partial)
 	}
 	if p.UserInputs {
 		return s.logicalUserInputs(ctx, st, c, p)
@@ -156,19 +154,19 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p historyParams) (json.RawMessage, error) {
 	segs := visibleSegments(c)
 	if len(segs) == 0 {
-		return nil, logicalRefusal(ctx, "unavailable")
+		return nil, s.historyRefusal(ctx, "unavailable")
 	}
 	seg, source := segs[0], p.ItemID
 	if id, item, ok := proto.ParseSegmentItemID(p.ItemID); ok {
 		i := slices.IndexFunc(segs, func(candidate conversationlog.Segment) bool { return candidate.Ordinal > 1 && candidate.ID == id })
 		if i < 0 {
-			return nil, logicalRefusal(ctx, "private_segment")
+			return nil, s.historyRefusal(ctx, "private_segment")
 		}
 		seg, source = segs[i], item
 	}
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
-		return nil, logicalRefusal(ctx, "unavailable")
+		return nil, s.historyRefusal(ctx, "unavailable")
 	}
 	segCtx := logicalSegmentContext(ctx, seg, p.Strict)
 	check := func() error {
@@ -176,7 +174,7 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 		if err := s.physicalHistoryCall(segCtx, seg.MachineID, DeviceSessionItems, map[string]any{"session_id": seg.SessionID, "limit": 1, "lazy_images": true, "strict_read": p.Strict}, &tail); err != nil {
 			return err
 		}
-		if err := observeReadSource(ctx, st, seg, tail.History); err != nil {
+		if err := s.observeReadSource(ctx, st, seg, tail.History); err != nil {
 			return err
 		}
 		return s.checkLogicalRead(ctx, st, c)
@@ -196,7 +194,7 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 		return nil, err
 	}
 	if !ok || projected.ID != p.ItemID {
-		return nil, logicalRefusal(ctx, "private_segment")
+		return nil, s.historyRefusal(ctx, "private_segment")
 	}
 	projected.RetiredSegment = projected.RetiredSegment || seg.State == "retired"
 	if method == "session.image" {
@@ -321,7 +319,7 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 			innerCtx := withHistoryPageMeta(segCtx, segMeta)
 			var source historyPage
 			if err := s.physicalHistoryCall(innerCtx, seg.MachineID, DeviceSessionItems, params, &source); err != nil {
-				if isMissingTranscriptErr(err) && s.isUnwrittenSegmentReadable(ctx, c, seg) {
+				if s.historyMissingTranscript(err) && s.isUnwrittenSegmentReadable(ctx, c, seg) {
 					var spanErr error
 					coverage, end, spanErr = mergeLogicalSpan(coverage, end, seg, 0, 0)
 					if spanErr != nil {
@@ -351,15 +349,15 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 					}
 					break
 				}
-				return page, logicalRefusal(ctx, "missing_generation")
+				return page, s.historyRefusal(ctx, "missing_generation")
 			}
 			if source.Partial {
 				// Never let a degraded durable fallback overwrite a segment's observed source
 				// generation or project items from a mismatched/stale generation.
 				if seg.SourceHistory != "" && source.History != seg.SourceHistory {
-					return page, logicalRefusal(ctx, "unavailable")
+					return page, s.historyRefusal(ctx, "unavailable")
 				}
-			} else if err := observeReadSource(ctx, st, seg, source.History); err != nil {
+			} else if err := s.observeReadSource(ctx, st, seg, source.History); err != nil {
 				return page, err
 			}
 			strictQueried++
@@ -588,7 +586,7 @@ func (s *Service) logicalUserInputs(ctx context.Context, st logicalConversationS
 		}
 		var source proto.UserInputIndex
 		if err := s.physicalHistoryCall(segCtx, seg.MachineID, DeviceSessionItems, params, &source); err != nil {
-			if isMissingTranscriptErr(err) && s.isUnwrittenSegmentReadable(ctx, c, seg) {
+			if s.historyMissingTranscript(err) && s.isUnwrittenSegmentReadable(ctx, c, seg) {
 				continue
 			}
 			return nil, err
@@ -597,7 +595,7 @@ func (s *Service) logicalUserInputs(ctx context.Context, st logicalConversationS
 			return nil, errors.New("incomplete source input positions")
 		}
 		if source.History != "" {
-			if err := observeReadSource(ctx, st, seg, source.History); err != nil {
+			if err := s.observeReadSource(ctx, st, seg, source.History); err != nil {
 				return nil, err
 			}
 		}
@@ -622,4 +620,19 @@ func (s *Service) logicalUserInputs(ctx context.Context, st logicalConversationS
 	}
 	out.Total = len(out.Inputs)
 	return json.Marshal(out)
+}
+
+// Execution controls may only refer to the active physical source. A retired
+// reference must never select an unrelated same-ID item in the new engine.
+func activeLogicalItemID(active conversationlog.Segment, ref string) (string, error) {
+	if id, source, ok := proto.ParseSegmentItemID(ref); ok {
+		if active.Ordinal > 1 && active.ID == id {
+			return source, nil
+		}
+		return "", db.ErrConversationEpoch
+	}
+	if active.Ordinal == 1 {
+		return ref, nil
+	}
+	return "", db.ErrConversationEpoch
 }
