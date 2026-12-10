@@ -1,24 +1,36 @@
-package assistant
+package integrationcatalog
 
 import (
 	"cmp"
-	"context"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func (b *integrationBook) sections(ctx context.Context, node *integrationNode, reads integrationReads) []assistantwire.IntegrationSection {
+// Configuration is the result of reading one extension's settings form.
+type Configuration struct {
+	Groups []string
+	Err    error
+}
+
+// LegacyDetail renders the old settings response for an already resolved root.
+func (b *Book) LegacyDetail(root Key, sources uint8, config Configuration) assistantwire.IntegrationDetail {
+	node := b.nodes[root]
+	return assistantwire.IntegrationDetail{Item: b.displayItem(node), Sections: b.sections(node, config),
+		Availability: b.detailAvailability(node, sources)}
+}
+
+func (b *Book) sections(node *integrationNode, config Configuration) []assistantwire.IntegrationSection {
 	out := []assistantwire.IntegrationSection{}
-	if node.key.kind == assistantwire.IntegrationKindExtension {
-		out = append(out, integrationExtensionSections(ctx, node, reads)...)
+	if node.key.Kind == assistantwire.IntegrationKindExtension {
+		out = append(out, integrationExtensionSections(node, config)...)
 	}
 	for _, n := range append([]*integrationNode{node}, node.children...) {
 		state := n.item.Availability
 		if state.State == assistantwire.IntegrationStateModuleOff {
 			continue
 		}
-		switch n.key.kind {
+		switch n.key.Kind {
 		case assistantwire.IntegrationKindService:
 			connection := n.section(assistantwire.IntegrationSectionKindConnection, state, false)
 			connection.CredentialsReadOnly = n.credentialsReadOnly
@@ -47,21 +59,18 @@ func (b *integrationBook) sections(ctx context.Context, node *integrationNode, r
 	return out
 }
 
-func integrationExtensionSections(ctx context.Context, node *integrationNode, reads integrationReads) []assistantwire.IntegrationSection {
+func integrationExtensionSections(node *integrationNode, config Configuration) []assistantwire.IntegrationSection {
 	state := node.item.Availability
 	out := []assistantwire.IntegrationSection{
 		node.section(assistantwire.IntegrationSectionKindInformationAccess, integrationAvailable(), false),
 		node.section(assistantwire.IntegrationSectionKindLifecycle, state, node.readOnly),
 	}
-	ctx, cancel := context.WithTimeout(ctx, integrationReadTimeout)
-	defer cancel()
-	groups, err := reads.IntegrationConfiguration(ctx, string(node.key.id))
-	if err != nil {
+	if config.Err != nil {
 		return append(out, node.section(assistantwire.IntegrationSectionKindExtensionConfiguration,
 			integrationUnavailable(assistantwire.IntegrationReasonReadFailed), true))
 	}
 	byKind := make(map[assistantwire.IntegrationSectionKind][]assistantwire.IntegrationConfigurationGroup)
-	for _, hint := range groups {
+	for _, hint := range config.Groups {
 		group := assistantwire.IntegrationConfigurationGroup(hint)
 		kind := assistantwire.IntegrationSectionKindExtensionConfiguration
 		switch group {

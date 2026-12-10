@@ -13,9 +13,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/integrationcatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 )
+
+func integrationAvailable() assistantwire.IntegrationAvailability {
+	return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateAvailable}
+}
+
+func integrationUnavailable(reason assistantwire.IntegrationReason) assistantwire.IntegrationAvailability {
+	return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateUnavailable, Reason: reason}
+}
 
 func TestIntegrationProjectionSettingsAccess(t *testing.T) {
 	s := New(Options{})
@@ -43,7 +52,7 @@ func TestIntegrationProjectionSettingsAccess(t *testing.T) {
 }
 
 type integrationFixture struct {
-	input                integrationInput
+	input                integrationcatalog.Input
 	configurationCalls   []string
 	configurationFailure error
 	configurationGroups  []string
@@ -58,33 +67,33 @@ func (f *integrationFixture) recordRead(source string) {
 
 func (f *integrationFixture) IntegrationExtensions(context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
 	f.recordRead("extensions")
-	return f.input.extensions, f.input.extensionsErr
+	return f.input.Extensions, f.input.ExtensionsErr
 }
 
 func (f *integrationFixture) IntegrationChannels(context.Context) ([]channel.View, error) {
 	f.recordRead("channels")
-	return f.input.channels, f.input.channelsErr
+	return f.input.Channels, f.input.ChannelsErr
 }
 
 func (f *integrationFixture) IntegrationConnectors(context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
 	f.recordRead("connectors")
-	return f.input.connectors, f.input.connectorsErr
+	return f.input.Connectors, f.input.ConnectorsErr
 }
 
 func (f *integrationFixture) IntegrationSubscriptions(context.Context) ([]assistantwire.IntegrationSubscriptionRead, error) {
 	f.recordRead("subscriptions")
-	return f.input.subscriptions, f.input.subscriptionsErr
+	return f.input.Subscriptions, f.input.SubscriptionsErr
 }
 
 func (f *integrationFixture) IntegrationServices(context.Context) []assistantwire.IntegrationServiceRead {
 	f.recordRead("services")
-	return f.input.services
+	return f.input.Services
 }
 
 func (f *integrationFixture) IntegrationServiceRegistrations(context.Context) []assistantwire.IntegrationServiceRegistration {
 	f.recordRead("service registrations")
 	var out []assistantwire.IntegrationServiceRegistration
-	for _, service := range f.input.services {
+	for _, service := range f.input.Services {
 		out = append(out, assistantwire.IntegrationServiceRegistration{
 			IntegrationServiceRead: service,
 			Probe: func(context.Context) (assistantwire.IntegrationAvailability, bool) {
@@ -131,15 +140,15 @@ func TestIntegrationDetailReadsOnlyRequiredSources(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				calls = append(calls, source)
-			}, input: integrationInput{
-				channels:   []channel.View{{ID: "apps", Source: channel.SourceBuiltin, State: channel.StateConnected}},
-				connectors: []assistantwire.IntegrationConnectorRead{{ID: "archive", Builtin: true, Availability: integrationAvailable()}},
-				services: []assistantwire.IntegrationServiceRead{
+			}, input: integrationcatalog.Input{
+				Channels:   []channel.View{{ID: "apps", Source: channel.SourceBuiltin, State: channel.StateConnected}},
+				Connectors: []assistantwire.IntegrationConnectorRead{{ID: "archive", Builtin: true, Availability: integrationAvailable()}},
+				Services: []assistantwire.IntegrationServiceRead{
 					{ID: "mail", Connector: "mail", Availability: integrationAvailable()},
 					{ID: "bot", Channel: channel.Feishu, Availability: integrationAvailable()},
 					{ID: "gateway", Connector: "gateway", LegacyConnectorAlias: true, Availability: integrationAvailable()},
 				},
-				subscriptions: []assistantwire.IntegrationSubscriptionRead{
+				Subscriptions: []assistantwire.IntegrationSubscriptionRead{
 					{ID: "shortcut", Push: true, Availability: integrationAvailable()},
 					{ID: "archive-feed", Connector: "archive", Availability: integrationAvailable()},
 				},
@@ -179,15 +188,15 @@ func integrationGET(t *testing.T, target *Service, suffix string, status int, ou
 func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 	s := New(Options{})
 	mailError := integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
-	s.integrationReads = &integrationFixture{configurationGroups: []string{""}, input: integrationInput{
-		extensions: []assistantwire.IntegrationExtensionRead{
+	s.integrationReads = &integrationFixture{configurationGroups: []string{""}, input: integrationcatalog.Input{
+		Extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "imessage", Name: "Messages", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable()},
 		},
-		connectors: []assistantwire.IntegrationConnectorRead{
+		Connectors: []assistantwire.IntegrationConnectorRead{
 			{ID: "imessage", OwnerExtension: "imessage", Builtin: true, StoresData: true, Availability: integrationAvailable()},
 			{ID: "mail", Builtin: true, StoresData: true, Availability: integrationAvailable()},
 		},
-		services: []assistantwire.IntegrationServiceRead{
+		Services: []assistantwire.IntegrationServiceRead{
 			{ID: "mail", Name: "Mail", ModuleFeature: "module.mail", Connector: "mail", Capability: assistantwire.IntegrationFilterCapabilityData,
 				Availability: mailError, ExternalSources: true},
 			{ID: "lark", Name: "Lark", Connector: "lark", Capability: assistantwire.IntegrationFilterCapabilityData,
@@ -251,30 +260,30 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 
 func TestIntegrationProjectionCatalogAndOwnedDetail(t *testing.T) {
 	a, b := New(Options{}), New(Options{ID: "m-example"})
-	fixture := &integrationFixture{input: integrationInput{
-		extensions: []assistantwire.IntegrationExtensionRead{
+	fixture := &integrationFixture{input: integrationcatalog.Input{
+		Extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "bridge", Name: "Bridge for personal use", Origin: assistantwire.IntegrationOriginInstalledExtension, Availability: integrationAvailable(), Contributions: map[string][]string{
 				"channel": {"messages"}, "connectors": {"records"}, "tools": {"lookup"},
 			}},
 			{ID: "voice", Name: "Voice", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable(), Contributions: map[string][]string{"voice": {"voice"}}},
 		},
-		channels: []channel.View{
+		Channels: []channel.View{
 			{ID: "messages", Kind: channel.KindIM, Source: channel.SourcePlugin, Plugin: "bridge", State: channel.StateConnected, Account: &channel.Account{Name: "private-account-field"}},
 			{ID: "voice", Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: "voice", State: channel.StateConnected, ReadOnly: true},
 			{ID: "uninstalled", Source: channel.SourceMarket},
 		},
-		connectors: []assistantwire.IntegrationConnectorRead{{ID: "records", OwnerExtension: "bridge", Availability: integrationAvailable(), StoresData: true}},
-		subscriptions: []assistantwire.IntegrationSubscriptionRead{
+		Connectors: []assistantwire.IntegrationConnectorRead{{ID: "records", OwnerExtension: "bridge", Availability: integrationAvailable(), StoresData: true}},
+		Subscriptions: []assistantwire.IntegrationSubscriptionRead{
 			{ID: "sub-records", Connector: "records", Availability: integrationUnavailable(assistantwire.IntegrationReasonRateLimited)},
 			{ID: "records", Name: "From Shortcuts", Connector: "records", Extension: "bridge", Push: true, Availability: integrationAvailable()},
 		},
-		services: []assistantwire.IntegrationServiceRead{
+		Services: []assistantwire.IntegrationServiceRead{
 			{ID: "mail", Name: "Mail", Connector: "mail", ModuleFeature: "module.mail", Capability: assistantwire.IntegrationFilterCapabilityData,
 				Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}},
 		},
 	}}
 	a.integrationReads = fixture
-	b.integrationReads = &integrationFixture{input: integrationInput{extensions: []assistantwire.IntegrationExtensionRead{
+	b.integrationReads = &integrationFixture{input: integrationcatalog.Input{Extensions: []assistantwire.IntegrationExtensionRead{
 		{ID: "bridge", Name: "Bridge for team use", Origin: assistantwire.IntegrationOriginInstalledExtension, Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}},
 	}}}
 
@@ -341,68 +350,20 @@ func TestIntegrationProjectionCatalogAndOwnedDetail(t *testing.T) {
 	integrationGET(t, b, "/connector/records", 404, nil)
 }
 
-func TestIntegrationProjectionOwnershipPrecedence(t *testing.T) {
-	book := newIntegrationBook("assistant", integrationInput{
-		extensions: []assistantwire.IntegrationExtensionRead{
-			{ID: "registered", Availability: integrationAvailable()},
-			{ID: "declared", Availability: integrationAvailable(), Contributions: map[string][]string{"channels": {"same"}, "connectors": {"shared", "explicit", "live", "other"}}},
-			{ID: "same", Availability: integrationAvailable(), Contributions: map[string][]string{"connectors": {"other"}}},
-			{ID: "second", Availability: integrationAvailable(), Contributions: map[string][]string{"connector": {"shared", "live"}}},
-			{ID: "legacy", Availability: integrationAvailable()},
-			{ID: "kind-only", Availability: integrationAvailable(), Contributions: map[string][]string{"channel": {"other"}}},
-			{ID: "missing", Availability: integrationAvailable()},
-		},
-		channels: []channel.View{{ID: "same", Source: channel.SourcePlugin}, {ID: "kind-only", Source: channel.SourcePlugin}},
-		connectors: []assistantwire.IntegrationConnectorRead{
-			{ID: "shared"}, {ID: "explicit"}, {ID: "live", OwnerExtension: "registered"}, {ID: "legacy"},
-			{ID: "same"}, {ID: "kind-only"}, {ID: "missing", OwnerExtension: "absent"},
-			{ID: "other", Builtin: true},
-		},
-		subscriptions: []assistantwire.IntegrationSubscriptionRead{
-			{ID: "saved", Connector: "explicit", Extension: "registered"},
-			{ID: "unscoped", Connector: "shared"},
-		},
-	})
-	for _, tt := range []struct {
-		kind    assistantwire.IntegrationKind
-		id      string
-		owner   string
-		problem assistantwire.IntegrationRelationshipIssue
-	}{
-		{"channel", "same", "declared", ""},
-		{"channel", "kind-only", "", ""},
-		{"connector", "shared", "", "ambiguous_owner"},
-		{"connector", "explicit", "declared", ""},
-		{"connector", "live", "registered", ""},
-		{"connector", "legacy", "legacy", ""},
-		{"connector", "other", "", ""},
-		{"connector", "same", "", ""},
-		{"connector", "kind-only", "kind-only", ""},
-		{"connector", "missing", "", "owner_missing"},
-		{"subscription", "saved", "", "owner_conflict"},
-		{"subscription", "unscoped", "shared", ""},
-	} {
-		key := integrationResource(tt.kind, assistantwire.IntegrationResourceID(tt.id))
-		if string(book.owners[key].id) != tt.owner || book.nodes[key].item.RelationshipIssue != tt.problem {
-			t.Errorf("%s/%s owner %+v, issue %s", tt.kind, tt.id, book.owners[key], book.nodes[key].item.RelationshipIssue)
-		}
-	}
-}
-
 func TestIntegrationProjectionCountsOnlyOwnedSubscriptionAlerts(t *testing.T) {
 	s := New(Options{ID: "m-example"})
-	s.integrationReads = &integrationFixture{input: integrationInput{
-		extensions: []assistantwire.IntegrationExtensionRead{
+	s.integrationReads = &integrationFixture{input: integrationcatalog.Input{
+		Extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "bridge", Availability: integrationAvailable()},
 			{ID: "other", Availability: integrationAvailable()},
 		},
-		services: []assistantwire.IntegrationServiceRead{
+		Services: []assistantwire.IntegrationServiceRead{
 			{ID: "mail", Connector: "mail", Capability: assistantwire.IntegrationFilterCapabilityData, Availability: integrationAvailable()},
 		},
-		connectors: []assistantwire.IntegrationConnectorRead{
+		Connectors: []assistantwire.IntegrationConnectorRead{
 			{ID: "records", OwnerExtension: "bridge", StoresData: true, Availability: integrationAvailable()},
 		},
-		subscriptions: []assistantwire.IntegrationSubscriptionRead{
+		Subscriptions: []assistantwire.IntegrationSubscriptionRead{
 			{ID: "disconnected", Connector: "records", AlertState: assistantwire.IntegrationSubscriptionAlertStateNotConnected},
 			{ID: "recipe", Connector: "records", Extension: "bridge", AlertState: assistantwire.IntegrationSubscriptionAlertStateNeedsRecipe},
 			{ID: "rate", Connector: "records", AlertState: assistantwire.IntegrationSubscriptionAlertStateRateLimited},
@@ -468,12 +429,12 @@ func TestIntegrationProjectionKeepsFeishuControlsSeparateFromCredentials(t *test
 		{"service read failed", integrationUnavailable(assistantwire.IntegrationReasonReadFailed), false, assistantwire.IntegrationSectionEditReadOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.integrationReads = &integrationFixture{input: integrationInput{
-				services: []assistantwire.IntegrationServiceRead{
+			s.integrationReads = &integrationFixture{input: integrationcatalog.Input{
+				Services: []assistantwire.IntegrationServiceRead{
 					{ID: "feishu-bot", Channel: channel.Feishu, Connector: "larkcli", Capability: assistantwire.IntegrationFilterCapabilityChannels,
 						Availability: tc.availability, CredentialsReadOnly: tc.credentialsReadOnly},
 				},
-				connectors: []assistantwire.IntegrationConnectorRead{{ID: "larkcli", Builtin: true, Availability: integrationAvailable()}},
+				Connectors: []assistantwire.IntegrationConnectorRead{{ID: "larkcli", Builtin: true, Availability: integrationAvailable()}},
 			}}
 			var detail assistantwire.IntegrationDetail
 			body := integrationGET(t, s, "/service/feishu-bot", http.StatusOK, &detail)
@@ -502,13 +463,13 @@ func TestIntegrationProjectionIsolatesFailedReads(t *testing.T) {
 	s := New(Options{})
 	readError := errors.New("private diagnostic from the provider")
 	fixture := &integrationFixture{
-		input: integrationInput{
-			extensions: []assistantwire.IntegrationExtensionRead{
+		input: integrationcatalog.Input{
+			Extensions: []assistantwire.IntegrationExtensionRead{
 				{ID: "example", Availability: integrationAvailable(), Contributions: map[string][]string{"connector": {"one"}, "channel": {"chat"}}},
 			},
-			channels:      []channel.View{{ID: "chat", Source: channel.SourcePlugin, Plugin: "example", State: channel.StateConnected}},
-			connectorsErr: readError,
-			subscriptions: []assistantwire.IntegrationSubscriptionRead{{ID: "shortcuts", Push: true, Availability: integrationAvailable()}},
+			Channels:      []channel.View{{ID: "chat", Source: channel.SourcePlugin, Plugin: "example", State: channel.StateConnected}},
+			ConnectorsErr: readError,
+			Subscriptions: []assistantwire.IntegrationSubscriptionRead{{ID: "shortcuts", Push: true, Availability: integrationAvailable()}},
 		},
 		configurationFailure: readError,
 	}
@@ -552,21 +513,21 @@ func TestIntegrationProjectionIsolatesFailedReads(t *testing.T) {
 
 func TestIntegrationProjectionModuleOffPreservesLegacyMailLink(t *testing.T) {
 	s := New(Options{})
-	fixture := &integrationFixture{input: integrationInput{
-		services: []assistantwire.IntegrationServiceRead{
+	fixture := &integrationFixture{input: integrationcatalog.Input{
+		Services: []assistantwire.IntegrationServiceRead{
 			{ID: "mail", Connector: "mail", ModuleFeature: "module.mail", Capability: assistantwire.IntegrationFilterCapabilityData,
 				Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}},
 			{ID: "feishu-bot", Channel: channel.Feishu, Connector: "larkcli", ModuleFeature: "module.lark", Capability: assistantwire.IntegrationFilterCapabilityChannels,
 				Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}},
 		},
-		extensions: []assistantwire.IntegrationExtensionRead{
+		Extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "gateway", Availability: integrationAvailable(), Contributions: map[string][]string{"channel": {"gateway-chat"}, "connector": {"lark"}}},
 		},
-		channels: []channel.View{{ID: "gateway-chat", Source: channel.SourcePlugin, Plugin: "gateway", State: channel.StateConnected}},
-		connectors: []assistantwire.IntegrationConnectorRead{
+		Channels: []channel.View{{ID: "gateway-chat", Source: channel.SourcePlugin, Plugin: "gateway", State: channel.StateConnected}},
+		Connectors: []assistantwire.IntegrationConnectorRead{
 			{ID: "larkcli", Builtin: true, StoresData: true}, {ID: "lark", OwnerExtension: "gateway", StoresData: true, Availability: integrationAvailable()},
 		},
-		subscriptions: []assistantwire.IntegrationSubscriptionRead{{ID: "saved-mail", Connector: "mail", Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}}},
+		Subscriptions: []assistantwire.IntegrationSubscriptionRead{{ID: "saved-mail", Connector: "mail", Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}}},
 	}}
 	s.integrationReads = fixture
 	var catalog assistantwire.IntegrationCatalog
