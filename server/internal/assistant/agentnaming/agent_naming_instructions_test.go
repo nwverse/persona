@@ -2,14 +2,9 @@ package agentnaming
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAgentNameInstructionExamples(t *testing.T) {
@@ -24,15 +19,15 @@ func TestAgentNameInstructionExamples(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.title, func(t *testing.T) {
-			s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, tc.name) })
+			s, f, calls := namingFixtureAN1(t, func(w http.ResponseWriter, r *http.Request) { namingReplyAN1(w, tc.name) })
 			f.sessions["server"][0].Title = tc.title
 			f.sessions["server"][0].Agent = "claude"
 			f.items[0].Text = tc.first
 			c := f.sessions["server"][0]
-			if !s.agentNaming().TryName(context.Background(), "server", c, time.Now()) || s.agentNaming().DisplayName("server", c) != tc.name {
+			if !s.TryName(context.Background(), "server", c, time.Now()) || s.DisplayName("server", c) != tc.name {
 				t.Fatal("instruction title did not become its task name")
 			}
-			if s.agentNaming().TryName(context.Background(), "server", c, time.Now()) || calls.Load() != 1 {
+			if s.TryName(context.Background(), "server", c, time.Now()) || calls.Load() != 1 {
 				t.Fatal("instruction correction repeated a paid call")
 			}
 			t.Logf("%q -> %q", tc.title, tc.name)
