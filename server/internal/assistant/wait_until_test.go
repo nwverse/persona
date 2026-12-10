@@ -356,7 +356,7 @@ func TestWaitUntilWorkerAdoptsSupervisorPark(t *testing.T) {
 	supervisorAt := time.Now().UTC().Add(-time.Minute)
 	mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
 		v.State = reviewParked
-		v.Reviews = []TaskReview{{At: supervisorAt, Verdict: reviewParked, Until: time.Now().Add(time.Hour), Reason: "deployment"}}
+		v.Reviews = []TaskReview{{At: supervisorAt, Verdict: reviewParked, Until: time.Now().Add(-time.Minute), Reason: "deployment"}}
 		return true
 	})
 	if res := s.agentTool(ctx, "box", "s2", "wait_until", waitUntilTestArgs("1h")); !res.IsError {
