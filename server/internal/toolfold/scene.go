@@ -72,8 +72,8 @@ var (
 // definitions with prompts.Tool and fails if a core grows past its cap. The Main, Ordinary and Space caps are
 // pinned to the measured byte totals for the eager task tools (#28419). The AgentLeader cap was re-baselined to
 // 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
-// measure 25,575 en compact bytes there (the design's 20,357 was measured at the older f674b2ed base; the growth
-// is upstream task_plan/task_review schema content, not a change to the core list). The cap still blocks growth.
+// fit within that baseline; the difference from the earlier estimate is upstream task_plan/task_review schema
+// content, not a change to the core list. The cap still blocks growth.
 const (
 	MainCoreBudget     = 42_292
 	LeaderCoreBudget   = 60 * 1024
@@ -107,7 +107,7 @@ func SceneBudget(scene Scene) int {
 	}
 }
 
-// foldingScene reports whether the ST1 folding policy owns the scene's core set. Background and Aside keep their
+// foldingScene reports whether the folding policy owns the scene's core set. Background and Aside keep their
 // existing narrow-list semantics and Guest is never folded (design #23568).
 func foldingScene(scene Scene) bool {
 	return SceneBudget(scene) > 0
