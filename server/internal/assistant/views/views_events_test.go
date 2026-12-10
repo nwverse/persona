@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"context"
@@ -10,20 +8,34 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
 
+// viewEventHub is the root's fake hub that hands the test each assistant_view message the apps are sent, with the
+// card store. Its ConversationEvent is the root's (Service.conversationEvent, broadcastEvent): the event as JSON to the
+// hub's Broadcast, for a conversation that was not deleted (none is here).
 type viewEventHub struct {
 	*fakeHub
+	store platform.Store
 	views chan wire.AssistantView
 }
 
-func (f *viewEventHub) Broadcast(ctx context.Context, b Broadcast) {
-	f.fakeHub.Broadcast(ctx, b)
+func (f *viewEventHub) Store() platform.Store { return f.store }
+
+func (f *viewEventHub) ConversationEvent(ctx context.Context, _ string, ev any) {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	f.Broadcast(ctx, raw)
+}
+
+func (f *viewEventHub) Broadcast(ctx context.Context, message json.RawMessage) {
 	var event struct {
 		Type string             `json:"type"`
 		View wire.AssistantView `json:"view"`
 	}
-	if json.Unmarshal(b.Message, &event) == nil && event.Type == "assistant_view" {
+	if json.Unmarshal(message, &event) == nil && event.Type == "assistant_view" {
 		select {
 		case f.views <- event.View:
 		default:
@@ -34,11 +46,10 @@ func (f *viewEventHub) Broadcast(ctx context.Context, b Broadcast) {
 func TestViewNotificationsCoalesceLatestVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the second ViewChanged gathers changes for passes on the bubble's clock
 		f := newFakeHub().withMachine()
-		f.ownModels = true // no fake model, unlike newViewService's hub: its server's listener would hold the bubble's clock
-		hub := &viewEventHub{fakeHub: f, views: make(chan wire.AssistantView, 4)}
-		s := newServiceOnOpts(t, f, &fakeViewsStore{}, Options{Hub: hub})
+		hub := &viewEventHub{fakeHub: f, store: &fakeViewsStore{}, views: make(chan wire.AssistantView, 4)}
+		s := New(hub)
 		for _, version := range []int64{1, 3, 2} {
-			s.viewsComp().ViewChanged(wire.AssistantView{ID: "view_example", Conversation: "conversation-a", Version: version})
+			s.ViewChanged(wire.AssistantView{ID: "view_example", Conversation: "conversation-a", Version: version})
 		}
 		select {
 		case v := <-hub.views:
@@ -48,7 +59,7 @@ func TestViewNotificationsCoalesceLatestVersion(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("coalesced event timed out")
 		}
-		if s.viewsComp().ViewEventsWaiting() != 0 {
+		if viewEventsWaiting(s) != 0 {
 			t.Fatal("event left queued")
 		}
 	})
