@@ -894,6 +894,14 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 		} else {
 			h.todo.Supervision = &v
 		}
+		// New work is on its way even when the scope change was refused (for example a deletion the owner must allow):
+		// the task must leave user_check and its To verify card must come down instead of staying up over a running
+		// Agent (#28527). The refusal text still tells the supervisor to record the scope through task_scope.
+		if fresh, reopened, reopenErr := s.reopenUserCheckForNewWork(ctx, h.todo.ID); reopenErr != nil {
+			s.logf("task %s: reopen user_check for new agent_send: %v", h.todo.ID, reopenErr)
+		} else if reopened {
+			h.todo = fresh
+		}
 	}
 	if _, err := s.appendFeed(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant,
 		"machine_id": h.run.MachineID, "session_id": h.run.SessionID}); err != nil {

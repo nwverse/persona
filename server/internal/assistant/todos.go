@@ -2884,6 +2884,27 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 	return err
 }
 
+// reopenUserCheckForNewWork returns the task back to ongoing when new work starts on a user_check task (#28527):
+// reopenTodo resets the ledger round and stamps ReopenedAt, so the old To verify ask turns stale and its Pass dies;
+// askChanged pushes the card withdrawal. No-op (false) outside user_check; the fresh todo lets callers drop a copy.
+func (s *Service) reopenUserCheckForNewWork(ctx context.Context, id string) (Todo, bool, error) {
+	cur, ok := s.todoNow(id)
+	if !ok {
+		return Todo{}, false, db.ErrTodoNotFound
+	}
+	if cur.Supervision == nil || cur.Supervision.State != reviewUserCheck {
+		return cur, false, nil
+	}
+	if err := s.reopenTodo(ctx, id); err != nil {
+		return cur, false, err
+	}
+	s.askChanged(ctx)
+	if fresh, ok := s.todoNow(id); ok {
+		return fresh, true, nil
+	}
+	return cur, true, nil
+}
+
 // reopenFailedTodo reopens a task whose agent did not start, for its start again (retryTask): its error cleared, the
 // same todo; not ok when another start or assistant reopened the failure failureAt names first (the todo as it is then).
 func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...time.Time) (Todo, *db.TodoRun, bool, error) {
