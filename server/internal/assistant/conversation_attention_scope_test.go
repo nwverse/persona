@@ -80,8 +80,8 @@ func TestMainConversationAttentionPrecomputedOnSessionList(t *testing.T) {
 }
 
 func TestMainConversationWaitingCountAndExactItems(t *testing.T) {
-	ft := newFleetTaskTest(t)
-	s := ft.s
+	s := newFleetTestNoStore(t).s // Count projection only; do not start the task fixture's session publications.
+	s.fleetTakeSnapshot(Snapshot{Profile: &Profile{MachineID: "server", Main: "conv1"}})
 	cards := []proto.Interaction{
 		{ID: "question", MachineID: "server", SessionID: "conv1", Kind: proto.IxQuestion, ToolName: "ask_user"},
 		{ID: "accepted", MachineID: "server", SessionID: "conv1", Kind: proto.IxQuestion, ToolName: "task_review", ToolInput: json.RawMessage(`{"verdict":"accepted"}`)},
@@ -101,7 +101,7 @@ func TestMainConversationWaitingCountAndExactItems(t *testing.T) {
 	}
 	s.fleet.mu.Unlock()
 
-	main := s.decorateInventory("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle}}, false)
+	main := s.decorateInventory("server", []proto.Session{{SessionID: "conv1", Assistant: true, Status: proto.StatusBlocked}}, false)
 	if len(main) != 1 || main[0].PendingInteractions != 4 || main[0].State != proto.StateNeedsYou {
 		t.Fatalf("main row = %+v, want exactly the four direct user cards", main)
 	}
