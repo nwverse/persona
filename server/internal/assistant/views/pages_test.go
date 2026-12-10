@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"context"
@@ -8,35 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/navprefs"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The places, the index and a page as the apps get them: fitted to the app's UI version, the page's title as the
 // View's, its actions an extension page's own, the hub's footer and state; nothing while Dashboards are off.
 func TestPagesPlacesIndexAndPage(t *testing.T) {
-	s, _, database := pagesTestService(t)
+	s, _, database := pagesTestServiceL5(t)
 	ctx := context.Background()
-	if got := s.viewsComp().PagePlaces(ctx, i18n.En); got != nil {
+	if got := s.PagePlaces(ctx, i18n.En); got != nil {
 		t.Fatalf("nothing kept, nothing listed: %v", got)
 	}
 	day := 25 * time.Hour
@@ -46,13 +32,13 @@ func TestPagesPlacesIndexAndPage(t *testing.T) {
 	if _, _, err := database.RemoveAssistantPage(ctx, trip.ID, db.AssistantPageRemovedByOwner, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	places := s.viewsComp().PagePlaces(ctx, i18n.Ja)
-	if len(places) != 2 || places[0].ID != views.PagesIndex || places[0].Title != "ダッシュボード" || places[0].Icon != "chart" || places[0].Placement != "nav_page" ||
+	places := s.PagePlaces(ctx, i18n.Ja)
+	if len(places) != 2 || places[0].ID != PagesIndex || places[0].Title != "ダッシュボード" || places[0].Icon != "chart" || places[0].Placement != "nav_page" ||
 		places[1].ID != run.ID || places[1].Title != "Morning run" || places[1].Extension != extmgr.PagesExtension || places[1].Badge != nil {
 		t.Fatalf("the index, then the pinned page: %+v", places)
 	}
 
-	res := mustPage(t, s, views.PagesIndex, wire.UIRequest{})
+	res := mustPage(t, s, PagesIndex, wire.UIRequest{})
 	v := res.View
 	pinned, _ := pageSection(v, "pinned")
 	all, _ := pageSection(v, "all")
@@ -117,11 +103,11 @@ func TestPagesPlacesIndexAndPage(t *testing.T) {
 		t.Fatalf("no such page: %v", err)
 	}
 	// off: nothing listed, nothing drawn
-	setSettings(t, s, func(v *Settings) { v.Dashboards = nil })
-	if got := s.viewsComp().PagePlaces(ctx, i18n.En); got != nil {
+	setSettingsL5(t, s, func(v *pagesSettings) { v.Dashboards = nil })
+	if got := s.PagePlaces(ctx, i18n.En); got != nil {
 		t.Fatalf("off lists nothing: %v", got)
 	}
-	if _, err := pagesUI(t, s, views.PagesIndex, wire.UIRequest{}); !pagesRefused(err, http.StatusNotFound) {
+	if _, err := pagesUI(t, s, PagesIndex, wire.UIRequest{}); !pagesRefused(err, http.StatusNotFound) {
 		t.Fatalf("off draws nothing: %v", err)
 	}
 }
@@ -131,13 +117,13 @@ func TestPagesPlacesIndexAndPage(t *testing.T) {
 func TestPagesCleanup(t *testing.T) {
 	var mu sync.Mutex
 	var lines []string
-	s, hub, database := pagesTestService(t, func(format string, args ...any) {
+	s, hub, database := pagesTestServiceL5(t, func(format string, args ...any) {
 		mu.Lock()
 		lines = append(lines, fmt.Sprintf(format, args...))
 		mu.Unlock()
 	})
 	ctx := context.Background()
-	st, _ := s.viewsComp().PageStore()
+	st, _ := s.PageStore()
 	now := time.Now()
 	removed := keptPage(t, database, "Old trip", "main", now.Add(-50*time.Hour), false)
 	if _, _, err := database.RemoveAssistantPage(ctx, removed.ID, db.AssistantPageRemovedByOwner, now); err != nil {
@@ -153,7 +139,7 @@ func TestPagesCleanup(t *testing.T) {
 	tap := waitTap(t, database, lastTap(t, database, kept.ID).ID, func(a *db.AssistantPageActionRow) bool { return a.Status == db.AssistantPageTapSent })
 
 	lists := len(hub.sent("assistant_pages"))
-	s.viewsComp().CleanPages(ctx, st, now.Add(31*24*time.Hour))
+	s.CleanPages(ctx, st, now.Add(31*24*time.Hour))
 	if _, err := database.AssistantPage(ctx, removed.ID); !errors.Is(err, db.ErrAssistantPageNotFound) {
 		t.Fatalf("removed 30 days ago: %v", err)
 	}
@@ -164,8 +150,8 @@ func TestPagesCleanup(t *testing.T) {
 		t.Fatal("Recently removed changed: the places are told")
 	}
 	// the day of the tap, logged once
-	s.viewsComp().LogPageTaps(ctx, st, tap.At.AddDate(0, 0, 1))
-	s.viewsComp().LogPageTaps(ctx, st, tap.At.AddDate(0, 0, 1))
+	s.LogPageTaps(ctx, st, tap.At.AddDate(0, 0, 1))
+	s.LogPageTaps(ctx, st, tap.At.AddDate(0, 0, 1))
 	mu.Lock()
 	defer mu.Unlock()
 	var logged []string

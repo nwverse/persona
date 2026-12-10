@@ -1,18 +1,11 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"context"
 	"encoding/json"
-	"net/http/httptest"
-	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestViewInvalidUpdateKeepsLastVersion(t *testing.T) {
@@ -22,7 +15,7 @@ func TestViewInvalidUpdateKeepsLastVersion(t *testing.T) {
 	if err := st.CreateAssistantView(ctx, v, db.FeedRow{}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.viewsComp().ToolView(ctx, "server", "conversation-a", "view_update", json.RawMessage(`{"id":"view_example","view":{"sections":[]}}`))
+	_, err := s.ToolView(ctx, "server", "conversation-a", "view_update", json.RawMessage(`{"id":"view_example","view":{"sections":[]}}`))
 	if err == nil {
 		t.Fatal("invalid update accepted")
 	}

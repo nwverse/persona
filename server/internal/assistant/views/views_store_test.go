@@ -1,17 +1,13 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"context"
 	"encoding/json"
 	"os"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,19 +20,19 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	f := newFakeHub().withMachine()
+	f := newNodeHub()
 	conversation := "view-test-" + randomHex(8)
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true})
-	slot := func() *Service {
+	slot := func() *Component {
 		database, err := db.Open(ctx, url, db.ManagerSet)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(database.Close)
-		return newServiceOn(t, f, database)
+		return newNodeComponent(t, f, repositorystore.New(database))
 	}
 	blue, green := slot(), slot()
-	out, err := blue.viewsComp().ToolView(ctx, "server", conversation, "view_show", json.RawMessage(`{"view":{"fallback":"Before","sections":[]}}`))
+	out, err := blue.ToolView(ctx, "server", conversation, "view_show", json.RawMessage(`{"view":{"fallback":"Before","sections":[]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +42,7 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 	}
 	snapshot := func() wire.AssistantView {
 		t.Helper()
-		views, err := blue.viewsComp().ConversationViews(ctx, conversation)
+		views, err := blue.ConversationViews(ctx, conversation)
 		var card wire.AssistantView
 		if err == nil {
 			err = json.Unmarshal(views[made.ID], &card)
@@ -57,10 +53,10 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 		return card
 	}
 	before := snapshot()
-	if before.Version != 1 || before.View.Fallback != "Before" || blue.viewsComp().ViewMemoConversations() != 1 {
-		t.Fatalf("%+v, memo %d", before, blue.viewsComp().ViewMemoConversations())
+	if before.Version != 1 || before.View.Fallback != "Before" || viewMemoConversations(blue) != 1 {
+		t.Fatalf("%+v, memo %d", before, viewMemoConversations(blue))
 	}
-	if _, err := green.viewsComp().ToolView(ctx, "server", conversation, "view_update", json.RawMessage(`{"id":"`+made.ID+`","view":{"fallback":"After","sections":[]}}`)); err != nil {
+	if _, err := green.ToolView(ctx, "server", conversation, "view_update", json.RawMessage(`{"id":"`+made.ID+`","view":{"fallback":"After","sections":[]}}`)); err != nil {
 		t.Fatal(err)
 	}
 	after := snapshot()

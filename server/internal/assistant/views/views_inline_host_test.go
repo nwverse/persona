@@ -1,41 +1,19 @@
-//go:build !assistant_shard || assistant_cards_views
-
-package assistant
+package views
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type inlineFullHub struct {
-	*fakeHub
-	full proto.Item
-}
-
-func (h inlineFullHub) DeviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
-	if p.Method == "session.item" {
-		return json.Marshal(h.full)
-	}
-	return h.fakeHub.DeviceCall(ctx, p)
-}
 
 func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 	connection := os.Getenv("PERSONA_TEST_DATABASE_URL")
@@ -48,19 +26,19 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
-	f := newFakeHub().withMachine()
+	f := newNodeHub()
 	conversation := "unwatched-" + randomHex(8)
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true}, proto.Session{SessionID: "ordinary"})
 	f.setItems(proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "A long conclusion before the card", FullSize: 100000})
-	h := inlineFullHub{fakeHub: f, full: proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[]}\n```\n"}}
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return database }, Logf: testLogf(t)}))
-	ref := SessionRef{MachineID: "server", SessionID: conversation}
-	s.viewsComp().RegisterInlineTurn(ctx, SessionRef{MachineID: "server", SessionID: "ordinary"})
+	h := inlineFullHub{nodeHost: &nodeHost{nodeHub: f, store: database}, full: proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[]}\n```\n"}}
+	s := New(h)
+	ref := assistantwire.SessionRef{MachineID: "server", SessionID: conversation}
+	s.RegisterInlineTurn(ctx, assistantwire.SessionRef{MachineID: "server", SessionID: "ordinary"})
 	keys, err := database.AssistantViewBlockKeys(ctx, "ordinary")
 	if err != nil || len(keys) != 0 {
 		t.Fatalf("ordinary turn keys %v %v", keys, err)
 	}
-	s.viewsComp().RegisterInlineTurn(ctx, ref)
+	s.RegisterInlineTurn(ctx, ref)
 	keys, err = database.AssistantViewBlockKeys(ctx, conversation)
 	if err != nil || len(keys) != 1 || keys[0] != "long#0/0" {
 		t.Fatalf("full reply keys %v %v", keys, err)
@@ -68,9 +46,9 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 }
 
 func TestInlineViewPageRepairsWithoutRecordingErrors(t *testing.T) {
-	f := newFakeHub().withMachine()
+	f := newNodeHub()
 	st := newMemInlineViewStore()
-	s := newServiceOn(t, f, st)
+	s := newNodeComponent(t, f, st)
 	const sid = "history-with-invalid-view"
 	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusDone})
 	full := proto.Item{
@@ -81,33 +59,33 @@ func TestInlineViewPageRepairsWithoutRecordingErrors(t *testing.T) {
 	preview := full
 	preview.FullSize = len(full.Text)
 	preview.Text = ""
-	p := SessionItems{MachineID: "server", SessionID: sid, Items: []proto.Item{preview}}
-	s.viewsComp().RepairInlineViewPage(t.Context(), p)
+	p := assistantwire.SessionItems{MachineID: "server", SessionID: sid, Items: []proto.Item{preview}}
+	s.RepairInlineViewPage(t.Context(), p)
 	if got, _ := st.AssistantViewBlockKeys(t.Context(), sid); !slices.Equal(got, []string{"reply#0/1"}) {
 		t.Fatalf("registered keys = %v, want the valid block at index 1", got)
 	}
 	if st.errorWrites != 0 {
 		t.Fatalf("history repair wrote view errors %d times", st.errorWrites)
 	}
-	s.viewsComp().RegisterInlineViews(t.Context(), p)
+	s.RegisterInlineViews(t.Context(), p)
 	if got := st.pendingViewErrorItems(sid, "server"); !slices.Equal(got, []string{"reply#0"}) {
 		t.Fatalf("live scan must still report the invalid full-text block: %v", got)
 	}
 }
 
 func TestInlineViewPageSkipsKnownKeysAndRegistersMissingBlocks(t *testing.T) {
-	f := newFakeHub().withMachine()
+	f := newNodeHub()
 	st := newMemInlineViewStore()
-	s := newServiceOn(t, f, st)
+	s := newNodeComponent(t, f, st)
 	const sid = "history-with-known-view"
 	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusInterrupted})
-	p := SessionItems{MachineID: "server", SessionID: sid, Items: []proto.Item{{
+	p := assistantwire.SessionItems{MachineID: "server", SessionID: sid, Items: []proto.Item{{
 		ID: "reply#0", Role: "assistant", Kind: proto.KindText, Text: antigravityInlineCard,
 	}}}
-	s.viewsComp().RepairInlineViewPage(t.Context(), p)
+	s.RepairInlineViewPage(t.Context(), p)
 	p.Items[0].Text += "\n\n" + antigravityInlineCard
-	s.viewsComp().RepairInlineViewPage(t.Context(), p)
-	s.viewsComp().RepairInlineViewPage(t.Context(), p)
+	s.RepairInlineViewPage(t.Context(), p)
+	s.RepairInlineViewPage(t.Context(), p)
 	want := []string{"reply#0/0", "reply#0/1"}
 	if !slices.Equal(st.registrationAttempts, want) {
 		t.Fatalf("registration attempts = %v, want %v", st.registrationAttempts, want)
@@ -116,12 +94,12 @@ func TestInlineViewPageSkipsKnownKeysAndRegistersMissingBlocks(t *testing.T) {
 
 func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	ctx := context.Background()
-	f := newFakeHub().withMachine()
+	f := newNodeHub()
 	st := newMemInlineViewStore()
-	s := newServiceOn(t, f, st)
+	s := newNodeComponent(t, f, st)
 	conversation := "inline-newest-first-full-cache"
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true, Status: proto.StatusDone})
-	ref := SessionRef{MachineID: "server", SessionID: conversation}
+	ref := assistantwire.SessionRef{MachineID: "server", SessionID: conversation}
 
 	card := "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[{\"items\":[{\"type\":\"button\",\"title\":\"OK\",\"action\":{\"id\":\"ok\",\"reply\":\"OK\"}}]}]}\n```\n"
 	t0 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
@@ -150,7 +128,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 		return out
 	}
 
-	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+	f.answerNode(assistantwire.DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Turns int `json:"turns"`
 		}
@@ -187,7 +165,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	newerTrunc := proto.Item{ID: "newerLong#0", Seq: 6, Role: "assistant", Kind: proto.KindText, TS: t0.Add(2 * time.Minute), Text: "cut", FullSize: 100000}
 	setTranscript(u1, olderTrunc, u2, newerTrunc)
 
-	s.viewsComp().RegisterInlineTurn(ctx, ref)
+	s.RegisterInlineTurn(ctx, ref)
 
 	if got := takeFetched(); !slices.Equal(got, []string{"newerLong#0", "olderLong#0"}) {
 		t.Fatalf("Scan 1 session.item order=%v, want [newerLong#0 olderLong#0]", got)
@@ -206,7 +184,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	essayTrunc := proto.Item{ID: "essayLong#0", Seq: 4, Role: "assistant", Kind: proto.KindText, TS: t0.Add(time.Minute), Text: "cut essay", FullSize: 100000}
 	setTranscript(u1, olderTrunc, uEssay, essayTrunc, u2, newerTrunc)
 
-	s.viewsComp().RegisterInlineTurn(ctx, ref)
+	s.RegisterInlineTurn(ctx, ref)
 
 	if got := takeFetched(); !slices.Equal(got, []string{"essayLong#0", "olderLong#0"}) {
 		t.Fatalf("Scan 2 session.item calls=%v, want [essayLong#0 olderLong#0]", got)
@@ -217,7 +195,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	}
 
 	// Scan 3: rescanning all three already-scanned long replies triggers ZERO session.item round trips.
-	s.viewsComp().RegisterInlineTurnSettled(ctx, "server", conversation)
+	s.RegisterInlineTurnSettled(ctx, "server", conversation)
 	if got := takeFetched(); len(got) != 0 {
 		t.Fatalf("Scan 3 unexpectedly refetched already-scanned full items: %v", got)
 	}
@@ -228,7 +206,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	essayGrown := proto.Item{ID: "essayLong#0", Seq: 4, Role: "assistant", Kind: proto.KindText, TS: t0.Add(time.Minute), Text: "cut essay", FullSize: 120000}
 	setTranscript(u1, olderFinalTrunc, uEssay, essayGrown, u2, newerTrunc)
 
-	s.viewsComp().RegisterInlineTurn(ctx, ref)
+	s.RegisterInlineTurn(ctx, ref)
 
 	if got := takeFetched(); !slices.Equal(got, []string{"essayLong#0", "olderLong@final#1"}) {
 		t.Fatalf("Scan 4 session.item calls=%v, want [essayLong#0 olderLong@final#1]", got)
@@ -247,7 +225,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	retryTrunc := proto.Item{ID: "retryLong#0", Seq: 8, Role: "assistant", Kind: proto.KindText, TS: t0.Add(3 * time.Minute), Text: "cut", FullSize: 100000}
 	setTranscript(u1, olderFinalTrunc, uEssay, essayGrown, u2, newerTrunc, uRetry, retryTrunc)
 
-	s.viewsComp().RegisterInlineTurn(ctx, ref)
+	s.RegisterInlineTurn(ctx, ref)
 	if got := takeFetched(); !slices.Equal(got, []string{"retryLong#0"}) {
 		t.Fatalf("Scan 5 first attempt session.item calls=%v, want [retryLong#0]", got)
 	}
@@ -256,7 +234,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 		t.Fatalf("Scan 5 first attempt should have failed transiently: keys=%v err=%v", keys, err)
 	}
 
-	s.viewsComp().RegisterInlineTurnSettled(ctx, "server", conversation)
+	s.RegisterInlineTurnSettled(ctx, "server", conversation)
 	if got := takeFetched(); !slices.Equal(got, []string{"retryLong#0"}) {
 		t.Fatalf("Scan 5 retry session.item calls=%v, want [retryLong#0]", got)
 	}
@@ -264,7 +242,7 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	if err != nil || !slices.Contains(keys, "retryLong#0/0") {
 		t.Fatalf("Scan 5 retry failed to register retryLong#0/0: keys=%v err=%v", keys, err)
 	}
-	s.viewsComp().RegisterInlineTurnSettled(ctx, "server", conversation)
+	s.RegisterInlineTurnSettled(ctx, "server", conversation)
 	if got := takeFetched(); len(got) != 0 {
 		t.Fatalf("after retry succeeded, rescan unexpectedly refetched: %v", got)
 	}
@@ -272,10 +250,10 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 
 func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 	ctx := context.Background()
-	f := newFakeHub().withMachine()
-	h := &recordingInlineHub{fakeHub: f}
+	f := newNodeHub()
+	h := &recordingInlineHub{nodeHub: f}
 	st := newMemInlineViewStore()
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := newNodeComponent(t, h.nodeHub, st)
 
 	const sid = "agy-paged-working"
 	f.setSessions("server", proto.Session{SessionID: sid, Agent: "agy", Assistant: true, Status: proto.StatusWorking, Rev: 505})
@@ -288,7 +266,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 		{ID: "u50q#0", Seq: 502, Role: "user", Kind: proto.KindText, Queued: true, Text: "mid-turn steer"},
 		{ID: "tr50#0", Seq: 503, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool1", Text: "result"},
 	}
-	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+	f.answerNode(assistantwire.DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
 		mu.Lock()
 		tailReads++
 		items := slices.Clone(liveTail)
@@ -303,7 +281,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 
 	// 1. Historical page before_seq=200: a19 is settled in-page, a20 is the last item on that old page.
 	// Repair verifies a20 against the live tail (199 < 500, history matches) and unlocks both.
-	oldPage := SessionItems{
+	oldPage := assistantwire.SessionItems{
 		MachineID:    "server",
 		SessionID:    sid,
 		History:      "h1",
@@ -314,7 +292,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 			{ID: "a20#0", Seq: 199, Role: "assistant", Kind: proto.KindText, Text: antigravityInlineCard},
 		},
 	}
-	s.viewsComp().RepairInlineViewPage(ctx, oldPage)
+	s.RepairInlineViewPage(ctx, oldPage)
 	if keys, _ := st.AssistantViewBlockKeys(ctx, sid); !slices.Equal(keys, []string{"a19#0/0", "a20#0/0"}) {
 		t.Fatalf("after old historical page: keys=%v, want [a19#0/0 a20#0/0]", keys)
 	}
@@ -326,7 +304,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 	}
 
 	// Repeating the same historical page hits knownKeys and issues ZERO live-tail RPCs or broadcasts.
-	s.viewsComp().RepairInlineViewPage(ctx, oldPage)
+	s.RepairInlineViewPage(ctx, oldPage)
 	if got := reads(); got != 1 {
 		t.Fatalf("repeat old page issued unexpected live tail read: %d", got)
 	}
@@ -335,7 +313,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 	}
 
 	// 2. Mid-turn page inside active Turn 50 (e.g., before_seq=550): Seq 549 >= active turn start 500 -> refused.
-	midTurnPage := SessionItems{
+	midTurnPage := assistantwire.SessionItems{
 		MachineID:    "server",
 		SessionID:    sid,
 		History:      "h1",
@@ -345,13 +323,13 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 			{ID: "a50mid#0", Seq: 549, Role: "assistant", Kind: proto.KindText, Text: antigravityInlineCard},
 		},
 	}
-	s.viewsComp().RepairInlineViewPage(ctx, midTurnPage)
+	s.RepairInlineViewPage(ctx, midTurnPage)
 	if keys, _ := st.AssistantViewBlockKeys(ctx, sid); slices.Contains(keys, "a50mid#0/0") {
 		t.Fatalf("mid-turn active card must not be registered while StatusWorking: %v", keys)
 	}
 
 	// 3. Stale history generation mismatch on an older page must fail closed.
-	stalePage := SessionItems{
+	stalePage := assistantwire.SessionItems{
 		MachineID:    "server",
 		SessionID:    sid,
 		History:      "h0-rewound",
@@ -361,13 +339,13 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 			{ID: "stale#0", Seq: 150, Role: "assistant", Kind: proto.KindText, Text: antigravityInlineCard},
 		},
 	}
-	s.viewsComp().RepairInlineViewPage(ctx, stalePage)
+	s.RepairInlineViewPage(ctx, stalePage)
 	if keys, _ := st.AssistantViewBlockKeys(ctx, sid); slices.Contains(keys, "stale#0/0") {
 		t.Fatalf("stale history card must fail closed: %v", keys)
 	}
 
 	// 4. Reconcile on live tail with mid-turn Queued interjection and tool_result must NOT settle a50#0.
-	s.viewsComp().ReconcileInlineTurn(ctx, SessionRef{MachineID: "server", SessionID: sid})
+	s.ReconcileInlineTurn(ctx, assistantwire.SessionRef{MachineID: "server", SessionID: sid})
 	if keys, _ := st.AssistantViewBlockKeys(ctx, sid); slices.Contains(keys, "a50#0/0") {
 		t.Fatalf("active turn card followed only by Queued/tool_result must not register: %v", keys)
 	}
@@ -386,7 +364,7 @@ func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 		return proto.Item{ID: req.ItemID, Role: "assistant", Kind: proto.KindText, Text: antigravityInlineCard}, nil
 	})
 	f.setSessions("server", proto.Session{SessionID: sid, Agent: "agy", Assistant: true, Status: proto.StatusBlocked, Rev: 505})
-	s.viewsComp().RepairInlineViewPage(ctx, SessionItems{
+	s.RepairInlineViewPage(ctx, assistantwire.SessionItems{
 		MachineID: "server", SessionID: sid, History: "h1", HasNewer: true,
 		Items: []proto.Item{
 			{ID: "a21long#0", Seq: 210, Role: "assistant", Kind: proto.KindText, FullSize: 4096},
