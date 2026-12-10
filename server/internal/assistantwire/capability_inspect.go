@@ -7,6 +7,15 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+const (
+	CapabilityInspectPath  = "/api/v1/assistant/capabilities/inspect"
+	RouteCapabilityInspect = "GET " + CapabilityInspectPath
+)
+
+func init() {
+	Routes = append(Routes, RouteCapabilityInspect)
+}
+
 // CapabilityToolInspection is the full definition and loading policy for one Persona tool.
 type CapabilityToolInspection struct {
 	Kind            CapabilityUsageKind      `json:"kind"`
