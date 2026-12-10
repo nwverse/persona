@@ -132,7 +132,10 @@ func (h *tp1Host) ConversationEvent(_ context.Context, _ string, ev any) {
 	h.events = append(h.events, ev)
 }
 
-// HistoryNotReady is the root's isConversationTopicHistoryNotReady (topics_wire.go), verbatim.
+// HistoryNotReady is the root's isConversationTopicHistoryNotReady (topics_wire.go), verbatim. Its first check cannot
+// be true here: in the root, the logical history makes that refusal through its Host's Refusal, and
+// logicalHistoryHostTP1 has none (nil), so a test that reached one would panic there instead. It stays so that the copy
+// is the root's.
 func (h *tp1Host) HistoryNotReady(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -156,7 +159,7 @@ func (h *tp1Host) HistoryNotReady(ctx context.Context, err error) bool {
 }
 
 // logicalRefusalErrorTP1 and isLogicalRefusalTP1 are the root's logicalRefusalError and isLogicalRefusal
-// (logical_calls.go), which HistoryNotReady asks.
+// (logical_calls.go), which HistoryNotReady asks. Nothing here makes a logicalRefusalErrorTP1.
 type logicalRefusalErrorTP1 struct {
 	code string
 	rpc  *rpc.Error
