@@ -162,6 +162,7 @@ go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetinventory core
+go server/internal/assistant/fleetlive core
 go server/internal/assistant/fleetstate core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
@@ -292,11 +293,14 @@ go server/internal/assistant/task/taskapp core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
 go server/internal/assistant/titlelang core
+go server/internal/assistant/todo/boardview core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/projection core
+go server/internal/assistant/todo/queuedplans core
+go server/internal/assistant/todo/roundread core
 go server/internal/assistant/todo/runtime core
 go server/internal/assistant/todo/state core
 go server/internal/assistant/todo/state/stateadapt core

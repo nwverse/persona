@@ -197,8 +197,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if assembled.WorkGuideMD() != "" {
 		workGuideFeatures.TasksKernel = true
 		// Consult the loaded tool catalog so built-out or switched-off modules contribute no guidance.
-		_, workGuideFeatures.PersonalTodos = s.modules.MCPTool("personal_todo_list")
-		_, workGuideFeatures.TaskWorkspace = s.modules.MCPTool("workspace_task_trace")
+		modules := s.moduleKernel(ctx)
+		_, workGuideFeatures.PersonalTodos = modules.MCPTool("personal_todo_list")
+		_, workGuideFeatures.TaskWorkspace = modules.MCPTool("workspace_task_trace")
 	}
 	digests, files := skillDigests(plugins.Skills)
 	deny := s.trackDenyDirs(ctx)
@@ -1455,11 +1456,6 @@ func (s *Service) startRoutes() {
 		}, func(rctx context.Context, lang i18n.Lang, opID proto.StartOpID) (startops.Outcome, bool) {
 			return s.reconcileAppConversationStart(rctx, lang, p, opID)
 		})
-	})
-	// What this hub's assistant can do that an extension asks before relying on it: an older hub answers 404 and
-	// would ignore what it does not know (a guest conversation started as an ordinary one).
-	s.handle("GET /api/v1/assistant/capabilities", func(w http.ResponseWriter, r *http.Request) {
-		apierr.WriteJSON(w, map[string]any{"guest_conversations": true})
 	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/compact", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

@@ -418,9 +418,10 @@ type fleetMem struct {
 	res    map[string]*proto.Resolution
 	recs   []db.InteractionRecord
 	// endedBy is who or what ended each interaction, as the history's ended_by keeps it (db.WithEndedBy).
-	endedBy map[string]string
-	always  map[string]map[string]bool // session → keys
-	seen    map[[2]string]time.Time
+	endedBy  map[string]string
+	always   map[string]map[string]bool // session → keys
+	families map[string]bool            // global command-family keys
+	seen     map[[2]string]time.Time
 	// insertGate, when set before the cards come, holds each interaction write until it is closed (a slow database).
 	insertGate chan struct{}
 	// resolvedInsert* controls the one-statement reversible-setting decision history write in failure and race tests.
@@ -447,7 +448,7 @@ type memPreparedApproval struct {
 
 func newFleetMem() *fleetMem {
 	return &fleetMem{status: map[string]string{}, res: map[string]*proto.Resolution{}, always: map[string]map[string]bool{},
-		seen: map[[2]string]time.Time{}}
+		families: map[string]bool{}, seen: map[[2]string]time.Time{}}
 }
 
 func (m *fleetMem) InsertInteraction(ctx context.Context, ix proto.Interaction) error {
@@ -796,6 +797,32 @@ func (m *fleetMem) AlwaysAllowed(_ context.Context, session string, keys []strin
 		}
 	}
 	return len(keys) > 0, nil
+}
+
+func (m *fleetMem) AllowCommandFamilies(_ context.Context, _ string, families []string) error {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	if m.families == nil {
+		m.families = map[string]bool{}
+	}
+	for _, f := range families {
+		m.families[f] = true
+	}
+	return nil
+}
+
+func (m *fleetMem) CommandFamiliesAllowed(_ context.Context, families []string) (bool, error) {
+	m.fmu.Lock()
+	defer m.fmu.Unlock()
+	if len(families) == 0 {
+		return false, nil
+	}
+	for _, f := range families {
+		if !m.families[f] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (m *fleetMem) CopyAlways(_ context.Context, fromSession, toSession string) (int, error) {
@@ -2779,11 +2806,11 @@ func answerFleet(t *testing.T) (*fleetTest, proto.Interaction, chan proto.Resolu
 	return ft, ix, done
 }
 
-// startAttention runs s's liveLoop until the test ends: its devices keep every summary it hands over.
+// startAttention runs s's live loop until the test ends: its devices keep every summary it hands over.
 func startAttention(t *testing.T, s *Service) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go s.liveLoop(ctx)
+	go s.fleetLive().Loop(ctx)
 }
 
 // Screens with a dialog the manager can read (screen.ParseDialog). Raw node UI
@@ -4842,9 +4869,9 @@ func (d *listCountingDevs) Sessions(id string) ([]proto.Session, bool) {
 
 func (d *listCountingDevs) lists() int { return int(d.n.Load()) }
 
-// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than liveLoop's
-// 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under test
-// alone, not to whenever the background work happened to land.
+// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than the live
+// loop's 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under
+// test alone, not to whenever the background work happened to land.
 func (d *listCountingDevs) settle() {
 	poll := time.NewTicker(200 * time.Millisecond)
 	defer poll.Stop()
@@ -5228,4 +5255,29 @@ func taskLedger(t *testing.T, s *Service, convs ...string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// failTodoLoadStore: its todo book (to-dos and their agents, #22980) cannot be read; the rest delegates to memory.
+type failTodoLoadStore struct {
+	*profileTaskStore
+	todoStore
+	block <-chan struct{}
+}
+
+func newFailTodoLoadStore() *failTodoLoadStore {
+	return &failTodoLoadStore{profileTaskStore: &profileTaskStore{
+		memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+}
+func (st *failTodoLoadStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	return nil, errors.New("the todo book is unavailable")
+}
+func (st *failTodoLoadStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
+	if st.block != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-st.block:
+		}
+	}
+	return nil, errors.New("the todo book is unavailable")
 }

@@ -59,6 +59,7 @@ type RuntimeHost struct {
 	pendingReleases      map[string]*pendingLeaseRelease // runtime id -> deferred disconnect release while same instance may reconnect
 	closed               bool                            // Listen context ended; no new deferred timers are armed
 	hubGate              hubGate                         // when the hub went away, for mcp.call to wait out a switch (runtimehost_hubwait.go)
+	lastCompanionCheck   time.Time                       // batches nearby startup timeouts into one socket check
 
 	// The daemons it dials (daemons.go), by id: their ids are reserved against runtimes on the socket.
 	dmu        sync.Mutex
@@ -67,7 +68,9 @@ type RuntimeHost struct {
 	dtimes     daemonTimings // zero: defaultDaemonTimings (tests make them quick)
 
 	// ctx is Listen's: what runs for the socket's sake (the Paseo bridge) ends with it.
-	ctx context.Context
+	ctx        context.Context
+	socket     *socketWatch
+	socketDone chan struct{}
 	// paseo runs the Paseo bridge while the machine's engine is Paseo (paseobridge.go).
 	paseo paseoBridge
 	// orca runs the bridge to Orca's structured sessions while the machine's engine is Orca (orcabridge.go).
@@ -536,42 +539,110 @@ func (h *runtimeConn) drainHubNotifications() {
 	}
 }
 
-// Listen serves runtimes on the socket until ctx ends, re-creating the socket file if something removes it (an older
-// node shutting down), as the hook socket does. It dials the daemons in daemons.json beside the socket too.
+// Listen serves a standalone runtime endpoint until ctx ends. A resident's
+// Attach supplies its run lock to listen instead.
 func (rh *RuntimeHost) Listen(ctx context.Context) error {
-	rh.ctx = ctx
-	if _, err := rh.listenOnce(ctx); err != nil {
-		rh.ctx = nil
+	owner := &socketOwner{lockPath: filepath.Join(filepath.Dir(rh.path), filepath.Base(AttachSocketPath())+".run")}
+	w := rh.runtimeSocket(ctx, owner)
+	if err := w.check(socketLockWait); err != nil {
 		return err
 	}
-	rh.listenPipe(ctx)
-	rh.startDaemons(ctx)
-	if rh.autoCompanions {
-		rh.setAgyBridge(true)
-		rh.setOpencodeBridge(true)
-		rh.setAgyDesktopBridge(true)
+	rh.startSocket(w)
+	return nil
+}
+
+func (rh *RuntimeHost) runtimeSocket(ctx context.Context, owner *socketOwner) *socketWatch {
+	return &socketWatch{ctx: ctx, owner: owner, path: rh.path, wake: make(chan struct{}, 1), logf: rh.logger.Printf}
+}
+
+// RequestSocketCheck queues an early check on the same worker as the periodic
+// check. Multiple requests can share one check.
+func (rh *RuntimeHost) RequestSocketCheck() {
+	if rh.socket != nil {
+		select {
+		case rh.socket.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+const (
+	companionHelloGrace  = 5 * time.Second
+	companionCheckWindow = 250 * time.Millisecond
+)
+
+// companionHello belongs to one bridge launch (identified by its hello instance).
+// The bridge's mutex protects it, including a hello received before launch returns.
+type companionHello struct {
+	received bool
+	stop     func()
+}
+
+func (h *companionHello) receive() {
+	h.received = true
+	if h.stop != nil {
+		h.stop()
+		h.stop = nil
+	}
+}
+
+// watch starts after the child launches or is taken over. A nil exited channel leaves exit
+// cancellation to the bridge's reaper. The returned stop function can be called more than once.
+func (h *companionHello) watch(ctx context.Context, rh *RuntimeHost, exited <-chan struct{}) func() {
+	if h.received || rh.socket == nil || runtime.GOOS == "windows" || rh.pipe != "" {
+		return func() {}
+	}
+	wait, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(companionHelloGrace, func() {
+		rh.mu.Lock()
+		defer rh.mu.Unlock()
+		if wait.Err() != nil || rh.socket.ctx.Err() != nil || time.Since(rh.lastCompanionCheck) < companionCheckWindow {
+			return
+		}
+		select {
+		case <-exited:
+			return
+		default:
+		}
+		// A slow hello is normal (for example, while OpenCode probes ACP). Only the
+		// socket worker can decide whether the endpoint needs repair.
+		rh.lastCompanionCheck = time.Now()
+		rh.RequestSocketCheck()
+	})
+	h.stop = func() {
+		cancel()
+		timer.Stop()
+	}
+	return h.stop
+}
+
+func (rh *RuntimeHost) startSocket(w *socketWatch) {
+	rh.ctx, rh.socket = w.ctx, w
+	rh.socketDone = make(chan struct{})
+	rh.listenPipe(w.ctx)
+	rh.startDaemons(w.ctx)
+	var companionsStarted bool
+	serve := func(view *socketView) {
+		if rh.autoCompanions && !companionsStarted && w.ctx.Err() == nil {
+			companionsStarted = true
+			// Record the agy runner expected from a hot upgrade before accepting its hello.
+			rh.setAgyBridge(true)
+			rh.setOpencodeBridge(true)
+			rh.setAgyDesktopBridge(true)
+		}
+		rh.serveRuntimeSocket(w.ctx, view)
+	}
+	if w.view != nil {
+		serve(w.view)
 	}
 	rh.bgWG.Add(1)
 	go func() {
 		defer rh.bgWG.Done()
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				rh.cancelPendingLeaseReleases()
-				return
-			case <-t.C:
-			}
-			if _, err := os.Stat(rh.path); os.IsNotExist(err) {
-				rh.logger.Printf("runtime socket vanished, re-creating")
-				if _, err := rh.listenOnce(ctx); err != nil {
-					rh.logger.Printf("runtime socket: %v", err)
-				}
-			}
-		}
+		defer close(rh.socketDone)
+		w.run(serve)
+		rh.cancelPendingLeaseReleases()
+		rh.stopBridges()
 	}()
-	return nil
 }
 
 // stopBridges stops every companion and engine bridge supervised by rh and waits for each loop to exit.
@@ -600,30 +671,11 @@ func (rh *RuntimeHost) mcpConfig() string {
 	return filepath.Join(filepath.Dir(rh.path), "mcp.json")
 }
 
-func (rh *RuntimeHost) listenOnce(ctx context.Context) (net.Listener, error) {
-	// A resident node keeps the socket through an exec (sockkeep.go): a runtime's call that arrives meanwhile waits.
-	ln, _, ok := keptView(rh.path)
-	if !ok {
-		_ = os.Remove(rh.path)
-		raw, err := osproc.Listen("unix", rh.path)
-		if err != nil {
-			return nil, err
-		}
-		raw.(*osproc.UnixListener).SetUnlinkOnClose(false) // by then the path may belong to a newer node
-		_ = os.Chmod(rh.path, 0o600)
-		fi, _ := os.Stat(rh.path)
-		ln = keepListener(rh.path, raw, fi)
-	}
+func (rh *RuntimeHost) serveRuntimeSocket(ctx context.Context, view *socketView) {
 	rh.bgWG.Add(1)
 	go func() {
 		defer rh.bgWG.Done()
-		<-ctx.Done()
-		ln.Close()
-	}()
-	rh.bgWG.Add(1)
-	go func() {
-		defer rh.bgWG.Done()
-		acceptloop.Run(ctx, ln, rh.logger.Printf, func(c net.Conn) {
+		acceptloop.Run(ctx, view, rh.logger.Printf, func(c net.Conn) {
 			rh.bgWG.Add(1)
 			go func() {
 				defer rh.bgWG.Done()
@@ -631,7 +683,6 @@ func (rh *RuntimeHost) listenOnce(ctx context.Context) (net.Listener, error) {
 			}()
 		})
 	}()
-	return ln, nil
 }
 
 // serve runs one runtime's connection until it ends; its sessions leave the list with it.
@@ -853,6 +904,14 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	if err != nil {
 		return false, err
 	}
+	switch {
+	case isBuiltinAgy:
+		rh.noteAgyHello(hello.Instance)
+	case isBuiltinAgyDesktop:
+		rh.noteAgyDesktopHello(hello.Instance)
+	case hello.Runtime == opencodeRuntimeID && !h.isDaemon():
+		rh.noteOpencodeHello(hello.Instance)
+	}
 	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
 	if yieldedAgyDesktop != nil && !slices.Contains(stale, yieldedAgyDesktop) {
 		stale = append(stale, yieldedAgyDesktop)
@@ -885,16 +944,12 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		rh.wakeAgyBridge()
 	}
 	if !h.isDaemon() && isAgyDesktopRuntimeHello(hello) {
-		if isBuiltinAgyDesktop {
-			rh.noteAgyDesktopHello(hello)
-		}
 		rh.wakeAgyDesktopBridge()
 		if n := rh.current(); n != nil {
 			go n.ensureAgyDesktopMCPForRuntime()
 		}
 	}
 	if !h.isDaemon() && isOpencodeRuntimeHello(hello) {
-		rh.noteOpencodeHello(hello)
 		rh.wakeOpencodeBridge()
 	}
 	return false, nil

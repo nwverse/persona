@@ -1109,7 +1109,7 @@ offers an explicit preview and confirmation for eligible items.
 
 **`/exit` from the assistant**: `agent_send` with only `/exit` or `/quit` stops a running Agent as `session.stop` does (its tab stays, holding the shell) instead of typing it in; to an Agent that is not running it does nothing, so a stopped Agent is not resumed in a new tab only to quit there.
 
-**Terminals stay** (`node/personatab.go`): every tab Persona opens for an Agent carries the herdr pane token `persona_tab` (the session id when known). When its Agent exits, on its own (`/exit` typed by hand, an API error it gives up on, a launcher that quits) or stopped as above, the tab keeps its shell. Nothing closes it automatically: the ten-minute sweep of tabs left with a bare shell (#851) is gone (#4754). The user closes a terminal like any tab (on the computer, or a space's or tab's menu in the web's terminal list); the user's **Close** and **Archive and close** on a session still close its tab, and so does a finished review's reviewer, an internal helper (`assistant/supervise_autoreview.go`). Guards: `assistant/terminal_guard_test.go` pins the functions that ask a node to close, `node/terminal_guard_test.go` the functions that close a pane.
+**Terminals stay** (`node/personatab.go`): every tab Persona opens for an Agent carries the herdr pane token `persona_tab` (the session id when known). When its Agent exits, on its own (`/exit` typed by hand, an API error it gives up on, a launcher that quits) or stopped as above, the tab keeps its shell. Nothing closes it automatically: the ten-minute sweep of tabs left with a bare shell (#851) is gone (#4754). The user closes a terminal like any tab (on the computer, or a space's or tab's menu in the web's terminal list); the user's **Close** and **Archive and close** on a session still close its tab, and so does a finished review's reviewer, an internal helper (`assistant/supervise_autoreview.go`). Guards: `archguard/terminal_guard_test.go` pins the functions that ask a node to close, `node/terminal_guard_test.go` the functions that close a pane.
 
 ## Closed sessions archive themselves
 
@@ -2506,14 +2506,16 @@ accepting the same stretch of work before an Agent starts a new turn.
 
 **The owner's close while an Agent still runs** (#25811; the owner chose it on 12-08, replacing #15416's permission card
 in the main chat and its 45-second wait). Pressing Done (`PATCH /todos|tasks/{id}` with `done: true`) or Pass
-(`POST …/{id}/accept`, or an answer that passes, `POST …/asks/{ask}/answer`) in an app is the owner's confirmation: the
-task closes at once, whatever its Agent runs. Nothing it runs is stopped; the hub withdraws only its own scheduled wake
-and work card, as for any closed task. When the Agent still runs something, the success reply carries `still_running`
+(`POST …/{id}/accept`) in an app is the owner's confirmation: the task closes at once, whatever its Agent runs.
+Nothing it runs is stopped; the hub withdraws only its own scheduled wake and work card, as for any closed task. When
+the Agent still runs something, the PATCH and `/accept` success replies carry `still_running`
 (`TodoStillRunning`, `schema/wire/todo-view.schema.json`): the Agent's machine, session and title, the kinds it runs
-(`loop`, `background`, `monitor`, `wake`, in that order) and the wake's time. The apps say it once the task closes: "Done:
-“{title}”. Agent “{agent}” is still running {things}" with **View** (that Agent's background tasks) and **Undo** (reopen).
-A model, a supervisor or an extension closing the task is still refused while the Agent runs something, and Accept all
-still skips such tasks (`active_work`), saying so.
+(`loop`, `background`, `monitor`, `wake`, in that order) and the wake's time. The apps say it once the task closes:
+"Done: “{title}”. Agent “{agent}” is still running {things}" with **View** (that Agent's background tasks) and
+**Undo** (reopen). A model, a supervisor or an extension closing the task is still refused while the Agent runs
+something, and Accept all still skips such tasks (`active_work`), saying so. The asks route
+(`POST …/asks/{ask}/answer`) is not one of these closes: its one action on a conclusion that says the work cannot be
+done comes after the review already closed the task, so its reply carries no `still_running` (#26342).
 
 A to-do it makes is the user's own (no `origin`), except a piece of a request it will hand out ("Requests in pieces") or a to-do it opens for a Lark topic ("Opening a to-do from a topic"): work for an agent still goes through `task_plan`. In a health conversation, anything that writes asks first (`confirmOutbound`, `health.md`). The generated CLAUDE.md tells the assistant to use `todo_create` when the user says to note a to-do or to remind them of something.
 
