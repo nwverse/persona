@@ -367,7 +367,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	s.clearConversationOriginDevice(id)
 	s.logicalChanged()
 	s.historyWake()
-	if err := errors.Join(s.searchDrop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
+	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.

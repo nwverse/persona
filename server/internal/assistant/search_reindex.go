@@ -14,7 +14,7 @@ import (
 )
 
 // SearchReindexCommand is `personad assistant search-reindex` (#6340): the built-in manager's chat search index
-// (search_index.go) emptied in the database it runs on, so that it reads its chats again from the start.
+// (internal/assistant/searchindex) emptied in the database it runs on, so that it reads its chats again from the start.
 func SearchReindexCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("assistant search-reindex", flag.ContinueOnError)
 	flags.SetOutput(stderr)

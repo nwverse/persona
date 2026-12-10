@@ -1,4 +1,4 @@
-package assistant
+package searchindex
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 // The index mirrors transcript words, unlike saved task briefs and knowledge.
 // A durable tombstone is already committed before this cleanup; retries must
 // finish it too. Index writes hold conversationWrites until their DB commit.
-func (s *Service) dropSearchIndex(ctx context.Context, st searchStore, machine, id string) error {
+func (c *Component) dropSearchIndex(ctx context.Context, st searchStore, machine, id string) error {
 	if st != nil {
 		ctx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 		defer cancel()
@@ -20,30 +20,30 @@ func (s *Service) dropSearchIndex(ctx context.Context, st searchStore, machine, 
 		}
 	}
 	k := searchKey{machine, id}
-	s.search.mu.Lock()
-	delete(s.search.cursors, k)
-	delete(s.search.readRev, k)
-	delete(s.search.readAt, k)
-	delete(s.search.retry, k)
-	delete(s.search.gone, k)
-	s.search.mu.Unlock()
+	c.search.mu.Lock()
+	delete(c.search.cursors, k)
+	delete(c.search.readRev, k)
+	delete(c.search.readAt, k)
+	delete(c.search.retry, k)
+	delete(c.search.gone, k)
+	c.search.mu.Unlock()
 	return nil
 }
 
-// searchDrop takes a deleted conversation out of the index, in the database and in memory.
-func (s *Service) searchDrop(ctx context.Context, machine, id string) error {
-	return s.dropSearchIndex(ctx, s.searchDB(), machine, id)
+// Drop takes a deleted conversation out of the index, in the database and in memory.
+func (c *Component) Drop(ctx context.Context, machine, id string) error {
+	return c.dropSearchIndex(ctx, c.searchDB(), machine, id)
 }
 
-func (s *Service) writeSearchAnswer(ctx context.Context, w http.ResponseWriter, answer searchAnswer) {
+func (s *Component) writeSearchAnswer(ctx context.Context, w http.ResponseWriter, answer searchAnswer) {
 	// Database reads happen before this fence. The bus recorder buffers the
 	// final response, so no client/network stream holds this manager lock.
-	s.searchFence().Lock()
-	defer s.searchFence().Unlock()
+	s.host.DeletionFence().Lock()
+	defer s.host.DeletionFence().Unlock()
 	allowed := map[searchKey]bool{}
 	var remaining []proto.Session
 	for _, c := range answer.candidates {
-		deleted, err := s.searchDeleted(ctx, c.MachineID, c.SessionID)
+		deleted, err := s.host.ConversationDeleted(ctx, c.MachineID, c.SessionID)
 		if err != nil {
 			apierr.Call(w, err)
 			return
