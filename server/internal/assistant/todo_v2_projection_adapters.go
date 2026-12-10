@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -12,12 +13,16 @@ import (
 //     so direction_tree, leader_reports, and tasks_snapshot share one source of truth when todos_v2=true;
 //   - compute read-only direct-child rollup summaries for parent goals without ever auto-closing parents.
 
-func projectionViewCountsAsOpen(v assistantwire.TodoSummary) bool { return viewCountsAsOpen(v) }
+func projectionViewCountsAsOpen(v assistantwire.TodoSummary) bool {
+	return workspace.ViewCountsAsOpen(v)
+}
 
-func projectionViewIsClosed(v assistantwire.TodoSummary) bool { return viewIsClosed(v) }
+func projectionViewIsClosed(v assistantwire.TodoSummary) bool {
+	return workspace.ViewIsClosed(v)
+}
 
 func projectionViewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
-	return viewNeedsYou(v, quiet)
+	return workspace.ViewNeedsYou(v, quiet)
 }
 
 // todoCarriedByParent mirrors the section count membership of projection.Counts. The caller supplies

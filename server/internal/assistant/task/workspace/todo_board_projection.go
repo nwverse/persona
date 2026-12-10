@@ -1,4 +1,4 @@
-package assistant
+package workspace
 
 import (
 	"cmp"
@@ -19,12 +19,13 @@ import (
 // direction_id), the By-to-do sidebar folded tree, and unified summary counts in one deterministic
 // pass so clients stay thin renderers.
 
-// todoBoardRow is one listed to-do as the board reads it (the root's listedBoardRow).
-type todoBoardRow interface {
+// Row is one listed to-do as the board reads it (the root's listedBoardRow).
+type Row interface {
 	// ID is the to-do's id; PartOf is the id of the to-do it is a step of, "" for none.
 	ID() string
 	PartOf() string
-	// Section is the board section the to-do files under and its order within that section (classifyBoardSection).
+	// Section is the board section the to-do files under and its order within that section (the root's
+	// classifyBoardSection).
 	Section() (assistantwire.TodoBoardSectionKey, int)
 	// Stated reports whether the read stated the to-do's section instead of leaving it to the to-do's view.
 	Stated() bool
@@ -46,8 +47,8 @@ type todoBoardRow interface {
 	Carriable() bool
 }
 
-// todoBoardDirectionRow is one listed to-do as its effective direction is resolved (the root's listedDirectionRow).
-type todoBoardDirectionRow interface {
+// DirectionRow is one listed to-do as its effective direction is resolved (the root's listedDirectionRow).
+type DirectionRow interface {
 	ID() string
 	PartOf() string
 	// OwnDirection is the direction id the to-do stores; DirectionStored reports whether it stores its direction, even
@@ -61,7 +62,7 @@ type todoBoardDirectionRow interface {
 }
 
 type todoBoardItemMeta struct {
-	item         todoBoardRow
+	item         Row
 	childSummary *assistantwire.TodoChildSummary
 	section      assistantwire.TodoBoardSectionKey
 	subOrder     int
@@ -74,10 +75,10 @@ type todoBoardItemMeta struct {
 	itemType     string
 }
 
-// projectBoard computes the board of items, folding children when foldChildren is set (in the direction tree, with
+// Project computes the board of items, folding children when foldChildren is set (in the direction tree, with
 // open children as their own entries, when includeOpenChildren is set). With listCounts, the list's rollup, the counts
 // follow the list's direct-parent rollup; without, every to-do counts in its own section.
-func projectBoard(items []todoBoardRow, directions map[string]string, foldChildren, includeOpenChildren bool, listCounts *assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
+func Project(items []Row, directions map[string]string, foldChildren, includeOpenChildren bool, listCounts *assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
 	metaByID := make(map[string]*todoBoardItemMeta, len(items))
 	orderedIDs := make([]string, 0, len(items))
 	legacy := listCounts != nil
@@ -91,14 +92,14 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 		}
 		sec, sub := item.Section()
 		rank := math.MaxInt
-		needsYou := sec == boardSectionNeedsYou
+		needsYou := sec == assistantwire.TodoBoardSectionKeyNeedsYou
 		if item.View() != nil {
 			rank = item.View().Rank
 		}
 		if legacy {
 			needsYou = needsYou && !item.Quiet()
 			if item.View() != nil {
-				needsYou = viewNeedsYou(*item.View(), item.Quiet())
+				needsYou = ViewNeedsYou(*item.View(), item.Quiet())
 			}
 		}
 		metaByID[item.ID()] = &todoBoardItemMeta{
@@ -126,7 +127,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 			continue
 		}
 		if parent != nil {
-			m.carried = boardCarried(m.item, parent.item, parent.section)
+			m.carried = Carried(m.item, parent.item, parent.section)
 		}
 		if !m.carried {
 			countedBySection[m.section]++
@@ -144,7 +145,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 	if foldChildren {
 		for _, id := range orderedIDs {
 			m := metaByID[id]
-			if includeOpenChildren && !closedSection(m.section) {
+			if includeOpenChildren && !ClosedSection(m.section) {
 				continue
 			}
 			rootID := resolveBoardFoldTarget(id, metaByID, includeOpenChildren)
@@ -152,11 +153,11 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 				continue
 			}
 			// Never fold an open child under a closed parent; open work must stay visible.
-			if closedSection(metaByID[rootID].section) && !closedSection(m.section) {
+			if ClosedSection(metaByID[rootID].section) && !ClosedSection(m.section) {
 				continue
 			}
 			m.rootGoalID = rootID
-			if m.section == boardSectionNeedsYou {
+			if m.section == assistantwire.TodoBoardSectionKeyNeedsYou {
 				m.surfaced = true
 				surfacedChildren[rootID] = append(surfacedChildren[rootID], wireids.TodoID(id))
 			} else {
@@ -184,9 +185,9 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 			ChildSummary: m.childSummary,
 			ParentTitle:  m.item.ParentTitle(),
 		}
-		if includeOpenChildren && openSection(m.section) {
+		if includeOpenChildren && OpenSection(m.section) {
 			parent := metaByID[m.item.PartOf()]
-			if parent != nil && parent != m && parent.directionID == m.directionID && openSection(parent.section) {
+			if parent != nil && parent != m && parent.directionID == m.directionID && OpenSection(parent.section) {
 				entry.PartOf = wireids.TodoID(parent.item.ID())
 			}
 		}
@@ -213,15 +214,15 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 
 	var counts assistantwire.TodoBoardCounts
 	if legacy {
-		counts = sectionCounts(countedBySection, *listCounts)
+		counts = SectionCounts(countedBySection, *listCounts)
 	} else {
-		listCounts := assistantwire.TodoCounts{NeedsYou: rawBySection[boardSectionNeedsYou]}
+		listCounts := assistantwire.TodoCounts{NeedsYou: rawBySection[assistantwire.TodoBoardSectionKeyNeedsYou]}
 		for _, group := range statusGroups {
-			if openSection(group.Key) {
+			if OpenSection(group.Key) {
 				listCounts.Open += group.TotalCount
 			}
 		}
-		counts = sectionCounts(rawBySection, listCounts)
+		counts = SectionCounts(rawBySection, listCounts)
 	}
 
 	// 2. Build direction_groups.
@@ -243,13 +244,13 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 				dc.NeedsYou++
 			}
 			switch m.section {
-			case boardSectionInProgress:
+			case assistantwire.TodoBoardSectionKeyInProgress:
 				dc.InProgress++
-			case boardSectionPendingReview:
+			case assistantwire.TodoBoardSectionKeyPendingReview:
 				dc.PendingReview++
-			case boardSectionWaiting:
+			case assistantwire.TodoBoardSectionKeyWaiting:
 				dc.Waiting++
-			case boardSectionDone:
+			case assistantwire.TodoBoardSectionKeyDone:
 				dc.Done++
 			}
 		}
@@ -271,7 +272,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 	sidebarTree := make([]assistantwire.TodoBoardSidebarNode, 0)
 	for _, id := range orderedIDs {
 		m := metaByID[id]
-		if !openSection(m.section) {
+		if !OpenSection(m.section) {
 			continue
 		}
 		if m.rootGoalID != "" && !m.surfaced {
@@ -284,7 +285,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 		if m.needsYou {
 			needsYouCount++
 		}
-		if m.section == boardSectionInProgress || m.section == boardSectionPendingReview {
+		if m.section == assistantwire.TodoBoardSectionKeyInProgress || m.section == assistantwire.TodoBoardSectionKeyPendingReview {
 			activeCount++
 		}
 		for _, cid := range fc {
@@ -292,7 +293,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 			if cm.needsYou && !(cm.carried && m.needsYou) {
 				needsYouCount++
 			}
-			if cm.section == boardSectionInProgress || cm.section == boardSectionPendingReview {
+			if cm.section == assistantwire.TodoBoardSectionKeyInProgress || cm.section == assistantwire.TodoBoardSectionKeyPendingReview {
 				activeCount++
 			}
 		}
@@ -301,7 +302,7 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 			if cm.needsYou && !(cm.carried && m.needsYou) {
 				needsYouCount++
 			}
-			if cm.section == boardSectionInProgress || cm.section == boardSectionPendingReview {
+			if cm.section == assistantwire.TodoBoardSectionKeyInProgress || cm.section == assistantwire.TodoBoardSectionKeyPendingReview {
 				activeCount++
 			}
 		}
@@ -333,17 +334,18 @@ func projectBoard(items []todoBoardRow, directions map[string]string, foldChildr
 	}
 }
 
-func sectionCounts(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
+// SectionCounts are the board's counts of the to-dos in each section, with the list's needs-you and open counts.
+func SectionCounts(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
 	return assistantwire.TodoBoardCounts{
 		NeedsYou:      list.NeedsYou,
-		CanWait:       sections[boardSectionCanWait],
-		InProgress:    sections[boardSectionInProgress],
-		PendingReview: sections[boardSectionPendingReview],
-		Waiting:       sections[boardSectionWaiting],
-		Todo:          sections[boardSectionTodo],
-		Someday:       sections[boardSectionSomeday],
-		Done:          sections[boardSectionDone],
-		Cancelled:     sections[boardSectionCancelled],
+		CanWait:       sections[assistantwire.TodoBoardSectionKeyCanWait],
+		InProgress:    sections[assistantwire.TodoBoardSectionKeyInProgress],
+		PendingReview: sections[assistantwire.TodoBoardSectionKeyPendingReview],
+		Waiting:       sections[assistantwire.TodoBoardSectionKeyWaiting],
+		Todo:          sections[assistantwire.TodoBoardSectionKeyTodo],
+		Someday:       sections[assistantwire.TodoBoardSectionKeySomeday],
+		Done:          sections[assistantwire.TodoBoardSectionKeyDone],
+		Cancelled:     sections[assistantwire.TodoBoardSectionKeyCancelled],
 		OpenTotal:     list.Open,
 	}
 }
@@ -354,24 +356,24 @@ func addBoardChildSummary(parent, child *todoBoardItemMeta) {
 	}
 	sum := parent.childSummary
 	sum.Total++
-	if closedSection(child.section) {
+	if ClosedSection(child.section) {
 		sum.Done++
 	}
-	if openSection(child.section) {
+	if OpenSection(child.section) {
 		sum.Open++
 	}
 	switch child.section {
-	case boardSectionNeedsYou:
+	case assistantwire.TodoBoardSectionKeyNeedsYou:
 		sum.NeedsYou++
-	case boardSectionInProgress, boardSectionPendingReview:
+	case assistantwire.TodoBoardSectionKeyInProgress, assistantwire.TodoBoardSectionKeyPendingReview:
 		sum.Working++
 	}
 }
 
-// boardCarried reports whether parent, in parentSection, carries row in the board's counts.
-func boardCarried(row, parent todoBoardRow, parentSection assistantwire.TodoBoardSectionKey) bool {
+// Carried reports whether parent, in parentSection, carries row in the board's counts.
+func Carried(row, parent Row, parentSection assistantwire.TodoBoardSectionKey) bool {
 	// A canonical parent does not carry its step's own action.
-	return !closedSection(parentSection) && row.Carriable() &&
+	return !ClosedSection(parentSection) && row.Carriable() &&
 		(!parent.Stated() || row.View().Section != assistantwire.TodoListSectionNeedsYou)
 }
 
@@ -382,13 +384,15 @@ func boardSectionPriority(section assistantwire.TodoBoardSectionKey) int {
 	return len(assistantwire.TodoBoardSectionKeys)
 }
 
-func closedSection(section assistantwire.TodoBoardSectionKey) bool {
-	return section == boardSectionDone || section == boardSectionCancelled
+// ClosedSection reports whether section is a closed one: done or cancelled.
+func ClosedSection(section assistantwire.TodoBoardSectionKey) bool {
+	return section == assistantwire.TodoBoardSectionKeyDone || section == assistantwire.TodoBoardSectionKeyCancelled
 }
 
-func openSection(section assistantwire.TodoBoardSectionKey) bool {
+// OpenSection reports whether section is an open one: neither closed nor someday.
+func OpenSection(section assistantwire.TodoBoardSectionKey) bool {
 	switch section {
-	case boardSectionNeedsYou, boardSectionCanWait, boardSectionInProgress, boardSectionPendingReview, boardSectionWaiting, boardSectionTodo:
+	case assistantwire.TodoBoardSectionKeyNeedsYou, assistantwire.TodoBoardSectionKeyCanWait, assistantwire.TodoBoardSectionKeyInProgress, assistantwire.TodoBoardSectionKeyPendingReview, assistantwire.TodoBoardSectionKeyWaiting, assistantwire.TodoBoardSectionKeyTodo:
 		return true
 	default:
 		return false
@@ -425,7 +429,7 @@ func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, d
 		if next == "" || next == cur || ancestor == nil {
 			return cur
 		}
-		if directionTree && (!closedSection(node.section) || ancestor.directionID != node.directionID) {
+		if directionTree && (!ClosedSection(node.section) || ancestor.directionID != node.directionID) {
 			return cur
 		}
 		cur = next
@@ -437,7 +441,7 @@ func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, d
 //  1. Explicit direction_id (trimmed; never overridden).
 //  2. The supervisor's direction, including the owner of a task-leader Agent, when present in directions.
 //  3. origin when present in directions.
-func directDirection(t todoBoardDirectionRow, directions map[string]string) string {
+func directDirection(t DirectionRow, directions map[string]string) string {
 	if dirID := strings.TrimSpace(t.OwnDirection()); dirID != "" {
 		return dirID
 	}
@@ -457,8 +461,8 @@ func directDirection(t todoBoardDirectionRow, directions map[string]string) stri
 	return ""
 }
 
-// effectiveDirections uses persisted ownership. The older attribution rules below apply
-// only to rows created before direction was explicitly stored:
+// EffectiveDirections is each of items' effective direction, by to-do id. It uses persisted ownership. The older
+// attribution rules below apply only to rows created before direction was explicitly stored:
 //  1. Explicit direction_id (trimmed; never overridden).
 //  2. The supervisor's direction (when present in directions).
 //  3. origin (when present in directions).
@@ -466,15 +470,15 @@ func directDirection(t todoBoardDirectionRow, directions map[string]string) stri
 //  5. Unanimous subtree child fallback for undirected umbrella parents: if all directed descendants
 //     agree on one single direction in directions, inherit it for the parent and propagate to any
 //     undirected siblings under that parent.
-func effectiveDirections(items []todoBoardDirectionRow, directions map[string]string) map[string]string {
-	if !slices.ContainsFunc(items, func(t todoBoardDirectionRow) bool { return !t.DirectionStored() && t.OwnDirection() == "" }) {
+func EffectiveDirections(items []DirectionRow, directions map[string]string) map[string]string {
+	if !slices.ContainsFunc(items, func(t DirectionRow) bool { return !t.DirectionStored() && t.OwnDirection() == "" }) {
 		resolved := make(map[string]string, len(items))
 		for _, t := range items {
 			resolved[t.ID()] = t.OwnDirection()
 		}
 		return resolved
 	}
-	byID := make(map[string]todoBoardDirectionRow, len(items))
+	byID := make(map[string]DirectionRow, len(items))
 	direct := make(map[string]string, len(items))
 	orderedIDs := make([]string, 0, len(items))
 
@@ -656,10 +660,10 @@ func compareBoardDirectionGroup(a, b assistantwire.TodoBoardDirectionGroup) int 
 	)
 }
 
-// projectGroups are the board's project groups of list, the projects titled by titles. Each to-do belongs to one
+// ProjectGroups are the board's project groups of list, the projects titled by titles. Each to-do belongs to one
 // group: its explicit project, its bound repository set (repos, by to-do id), or its direction's remaining work. The
 // repository set keeps all bindings even when several repositories share a name.
-func projectGroups(list []todoBoardRow, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
+func ProjectGroups(list []Row, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
 	groups := make(map[string]*assistantwire.TodoBoardProjectGroup)
 	for _, row := range list {
 		direction := row.Direction()
@@ -691,10 +695,10 @@ func projectGroups(list []todoBoardRow, repos map[string][]repository.TaskReposi
 		current.TodoIds = append(current.TodoIds, wireids.TodoID(row.ID()))
 		current.Counts.Total++
 		section, _ := row.Section()
-		if openSection(section) {
+		if OpenSection(section) {
 			current.Counts.Open++
 		}
-		if section == boardSectionNeedsYou && !row.Quiet() {
+		if section == assistantwire.TodoBoardSectionKeyNeedsYou && !row.Quiet() {
 			current.Counts.NeedsYou++
 		}
 	}
@@ -706,18 +710,18 @@ func projectGroups(list []todoBoardRow, repos map[string][]repository.TaskReposi
 	return out
 }
 
-// viewCountsAsOpen reports whether a projected view is open (matching projection.Counts.Open
+// ViewCountsAsOpen reports whether a projected view is open (matching projection.Counts.Open
 // and assistantwire.TodoBoardProjection.Counts.OpenTotal: neither done nor someday).
-func viewCountsAsOpen(v assistantwire.TodoSummary) bool {
-	return !viewIsClosed(v) && v.Section != assistantwire.TodoListSectionSomeday
+func ViewCountsAsOpen(v assistantwire.TodoSummary) bool {
+	return !ViewIsClosed(v) && v.Section != assistantwire.TodoListSectionSomeday
 }
 
-// viewIsClosed reports whether a projected view is done.
-func viewIsClosed(v assistantwire.TodoSummary) bool {
+// ViewIsClosed reports whether a projected view is done.
+func ViewIsClosed(v assistantwire.TodoSummary) bool {
 	return v.Phase == assistantwire.TodoPhaseDone || v.Section == assistantwire.TodoListSectionDone
 }
 
-// viewNeedsYou is the immediate, non-quiet attention counted by projection.Counts.
-func viewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
+// ViewNeedsYou is the immediate, non-quiet attention counted by projection.Counts.
+func ViewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
 	return v.Section == assistantwire.TodoListSectionNeedsYou && !quiet
 }

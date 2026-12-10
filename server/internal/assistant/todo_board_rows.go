@@ -4,11 +4,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // The board projection's root side (#15774): the section constants, the options a board read passes, the section a
-// listed to-do files under, its effective direction, and the listed rows as the board's projection reads them.
+// listed to-do files under, its effective direction, and the listed rows as the board's projection reads them. The
+// projection itself is task/workspace's; the functions below keep the names the rest of the root calls it by.
 
 const (
 	boardSectionNeedsYou      = assistantwire.TodoBoardSectionKeyNeedsYou
@@ -35,22 +37,24 @@ func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[stri
 }
 
 func projectTodoBoard(items []listedTodo, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
-	return projectBoard(listedBoardRows(items), directions, options.foldChildren, options.includeOpenChildren, options.listCounts)
+	return workspace.Project(listedBoardRows(items), directions, options.foldChildren, options.includeOpenChildren, options.listCounts)
 }
 
 func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
-	return sectionCounts(sections, list)
+	return workspace.SectionCounts(sections, list)
 }
 
 func todoBoardCarried(row, parent listedTodo, parentSection assistantwire.TodoBoardSectionKey) bool {
-	return boardCarried(listedBoardRow{&row}, listedBoardRow{&parent}, parentSection)
+	return workspace.Carried(listedBoardRow{&row}, listedBoardRow{&parent}, parentSection)
 }
 
 func isBoardClosedSection(section assistantwire.TodoBoardSectionKey) bool {
-	return closedSection(section)
+	return workspace.ClosedSection(section)
 }
 
-func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool { return openSection(section) }
+func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
+	return workspace.OpenSection(section)
+}
 
 // classifyBoardSection maps a listedTodo to a board section and a deterministic
 // sub-section priority, respecting the server-computed todo_view when present.
@@ -133,24 +137,24 @@ func (s *Service) populateTodoEffectiveDirections(items []listedTodo, directions
 	}
 }
 
-// resolveEffectiveDirections is each of items' effective direction, by to-do id (effectiveDirections).
+// resolveEffectiveDirections is each of items' effective direction, by to-do id (workspace.EffectiveDirections).
 func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions map[string]string) map[string]string {
-	rows := make([]todoBoardDirectionRow, len(items))
+	rows := make([]workspace.DirectionRow, len(items))
 	for i := range items {
 		rows[i] = listedDirectionRow{tb, &items[i]}
 	}
-	return effectiveDirections(rows, directions)
+	return workspace.EffectiveDirections(rows, directions)
 }
 
-func listedBoardRows(items []listedTodo) []todoBoardRow {
-	rows := make([]todoBoardRow, len(items))
+func listedBoardRows(items []listedTodo) []workspace.Row {
+	rows := make([]workspace.Row, len(items))
 	for i := range items {
 		rows[i] = listedBoardRow{&items[i]}
 	}
 	return rows
 }
 
-// listedBoardRow is a listed to-do as the board's projection reads it.
+// listedBoardRow is a listed to-do as the board's projection reads it (workspace.Row).
 type listedBoardRow struct{ t *listedTodo }
 
 func (r listedBoardRow) ID() string     { return r.t.ID }
@@ -175,7 +179,8 @@ func (r listedBoardRow) ParentTitle() string                           { return 
 func (r listedBoardRow) CreatedAt() time.Time                          { return r.t.CreatedAt }
 func (r listedBoardRow) Carriable() bool                               { return todoCarriedByParent(r.t.Todo, true) }
 
-// listedDirectionRow is a listed to-do as its effective direction is resolved, its owner as tb reads it.
+// listedDirectionRow is a listed to-do as its effective direction is resolved (workspace.DirectionRow), its owner as tb
+// reads it.
 type listedDirectionRow struct {
 	tb *treeBuild
 	t  *listedTodo
