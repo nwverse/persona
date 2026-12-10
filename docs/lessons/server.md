@@ -6,8 +6,9 @@
 once more to see it end (`net/http` `transferWriter.writeBody`). The upstream may answer in between, and Go's HTTP/1
 server closes a request's unread body as the answer's first bytes go out. The second read then fails with
 `http: invalid Read on closed Body`, the transport drops the upstream connection, and the answer being copied stops
-partway (an HTTP/2 hop in front reports `INTERNAL_ERROR`). The window is microseconds, so it only shows on a busy
-machine: a voice extension's streamed `/speak` was cut off this way behind the manager's relay server (`relayServer`).
+partway (an HTTP/2 hop in front reports `INTERNAL_ERROR`). The window between the two reads is short, so it only shows
+on a busy machine: a voice extension's streamed `/speak` was cut off this way behind the manager's relay server
+(`relayServer`).
 
 - A handler that proxies a body it has not read into memory calls `http.NewResponseController(w).EnableFullDuplex()`
   first; every wrapper between it and the server needs `Unwrap() http.ResponseWriter`, or the call silently does nothing.
