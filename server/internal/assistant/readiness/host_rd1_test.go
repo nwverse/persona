@@ -41,9 +41,12 @@ import (
 //
 // Each Host method answers what the root's (readiness_wire.go's readinessHost, models_wire.go's modelsHost) answers
 // for that Service, and the hub keeps the fake hub's field names, so the moved tests set and read them as they did.
-// Both Hosts are embedded nil and only what these tests reach is answered: any other method panics instead of
-// answering a guess (SendModel, the send path's model, is one: the tests that probe the main conversation's next turn
-// stay in the root).
+// Both Hosts are embedded nil, deeper than the hub's FakeBase, and only what these tests reach is answered: a method
+// that neither these types nor the FakeBase answer panics instead of answering a guess (SendModel, the send path's
+// model, is one: the tests that probe the main conversation's next turn stay in the root). A method the FakeBase has
+// and these types do not falls back to the FakeBase: besides its store and its log, those are Location, AppCall,
+// Session, NodeSession, DecoratedSession, RequestLang, Publish, Event, Push, RunCtx and WebBase. Of those the tests
+// reach only Event (the models' launcher health record), which the FakeBase keeps and no test reads.
 
 // hubRD1 is the root's fake hub as these tests reach it: its hello, the machines with their sessions, and on each a
 // node that answers devices.list, sessions.list, launchers.list, launchers.check, claude.auth_status and node.doctor as
