@@ -1,10 +1,11 @@
-// Package entitylinks is the assistant's flat peer entity graph (docs/assistant/execution-pools.md, "Peer Entity
-// Graph"): the resources (a PR, an issue, a doc, a branch, a commit, a link or a note), the links between sessions,
-// resources and extensions' nodes, with the parent links' cycle check, kept in persona_settings under one revision;
-// its routes under /api/v1/entities/, which show a token that is not a full device's no session it is not shown; and
-// the links a session start asks for, kept all together or not at all. It moved out of the root package as one
-// component (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only
-// through its Host, and the root reaches it only through its exported names.
+// Package entitylinks is the assistant's flat peer entity graph, the Peer Entity Graph of
+// docs/assistant/execution-pools.md ("Network device topology and extensions"): the resources (a PR, an issue, a doc, a
+// branch, a commit, a link or a note), the links between sessions, resources and extensions' nodes, with the parent
+// links' cycle check, kept in persona_settings under one revision; its routes under /api/v1/entities/, which show a
+// token that is not a full device's no session it is not shown; and the links a session start asks for, kept all
+// together or not at all. It moved out of the root package as one component
+// (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
+// Host, and the root reaches it only through its exported names.
 //
 //persona:layer application
 package entitylinks
