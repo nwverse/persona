@@ -334,6 +334,55 @@ func TestCommitRefreshesTheCache(t *testing.T) {
 	})
 }
 
+// heldSets reads the store at once but hands the next read's set back only when release closes, as a slow database
+// would that read before a save landed; later reads are not held.
+type heldSets struct {
+	*memSets
+	release chan struct{}
+}
+
+func (h *heldSets) Current(ctx context.Context) (assistantwire.ToneSet, error) {
+	set, err := h.memSets.Current(ctx)
+	h.mu.Lock()
+	release := h.release
+	h.release = nil
+	h.mu.Unlock()
+	if release != nil {
+		<-release
+	}
+	return set, err
+}
+
+// Right after the owner allows a change (Commit), the next resolution speaks with it, also when a read of the store
+// that began before the commit, on a stale cache, lands after it with the older set: an older revision never replaces
+// a newer one in the cache.
+func TestTheNextResolutionAfterACommitIsTheNewSet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		held := &heldSets{memSets: &memSets{}}
+		h := newHost(held)
+		c := tonecards.New(h)
+		set := commit(t, c, "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+		release := make(chan struct{})
+		held.release = release
+		h.advance(2 * time.Minute) // the cache is stale: the next resolution starts a read, which reads revision 1 and waits
+		if res := c.Resolve(t.Context(), ownerPlace); res.Revision != 1 {
+			t.Fatalf("the stale cache answered %+v", res)
+		}
+		synctest.Wait() // the read has taken revision 1 and waits
+		changed := ownerDraft()
+		changed.ID, changed.Rules = set.Cards[0].ID, "Allowed on the phone."
+		commit(t, c, "", assistantwire.ToneProposal{Base: 1, Cards: []assistantwire.ToneCardDraft{changed}})
+		if res := c.Resolve(t.Context(), ownerPlace); res.Revision != 2 || !strings.Contains(res.Block, "Allowed on the phone.") {
+			t.Fatalf("the resolution right after the commit: %+v", res)
+		}
+		close(release)
+		synctest.Wait() // the older read has landed
+		if res := c.Resolve(t.Context(), ownerPlace); res.Revision != 2 || !strings.Contains(res.Block, "Allowed on the phone.") {
+			t.Fatalf("an older read replaced the committed set: %+v", res)
+		}
+	})
+}
+
 // blockingSets is a store whose reads wait until released, as a database in trouble would.
 type blockingSets struct {
 	*memSets
