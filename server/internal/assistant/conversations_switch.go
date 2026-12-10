@@ -224,20 +224,6 @@ func conversationSwitchStateIdle(state conversationSwitchState) bool {
 	return true
 }
 
-func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
-	if c != nil && c.Epoch > 1 {
-		if active, ok := c.Active(); ok {
-			route := c.Route(active.ID)
-			return models.ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
-		}
-	}
-	model := row.Model
-	if row.RequestedModel != nil {
-		model = *row.RequestedModel
-	}
-	return models.ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
-}
-
 func conversationSwitchPending(state conversationSwitchState, machine, id string) bool {
 	for _, batch := range state.Batches {
 		for _, item := range batch.Items {
@@ -280,7 +266,7 @@ func (s *Service) planConversationSwitchItem(ctx context.Context, state conversa
 		}
 		item.ExpectedEpoch = c.Epoch
 	}
-	item.Before = conversationExecutionNow(machine, row, c)
+	item.Before = s.switchExecutionNow(machine, row, c)
 	item.Target.Machine = cmp.Or(item.Target.Machine, item.Before.Machine)
 	if require == nil {
 		// advanceLogicalConversation inherits the source permission mode when omitted;
@@ -296,7 +282,7 @@ func (s *Service) planConversationSwitchItem(ctx context.Context, state conversa
 	if s.conversationSwitchBusy(machine, id, row) {
 		if freshSegment {
 			item.Outcome, item.Code = conversationSwitchRefused, assistantwire.CodeConversationBusy
-			item.Reason = logicalRefusal(ctx, "busy").Error()
+			item.Reason = s.switchRefusal(ctx, "busy").Error()
 		} else {
 			item.Outcome = conversationSwitchQueued
 		}
@@ -323,7 +309,7 @@ func checkConversationSwitchUnique(items []conversationSwitchItem) error {
 func (s *Service) planConversationSwitches(ctx context.Context, state conversationSwitchState, a conversationsSwitchArgs, resolve conversationSwitchResolver) ([]conversationSwitchItem, error) {
 	st, ok := s.store().(logicalSwitchStore)
 	if !ok {
-		return nil, logicalRefusal(ctx, "unavailable")
+		return nil, s.switchRefusal(ctx, "unavailable")
 	}
 	if a.RestoreBatchID == "" {
 		target := models.ConversationExecution{Machine: a.TargetMachine, Runtime: a.Runtime, Channel: a.Channel, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
@@ -400,7 +386,7 @@ func (s *Service) planConversationSwitchCancel(ctx context.Context, st logicalSw
 	if err != nil {
 		return refuse(err.Error())
 	}
-	if !s.models().SameExecutionNow(ctx, conversationExecutionNow(old.Machine, row, c), old.Before) {
+	if !s.models().SameExecutionNow(ctx, s.switchExecutionNow(old.Machine, row, c), old.Before) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
 	item.Outcome, item.Cancel = conversationSwitchReady, true
@@ -672,7 +658,7 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	if c != nil {
 		epoch = c.Epoch
 	}
-	current := conversationExecutionNow(item.Machine, row, c)
+	current := s.switchExecutionNow(item.Machine, row, c)
 	if epoch != item.ExpectedEpoch || !s.models().SameExecutionNow(ctx, current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
 		item.Outcome, item.Phase, item.Reason = conversationSwitchRefused, "rejected", "the conversation changed independently; its newer settings were left untouched"
 		return true
@@ -695,11 +681,8 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	})
 	// The row can still be cached when the original launcher's live check finds its link down.
 	// Keep this automatic return's durable operation and recheck its epoch and settings on the next pass.
-	if automaticRestore && err != nil {
-		linkErr := busError(err)
-		if errors.Is(linkErr, apierr.ErrOffline) || errors.Is(linkErr, rpc.ErrClosed) {
-			return false
-		}
+	if automaticRestore && err != nil && s.switchLinkDown(err) {
+		return false
 	}
 	if conversationSwitchBusyError(err) {
 		if item.FreshSegment {
@@ -773,14 +756,7 @@ func (s *Service) runConversationSwitchesLocked(ctx context.Context, state *conv
 			}
 		}
 	}
-	now := time.Now()
-	if s.limitFallbacksLocked(ctx, state, now) {
-		changed = true
-	}
-	if s.machineFallbacksLocked(ctx, state, now) {
-		changed = true
-	}
-	if s.autoFreshSegmentsLocked(state, now) {
+	if s.switchFallbacksLocked(ctx, state, time.Now()) {
 		changed = true
 	}
 	return changed
@@ -1056,12 +1032,12 @@ func (s *Service) conversationSwitchRoutes() {
 			return
 		}
 		explicitMachine := a.Machine
-		defaultMachine := cmp.Or(explicitMachine, s.settings(r.Context()).MachineID)
+		defaultMachine := cmp.Or(explicitMachine, s.switchMachineID(r.Context()))
 		a.Machine = defaultMachine
 		resolve := func(ctx context.Context, targetMachine, id string) (proto.Session, error) {
 			machine := targetMachine
 			if explicitMachine == "" && (machine == "" || machine == defaultMachine) {
-				machine = cmp.Or(s.directionMachine(ctx, s.settings(ctx), id), defaultMachine)
+				machine = cmp.Or(s.directionMachineNow(ctx, id), defaultMachine)
 			}
 			machine = cmp.Or(machine, defaultMachine)
 			row, ok := s.session(ctx, machine, id)
@@ -1124,7 +1100,7 @@ func (s *Service) toolConversationsSwitch(ctx context.Context, machine, self str
 		return string(encoded), nil
 	}
 	explicitMachine := a.Machine
-	defaultMachine := cmp.Or(explicitMachine, s.settings(ctx).MachineID)
+	defaultMachine := cmp.Or(explicitMachine, s.switchMachineID(ctx))
 	a.Machine = defaultMachine
 	resolve := func(ctx context.Context, targetMachine, id string) (proto.Session, error) {
 		if explicitMachine == "" && (targetMachine == "" || targetMachine == defaultMachine) {

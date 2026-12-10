@@ -13,12 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// conversationSwitchAutoFresh marks a batch opened by automatic idle fresh_segment rotation.
-type conversationSwitchAutoFresh struct {
-	Reason  string `json:"reason,omitempty"`
-	Settled bool   `json:"settled,omitempty"`
-}
-
 func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {
 	if file == "" {
 		return segmentrotate.Config{}, nil

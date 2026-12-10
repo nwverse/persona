@@ -34,9 +34,6 @@ const (
 	// limitFallbackMinWait: a limit that resets sooner is waited out as before (continued a minute after the reset):
 	// a switch costs a summary and a new process, and would come straight back.
 	limitFallbackMinWait = 10 * time.Minute
-	// limitFallbackRecheck: how long a restore waits again while its original launcher still shows a failure with no
-	// later reset known, or its plan could not be read.
-	limitFallbackRecheck = 15 * time.Minute
 	// A return that lasts less than an hour raises the next return delay until it reaches six hours.
 	limitFallbackRepeatWindow  = time.Hour
 	limitFallbackMaxReturnWait = 6 * time.Hour
@@ -53,27 +50,6 @@ const (
 	// limitFallbackStartTimeout bounds a start: it reads the node's launchers and starts the switch.
 	limitFallbackStartTimeout = 2 * time.Minute
 )
-
-// conversationSwitchFallback marks a backup launcher batch with one stopped conversation.
-type conversationSwitchFallback struct {
-	// ResetsAt is the quota reset reported by the stopped turn, or zero for a gateway failure.
-	ResetsAt time.Time `json:"resets_at"`
-	// RestoreAt is when to recheck the original launcher for a return.
-	RestoreAt time.Time `json:"restore_at"`
-	// FailedTurnAt fences a model-route or gateway fallback to its failed turn, including a refused switch or a queued replay.
-	FailedTurnAt time.Time `json:"failed_turn_at,omitzero"`
-	// ReturnRepeats counts quick recurrences after automatic returns.
-	ReturnRepeats int `json:"return_repeats,omitempty"`
-	// ContinueID is the continuation's client_msg_id. Continued: it was handed over, the owner spoke first, or it
-	// was given up after limitFallbackContinueTries tries.
-	ContinueID    string `json:"continue_id"`
-	Continued     bool   `json:"continued,omitempty"`
-	ContinueTries int    `json:"continue_tries,omitempty"`
-	// RestoreBatch is the batch that restores this one, once made. Done: nothing more to do (restore made, nothing
-	// moved, or nothing left to restore).
-	RestoreBatch string `json:"restore_batch,omitempty"`
-	Done         bool   `json:"done,omitempty"`
-}
 
 // limitFallbackReturnRepeats follows an accepted automatic restore of the same logical conversation and
 // activation. The durable operation's update time marks its acceptance, even if it waited for the owner's
@@ -413,19 +389,6 @@ func (s *Service) limitFallbacksLocked(ctx context.Context, state *conversationS
 	return changed
 }
 
-// The forward operation activated the backup at its persisted expected epoch plus one. An explicit switch
-// away and back can select identical settings, but it cannot recreate that epoch. Check at dispatch, including
-// for a restore batch a previous manager version already queued.
-func limitFallbackOwnsEpoch(state *conversationSwitchState, forwardID string, epoch int64) bool {
-	for i := range state.Batches {
-		b := &state.Batches[i]
-		if b.ID == forwardID {
-			return b.Fallback != nil && len(b.Items) == 1 && b.Items[0].Outcome == conversationSwitchSwitched && epoch == b.Items[0].epochAfter()
-		}
-	}
-	return false
-}
-
 // limitFallbackContinueText is the continuation in the owner's language.
 func (s *Service) limitFallbackContinueText(ctx context.Context) string {
 	return prompts.RenderLimitFallbackContinue(answerLanguage(s.hello(ctx).Locale))
@@ -562,44 +525,6 @@ func restorePending(state conversationSwitchState, id string, settled func(conve
 		}
 	}
 	return false
-}
-
-// limitFallbackPending: a fallback batch still has its continuation to hand over, which no item state shows.
-func limitFallbackPending(state conversationSwitchState) bool {
-	for _, b := range state.Batches {
-		if fb := b.Fallback; fb != nil && !fb.Done && !fb.Continued && len(b.Items) == 1 &&
-			(b.Items[0].Outcome == conversationSwitchSwitching || b.Items[0].Outcome == conversationSwitchSwitched) {
-			return true
-		}
-	}
-	return false
-}
-
-// limitFallbackDeadline bounds how long a forward switch can wait in the busy queue.
-func (b conversationSwitchBatch) limitFallbackDeadline() time.Time {
-	if !b.Fallback.FailedTurnAt.IsZero() {
-		return b.CreatedAt.Add(limitFallbackRecheck)
-	}
-	return b.Fallback.ResetsAt
-}
-
-// limitFallbackDue is the earliest restore or queued-switch deadline, or zero when none waits.
-func limitFallbackDue(state conversationSwitchState) time.Time {
-	var due time.Time
-	for _, b := range state.Batches {
-		fb := b.Fallback
-		if fb == nil || fb.Done || len(b.Items) != 1 {
-			continue
-		}
-		at := fb.RestoreAt
-		if b.Items[0].Outcome == conversationSwitchQueued {
-			at = b.limitFallbackDeadline()
-		}
-		if due.IsZero() || at.Before(due) {
-			due = at
-		}
-	}
-	return due
 }
 
 // ---- assistant.limit_fallbacks in persona_settings ----

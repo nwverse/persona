@@ -32,13 +32,6 @@ const (
 	machineFallbackSweepTimeout   = 2 * time.Minute
 )
 
-// conversationSwitchMachineFallback marks a batch opened by automatic cross-machine failover.
-type conversationSwitchMachineFallback struct {
-	SourceMachine string `json:"source_machine"`
-	TargetMachine string `json:"target_machine"`
-	Drained       bool   `json:"drained,omitempty"`
-}
-
 func machineFallbacksOf(v Settings) []string {
 	return cleanMachineFallbacks(v.MachineFallbacks)
 }

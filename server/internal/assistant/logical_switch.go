@@ -93,6 +93,22 @@ func sessionEngineAgent(row proto.Session) string {
 	}
 	return row.Agent
 }
+
+// conversationExecutionNow is what a conversation runs on now: its logical conversation's active segment once it
+// switched, else what its row says (on machine when the row names none).
+func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
+	if c != nil && c.Epoch > 1 {
+		if active, ok := c.Active(); ok {
+			route := c.Route(active.ID)
+			return models.ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
+		}
+	}
+	model := row.Model
+	if row.RequestedModel != nil {
+		model = *row.RequestedModel
+	}
+	return models.ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
+}
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
 	if s.store() == nil {
 		return false
