@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -57,7 +60,7 @@ func encode(t *testing.T, value any) []byte {
 func setLimit(target assistantwire.UIPlacementRegionID, limit int) assistantwire.UIPlacementOp {
 	return assistantwire.UIPlacementOp{
 		Op: assistantwire.UIPlacementOpSetLimit, Limit: &limit,
-		Target: &assistantwire.UIPlacementTarget{Scope: assistantwire.UIPlacementScopeGlobal, RegionID: target},
+		Target: &assistantwire.UIPlacementTarget{Scope: "global", RegionID: target},
 	}
 }
 
@@ -130,7 +133,7 @@ func TestUIPlacementsTwoDevicesCommitOneRevision(t *testing.T) {
 	}
 	event := <-events
 	if event.Owner != layoutA.Owner || event.Revision != receipt.Layout.Revision || event.Revision == layoutA.Revision ||
-		len(event.Scopes) != 1 || event.Scopes[0] != assistantwire.UIPlacementScopeGlobal {
+		len(event.Scopes) != 1 || event.Scopes[0] != "global" {
 		t.Fatalf("unexpected invalidation: %+v", event)
 	}
 }
@@ -182,6 +185,75 @@ func TestUIPlacementsPrivateTargetsAndHubScopes(t *testing.T) {
 	}
 }
 
+func TestUIPlacementsPreserveOpenScopeIDs(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	var invalidation assistantwire.UIPlacementInvalidation
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, event assistantwire.UIPlacementInvalidation) {
+		invalidation = event
+	}, nil)
+	call := func(method string, body []byte) *httptest.ResponseRecorder {
+		return uiPlacementRequest(mux, method, assistantwire.UIPlacementsPath, "example-hub", "full", body)
+	}
+	state := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	clientLimit, futureLimit := 1, 3
+	const clientScope assistantwire.UIPlacementScope = "web:regular"
+	const futureScope assistantwire.UIPlacementScope = "future:wide"
+	scoped := []assistantwire.UIPlacementBucket{
+		{Scope: clientScope, RegionID: ConversationHeader, Limit: &clientLimit},
+		{Scope: futureScope, RegionID: ConversationHeader, Limit: &futureLimit},
+	}
+	state.Layout.Overrides = scoped
+	key := settingKey(state.Layout.Owner)
+	store.SetRaw(key, encode(t, state.Layout))
+
+	patchLimit := func(revision assistantwire.UIPlacementRevision, scope assistantwire.UIPlacementScope, limit int) *httptest.ResponseRecorder {
+		op := setLimit(ConversationHeader, limit)
+		op.Target.Scope = scope
+		return call(http.MethodPatch, encode(t, assistantwire.UIPlacementPatch{
+			Owner: state.Layout.Owner, Revision: revision, Operations: []assistantwire.UIPlacementOp{op},
+		}))
+	}
+	receipt := response[assistantwire.UIPlacementReceipt](t, patchLimit(state.Layout.Revision, "regular", 2), http.StatusOK)
+	reread := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	if len(reread.Layout.Overrides) != 3 || !reflect.DeepEqual(reread.Layout.Overrides[:2], scoped) {
+		t.Fatalf("PATCH of the shared form factor lost scope data: %+v", reread.Layout.Overrides)
+	}
+	if slices.ContainsFunc(reread.Effective, func(b assistantwire.UIPlacementBucket) bool { return b.Scope == futureScope }) {
+		t.Fatal("the GET projected a scope the domain does not recognize")
+	}
+
+	raw, _ := store.Raw(key)
+	_, projectErr := uiplacementsadapt.Project(uiplacementsadapt.Record{Stored: raw}, state.Recommendation, clientScope)
+	if projectErr != nil {
+		// Before the domain gains client scopes, they survive in the layout and cannot be edited.
+		response[assistantwire.UIPlacementRejection](t, patchLimit(receipt.Layout.Revision, clientScope, 5), http.StatusBadRequest)
+		if !slices.Equal(invalidation.Scopes, []assistantwire.UIPlacementScope{"regular"}) {
+			t.Fatalf("the rejected edit published %#v", invalidation)
+		}
+		return
+	}
+
+	requireLimit := func(buckets []assistantwire.UIPlacementBucket, scope assistantwire.UIPlacementScope, want int) {
+		t.Helper()
+		i := slices.IndexFunc(buckets, func(b assistantwire.UIPlacementBucket) bool {
+			return b.Scope == scope && b.RegionID == ConversationHeader
+		})
+		if i == -1 || buckets[i].Limit == nil || *buckets[i].Limit != want {
+			t.Fatalf("expected limit %d in %q, got %+v", want, scope, buckets)
+		}
+	}
+	requireLimit(reread.Effective, clientScope, clientLimit)
+	receipt = response[assistantwire.UIPlacementReceipt](t, patchLimit(receipt.Layout.Revision, clientScope, 5), http.StatusOK)
+	if invalidation.Revision != receipt.Layout.Revision || !slices.Equal(invalidation.Scopes, []assistantwire.UIPlacementScope{clientScope}) {
+		t.Fatalf("client-scoped invalidation: %+v", invalidation)
+	}
+	reread = response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	requireLimit(reread.Effective, clientScope, 5)
+	requireLimit(reread.Effective, "regular", 2)
+	requireLimit(reread.Layout.Overrides, futureScope, futureLimit)
+}
+
 func TestUIPlacementsValidationAndFailedCommit(t *testing.T) {
 	store := &platformtest.MemStore{}
 	mux := http.NewServeMux()
@@ -199,7 +271,7 @@ func TestUIPlacementsValidationAndFailedCommit(t *testing.T) {
 	adopt := assistantwire.UIPlacementOp{
 		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: state.Layout.Revision, RecommendationDigest: "old-preview",
 		Confirmed: []assistantwire.UIPlacementConfirmation{{
-			Target: assistantwire.UIPlacementTarget{Scope: assistantwire.UIPlacementScopeCompact, RegionID: ConversationHeader, ID: ConversationTasks},
+			Target: assistantwire.UIPlacementTarget{Scope: "compact", RegionID: ConversationHeader, ID: ConversationTasks},
 			Leaf:   assistantwire.UIPlacementLeafVisibility,
 		}},
 	}

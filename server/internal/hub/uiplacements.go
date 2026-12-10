@@ -85,10 +85,8 @@ func (h *Hub) checkUIPlacementInvalidation(from string, raw []byte) error {
 		(owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && owner != h.publicUIPlacementOwner()) {
 		return fmt.Errorf("%s: %w", assistantwire.UIPlacementChangedType, errOtherManager)
 	}
-	if event.Revision == "" || len(event.Scopes) == 0 || slices.ContainsFunc(event.Scopes, func(scope assistantwire.UIPlacementScope) bool {
-		return !scope.Valid()
-	}) {
-		return errors.New("placement invalidation needs a revision and valid scopes")
+	if event.Revision == "" || len(event.Scopes) == 0 || slices.Contains(event.Scopes, "") {
+		return errors.New("placement invalidation needs a revision and nonempty scopes")
 	}
 	return nil
 }

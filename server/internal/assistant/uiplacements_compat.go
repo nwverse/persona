@@ -34,8 +34,8 @@ func upgradePlacementBaseline() []assistantwire.UIPlacementBucket {
 	regular.Visibility = assistantwire.UIPlacementVisibilityPinned
 	task.Visibility = assistantwire.UIPlacementVisibilityMore
 	return []assistantwire.UIPlacementBucket{
-		{Scope: assistantwire.UIPlacementScopeGlobal, RegionID: uiplacementshttp.ConversationHeader, Entries: []assistantwire.UIPlacementEntry{regular}},
-		{Scope: assistantwire.UIPlacementScopeCompact, RegionID: uiplacementshttp.ConversationHeader, Entries: []assistantwire.UIPlacementEntry{task}},
+		{Scope: "global", RegionID: uiplacementshttp.ConversationHeader, Entries: []assistantwire.UIPlacementEntry{regular}},
+		{Scope: "compact", RegionID: uiplacementshttp.ConversationHeader, Entries: []assistantwire.UIPlacementEntry{task}},
 	}
 }
 

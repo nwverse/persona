@@ -80,9 +80,9 @@ func TestUIPlacementsLegacyNavigationDoesNotChangeTheNewRow(t *testing.T) {
 	if len(initial.Layout.Baseline) != 2 {
 		t.Fatalf("unexpected upgrade baseline: %+v", initial.Layout.Baseline)
 	}
-	for _, scope := range []assistantwire.UIPlacementScope{assistantwire.UIPlacementScopeRegular, assistantwire.UIPlacementScopeCompact} {
+	for _, scope := range []assistantwire.UIPlacementScope{"regular", "compact"} {
 		want := assistantwire.UIPlacementVisibilityPinned
-		if scope == assistantwire.UIPlacementScopeCompact {
+		if scope == "compact" {
 			want = assistantwire.UIPlacementVisibilityMore
 		}
 		index := slices.IndexFunc(initial.Effective, func(bucket assistantwire.UIPlacementBucket) bool { return bucket.Scope == scope })
@@ -117,7 +117,7 @@ func TestUIPlacementsLegacyNavigationDoesNotChangeTheNewRow(t *testing.T) {
 			Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: "previewed", RecommendationDigest: initial.Recommendation.Digest,
 			Confirmed: []assistantwire.UIPlacementConfirmation{{
 				Target: assistantwire.UIPlacementTarget{
-					ID: uiplacementshttp.ConversationTasks, Scope: assistantwire.UIPlacementScopeGlobal, RegionID: uiplacementshttp.ConversationHeader,
+					ID: uiplacementshttp.ConversationTasks, Scope: "global", RegionID: uiplacementshttp.ConversationHeader,
 				},
 				Leaf: assistantwire.UIPlacementLeafBinding,
 			}},

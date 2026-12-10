@@ -8262,6 +8262,8 @@ the current Manager cannot serve the contract.
 
 - GET returns `layout` (the accepted baseline, explicit overrides and opaque revision), `recommendation` (including
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
+  The shared form-factor projections also serve clients without a client-specific bucket. The response includes
+  projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
   operations. The server accepts at most 256 confirmed leaves per batch, a 64 KiB request, and a 256 KiB JSON record.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.

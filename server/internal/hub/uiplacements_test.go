@@ -113,7 +113,7 @@ func TestUIPlacementsInvalidationFollowsTheOwner(t *testing.T) {
 		Type: assistantwire.UIPlacementChangedType,
 		UIPlacementInvalidation: assistantwire.UIPlacementInvalidation{
 			Owner: h.publicUIPlacementOwner(), Revision: "accepted",
-			Scopes: []assistantwire.UIPlacementScope{assistantwire.UIPlacementScopeCompact},
+			Scopes: []assistantwire.UIPlacementScope{"web:regular", "future:wide", "compact"},
 		},
 	}
 	raw, err := json.Marshal(event)
@@ -134,6 +134,9 @@ func TestUIPlacementsInvalidationFollowsTheOwner(t *testing.T) {
 		requireNoError(t, json.Unmarshal(frame, &got))
 		requireEqual(t, got.Owner, h.publicUIPlacementOwner(), "public invalidation owner")
 		requireEqual(t, got.Revision, event.Revision, "revision")
+		if !slices.Equal(got.Scopes, event.Scopes) {
+			t.Fatalf("invalidation scopes %q, want %q", got.Scopes, event.Scopes)
+		}
 	default:
 		t.Fatal("the fixed owner's event did not reach the full-access client")
 	}

@@ -31,7 +31,7 @@ type UIPlacementChangedEvent struct {
 type UIPlacementEventType string
 
 // UIPlacementState contains the accepted layout, the previewable recommendation and the effective
-// Manager projection for every form factor. The buckets identify their own scopes.
+// Manager projections for the shared scopes and any projectable scopes named in the layout or recommendation.
 type UIPlacementState struct {
 	Layout         UIPlacementLayout         `json:"layout"`
 	Recommendation UIPlacementRecommendation `json:"recommendation"`

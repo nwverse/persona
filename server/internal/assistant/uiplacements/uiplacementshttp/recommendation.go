@@ -19,14 +19,14 @@ const privateComposer assistantwire.UIPlacementRegionID = "core/composer.saved-p
 func publicRecommendation() assistantwire.UIPlacementRecommendation {
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
-			Scope: assistantwire.UIPlacementScopeGlobal, RegionID: ConversationHeader,
+			Scope: "global", RegionID: ConversationHeader,
 			Entries: []assistantwire.UIPlacementEntry{{
 				ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
 				Visibility: assistantwire.UIPlacementVisibilityPinned,
 			}},
 		},
 		{
-			Scope: assistantwire.UIPlacementScopeCompact, RegionID: ConversationHeader,
+			Scope: "compact", RegionID: ConversationHeader,
 			Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: assistantwire.UIPlacementVisibilityMore}},
 		},
 	})
@@ -35,7 +35,7 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 func privateRecommendation() assistantwire.UIPlacementRecommendation {
 	// The private region admits a per-assistant limit. Saved Prompt entry registration and draft actions arrive with
 	// the private Composer host. The layout record never contains a prompt's body or display name.
-	return recommendation([]assistantwire.UIPlacementBucket{{Scope: assistantwire.UIPlacementScopeGlobal, RegionID: privateComposer}})
+	return recommendation([]assistantwire.UIPlacementBucket{{Scope: "global", RegionID: privateComposer}})
 }
 
 func recommendation(baseline []assistantwire.UIPlacementBucket) assistantwire.UIPlacementRecommendation {
