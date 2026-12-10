@@ -428,12 +428,8 @@ type Node struct {
 	// The durable copy lives in session state (state.put); this map is the working one and its hydration source.
 	recoveryMarks map[string]*proto.ModelRecovery
 
-	// runtimes: agent runtimes without a terminal, connected on runtime.sock (runtimes.go); runtimeSock overrides the
-	// socket path (tests).
-	runtimes    *runtimeRegistry
-	runtimeSock string
-	// runtimeHost: the runtime socket this Node lists runtimes from — the resident node's, shared by its Nodes
-	// (attach.go), or its own for the one connection it serves (runtimehost.go).
+	// The active manager session uses the registry belonging to its process's runtime services.
+	runtimes       *runtimeRegistry
 	runtimeHost    *RuntimeHost
 	autoCompanions bool
 	// keeper: a resident node's conversations between hub connections (assistant_keep.go); nil without one.
@@ -695,9 +691,9 @@ func New(version string) (*Node, error) {
 
 // ServeStandalone runs the stdio protocol with its own local endpoints after
 // nodecmd has determined that there is no resident to relay to.
-func ServeStandalone(ctx context.Context, n *Node, config LocalConfig) error {
+func ServeStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Reader, out io.Writer) error {
 	n.autoCompanions = true
-	return serveStandalone(ctx, n, config, os.Stdin, os.Stdout)
+	return serveStandalone(ctx, n, config, in, out)
 }
 
 func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Reader, out io.Writer) error {

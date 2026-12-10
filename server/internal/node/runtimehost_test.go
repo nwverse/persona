@@ -71,8 +71,8 @@ func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
 	return nil
 }
 
-func (n *Node) newRuntimeHost() *RuntimeHost {
-	rh := NewRuntimeHost(n.Version, n.dir, n.runtimeSock)
+func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
+	rh := NewRuntimeHost(n.Version, n.dir, path)
 	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
 	if n.runtimes != nil {
 		rh.reg = n.runtimes
@@ -83,8 +83,8 @@ func (n *Node) newRuntimeHost() *RuntimeHost {
 	return rh
 }
 
-func (n *Node) listenRuntimeSocket(ctx context.Context) (*RuntimeHost, error) {
-	rh := n.newRuntimeHost()
+func listenNodeTestRuntime(ctx context.Context, n *Node, path string) (*RuntimeHost, error) {
+	rh := newNodeTestRuntime(n, path)
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		return nil, err
 	}

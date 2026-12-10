@@ -499,10 +499,9 @@ func TestRuntimeHostListenFailureAndHubHoldCoalescing(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := &Node{
-			runtimeSock: filepath.Join(blocker, "runtimes.sock"),
-			logger:      log.New(io.Discard, "", 0),
+			logger: log.New(io.Discard, "", 0),
 		}
-		rh, err := n.listenRuntimeSocket(context.Background())
+		rh, err := listenNodeTestRuntime(context.Background(), n, filepath.Join(blocker, "runtimes.sock"))
 		if err == nil {
 			t.Fatalf("expected listenRuntimeSocket error for non-directory socket parent, got rh=%v", rh)
 		}

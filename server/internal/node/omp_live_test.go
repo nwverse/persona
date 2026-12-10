@@ -42,7 +42,6 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatalf("listen on PERSONA_RUNTIME_SOCKET: %v", err)
 	}
-	n.runtimeSock = runtimeSocket
 	rh.attach(n)
 	t.Cleanup(func() { rh.detach(n) })
 

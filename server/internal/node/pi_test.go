@@ -48,7 +48,6 @@ func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *RuntimeHost) {
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimeSock = rh.path
 	rh.attach(n)
 	return n, f, home, rh
 }
