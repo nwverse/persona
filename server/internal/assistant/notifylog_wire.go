@@ -6,34 +6,42 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// The notifications log's side of the root package (notifications_log.go): the book the log shares with the
-// follow-ups of a push nobody got (push_delivery_followup.go), the owner quotes (notify_decision_gate.go) and the
-// snapshot's read (notified_snapshot.go); the entry the root's writers fill; and the narrow questions the log asks
-// the rest of the package.
+// The notifications log's side of the root package (internal/assistant/notifylog): the component on first use, its
+// Host, the book the log shares with the follow-ups of a push nobody got (push_delivery_followup.go), the owner quotes
+// (notify_decision_gate.go) and the snapshot's read (notified_snapshot.go), and the entry the root's writers fill.
 
+// notificationBook is the Service's notifications book (Service.notifs). The log's lock and records are here, not in
+// the component, which New is handed them: the root's follow-ups, quotes and snapshot read take the same lock, the
+// follow-ups mark records in place, and stale_todo_sweep_test.go (#19908's lane) reads the records.
 type notificationBook struct {
 	mu                sync.Mutex
-	loaded            bool
 	items             []assistantwire.NotificationRecord
-	ackedRuns         map[string]time.Time
-	reopenedRuns      map[string]time.Time
-	pendingFailures   map[string]pendingDeliveryFailure
+	log               atomic.Pointer[notifylog.Component] // the log, made on first use (notifyLog)
 	quotesLoaded      bool
 	ownerQuotes       []consumedOwnerQuote
 	followupTurns     map[string]*deliveryFollowupTurn
 	feishuCopied      map[string]time.Time
 	p0FallbackClaimed map[string]time.Time
 	deliveryWG        sync.WaitGroup
-	// view is the log as of its last change, for readers that must not wait on mu while a Postgres write holds it
-	// (notified_snapshot.go). nil until the log has been read once.
-	view   atomic.Pointer[notificationView]
-	warmMu sync.Mutex
-	warmCh chan struct{} // closed when the read that fills view is over; nil when none is under way
+	warmMu            sync.Mutex
+	warmCh            chan struct{} // closed when the read that fills the log's view is over; nil when none is under way
+}
+
+// notifyLog is the Service's notifications log (internal/assistant/notifylog). A Service gets it at its first use, a
+// Service a test builds as a literal too, on the book's lock and records.
+func (s *Service) notifyLog() *notifylog.Component {
+	if c := s.notifs.log.Load(); c != nil {
+		return c
+	}
+	s.notifs.log.CompareAndSwap(nil, notifylog.New(notifylogHost{s, s, s}, &s.notifs.mu, &s.notifs.items))
+	return s.notifs.log.Load()
 }
 
 // notificationEntry is a notification as the root's writers know it; recordNotification writes it to the log.
@@ -63,13 +71,13 @@ type notificationEntry struct {
 	deliveryFailed bool
 	deliveryReason string
 	// needsOwner: a scheduled task's turn that asks the owner something, was cut off or is blocked; it starts unhandled
-	// like a failed run (startingAck).
+	// like a failed run (notifylog's startingAck).
 	needsOwner bool
 }
 
 // recordNotification appends a notify_user or scheduled-task push record to the durable log and broadcasts an update.
 func (s *Service) recordNotification(ctx context.Context, in notificationEntry) {
-	s.logNotification(ctx, assistantwire.NotificationRecord{
+	s.notifyLog().Record(ctx, assistantwire.NotificationRecord{
 		ID: assistantwire.NotificationID(in.id), Kind: in.kind, Source: in.source, Title: in.title, Body: in.body, At: in.at,
 		MachineID: wireids.MachineID(in.machineID), SessionID: wireids.SessionID(in.sessionID),
 		ConversationTitle: in.conversationTitle, TodoID: wireids.TodoID(in.todoID),
@@ -80,21 +88,35 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	}, in.needsOwner)
 }
 
-// notificationsChanged tells the apps the log changed, so they read it again.
-func (s *Service) notificationsChanged(ctx context.Context) {
-	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+// notifylogHost is the notifications log's Host: the Service it forwards to, held in a field (platform_host.go says
+// why).
+type notifylogHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
 }
 
-// notificationTodo is the ID of the open to-do conversation session on machine works for (todoOfSession).
-func (s *Service) notificationTodo(ctx context.Context, machine, session string) (string, bool) {
-	t, ok := s.todoOfSession(ctx, machine, session)
+var _ notifylog.Host = notifylogHost{}
+
+func (h notifylogHost) NotificationsChanged(ctx context.Context) {
+	h.s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+}
+
+func (h notifylogHost) DeliveryFollowUp(ctx context.Context, id assistantwire.NotificationID) {
+	h.s.processNotificationDeliveryFailure(ctx, id)
+}
+
+func (h notifylogHost) DeliveryFollowUpSoon(ctx context.Context, id assistantwire.NotificationID) {
+	h.s.dispatchDeliveryFailureFollowupAsync(ctx, id)
+}
+
+func (h notifylogHost) SessionTodo(ctx context.Context, machine, session string) (string, bool) {
+	t, ok := h.s.todoOfSession(ctx, machine, session)
 	return t.ID, ok
 }
 
-// notificationMain is the owner's main conversation (Settings.Main), which the log calls by that name.
-func (s *Service) notificationMain(ctx context.Context) string { return s.settings(ctx).Main }
+func (h notifylogHost) MainConversation(ctx context.Context) string { return h.s.settings(ctx).Main }
 
-// notificationSchedule is the schedule with its lock held, or an error when it cannot be read; the caller unlocks it.
-func (s *Service) notificationSchedule(ctx context.Context) (*schedule.Schedule, error) {
-	return s.schedule().LockedSchedule(ctx)
+func (h notifylogHost) LockedSchedule(ctx context.Context) (*schedule.Schedule, error) {
+	return h.s.schedule().LockedSchedule(ctx)
 }
