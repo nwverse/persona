@@ -34,6 +34,7 @@
   "add_first_body": "The Persona server isn't connected to any other computer yet. One Persona server is all you need: install Persona on your other computers, then add them here. Pick \"Computer connects\" for laptops and \"Server connects\" for servers and dev workstations.",
   "add_computer": "Add computer",
   "saved": "Saved",
+  "section_server": "Persona server",
   "name": "Name",
   "name_label": "Server name",
   "name_hint": "The name the app and other Persona servers see",

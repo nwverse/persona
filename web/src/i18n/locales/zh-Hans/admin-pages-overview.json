@@ -34,6 +34,7 @@
   "add_first_body": "Persona 服务器尚未连接其他电脑。通常只需部署这一台 Persona 服务器，在其他电脑上安装 Persona 后在此添加即可：笔记本建议选择「电脑主动连接」，服务器和开发工作站建议选择「服务器主动连接」。",
   "add_computer": "添加电脑",
   "saved": "已保存",
+  "section_server": "Persona 服务器",
   "name": "名称",
   "name_label": "服务器名称",
   "name_hint": "显示在 App 和其他 Persona 服务器中的名称",
