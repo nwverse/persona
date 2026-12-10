@@ -371,6 +371,7 @@ func (sess *session) runAudioStream(ctx context.Context, feed recordingwire.Capt
 	meetingID := sess.meetingID
 	recordingID := sess.recordingID
 	sess.mu.Unlock()
+	sess.realtime.setLife(ctx) // waiting for the owner's grant ends with this stream (owner_identity.go)
 
 	backoff := sess.svc.audioRetryDelay()
 	if backoff <= 0 {
@@ -742,7 +743,7 @@ func classifyRealtimeEndpointFailure(ep larkmeetingwire.RealtimeEndpoint, err er
 // classifyFeishuAPICode is the sanitized category of a Feishu error code from the realtime endpoint.
 func classifyFeishuAPICode(code int) string {
 	switch {
-	case botcard.TokenGone(code):
+	case userTokenGone(code): // the app's token codes, and a user token's invalid or expired (owner_identity.go)
 		return "token_invalid"
 	case code == 99991672 || code == 99991676 || code == 99991679 || code == 99991401:
 		return "permission_denied"

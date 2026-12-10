@@ -14,7 +14,7 @@ import (
 // Asking the realtime endpoint as the owner sends the user token and never fetches a tenant token; a refused user
 // token comes back with its code for the caller's grant to refresh, and no error holds the token or the URL.
 func TestRealtimeEndpointAsUser(t *testing.T) {
-	var tenant atomic.Int32
+	var tenant, stale atomic.Int32
 	var auth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -25,6 +25,7 @@ func TestRealtimeEndpointAsUser(t *testing.T) {
 		case "/open-apis/vc/v1/realtime/endpoint":
 			auth.Store(r.Header.Get("Authorization"))
 			if r.Header.Get("Authorization") == "Bearer u-stale" {
+				stale.Add(1)
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 99991663, "msg": "invalid access token"})
 				return
@@ -52,6 +53,9 @@ func TestRealtimeEndpointAsUser(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "u-stale") {
 		t.Fatalf("the error holds the token: %v", err)
+	}
+	if n := stale.Load(); n != 1 {
+		t.Fatalf("a refused user token was sent %d times, want once (it cannot be fetched fresh here)", n)
 	}
 	if _, err := c.RealtimeEndpointAsUser(t.Context(), "m1", " "); err == nil {
 		t.Fatal("an empty user token was sent")

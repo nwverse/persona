@@ -157,6 +157,9 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	if ac.Capture.CardChatID != "" {
 		sess.cardChatID = string(ac.Capture.CardChatID)
 	}
+	if !ac.Capture.OwnerAskedAt.IsZero() && sess.recordingID != "" {
+		sess.svc.owners.seed(sess.recordingID) // the owner got this meeting's card before (owner_identity.go)
+	}
 	if ac.Transcription != "" {
 		sess.transcription = ac.Transcription
 	} else {

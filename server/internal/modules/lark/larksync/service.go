@@ -215,6 +215,10 @@ type syncBinding struct {
 	AuthMode        string    `json:"auth_mode,omitempty"`
 	AuthInterval    int       `json:"auth_interval,omitempty"`
 	AuthExpiresAt   time.Time `json:"auth_expires_at,omitzero"`
+	// A meeting's device authorization of the owner (meeting_grant.go, key ownerAskKey): the page the owner opens,
+	// sealed, and whose authorization it is, so a restarted hub polls the same one and a card already sent still works.
+	AuthLinkEnc string `json:"auth_link_enc,omitempty"`
+	AuthOwner   string `json:"auth_owner,omitempty"`
 }
 
 // pending says whether b is an authorization under way rather than a binding.
@@ -369,9 +373,10 @@ type Service struct {
 
 	lastPrune time.Time
 
-	// ownerAsk is the meeting's authorization of the owner under way (meeting_grant.go), nil when none.
+	// ownerAsk is the meetings' authorization of the owner this hub polls (meeting_grant.go), nil when none.
 	ownerMu  sync.Mutex
 	ownerAsk *ownerAsk
+	ownerSeq int
 	// ownerPoll replaces the wait between polls of the owner's device authorization (tests).
 	ownerPoll time.Duration
 }

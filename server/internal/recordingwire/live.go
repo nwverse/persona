@@ -58,6 +58,9 @@ type LiveAsk struct {
 	// Heard the lines a heard question was made of; Attempts the messages it sent the room, the latest last.
 	Via      string        `json:"via,omitempty"`
 	Spoken   bool          `json:"spoken,omitempty"`
+	// Captions: a heard question a meeting bot asked for a caption that named Persona (no tap): answered only when the
+	// caption speaks to Persona, else it ends no_answer and nobody is told.
+	Captions bool `json:"captions,omitempty"`
 	Heard    []LiveSegment `json:"heard,omitempty"`
 	Attempts []AskAttempt  `json:"attempts,omitempty"`
 }

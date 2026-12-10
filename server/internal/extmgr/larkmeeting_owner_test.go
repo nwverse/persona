@@ -12,6 +12,7 @@ func TestLarkMeetingHostOffersTheOwnersGrant(t *testing.T) {
 	if _, ok := h.(interface {
 		OwnerMeetingToken(ctx context.Context, refused string) (string, bool, error)
 		AskOwnerMeetingGrant(ctx context.Context, done func()) (string, error)
+		AwaitOwnerMeetingGrant(ctx context.Context, done func()) bool
 	}); !ok {
 		t.Fatal("larkMeetingHost no longer offers the owner's meeting grant")
 	}
@@ -23,5 +24,8 @@ func TestLarkMeetingHostOffersTheOwnersGrant(t *testing.T) {
 	}
 	if link, err := host.AskOwnerMeetingGrant(t.Context(), nil); link != "" || err == nil {
 		t.Fatalf("AskOwnerMeetingGrant without a sync = %q %v", link, err)
+	}
+	if host.AwaitOwnerMeetingGrant(t.Context(), nil) {
+		t.Fatal("AwaitOwnerMeetingGrant without a sync joined something")
 	}
 }

@@ -108,11 +108,11 @@ func TestAskOwnerOneAuthorizationBindsWithoutSync(t *testing.T) {
 
 	told := make(chan struct{}, 2)
 	tell := func() { told <- struct{}{} }
-	link, err := w.svc.AskOwner(ctx, MeetingScope, tell)
+	link, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, tell)
 	if err != nil || link != "https://accounts.example.com/device?code=UC" {
 		t.Fatalf("AskOwner = %q, %v", link, err)
 	}
-	link2, err := w.svc.AskOwner(ctx, MeetingScope, tell)
+	link2, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, tell)
 	if err != nil || link2 != link {
 		t.Fatalf("second AskOwner = %q, %v; want the same page", link2, err)
 	}
@@ -147,8 +147,11 @@ func TestAskOwnerOneAuthorizationBindsWithoutSync(t *testing.T) {
 	if left != nil {
 		t.Fatal("the finished authorization is still under way")
 	}
+	if p := st.binding(ownerAskKey); p != nil {
+		t.Fatal("the finished authorization is still kept")
+	}
 	for _, line := range w.host.logged() {
-		noSecretIn(t, "log", line, "acc-meet", "ref-meet", "device_secret")
+		noSecretIn(t, "log", line, "acc-meet", "ref-meet", "device_secret", "device?code=UC")
 	}
 }
 
@@ -162,7 +165,7 @@ func TestAskOwnerKeepsTheSyncsScopes(t *testing.T) {
 	var begun atomic.Int32
 	var scopes []string
 	w.svc.userAuth = &countingUserAuth{fakeUserAuth: w.ua, begun: &begun, scopes: &scopes}
-	if _, err := w.svc.AskOwner(ctx, MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(scopes, MeetingScope) || !slices.Contains(scopes, scopeOffline) {
@@ -184,7 +187,7 @@ func TestAskOwnerWithoutDeviceFlow(t *testing.T) {
 	w.ua.mu.Lock()
 	w.ua.deviceErr = &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: "device", Msg: "not offered"}
 	w.ua.mu.Unlock()
-	if link, err := w.svc.AskOwner(context.Background(), MeetingScope, nil); err == nil || link != "" {
+	if link, err := w.svc.AskOwner(context.Background(), "ou_owner", MeetingScope, nil); err == nil || link != "" {
 		t.Fatalf("AskOwner = %q, %v; want an error", link, err)
 	}
 	w.svc.ownerMu.Lock()
@@ -200,6 +203,14 @@ type countingUserAuth struct {
 	*fakeUserAuth
 	begun  *atomic.Int32
 	scopes *[]string
+	polls  *atomic.Int32
+}
+
+func (c *countingUserAuth) DevicePoll(ctx context.Context, app larksyncwire.App, deviceCode string) (larksyncwire.DevicePoll, error) {
+	if c.polls != nil {
+		c.polls.Add(1)
+	}
+	return c.fakeUserAuth.DevicePoll(ctx, app, deviceCode)
 }
 
 func (c *countingUserAuth) DeviceBegin(ctx context.Context, app larksyncwire.App, scopes []string) (larksyncwire.DeviceChallenge, error) {
@@ -211,5 +222,223 @@ func (c *countingUserAuth) DeviceBegin(ctx context.Context, app larksyncwire.App
 // The extension manager finds the owner's grant by these methods (extmgr ownerGrants).
 var _ interface {
 	OwnerToken(ctx context.Context, ownerOpenID, scope, refused string) (string, bool, error)
-	AskOwner(ctx context.Context, scope string, done func()) (string, error)
+	AskOwner(ctx context.Context, ownerOpenID, scope string, done func()) (string, error)
+	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
 } = (*Service)(nil)
+
+// newOwnerWorld is a service world whose device authorizations are polled every few milliseconds and counted.
+func newOwnerWorld(t *testing.T) (*serviceWorld, *atomic.Int32, *[]string, *atomic.Int32) {
+	t.Helper()
+	w := newServiceWorld(t)
+	w.svc.ownerPoll = 5 * time.Millisecond
+	var begun atomic.Int32
+	scopes := &[]string{}
+	polls := &atomic.Int32{}
+	w.svc.userAuth = &countingUserAuth{fakeUserAuth: w.ua, begun: &begun, scopes: scopes, polls: polls}
+	return w, &begun, scopes, polls
+}
+
+// B4: the owner's ask holds only the meeting's scope and offline_access, plus what the owner's own binding has; another
+// account bound to the primary bot with the full sync's scopes adds nothing to it.
+func TestAskOwnerAsksOnlyTheOwnersScopes(t *testing.T) {
+	w, _, scopes, _ := newOwnerWorld(t)
+	w.svc.ownerPoll = time.Hour
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_colleague", "acc-c", "ref-c", 2*time.Hour)
+	if _, err := w.svc.change(context.Background(), func(st *syncState) error {
+		st.binding(key).GrantedScopes = larksyncwire.ScopesFor(larksyncwire.TierFull)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(*scopes, []string{MeetingScope, scopeOffline}) {
+		t.Fatalf("scopes asked = %v, want only the meeting's and offline_access", *scopes)
+	}
+}
+
+// B4: a page confirmed by someone other than the owner (forwarded) is not kept as the owner's grant, and nobody is
+// told it came in.
+func TestAskOwnerRefusesAnotherAccountsGrant(t *testing.T) {
+	w, _, _, _ := newOwnerWorld(t)
+	w.ua.mu.Lock()
+	w.ua.devicePoll = []larksyncwire.DevicePoll{{Status: larksyncwire.DeviceDone, Token: larksyncwire.Token{AccessToken: "acc-other",
+		RefreshToken: "ref-other", ExpiresAt: w.now().Add(2 * time.Hour), OpenID: "ou_colleague", TenantKey: "t1"}}}
+	w.ua.mu.Unlock()
+	var told atomic.Int32
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { told.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the authorization to end", func() bool {
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		return w.svc.ownerAsk == nil
+	})
+	st, _ := w.svc.load(context.Background())
+	for _, b := range st.bindings {
+		if !b.pending() {
+			t.Fatalf("another account's grant was kept: %s", b.Key)
+		}
+	}
+	if told.Load() != 0 {
+		t.Fatal("the meetings were told of a grant that is not the owner's")
+	}
+}
+
+// B3: meetings wait for one authorization while they run. Two meetings share one; one ending leaves it polled for the
+// other; the last one ending stops the polling (the authorization stays kept until it runs out, for a restart).
+func TestAskOwnerStopsWithTheLastMeeting(t *testing.T) {
+	w, begun, _, polls := newOwnerWorld(t)
+	first, endFirst := context.WithCancel(t.Context())
+	second, endSecond := context.WithCancel(t.Context())
+	if _, err := w.svc.AskOwner(first, "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.AskOwner(second, "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	if begun.Load() != 1 {
+		t.Fatalf("device authorizations begun = %d, want 1 shared", begun.Load())
+	}
+	endFirst()
+	before := polls.Load()
+	waitFor(t, "polling for the meeting still running", func() bool { return polls.Load() > before+2 })
+	endSecond()
+	waitFor(t, "the polling to stop", func() bool {
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		return w.svc.ownerAsk == nil
+	})
+	stopped := polls.Load()
+	<-time.After(50 * time.Millisecond) // ten poll intervals: a poller that was not stopped would poll on
+	st, _ := w.svc.load(context.Background())
+	if st.binding(ownerAskKey) == nil {
+		t.Fatal("the authorization was dropped while it may still be completed after a restart")
+	}
+	if n := polls.Load(); n > stopped+1 {
+		t.Fatalf("polled %d more times after the last meeting ended", n-stopped)
+	}
+}
+
+// B2: a restarted hub (a new service over the same settings) joins the authorization a card already showed: no new
+// device flow, the same device code polled, and the meeting recovered after the restart is told when it is done.
+func TestAwaitOwnerAfterARestart(t *testing.T) {
+	w, begun, _, _ := newOwnerWorld(t)
+	w.svc.ownerPoll = time.Hour // the first hub never gets to poll
+	before, stop := context.WithCancel(t.Context())
+	link, err := w.svc.AskOwner(before, "ou_owner", MeetingScope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop() // the hub stops
+
+	again := NewService(w.host)
+	again.userAuth, again.now, again.ownerPoll = w.svc.userAuth, w.now, 5*time.Millisecond
+	if again.AwaitOwner(t.Context(), "ou_colleague", nil) {
+		t.Fatal("someone else's meeting joined the owner's authorization")
+	}
+	w.ua.mu.Lock()
+	w.ua.devicePoll = []larksyncwire.DevicePoll{{Status: larksyncwire.DeviceDone, Token: larksyncwire.Token{AccessToken: "acc-meet",
+		RefreshToken: "ref-meet", ExpiresAt: w.now().Add(2 * time.Hour), OpenID: "ou_owner", TenantKey: "t1",
+		Scopes: []string{MeetingScope, scopeOffline}}}}
+	w.ua.mu.Unlock()
+	told := make(chan struct{}, 1)
+	if !again.AwaitOwner(t.Context(), "ou_owner", func() { told <- struct{}{} }) {
+		t.Fatal("the restarted hub did not find the authorization under way")
+	}
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the recovered meeting was not told the grant came in")
+	}
+	if begun.Load() != 1 {
+		t.Fatalf("device authorizations begun = %d, want the first one only", begun.Load())
+	}
+	if tok, ok, _ := again.OwnerToken(t.Context(), "ou_owner", MeetingScope, ""); tok != "acc-meet" || !ok {
+		t.Fatalf("token after the restart = %q %v", tok, ok)
+	}
+	again.ownerMu.Lock()
+	gone := again.ownerAsk == nil
+	again.ownerMu.Unlock()
+	if !gone || link == "" {
+		t.Fatalf("the authorization is still under way after it was done (link %q)", link)
+	}
+}
+
+// N3: an authorization about to run out is not shared with a new meeting: it gets one of its own.
+func TestAskOwnerReplacesOneAboutToRunOut(t *testing.T) {
+	w, begun, _, _ := newOwnerWorld(t)
+	w.svc.ownerPoll = time.Hour
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(300*time.Second - ownerShareMin + time.Second) // the fake's authorizations last 300 s
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	if begun.Load() != 2 {
+		t.Fatalf("device authorizations begun = %d, want a new one for an ask about to run out", begun.Load())
+	}
+}
+
+// N5: the daily sync's own authorization keeps the meetings' scope, turns on a binding a meeting made, and a binding
+// whose daily sync is off is not reminded of.
+func TestSyncAuthorizeKeepsTheMeetingScope(t *testing.T) {
+	ctx := context.Background()
+	w := newServiceWorld(t)
+	key := adoptWithMeeting(t, w, "ou_owner", "acc-1", "ref-1", 2*time.Hour)
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		st.binding(key).Enabled = false // as a meeting's authorization makes it
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.authorize(ctx, larksyncwire.PrimaryBot, "https://hub.example.com/lark-oauth", ""); err != nil {
+		t.Fatal(err)
+	}
+	w.ua.mu.Lock()
+	asked := w.ua.authorized[len(w.ua.authorized)-1].Scopes
+	w.ua.mu.Unlock()
+	if !slices.Contains(asked, MeetingScope) {
+		t.Fatalf("the sync's authorization asks %v, dropping the meetings' scope", asked)
+	}
+	st, _ := w.svc.load(ctx)
+	app, _ := w.svc.app(ctx, &st, larksyncwire.PrimaryBot)
+	if _, err := w.svc.adopt(ctx, larksyncwire.PrimaryBot, pendingKey(larksyncwire.PrimaryBot), "", app, larksyncwire.Token{
+		AccessToken: "acc-2", RefreshToken: "ref-2", ExpiresAt: w.now().Add(2 * time.Hour), OpenID: "ou_owner", TenantKey: "t1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !w.binding(t, key).Enabled {
+		t.Fatal("authorizing the sync left the meeting's binding off")
+	}
+
+	// A binding whose sync is off, near the end of its authorization, sends no reminder.
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.Enabled, b.AuthorizedAt = false, w.now().Add(-authLasts+24*time.Hour)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.svc.remind(ctx)
+	if p := w.pushes(); len(p) != 0 {
+		t.Fatalf("a binding whose sync is off was reminded: %v", p)
+	}
+}
+
+// waitFor waits until ok, at most five seconds.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(5 * time.Second)
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}

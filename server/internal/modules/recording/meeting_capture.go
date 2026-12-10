@@ -171,17 +171,31 @@ func (c capturePort) AppendLive(ctx context.Context, id string, from int, segs [
 	return len(l.Segments), err
 }
 
-// AskHeard asks recording id's meeting about what was said up to at (seconds on its timeline), as the owner's tap on
-// Ask does without a question (a heard question, POST …/ask with at): a meeting bot hearing the meeting only through
-// its captions asks this when a caption calls Persona by name (meetingbot captions_ask.go). askID (a UUID) makes it
-// once: asking again with it gives the stored question. It waits for the answer until ctx ends and gives the question
-// as it stands then (pending when the answer is still coming).
-func (c capturePort) AskHeard(ctx context.Context, id, askID string, at float64) (recordingwire.LiveAsk, error) {
+// MarkCaptureOwnerAsked keeps in recording id's capture that its owner was sent the card authorizing hearing the
+// meeting as them (meetingbot owner_identity.go), so a restarted hub sends no second one.
+func (c capturePort) MarkCaptureOwnerAsked(ctx context.Context, id string, at time.Time) error {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.s.meetingWritable(ctx, e) {
+		return kbwire.ErrReadOnly
+	}
+	return writersOf(e).UpdateCaptureOwnerAsked(id, at)
+}
+
+// AskFromCaptions asks recording id's meeting about a caption that named Persona, ending at at (seconds on its
+// timeline): a heard question (as POST …/ask with at, the lines before it its context) that a meeting bot hearing the
+// meeting only through its captions asks (meetingbot captions_ask.go). It is answered only when the caption speaks to
+// Persona itself; a mention of Persona, or a question for the owner or anyone else, ends no_answer. askID (a UUID)
+// makes it once: asking again with it gives the stored question. It waits for the answer until ctx ends and gives the
+// question as it stands then (pending when the answer is still coming).
+func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at float64) (recordingwire.LiveAsk, error) {
 	e, err := c.s.kbGet(ctx)
 	if err != nil {
 		return recordingwire.LiveAsk{}, err
 	}
-	a, done, err := c.s.askStart(ctx, e, id, askRequest{ID: askID, At: &at}, string(c.s.lang(ctx)))
+	a, done, err := c.s.askStart(ctx, e, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
 	if err != nil {
 		return a, err
 	}

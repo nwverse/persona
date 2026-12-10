@@ -211,11 +211,13 @@ func (c *Client) callRetry(ctx context.Context, op, method, path string, in, out
 }
 
 func (c *Client) callBody(ctx context.Context, op, method, path string, payload []byte, contentType string, out any, idempotent bool) error {
-	return c.callBodyAs(ctx, c.tenantToken, op, method, path, payload, contentType, out, idempotent)
+	return c.callBodyAs(ctx, c.tenantToken, true, op, method, path, payload, contentType, out, idempotent)
 }
 
-// callBodyAs is callBody with the access token token gives (the app's tenant token, or a user's).
-func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, bool) (string, error), op, method, path string, payload []byte, contentType string, out any, idempotent bool) error {
+// callBodyAs is callBody with the access token token gives (the app's tenant token, or a user's). refreshable says a
+// token Feishu refuses may be fetched fresh and the call made again (the tenant token); a user's token handed in as it
+// is is not, so a refusal is not sent a second time with the same token.
+func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, bool) (string, error), refreshable bool, op, method, path string, payload []byte, contentType string, out any, idempotent bool) error {
 	var lastErr error
 	giveUp := func() error {
 		if e := ctx.Err(); e != nil {
@@ -287,7 +289,7 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 					}
 					retry = true
 				case env.Code != 0:
-					if tokenGone(env.Code) && !refreshed && attempt+1 < callMaxAttempts {
+					if refreshable && tokenGone(env.Code) && !refreshed && attempt+1 < callMaxAttempts {
 						refreshed, forcedFresh = true, true
 						continue // one fresh token, one immediate retry, no backoff slot spent
 					}
@@ -780,7 +782,7 @@ func (c *Client) RealtimeEndpoint(ctx context.Context, meetingID string) (larkme
 	if meetingID == "" {
 		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: meeting_id is required")
 	}
-	return c.realtimeEndpoint(ctx, meetingID, c.tenantToken)
+	return c.realtimeEndpoint(ctx, meetingID, c.tenantToken, true)
 }
 
 // RealtimeEndpointAsUser is RealtimeEndpoint asked as a user (the owner, through their user access token) instead of
@@ -795,13 +797,13 @@ func (c *Client) RealtimeEndpointAsUser(ctx context.Context, meetingID, userToke
 	if userToken == "" {
 		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: a user token is required")
 	}
-	return c.realtimeEndpoint(ctx, meetingID, func(context.Context, bool) (string, error) { return userToken, nil })
+	return c.realtimeEndpoint(ctx, meetingID, func(context.Context, bool) (string, error) { return userToken, nil }, false)
 }
 
-func (c *Client) realtimeEndpoint(ctx context.Context, meetingID string, token func(context.Context, bool) (string, error)) (larkmeetingwire.RealtimeEndpoint, error) {
+func (c *Client) realtimeEndpoint(ctx context.Context, meetingID string, token func(context.Context, bool) (string, error), refreshable bool) (larkmeetingwire.RealtimeEndpoint, error) {
 	var rawData json.RawMessage
 	path := "/open-apis/vc/v1/realtime/endpoint?meeting_id=" + url.QueryEscape(meetingID)
-	if err := c.callBodyAs(ctx, token, "realtime endpoint", http.MethodGet, path, nil, "", &rawData, true); err != nil {
+	if err := c.callBodyAs(ctx, token, refreshable, "realtime endpoint", http.MethodGet, path, nil, "", &rawData, true); err != nil {
 		return larkmeetingwire.RealtimeEndpoint{}, err
 	}
 	var out struct {
