@@ -182,8 +182,7 @@ func Merge(s Sources) (Config, error) {
 	if f.TTSSampleRate != 0 {
 		c.TTSSampleRate = f.TTSSampleRate
 	}
-	// The tts_key secret is for the settings form's tts_url: attach it only when the form supplies one (never to
-	// manager.json's tts_url); with none it is kept but unused.
+	// The tts_key secret is bound to the settings form's tts_url origin; only attach it when the form supplies tts_url.
 	if formTTSURL != "" {
 		c.TTSKey = strings.TrimSpace(s.TTSKey)
 	}
