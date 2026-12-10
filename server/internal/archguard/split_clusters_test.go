@@ -129,6 +129,15 @@ var movedClusters = []struct {
 	// forwarders profile.go and spawned.go call) is the root's side and matches none of these prefixes; the root's
 	// integration tests keep their files' names.
 	{"assistant", "assistant/readiness", []string{"readiness.go", "readiness_probe_target", "readiness_success"}, nil},
+	// The external sources (#7891): the bindings, their policies, routes and tools, the write's durable approval, and
+	// the watch rules with their tool and routes. externalsources_wire.go is the root's side, and the Inbox's delivery
+	// of a watch's matches (inbox_external_watch.go) stays in the root; neither matches these prefixes.
+	{"assistant", "assistant/externalsources", []string{"external_sources.go", "external_sources_durable",
+		"external_sources_tools", "external_watch_tools", "external_watches_routes"}, nil},
+	// The north star (#7891): what the manager records for it, the readout, its route, the briefing's opening lines
+	// and the north-star command. The weekly readout (north_star_weekly.go), which counts the to-do, task and
+	// supervise records in their own types, and northstar_wire.go are the root's side and match neither prefix.
+	{"assistant", "assistant/northstar", []string{"north_star.go", "north_star_cli"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
