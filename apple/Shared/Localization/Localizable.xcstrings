@@ -265085,19 +265085,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn on realtime voice in Settings › Extensions. If the Persona server is too old, update it first."
+            "value": "Turn on realtime voice in Settings › Integrations & Extensions. If the Persona server is too old, update it first."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "設定 › 拡張機能でリアルタイム音声をオンにしてください。Persona サーバーが古い場合は先に更新してください。"
+            "value": "「設定 › 連携と拡張機能」でリアルタイム音声をオンにしてください。Persona サーバーが古い場合は先に更新してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在设置 › 扩展里打开实时语音；Persona 服务器太旧时先更新它。"
+            "value": "在「设置 › 连接与扩展」里打开实时语音；Persona 服务器太旧时先更新它。"
           }
         }
       },
