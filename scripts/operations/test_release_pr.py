@@ -386,6 +386,9 @@ class ReleasePRTests(unittest.TestCase):
             plan_path = root / "plan.json"
             build = 202611301200
             release.write_plan(plan_path, "nwverse/persona", "release", "0.9.2", COMMIT, 103, OTHER, build=build)
+            history = f"# persona deployed commits v1\n# repo: nwverse/persona\n{COMMIT} feat: Release history (#42)\n".encode()
+            history_digest = hashlib.sha256(history).hexdigest()
+            (downloads / release.DEPLOYED_COMMITS).write_bytes(history)
 
             def build_manifest(raw_map):
                 m = {
@@ -397,8 +400,9 @@ class ReleasePRTests(unittest.TestCase):
                     "links": {},
                     "nodes": {},
                     "programs": {},
+                    "deployed_commits": {"name": release.DEPLOYED_COMMITS, "size": len(history), "sha256": history_digest},
                 }
-                sums = []
+                sums = [f"{history_digest}  {release.DEPLOYED_COMMITS}\n"]
                 for name, raw in sorted(raw_map.items()):
                     packed = gzip.compress(raw, mtime=0)
                     (downloads / name).write_bytes(packed)
@@ -470,11 +474,20 @@ class ReleasePRTests(unittest.TestCase):
                 rebound_by_name["personad-linux-amd64.gz"],
                 hashlib.sha256((downloads / "personad-linux-amd64.gz").read_bytes()).hexdigest(),
             )
+            self.assertEqual(rebound_by_name[release.DEPLOYED_COMMITS], history_digest)
             # verify_artifacts passes on the rebound plan.
             release.verify_artifacts(plan_path, "nwverse/persona", "release", COMMIT, (), merge_commit=OTHER)
 
             # Negative checks against the pre-rebind verified plan.
             plan_path.write_text(pre_rebind_plan, encoding="utf-8")
+
+            sums = downloads / "SHA256SUMS"
+            original_sums = sums.read_text(encoding="utf-8")
+            sums.write_text("".join(line for line in original_sums.splitlines(keepends=True)
+                                    if not line.endswith(f"  {release.DEPLOYED_COMMITS}\n")), encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "does not match the release digests"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+            sums.write_text(original_sums, encoding="utf-8")
 
             # Tampering with a non-Darwin artifact fails closed.
             orig_linux = (downloads / "personad-linux-amd64.gz").read_bytes()

@@ -36,6 +36,8 @@ type Manifest struct {
 	// "core" for Persona Core alone, which is served as core-latest.json and never read by a full install.
 	Edition string          `json:"edition,omitempty"`
 	Files   map[string]File `json:"files"` // "linux-amd64" -> its download
+	// DeployedCommits describes the optional history for this exact commit.
+	DeployedCommits *DeployedCommitsAsset `json:"deployed_commits,omitempty"`
 	// Ancestors is every commit the release's code contains (EncodeAncestors of git rev-list <commit>): a hub installs
 	// it by itself only when its own commit is one of them (Build.Hold).
 	Ancestors string `json:"ancestors,omitempty"`
@@ -261,6 +263,18 @@ func BuildManifest(dir string, m Manifest) (*Manifest, error) {
 	}
 	if len(m.Files) == 0 {
 		return nil, fmt.Errorf("no personad-*.gz in %s", dir)
+	}
+	history, err := readReleaseDeployedCommits(dir)
+	switch {
+	case err == nil:
+		if releaseDeploymentHistory(string(history), m.Commit) == nil {
+			return nil, fmt.Errorf("%s does not start at the release commit", DeployedCommitsName)
+		}
+		m.DeployedCommits = &DeployedCommitsAsset{
+			Name: DeployedCommitsName, Size: int64(len(history)), SHA256: fmt.Sprintf("%x", sha256.Sum256(history)),
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
 	}
 	compatiblePrograms(&m)
 	edition, ok := nodeproto.ParseEdition(m.Edition)

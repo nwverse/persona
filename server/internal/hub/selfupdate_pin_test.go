@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/changelogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -76,6 +78,24 @@ func releasesHub(t *testing.T, src *updatetest.Releases, base string) (*Hub, str
 	return h, target, execs
 }
 
+func addReleaseHistory(t *testing.T, files map[string][]byte, head, history string) {
+	t.Helper()
+	feed := update.FeedName(update.ThisEdition)
+	manifest, err := update.ParseManifest(files[feed])
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Commit = head
+	manifest.DeployedCommits = &update.DeployedCommitsAsset{
+		Name: update.DeployedCommitsName, Size: int64(len(history)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(history))),
+	}
+	files[feed], err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[update.DeployedCommitsName] = []byte(history)
+}
+
 // From GitHub's moving base the update installs the release it checked, every file of it from that release's tag:
 // the hub's binary, the program beside it and the node builds, although a newer release is the latest by then.
 func TestUpdateInstallsTheCheckedReleaseFromItsTag(t *testing.T) {
@@ -115,6 +135,128 @@ func TestUpdateInstallsTheCheckedReleaseFromItsTag(t *testing.T) {
 	var pend update.Pending
 	if ok, _ := update.Load(update.PendingPath(h.upd.dir), &pend); !ok || pend.ToVersion != "0.6.1" || pend.ToBuild != 202611160928 {
 		t.Fatalf("pending %+v", pend)
+	}
+}
+
+func TestGitHubReleaseUpgradeServesChangelog(t *testing.T) {
+	const (
+		version = "0.14.0"
+		build   = 202612080925
+	)
+	previous, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	history := update.DeployedCommitsHeader + "\n# repo: example/persona\n" +
+		head + " feat: Show what's new after upgrades (#42)\n" +
+		previous + " fix: Prior build (#41)\n"
+
+	src := updatetest.NewReleases(t)
+	files := pinRelease(t, version, build, "")
+	addReleaseHistory(t, files, head, history)
+	src.Publish("v"+version, files, true)
+
+	old, target, _ := releasesHub(t, src, src.GitHub())
+	old.cfg.AutoUpdateNodes = false
+	old.upd.handover = func(context.Context, string, int64) error { return nil }
+	old.build.Commit = previous
+	path := filepath.Join(old.cfg.dir, update.DeployedCommitsName)
+	oldHistory := update.DeployedCommitsHeader + "\n# repo: example/persona\n" + previous + " fix: Prior build (#41)\n"
+	if err := os.WriteFile(path, []byte(oldHistory), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if _, err := old.upd.check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src.Publish("v0.14.1", pinRelease(t, "0.14.1", build+1, "# newer\n"), true)
+	old.upd.install(ctx, false)
+	if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, pinScript(version, build, "")) {
+		t.Fatalf("installed Hub = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != oldHistory {
+		t.Fatalf("history before confirmation = %q, %v", data, err)
+	}
+	var pending update.Pending
+	if ok, err := update.Load(update.PendingPath(old.upd.dir), &pending); err != nil || !ok || !pending.InstallComplete {
+		t.Fatalf("read completed install marker: %+v, %t, %v", pending, ok, err)
+	}
+
+	restarted := newTestHubWithDeployCtx(t, ctx)
+	restarted.cfg.dir, restarted.cfg.Token = old.cfg.dir, "test-credential"
+	restarted.store = &settingsStore{vals: map[string][]byte{}}
+	restarted.upd.dir = old.upd.dir
+	restarted.build = update.Make(version, update.Release, "202612080925", src.GitHub())
+	restarted.version, restarted.build.Commit = version, head
+	restarted.upd.confirm(ctx, pending)
+	if !restarted.upd.view().Confirmed {
+		t.Fatal("new Hub did not confirm the update")
+	}
+
+	api := restarted.routes()
+	for _, query := range []string{"", "?since=" + previous} {
+		got := readChangelogResponse(t, changelogRequest(api, http.MethodGet, "/api/v1/hub/changelog"+query, restarted.cfg.Token, ""))
+		wantChanges := 2
+		if query != "" {
+			wantChanges = 1
+		}
+		if got.HeadSHA != head || !got.HasUserFacingChanges || got.SummaryStatus != changelogwire.Fallback ||
+			len(got.Changes) != wantChanges || got.Changes[0].PRNumber != 42 {
+			t.Fatalf("changelog %q = %+v", query, got)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != history {
+		t.Fatalf("confirmed release history = %q, %v", data, err)
+	}
+	if got := src.Fetched(update.DeployedCommitsName); !slices.Equal(got, []string{updatetest.TagPath("v"+version, update.DeployedCommitsName)}) {
+		t.Fatalf("history fetched from %v", got)
+	}
+}
+
+func TestGitHubReleaseUpgradeSkipsUnavailableHistory(t *testing.T) {
+	const version, build = "0.14.0", 202612080925
+	head := strings.Repeat("b", 40)
+	history := update.DeployedCommitsHeader + "\n# repo: example/persona\n" + head + " feat: New release (#42)\n"
+	wrongHead := strings.Replace(history, head, strings.Repeat("c", 40), 1)
+	for _, test := range []struct {
+		name, listed, served string
+	}{
+		{name: "historical release"},
+		{name: "missing asset", listed: history},
+		{name: "bad checksum", listed: history, served: strings.Replace(history, "#42", "#43", 1)},
+		{name: "different commit", listed: wrongHead, served: wrongHead},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			src := updatetest.NewReleases(t)
+			files := pinRelease(t, version, build, "")
+			if test.listed != "" {
+				addReleaseHistory(t, files, head, test.listed)
+				if test.served == "" {
+					delete(files, update.DeployedCommitsName)
+				} else {
+					files[update.DeployedCommitsName] = []byte(test.served)
+				}
+			}
+			src.Publish("v"+version, files, true)
+			h, target, _ := releasesHub(t, src, src.GitHub())
+			h.cfg.AutoUpdateNodes = false
+			h.upd.handover = func(context.Context, string, int64) error { return nil }
+			if _, err := h.upd.check(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			h.upd.install(t.Context(), false)
+			if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, pinScript(version, build, "")) {
+				t.Fatalf("installed Hub = %q, %v", data, err)
+			}
+			var pending update.Pending
+			if ok, err := update.Load(update.PendingPath(h.upd.dir), &pending); err != nil || !ok || !pending.InstallComplete || pending.DeployedCommits != nil {
+				t.Fatalf("install marker = %+v, %t, %v", pending, ok, err)
+			}
+			staged := filepath.Join(h.upd.stagedDir(build), update.DeployedCommitsName)
+			if _, err := os.Stat(staged); !os.IsNotExist(err) {
+				t.Fatalf("unverified release history staged: %v", err)
+			}
+			if got := src.Fetched(update.DeployedCommitsName); (len(got) != 0) != (test.listed != "") {
+				t.Fatalf("history fetched from %v", got)
+			}
+		})
 	}
 }
 

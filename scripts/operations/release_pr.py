@@ -31,6 +31,7 @@ DARWIN_CLI_ARCHIVES = frozenset(
     for arch in ("amd64", "arm64")
 )
 DARWIN_REBIND_ALLOWED = DARWIN_CLI_ARCHIVES | frozenset({"SHA256SUMS", "latest.json"})
+DEPLOYED_COMMITS = "deployed-commits.txt"
 
 
 class ReleaseError(ValueError):
@@ -295,6 +296,7 @@ def bind_cli_web(plan_path, directory):
     names = {item["name"] for item in artifacts}
     if not artifacts or len(names) != len(artifacts):
         raise ReleaseError("release downloads are empty or have duplicate names")
+    check_deployed_commits(manifest, {item["name"]: Path(item["path"]) for item in artifacts})
     for group in ("files", "links"):
         for item in manifest.get(group, {}).values():
             if item.get("name") not in names:
@@ -448,6 +450,27 @@ def _parse_sha256sums(text):
     return digests
 
 
+def check_deployed_commits(manifest, by_name):
+    item = manifest.get("deployed_commits")
+    if item is None:
+        return
+    path, sums = by_name.get(DEPLOYED_COMMITS), by_name.get("SHA256SUMS")
+    if (not isinstance(item, dict) or item.get("name") != DEPLOYED_COMMITS
+            or path is None or path.is_symlink() or not path.is_file() or sums is None
+            or type(item.get("size")) is not int or not 0 < item["size"] <= (8 << 20)
+            or path.stat().st_size != item["size"]):
+        raise ReleaseError("the release's deployed-commits.txt is missing or has an invalid descriptor")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != item.get("sha256") or _parse_sha256sums(sums.read_text()).get(DEPLOYED_COMMITS) != digest:
+        raise ReleaseError("deployed-commits.txt does not match the release digests")
+    header, _, rows = data.partition(b"\n")
+    first = next((row.split(b" ", 1)[0] for row in rows.splitlines() if row and not row.startswith(b"#")), b"")
+    commit = manifest.get("commit", "")
+    if header != b"# persona deployed commits v1" or not isinstance(commit, str) or not SHA.fullmatch(commit) or first != commit.encode():
+        raise ReleaseError("deployed-commits.txt does not start at the release commit")
+
+
 def rebind_signed_darwin(plan_path, directory, repository, channel, commit, merge_commit=""):
     """Audit and rebind only the 10 Darwin CLI archives, SHA256SUMS, and latest.json after Developer ID signing."""
     plan = load_plan(plan_path, repository, channel, commit)
@@ -504,9 +527,12 @@ def rebind_signed_darwin(plan_path, directory, repository, channel, commit, merg
         raise ReleaseError("the signed manifest does not list all 10 Darwin CLI archives")
 
     sums = _parse_sha256sums((directory / "SHA256SUMS").read_text(encoding="utf-8"))
-    expected_gzs = {name for name in actual_names if name.endswith(".gz")}
-    if set(sums) != expected_gzs:
-        raise ReleaseError("SHA256SUMS entries do not match the release gzip archives")
+    expected_downloads = {name for name in actual_names if name.endswith(".gz")}
+    if manifest.get("deployed_commits") is not None:
+        expected_downloads.add(DEPLOYED_COMMITS)
+        check_deployed_commits(manifest, {path.name: path for path in entries})
+    if set(sums) != expected_downloads:
+        raise ReleaseError("SHA256SUMS entries do not match the verified release downloads")
     for name, expected_sum in sums.items():
         if actual_digests.get(name) != expected_sum:
             raise ReleaseError("SHA256SUMS digest mismatch for " + name)

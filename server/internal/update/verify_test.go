@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,6 +72,38 @@ func TestVerifyReleaseAcceptsItsOwnBuild(t *testing.T) {
 	}
 	if err := VerifyRelease(context.Background(), dir, m); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerifyReleaseBindsDeployedCommitsToItsFullSHA(t *testing.T) {
+	const version, build = "0.13.0-beta.5", 202612080925
+	dir := releaseDir(t, version, same(build))
+	path := filepath.Join(dir, DeployedCommitsName)
+	content := DeployedCommitsHeader + "\n# repo: example/persona\n" + newHub + " feat: New release (#42)\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, commit := range []string{oldHub, newHub[:12]} {
+		if _, err := BuildManifest(dir, Manifest{Version: version, Build: build, Commit: commit}); err == nil {
+			t.Fatalf("release history accepted with commit %q", commit)
+		}
+	}
+	m, err := BuildManifest(dir, Manifest{Version: version, Build: build, Commit: newHub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DeployedCommitsAsset{Name: DeployedCommitsName, Size: int64(len(content)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(content)))}
+	if m.DeployedCommits == nil || *m.DeployedCommits != want {
+		t.Fatalf("release history descriptor = %+v, want %+v", m.DeployedCommits, want)
+	}
+	if err := VerifyRelease(t.Context(), dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(content, "#42", "#43", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRelease(t.Context(), dir, m); !IsMismatch(err) {
+		t.Fatalf("tampered release history = %v", err)
 	}
 }
 

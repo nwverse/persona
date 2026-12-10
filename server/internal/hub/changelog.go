@@ -53,7 +53,11 @@ func (h *Hub) getChangelog(w http.ResponseWriter, r *http.Request) {
 		AutoPopupEnabled: auto, SummaryStatus: changelogwire.Empty, Truncated: true,
 		Highlights: []changelogwire.Highlight{}, Changes: []changelogwire.Change{},
 	}
-	if history := h.changelog.history.For(out.HeadSHA, update.DeployedCommitPaths(h.cfg.dir)); history != nil {
+	history := h.changelog.history.For(out.HeadSHA, update.DeployedCommitPaths(h.cfg.dir))
+	if history == nil {
+		history = update.PackagedDeploymentHistory(h.build.Commit)
+	}
+	if history != nil {
 		out.HeadSHA = history.Head()
 		out.SinceSHA, out.Changes, out.Truncated = history.ChangesSince(q.Get("since"))
 	}

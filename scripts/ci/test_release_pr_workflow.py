@@ -101,7 +101,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     if step.get("name") == "Bind the verified downloads to the release plan")
         script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
         required = ("install.sh", "bin/personad-linux-amd64.gz", "bin/VERSION",
-                    "bin/SHA256SUMS", "bin/latest.json")
+                    "bin/SHA256SUMS", "bin/latest.json", "bin/deployed-commits.txt")
         for missing in (None, *required):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -126,6 +126,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     continue
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / "release/downloads/install.sh").read_text(), "rendered installer")
+                self.assertEqual((root / "release/downloads/deployed-commits.txt").read_text(), "bin/deployed-commits.txt")
                 self.assertTrue((root / "bind-called").exists())
                 failed = subprocess.run(["bash", "-c", script], cwd=root, env=dict(env, BIND_EXIT="37"),
                                         capture_output=True, text=True, timeout=20)

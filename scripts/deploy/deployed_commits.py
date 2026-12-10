@@ -3,7 +3,7 @@
 docs/assistant/todo-status-sop.md "Without GitHub").
 
     python3 scripts/deploy/deployed_commits.py --out <file or directory> [--commit <rev>] [--repo <owner>/<name>]
-        [--max 3000] [--pr <N>[=<head sha>] ...] [--no-open-prs] [--base origin/main]
+        [--max 3000] [--pr <N>[=<head sha>] ...] [--no-open-prs] [--base origin/main] [--go-overlay <file>]
 
 The file is the header, "# repo: <owner>/<name>", a "# pr: <N> <head sha>" line for each PR whose head the deployed
 commit contains, then the deployed commit and its ancestors newest first ("<sha> <subject>", as git log prints them).
@@ -20,6 +20,7 @@ import argparse
 import datetime
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -130,6 +131,17 @@ def pr_heads(repo, named, open_prs):
     return heads
 
 
+def write_go_overlay(history, path):
+    source = Path(__file__).resolve().parents[2] / "server/internal/update/release_history_data.go"
+    replacement = path.with_name(source.name)
+    replacement.write_text('package update\n\nimport _ "embed"\n\n//go:embed deployed-commits.txt\n'
+                           'var packagedDeployedCommits string\n', encoding="utf-8")
+    path.write_text(json.dumps({"Replace": {
+        str(source): str(replacement.resolve()),
+        str(source.with_name(NAME)): str(Path(history).resolve()),
+    }}), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, help=f"the file, or a directory to write {NAME} in")
@@ -140,6 +152,7 @@ def main():
     ap.add_argument("--no-open-prs", action="store_true", help="do not ask GitHub which open PRs it contains")
     ap.add_argument("--base", default="origin/main", help="the branch PRs go into, to tell a PR's own commits")
     ap.add_argument("--since", default=SINCE, help="leave out commits written before this time (ISO 8601; empty: keep all)")
+    ap.add_argument("--go-overlay", type=Path, help="write a Go build overlay that embeds the generated release history")
     a = ap.parse_args()
     commit = git("rev-parse", "--verify", f"{a.commit}^{{commit}}").stdout.strip()
     repo = (a.repo or repo_of_remote()).strip().lower().removesuffix(".git")
@@ -166,6 +179,8 @@ def main():
     with open(out + ".new", "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(out + ".new", out)
+    if a.go_overlay is not None:
+        write_go_overlay(out, a.go_overlay)
     prs = " ".join(f"#{n}" for n in heads) or "none"
     print(f"deployed-commits: {out}: {commit[:9]}, {len(log)} commits, PRs by head: {prs}")
 

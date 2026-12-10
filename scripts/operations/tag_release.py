@@ -31,6 +31,7 @@ import tempfile
 import time
 import urllib.request
 
+from release_pr import DEPLOYED_COMMITS, ReleaseError, check_deployed_commits
 from windows_release import check_windows_artifacts
 
 TAG = re.compile(r"v[0-9A-Za-z][0-9A-Za-z._-]*\Z")
@@ -296,6 +297,10 @@ def check_release_manifest(assets, repository=None, expected_version=None):
         manifest = json.loads(by_name["latest.json"].read_text())
     except (OSError, ValueError) as error:
         raise ConfigError("latest.json does not read: " + str(error)) from error
+    try:
+        check_deployed_commits(manifest, by_name)
+    except ReleaseError as error:
+        raise ConfigError(str(error)) from error
     version, build = manifest.get("version"), manifest.get("build")
     if not isinstance(version, str) or not version or not isinstance(build, int) or not re.fullmatch(r"[0-9]{12}", str(build)):
         raise ConfigError("latest.json has no version or build number")
@@ -803,6 +808,13 @@ def publish_once(config, tag, commit):
                PERSONA_RELEASE_PLATFORM=platform, PERSONA_RELEASE_WORKTREE=str(config["worktree"]))
     subprocess.run(command, cwd=config["worktree"], env=env, check=True)
     assets = read_receipt(Path(config["receipt"]).expanduser(), commit)
+    # Older receipt commands enumerate the downloads. Include the builder's sidecar when
+    # latest.json advertises it, so those commands can still publish the complete set.
+    by_name = {item["name"]: Path(item["path"]) for item in assets}
+    if DEPLOYED_COMMITS not in by_name and "latest.json" in by_name:
+        index = by_name["latest.json"]
+        if json.loads(index.read_text()).get("deployed_commits") is not None:
+            assets.append({"name": DEPLOYED_COMMITS, "path": str(index.with_name(DEPLOYED_COMMITS))})
     assets = drop_missing_helpers(assets, config["state_dir"])
     assets = use_ci_hub_artifacts(config, tag, commit, assets)
     return finish_publication(config, tag, commit, platform, assets)
