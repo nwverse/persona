@@ -1995,12 +1995,12 @@ extension AssistantSidebar {
     // MARK: Conversations
 
     @ViewBuilder private func conversations(_ all: [Session], archived: Int) -> some View {
-        let main = model.assistantMain
         // The leader conversations are the Directions group, in the hub's order, under each direction's name
         // (docs/assistant/unified-entry.md "Leader conversations"); then Recent, the newest few of the other chats,
-        // whoever opened them (#4873, #5195); everything else is one tap away in All Chats (#4331).
-        let directions = AssistantSidebarGroups.directions(
-            all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
+        // whoever opened them (#4873, #5195); everything else is one tap away in All Chats (#4331). One function lists
+        // them, which Forward To lists Persona's chats by too (#28723).
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api))
+        let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
             let canReorderDirections = directions.count > 1
@@ -2026,10 +2026,7 @@ extension AssistantSidebar {
             }
             .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
-        let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
-                                                   background: model.assistantConfig?.backgroundSupervisor,
-                                                   tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats,
-                                                   order: model.conversationOrder)
+        let recent = chats.recent
         if !recent.isEmpty {
             recentHeading(recent)
         }
@@ -2739,12 +2736,37 @@ nonisolated enum AssistantSidebarGroups {
     /// by time; Recent is the first `recentLimit` of that, as on the web.
     static func recent(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
                        withTasks: Bool = false, order: [String] = []) -> [Session] {
+        Array(ordered(sessions, leaders: leaders, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order)
+            .prefix(recentLimit))
+    }
+
+    /// Recent's list before its count (#28723): the conversations Recent draws from, in its order. Recent is the first
+    /// `recentLimit` of them; the rest are in All Chats only.
+    static func ordered(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
+                        withTasks: Bool = false, order: [String] = []) -> [Session] {
         let lead = Set(leaders)
         let rest = sessions.filter {
             $0.key != main && !lead.contains($0.sessionID)
                 && (withTasks || ($0.sessionID != background && AutoConversations.source(of: $0, tasks: tasks) != .task))
         }
-        return Array(ConversationOrder.sorted(newestFirst(rest), by: order).prefix(recentLimit))
+        return ConversationOrder.sorted(newestFirst(rest), by: order)
+    }
+
+    /// The sidebar's Persona chats as it lists them (#28723): Directions, then Recent, then the rest of Recent's list
+    /// (All Chats' only). The sidebar draws Directions and Recent from it, and Forward To lists Persona's chats by it.
+    struct Chats {
+        var directions: [DirectionEntry]
+        var recent: [Session]
+        var rest: [Session]
+    }
+
+    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats) -> Chats {
+        let main = model.assistantMain
+        let list = ordered(all, leaders: model.assistantLeaders, main: main, background: model.assistantConfig?.backgroundSupervisor,
+                           tasks: tasks, withTasks: model.recentTaskChats, order: model.conversationOrder)
+        return Chats(directions: directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections),
+                     recent: Array(list.prefix(recentLimit)), rest: Array(list.dropFirst(recentLimit)))
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).
