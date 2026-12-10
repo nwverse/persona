@@ -102,7 +102,7 @@ func sameIndex(t *testing.T, what string, got, want proto.UserInputIndex) {
 	}
 }
 
-// scanGate holds the first cold scan of kind that reaches line at that line until release, and counts the visits of
+// scanGate holds the first cold scan of a projection that reaches line at that line until release, and counts the visits of
 // each line.
 type scanGate struct {
 	reached chan struct{}
@@ -112,10 +112,10 @@ type scanGate struct {
 	visits  sync.Map // seq -> *atomic.Int32
 }
 
-func holdColdScan(t *testing.T, kind coldScanKind, line int) *scanGate {
+func holdColdScan(t *testing.T, highlights bool, line int) *scanGate {
 	g := &scanGate{reached: make(chan struct{}), held: make(chan struct{})}
-	hook := func(k coldScanKind, seq int) {
-		if k != kind {
+	hook := func(h bool, seq int) {
+		if h != highlights {
 			return
 		}
 		n, _ := g.visits.LoadOrStore(seq, new(atomic.Int32))
