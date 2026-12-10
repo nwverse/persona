@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -113,7 +114,7 @@ func TestConversationSwitchFreshSegmentSameAgyExecution(t *testing.T) {
 	if started.BatchID == "" || !started.Items[0].FreshSegment || started.Items[0].OperationID == "" {
 		t.Fatalf("fresh same-execution switch was not durably planned: %+v", started)
 	}
-	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": conversationSwitchSwitched})
+	conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 	settled := freshSegmentSwitchToolCall(t, r.s, `{"batch_id":"`+started.BatchID+`"}`)
 	if settled.Items[0].SummarySource != proto.HandoffSummaryRuntime || settled.Items[0].SummaryFallback != "" {
 		t.Fatalf("agy fresh switch did not report runtime summary provenance: %+v", settled.Items[0])
@@ -192,7 +193,7 @@ func TestConversationSwitchFreshSegmentSameAgyExecution(t *testing.T) {
 	if restoring.RestoreOf != started.BatchID || !restoring.Items[0].FreshSegment {
 		t.Fatalf("restore lost the fresh-segment intent: %+v", restoring)
 	}
-	conversationSwitchTestDrive(t, r.s, restoring.BatchID, map[string]string{"agy-chat": conversationSwitchSwitched})
+	conversationSwitchTestDrive(t, r.s, restoring.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 	logical, err = r.d.LogicalConversation(ctx, "server", "agy-chat")
 	if err != nil || logical == nil || logical.Epoch != 3 || len(logical.Segments) != 3 || len(visibleSegments(logical)) != 3 {
 		t.Fatalf("same-execution restore did not create a third retained segment: %+v, %v", logical, err)
@@ -226,7 +227,7 @@ func TestConversationSwitchFreshSegmentRefusesBusyAndPendingInteraction(t *testi
 			const target = `"conversation_ids":["busy-chat"],"launcher":"sub","model":"old-model","effort":"medium"`
 			report := freshSegmentSwitchToolCall(t, r.s, `{`+target+`,"fresh_segment":true}`)
 			item := report.Items[0]
-			if report.BatchID != "" || item.Outcome != conversationSwitchRefused || item.Code != assistantwire.CodeConversationBusy || item.OperationID != "" {
+			if report.BatchID != "" || item.Outcome != convswitch.Refused || item.Code != assistantwire.CodeConversationBusy || item.OperationID != "" {
 				t.Fatalf("non-idle fresh segment was not refused with busy: %+v", report)
 			}
 			if logical, err := r.d.LogicalConversation(context.Background(), "server", "busy-chat"); err != nil || logical != nil {
@@ -238,7 +239,7 @@ func TestConversationSwitchFreshSegmentRefusesBusyAndPendingInteraction(t *testi
 
 			// The same busy conversation keeps the existing queued behavior when fresh_segment is omitted.
 			ordinary := freshSegmentSwitchToolCall(t, r.s, `{`+target+`}`)
-			if ordinary.BatchID == "" || ordinary.Items[0].Outcome != conversationSwitchQueued || ordinary.Items[0].FreshSegment {
+			if ordinary.BatchID == "" || ordinary.Items[0].Outcome != convswitch.Queued || ordinary.Items[0].FreshSegment {
 				t.Fatalf("ordinary busy switch no longer queues: %+v", ordinary)
 			}
 		})
@@ -298,7 +299,7 @@ func TestConversationSwitchSummarySourceAndFallbackReceipt(t *testing.T) {
 		})
 
 		started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
-		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": conversationSwitchSwitched})
+		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 		status := freshSegmentSwitchToolCall(t, r.s, `{"batch_id":"`+started.BatchID+`"}`)
 		if status.Items[0].SummarySource != proto.HandoffSummaryRuntime || status.Items[0].SummaryFallback != "" {
 			t.Fatalf("expected runtime summary without fallback, got %+v", status.Items[0])
@@ -345,7 +346,7 @@ func TestConversationSwitchSummarySourceAndFallbackReceipt(t *testing.T) {
 		})
 
 		started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
-		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": conversationSwitchSwitched})
+		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 		status := freshSegmentSwitchToolCall(t, r.s, `{"batch_id":"`+started.BatchID+`"}`)
 		if status.Items[0].SummarySource != proto.HandoffSummaryNone || strings.TrimSpace(status.Items[0].SummaryFallback) == "" {
 			t.Fatalf("expected non-silent fallback receipt metadata, got %+v", status.Items[0])
@@ -380,7 +381,7 @@ func TestAutoFreshSegmentManagerConfigAndBoundedRender(t *testing.T) {
 	if targets := (autoFreshHost{s: s}).Targets(ctx, p); !p.Enabled() || p.IdleMinutes() != 20 || p.MinCompactions() != 2 || p.MaxItems() != segmentrotate.DefaultMaxItems || len(targets) != 1 || targets[0].Session() != "lead-a" {
 		t.Fatalf("unexpected auto_fresh_segment policy/targets: %+v %+v", p, targets)
 	}
-	if st := (conversationSwitchState{Batches: []conversationSwitchBatch{{CreatedAt: now.Add(-10 * time.Minute), Items: []conversationSwitchItem{{Machine: "server", ConversationID: "lead-a", Outcome: conversationSwitchSwitched}}, AutoFresh: &conversationSwitchAutoFresh{Settled: true}}}}); !autoFreshPersistedCoolingDown(st, "server", "lead-a", now, p) || autoFreshPersistedCoolingDown(st, "server", "lead-a", now.Add(2*time.Hour), p) {
+	if st := (convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{{CreatedAt: now.Add(-10 * time.Minute), Items: []convswitch.ConversationSwitchItem{{Machine: "server", ConversationID: "lead-a", Outcome: convswitch.Switched}}, AutoFresh: &convswitch.ConversationSwitchAutoFresh{Settled: true}}}}); !autoFreshPersistedCoolingDown(st, "server", "lead-a", now, p) || autoFreshPersistedCoolingDown(st, "server", "lead-a", now.Add(2*time.Hour), p) {
 		t.Fatal("persisted AutoFresh cooldown check mismatch")
 	}
 	if err := os.WriteFile(file, []byte(`{"assistant":{"auto_fresh_segment":{"enabled":true,"min_compactions":0,"max_items":0}}}`), 0o600); err != nil {

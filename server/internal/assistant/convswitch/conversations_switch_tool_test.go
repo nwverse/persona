@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_conversation
-
-package assistant
+package convswitch
 
 import (
 	"encoding/json"

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -26,6 +27,10 @@ import (
 )
 
 const conversationSegmentsKey = "assistant.segments"
+
+// logicalSwitchRequest is what a logical switch of a conversation begins from (convswitch.LogicalSwitchRequest): the
+// root's name for it while the logical switch, the direction clear and their tests use it.
+type logicalSwitchRequest = convswitch.LogicalSwitchRequest
 
 type logicalInput struct {
 	Method    string               `json:"method"`
@@ -872,8 +877,8 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			if err = st.PutConversationHandoff(ctx, c.MachineID, c.SessionID, op.OperationID, handoff); err != nil {
 				return err
 			}
-			if source, fallback := handoffSummaryMeta(handoff); source != "" || fallback != "" {
-				s.recordConversationSwitchSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
+			if source, fallback := convswitch.SummaryMeta(handoff); source != "" || fallback != "" {
+				s.convswitch().RecordSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
 			}
 		}
 		method := "assistant.segment.receipt"
