@@ -511,7 +511,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
 			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
 			if !allow {
-				s.recordNotify(ctx, machine, session, pushgrade.MissedHeld)
+				s.northStar().RecordNotify(ctx, machine, session, pushgrade.MissedHeld)
 				s.recordNotification(ctx, notificationEntry{
 					kind:       assistantwire.NotificationKindNotifyUser,
 					source:     "phone_notify",
@@ -561,7 +561,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			if phoneNotifyDecision.ConsumeQuoteKey != "" {
 				s.consumeOwnerNotifyQuote(ctx, phoneNotifyDecision.ConsumeQuoteKey, time.Now())
 			}
-			s.recordNotify(ctx, machine, session, "")
+			s.northStar().RecordNotify(ctx, machine, session, "")
 			s.recordNotification(ctx, notificationEntry{
 				kind:      assistantwire.NotificationKindNotifyUser,
 				source:    "phone_notify",
@@ -718,14 +718,8 @@ func (s *Service) assistantSummary(ctx context.Context, tool, summary string) (s
 	return s.ext.AssistantSummary(ctx, tool, summary)
 }
 
-// Localize only fixed built-in definitions, after discovery/permission filtering. The source slices and third-party tool contracts are never rewritten.
 func localizedMCPTools(tools []proto.Tool, lang string) []proto.Tool {
-	out := slices.Clone(tools)
-	for i, t := range out {
-		localized := prompts.LocalizeTool(prompts.MCPTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, lang)
-		out[i].Description, out[i].InputSchema = localized.Description, localized.InputSchema
-	}
-	return out
+	return prompts.LocalizeWireTools(tools, lang)
 }
 
 // A zero Service can enumerate its static tools without a configured hub.
