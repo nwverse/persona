@@ -182,7 +182,7 @@ describe("PublishedPages", () => {
     expect(notice).not.toBeNull();
     expect(notice!.textContent).toContain(t("artifacts.owner_enrollment_title"));
     expect(notice!.textContent).toContain(t("artifacts.owner_enrollment_detail"));
-    expect(t("artifacts.owner_enrollment_detail")).toContain("Hub Admin");
+    expect(t("artifacts.owner_enrollment_detail")).toContain("Server admin");
     expect(host.textContent).not.toContain("owner_enrollment_required");
     expect(host.textContent).not.toContain("interactive");
     expect(host.querySelector('[role="alert"]')).toBeNull();
