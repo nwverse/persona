@@ -427,6 +427,36 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		}
 	})
 
+	t.Run("plain claude launcher clears saved model to empty when picking default", func(t *testing.T) {
+		n, _, home := herdrNode(t)
+		cwd := filepath.Join(home, "plainproj")
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
+			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
+		n.state.put(sidA, sessionState{
+			Launcher:  "claude",
+			Cwd:       cwd,
+			Model:     "claude-opus-4-6",
+			StartedAt: time.Now().Add(-time.Hour),
+		})
+
+		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "default"})
+		if err != nil {
+			t.Fatalf("plain launcher default pick failed: %v", err)
+		}
+		if str(ans["applied"]) != "resume" || ans["changed"] != true {
+			t.Fatalf("answer = %+v, want applied=resume changed=true", ans)
+		}
+		if st, _ := n.state.get(sidA); st.Model != "" {
+			t.Fatalf("st.Model = %q after picking default on plain claude launcher, want empty", st.Model)
+		}
+		if r := n.fillResume(sidA, resumed{}); r.execution.Model != "" {
+			t.Fatalf("fillResume model = %q after picking default on plain claude launcher, want empty", r.execution.Model)
+		}
+	})
+
 	t.Run("unmapped tier alias on stopped managed gateway launcher is refused instead of saved as default", func(t *testing.T) {
 		n, _, home := herdrNode(t)
 		cwd := filepath.Join(home, "gwproj")
