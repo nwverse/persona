@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -70,8 +71,8 @@ type ownChange struct {
 	modelProfileWrite bool
 	profileAfter      map[string]models.ModelProfile
 	// applyChecksProposal marks an apply that re-reads current state and
-	// atomically checks the exact card revision itself. Rebuilding such an
-	// operation would move its revision baseline forward and hide a conflict.
+	// atomically checks the approved state itself. Rebuilding such an
+	// operation would move its comparison baseline forward and hide a conflict.
 	applyChecksProposal bool
 	// reversible is present only on the audited, exactly restorable settings. Its raw before-image distinguishes an
 	// unset pointer from an explicitly saved default; applyAutomatic checks it again under the settings write lock.
@@ -192,6 +193,26 @@ func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 		get: s.moduleSettingGet(key), set: s.moduleSettingSet(key, cardKey, applied)}
 }
 
+func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	st := s.store()
+	replacement, err := settings.PrepareModuleReplacement(ctx, st, s.modules, raw)
+	if err != nil {
+		return nil, err
+	}
+	if replacement.Unchanged() {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.modules_unchanged")}, nil
+	}
+	if st == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{applyChecksProposal: true, cardText: replacement.CardText, apply: func(ctx context.Context) (string, error) {
+		if err := s.moduleSettings.changes.Replace(ctx, s.store(), replacement); err != nil {
+			return "", err
+		}
+		return replacement.SavedText(s.lang(ctx)), nil
+	}}, nil
+}
+
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
 	communicationSetting := ownSetting{Setting: settings.ManagerEntry(agentCommunicationKey, getSet),
@@ -205,6 +226,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-outbound.privacy_title") }},
 		{Setting: settings.ManagerEntry(outboundIdentityKey, getSet),
 			get: s.outboundIdentity, set: s.setOutboundIdentity},
+		{Setting: settings.ManagerEntry(outboundVoiceGateKey, getSet),
+			get: func(ctx context.Context) (string, error) { return string(outboundVoiceGateMode(s, ctx)), nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return setOutboundVoiceGate(s, ctx, raw)
+			}},
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
 		{Setting: settings.ManagerEntry(modulesKey, getSet),
@@ -218,6 +244,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 			func(v *Settings) **bool { return &v.WaitUntil }),
 		s.offByDefaultBoolSetting("assistant.prompt_runtime_slim", "assistant-settings_tool.change_prompt_runtime_slim", getSet,
 			func(v *Settings) **bool { return &v.PromptRuntimeSlim }),
+		{Setting: settings.ManagerEntry(settings.ExtensionInstructionsModeKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode), nil
+			},
+			set: s.setExtensionInstructionsMode},
 		s.offByDefaultBoolSetting("assistant.conversation_topics_context", "assistant-settings_tool.change_conversation_topics_context", getSet,
 			func(v *Settings) **bool { return &v.ConversationTopicsContext }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_auto", "assistant-settings_tool.change_conversation_topics_auto", getSet,
@@ -1264,6 +1295,32 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 		"assistant.supervised_tasks_quiet_unread is %v now.")
 }
 
+func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	mode, err := settings.ParseExtensionInstructionsModeSetting(raw)
+	if err != nil {
+		return nil, err
+	}
+	before := settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode)
+	if mode == before {
+		return &ownChange{summary: settings.ExtensionInstructionsModeKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, fmt.Errorf("no database on this manager")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_extension_instructions_mode", i18n.Args{"before": before, "after": mode})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.ExtensionInstructionsMode = mode; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return settings.ExtensionInstructionsModeKey + " is " + mode, nil
+		},
+	}, nil
+}
+
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
 	current := func(ctx context.Context) bool {
 		v := s.settings(ctx)
@@ -1667,6 +1724,37 @@ func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ow
 		return i18n.T(l, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.MemoryDreaming },
 		"assistant.memory_dreaming is %v from the next idle main-chat check on (existing memory notes stay).")
+}
+
+func setOutboundVoiceGate(s *Service, ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var raw string
+	if err := json.Unmarshal(v, &raw); err != nil {
+		return nil, errors.New("value must be off, advisory or strict")
+	}
+	mode, ok := outboundvoice.ParseGateMode(raw)
+	if !ok {
+		return nil, errors.New("value must be off, advisory or strict")
+	}
+	before := outboundVoiceGateMode(s, ctx)
+	if mode == before {
+		return &ownChange{summary: outboundVoiceGateKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_outbound_voice_gate", i18n.Args{"before": string(before), "after": string(mode)})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(st *Settings) error { st.OutboundVoiceGate = &mode; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			_, _ = s.invalidateAssistantLark(ctx)
+			return fmt.Sprintf("%s is %s from the next outbound message on.", outboundVoiceGateKey, mode), nil
+		},
+	}, nil
 }
 
 // setMemoryEntityNonMain opens entity-mentioned memory outside the main chat (H6).

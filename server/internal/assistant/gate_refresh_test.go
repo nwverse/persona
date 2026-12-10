@@ -75,7 +75,7 @@ func TestAssistantGateInvalidateBroadcastsAndIgnoresOldNodes(t *testing.T) {
 // policy, no error.
 func TestReadCommandGatePolicyMissingFile(t *testing.T) {
 	got, err := readCommandGatePolicy(filepath.Join(t.TempDir(), "manager.json"))
-	if err != nil || got != (proto.CommandGatePolicy{}) {
+	if err != nil || !got.IsZero() {
 		t.Fatalf("missing file: policy=%+v err=%v", got, err)
 	}
 }
@@ -95,7 +95,7 @@ func TestAssistantLarkInjectsPolicyAndForwardsToOtherMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPolicy := proto.CommandGatePolicy{AllowLocalDownloadPaths: true}
-	if gotNoExt.Policy != wantPolicy {
+	if !gotNoExt.Policy.Equal(wantPolicy) {
 		t.Fatalf("s.ext == nil policy = %+v, want %+v", gotNoExt.Policy, wantPolicy)
 	}
 
@@ -113,7 +113,7 @@ func TestAssistantLarkInjectsPolicyAndForwardsToOtherMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if primary.Policy != wantPolicy {
+	if !primary.Policy.Equal(wantPolicy) {
 		t.Fatalf("primary policy = %+v, want %+v", primary.Policy, wantPolicy)
 	}
 
@@ -134,6 +134,13 @@ func TestAssistantLarkInjectsPolicyAndForwardsToOtherMachine(t *testing.T) {
 		if strings.Contains(string(wire), secret) {
 			t.Fatalf("other machine leaked %q: %s", secret, wire)
 		}
+	}
+	setSettings(t, s, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+	if pStrict, err := s.assistantLark(ctx, "server"); err != nil || pStrict.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
+		t.Fatalf("primary strict voice gate = %q, err=%v", pStrict.OutboundVoiceGate, err)
+	}
+	if oStrict, err := s.assistantLark(ctx, "other"); err != nil || oStrict.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
+		t.Fatalf("other strict voice gate = %q, err=%v", oStrict.OutboundVoiceGate, err)
 	}
 }
 

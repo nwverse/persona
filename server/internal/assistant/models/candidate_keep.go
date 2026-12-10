@@ -108,7 +108,7 @@ func keepIndex(list []TierCandidate, prev TaskDispatch) int {
 // kept) while it is listed, present and healthy and no §6.2 rule holds, and answers true; when a rule holds it re-picks
 // among the others (reason switched, with the rule) and answers true too. False leaves the pick to the usual choice: no
 // previous dispatch, another tier, the candidate gone from the list or unusable here.
-func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avail *launcherAvailability, keep *TierKeep, pick *TierPick, list []TierCandidate, mismatches map[int]bool) bool {
+func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avail *launcherAvailability, keep *TierKeep, pick *TierPick, list []TierCandidate) bool {
 	if keep == nil {
 		return false
 	}
@@ -116,7 +116,7 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 		return false
 	}
 	i := keepIndex(list, keep.Prev)
-	if i < 0 || mismatches[i] {
+	if i < 0 || !pick.matchesExecution(i) {
 		return false
 	}
 	c := list[i]
@@ -156,7 +156,7 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 		}
 		return true
 	}
-	if !s.chooseTierCandidate(ctx, avail, pick, list, i, mismatches) {
+	if !s.chooseTierCandidate(ctx, avail, pick, list, i) {
 		pick.Candidate, pick.Reason = i, DispatchKept
 		pick.Args = args
 		pick.Args["from"] = i

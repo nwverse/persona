@@ -16,7 +16,7 @@ import (
 
 const (
 	modelRolesKey = "model_tiers"
-	SuperviseRole = "supervise"
+	SuperviseRole = assistantwire.SuperviseRole
 )
 
 type modelRoleSettings struct {
@@ -297,6 +297,7 @@ type modelRolesView struct {
 
 type modelRoleView struct {
 	ModelTier
+	RoleKind          string           `json:"role_kind,omitempty"`
 	BuiltIn           bool             `json:"built_in,omitempty"`
 	Inherited         bool             `json:"inherited,omitempty"`
 	EffectiveResolved *resolvedBinding `json:"effective_resolved,omitempty"`
@@ -383,9 +384,10 @@ func (c *Component) modelRolesView(ctx context.Context) (modelRolesView, error) 
 	}
 	for id, role := range profile.Tiers {
 		resolved := c.resolveProfileTierBinding(ctx, lang, id, role, providers, stored)
-		row := modelRoleView{ModelTier: role, EffectiveResolved: &resolved}
+		row := modelRoleView{ModelTier: role, RoleKind: "worker", EffectiveResolved: &resolved}
 		if id == SuperviseRole {
 			row.BuiltIn = true
+			row.RoleKind = "system"
 			row.Inherited = catalog.supervision.Binding == (assistantwire.ModelBinding{})
 		}
 		out.Roles[id] = row
