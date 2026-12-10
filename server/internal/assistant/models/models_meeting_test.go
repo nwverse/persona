@@ -70,8 +70,8 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 			t.Fatalf("%s while it follows %s (%+v): %+v", c.id, c.parent, parent.Effective, p)
 		}
 	}
-	if minutes, kb := rows[kb.PurposeMeetingMinutes], rows["kb"]; !slices.Equal(minutes.ProviderIDs, kb.ProviderIDs) || minutes.Status != kb.Status {
-		t.Fatalf("the minutes offer %v (%s), Information processing %v (%s)", minutes.ProviderIDs, minutes.Status, kb.ProviderIDs, kb.Status)
+	if minutes, kbRow := rows[kb.PurposeMeetingMinutes], rows["kb"]; !slices.Equal(minutes.ProviderIDs, kbRow.ProviderIDs) || minutes.Status != kbRow.Status {
+		t.Fatalf("the minutes offer %v (%s), Information processing %v (%s)", minutes.ProviderIDs, minutes.Status, kbRow.ProviderIDs, kbRow.Status)
 	}
 	usesOf := func(id string) []string {
 		var names []string
