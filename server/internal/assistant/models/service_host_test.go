@@ -149,7 +149,11 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	f.mux = http.NewServeMux()
 	f.prefs = &settingsBook{}
 	c := New(f)
-	tb.Cleanup(func() { waitGatewayRefreshes(c) })
+	liveComponents.add(c)
+	tb.Cleanup(func() {
+		waitGatewayRefreshes(c)
+		liveComponents.remove(c)
+	})
 	f.c = c
 	c.SetModelsSecret(secretkey.NewWithFallback(""))
 	c.ModelPickRoutes()
@@ -168,9 +172,9 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	return c
 }
 
-// waitGatewayRefreshes waits for the model-catalog reads that a provider list starts in the background (#25509).
-// They read http.DefaultTransport, which interceptProbe swaps in later tests, and they write the store, so none may
-// outlive the test that started it.
+// waitGatewayRefreshes waits for the model-catalog reads that c's provider lists started in the background (#25509).
+// They read http.DefaultTransport and write the store, so none may outlive the test that started it (newComponentOn's
+// cleanup), and none may be reading while interceptProbe writes the transport (waitLiveRefreshes).
 func waitGatewayRefreshes(c *Component) {
 	b := &c.gatewayModels
 	b.mu.Lock()
@@ -183,6 +187,41 @@ func waitGatewayRefreshes(c *Component) {
 	b.mu.Unlock()
 	for _, done := range pending {
 		<-done
+	}
+}
+
+// liveComponents are the components newComponentOn made whose tests have not ended.
+var liveComponents componentSet
+
+type componentSet struct {
+	mu sync.Mutex
+	on map[*Component]bool
+}
+
+func (s *componentSet) add(c *Component) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.on == nil {
+		s.on = map[*Component]bool{}
+	}
+	s.on[c] = true
+}
+
+func (s *componentSet) remove(c *Component) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.on, c)
+}
+
+// waitLiveRefreshes waits for every live component's background catalog reads (waitGatewayRefreshes). interceptProbe
+// calls it around its writes of http.DefaultTransport: a test that makes its component first registers interceptProbe's
+// cleanup later, so that cleanup runs before the component's own wait.
+func waitLiveRefreshes() {
+	liveComponents.mu.Lock()
+	live := slices.Collect(maps.Keys(liveComponents.on))
+	liveComponents.mu.Unlock()
+	for _, c := range live {
+		waitGatewayRefreshes(c)
 	}
 }
 
@@ -1074,12 +1113,17 @@ type probeRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Intercept every request, including those with the official hostname: no test contacts DeepSeek.
+// Intercept every request, including those with the official hostname: no test contacts DeepSeek. Neither write of
+// http.DefaultTransport happens while a live component's background catalog read may be reading it.
 func interceptProbe(t *testing.T, f probeRoundTrip) {
 	t.Helper()
+	waitLiveRefreshes()
 	old := http.DefaultTransport
 	http.DefaultTransport = f
-	t.Cleanup(func() { http.DefaultTransport = old })
+	t.Cleanup(func() {
+		waitLiveRefreshes()
+		http.DefaultTransport = old
+	})
 }
 
 func probeResponse(r *http.Request, status int, body string) *http.Response {
