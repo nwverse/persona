@@ -16,7 +16,7 @@ func TestCodexHookCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	home, real := linkedHome(t)
 	t.Setenv("HOME", home)
 	oldAccountHome := codexHookAccountHome
-	codexHookAccountHome = func() string { return home }
+	codexHookAccountHome = func() string { return real }
 	t.Cleanup(func() { codexHookAccountHome = oldAccountHome })
 	dir := filepath.Join(real, ".persona")
 	visibleDir := filepath.Join(home, ".persona")

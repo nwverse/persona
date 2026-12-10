@@ -110,6 +110,10 @@ func codexHookPreferredHome(home string) string {
 	if accountHome := codexHookAccountHome(); accountHome != "" {
 		candidates = append(candidates, accountHome)
 	}
+	if runtime.GOOS != "windows" {
+		// The account database itself can name the resolved path while /home/<user> remains the visible link.
+		candidates = append(candidates, filepath.Join(string(filepath.Separator), "home", filepath.Base(realHome)))
+	}
 	for _, candidate := range candidates {
 		if candidate == "" || !filepath.IsAbs(candidate) {
 			continue
