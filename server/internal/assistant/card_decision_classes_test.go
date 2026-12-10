@@ -150,10 +150,10 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 		}
 		tally := todayLedgerTally(t, s)
 		if tally.ByKind[cardCatNone] != 0 {
-			t.Fatalf("healthTellRound recorded category-0 bugs: %+v", tally.Bugs)
+			t.Fatalf("TellRound recorded category-0 bugs: %+v", tally.Bugs)
 		}
 		if tally.ByKind[cardCatInPerson] != 1 || tally.BySource[cardCatInPerson][cardHealthTellFailed] != 1 {
-			t.Fatalf("healthTellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
+			t.Fatalf("TellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
 		}
 	})
 }
