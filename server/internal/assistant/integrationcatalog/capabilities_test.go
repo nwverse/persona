@@ -120,6 +120,35 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 	}
 }
 
+func TestCapabilityCatalogVoiceFollowsTheRegisteredChannel(t *testing.T) {
+	input := Input{
+		extensions: Read([]assistantwire.IntegrationExtensionRead{
+			{ID: "talk", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable(),
+				Provider: assistantwire.IntegrationModuleProvider{Module: "voice"}},
+			{ID: "voice", Origin: assistantwire.IntegrationOriginInstalledExtension, Availability: integrationAvailable(),
+				Provider: assistantwire.IntegrationModuleProvider{Module: "voice", Official: true, Loaded: true}},
+		}, nil),
+	}
+	modules := []ModuleState{NewModuleState(manifestFor(t, "voice"), true, true, false, false)}
+	for _, owner := range []string{"talk", "voice"} {
+		input.channels = Read([]channel.View{{ID: "voice", Source: channel.SourcePlugin, Plugin: owner, State: channel.StateConnected}}, nil)
+		c := NewCapabilities("assistant", input, modules, nil, i18n.En)
+		alias := capabilityDetail(t, c, "channel", "voice").Item
+		if alias.Ref.ID.String() != owner || alias.ModuleLifecycle == nil {
+			t.Errorf("channel owned by %s resolves to %+v", owner, alias)
+		}
+		withLifecycle := 0
+		for _, item := range c.Catalog().Items {
+			if item.ModuleLifecycle != nil {
+				withLifecycle++
+			}
+		}
+		if withLifecycle != 1 {
+			t.Errorf("voice appears under %d module controls", withLifecycle)
+		}
+	}
+}
+
 func TestCapabilityCatalogKeepsIndependentOwners(t *testing.T) {
 	manifest := extension.Manifest{Categories: []assistantwire.IntegrationCategoryID{"study_notes", "data", "study_notes"}}
 	input := NewInput(Read([]assistantwire.IntegrationExtensionRead{

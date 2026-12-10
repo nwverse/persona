@@ -53,6 +53,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		}
 	}
 	providers := make(map[assistantwire.CapabilityModuleID]assistantwire.IntegrationExtensionRead)
+	voiceOwner := book.owners[Resource(assistantwire.IntegrationKindChannel, "voice")]
 	for _, ext := range input.extensions.values {
 		key := Resource(assistantwire.IntegrationKindExtension, ext.ID)
 		item, ok := c.items[key]
@@ -64,9 +65,12 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		item.Contributions = contributionList(ext.Contributions)
 		c.items[key] = item
 		if id := ext.Provider.Module; id != "" {
-			// A host-configured voice registration can have an id of its own while an
-			// official package also exists at the default id.
-			if current, found := providers[id]; !found || current.Provider.Official && !ext.Provider.Official {
+			current, found := providers[id]
+			// The configured voice registration and the official package can coexist.
+			// Follow the registered channel owner when it provides the module.
+			ownsVoice := id == "voice" && voiceOwner == key
+			currentOwnsVoice := id == "voice" && voiceOwner.id == current.ID
+			if !found || ownsVoice || !currentOwnsVoice && current.Provider.Official && !ext.Provider.Official {
 				providers[id] = ext
 			}
 		}
