@@ -218,6 +218,8 @@ type LaunchResolveReq struct {
 	KeepLegacyDefaults bool
 	// RequireCompatibleEffort applies task effort preflight to dispatch entries that don't use tier quota routing.
 	RequireCompatibleEffort bool
+	// retryDefaultRole keeps the original default role while rechecking the target and its space execution hints.
+	retryDefaultRole bool
 	// FailClosedReadonly is the unified capability-closure gate for dispatch entries: a readonly intent on a
 	// runtime that cannot enforce it strongly (the prompt-only class, e.g. native/managed Antigravity) is refused
 	// with readonly_unsupported and the machine's enforceable alternatives, instead of being allowed through the
@@ -527,22 +529,24 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	var pick *TierPick
 	var presetInput *assistantwire.LaunchPresetInput
 	requestedPreset := draftIn.Preset
-	useDefaultRole := rolesEnabled && strings.TrimSpace(requestedPreset) == "" &&
-		!hasLaunchSelection(draftIn.Launcher, draftIn.Runtime, draftIn.Channel) &&
-		!hasLaunchSelection(spaceDefs.Launcher, spaceDefs.Runtime, spaceDefs.Channel)
+	useDefaultRole := rolesEnabled && strings.TrimSpace(requestedPreset) == ""
 	if requestedPreset != "" || useDefaultRole {
 		facts := TierFacts{
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
-			effectiveDefault: useDefaultRole,
+			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
 		}
 		if rolesEnabled {
 			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(draftIn.Runtime), strings.TrimSpace(draftIn.Channel)
+			if (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
+				facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
+				facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
+			}
 		}
 		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
 		if err != nil {
 			return assistantwire.ResolvedLaunchWire{}, nil, err
 		}
-		if picked.Bypass || picked.Name == "" {
+		if picked.Name == "" || (picked.Bypass && !rolesEnabled) {
 			draftIn.Preset = ""
 		} else {
 			pick, draftIn.Preset = &picked, picked.Name
@@ -552,12 +556,17 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			if draftIn.Model != "" && picked.ResolvedModel != "" {
 				draftIn.Model = picked.ResolvedModel
 			}
-			pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
-				Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
-				Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,
-				Host: picked.Tier.StartHost(), CallerModel: draftIn.Model, IgnorePermission: req.IgnorePresetPermission,
-			})
-			presetInput = &pi
+			if !picked.Bypass {
+				pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
+					Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
+					Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,
+					Host: picked.Tier.StartHost(), CallerModel: draftIn.Model, IgnorePermission: req.IgnorePresetPermission,
+				})
+				if rolesEnabled {
+					pi.Runtime, pi.Channel = picked.Tier.Runtime, picked.Tier.Channel
+				}
+				presetInput = &pi
+			}
 		}
 	}
 
@@ -685,7 +694,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			return assistantwire.ResolvedLaunchWire{}, pick, scopeErr
 		}
 		if mr, ok := d.Machines[targetMachine]; ok && mr.Known && !launcherPresent(mr, strict) {
-			if req.SkipPresenceCheck || (req.AllowUnlistedExplicitLauncher && strings.TrimSpace(draftIn.Launcher) != "" && draftIn.Preset == "") {
+			if req.SkipPresenceCheck || (req.AllowUnlistedExplicitLauncher && strings.TrimSpace(draftIn.Launcher) != "" && (draftIn.Preset == "" || (pick != nil && pick.Bypass))) {
 				c.synthesizeUnknown(ctx, &d, targetMachine, []string{strict})
 				if a, aok := d.Alias(strict); aok {
 					mr.Runtimes, mr.Channels = execAdd(mr.Runtimes, a.Spec.Runtime), execAdd(mr.Channels, a.Spec.Channel)
@@ -741,6 +750,10 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			(req.AllowManagedAgyReadonly && (managed || runtimeRuns(nodeLaunchers, exp)) && !shellLauncherShadows(nodeLaunchers, exp))
 	}
 
+	if pick != nil && pick.Bypass {
+		// Keep the role in the resolved launch without contributing defaults from an incompatible candidate.
+		presetInput = &assistantwire.LaunchPresetInput{Name: pick.Name, Description: pick.description}
+	}
 	requireCompatibleEffort := req.TaskDispatch || req.RequireCompatibleEffort
 	resolve := func() (assistantwire.ResolvedLaunchWire, launch.Fail) {
 		snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher))
@@ -777,6 +790,10 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		wire.RequestedPreset = requestedPreset
 		if pick != nil {
 			wire.PresetDisplayName = pick.Tier.DisplayName
+			if pick.Bypass {
+				pick.Tier.Launcher = cmp.Or(wire.LegacyLauncher, wire.Runtime)
+				pick.Tier.Model, pick.Tier.Effort, pick.Tier.Speed = wire.EffectiveModel(), wire.WireEffort, wire.Speed
+			}
 		}
 	}
 	return wire, pick, nil
@@ -794,6 +811,7 @@ func (c *Component) FitTaskLaunch(ctx context.Context, req LaunchResolveReq, pri
 	if repick {
 		// Recheck the role on this computer. Its previous candidate was a resolved choice, so it is
 		// deliberately absent from the per-space defaults passed into the resolver.
+		req.retryDefaultRole = strings.TrimSpace(req.Draft.Preset) == ""
 		req.Draft.Preset = priorDefault
 	} else {
 		req.Space = ""
