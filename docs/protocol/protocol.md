@@ -3386,10 +3386,10 @@ name, description, and input schema, in the same units as the scene budget. Both
 can be `eager`, `folded`, or `excluded`. `default_state` applies the `loading_scene` policy before any
 `assistant.capability_pinning` overrides. Rows with no execution have no `last_used_at`. Rates are fractions of total
 calls, with zero for an empty row.
-Persona tool rows carry a compact `description` when their current definition supplies one. `visibility_disabled`
-reports whether the owner visibility policy for `loading_scene` denies the tool or leaves it out of an allowlist.
-Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this field. An unreadable
-policy leaves the field absent.
+Persona tool rows carry a compact `description` when their current definition supplies one. `visibility` is `allowed`
+when the owner visibility policy for `loading_scene` permits the tool, or `disabled` when it denies the tool or leaves
+it out of an allowlist. Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this
+field. An unreadable policy leaves the field absent, as do non-Persona-tool rows.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available

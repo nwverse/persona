@@ -69,6 +69,19 @@ const (
 	CapabilityStateExcluded CapabilityLoadingState = "excluded"
 )
 
+// CapabilityVisibility is the owner's role visibility decision. The zero value is unknown.
+type CapabilityVisibility string
+
+const (
+	CapabilityVisibilityAllowed  CapabilityVisibility = "allowed"
+	CapabilityVisibilityDisabled CapabilityVisibility = "disabled"
+)
+
+// Valid reports whether v is a known visibility decision.
+func (v CapabilityVisibility) Valid() bool {
+	return v == CapabilityVisibilityAllowed || v == CapabilityVisibilityDisabled
+}
+
 type CapabilityRecommendation string
 
 const (
@@ -102,8 +115,8 @@ type CapabilityUsageEntry struct {
 
 	// Description comes from the current Persona tool definition, shortened for the report.
 	Description string `json:"description,omitempty"`
-	// VisibilityDisabled is the owner's role visibility decision for the loading scene, when known.
-	VisibilityDisabled *bool `json:"visibility_disabled,omitempty"`
+	// Visibility is the owner's role visibility decision for the loading scene, when known.
+	Visibility CapabilityVisibility `json:"visibility,omitempty"`
 }
 
 // CapabilityUsage covers inclusive UTC calendar days. For scene=all, LoadingScene identifies the baseline used
