@@ -779,7 +779,10 @@ func (h *serviceHost) OrcaChatDefault(context.Context, assistantwire.Device, map
 
 // TaskViews is the root's (modelsHost.TaskViews, the schedule's task views) for a schedule no test edits: the two
 // default routines its first read moves over (schedule.DefaultRoutines, in the hub's language), the evening one off.
-// No model record names them unless a test saves one.
+// No model record names them unless a test saves one. Two things are not modelled, as no moved test reaches them: a
+// schedule that cannot be read (the root answers nil, and the models then fail with err_read_tasks; this answer is
+// never nil), and labels fixed at that first read (these are in the hub's language at each call). A test that fails
+// the schedule's store keys or changes the hub's language moves with that added here.
 func (h *serviceHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	l := h.Lang(ctx)
 	return []assistantwire.TaskView{
