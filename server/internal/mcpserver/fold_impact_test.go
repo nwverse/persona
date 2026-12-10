@@ -87,7 +87,7 @@ func impactBaseCatalog(t *testing.T) []foldNodeTool {
 }
 
 // impactDeclCallback builds the toolfold sensitivity callback from the synthetic manifest declarations composed with
-// the hub's exact built-in table (SensitivityOf takes the stronger class, so built-in high-sensitivity can never be downgraded).
+// the hub's exact built-in table (SensitivityOf takes the stronger class, so built-in high-sensitivity tool can never be downgraded).
 func impactDeclCallback(exts []impactCatalogTool) func(string) toolfold.Sensitivity {
 	decl := map[string]string{}
 	for _, e := range exts {
@@ -352,7 +352,7 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		return names
 	}
 
-	t.Run("excluded scenes hide high-sensitivity from search and reject meta call", func(t *testing.T) {
+	t.Run("excluded scenes hide high-sensitivity tools from search and reject meta call", func(t *testing.T) {
 		for _, scene := range []toolfold.Scene{toolfold.SceneOrdinary, toolfold.SceneSpace, toolfold.SceneAgent} {
 			t.Setenv("PERSONA_ASSISTANT", "")
 			reply, _ := impactBuildManagerReply(t, scene, base, exts, toolfold.SensitiveModeExclude, nil)
@@ -378,10 +378,10 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 			}
 			text, isError := foldResultText(t, res)
 			if !isError || !strings.Contains(text, "Unknown folded tool") {
-				t.Errorf("%s: excluded high-sensitivity-tool meta-call must be an isError unknown-guidance rejection, got isError=%v text=%q", scene.Name(), isError, text)
+				t.Errorf("%s: excluded high-sensitivity tool meta-call must be an isError unknown-guidance rejection, got isError=%v text=%q", scene.Name(), isError, text)
 			}
 			if calls := rec.callRequests(); len(calls) != 0 {
-				t.Errorf("%s: excluded high-sensitivity-tool meta-call must not reach the node, got %d calls", scene.Name(), len(calls))
+				t.Errorf("%s: excluded high-sensitivity tool meta-call must not reach the node, got %d calls", scene.Name(), len(calls))
 			}
 		}
 	})
@@ -398,7 +398,7 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		_, advertised := impactListBytes(t, body)
 		for _, tool := range advertised {
 			if tool["name"] == s2Builtin || tool["name"] == s2Declared {
-				t.Fatal("high-sensitivity must never be advertised directly in the core list")
+				t.Fatal("high-sensitivity tools must never be advertised directly in the core list")
 			}
 		}
 		// The meta-call unpacks and reaches the node under the original name.
@@ -406,14 +406,14 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		res, rerr := handle(context.Background(), "test", foldCallRequest(t, foldCallTool,
 			map[string]any{"name": s2Builtin, "arguments": map[string]any{}}))
 		if rerr != nil {
-			t.Fatalf("main high-sensitivity meta call: %+v", rerr)
+			t.Fatalf("main high-sensitivity tool meta call: %+v", rerr)
 		}
 		if _, isError := foldResultText(t, res); isError {
-			t.Fatal("Main high-sensitivity meta-call should dispatch through the fold chain")
+			t.Fatal("Main high-sensitivity tool meta-call should dispatch through the fold chain")
 		}
 		calls := rec.callRequests()
 		if len(calls) != 1 || calls[0]["name"] != s2Builtin {
-			t.Fatalf("Main high-sensitivity call must unpack to original name, got %+v", calls)
+			t.Fatalf("Main high-sensitivity tool call must unpack to original name, got %+v", calls)
 		}
 	})
 
@@ -428,20 +428,20 @@ func TestFoldSensitiveSearchAndCallMatrix(t *testing.T) {
 		_, advertised := impactListBytes(t, body)
 		for _, tool := range advertised {
 			if tool["name"] == s2Builtin {
-				t.Fatal("allowlisted high-sensitivity still must not enter the fixed core advertisement")
+				t.Fatal("allowlisted high-sensitivity tools still must not enter the fixed core advertisement")
 			}
 		}
 		rec := installFoldRecorder(t, body, nil)
 		res, rerr := handle(context.Background(), "test", foldCallRequest(t, foldCallTool,
 			map[string]any{"name": s2Builtin, "arguments": map[string]any{}}))
 		if rerr != nil {
-			t.Fatalf("allowlisted high-sensitivity meta call: %+v", rerr)
+			t.Fatalf("allowlisted high-sensitivity tool meta call: %+v", rerr)
 		}
 		if _, isError := foldResultText(t, res); isError {
-			t.Fatal("allowlisted high-sensitivity call should dispatch")
+			t.Fatal("allowlisted high-sensitivity tool call should dispatch")
 		}
 		if calls := rec.callRequests(); len(calls) != 1 || calls[0]["name"] != s2Builtin {
-			t.Fatalf("allowlisted high-sensitivity call must reach the node by original name: %+v", calls)
+			t.Fatalf("allowlisted high-sensitivity tool call must reach the node by original name: %+v", calls)
 		}
 		// A non-granted declared high-sensitivity tool stays excluded.
 		other := searchNames(t, body, map[string]any{"names": []string{s2Declared}, "limit": 10})

@@ -47,7 +47,7 @@ func TestSensitivityOfDeclarationPrecedence(t *testing.T) {
 	// A declaration can never downgrade a built-in high-sensitivity name.
 	down := func(string) Sensitivity { return SensitivityNormal }
 	if got := SensitivityOf("computer_run", down); got != SensitivityHigh {
-		t.Fatalf("built-in high-sensitivity downgraded by declaration: %s", got)
+		t.Fatalf("built-in high-sensitivity tool downgraded by declaration: %s", got)
 	}
 	// An invalid callback value is ignored.
 	bad := func(string) Sensitivity { return Sensitivity{} }
