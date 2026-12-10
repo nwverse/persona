@@ -5,12 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -19,9 +23,11 @@ import (
 // reconciliation for connected machines, and the node's durable pause ownership prevents a resume
 // of somebody else's pause.
 type goalSyncBook struct {
-	mu       sync.Mutex
-	sessions map[SessionRef]goalSyncSent
-	armed    map[string]bool
+	mu           sync.Mutex
+	sessions     map[SessionRef]goalSyncSent
+	armed        map[string]bool
+	wakeLocks    map[SessionRef]*sync.Mutex
+	wakeRecovery map[SessionRef]map[string]*goalWakeRecovery
 }
 
 // syncCodexGoalsSoon coalesces the several task writes of one review/report. It is not a retry
@@ -66,6 +72,39 @@ type goalSyncSent struct {
 	generation string
 	waiting    bool
 	failed     bool
+}
+
+var goalResumeRetryDelay = time.Minute
+
+var errGoalResumeFailed = errors.New("the paused Codex goal could not be resumed")
+
+type goalWakeRecovery struct {
+	attempts int
+	done     bool
+	err      error
+}
+
+type goalWakeGateKey struct{}
+
+type goalWakeBypassKey struct{}
+
+func withGoalWakeBypass(ctx context.Context) context.Context {
+	return context.WithValue(ctx, goalWakeBypassKey{}, true)
+}
+
+func goalWakeBypassed(ctx context.Context) bool {
+	bypass, _ := ctx.Value(goalWakeBypassKey{}).(bool)
+	return bypass
+}
+
+// withGoalWakeResume marks the actual wake send after its stopped-session start has already confirmed resume.
+func withGoalWakeResume(ctx context.Context) context.Context {
+	return context.WithValue(ctx, goalWakeGateKey{}, true)
+}
+
+func goalWakeResumeDone(ctx context.Context) bool {
+	done, _ := ctx.Value(goalWakeGateKey{}).(bool)
+	return done
 }
 
 // taskGoalWait is the single definition used by both the legacy query and the push sync. A supervisor
@@ -122,7 +161,13 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 		if !s.goalSyncShouldSend(ref, waiting, generation, reconcile) {
 			continue
 		}
-		params := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(a.SessionID), Waiting: waiting, Generation: generation}
+		params := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(a.SessionID), Waiting: waiting, Generation: generation, Reconcile: reconcile}
+		if !waiting && !reconcile {
+			if err := s.resumeCodexGoalForWake(ctx, t, ref, params); err != nil {
+				s.logf("task %s: wake goal resume blocked: %v", t.ID, err)
+			}
+			continue
+		}
 		callCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		var reply assistantwire.GoalSyncReply
 		err := s.nodeCall(callCtx, machine, assistantwire.NodeGoalSync, params, &reply)
@@ -182,6 +227,167 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 		Machine: ref.MachineID, Session: ref.SessionID,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.codex_goal_sync_failed", i18n.Args{"reason": clip(detail, 500)}),
 	})
+}
+
+func (s *Service) lockGoalWake(ref SessionRef) func() {
+	s.goalSync.mu.Lock()
+	if s.goalSync.wakeLocks == nil {
+		s.goalSync.wakeLocks = map[SessionRef]*sync.Mutex{}
+	}
+	mu := s.goalSync.wakeLocks[ref]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.goalSync.wakeLocks[ref] = mu
+	}
+	s.goalSync.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// resumeCodexGoalForWake is the synchronous barrier before an Agent receives a wake. Only a Codex session with a goal
+// row is probed. Unchanged means there is no guard-owned paused goal to resume (missing/user-paused/blocked/limited);
+// failed and transport errors retry twice more at one-minute intervals before the supervisor is alerted.
+func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref SessionRef, params assistantwire.GoalSyncParams) error {
+	unlock := s.lockGoalWake(ref)
+	defer unlock()
+	if prior := s.wakeRecoveryState(ref, params.Generation); prior != nil {
+		if prior.done {
+			return prior.err
+		}
+	}
+	var last error
+	for attempt := 1; attempt <= 3; attempt++ {
+		params.Retry = attempt > 1
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+		callCtx = withGoalWakeBypass(callCtx)
+		var reply assistantwire.GoalSyncReply
+		var err error
+		if s.devs != nil {
+			err = s.nodeCall(callCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
+		} else {
+			err = s.call(callCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
+		}
+		cancel()
+		if err != nil && goalSyncUnsupported(err) {
+			s.saveWakeRecovery(ref, params.Generation, &goalWakeRecovery{attempts: 1, done: true})
+			return nil // rolling upgrade: an older node keeps its existing send behavior
+		}
+		if err == nil && reply.Action != assistantwire.GoalSyncFailed {
+			s.saveWakeRecovery(ref, params.Generation, &goalWakeRecovery{attempts: attempt, done: true})
+			s.goalSync.mu.Lock()
+			s.goalSync.sessions[ref] = goalSyncSent{generation: params.Generation, waiting: false}
+			s.goalSync.mu.Unlock()
+			return nil
+		}
+		if err == nil {
+			err = errors.New(strings.TrimSpace(string(reply.Error)))
+			if err.Error() == "" {
+				err = errGoalResumeFailed
+			}
+		}
+		last = err
+		s.saveWakeRecovery(ref, params.Generation, &goalWakeRecovery{attempts: attempt, err: err})
+		s.logf("task %s: Codex goal/wake recovery attempt %d/3 failed for %s: %v", t.ID, attempt, ref.SessionID, err)
+		if attempt < 3 {
+			timer := time.NewTimer(goalResumeRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	wrapped := fmt.Errorf("%w after 3 attempts: %v", errGoalResumeFailed, last)
+	s.saveWakeRecovery(ref, params.Generation, &goalWakeRecovery{attempts: 3, done: true, err: wrapped})
+	s.goalSyncResult(ctx, t, ref, params.Generation, false,
+		assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(last.Error())}, last)
+	return wrapped
+}
+
+func (s *Service) goalWakeGeneration(ref SessionRef) string {
+	s.goalSync.mu.Lock()
+	defer s.goalSync.mu.Unlock()
+	if last, ok := s.goalSync.sessions[ref]; ok && last.waiting {
+		return "wake:" + last.generation
+	}
+	return "wake:manual"
+}
+
+func goalSyncUnsupported(err error) bool {
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == proto.CodeNodeOutdated || re.Code == "unsupported") {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unknown method "+assistantwire.NodeGoalSync) || strings.Contains(message, "method not found")
+}
+
+func (s *Service) wakeRecoveryState(ref SessionRef, generation string) *goalWakeRecovery {
+	s.goalSync.mu.Lock()
+	defer s.goalSync.mu.Unlock()
+	if byGen := s.goalSync.wakeRecovery[ref]; byGen != nil {
+		if state := byGen[generation]; state != nil {
+			copy := *state
+			return &copy
+		}
+	}
+	return nil
+}
+
+func (s *Service) saveWakeRecovery(ref SessionRef, generation string, state *goalWakeRecovery) {
+	s.goalSync.mu.Lock()
+	defer s.goalSync.mu.Unlock()
+	if s.goalSync.wakeRecovery == nil {
+		s.goalSync.wakeRecovery = map[SessionRef]map[string]*goalWakeRecovery{}
+	}
+	byGen := s.goalSync.wakeRecovery[ref]
+	if byGen == nil {
+		byGen = map[string]*goalWakeRecovery{}
+		s.goalSync.wakeRecovery[ref] = byGen
+	}
+	byGen[generation] = state
+}
+
+// goalWakeBeforeSend applies the barrier to ordinary live sends. A stopped resume confirms during its session.start;
+// its subsequent text send carries goalWakeGateKey so it does not repeat the transition.
+func (s *Service) goalWakeBeforeSend(ctx context.Context, device, method string, params any) error {
+	if method != DeviceSessionSend && method != DeviceSessionSendOnce || goalWakeResumeDone(ctx) {
+		return nil
+	}
+	p, ok := params.(map[string]any)
+	if !ok {
+		return nil
+	}
+	sid, _ := p["session_id"].(string)
+	if sid == "" {
+		return nil
+	}
+	machine := s.canonical(device)
+	var row proto.Session
+	var listed bool
+	if s.devs != nil {
+		row, listed = s.devs.Session(machine, sid)
+	} else {
+		row, listed = s.session(ctx, machine, sid)
+	}
+	if !listed || row.Agent != "codex" {
+		return nil
+	}
+	if s.devs != nil {
+		if summary, ok := s.devs.Summary(machine); !ok || !summary.GoalSync {
+			return nil
+		}
+	}
+	t, ok := s.openTodoOfAgent(machine, sid)
+	if !ok {
+		return nil
+	}
+	ref := SessionRef{MachineID: machine, SessionID: sid}
+	generation := s.goalWakeGeneration(ref)
+	paramsSync := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(sid), Waiting: false,
+		Generation: generation, WakeCheck: true}
+	return s.resumeCodexGoalForWake(ctx, t, ref, paramsSync)
 }
 
 // reconcileCodexGoalsForMachine runs after a node connects. Unlike ordinary updates it may ask once

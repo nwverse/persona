@@ -1,6 +1,6 @@
 Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.
 
-Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).
+Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason). Pass `todo_id` to associate this new Agent with an existing task you supervise; omitted, a single unambiguous accessible `todo_…` id in the prompt is associated automatically, while several candidate ids require an explicit choice.
 
 {{if .CollaborationRoles}}Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{else}}Pick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.{{end}}
 
@@ -51,6 +51,10 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "prompt": {
       "type": "string"
+    },
+    "todo_id": {
+      "type": "string",
+      "description": "optional existing todo you own or supervise; links the new Agent without replacing its review ledger"
     },
     "skip_project_memory": {
       "type": "boolean",

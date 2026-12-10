@@ -305,12 +305,13 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		Session proto.Session `json:"session"`
 	}
 	full := contextFull(c) // resumeAllowed let only a compactable one through
+	goalBeforeText := c.Agent == "codex" && c.Goal != nil
 	startParams := resumeParams(c, text)
-	if full {
+	if full || goalBeforeText {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
 		// /compact first and sends once that is done (#11137).
 		delete(startParams, "prompt")
-	} else {
+	} else if !goalBeforeText {
 		// The text goes through Persona's route with its source, as an A2A start's: never the owner typing (#26538).
 		id, _ := params["client_msg_id"].(string)
 		startParams["client_msg_id"], startParams["message_source"] = cmp.Or(id, "agent-resume:"+randomHex(16)), params["message_source"]
@@ -339,7 +340,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		owner.startSucceeded = true
 	}
 	compacted := ""
-	if full {
+	if full || goalBeforeText {
 		send := maps.Clone(params)
 		send["session_id"] = c.SessionID
 		send["compact_if_full"] = true

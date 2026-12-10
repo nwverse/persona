@@ -536,6 +536,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	var a map[string]any
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
+	case proto.MethodWatchCheck:
+		return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 	case "fs.stat":
 		var stats []map[string]string
 		for _, path := range a["paths"].([]any) {

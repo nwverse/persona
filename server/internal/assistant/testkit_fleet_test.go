@@ -147,6 +147,10 @@ func (d *fleetDevs) Has(id string) bool {
 	defer d.mu.Unlock()
 	return d.machines[id] != nil
 }
+
+func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
+	return capability == nodeproto.ParkWatch
+}
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
 func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -161,6 +165,8 @@ func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.R
 	d.mu.Unlock()
 	if call == nil {
 		switch method {
+		case proto.MethodWatchCheck:
+			return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 		case DeviceSessionsList:
 			d.mu.Lock()
 			list := append([]proto.Session(nil), n.sessions...)

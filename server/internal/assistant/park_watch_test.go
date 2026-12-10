@@ -47,50 +47,6 @@ func TestParkWatchAdmission(t *testing.T) {
 	}
 }
 
-func TestParkWatchObservation(t *testing.T) {
-	now := time.Now()
-	result := proto.RoutineCheckResult{OutputHash: strings.Repeat("a", 64)}
-	w := parkWatch{Trigger: "changed"}
-	first := observeParkWatch(w, parkWatchObservation{}, result, nil, now)
-	if first.Hit || first.Baseline != result.OutputHash {
-		t.Fatal("first result did not establish baseline")
-	}
-	same := observeParkWatch(w, first, result, nil, now)
-	if same.Hit {
-		t.Fatal("same output woke supervisor")
-	}
-	result.OutputHash = strings.Repeat("b", 64)
-	changed := observeParkWatch(w, same, result, nil, now)
-	if !changed.Hit {
-		t.Fatal("changed output did not wake supervisor")
-	}
-	for _, err := range []error{context.DeadlineExceeded, context.Canceled} {
-		failed := observeParkWatch(w, first, result, err, now)
-		if failed.Hit || failed.Baseline != first.Baseline || failed.Failures != 1 {
-			t.Fatal("failed command changed evidence")
-		}
-	}
-	for _, code := range []int{-1, 2, 126, 127} {
-		result.ExitCode = code
-		failed := observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: code}, first, result, nil, now)
-		if failed.Hit || failed.Failures != 1 {
-			t.Fatal("script failure counted as hit")
-		}
-	}
-	result.ExitCode = 0
-	result.Matched = true
-	if !observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("match ignored")
-	}
-	result.ExitCode = 1
-	if observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("failed match command woke supervisor")
-	}
-	if !observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: 1}, first, result, nil, now).Hit {
-		t.Fatal("absence predicate ignored")
-	}
-}
-
 func TestParkWatchWakeIsRoundScopedAndDoesNotComplete(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
@@ -206,7 +162,8 @@ func TestParkWatchControlsRejectStaleRound(t *testing.T) {
 }
 
 func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
-	s, _, task := newSupervisedService(t)
+	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
 	holdDigest(s)
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
@@ -242,6 +199,7 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 
 func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	s, f, task := newSupervisedService(t)
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) { return nil, errWatchUnavailable })
 	holdDigest(s)
 	enableWaitUntilForTest(t, s)
 	f.setSessions("box", reviewWorker(proto.StatusIdle))

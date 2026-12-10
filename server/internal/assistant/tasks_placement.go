@@ -987,6 +987,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := s.checkTodoDispatch(ctx, *t); err != nil {
 			return err
 		}
+		if err := s.checkQueuedStartDuplicate(ctx, t); err != nil {
+			return err
+		}
 		if t.reconnectReplay {
 			if err := s.checkReconnectTodo(ctx, *t); err != nil {
 				return err

@@ -1099,7 +1099,11 @@ func (s *Service) admissionWaitDigestEntry(ctx context.Context, g superviseSigna
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	if holds, err := s.admissionWaitSignalHolds(ctx, t, g); err != nil || !holds {
+	holds, err := s.admissionWaitSignalHolds(ctx, t, g)
+	if strings.HasPrefix(g.Key, "prerequisite-wait:") {
+		holds, err = s.prerequisiteQueueSignalHolds(ctx, t, g), nil
+	}
+	if err != nil || !holds {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, DoneWhen: t.Supervision.DoneWhen,
@@ -1311,7 +1315,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		if len(v.Reviews) > 0 {
 			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
-				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.failureMessage(), o.Result.Summary)
+				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.Message(), o.Result.Summary)
 			} else if e := v.Reviews[len(v.Reviews)-1].Evidence; g.Detail == "" && e != nil && e.WakeOn != nil && e.WakeOn.Woke != nil {
 				g.Detail = schedule.ParkWakeDetail(e.WakeOn)
 			}

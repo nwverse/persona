@@ -44,7 +44,8 @@ const parkDelayCheck = "park_delay_consent"
 // parkEvidenceHasExternalObject reports whether the date names an observable external window/object. A date does
 // not require a URL, so Target alone is enough; its absence is what makes a delay evidently internal.
 func parkEvidenceHasExternalObject(e *ParkEvidence) bool {
-	return e != nil && (strings.TrimSpace(e.Target) != "" || strings.TrimSpace(e.URL) != "" || e.Deploy != nil || e.Watch != nil)
+	return e != nil && (strings.TrimSpace(e.URL) != "" || e.Deploy != nil || e.Watch != nil || e.Contact != nil ||
+		e.InteractionID != "" || e.PREvent != "" || e.Reply != nil || e.WakeOn != nil)
 }
 
 // prepareInternalDateEvidence fills only the fields an internal-delay consent needs before ordinary validation.

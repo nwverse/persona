@@ -245,7 +245,8 @@ func TestParkWatchAutoApproveSetting(t *testing.T) {
 		{name: "on still refuses a forbidden credential read", on: true, command: "cat .persona/hub.json", wantError: "forbidden", wantCards: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _, task := newSupervisedService(t)
+			s, f, task := newSupervisedService(t)
+			f.setSessions("execution-box")
 			holdDigest(s)
 			st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
 			s.setStore(func() Store { return st })
@@ -263,7 +264,8 @@ func TestParkWatchAutoApproveSetting(t *testing.T) {
 }
 
 func TestParkWatchPendingApprovalRoutesToReviewerAndRequiresRetry(t *testing.T) {
-	s, _, task := newSupervisedService(t)
+	s, f, task := newSupervisedService(t)
+	f.setSessions("execution-box")
 	holdDigest(s)
 	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
 	s.setStore(func() Store { return st })

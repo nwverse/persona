@@ -69,6 +69,37 @@ func TestLeadPlanStartsAtOnce(t *testing.T) {
 	}
 }
 
+func TestLeadPlanAfterPrerequisiteReceiptSaysQueuedWithTitle(t *testing.T) {
+	s, f := newQuietService(t)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
+	f.mu.Lock()
+	f.known["lead1"] = true
+	f.mu.Unlock()
+	dep, err := s.createTodo(ctx, "Publish API contract", "first piece", "lead1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := planArgsWithOverrides(t, map[string]any{
+		"title": "Generate client from the published contract", "after": []string{dep.ID}, "user_requested": true,
+	})
+	res, err := s.toolTaskPlanFrom(ctx, "server", "lead1", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"queued: waiting for", `"Publish API contract" (` + dep.ID + ")", "no Agent start was initiated"} {
+		if !strings.Contains(res, want) {
+			t.Errorf("receipt misses %q:\n%s", want, res)
+		}
+	}
+	if strings.Contains(res, "automatic start initiated") || strings.Contains(res, "(dispatching)") {
+		t.Fatalf("queued task claimed an initiated start:\n%s", res)
+	}
+	if got := len(f.started()); got != 0 {
+		t.Fatalf("node starts = %d, want 0", got)
+	}
+}
+
 func setupScheduledTurn(f *fakeHub, s *Service, machine, session, sourceKind string, noteActiveRound bool) {
 	now := time.Now().UTC()
 	src := &proto.MessageSource{Kind: sourceKind, ConversationID: session, Title: "Scheduled check-in"}
