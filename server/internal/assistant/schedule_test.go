@@ -605,14 +605,6 @@ func (s *flakyScheduleStore) PutSetting(_ context.Context, key string, v any) er
 	return nil
 }
 
-// failReads sets whether reads fail and starts counting writes again; the service's goroutines use the store
-// meanwhile, so the test goes through the lock too.
-func (s *flakyScheduleStore) failReads(fail bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.failRead, s.puts = fail, 0
-}
-
 // A failed read used to mark the schedule loaded with the two default routines, and the next save wrote them over
 // the stored routines and follow-ups (found in review, 2026-11-02). Now nothing is written, and nothing is changed in
 // memory either, until a read succeeds: the tools and the app get an error, the scheduler skips its turn.
