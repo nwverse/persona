@@ -32,6 +32,9 @@ type externalSourceStore interface {
 
 type externalSourceRoutes struct{ service *Service }
 
+// externalSourceModule is the external source routes, as the kernel's module.
+func (s *Service) externalSourceModule() seam.Module { return externalSourceRoutes{service: s} }
+
 func (externalSourceRoutes) Name() seam.ModuleName { return seam.NewModuleName("external-sources") }
 
 func (x externalSourceRoutes) Register(k seam.Kernel) {
@@ -149,11 +152,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
-	book := &s.directions
-	book.mu.Lock()
-	loaded := s.directionsLocked(ctx)
-	exists := book.m[string(id)] != nil
-	book.mu.Unlock()
+	_, exists, loaded := s.externalSourcesDirection(ctx, string(id))
 	if !loaded {
 		return false, errors.New("could not read directions")
 	}
@@ -161,11 +160,11 @@ func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.
 		return true, nil
 	}
 	// A newly named leader can be in settings before the direction book is reconciled.
-	settings, ok := s.savedSettings(ctx)
+	leaders, ok := s.externalSourcesLeaders(ctx)
 	if !ok {
 		return false, errors.New("could not read direction membership")
 	}
-	return slices.Contains(settings.Leaders, string(id)), nil
+	return slices.Contains(leaders, string(id)), nil
 }
 
 func (x externalSourceRoutes) deleteBinding(w http.ResponseWriter, r *http.Request, store externalSourceStore) {

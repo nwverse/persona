@@ -31,7 +31,21 @@ var opaqueWatchIDPrefixes = []string{
 	"feed_", "chat_", "ch_", "usr_", "cli_",
 }
 
+// externalWatchStore is the store of the watch rules: the watch_source tool, the watch routes, and the Inbox's
+// delivery of a watch's matches read and write them through it.
+type externalWatchStore interface {
+	CreateExternalWatch(context.Context, assistantwire.ExternalWatchID, assistantwire.ExternalWatchInput, time.Time) (assistantwire.ExternalWatch, error)
+	ExternalWatch(context.Context, assistantwire.ExternalWatchID) (assistantwire.ExternalWatch, bool, error)
+	ListExternalWatches(context.Context, string, assistantwire.ExternalWatchStatus) ([]assistantwire.ExternalWatch, error)
+	ListAllExternalWatches(context.Context, assistantwire.ExternalWatchStatus) ([]assistantwire.ExternalWatch, error)
+	SetExternalWatchStatus(context.Context, assistantwire.ExternalWatchID, assistantwire.ExternalWatchStatus, time.Time) (assistantwire.ExternalWatch, error)
+	DeleteExternalWatch(context.Context, assistantwire.ExternalWatchID) error
+}
+
 type externalWatchRoutes struct{ service *Service }
+
+// externalWatchModule is the watch routes, as the kernel's module.
+func (s *Service) externalWatchModule() seam.Module { return externalWatchRoutes{service: s} }
 
 func (externalWatchRoutes) Name() seam.ModuleName { return seam.NewModuleName("external-watches") }
 
@@ -54,10 +68,6 @@ func (x externalWatchRoutes) Register(k seam.Kernel) {
 	route(assistantwire.ExternalWatchesPauseRoute, x.pause)
 	route(assistantwire.ExternalWatchesResumeRoute, x.resume)
 	route(assistantwire.ExternalWatchesDeleteRoute, x.delete)
-}
-
-func (s *Service) broadcastWatchesChanged(ctx context.Context) {
-	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
 }
 
 func (x externalWatchRoutes) list(rw http.ResponseWriter, r *http.Request, store externalWatchStore) {
@@ -237,8 +247,8 @@ func (s *Service) externalWatchSpaceLabel(ctx context.Context, l i18n.Lang, spac
 	if space == SpaceHealth {
 		return i18n.T(l, "assistant-external_watches.space_health")
 	}
-	if entry, ok := s.trackEntryOf(ctx, space); ok && strings.TrimSpace(entry.Title) != "" {
-		return strings.TrimSpace(entry.Title)
+	if title, ok := s.externalSourcesTrackTitle(ctx, space); ok && strings.TrimSpace(title) != "" {
+		return strings.TrimSpace(title)
 	}
 	return humanizeWatchSlug(space)
 }

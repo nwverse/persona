@@ -36,7 +36,7 @@ func (s *Service) externalWatchTools(ctx context.Context, machine, session strin
 	if s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed([]string{watchSourceTool}), s.toolLanguage(ctx))
+	return s.externalSourcesToolsNamed(ctx, watchSourceTool)
 }
 
 type watchSourceInput struct {
@@ -212,7 +212,7 @@ func (s *Service) createExternalWatchTool(ctx context.Context, call ToolCall, st
 		SessionTitle:  "Persona",
 		DecisionClass: proto.DecisionDirection,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(settingCardWait),
+		ExpiresAt:     now.Add(s.externalSourcesCardWait()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00new\x00" + normalized.Title,
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -287,7 +287,7 @@ func (s *Service) resumeExternalWatchTool(ctx context.Context, call ToolCall, st
 		SessionTitle:  "Persona",
 		DecisionClass: proto.DecisionDirection,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(settingCardWait),
+		ExpiresAt:     now.Add(s.externalSourcesCardWait()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00" + string(existing.ID),
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -308,7 +308,7 @@ func (s *Service) watchOwnerConsentVerified(ctx context.Context, machine, sessio
 	if !userRequested {
 		return false
 	}
-	texts, ok := s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
+	texts, ok := s.externalSourcesOwnerTurnTexts(ctx, machine, session)
 	if !ok {
 		return false
 	}

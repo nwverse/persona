@@ -33,15 +33,14 @@ func (s *Service) externalSourceToolCaller(ctx context.Context, machine, session
 	if machine == "" || session == "" {
 		return false
 	}
-	saved, ok := s.savedSettings(ctx)
-	return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
+	return s.externalSourcesMainOn(ctx, machine, session)
 }
 
 func (s *Service) externalSourceTools(ctx context.Context, machine, session string) []proto.Tool {
 	if !s.externalSourceToolCaller(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed([]string{externalSourcesReadTool, externalSourcesWriteTool}), s.toolLanguage(ctx))
+	return s.externalSourcesToolsNamed(ctx, externalSourcesReadTool, externalSourcesWriteTool)
 }
 
 type externalSourceChangeStore interface {
@@ -173,7 +172,7 @@ func (s *Service) writeExternalSources(ctx context.Context, call ToolCall, store
 	card := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: externalSourcesWriteTool, Summary: change.summary,
-		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait),
+		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(s.externalSourcesCardWait()),
 	}
 	deniedText := i18n.T(l, "assistant-external_sources.declined")
 	outcome, err := s.waitPreparedCard(ctx, card, approvalops.Operation{
@@ -326,7 +325,7 @@ func (s *Service) checkExternalTarget(ctx context.Context, kind w.ExternalTarget
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	if _, exists := s.todoNow(string(id)); !exists {
+	if _, exists := s.externalSourcesTodoTitle(string(id)); !exists {
 		return db.ErrTodoNotFound
 	}
 	return nil
@@ -358,17 +357,11 @@ func (s *Service) externalBindingLabel(ctx context.Context, binding w.ExternalBi
 			}
 		}
 	} else if binding.TargetKind == w.ExternalTargetTodo {
-		if t, ok := s.todoNow(label); ok && t.Title != "" {
-			label = t.Title
+		if title, ok := s.externalSourcesTodoTitle(label); ok && title != "" {
+			label = title
 		}
-	} else {
-		s.directions.mu.Lock()
-		if s.directionsLocked(ctx) {
-			if d := s.directions.m[label]; d != nil && d.Name != "" {
-				label = d.Name
-			}
-		}
-		s.directions.mu.Unlock()
+	} else if name, exists, loaded := s.externalSourcesDirection(ctx, label); loaded && exists && name != "" {
+		label = name
 	}
 	return externalSourceLabel(binding.ExternalRef) + " → " + clip(oneLine(label), 120)
 }
