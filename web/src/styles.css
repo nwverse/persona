@@ -632,6 +632,18 @@ body {
   color: var(--ink);
   text-decoration: underline;
 }
+/* The words a comment is being written for look like the browser selection that picked them, because that selection
+   usually still lies on them: a selection that sets no text color shows the highlight's, and the flash's --page words
+   on the pale selection fill could not be read. Selecting words where they can be commented on (the transcript, a
+   pinned message) is that pending comment, so both share one fill and --ink, mixed from the accent over the page so
+   the words stand apart from it in every tone and theme color (#28581; --accent-tint, mixed over the white surface,
+   nearly matched the gray page). A quote keeps its own colors (below). The dark mix is at its edge: --ink on it is
+   4.79:1 at worst against the 4.5:1 floor, so a deeper fill needs a new text color designed with it. */
+:root { --comment-pending: color-mix(in srgb, var(--accent) 15%, var(--page)); }
+.dark { --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page)); }
+:is([data-chat-scroll], [data-pinned-message-body]) ::selection { background-color: var(--comment-pending); color: var(--ink); }
+::highlight(persona-comment-draft) { background-color: var(--comment-pending); color: var(--ink); }
+.prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
 ::highlight(persona-comment-flash) { background-color: var(--accent-ink); color: var(--page); }
 /* The chat's trace (aligned with cindy's defaults, #1963): tool rows and their chevrons, the work group's rail, thought
    text, diff counts and the running status bar's accent. */
@@ -734,7 +746,27 @@ html, body { overscroll-behavior-y: none; }
 #root { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 @media (display-mode: standalone) { #root { padding-bottom: env(safe-area-inset-bottom); } }
 body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
+/* Selection on inverted (always-dark) surfaces: toasts, tips, dark media labels and badges. The global fill below
+   is the light --accent-tint in the light scheme, so the near-white text these surfaces carry on it loses contrast
+   (the error-toast report). The pair follows the scheme and accent like the blockquote selection: accent-ink fill
+   with page text. ui/selection-contrast.test.ts guards it per scheme, tone and preset. */
+:root {
+  --selection-inverted-bg: var(--accent-ink);
+  --selection-inverted-fg: var(--page);
+}
 ::selection { background: var(--accent-tint); }
+/* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
+   tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
+   badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`
+   on a viewer) wrap light `bg-surface` panels and must keep the global selection, so there is deliberately no
+   substring wildcard over every bg-black class. Both the surface's own text and its descendants are matched. */
+.selection-inverted::selection,
+.selection-inverted :where(*)::selection,
+.bg-tooltip-bg::selection,
+.bg-tooltip-bg :where(*)::selection {
+  background-color: var(--selection-inverted-bg);
+  color: var(--selection-inverted-fg);
+}
 /* In the base layer: unlayered, it beat every utility, so `scrollbar-none` rows kept a thin, always-on bar (#1381). */
 @layer base { * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; } }
 /* A row that scrolls sideways without a bar (still by wheel, trackpad and touch); WebKit before 18.2 needs the pseudo. */
