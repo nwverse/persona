@@ -6,8 +6,8 @@ checkout writes. Three gates keep that true. Each one states what it does not co
 ## 1. Migration gap rules
 
 `scripts/ci/migration_contract_check.py` and `server/internal/db/migration_contract.go` (`CheckEmbeddedMigrations`) apply
-the expand-only rules to every migration. Since the gap rules were introduced they also reject, for migrations whose
-version is above `GAP_RULES_AFTER` (`migrationGapRulesAfter` in Go, mirrored by a test):
+the expand-only rules to every migration. They also apply the gap rules below to every migration that has not shipped:
+a migration is gap-checked when the base ref does not have it, whatever its version or timestamp. The rules reject:
 
 | Rule | Form rejected |
 | --- | --- |
@@ -22,24 +22,24 @@ version is above `GAP_RULES_AFTER` (`migrationGapRulesAfter` in Go, mirrored by 
 "Such a table" is one N-1 may already read. A table is exempt only in the file that creates it: a later migration that
 alters it is checked, because the creating migration may have shipped by then.
 
-The grandfathered set (every migration at or below `GAP_RULES_AFTER`, 315 of them, pinned by `GRANDFATHERED_COUNT`) is
-closed by these checks, all run by `scripts/ci/migration_contract_check.py` (the base is the tip of `CI_BASE_SHA`, else the
-default branch):
+**What "shipped" means.** The base is the tip of `CI_BASE_SHA` (else the default branch), not the merge-base: a PR from an
+older main is judged against the current main. Python takes the shipped set from the base's files. Go has no base at test
+time, so it reads `server/internal/db/migration_grandfathered.go`, a generated snapshot of every migration on main when it
+was generated (`migrationGrandfathered`). A migration named in that list skips the gap rules; any other migration gets
+them. Gap-checking is by membership, so the migration's version or timestamp does not decide it. Out-of-order merges
+therefore pass, and a backdated migration cannot dodge the rules by its name. The runner applies unrecorded migrations in
+name order and does not refuse late ones, which is why the rules apply to such a migration in full.
 
-- **Count, without a base:** the number of migrations at or below the watermark must equal `GRANDFATHERED_COUNT`. A file
-  added with an old-looking version fails here.
-- **New files sort above the watermark:** every migration the base does not have must be named above `GAP_RULES_AFTER`.
-  This closes backdating: the runner applies unrecorded migrations in version order, so an old-numbered file would run on
-  live databases while passing the gap rules.
-- **Watermark may not fall:** a lower value than the base's fails.
-- **Watermark may rise only to shipped migrations:** a raise is allowed up to the newest migration the base already has.
-  A higher value would exempt unshipped migrations, so raising past them fails.
-- **Freshness is per file:** a table created in one migration is exempt only in that migration (checked in both Python and
-  Go).
+**Maintaining the snapshot.** `python3 scripts/ci/migration_contract_check.py --write-grandfathered --base origin/main`
+regenerates the file from the base. Nothing in a PR needs it: a migration merged later is simply gap-checked by Go too,
+which is harmless because it passed the gap rules on its own PR. Regenerate to keep the Go test's work small.
+The check refuses any listed file the base does not have, so a PR cannot exempt its own migration through the list.
+`TestGrandfatheredListNamesEmbeddedMigrations` fails if a listed name is not an embedded migration.
 
-The base is the ref tip, not the merge-base: a PR from an older main could otherwise lower the watermark to a value that is
-not lower than its own merge-base. The base-dependent checks need a base; CI always has one (`CI_BASE_SHA`, or the default
-branch), and the script fails without one. The count check still applies without a base.
+The base-dependent checks need a base. The script fails without one (`CI_BASE_SHA`, `--base`, or a fetched default branch).
+Without a base, the Python checker falls back to the Go list.
+
+Freshness is per file: a table created in one migration is exempt only in that migration (checked in both Python and Go).
 
 Not covered: an `INSERT ... ON CONFLICT DO UPDATE` (it is an insert to the rules), a `DO` block the parser cannot
 read (its DDL is checked as far as it can be split), and whether a new constraint's data actually conflicts.

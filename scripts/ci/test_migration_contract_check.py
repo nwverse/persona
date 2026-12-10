@@ -10,8 +10,9 @@ import migration_contract_check as mcc  # noqa: E402
 
 class ContractDDLUnitTests(unittest.TestCase):
     def _check(self, *migrations, part="manager"):
+        # These tests cover the expand-only rules, so every file is treated as shipped (the gap rules are tested below).
         files = [("2026120400000{0}_m{0}.sql".format(i), sql) for i, sql in enumerate(migrations, 1)]
-        return mcc.check_sql_files(part, files)
+        return mcc.check_sql_files(part, files, shipped={"{0}/{1}".format(part, name) for name, _ in files})
 
     def test_repository_migrations_pass(self):
         violations = mcc.check(mcc.ROOT)
@@ -210,13 +211,13 @@ class ContractDDLUnitTests(unittest.TestCase):
 
 
 
-OLD = "20261209000000_old.sql"  # at or below GAP_RULES_AFTER: shipped, exempt from the gap rules
-NEW = "20261215000001_new.sql"  # above it: checked by the gap rules
+OLD = "20261209000000_old.sql"  # shipped: listed as on the base, so exempt from the gap rules
+NEW = "20261215000001_new.sql"  # not on the base: checked by the gap rules
 
 
-def _rules(*files):
-    """Rules of violations for an ordered list of (name, sql)."""
-    return [v[2] for v in mcc.check_sql_files("manager", list(files))]
+def _rules(*files, shipped=frozenset({"manager/" + OLD})):
+    """Rules of violations for an ordered list of (name, sql); shipped are the keys the base has."""
+    return [v[2] for v in mcc.check_sql_files("manager", list(files), shipped=shipped)]
 
 
 class GapRuleTests(unittest.TestCase):
@@ -224,14 +225,6 @@ class GapRuleTests(unittest.TestCase):
 
     def _gap(self, sql, setup=OLD_TABLE[1]):
         return _rules((OLD, setup), (NEW, sql))
-
-    def test_watermark_is_raised_only_and_matches_go(self):
-        self.assertGreaterEqual(mcc.GAP_RULES_AFTER, 20261209163043)
-        import re as _re
-        go = (Path(mcc.ROOT) / "server/internal/db/migration_contract.go").read_text(encoding="utf-8")
-        match = _re.search(r"migrationGapRulesAfter\s*=\s*(\d+)", go)
-        self.assertIsNotNone(match, "migrationGapRulesAfter missing in migration_contract.go")
-        self.assertEqual(int(match.group(1)), mcc.GAP_RULES_AFTER)
 
     def test_shipped_migrations_are_exempt(self):
         # An OLD-named file with gap forms passes: it was checked before these rules existed.
@@ -317,29 +310,39 @@ class FreshnessIsPerFileTests(unittest.TestCase):
         """)))
 
 
-class WatermarkRuleTests(unittest.TestCase):
-    def test_lowering_is_refused(self):
-        self.assertIsNotNone(mcc.watermark_problem(100, 200, 99))
+class ShippedMembershipTests(unittest.TestCase):
+    """The gap rules follow whether a migration has shipped (is on the base), not its version or timestamp."""
 
-    def test_raise_past_base_migrations_is_refused(self):
-        # A raise to a version no migration on the base reaches would exempt unshipped migrations.
-        self.assertIsNotNone(mcc.watermark_problem(100, 150, 151))
+    BACKDATED = "20261201000000_backdated.sql"  # older than every migration on main: still unshipped, still checked
+    UNIQUE = "ALTER TABLE items ADD CONSTRAINT items_a_key UNIQUE (a);"
 
-    def test_raise_to_shipped_version_is_allowed(self):
-        self.assertIsNone(mcc.watermark_problem(100, 150, 150))
+    def test_unshipped_backdated_migration_is_gap_checked(self):
+        self.assertEqual(["add_constraint_unique_fk_exclude"], [v[2] for v in mcc.check_sql_files(
+            "manager", [(self.BACKDATED, self.UNIQUE)], shipped=frozenset())])
 
-    def test_base_without_watermark_and_unchanged_are_allowed(self):
-        self.assertIsNone(mcc.watermark_problem(None, 0, 150))
-        self.assertIsNone(mcc.watermark_problem(100, 100, 100))
+    def test_same_migration_once_shipped_is_exempt(self):
+        self.assertEqual([], mcc.check_sql_files(
+            "manager", [(self.BACKDATED, self.UNIQUE)], shipped=frozenset({"manager/" + self.BACKDATED})))
 
-    def test_unshipped_migration_below_watermark_is_refused(self):
-        keys = {"manager/20261208000000_old_looking.sql", "manager/20261215000001_fine.sql", "hub/0551_x.sql"}
-        self.assertEqual(["hub/0551_x.sql", "manager/20261208000000_old_looking.sql"],
-                         mcc.unshipped_below_watermark(keys))
+    def test_grandfathered_not_on_base_is_refused(self):
+        # An entry the base does not have would exempt a new migration; only shipped files may be listed.
+        self.assertEqual(["manager/new.sql"], mcc.grandfathered_not_on_base(
+            {"hub/a.sql", "manager/new.sql"}, {"hub/a.sql", "manager/old.sql"}))
 
-    def test_grandfathered_count_is_pinned(self):
-        self.assertIsNone(mcc.grandfathered_count_problem(mcc.GRANDFATHERED_COUNT))
-        self.assertIsNotNone(mcc.grandfathered_count_problem(mcc.GRANDFATHERED_COUNT + 1))
+    def test_go_mirror_round_trips_through_the_generator(self):
+        # The committed Go file is exactly what --write-grandfathered writes for its own keys: no hand edits.
+        import tempfile
+        listed = mcc.grandfathered_keys()
+        self.assertTrue(listed, "no grandfathered migrations listed")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "migration_grandfathered.go"
+            self.assertEqual(len(listed), mcc.write_grandfathered(path, listed))
+            committed = (Path(mcc.ROOT) / mcc.GO_GRANDFATHERED).read_text(encoding="utf-8")
+            self.assertEqual(committed, path.read_text(encoding="utf-8"))
+
+    def test_missing_mirror_lists_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(frozenset(), mcc.grandfathered_keys(tmp))
 
 
 if __name__ == "__main__":

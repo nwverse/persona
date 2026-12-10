@@ -16,8 +16,8 @@ be expand-only:
 - No dropping a PRIMARY KEY constraint
 - No narrowing an existing CHECK (col IN (...)) constraint by removing previously allowed values
 
-Gap rules, for migrations above GAP_RULES_AFTER only (they cover forms the rules above do not see), on tables N-1
-already has (a table a gap-checked migration creates is exempt):
+Gap rules, for every migration not on the base ref (an unshipped migration, whatever its version or timestamp; they
+cover forms the rules above do not see), on tables N-1 already has (a table a gap-checked migration creates is exempt):
 
 - No ADD CONSTRAINT ... UNIQUE / FOREIGN KEY / EXCLUDE, and no new CHECK (ALTER TABLE, or ADD COLUMN ... CHECK)
 - No CREATE UNIQUE INDEX, CREATE TRIGGER, CREATE OR REPLACE FUNCTION/PROCEDURE, DROP FUNCTION/TRIGGER
@@ -42,11 +42,12 @@ SETS = ("hub", "manager")
 MIGRATIONS = "server/internal/db/migrations"
 VERSION = re.compile(r"^([0-9]+)_")
 
-# The gap rules (below) apply to migrations whose version is above this one: the last migration on main when they
-# were introduced. Those before it have shipped and stay as they are (the allowlist never grows). It may be raised,
-# never lowered: --base checks that (check_watermark). Mirrored in server/internal/db/migration_contract.go
-# (migrationGapRulesAfter); test_migration_contract_check.py keeps the two equal.
-GAP_RULES_AFTER = 20261209163043
+# Migrations that had shipped when the gap rules were adopted. The gap rules skip them; every other migration is
+# gap-checked. The list is a snapshot of the base's files, mirrored in server/internal/db/migration_grandfathered.go
+# (Go has no base at test time). check() refuses a listed file the base does not have, so a PR cannot exempt its own
+# migration. --write-grandfathered regenerates the Go file from the base; it is never run by a check.
+GO_GRANDFATHERED = "server/internal/db/migration_grandfathered.go"
+_GO_GRANDFATHERED_LINE = re.compile(r'^\t"((?:hub|manager)/[^"]+\.sql)":\s+true,$', re.MULTILINE)
 
 
 # Historical migrations predating expand-only enforcement. Never add new entries here.
@@ -346,16 +347,14 @@ class _ContractChecker:
             self.tables[name] = table
         return table
 
-    def check_file(self, part, name, sql):
+    def check_file(self, part, name, sql, gap=True):
+        """Check one file. gap: the gap rules apply (the file is not on the base, so it has not shipped)."""
         findings = []
         temp_tables = set()
         set_default_cols = set()
         deferred_set_not_null = []  # (table_name, col_name)
         dropped_checks = {}  # (table_name, cname) -> (col, values)
         dropped_checks_by_col = {}  # (table_name, col) -> values
-        # The gap rules check this file only when its version is above GAP_RULES_AFTER.
-        version = VERSION.match(name)
-        gap = version is None or int(version.group(1)) > GAP_RULES_AFTER
         added_cols = set()  # (table_name, col) added by ADD COLUMN in this file: an UPDATE may set them
 
         def add(rule, detail):
@@ -661,12 +660,34 @@ def migration_files(root, part):
     return sorted(files, key=lambda p: (int(VERSION.match(p.name).group(1)), p.name))
 
 
-def check_sql_files(part, files):
-    """Check an ordered list of (filename, sql_text) for one migration part."""
+def migration_files(root, part):
+    folder = Path(root) / MIGRATIONS / part
+    if not folder.is_dir():
+        return []
+    files = [p for p in folder.iterdir() if p.suffix == ".sql" and VERSION.match(p.name)]
+    return sorted(files, key=lambda p: (int(VERSION.match(p.name).group(1)), p.name))
+
+
+def grandfathered_keys(root=ROOT):
+    """The keys ("part/name") the Go mirror lists as shipped. No file means nothing is listed: every migration is checked."""
+    path = Path(root) / GO_GRANDFATHERED
+    if not path.is_file():
+        return frozenset()
+    return frozenset(_GO_GRANDFATHERED_LINE.findall(path.read_text(encoding="utf-8")))
+
+
+def check_sql_files(part, files, shipped=None):
+    """Check an ordered list of (filename, sql_text) for one migration part.
+
+    shipped: the keys ("part/name") that have shipped. Every other file gets the gap rules. Defaults to the Go mirror.
+    """
+    if shipped is None:
+        shipped = grandfathered_keys()
     checker = _ContractChecker()
     violations = []
     for name, sql in files:
-        violations.extend(checker.check_file(part, name, sql))
+        gap = "{0}/{1}".format(part, name) not in shipped
+        violations.extend(checker.check_file(part, name, sql, gap=gap))
     return violations
 
 
@@ -674,43 +695,29 @@ def format_violation(part, name, rule, detail):
     return "migration contract: {0}/{1} [{2}]: {3}".format(part, name, rule, detail)
 
 
-# Migrations at or below GAP_RULES_AFTER (both sets) are the grandfathered set. Their count is fixed here, so a file
-# added with an old-looking version fails without a base; the base checks below name the same files.
-GRANDFATHERED_COUNT = 315
+def grandfathered_not_on_base(grandfathered, base_keys):
+    """Listed as shipped but absent from the base: such an entry would exempt a new migration from the gap rules."""
+    return sorted(set(grandfathered) - set(base_keys))
 
 
-def _version(name):
-    match = VERSION.match(name)
-    return int(match.group(1)) if match else None
-
-
-def watermark_problem(previous, previous_newest, current):
-    """Why GAP_RULES_AFTER may not change from the base's value to current, or None.
-
-    It may not fall. It may rise only to a version a migration already on the base reaches: those migrations have
-    shipped, and a raise past them would exempt unreleased ones. previous is None when the base predates the watermark.
-    """
-    if previous is None or current == previous:
-        return None
-    if current < previous:
-        return "lowered from {0} to {1}; it may only rise".format(previous, current)
-    if current > previous_newest:
-        return ("raised to {0}, past the newest migration on the base ({1}): only shipped migrations "
-                "may be grandfathered").format(current, previous_newest)
-    return None
-
-
-def unshipped_below_watermark(keys):
-    """Migration keys (part/name) not on the base whose version is not above GAP_RULES_AFTER."""
-    return sorted(key for key in keys if _version(key.rsplit("/", 1)[1]) is None
-                  or _version(key.rsplit("/", 1)[1]) <= GAP_RULES_AFTER)
-
-
-def grandfathered_count_problem(count):
-    if count != GRANDFATHERED_COUNT:
-        return ("{0} migrations at or below GAP_RULES_AFTER, expected {1}: a new migration must sort above "
-                "the watermark").format(count, GRANDFATHERED_COUNT)
-    return None
+def write_grandfathered(path, base_keys):
+    """Write the Go mirror from base_keys (every migration on the base, as "part/name"). Returns the entry count."""
+    keys = sorted(key for key in base_keys if VERSION.match(key.rsplit("/", 1)[1]))
+    width = max((len('"{0}":'.format(key)) for key in keys), default=0)
+    lines = [
+        "// Code generated by scripts/ci/migration_contract_check.py --write-grandfathered; DO NOT EDIT.",
+        "",
+        "package db",
+        "",
+        "// migrationGrandfathered lists the migrations that had shipped when the gap rules were adopted. The gap rules",
+        "// skip them; any other migration is gap-checked. The base ref must have every listed file",
+        "// (scripts/ci/migration_contract_check.py refuses an entry it does not have).",
+        "var migrationGrandfathered = map[string]bool{",
+    ]
+    lines += ["\t{0} true,".format('"{0}":'.format(key).ljust(width)) for key in keys]
+    lines += ["}", ""]
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+    return len(keys)
 
 
 def base_tip(root, base=None):
@@ -738,56 +745,43 @@ def migration_keys_at(root, commit):
 def check(root=ROOT, base=None):
     """Return formatted violation strings across hub and manager migrations.
 
-    With base (a commit, from base_tip), also checks: no existing migration on it was edited or deleted, the watermark
-    did not fall or rise past the base's migrations, and every migration the base does not have sorts above the watermark.
+    A file is gap-checked unless it has shipped. With base (a commit, from base_tip), shipped is what the base has, and
+    the base also gets the edit/delete checks (migration_freeze) and the refusal of listed files the base does not have.
+    Without base, shipped is the Go mirror's list.
     """
     root = Path(root)
+    base_keys = migration_keys_at(root, base) if base is not None else None
+    shipped = base_keys if base_keys is not None else grandfathered_keys(root)
     violations = []
-    current = {}
     for part in SETS:
         files = migration_files(root, part)
-        current.update({"{0}/{1}".format(part, p.name): p for p in files})
-        for item in check_sql_files(part, [(p.name, p.read_text(encoding="utf-8")) for p in files]):
+        for item in check_sql_files(part, [(p.name, p.read_text(encoding="utf-8")) for p in files], shipped=shipped):
             violations.append(format_violation(*item))
-    count = sum(1 for key in current if _version(key.rsplit("/", 1)[1]) <= GAP_RULES_AFTER)
-    problem = grandfathered_count_problem(count)
-    if problem:
-        violations.append(format_violation("watermark", "migration_contract_check.py", "grandfathered_count", problem))
     if base is not None:
         _, _, freeze_violations = migration_freeze.check(root, base=base)
         violations.extend(freeze_violations)
-        base_keys = migration_keys_at(root, base)
-        previous = base_watermark(root, base)
-        newest = max((_version(key.rsplit("/", 1)[1]) for key in base_keys), default=0)
-        problem = watermark_problem(previous, newest, GAP_RULES_AFTER)
-        if problem:
-            violations.append(format_violation("watermark", "migration_contract_check.py", "gap_watermark", problem))
-        for key in unshipped_below_watermark(set(current) - base_keys):
-            violations.append(format_violation(
-                "watermark", key, "unshipped_below_watermark",
-                "a migration not on the base must be named above GAP_RULES_AFTER ({0})".format(GAP_RULES_AFTER)))
+        for key in grandfathered_not_on_base(grandfathered_keys(root), base_keys):
+            violations.append(
+                "migration contract: {0} [grandfathered_not_on_base]: listed as shipped in {1} but not on the base; "
+                "only migrations the base already has may be listed".format(key, GO_GRANDFATHERED))
     return violations
-
-
-def base_watermark(root, base):
-    """GAP_RULES_AFTER as committed at base, or None when base does not have it yet."""
-    try:
-        text = subprocess.run(
-            ["git", "-C", str(root), "show", "{0}:scripts/ci/migration_contract_check.py".format(base)],
-            capture_output=True, text=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    match = re.search(r"^GAP_RULES_AFTER = (\d+)$", text, re.MULTILINE)
-    return int(match.group(1)) if match else None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=str(ROOT), help="repository root (default: this checkout)")
     parser.add_argument("--base", help="base ref (default: CI_BASE_SHA, else origin/HEAD, else origin/main)")
+    parser.add_argument("--write-grandfathered", action="store_true",
+                        help="regenerate {0} from the base's migrations (a maintainer step, not a check)".format(
+                            GO_GRANDFATHERED))
     args = parser.parse_args(argv)
     try:
-        violations = check(args.root, base=base_tip(args.root, args.base))
+        base = base_tip(args.root, args.base)
+        if args.write_grandfathered:
+            count = write_grandfathered(Path(args.root) / GO_GRANDFATHERED, migration_keys_at(args.root, base))
+            print("wrote {0} grandfathered migration(s) to {1}".format(count, GO_GRANDFATHERED))
+            return 0
+        violations = check(args.root, base=base)
     except migration_freeze.FreezeError as error:
         print(error, file=sys.stderr)
         return 2
@@ -795,8 +789,8 @@ def main(argv=None):
         print("\n".join(violations), file=sys.stderr)
         return 1
     total = sum(len(migration_files(args.root, part)) for part in SETS)
-    print("migration contract: {0} migration(s) verified expand-only (historical allowlist: {1})".format(
-        total, len(HISTORICAL_ALLOWLIST)))
+    print("migration contract: {0} migration(s) verified expand-only (grandfathered: {1})".format(
+        total, len(grandfathered_keys(args.root))))
     return 0
 
 

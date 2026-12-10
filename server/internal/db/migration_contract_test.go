@@ -1,6 +1,7 @@
 package db
 
 import (
+	"io/fs"
 	"slices"
 	"testing"
 )
@@ -147,11 +148,12 @@ func TestCheckMigrationSourcesExpandOnlyContractRules(t *testing.T) {
 	}
 }
 
-// TestCheckMigrationSourcesGapRules covers the gap rules: they apply to migrations above migrationGapRulesAfter, on
-// tables N-1 already has (a table created by a gap-checked migration is exempt).
+// TestCheckMigrationSourcesGapRules covers the gap rules: they apply to every migration that has not shipped, whatever
+// its version, on tables N-1 already has (a table created by a gap-checked migration is exempt).
 func TestCheckMigrationSourcesGapRules(t *testing.T) {
 	const oldName, newName = "20261209000000_old.sql", "20261215000001_new.sql"
 	const setup = "CREATE TABLE items (id text PRIMARY KEY, a text, b text);"
+	shippedOld := map[string]bool{"manager/" + oldName: true}
 	cases := []struct {
 		name string
 		mig  string
@@ -177,22 +179,22 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "new table is exempt" {
 				// The table and everything on it is created by the gap-checked migration itself.
-				violations := CheckMigrationSources("manager", []MigrationSource{{Name: newName, SQL: `
+				violations := checkMigrationSourcesAgainst("manager", []MigrationSource{{Name: newName, SQL: `
 					CREATE TABLE fresh (id text PRIMARY KEY, a text);
 					CREATE UNIQUE INDEX fresh_a ON fresh (a);
 					ALTER TABLE fresh ADD CONSTRAINT fresh_a_check CHECK (length(a) > 0);
 					CREATE TRIGGER fresh_touch BEFORE UPDATE ON fresh FOR EACH ROW EXECUTE FUNCTION touch();
 					DELETE FROM fresh;
-					UPDATE fresh SET a = 'x';`}})
+					UPDATE fresh SET a = 'x';`}}, map[string]bool{})
 				if len(violations) != 0 {
 					t.Fatalf("a new table must be exempt, got %+v", violations)
 				}
 				return
 			}
-			violations := CheckMigrationSources("manager", []MigrationSource{
+			violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
 				{Name: oldName, SQL: setup},
 				{Name: newName, SQL: tc.mig},
-			})
+			}, shippedOld)
 			var got []string
 			for _, v := range violations {
 				got = append(got, v.Rule)
@@ -204,21 +206,49 @@ func TestCheckMigrationSourcesGapRules(t *testing.T) {
 	}
 
 	t.Run("a later file altering a table created earlier is checked", func(t *testing.T) {
-		violations := CheckMigrationSources("manager", []MigrationSource{
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
 			{Name: newName, SQL: "CREATE TABLE fresh (id text PRIMARY KEY, a text);"},
 			{Name: "20261215000002_next.sql", SQL: "ALTER TABLE fresh ADD CONSTRAINT fresh_a_key UNIQUE (a);"},
-		})
+		}, map[string]bool{})
 		if len(violations) != 1 || violations[0].Rule != "add_constraint_unique_fk_exclude" {
 			t.Fatalf("freshness must end with the creating file: %+v", violations)
 		}
 	})
 
 	t.Run("shipped migrations are exempt", func(t *testing.T) {
-		violations := CheckMigrationSources("manager", []MigrationSource{
+		violations := checkMigrationSourcesAgainst("manager", []MigrationSource{
 			{Name: oldName, SQL: setup + " CREATE UNIQUE INDEX items_a ON items (a); DELETE FROM items;"},
-		})
+		}, shippedOld)
 		if len(violations) != 0 {
-			t.Fatalf("migrations at or below the watermark must not be gap-checked: %+v", violations)
+			t.Fatalf("shipped migrations must not be gap-checked: %+v", violations)
 		}
 	})
+}
+
+// TestGapRulesFollowShippedNotVersion: a migration the base does not have is gap-checked whatever its version, so an
+// old-looking timestamp cannot exempt it. The same file, once shipped, is not.
+func TestGapRulesFollowShippedNotVersion(t *testing.T) {
+	const backdated = "20261201000000_backdated.sql"
+	sql := "ALTER TABLE items ADD CONSTRAINT items_a_key UNIQUE (a);"
+	src := []MigrationSource{{Name: backdated, SQL: sql}}
+	if got := checkMigrationSourcesAgainst("manager", src, map[string]bool{}); len(got) != 1 ||
+		got[0].Rule != "add_constraint_unique_fk_exclude" {
+		t.Fatalf("an unshipped backdated migration must be gap-checked, got %+v", got)
+	}
+	if got := checkMigrationSourcesAgainst("manager", src, map[string]bool{"manager/" + backdated: true}); len(got) != 0 {
+		t.Fatalf("a shipped migration must not be gap-checked, got %+v", got)
+	}
+}
+
+// TestGrandfatheredListNamesEmbeddedMigrations: every entry of the shipped list is an embedded migration. A stale or
+// misspelt entry would exempt nothing and hide a missing file.
+func TestGrandfatheredListNamesEmbeddedMigrations(t *testing.T) {
+	if len(migrationGrandfathered) == 0 {
+		t.Fatal("migrationGrandfathered is empty")
+	}
+	for key := range migrationGrandfathered {
+		if _, err := fs.Stat(migrations, "migrations/"+key); err != nil {
+			t.Errorf("migrationGrandfathered lists %s, which is not an embedded migration: %v", key, err)
+		}
+	}
 }

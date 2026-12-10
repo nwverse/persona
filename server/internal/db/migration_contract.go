@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -42,11 +41,6 @@ var historicalContractAllowlist = map[string]bool{
 	"manager/20261126153844_usage_by_dir.sql":  true,
 	"manager/20261130121000_todo_topology.sql": true,
 }
-
-// migrationGapRulesAfter is the version of the last migration on main when the gap rules were introduced: the gap
-// rules check migrations above it only, and it may be raised, never lowered. Mirrored by GAP_RULES_AFTER in
-// scripts/ci/migration_contract_check.py (the Python test keeps the two equal).
-const migrationGapRulesAfter = 20261209163043
 
 const (
 	sqlTableNamePat = `((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*))?)`
@@ -85,8 +79,7 @@ var (
 	reAddPK          = lazyre.New(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?primary\s+key\b`)
 	reAddOtherConstr = lazyre.New(`(?i)^add\s+(?:constraint|unique|foreign|exclude)\b`)
 	reAddColumn      = lazyre.New(`(?is)^add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(.*)$`)
-	reMigrationVer   = lazyre.New(`^([0-9]+)_`)
-	// Gap rules (see migrationGapRulesAfter).
+	// Gap rules (see checkMigrationSourcesAgainst).
 	reCreateTrigger   = lazyre.New(`(?is)^\s*create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\s+(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+.*?\bon\s+(?:only\s+)?` + sqlTableNamePat)
 	reCreateUniqueIdx = lazyre.New(`(?i)^\s*create\s+unique\s+index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?on\s+(?:only\s+)?` + sqlTableNamePat)
 	reReplaceFunc     = lazyre.New(`(?i)^\s*create\s+or\s+replace\s+(?:function|procedure)\b`)
@@ -140,12 +133,20 @@ func CheckTrackMigrations(track MigrationTrack) ([]MigrationContractViolation, e
 	}
 }
 
-// CheckMigrationSources replays ordered SQL migrations for one part and returns any non-expand-only violations.
+// CheckMigrationSources replays ordered SQL migrations for one part and returns any non-expand-only violations. A
+// migration the gap rules check is one not in migrationGrandfathered (the migrations that had shipped).
 func CheckMigrationSources(part string, sources []MigrationSource) []MigrationContractViolation {
+	return checkMigrationSourcesAgainst(part, sources, migrationGrandfathered)
+}
+
+// checkMigrationSourcesAgainst is CheckMigrationSources with the shipped set given: the gap rules check every source
+// whose "part/name" key is not in shipped.
+func checkMigrationSourcesAgainst(part string, sources []MigrationSource, shipped map[string]bool) []MigrationContractViolation {
 	checker := &sqlContractChecker{tables: map[string]*sqlTableState{}}
 	var violations []MigrationContractViolation
 	for _, src := range sources {
-		violations = append(violations, checker.checkFile(part, src.Name, src.SQL)...)
+		gap := !shipped[part+"/"+src.Name]
+		violations = append(violations, checker.checkFile(part, src.Name, src.SQL, gap)...)
 	}
 	return violations
 }
@@ -196,7 +197,8 @@ func (c *sqlContractChecker) table(name string) *sqlTableState {
 	return t
 }
 
-func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationContractViolation {
+// checkFile checks one migration. gap: the gap rules apply (the migration has not shipped).
+func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []MigrationContractViolation {
 	var findings []MigrationContractViolation
 	tempTables := map[string]bool{}
 	type tableCol struct{ table, col string }
@@ -209,12 +211,6 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string) []MigrationCo
 		findings = append(findings, MigrationContractViolation{
 			Part: part, Migration: name, Rule: rule, Detail: detail,
 		})
-	}
-	// The gap rules check this file only when its version is above migrationGapRulesAfter.
-	gap := true
-	if m := reMigrationVer.FindStringSubmatch(name); m != nil {
-		v, err := strconv.ParseInt(m[1], 10, 64)
-		gap = err != nil || v > migrationGapRulesAfter
 	}
 	addedCols := map[tableCol]bool{} // (table, col) added by ADD COLUMN in this file: an UPDATE may set them
 	// oldTable: gap rules apply and N-1 may already read the table (it is not created by a gap-checked migration).
