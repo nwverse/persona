@@ -9,7 +9,7 @@ import PersonaWire
 @MainActor
 struct UnpairForgetsSnapshotTests {
     private let folder = FileManager.default.temporaryDirectory.appending(path: "unpair-" + UUID().uuidString)
-    private let names = ["", "second"].map(AppModel.snapshotName)
+    private var names: [String] { ["", "second"].map { AppModel.snapshotName($0) } }
 
     private func model() throws -> AppModel {
         let first = FakeHub(url: "https://first.invalid"), second = FakeHub(url: "https://second.invalid")
@@ -31,7 +31,7 @@ struct UnpairForgetsSnapshotTests {
                                          sessions: [], interactions: [], assistant: nil)
         let names = names, folder = folder
         await Task.detached { for name in names { StateCache.saveNow(name, saved, in: folder) } }.value
-        #expect(names.allSatisfy(kept), "the lists were not saved to begin with")
+        #expect(names.allSatisfy { kept($0) }, "the lists were not saved to begin with")
 
         model.unpair()
         await CacheWrites.drain()
@@ -49,7 +49,7 @@ struct UnpairForgetsSnapshotTests {
         model.saveSnapshot()
         model.flushSnapshot()
         await CacheWrites.drain()
-        #expect(names.allSatisfy(kept), "the app wrote no lists to begin with")
+        #expect(names.allSatisfy { kept($0) }, "the app wrote no lists to begin with")
 
         // A change, written at once (as the app leaves for the background), and Disconnect right after: the write and
         // the delete are queued in that order, whichever of them the queue has reached.
