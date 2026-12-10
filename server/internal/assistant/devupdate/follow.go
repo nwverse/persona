@@ -1,5 +1,6 @@
-// Package devupdate is how a manager that runs on its own follows the development build its node received: it waits
-// until the manager may stop and stages that build's manager program, which the assistant's run then cuts over to.
+// Package devupdate is how a manager that runs on its own follows the build its node received, a development or a
+// published one: it waits until the manager may stop and stages that build's manager program, which the assistant's
+// run then cuts over to.
 //
 //persona:layer application
 package devupdate
