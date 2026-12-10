@@ -43,9 +43,12 @@ func TestCustomMCPSettingsAndMounts(t *testing.T) {
 	put(`{"source":"custom","name":"local","transport":"stdio","command":"example-mcp","args":["private-arg"],"env":{"TOKEN":"private-value","REMOVE":"private-remove"}}`)
 	put(`{"source":"custom","name":"remote","transport":"http","url":"https://example.com/private-path?key=private-query","pin_mode":"folded"}`)
 	put(`{"source":"extension","name":"provided","extension_id":"example-extension","pin_mode":"folded"}`)
-	request(http.MethodPut, `{"source":"extension","name":"provided","extension_id":"example-extension","enabled":false}`, http.StatusBadRequest)
+	request(http.MethodPut, `{"source":"extension","name":"provided","extension_id":"example-extension","pin_mode":"pinned","enabled":"disabled"}`, http.StatusBadRequest)
 	request(http.MethodPut, `{"source":"custom","name":"persona","transport":"stdio","command":"example"}`, http.StatusBadRequest)
-	request(http.MethodPut, `{"source":"custom","name":"local","env":{"BAD=KEY":"private-value"},"enabled":false}`, http.StatusBadRequest)
+	request(http.MethodPut, `{"source":"custom","name":"local","env":{"BAD=KEY":"private-value"},"enabled":"disabled"}`, http.StatusBadRequest)
+	request(http.MethodPut, `{"source":"custom","name":"local","enabled":"paused"}`, http.StatusBadRequest)
+	request(http.MethodPut, `{"source":"custom","name":"local","enabled":false}`, http.StatusBadRequest)
+	request(http.MethodPut, `{"source":"custom","name":"local","delete":true,"enabled":"disabled"}`, http.StatusBadRequest)
 	got := list()
 	if len(got.Servers) != 3 || !got.ExtensionsAvailable || !got.Servers[0].Enabled || !got.Servers[0].HasSecrets ||
 		!slices.Equal(got.Servers[0].EnvKeys, []string{"REMOVE", "TOKEN"}) || got.Servers[1].URLHost != "example.com" ||
@@ -92,10 +95,21 @@ func TestCustomMCPSettingsAndMounts(t *testing.T) {
 	if _, err := store.Setting(t.Context(), mcpServersSetting, &raw); err != nil || strings.Contains(string(raw), "private-") {
 		t.Fatal("the stored Manager setting contains protected data in plain text")
 	}
-	put(`{"source":"custom","name":"local","enabled":false}`)
+	if disabled := put(`{"source":"custom","name":"local","enabled":"disabled"}`); disabled.Servers[0].Enabled {
+		t.Fatal("disable update left the custom server enabled")
+	}
+	if patched := put(`{"source":"custom","name":"local","pin_mode":"default"}`); patched.Servers[0].Enabled {
+		t.Fatal("omitting enablement changed the disabled state")
+	}
 	put(`{"source":"extension","name":"provided","extension_id":"example-extension","pin_mode":"default"}`)
 	if m := mounts(); len(m.Servers) != 0 || len(m.ExtensionPins) != 0 || m.Revision != "" {
 		t.Fatal("disabled or folded servers supplied an automatic mount")
+	}
+	if enabled := put(`{"source":"custom","name":"local","enabled":"enabled"}`); !enabled.Servers[0].Enabled {
+		t.Fatal("enable update left the custom server disabled")
+	}
+	if m := mounts(); len(m.Servers) != 1 || m.Servers[0].Name != "local" {
+		t.Fatal("the reenabled server was not selected for mounting")
 	}
 	put(`{"source":"custom","name":"local","delete":true}`)
 	if len(list().Servers) != 2 {

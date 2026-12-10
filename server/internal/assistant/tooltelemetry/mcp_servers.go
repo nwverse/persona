@@ -130,8 +130,8 @@ func editMCPServer(previous savedMCPServer, in assistantwire.MCPServerUpdate, se
 	}
 	view.Transport = cmp.Or(in.Transport, view.Transport)
 	view.PinMode = cmp.Or(in.PinMode, view.PinMode)
-	if in.Enabled != nil {
-		view.Enabled = *in.Enabled
+	if in.Enabled != assistantwire.MCPServerEnablementUnspecified {
+		view.Enabled = in.Enabled == assistantwire.MCPServerEnabled
 	}
 	if in.Command != nil {
 		mount.Command = *in.Command
@@ -195,7 +195,7 @@ func readMCPMount(saved savedMCPServer, open func(string) (string, error), mount
 
 func validMCPUpdate(in assistantwire.MCPServerUpdate, extensions []proto.AssistantMCPServer) bool {
 	if !validName(in.Name) || in.Name == "." || in.Name == ".." || strings.Contains(in.Name, "__") ||
-		compat.IsMCPServer(in.Name) || in.Name == "persona-desktop" {
+		compat.IsMCPServer(in.Name) || in.Name == "persona-desktop" || !in.Enabled.Valid() {
 		return false
 	}
 	switch in.PinMode {
@@ -203,7 +203,8 @@ func validMCPUpdate(in assistantwire.MCPServerUpdate, extensions []proto.Assista
 	default:
 		return false
 	}
-	customFields := in.Transport != "" || in.Command != nil || in.Args != nil || in.URL != nil || in.Env != nil || in.Enabled != nil
+	customFields := in.Transport != "" || in.Command != nil || in.Args != nil || in.URL != nil || in.Env != nil ||
+		in.Enabled != assistantwire.MCPServerEnablementUnspecified
 	switch in.Source {
 	case assistantwire.MCPServerCustom:
 		return in.ExtensionID == "" && (!in.Delete || !customFields && in.PinMode == "")

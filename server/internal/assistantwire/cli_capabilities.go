@@ -52,6 +52,24 @@ type ManagedMCPServers struct {
 	ExtensionsAvailable bool               `json:"extensions_available"`
 }
 
+// MCPServerEnablement is the requested change to a custom server's enabled state.
+type MCPServerEnablement string
+
+const (
+	MCPServerEnablementUnspecified MCPServerEnablement = ""
+	MCPServerEnabled               MCPServerEnablement = "enabled"
+	MCPServerDisabled              MCPServerEnablement = "disabled"
+)
+
+func (e MCPServerEnablement) Valid() bool {
+	switch e {
+	case MCPServerEnablementUnspecified, MCPServerEnabled, MCPServerDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
 // MCPServerUpdate patches a single entry. A missing field preserves the saved value, and a null env value deletes
 // that key. Extension entries accept a pin choice only, addressed by their contribution name and extension ID.
 type MCPServerUpdate struct {
@@ -63,7 +81,7 @@ type MCPServerUpdate struct {
 	Args        []string            `json:"args,omitempty"`
 	URL         *string             `json:"url,omitempty"`
 	Env         map[string]*string  `json:"env,omitempty"`
-	Enabled     *bool               `json:"enabled,omitempty"`
+	Enabled     MCPServerEnablement `json:"enabled,omitempty"`
 	PinMode     CapabilityPinMode   `json:"pin_mode,omitempty"`
 	Delete      bool                `json:"delete,omitempty"`
 }
