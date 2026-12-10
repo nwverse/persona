@@ -276,10 +276,12 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
       expect(body, selector).toBeTruthy();
       return { fill: /background(?:-color)?:\s*([^;]+)/.exec(body!)![1].trim(), ink: /(?:^|;)\s*color:\s*var\(--([\w-]+)\)/.exec(body!)?.[1] };
     };
-    // A quote keeps its own selection colors, and the pending comment follows them there.
+    // Selecting words where they can be commented on is the pending comment; a quote keeps its own selection colors,
+    // and the pending comment follows them there.
+    const transcript = (pseudo: string) => (pseudo === "::selection" ? `:is([data-chat-scroll], [data-pinned-message-body]) ${pseudo}` : pseudo);
     const quoted = (pseudo: string) => `.prose-j :is(blockquote, blockquote *)${pseudo}`;
     const contexts = [
-      { name: "reply", words: "ink", own: (pseudo: string) => pseudo },
+      { name: "reply", words: "ink", own: transcript },
       { name: "quote", words: "ink-2", own: (pseudo: string) => (css.includes(`${quoted(pseudo)} {`) ? quoted(pseudo) : pseudo) },
     ];
     const states = [
@@ -294,11 +296,23 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
       expect(tint, roles["--accent-tint"]).toBeTruthy();
       return { ...t, accent: roles["--accent"], "accent-ink": roles["--accent-ink"], "accent-tint": mix(t.surface, tint![1], Number(tint![2]) / 100) };
     })];
+    // A token this stylesheet defines for the scheme in a later one-line block (`:root { --x: … }`, `.dark { --x: … }`).
+    const defined = (name: string) => {
+      const block = scheme === "dark" ? /(?:^|\n)\.dark \{ --NAME: ([^;]+); \}/ : /(?:^|\n):root \{ --NAME: ([^;]+); \}/;
+      return new RegExp(block.source.replace("NAME", name)).exec(css)?.[1];
+    };
+    const resolve = (colors: Record<string, string>, value: string, below: string): string => {
+      const share = /^color-mix\(in srgb, var\(--([\w-]+)\) (\d+)%, (transparent|var\(--[\w-]+\))\)$/.exec(value);
+      if (share) return mix(share[3] === "transparent" ? below : resolve(colors, share[3], below), resolve(colors, `var(--${share[1]})`, below), Number(share[2]) / 100);
+      const token = /^var\(--([\w-]+)\)$/.exec(value);
+      expect(token, value).toBeTruthy();
+      const own = defined(token![1]);
+      return own ? resolve(colors, own, below) : colors[token![1]];
+    };
     const paint = (colors: Record<string, string>, below: { fill: string; ink: string }, layer: { fill: string; ink?: string }) => {
-      const share = /^color-mix\(in srgb, var\(--([\w-]+)\) (\d+)%, transparent\)$/.exec(layer.fill);
-      const token = /^var\(--([\w-]+)\)$/.exec(layer.fill);
-      expect(share ?? token, layer.fill).toBeTruthy();
-      return { fill: share ? mix(below.fill, colors[share[1]], Number(share[2]) / 100) : colors[token![1]], ink: layer.ink ? colors[layer.ink] : below.ink };
+      const fill = resolve(colors, layer.fill, below.fill);
+      expect(fill, layer.fill).toMatch(/^#[0-9a-f]{6}$/i);
+      return { fill, ink: layer.ink ? colors[layer.ink] : below.ink };
     };
     for (const colors of accents) {
       for (const context of contexts) {

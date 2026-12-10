@@ -632,10 +632,15 @@ body {
   color: var(--ink);
   text-decoration: underline;
 }
-/* The words a comment is being written for look like the browser selection that picked them (the page's and the
-   quote's, below), because that selection usually still lies on them: a selection that sets no text color shows the
-   highlight's, and the flash's --page words on the pale selection fill could not be read. */
-::highlight(persona-comment-draft) { background-color: var(--accent-tint); color: var(--ink); }
+/* The words a comment is being written for look like the browser selection that picked them, because that selection
+   usually still lies on them: a selection that sets no text color shows the highlight's, and the flash's --page words
+   on the pale selection fill could not be read. Selecting words where they can be commented on (the transcript, a
+   pinned message) is that pending comment, so both share one fill and --ink: --accent-tint on light pages, more accent
+   on dark ones so the words stand apart at a glance on a phone (#28581). A quote keeps its own colors (below). */
+:root { --comment-pending: var(--accent-tint); }
+.dark { --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page)); }
+:is([data-chat-scroll], [data-pinned-message-body]) ::selection { background-color: var(--comment-pending); color: var(--ink); }
+::highlight(persona-comment-draft) { background-color: var(--comment-pending); color: var(--ink); }
 .prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
 ::highlight(persona-comment-flash) { background-color: var(--accent-ink); color: var(--page); }
 /* The chat's trace (aligned with cindy's defaults, #1963): tool rows and their chevrons, the work group's rail, thought
