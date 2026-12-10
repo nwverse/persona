@@ -94,6 +94,68 @@ func contextViewHasImage(raw []byte) bool {
 	return walk(value)
 }
 
+// Raw ask parsing below is unexported; the root only passes the original JSON and receives a
+// ready error skeleton, so no new exported record enters the library's domain API.
+type rawAskQuestion struct {
+	Question  string `json:"question"`
+	Body      string `json:"body"`
+	Recommend string `json:"recommend"`
+	Options   []struct {
+		Label string `json:"label"`
+	} `json:"options"`
+}
+
+type rawAskArgs struct {
+	TodoID        string           `json:"todo_id"`
+	WhyOwner      string           `json:"why_owner"`
+	DecisionScope string           `json:"decision_scope"`
+	ContextView   json.RawMessage  `json:"context_view"`
+	Questions     []rawAskQuestion `json:"questions"`
+}
+
+func parseRawAsk(raw []byte) (rawAskArgs, bool) {
+	var a rawAskArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return a, false
+	}
+	return a, true
+}
+
+// AskUserTodoID extracts the optional task link without making the caller parse the ask schema
+// twice in the root package. Invalid JSON was already rejected by the main argument parser.
+func AskUserTodoID(raw []byte) string {
+	a, _ := parseRawAsk(raw)
+	return strings.TrimSpace(a.TodoID)
+}
+
+// AskUserRedirect returns a task_review replacement when this parsed ask is a linked acceptance
+// or task-output inspection decision, and "" for every ordinary/unrelated question.
+func AskUserRedirect(raw []byte, taskHasDecisionEvidence bool) string {
+	a, ok := parseRawAsk(raw)
+	if !ok {
+		return ""
+	}
+	var text strings.Builder
+	var options []string
+	headline, recommend := "", ""
+	for i, q := range a.Questions {
+		text.WriteString(q.Question)
+		text.WriteByte('\n')
+		text.WriteString(q.Body)
+		text.WriteByte('\n')
+		if i == 0 {
+			headline, recommend = q.Question, q.Recommend
+			for _, o := range q.Options {
+				options = append(options, o.Label)
+			}
+		}
+	}
+	if !RedirectAskUser(strings.TrimSpace(a.TodoID), a.WhyOwner, a.DecisionScope, text.String(), a.ContextView, taskHasDecisionEvidence) {
+		return ""
+	}
+	return TaskReviewSkeleton(a.TodoID, headline, recommend, options)
+}
+
 // TaskReviewSkeleton returns an actionable, English task_review replacement. Values copied
 // from the rejected question are JSON-escaped; placeholders mark fields the caller must finish.
 // The visual_evidence entry shows the supported shape without inventing a readable path.

@@ -1765,7 +1765,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	if err != nil {
 		return "", err
 	}
-	if err := s.maybeRedirectTaskAcceptanceAsk(ctx, sessionID, a, da); err != nil {
+	if err := s.maybeRedirectTaskAcceptanceAsk(ctx, sessionID, args); err != nil {
 		return "", err
 	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {

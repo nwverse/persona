@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -386,34 +387,18 @@ func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decis
 			}
 			return code, err
 		}, visualEvidencePerImageTimeout, visualEvidenceTotalTimeout)
-	if len(refused) > 0 {
-		return nil, "", fmt.Errorf("visual_evidence rejected before the review was committed; no review, state change, superseded decision or new card was saved:\n%s\nCorrect the call and retry task_review", strings.Join(refused, "\n"))
+	if err := visualevidence.PreflightError(refused); err != nil {
+		return nil, "", err
 	}
-	notice := ""
-	if len(warnings) > 0 {
-		notice = "\n\nVisual evidence preflight warning (the decision still proceeds because each item has a usable preview_url): " + strings.Join(warnings, "; ")
-	}
-	return prepared, notice, nil
-}
-
-// applyPreparedVisualEvidence reuses bytes validated before commit for the immediate card.
-func applyPreparedVisualEvidence(ve *visualEvidence, prepared map[int]preparedVisualShot) {
-	if ve == nil {
-		return
-	}
-	for i, p := range prepared {
-		if i >= 0 && i < len(ve.Screenshots) {
-			ve.Screenshots[i].preflightName, ve.Screenshots[i].preflightData = p.name, p.data
-		}
-	}
+	return prepared, visualevidence.PreflightNotice(warnings), nil
 }
 
 // maybeRedirectTaskAcceptanceAsk keeps task acceptance in task_review only for an explicit
 // todo_id the caller may review. Missing/unreadable tasks and unauthorized callers fall through
 // to the ordinary ask_user behavior; this is a routing guard, not a new task permission check.
-func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self string, a askUserCall, da askDeadlineArgs) error {
-	todoID := strings.TrimSpace(a.TodoID)
-	if todoID == "" || a.DecisionScope == "internal" {
+func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self string, raw json.RawMessage) error {
+	todoID := visualevidence.AskUserTodoID(raw)
+	if todoID == "" {
 		return nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -423,31 +408,13 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 	if !ok || !s.canReviewLedger(ctx, self, t, t.Supervision) {
 		return nil
 	}
-	var text strings.Builder
-	for _, q := range a.Questions {
-		text.WriteString(q.Question)
-		text.WriteByte('\n')
-		text.WriteString(q.Body)
-		text.WriteByte('\n')
-	}
 	hasEvidence := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Reviews, func(r TaskReview) bool {
 		return r.VisualEvidence != nil && len(r.VisualEvidence.Screenshots) > 0
 	})
-	if !visualevidence.RedirectAskUser(todoID, a.WhyOwner, a.DecisionScope, text.String(), a.ContextView, hasEvidence) {
-		return nil
+	if skeleton := visualevidence.AskUserRedirect(raw, hasEvidence); skeleton != "" {
+		return errors.New(skeleton)
 	}
-	headline, recommend := "", ""
-	var options []string
-	if len(a.Questions) > 0 {
-		headline = a.Questions[0].Question
-		for _, o := range a.Questions[0].Options {
-			options = append(options, o.Label)
-		}
-	}
-	if len(da.Questions) > 0 {
-		recommend = da.Questions[0].Recommend
-	}
-	return errors.New(visualevidence.TaskReviewSkeleton(todoID, headline, recommend, options))
+	return nil
 }
 
 // ---- Privacy / Isolation Gate & Bounded Fail-Open Image Upload ----
@@ -662,7 +629,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 		var data []byte
 		if len(ss.preflightData) > 0 {
 			name, data = ss.preflightName, ss.preflightData
-		} else if stored := s.readStoredDecisionImage(imgCtx, t, a, i); len(stored) > 0 {
+		} else if stored := visualevidence.ReadCommittedImage(imgCtx, s.store(), t.ID, a.AskedAt, i); len(stored) > 0 {
 			name, data = "evidence", stored
 		} else {
 			var code string
@@ -702,29 +669,6 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 		a.VisualEvidence = ve
 	}
 	return changed
-}
-
-// readStoredDecisionImage reads bytes committed for this exact ask/slot. It is used for Feishu
-// retries after restart; failures fall through to the legacy source-read path, which remains
-// fail-open. The caller has already applied the task privacy gate.
-func (s *Service) readStoredDecisionImage(ctx context.Context, t Todo, a *acceptAsk, index int) []byte {
-	if a == nil || a.AskedAt.IsZero() {
-		return nil
-	}
-	st, ok := s.store().(interface {
-		DecisionImageContent(context.Context, string, string, int) (db.DecisionImage, error)
-	})
-	if !ok {
-		return nil
-	}
-	im, err := st.DecisionImageContent(ctx, t.ID, a.AskedAt.UTC().Format(time.RFC3339Nano), index)
-	if err != nil || len(im.Data) == 0 {
-		return nil
-	}
-	if _, _, valid := botcard.DetectImageMIME(im.Data); !valid {
-		return nil
-	}
-	return im.Data
 }
 
 // visualScreenshotNeedsUpload reports whether ss still has bytes the manager must read and upload.

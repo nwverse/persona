@@ -1070,7 +1070,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		conclusion.Outcome, conclusion.Headline, conclusion.Reason, conclusion.EvidenceDetail, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend, decision
 		conclusion.VisualEvidence = decision.VisualEvidence.Clone()
-		applyPreparedVisualEvidence(conclusion.VisualEvidence, preparedVisual)
+		for i, p := range preparedVisual {
+			if i < len(conclusion.VisualEvidence.Screenshots) {
+				conclusion.VisualEvidence.Screenshots[i].preflightName, conclusion.VisualEvidence.Screenshots[i].preflightData = p.name, p.data
+			}
+		}
 		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = checkSource // recurring check, or the internal-delay consent answer path
 		deadline = decisionDeadline
