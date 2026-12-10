@@ -300,6 +300,16 @@ func TestVoiceTakesOverTheHubJSONEntry(t *testing.T) {
 			t.Fatal("another program stays hub.json's")
 		}
 
+		if row := capabilityExtensionAt(t, h, "talk"); row.Origin != "builtin_extension" || row.Provider.Module != "voice" {
+			t.Fatalf("catalog did not use the configured voice id: %+v", row)
+		}
+		if row := capabilityExtensionAt(t, h, "talk2"); row.Origin != "configured_extension" || row.Provider.Module != "" {
+			t.Fatalf("catalog gave the module to a second voice extension: %+v", row)
+		}
+		if channel, ok := h.voiceChannel(t.Context()); !ok || channel.Plugin != "talk" {
+			t.Fatalf("voice channel has no registered configuration owner: %+v", channel)
+		}
+
 		env := envOf(t, h, "talk")
 		if env["PERSONA_VOICE_HUB_CONFIG"] != string(voiceEntry("talk").Config) || env["VOICE_TEST_ENV"] != "from-hub-json" ||
 			env["PERSONA_EXTENSION_SECRETS"] != "{}" || env["PERSONA_HUB_TOKEN"] != h.cfg.Token || env["PERSONA_EXTENSION_ID"] != "talk" ||

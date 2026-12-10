@@ -233,9 +233,9 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant/calls
 -                    GET /api/v1/assistant/calls/{id}
 assistant.ask        GET /api/v1/assistant/capabilities
--                    GET /api/v1/assistant/capabilities/{kind}/{id}
 -                    GET /api/v1/assistant/capabilities/pinning
 -                    GET /api/v1/assistant/capabilities/usage
+-                    GET /api/v1/assistant/capabilities/{kind}/{id}
 -                    GET /api/v1/assistant/captures
 -                    GET /api/v1/assistant/conversation-switches/{batch}
 -                    GET /api/v1/assistant/conversations/{id}/always
