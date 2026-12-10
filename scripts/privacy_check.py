@@ -1177,10 +1177,11 @@ def main():
             except UnicodeDecodeError:
                 bad.append((f, 1, "invalid npm lockfile"))
             else:
-                # Malformed JSON is structural and stays fail-closed; a source finding belongs to its recorded line
-                # and, like a private word, is this commit's answer only when that line was added or changed.
+                # Malformed JSON is structural and stays fail-closed. An ordinary commit's source finding belongs to
+                # its recorded line and counts only when that line was added or changed; merges keep their existing
+                # whole-lockfile validation.
                 bad.extend((f, n, kind) for n, kind in npm_lock_problems(lock_text)
-                           if kind == "invalid npm lockfile" or lines is None or n in lines)
+                           if kind == "invalid npm lockfile" or lines is None or merge is not None or n in lines)
         if modules:
             text = modules.sub("", text)
         published_lines = governance if f in from_git or not os.path.islink(path) else {}
