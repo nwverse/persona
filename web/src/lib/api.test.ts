@@ -83,9 +83,14 @@ describe("readable hub errors", () => {
       .toBe(t("lib-api.not_found", { detail: "HTTP 404" }));
   });
 
-  it.each(["no_transcript", "unknown_session", "session_unreadable"])("gives the hub's words for history reason %s", (reason) => {
-    expect(errorText(new ApiError(404, "Persona can't find this conversation on this computer.", { code: "not_found", reason })))
-      .toBe("Persona can't find this conversation on this computer.");
+  // The hub's sentences for the three reasons (server i18n apierr-apierr: session_no_transcript, session_unknown,
+  // session_unreadable), each with Persona as its one subject (#28383).
+  it.each([
+    ["no_transcript", "Persona can't find the record of this conversation on the computer it's on."],
+    ["unknown_session", "Persona can't find this conversation."],
+    ["session_unreadable", "This conversation can no longer be opened. Start a new conversation to continue."],
+  ])("gives the hub's words for history reason %s", (reason, words) => {
+    expect(errorText(new ApiError(404, words, { code: "not_found", reason }))).toBe(words);
   });
 
   it("keeps the generic line for a not_found reason the hub has no sentence of its own for", () => {
