@@ -1833,7 +1833,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   moved into `assistant/knowledge` with the codemod (`server/scripts/assistant_extract/knowledgeleft.map` has the
   replay command and the hand edits). The layer is the component's state, so the `Service` loses its `ui` field and
   the component's `Host` its `UI` method; the import's notice goes through `Host.HistoryNotice`, which the root
-  answers with the push tagged as the import's card (`card_layers.go`), so the `Host` stays at 30 methods. The root's
+  answers with the push tagged as the import's card (`card_layers.go`), so the `Host` does not widen. The root's
   integration tests of both files build a whole `Service` and stay in the root; they ask the component's `HistoryTool`
   whether the layer is there, so `hooks.go` gains nothing. The component's own tests of the moved code run on the fake
   base.

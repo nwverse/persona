@@ -16,8 +16,8 @@
 #     in the root, where TestAllAssistantPushesTagCardSource reads them. The doc comments name the component.
 #   - knowledge/knowledge_folders.go: c.host.Knowledge().Settings becomes c.Settings, and toolsNamed becomes what it
 #     calls, prompts.WireTools(names, false); the exported names get doc comments.
-#   - knowledge/host.go: Host drops UI (the layer is the component's ui now) and takes HistoryNotice, so its width
-#     stays 30; Component holds ui. kb_provider.go, kb_selection.go and kbhistory_service.go read c.ui for
+#   - knowledge/host.go: Host drops UI (the layer is the component's ui now) and takes HistoryNotice, so it does not
+#     widen; Component holds ui. kb_provider.go, kb_selection.go and kbhistory_service.go read c.ui for
 #     c.host.UI(). The test fixture drops its UI and ui and answers HistoryNotice through the fake base's Push; the
 #     component's tests set c.ui where they set the fixture's ui.
 #   - knowledge_ui_test.go read and cleared the Service's ui: it asks the component's HistoryTool whether the layer

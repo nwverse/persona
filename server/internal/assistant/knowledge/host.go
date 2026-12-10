@@ -117,7 +117,8 @@ type Component struct {
 	kb     kbState
 	kbDisk kbDiskUse
 	// ui is the knowledge history import's module's layer (knowledge_ui.go): nil without the module, set once by
-	// LoadUI as the assistant starts.
+	// LoadUI as the assistant starts, before its loops run, so it is read without a lock; a test that sets it runs no
+	// loop that reads it.
 	ui knowledgeuihost.Layer
 }
 
