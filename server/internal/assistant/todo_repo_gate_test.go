@@ -372,7 +372,7 @@ func TestTodosV2RepoGateTracksDeliveryAcrossTargets(t *testing.T) {
 				bindings[1].Links = []repository.TaskLink{{Kind: "pull_request", CanonicalURL: webPR, Role: repository.LinkRoleDelivery}}
 			}
 			todo := Todo{PRStatus: tc.pr, OtherPRs: []TodoPRStatus{{URL: apiPR, State: "merged"}}}
-			gate := snapshotRepoGate(todo, bindings, true)
+			gate := projectRepoGate(todo, bindings)
 			if gate == nil || gate.State != tc.want || gate.ReadyCount != tc.ready || gate.TargetCount != 2 {
 				t.Fatalf("repo gate = %+v, want %s with %d/2 targets ready", gate, tc.want, tc.ready)
 			}
