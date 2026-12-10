@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -59,7 +60,7 @@ func (h *Manager) syncCacheMonitor() {
 	}
 	ps.changed(extension.Change{ID: id, Kind: kind})
 	// This event asks connected clients to reread their manager's extension UI places.
-	h.broadcast(map[string]any{"type": "assistant_pages"})
+	h.broadcast(assistantwire.ChangedEvent{Type: assistantwire.AssistantPagesChanged})
 }
 
 // cacheMonitorUI binds the renderer to one enabled built-in installation.
