@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,15 +51,15 @@ func readAttentionCases(t *testing.T) []attentionCase {
 	return f.Cases
 }
 
-// fixtureInputs are a case's agents as fleetInputs makes them, muted by the push's rule (mutedAs), and its cards, every
-// one told (the web app gets a card only once the apps are told of it).
-func fixtureInputs(t *testing.T, c attentionCase) ([]fleetInput, []proto.Interaction, map[string]bool) {
+// fixtureInputs are a case's agents as fleetlive's fleetInputs makes them, muted by the push's rule (mutedAs), and its
+// cards, every one told (the web app gets a card only once the apps are told of it).
+func fixtureInputs(t *testing.T, c attentionCase) ([]fleetlive.Input, []proto.Interaction, map[string]bool) {
 	s := newFleetTestNoStore(t).s
 	setMutes(s, c.Input.Mutes)
-	var agents []fleetInput
+	var agents []fleetlive.Input
 	for i := range c.Input.Sessions {
 		sess := &c.Input.Sessions[i]
-		agents = append(agents, fleetInput{Machine: "Mac", Session: sess, Muted: s.mutedAs(sess.MachineID, sess.SessionID, sess.SpaceName)})
+		agents = append(agents, fleetlive.Input{Machine: "Mac", Session: sess, Muted: s.mutedAs(sess.MachineID, sess.SessionID, sess.SpaceName)})
 	}
 	return agents, c.Input.Interactions, allTold(c.Input.Interactions)
 }
@@ -78,7 +79,7 @@ func TestLinkAttentionFollowsTheSharedFixtures(t *testing.T) {
 	for _, c := range readAttentionCases(t) {
 		t.Run(c.Name, func(t *testing.T) {
 			agents, ixs, told := fixtureInputs(t, c)
-			got := liveLinkAttention("en", agents, ixs, told)
+			got := fleetlive.LinkAttention("en", agents, ixs, told)
 			if got.NeedsYou != c.Expected.NeedsYou || got.More != c.Expected.More || got.Rev != "" || got.WebURL != "" {
 				t.Fatalf("needs_you %d more %d rev %q web %q; want %d %d", got.NeedsYou, got.More, got.Rev, got.WebURL,
 					c.Expected.NeedsYou, c.Expected.More)
@@ -111,8 +112,8 @@ func TestLiveActivityKeepsItsOwnCount(t *testing.T) {
 		return cases[i]
 	}
 	agents, ixs, _ := fixtureInputs(t, named("badge_rules"))
-	agents = slices.DeleteFunc(agents, func(a fleetInput) bool { return a.Session.Quiet }) // as fleetInputs does
-	st := liveBuildFleet(agents, ixs)
+	agents = slices.DeleteFunc(agents, func(a fleetlive.Input) bool { return a.Session.Quiet }) // as fleetlive's fleetInputs does
+	st := fleetlive.BuildFleet(agents, ixs)
 	var ids []string
 	for _, it := range st.Items {
 		ids = append(ids, string(it.ID))
@@ -120,7 +121,7 @@ func TestLiveActivityKeepsItsOwnCount(t *testing.T) {
 	if st.NeedsYou != 7 || strings.Join(ids, " ") != "mac/s-perm mac/s-assistant mac/s-looking" {
 		t.Fatalf("Live Activity: needs you %d, items %v", st.NeedsYou, ids)
 	}
-	if agents, ixs, _ := fixtureInputs(t, named("codex_subagent_counts")); liveBuildFleet(agents, ixs).NeedsYou != 0 {
+	if agents, ixs, _ := fixtureInputs(t, named("codex_subagent_counts")); fleetlive.BuildFleet(agents, ixs).NeedsYou != 0 {
 		t.Fatal("Live Activity counts a Codex sub-agent")
 	}
 }
@@ -133,8 +134,8 @@ func TestLinkAttentionOfTheFleetsInputs(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "s-1", Cwd: "/home/user/project", Title: "Fix the login redirect",
 		Status: proto.StatusIdle, UpdatedAt: time.Now()}})
 	summary := func() link.Attention {
-		agents, ixs, told := s.liveFleetInputs()
-		return liveLinkAttention("en", agents, ixs, told)
+		agents, ixs, told := s.fleetLive().FleetInputs()
+		return fleetlive.LinkAttention("en", agents, ixs, told)
 	}
 	if a := summary(); a.NeedsYou != 0 || a.Items == nil {
 		t.Fatalf("before a card %+v; want an empty list", a)
@@ -177,7 +178,7 @@ func (m *gatedMem) InsertInteraction(ctx context.Context, ix proto.Interaction) 
 }
 
 // attentionFlow is a manager whose interaction writes wait for gate and whose assistant decides on a question when
-// told (decided), with liveLoop telling its devices (d) the summary, and one blocked agent on "mac" (s1).
+// told (decided), with the live loop telling its devices (d) the summary, and one blocked agent on "mac" (s1).
 type attentionFlow struct {
 	s       *Service
 	d       *fleetDevs
@@ -206,7 +207,7 @@ func newAttentionFlow(t *testing.T, delegate bool) *attentionFlow {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); s.liveLoop(ctx) }()
+	go func() { defer close(done); s.fleetLive().Loop(ctx) }()
 	t.Cleanup(func() { cancel(); <-done }) // the loop ends with the test: a bubble may leave none running
 	return af
 }
@@ -219,11 +220,11 @@ func (af *attentionFlow) raise(t *testing.T, ix proto.Interaction) {
 	waitUntil(t, func() bool { _, ok := af.s.pendingIx(ix.ID); return ok })
 }
 
-// now has liveLoop look now and returns how the summary it hands over lists card id.
+// now has the live loop look now and returns how the summary it hands over lists card id.
 func (af *attentionFlow) now(t *testing.T, id string) link.AttentionItem {
 	t.Helper()
 	before := len(af.d.handedAttention())
-	af.s.liveChanged(true)
+	af.s.fleetLive().LiveChanged(true)
 	var it link.AttentionItem
 	waitUntil(t, func() bool {
 		all := af.d.handedAttention()
@@ -252,11 +253,11 @@ func (af *attentionFlow) notifiedBy(t *testing.T, from int) {
 }
 
 // A question goes the whole way a hook's card goes (waitInteraction: registered, recorded, announced, handed to the
-// assistant, handed to the user) with liveLoop telling the devices all along: Persona Link's summary lists it from the
-// start but notifies it only once it is the user's, as the phone is pushed only then. Before announce decided (the
+// assistant, handed to the user) with the live loop telling the devices all along: Persona Link's summary lists it from
+// the start but notifies it only once it is the user's, as the phone is pushed only then. Before announce decided (the
 // database write is slow) and while the assistant decides, it does not notify.
 func TestLinkAttentionNotifiesOnlyOnceTheQuestionIsTheUsers(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) { // liveLoop's coalescing passes on the bubble's clock
+	synctest.Test(t, func(t *testing.T) { // The live loop's coalescing passes on the bubble's clock
 		af := newAttentionFlow(t, true)
 		af.raise(t, delegateQuestion("q1"))
 		if it := af.now(t, "q1"); it.Notify {
@@ -276,7 +277,7 @@ func TestLinkAttentionNotifiesOnlyOnceTheQuestionIsTheUsers(t *testing.T) {
 // A permission card is not the assistant's to decide: it notifies as soon as announce tells the apps of it (and the
 // phone is pushed), not while it is still being recorded.
 func TestLinkAttentionNotifiesACardOnceAnnounced(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) { // liveLoop's coalescing passes on the bubble's clock
+	synctest.Test(t, func(t *testing.T) { // The live loop's coalescing passes on the bubble's clock
 		af := newAttentionFlow(t, false)
 		ix := proto.Interaction{ID: "p1", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", Summary: "npm test",
 			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
@@ -290,14 +291,14 @@ func TestLinkAttentionNotifiesACardOnceAnnounced(t *testing.T) {
 	})
 }
 
-// lookAt has s's liveLoop look twice and returns how the second summary handed to d lists session sid (false: not
+// lookAt has s's the live loop look twice and returns how the second summary handed to d lists session sid (false: not
 // listed): one worked out after whatever the test did last.
 func lookAt(t *testing.T, s *Service, d *fleetDevs, sid string) (link.AttentionItem, bool) {
 	t.Helper()
 	var a link.Attention
 	for range 2 {
 		before := len(d.handedAttention())
-		s.liveChanged(true)
+		s.fleetLive().LiveChanged(true)
 		waitUntil(t, func() bool {
 			all := d.handedAttention()
 			if len(all) <= before {
@@ -315,12 +316,13 @@ func lookAt(t *testing.T, s *Service, d *fleetDevs, sid string) (link.AttentionI
 	return link.AttentionItem{}, false
 }
 
-// startAttentionIn is startAttention in a synctest bubble, where liveLoop's 100 ms settle and the windows a test waits
-// out pass on the bubble's clock. That clock stops when the test returns: the cleanup waits for liveLoop to end.
+// startAttentionIn is startAttention in a synctest bubble, where the live loop's 100 ms settle and the windows a test
+// waits out pass on the bubble's clock. That clock stops when the test returns: the cleanup waits for the live loop to
+// end.
 func startAttentionIn(t *testing.T, s *Service) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { s.liveLoop(ctx); close(done) }()
+	go func() { s.fleetLive().Loop(ctx); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 }
 
@@ -537,8 +539,8 @@ func TestLinkAttentionAfterAManagerRestart(t *testing.T) {
 			s2 := New(Options{Hub: f2, Store: func() Store { return rst }, Logf: testLogf(t), Devices: d})
 			s2.FleetUp(context.Background())
 			summary := func() link.AttentionItem {
-				agents, ixs, told := s2.liveFleetInputs()
-				a := liveLinkAttention("en", agents, ixs, told)
+				agents, ixs, told := s2.fleetLive().FleetInputs()
+				a := fleetlive.LinkAttention("en", agents, ixs, told)
 				if len(a.Items) != 1 {
 					t.Fatalf("after the restart %+v", a)
 				}

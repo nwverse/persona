@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package fleetlive
 
 import (
 	"encoding/json"
@@ -19,18 +17,27 @@ import (
 
 // Persona Link's "Needs you" summary of given agents and cards (fleet_attention.go linkAttention): its cap, its texts,
 // its order, and which card stands for an agent. The summary of the shared fixtures and of the fleet's own inputs, and
-// the cards that go through a Service, are fleet_attention_test.go's.
+// the cards that go through a Service, are the root's fleet_attention_test.go's.
+
+// allTold is every card of ixs as told to the apps.
+func allTold(ixs []proto.Interaction) map[string]bool {
+	told := map[string]bool{}
+	for _, ix := range ixs {
+		told[ix.ID] = true
+	}
+	return told
+}
 
 // Twenty items at most, the rest counted in more; the texts clipped; the largest summary far below what a post and
 // the link take.
 func TestLinkAttentionCapsAndClips(t *testing.T) {
 	long := strings.Repeat("<", 300) // escaped in JSON: the most bytes a rune can cost there
-	var agents []fleetInput
+	var agents []Input
 	var ixs []proto.Interaction
 	at := time.Date(2026, 11, 9, 7, 0, 0, 123456789, time.UTC)
 	for i := range 23 {
 		sid := fmt.Sprintf("%064d", i)
-		agents = append(agents, fleetInput{Machine: long, Session: &proto.Session{MachineID: strings.Repeat("m", 64), SessionID: sid,
+		agents = append(agents, Input{Machine: long, Session: &proto.Session{MachineID: strings.Repeat("m", 64), SessionID: sid,
 			State: proto.StateNeedsYou, Title: long, SpaceName: long, SlotName: long}})
 		ixs = append(ixs, proto.Interaction{ID: strings.Repeat("i", 60) + fmt.Sprint(i), MachineID: strings.Repeat("m", 64), SessionID: sid,
 			Kind: proto.IxQuestion, CreatedAt: at, Questions: []proto.Question{{Question: long}}})
@@ -45,7 +52,7 @@ func TestLinkAttentionCapsAndClips(t *testing.T) {
 		t.Fatalf("item %+v", it)
 	}
 	exact := strings.Repeat("t", linkTextMax)
-	if it := linkAttention("en", []fleetInput{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s",
+	if it := linkAttention("en", []Input{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s",
 		Title: exact, State: proto.StateNeedsYou}}}, nil, nil).Items[0]; it.Title != exact {
 		t.Fatalf("a title of exactly %d runes was cut: %q", linkTextMax, it.Title)
 	}
@@ -60,15 +67,15 @@ func TestLinkAttentionCapsAndClips(t *testing.T) {
 // Persona Link can notify it. A card's time counts, else when the agent went "Needs you".
 func TestLinkAttentionKeepsTheNewest(t *testing.T) {
 	at := time.Date(2026, 11, 9, 7, 0, 0, 0, time.UTC)
-	var agents []fleetInput
+	var agents []Input
 	var ixs []proto.Interaction
 	for i := range 22 { // cards oldest first, as the fleet keeps them
 		sid := fmt.Sprintf("s-%02d", i)
-		agents = append(agents, fleetInput{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: sid, State: proto.StateNeedsYou}})
+		agents = append(agents, Input{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: sid, State: proto.StateNeedsYou}})
 		ixs = append(ixs, proto.Interaction{ID: "ix-" + sid, MachineID: "mac", SessionID: sid, Kind: proto.IxPermission, OutwardWrite: true,
 			CreatedAt: at.Add(time.Duration(i) * time.Minute)})
 	}
-	agents = append(agents, fleetInput{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-dialog",
+	agents = append(agents, Input{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-dialog",
 		State: proto.StateNeedsYou, StateSince: at.Add(time.Hour)}}) // a terminal dialog newer than every card
 	a := linkAttention("en", agents, ixs, allTold(ixs))
 	var got []string
@@ -85,7 +92,7 @@ func TestLinkAttentionKeepsTheNewest(t *testing.T) {
 // longer read: listed as the web badge counts it, but not notified, as no terminal dialog waits there. A card raised in
 // between and not decided on yet does not notify either. The Live Activity shows the first as a dialog, as it did.
 func TestLinkAttentionCardsReadApartFromTheirRows(t *testing.T) {
-	answered := []fleetInput{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou,
+	answered := []Input{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou,
 		PendingInteractions: 1}}}
 	if a := linkAttention("en", answered, nil, nil); a.NeedsYou != 1 || a.Items[0].Kind != proto.IxScreen || a.Items[0].Notify {
 		t.Fatalf("a card answered between the reads: %+v", a)
@@ -93,7 +100,7 @@ func TestLinkAttentionCardsReadApartFromTheirRows(t *testing.T) {
 	if st := buildFleet(answered, nil); st.NeedsYou != 1 || st.Items[0].Kind != proto.IxScreen {
 		t.Fatalf("Live Activity %+v", st)
 	}
-	raised := []fleetInput{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou}}}
+	raised := []Input{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou}}}
 	ixs := []proto.Interaction{{ID: "ix-1", MachineID: "mac", SessionID: "s-1", Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: time.Now()}}
 	if a := linkAttention("en", raised, ixs, nil); a.NeedsYou != 1 || a.Items[0].InteractionID != "ix-1" || a.Items[0].Notify {
 		t.Fatalf("a card raised between the reads: %+v", a)
@@ -104,7 +111,7 @@ func TestLinkAttentionCardsReadApartFromTheirRows(t *testing.T) {
 // with none is listed by a card it does not notify for (one being decided on), and it notifies once one is handed.
 func TestLinkAttentionStandsByTheHandedCard(t *testing.T) {
 	at := time.Date(2026, 11, 9, 7, 0, 0, 0, time.UTC)
-	agents := []fleetInput{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou}}}
+	agents := []Input{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou}}}
 	deciding := proto.Interaction{ID: "ix-deciding", MachineID: "mac", SessionID: "s-1", Kind: proto.IxQuestion, CreatedAt: at, Delegating: true}
 	undecided := proto.Interaction{ID: "ix-undecided", MachineID: "mac", SessionID: "s-1", Kind: proto.IxPlan, CreatedAt: at.Add(time.Minute)}
 	handed := proto.Interaction{ID: "ix-handed", MachineID: "mac", SessionID: "s-1", Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: at.Add(2 * time.Minute)}
@@ -132,11 +139,11 @@ func TestLinkAttentionStandsByTheHandedCard(t *testing.T) {
 // of the same time stand by id, items of the same time go by machine and session.
 func TestLinkAttentionSameInAnyOrder(t *testing.T) {
 	at := time.Date(2026, 11, 9, 7, 0, 0, 0, time.UTC)
-	var agents []fleetInput
+	var agents []Input
 	var ixs []proto.Interaction
 	for i := range 23 {
 		sid := fmt.Sprintf("s-%02d", i)
-		agents = append(agents, fleetInput{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: sid, State: proto.StateNeedsYou}})
+		agents = append(agents, Input{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: sid, State: proto.StateNeedsYou}})
 		for j := range 2 { // two cards of the same time each
 			ixs = append(ixs, proto.Interaction{ID: fmt.Sprintf("ix-%s-%d", sid, j), MachineID: "mac", SessionID: sid, Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: at})
 		}
@@ -162,7 +169,7 @@ func TestLinkAttentionSameInAnyOrder(t *testing.T) {
 func TestLinkAttentionCountsByTheRow(t *testing.T) {
 	ixs := []proto.Interaction{{ID: "ix-1", MachineID: "mac", SessionID: "s-1", Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: time.Now()}}
 	for _, state := range []string{proto.StateWorking, proto.StateIdle} {
-		agents := []fleetInput{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: state}}}
+		agents := []Input{{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: "s-1", State: state}}}
 		for _, told := range []map[string]bool{nil, {"ix-1": true}} {
 			if a := linkAttention("en", agents, ixs, told); a.NeedsYou != 0 || len(a.Items) != 0 {
 				t.Errorf("row %s, told %v: %+v", state, told, a)
