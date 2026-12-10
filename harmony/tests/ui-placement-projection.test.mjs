@@ -20,7 +20,8 @@ registerHooks({
 });
 
 const { projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
-const { conversationTopicsPatch, showsConversationTopics } = await import('../entry/src/main/ets/core/ConversationPlacements.ts');
+const { conversationTopicsEditor, conversationTopicsPatch, showsConversationTopics } =
+  await import('../entry/src/main/ets/core/ConversationPlacements.ts');
 const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/ui-placements/upgrades.json', import.meta.url), 'utf8'));
 const tasks = 'core/conversation.tasks';
 const voice = 'module/voice/open';
@@ -185,4 +186,33 @@ test('already accepted Topics only writes visibility and restore clears exactly 
   ]);
   localOverride.entries[0].visibility = 'future';
   assert.equal(conversationTopicsPatch(read, 'compact', 'restore'), undefined, 'preserves an unrecognized leaf');
+});
+
+test('the native editor keeps the effective value while saving or read-only, then uses the reread value', () => {
+  const { input } = cases.find(row => row.name === 'three_layers_resolve_each_sheet_before_applying_the_next');
+  const layout = structuredClone(input.layout);
+  const recommendation = structuredClone(input.after);
+  const id = 'core/conversation.topics';
+  const entry = { id, binding: { hosts: ['harmony'] }, visibility: 'more' };
+  const defaultState = { shown: true, canEdit: false, canRestore: false, status: 'legacy' };
+  assert.deepEqual(conversationTopicsEditor(undefined, 'compact', 'legacy'), defaultState);
+  assert.deepEqual(conversationTopicsEditor({ layout, recommendation }, 'compact', 'ready'), defaultState);
+  recommendation.baseline[0].entries.push(entry);
+  const read = { layout, recommendation };
+  assert.deepEqual(conversationTopicsEditor(read, 'compact', 'ready'), {
+    shown: true, canEdit: true, canRestore: false, status: 'ready',
+  });
+  layout.baseline.push({ scope: 'harmony:compact', region_id: header.id, entries: [entry] });
+  layout.overrides.push({ scope: 'harmony:compact', region_id: header.id, entries: [{ id, visibility: 'hidden' }] });
+  for (const status of ['saving', 'offline', 'unavailable', 'loading']) {
+    assert.deepEqual(conversationTopicsEditor(read, 'compact', status), {
+      shown: false, canEdit: false, canRestore: false, status,
+    });
+  }
+  assert.deepEqual(conversationTopicsEditor(read, 'compact', 'conflict'), {
+    shown: false, canEdit: true, canRestore: true, status: 'conflict',
+  });
+  assert.deepEqual(conversationTopicsEditor(read, 'regular', 'ready'), {
+    shown: true, canEdit: true, canRestore: false, status: 'ready',
+  });
 });
