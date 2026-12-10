@@ -516,3 +516,82 @@ func TestSessionsHistoryBlockedRunDoesNotSkipAnotherSourcesOlderRows(t *testing.
 		t.Fatalf("rows %v; want a0,a1,b0,b1", got)
 	}
 }
+
+// Ended history rows use the same launch-origin evidence as the live list. A compacted session keeps its launch id;
+// a continued runtime segment can appear under another transcript id recorded by the start. Sessions that were
+// never Persona's, including a same-id resume of an external session, stay unowned.
+func TestSessionsHistoryRestoresOriginForEndedContinuedAndExternalSessions(t *testing.T) {
+	n, _ := runtimeNode(t)
+	project := filepath.Join(n.home, ".claude", "projects", "-src-app")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	const ended = "11111111-0000-4000-8000-000000000101"
+	const continued = "11111111-0000-4000-8000-000000000102"
+	const external = "11111111-0000-4000-8000-000000000103"
+	const resumedExternal = "11111111-0000-4000-8000-000000000104"
+	const aliasOwner = "11111111-0000-4000-8000-000000000105"
+	for _, id := range []string{ended, continued, external, resumedExternal} {
+		writeHistoryTranscript(t, project, id, "Synthetic English session evidence", now.Add(-time.Minute))
+	}
+	n.state.put(ended, sessionState{Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), Compaction: &proto.Compaction{State: "done"}})
+	n.state.put(aliasOwner, sessionState{Launcher: "dsh", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), LaunchTranscript: continued})
+	n.state.put(resumedExternal, sessionState{Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), ExternalResume: true})
+
+	ans := historyCall(t, n, map[string]any{
+		"since": now.Add(-2 * time.Hour).Format(time.RFC3339Nano), "source": "claude",
+	})
+	got := map[string]proto.Session{}
+	for _, row := range ans.Rows {
+		got[row.Session.SessionID] = row.Session
+	}
+	want := map[string]bool{ended: true, continued: true, external: false, resumedExternal: false}
+	for id, owned := range want {
+		s, ok := got[id]
+		if !ok {
+			t.Errorf("%s is missing from history", id)
+			continue
+		}
+		if s.Status != proto.StatusOffline {
+			t.Errorf("%s status = %q, want an ended/offline row", id, s.Status)
+		}
+		if s.StartedByPersona != owned {
+			t.Errorf("%s started_by_persona = %v, want %v", id, s.StartedByPersona, owned)
+		}
+	}
+}
+
+// A runtime history row may omit the marker even though the node recorded the start. History assembly applies that
+// record instead of trusting only the runtime's snapshot.
+func TestRuntimeHistoryRestoresPersonaOriginFromNodeState(t *testing.T) {
+	n, _ := runtimeNode(t)
+	now := time.Now().UTC()
+	const owned = "runtime-history-owned"
+	const external = "runtime-history-external"
+	n.state.put(owned, sessionState{Launcher: "dsh", Cwd: "/src/app", StartedAt: now.Add(-time.Hour)})
+	hello := dshHello()
+	hello["caps"].(map[string]any)["history"] = true
+	rt := dialRuntime(t, n, hello)
+	rt.mu.Lock()
+	rt.answer = historyRuntime([]map[string]any{
+		{"session_id": owned, "status": "offline", "cwd": "/src/app", "started_by_persona": false, "updated_at": now.Add(-time.Minute).Format(time.RFC3339Nano)},
+		{"session_id": external, "status": "offline", "cwd": "/src/app", "started_by_persona": false, "updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339Nano)},
+	})
+	rt.mu.Unlock()
+	waitFor(t, "runtime history ready", func() bool { return len(n.runtimes.ready()) == 1 })
+
+	ans := historyCall(t, n, map[string]any{
+		"since": now.Add(-time.Hour).Format(time.RFC3339Nano), "source": "runtime",
+	})
+	got := map[string]bool{}
+	for _, row := range ans.Rows {
+		got[row.Session.SessionID] = row.Session.StartedByPersona
+	}
+	if !got[owned] {
+		t.Errorf("Persona-started runtime row lost its origin: %+v", ans.Rows)
+	}
+	if got[external] {
+		t.Errorf("external runtime row was marked as Persona-started: %+v", ans.Rows)
+	}
+}
