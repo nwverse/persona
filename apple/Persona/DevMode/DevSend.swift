@@ -87,6 +87,14 @@ struct DevSendSheet: View {
             lists = ForwardTargets.lists(model, group: group)
             list()
         }
+        .task {
+            // the scheduled tasks' chats Recent leaves out, read once if the sidebar has not since launch (#28723)
+            guard !AssistantTaskChatsStore.shared.hasRead(on: model.api) else { return }
+            await AssistantTaskChatsStore.shared.refresh(model.api)
+            guard !Task.isCancelled else { return }
+            lists = ForwardTargets.lists(model, group: group)
+            list()
+        }
         .onChange(of: query) { list() }
         .accessibilityIdentifier("dev-send.sheet")
     }

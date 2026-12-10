@@ -110,6 +110,50 @@ final class ForwardOrderUITests: XCTestCase {
         }
     }
 
+    /// Persona's chats: the sidebar's rows from the top down (Directions under their names, then Recent) and Forward To's
+    /// Persona rows, read in launches of their own (so Forward To reads what the sidebar reads by itself), in the same
+    /// order; Forward To goes on past Recent with the rest.
+    @MainActor func testForwardListsPersonasChatsInTheSidebarsOrder() throws {
+        let sidebar = launch(["-app.tab", "assistant"], tab: "assistant")
+        let menu = sidebar.buttons["assistant-sidebar-button"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 30), "no sidebar button")
+        sleep(2)
+        menu.tapCenter()
+        let rows = sidebar.buttons.matching(identifier: "sidebar-conversation")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "the sidebar did not open")
+        sleep(2)
+        shot(sidebar, "sidebar-persona")
+        let labels = rows.allElementsBoundByIndex.map(\.label)
+
+        let app = launch(["-openSession", review])
+        let text = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", answer)).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 30), "「\(answer)」 is not on screen")
+        sleep(2)
+        text.press(forDuration: 0.6)
+        XCTAssertTrue(app.buttons["转发"].waitForExistence(timeout: 5), "no Forward in the bar")
+        app.buttons["转发"].tap()
+        XCTAssertTrue(app.navigationBars["转发到"].waitForExistence(timeout: 5), "Forward To did not open")
+        sleep(3) // the scheduled tasks' chats read, the lists made again once
+        let sheet = app.collectionViews.firstMatch
+        sheet.swipeUp(velocity: .slow)
+        sleep(1)
+        shot(app, "forward-persona")
+        let agents = try agents()
+        // Forward To's Persona rows: each by its title (its first line), top down
+        let forwardRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "forward.session."))
+        let titles = readDown(sheet) {
+            forwardRows.allElementsBoundByIndex
+                .filter { agents[String($0.identifier.dropFirst("forward.session.".count))] == nil }
+                .map { $0.staticTexts.firstMatch.label }
+        }
+        // the sidebar's rows by the Forward To title each holds (the longest)
+        let byLength = titles.sorted { $0.count > $1.count }
+        let shown = labels.compactMap { label in byLength.first { !$0.isEmpty && label.contains($0) } }
+        XCTAssertGreaterThan(shown.count, 3, "too few of the sidebar's chats found in Forward To: sidebar \(labels), Forward To \(titles)")
+        XCTAssertEqual(titles.filter { shown.contains($0) }, shown, "sidebar \(labels), Forward To \(titles)")
+        XCTAssertEqual(shown.count, labels.count, "a chat the sidebar lists is not in Forward To: sidebar \(labels), Forward To \(titles)")
+    }
+
     /// The screens for review (PERSONA_SHOTS): the Persona drawer, the Agents page and Forward To, each read from the top
     /// down a screen at a time, in each of PERSONA_SCHEMES ("light dark") and PERSONA_SIZES ("default xxxl"), grouped by
     /// PERSONA_GROUPING (machine).

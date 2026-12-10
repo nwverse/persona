@@ -103,6 +103,15 @@ struct ForwardSheet: View {
             lists = ForwardTargets.lists(model, group: from.group)
             list()
         }
+        .task {
+            // Recent leaves the scheduled tasks' chats out by what the sidebar read of them; read it once if the
+            // sidebar has not since launch, so the lists agree with it (#28723)
+            guard !AssistantTaskChatsStore.shared.hasRead(on: model.api) else { return }
+            await AssistantTaskChatsStore.shared.refresh(model.api)
+            guard !Task.isCancelled else { return }
+            lists = ForwardTargets.lists(model, group: from.group)
+            list()
+        }
         .onChange(of: query) { list() }
         .onDisappear { work?.cancel() }
         .accessibilityIdentifier("forward.sheet")
