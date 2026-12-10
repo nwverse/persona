@@ -5522,7 +5522,11 @@ Views, components, actions, responses, placements and context all use schema-gen
 (`ExtensionUIModel.swift`: `ExtensionUIPlace.owner` accepts both key forms, `ExtensionUIContext.here(…)` includes time zone, language, platform and `ui_version: 3`, the Shared version widgets and the watch send; every page or card the app draws sends 8, #827, #9158).
 
 - List: each extension's name and status (**On** / **Starting** / **Needs Setup** / **Off** / **Not available on this hub** / **Something Went Wrong**; both `running` and `stopped` are **On**), opening details on tap; footer explains installation via the hub's admin UI (`/admin`) or on the hub machine (`personad extension`).
-- Details: status, version, source, description, small running-state text ("Running" / "Not running; starts when needed"), "Missing: …" and errors; **Enabled** switch; **Settings** form drawn from `form.fields` (text, numbers, toggles, choices, text lists / multiselect,
+- Details: status, version, source, description, small running-state text ("Running" / "Not running; starts when needed"), "Missing: …" and errors; on iOS "Missing: …"
+  opens what is missing when this page can set it (`ExtensionText.setupTarget`, #28972), judged from fields, not from its words: what the
+  extension itself says it lacks (a voice extension's `GET …/info` `setup`, whose codes name a settings field or a secret, `url_and_key`
+  for both: the address field first, which the form scrolls to and focuses, then the Key's sheet), else a required secret not set or a
+  required field without a value, and last a secret its words name by title (the web's rule); **Enabled** switch; **Settings** form drawn from `form.fields` (text, numbers, toggles, choices, text lists / multiselect,
   objects as separate sections), **Save** at top right submits the whole config; hub-rejected fields show the reason below that item and preserve the draft; **Secrets** only shows set / not set per item, opening a separate input form (a saved value is never echoed; while typing, the eye button can show it for a moment; on iOS the field goes back to hidden and empty as soon as it gives up the keyboard),
   with clear available for set values. When the hub does not save a value (#28972) it shows its own words under the typed one in
   that form, which stays open (`ExtensionModel.secretRefusal`): the extension's check refusals, `needs_url` (a key that is

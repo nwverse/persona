@@ -623,9 +623,38 @@ enum ExtensionText {
         return from + " · " + title
     }
 
+    /// What the header's "Still needs" line opens (#8853, #28972), from what the hub says in fields rather than words.
+    /// Nil when nothing is needed or the page can set none of it (a dependency, a configuration an upgrade no longer
+    /// takes, manager.json's): the line stays plain text.
+    /// 1. `setup`: what the extension itself says it lacks, in the order to fill it in (the voice extension's
+    ///    `GET …/info` `setup`). A code is the name of a top-level settings field or of a secret, or several joined by
+    ///    `_and_` (`url_and_key`); the first of them that is empty, or not set, is the target.
+    /// 2. The first secret not set that is required, then the first required top-level field without a value.
+    /// 3. A secret the line names by its title, for a hub that says no more (`setupSecret`, the web's rule).
+    static func setupTarget(_ d: HubExtensionDetail, setup: [String] = []) -> ExtensionSetupTarget? {
+        guard !d.readOnly, let needs = d.plugin.needsSetup, !needs.isEmpty else { return nil }
+        let fields = d.form.filter { $0.type != "object" && !$0.isEntryList && !$0.isObjectList }
+        func unset(_ field: String) -> Bool {
+            switch d.config[field] {
+            case nil, .null?: true
+            case .string(let s)?: s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .array(let a)?: a.isEmpty
+            default: false
+            }
+        }
+        for name in setup.flatMap({ $0.components(separatedBy: "_and_") }) {
+            if fields.contains(where: { $0.name == name }), unset(name) { return .field(name) }
+            if let s = d.secrets.first(where: { !$0.isEntrySecret && $0.name == name }), !s.set { return .secret(s) }
+        }
+        if let s = d.secrets.first(where: { !$0.set && $0.required == true }) { return .secret(s) }
+        if let f = fields.first(where: { $0.required == true && unset($0.name) }) { return .field(f.name) }
+        return setupSecret(needs: needs, secrets: d.secrets).map(ExtensionSetupTarget.secret)
+    }
+
     /// The secret the header's "Still needs" line opens (#8853): the first one not set that is required or that the line
     /// names (the hub writes a missing secret's own title into `needs_setup`). Nil when nothing it names is a secret to set
     /// here (a dependency, a configuration an upgrade no longer takes): the line stays plain text. Web: `setupSecret`.
+    /// `setupTarget` asks it last, after what the hub says in fields.
     static func setupSecret(needs: [String]?, secrets: [ExtensionSecret]) -> ExtensionSecret? {
         guard let needs, !needs.isEmpty else { return nil }
         return secrets.first { s in
@@ -1003,6 +1032,13 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     case failed
 }
 
+/// What the header's "Still needs" line opens (`ExtensionText.setupTarget`): a secret's sheet, or a top-level settings
+/// field by name, which the form scrolls to and gives the keyboard.
+nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
+    case secret(ExtensionSecret)
+    case field(String)
+}
+
 /// Settings › Extensions › one: its switch, its form (a draft saved as a whole), its secrets.
 @Observable final class ExtensionModel {
     struct Deps {
@@ -1038,6 +1074,11 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     private(set) var fieldErrors: [String: String] = [:]
     /// The extension's own word on the settings it refused when they were saved (#5906), under the form; nothing was saved.
     private(set) var formError: String?
+    /// What the extension itself says it still lacks while it needs setup (`loadSetup`), for the "Still needs" line.
+    private(set) var setupCodes: [String] = []
+    /// The settings field (dotted path) the "Still needs" line asked for: the page scrolls to it and its row takes the
+    /// keyboard, then clears it.
+    var askedField: String?
     /// The configuration being edited; saved as a whole (PUT replaces it).
     var draft: [String: JSONValue] = [:] { didSet { keepDraft() } }
     /// UI-only stable keys for each entry list's rows (saved entries use `_id`, unsaved ones a local key); never enters JSON.
@@ -1326,6 +1367,18 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
                 }
             }
         }
+    }
+
+    /// What the extension itself says it still lacks, for the "Still needs" line (`ExtensionText.setupTarget`, #28972):
+    /// a voice extension's `GET …/info` `setup` codes (`url_and_key`, `url`, `key`), read while it needs setup. Empty
+    /// for any other extension, once it needs nothing, and when they cannot be read (the line then goes by the detail).
+    func loadSetup() async {
+        guard let plugin = detail?.plugin, plugin.kind == "voice", plugin.enabled ?? true,
+              !(plugin.needsSetup ?? []).isEmpty, let api else {
+            setupCodes = []
+            return
+        }
+        if case .info(let info) = await api.voiceInfo(id) { setupCodes = info.setup } else { setupCodes = [] }
     }
 
     /// Saves a secret. The value is only sent: never kept here, put in an error or logged.

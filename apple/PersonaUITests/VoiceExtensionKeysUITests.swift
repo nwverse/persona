@@ -7,6 +7,7 @@ import XCTest
 /// MOCK_VOICE_EXTENSION=keys (a hub that takes a key without its address):
 /// `TEST_RUNNER_PERSONA_VOICE_EXTENSION_HUB=http://127.0.0.1:<port>`. `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps the
 /// screenshots, named by `TEST_RUNNER_PERSONA_VOICE_EXTENSION_APPEARANCE` (light / dark: set with `simctl ui … appearance`).
+/// The header's "Still needs" line (#28972) goes where what is missing is set: the address field, then the Key's sheet.
 final class VoiceExtensionKeysUITests: XCTestCase {
     /// Each key, the address it is only sent to, an address to save there, and the hub's words while that is empty.
     private static let keys: [(name: String, address: String, url: String, needsURL: String)] = [
@@ -95,6 +96,79 @@ final class VoiceExtensionKeysUITests: XCTestCase {
         }
         PasswordPrompt.assertNone(app, "the voice extension's keys")
     }
+
+    /// The built-in's "Still needs" line names its address and Key in words and marks no secret required: tapped, it takes
+    /// the keyboard to the address field while both are missing (what the extension's `/info` says it lacks), and once the
+    /// address is saved it opens the Key's sheet.
+    @MainActor func testStillNeedsOpensTheAddressThenTheKey() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let hub = env["PERSONA_VOICE_EXTENSION_HUB"] else {
+            throw XCTSkip("needs mock_hub.py with MOCK_EXTENSIONS=1 MOCK_VOICE_EXTENSION=1|keys (PERSONA_VOICE_EXTENSION_HUB)")
+        }
+        continueAfterFailure = false
+        let look = env["PERSONA_VOICE_EXTENSION_APPEARANCE"] ?? "light"
+        try await send(hub, "PUT", "config", ["config": [String: String]()])
+        for key in Self.keys { try await send(hub, "DELETE", "secrets/\(key.name)") }
+
+        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        let app = XCUIApplication()
+        app.launchArguments = ["-pairURL", pair, "-tab", "settings", "-openPlugin", "voice"]
+        app.launchPinned()
+        func shot(_ name: String) {
+            guard let dir = env["PERSONA_SHOTS"] else { return }
+            try? app.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: dir).appending(path: "voice-still-needs-\(name)-\(look).png"))
+        }
+        XCTAssertTrue(app.switches["plugin-enabled"].waitForExistence(timeout: 30), "no extension page:\n\(app.debugDescription)")
+        let line = app.buttons["plugin-needs-setup"]
+        XCTAssertTrue(line.waitForExistence(timeout: 10), "the Still needs line opens nothing:\n\(app.debugDescription)")
+        XCTAssertTrue(line.label.contains("实时语音服务的地址和 Key"), line.label) // i18n-ignore: hub output
+        shot("address-and-key")
+
+        // Both missing: the address first, its field ready to type in.
+        line.tap()
+        let focused = app.textFields.matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        XCTAssertTrue(focused.waitForExistence(timeout: 10), "no field took the keyboard:\n\(app.debugDescription)")
+        XCTAssertTrue(app.descendants(matching: .any)["plugin-field-url"].firstMatch.isHittable, "the address field is not on screen")
+        shot("address-field")
+        focused.typeText(Self.keys[0].url + "\n")
+        let saveForm = app.buttons["plugin-save"]
+        reveal(saveForm, in: app)
+        saveForm.tap()
+        XCTAssertTrue(waitUntil { (try? self.configValue(hub, "url")) == Self.keys[0].url }, "the address was not saved")
+
+        // The address saved: the Key is what is missing, and the line opens its sheet.
+        reveal(line, in: app)
+        XCTAssertTrue(waitUntil { line.label.contains("实时语音服务的 Key") }, line.label) // i18n-ignore: hub output
+        line.tap()
+        let value = app.secureTextFields["plugin-secret-value"]
+        XCTAssertTrue(value.waitForExistence(timeout: 10), "the line did not open the Key's sheet:\n\(app.debugDescription)")
+        XCTAssertTrue(app.navigationBars["API Key"].exists, "the sheet is not the Key's:\n\(app.debugDescription)")
+        shot("key-sheet")
+        value.tap()
+        value.typeText("sk-voice-still-needs")
+        app.buttons["plugin-secret-save"].tap()
+        XCTAssertTrue(value.waitForNonExistence(timeout: 10), "the Key was not saved:\n\(app.debugDescription)")
+        XCTAssertTrue(waitUntil { !line.exists }, "still needs something:\n\(app.debugDescription)")
+        let secrets = try await secretsSet(hub)
+        XCTAssertEqual(secrets["key"], true)
+        shot("set-up")
+    }
+
+    /// A value of the voice extension's saved settings on the mock, read synchronously for `waitUntil`.
+    private func configValue(_ hub: String, _ field: String) throws -> String? {
+        var req = URLRequest(url: URL(string: hub + "/api/v1/plugins/voice/-/")!)
+        req.setValue("Bearer mock", forHTTPHeaderField: "Authorization")
+        let box = ConfigBox()
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            box.value = data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["config"] as? [String: Any] }?[field] as? String
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + 5)
+        return box.value
+    }
+
+    private final class ConfigBox: @unchecked Sendable { var value: String? }
 
     /// One request to the voice extension's page on the mock; its status.
     @discardableResult

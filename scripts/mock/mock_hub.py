@@ -25325,11 +25325,17 @@ if VOICE_EXTENSION:
                         "secrets": [dict(s) for s in _VOICE_SECRETS], "permissions": [_RUNS]}
 
 
-def _voice_extension_needs(pl):
-    """What the voice extension still needs (setup_url_and_key / setup_url / setup_key) and its status from it."""
+def _voice_extension_setup(pl):
+    """What the voice extension lacks, as its GET /info says it (modules/voice Config.Setup): url_and_key, url, key or ""."""
     url = bool((pl["config"].get("url") or "").strip())
     key = any(s["name"] == "key" and s["set"] for s in pl["secrets"])
-    needs = None if url and key else ["实时语音服务的地址和 Key" if not url and not key else "实时语音服务的地址" if not url else "实时语音服务的 Key"]
+    return "" if url and key else "url_and_key" if not url and not key else "url" if not url else "key"
+
+
+def _voice_extension_needs(pl):
+    """What the voice extension still needs in the hub's words (setup_url_and_key / setup_url / setup_key) and its status."""
+    setup = _voice_extension_setup(pl)
+    needs = [{"url_and_key": "实时语音服务的地址和 Key", "url": "实时语音服务的地址", "key": "实时语音服务的 Key"}[setup]] if setup else None
     if pl["enabled"]:
         pl["status"] = "needs_setup" if needs else "running"
     return needs
@@ -26861,6 +26867,10 @@ def plugins_route(handler, p, body):
         return speech_setup_route(handler, "/api/v1/extensions" + p[len("/api/v1/plugins"):], handler.command,
                                   json.loads(body or b"{}") if body else {})
     if not p.startswith("/api/v1/plugins"): return False
+    if VOICE_EXTENSION and p == "/api/v1/plugins/voice/info":  # the voice extension's own GET /info: what it lacks
+        setup = _voice_extension_setup(PLUGINS["voice"])
+        handler.send_json({"protocol": 2, "features": [], **({"setup": setup} if setup else {})})
+        return True
     if markets_route(handler, p, body): return True
     if p == "/api/v1/plugins":
         handler.send_json({"plugins": [{k: v for k, v in _plugin_needs(pl).items() if k in _PLUGIN_VIEW and v is not None}

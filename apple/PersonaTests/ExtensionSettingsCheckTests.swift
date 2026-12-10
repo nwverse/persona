@@ -58,10 +58,11 @@ struct ExtensionSettingsCheckTests {
 
     /// The realtime voice extension as the hub serves it (extmgr/voice_extension.go): its Key and TTS Key, each
     /// only said to be set or not.
-    private static func voice(set: Set<String> = []) -> String {
+    private static func voice(set: Set<String> = [], config: String = "{}", needs: [String] = [], readOnly: Bool = false) -> String {
         #"{"id":"voice","name":"实时语音","kind":"voice","status":"needs_setup","source":"builtin","enabled":true,"# + // i18n-ignore: hub output
+            #""needs_setup":\#(needs.isEmpty ? "null" : "[\"" + needs.joined(separator: "\",\"") + "\"]"),"read_only":\#(readOnly),"# +
             #""form":{"fields":[{"name":"url","type":"string","title":"服务地址"},{"name":"tts_url","type":"string","title":"TTS 服务地址"}]},"# + // i18n-ignore: hub output
-            #""config":{},"secrets":[{"name":"key","title":"API Key","set":\#(set.contains("key"))},"# +
+            #""config":\#(config),"secrets":[{"name":"key","title":"API Key","set":\#(set.contains("key"))},"# +
             #"{"name":"tts_key","title":"TTS API Key","set":\#(set.contains("tts_key"))}],"permissions":[]}"#
     }
 
@@ -103,6 +104,45 @@ struct ExtensionSettingsCheckTests {
             #expect(page.detail?.secrets.first { $0.name == name }?.set == true)
         }
         #expect(page.detail?.secrets.map(ExtensionText.secretState) == ["已设置", "已设置"])
+    }
+
+    /// The "Still needs" line of the built-in voice extension (#28972): the hub's words name its address and Key, and
+    /// no secret is marked required, so it goes by what the extension says it lacks (`/info` `setup`), never by a
+    /// title: the address field first while both are missing, then the Key's sheet.
+    @Test func theStillNeedsLineGoesByWhatTheExtensionLacks() throws {
+        func target(set: Set<String> = [], config: String = "{}", needs: [String] = ["实时语音服务的地址和 Key"], // i18n-ignore: hub output
+                    readOnly: Bool = false, setup: [String]) throws -> ExtensionSetupTarget? {
+            let d = try JSON.decoder.decode(HubExtensionDetail.self, from: Data(Self.voice(set: set, config: config, needs: needs, readOnly: readOnly).utf8))
+            return ExtensionText.setupTarget(d, setup: setup)
+        }
+        let url = #"{"url":"wss://voice.example.com/v1/live"}"#
+        #expect(try target(setup: ["url_and_key"]) == .field("url"))
+        #expect(try target(setup: ["url"]) == .field("url"))
+        #expect(try target(config: url, setup: ["key"]) == .secret(ExtensionSecret(name: "key", title: "API Key", set: false)))
+        // what the extension said before the address was saved: what is still empty wins
+        #expect(try target(config: url, setup: ["url_and_key"]) == .secret(ExtensionSecret(name: "key", title: "API Key", set: false)))
+        #expect(try target(config: #"{"url":"  "}"#, setup: ["url_and_key"]) == .field("url"))
+        // the hub's words alone name no secret by its title here, and none is required: the line stays text
+        #expect(try target(setup: []) == nil)
+        #expect(try target(setup: ["something_new"]) == nil)
+        // nothing needed, or settings that are manager.json's: no target
+        #expect(try target(needs: [], setup: ["url_and_key"]) == nil)
+        #expect(try target(readOnly: true, setup: ["url_and_key"]) == nil)
+        // a code naming only what is set: nothing to open from it
+        #expect(try target(set: ["key"], config: url, setup: ["key"]) == nil)
+    }
+
+    /// Without the extension's own word, a required secret or a required field without a value is what the line opens.
+    @Test func theStillNeedsLineOpensWhatIsRequired() throws {
+        let detail = #"{"id":"x","name":"X","kind":"connectors","status":"needs_setup","enabled":true,"needs_setup":["…"],"# +
+            #""form":{"fields":[{"name":"region","type":"string","required":true},{"name":"host","type":"string","required":true}]},"# +
+            #""config":{"region":"eu"},"secrets":[{"name":"token","title":"Token","set":%@}],"permissions":[]}"#
+        func target(_ token: String) throws -> ExtensionSetupTarget? {
+            let d = try JSON.decoder.decode(HubExtensionDetail.self, from: Data(detail.replacingOccurrences(of: "%@", with: token).utf8))
+            return ExtensionText.setupTarget(d)
+        }
+        #expect(try target(#"false,"required":true"#) == .secret(ExtensionSecret(name: "token", title: "Token", required: true, set: false)))
+        #expect(try target("true") == .field("host"))
     }
 
     /// Which answers a secret's sheet shows: the extensions' refusals and the hub's own word on the secret; anything
