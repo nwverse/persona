@@ -375,9 +375,9 @@ export function ImageViewer({
       <div inert={Boolean(note)} data-viewer-backdrop className="flex h-14 shrink-0 items-center gap-2 px-3">
         <RoundButton icon="x" label={t("chat-imageviewer.close")} onClick={onClose} />
         <div data-viewer-backdrop className="flex-1" />
-        {cur.label && <span className="min-w-0 truncate text-[13px] font-medium">{cur.label}</span>}
+        {cur.label && <span className="selection-inverted min-w-0 truncate text-[13px] font-medium">{cur.label}</span>}
         {many && (
-          <span className="shrink-0 rounded-full bg-white/15 px-3 py-1 text-[12.5px] font-medium tabular-nums whitespace-nowrap" aria-live="polite">
+          <span className="selection-inverted shrink-0 rounded-full bg-white/15 px-3 py-1 text-[12.5px] font-medium tabular-nums whitespace-nowrap" aria-live="polite">
             {index + 1} / {images.length}
           </span>
         )}

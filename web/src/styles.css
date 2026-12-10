@@ -734,20 +734,24 @@ html, body { overscroll-behavior-y: none; }
 #root { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 @media (display-mode: standalone) { #root { padding-bottom: env(safe-area-inset-bottom); } }
 body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
-/* Selection on inverted (always-dark) surfaces: toasts, tooltips, dark menus/bubbles/banners and the black media
-   viewers. The global fill below is the light --accent-tint in the light scheme, so the near-white text these
-   surfaces carry on it loses contrast (the error-toast report). The pair follows the scheme and accent like the
-   blockquote selection: accent-ink fill with page text. ui/selection-contrast.test.ts guards it per scheme, tone and preset. */
+/* Selection on inverted (always-dark) surfaces: toasts, tips, dark media labels and badges. The global fill below
+   is the light --accent-tint in the light scheme, so the near-white text these surfaces carry on it loses contrast
+   (the error-toast report). The pair follows the scheme and accent like the blockquote selection: accent-ink fill
+   with page text. ui/selection-contrast.test.ts guards it per scheme, tone and preset. */
 :root {
   --selection-inverted-bg: var(--accent-ink);
   --selection-inverted-fg: var(--page);
 }
 ::selection { background: var(--accent-tint); }
-/* `.bg-tooltip-bg` is the canonical always-dark token (every toast and tip); `.selection-inverted` is the opt-in
-   class for another dark surface; `[class*="bg-black"]` covers the media viewers' black family, including /opacity
-   variants. Both the surface's own text and its descendants are matched, as the blockquote rule does. */
-:is(.selection-inverted, .bg-tooltip-bg, [class*="bg-black"])::selection,
-:is(.selection-inverted, .bg-tooltip-bg, [class*="bg-black"]) :where(*)::selection {
+/* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
+   tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
+   badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`
+   on a viewer) wrap light `bg-surface` panels and must keep the global selection, so there is deliberately no
+   substring wildcard over every bg-black class. Both the surface's own text and its descendants are matched. */
+.selection-inverted::selection,
+.selection-inverted :where(*)::selection,
+.bg-tooltip-bg::selection,
+.bg-tooltip-bg :where(*)::selection {
   background-color: var(--selection-inverted-bg);
   color: var(--selection-inverted-fg);
 }

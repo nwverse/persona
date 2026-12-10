@@ -236,7 +236,7 @@ the active tone made translucent with `color-mix`, never a fixed tint: a tinted 
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
 
-Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, the black media viewers) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair, through the grouped rule for `.selection-inverted`, `.bg-tooltip-bg` and `[class*="bg-black"]`. A new dark overlay that carries light text uses one of those families or the `.selection-inverted` class rather than relying on the global fill.
+Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, or a `.selection-inverted` media label/badge) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair. Translucent black scrims such as `bg-black/20`/`bg-black/25`/`bg-black/55` wrap light `bg-surface` panels and are **not** inverted — there is no `[class*="bg-black"]` selector — so a new dark text surface adds `.selection-inverted` on its own text-bearing root; the source guard aggregates classes per JSX tag/`cx()` and flags an unconditional dark background with light text that lacks the class or a `.dark` scope.
 
 ### 2.2 Typography
 
