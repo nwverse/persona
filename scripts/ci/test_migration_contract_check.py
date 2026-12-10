@@ -208,5 +208,140 @@ class ContractDDLUnitTests(unittest.TestCase):
             self.assertTrue(any("was edited" in line for line in violations), violations)
 
 
+
+
+OLD = "20261209000000_old.sql"  # at or below GAP_RULES_AFTER: shipped, exempt from the gap rules
+NEW = "20261215000001_new.sql"  # above it: checked by the gap rules
+
+
+def _rules(*files):
+    """Rules of violations for an ordered list of (name, sql)."""
+    return [v[2] for v in mcc.check_sql_files("manager", list(files))]
+
+
+class GapRuleTests(unittest.TestCase):
+    OLD_TABLE = ("items", "CREATE TABLE items (id text PRIMARY KEY, a text, b text);")
+
+    def _gap(self, sql, setup=OLD_TABLE[1]):
+        return _rules((OLD, setup), (NEW, sql))
+
+    def test_watermark_is_raised_only_and_matches_go(self):
+        self.assertGreaterEqual(mcc.GAP_RULES_AFTER, 20261209163043)
+        import re as _re
+        go = (Path(mcc.ROOT) / "server/internal/db/migration_contract.go").read_text(encoding="utf-8")
+        match = _re.search(r"migrationGapRulesAfter\s*=\s*(\d+)", go)
+        self.assertIsNotNone(match, "migrationGapRulesAfter missing in migration_contract.go")
+        self.assertEqual(int(match.group(1)), mcc.GAP_RULES_AFTER)
+
+    def test_shipped_migrations_are_exempt(self):
+        # An OLD-named file with gap forms passes: it was checked before these rules existed.
+        self.assertEqual([], _rules((OLD, self.OLD_TABLE[1]), (OLD, "CREATE UNIQUE INDEX ON items (a);")))
+
+    def test_unique_index_on_existing_table_blocked(self):
+        self.assertEqual(["create_unique_index"], self._gap("CREATE UNIQUE INDEX items_a ON items (a);"))
+
+    def test_plain_index_allowed(self):
+        self.assertEqual([], self._gap("CREATE INDEX items_a ON items (a);"))
+
+    def test_add_unique_fk_exclude_on_existing_table_blocked(self):
+        self.assertEqual(["add_constraint_unique_fk_exclude"],
+                         self._gap("ALTER TABLE items ADD CONSTRAINT items_a_key UNIQUE (a);"))
+        self.assertEqual(["add_constraint_unique_fk_exclude"],
+                         self._gap("ALTER TABLE items ADD CONSTRAINT items_b_fk FOREIGN KEY (b) REFERENCES other (id);"))
+
+    def test_add_check_on_existing_table_blocked(self):
+        self.assertEqual(["add_check_constraint"],
+                         self._gap("ALTER TABLE items ADD CONSTRAINT items_a_ok CHECK (length(a) > 0);"))
+
+    def test_add_column_with_check_on_existing_table_blocked(self):
+        self.assertEqual(["add_check_constraint"],
+                         self._gap("ALTER TABLE items ADD COLUMN c text CHECK (c IN ('x', 'y'));"))
+
+    def test_trigger_on_existing_table_blocked(self):
+        self.assertEqual(["create_trigger"], self._gap(
+            "CREATE TRIGGER items_touch BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch();"))
+
+    def test_replace_and_drop_function_blocked(self):
+        self.assertEqual(["replace_function"], self._gap(
+            "CREATE OR REPLACE FUNCTION touch() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;"))
+        self.assertEqual(["drop_function_or_trigger"], self._gap("DROP FUNCTION touch();"))
+
+    def test_plain_function_allowed(self):
+        self.assertEqual([], self._gap(
+            "CREATE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;"))
+
+    def test_delete_on_existing_table_blocked(self):
+        self.assertEqual(["data_delete"], self._gap("DELETE FROM items WHERE a = 'x';"))
+
+    def test_update_of_existing_column_blocked(self):
+        self.assertEqual(["data_update"], self._gap("UPDATE items SET b = 'y' WHERE a = 'x';"))
+
+    def test_update_of_column_added_in_same_file_allowed(self):
+        self.assertEqual([], _rules((OLD, self.OLD_TABLE[1]), (NEW, """
+            ALTER TABLE items ADD COLUMN registered_at timestamptz;
+            UPDATE items SET registered_at = now();
+        """)))
+
+    def test_new_table_is_exempt(self):
+        # A table this chain creates (in a gap-checked file) is new to N-1, so its constraints, triggers and rows are fine.
+        self.assertEqual([], _rules((NEW, """
+            CREATE TABLE fresh (id text PRIMARY KEY, a text);
+            CREATE UNIQUE INDEX fresh_a ON fresh (a);
+            ALTER TABLE fresh ADD CONSTRAINT fresh_a_check CHECK (length(a) > 0);
+            CREATE TRIGGER fresh_touch BEFORE UPDATE ON fresh FOR EACH ROW EXECUTE FUNCTION touch();
+            DELETE FROM fresh;
+            UPDATE fresh SET a = 'x';
+        """)))
+
+    def test_gap_rules_inside_do_block_checked(self):
+        self.assertEqual(["data_delete"], self._gap("""
+            DO $$ BEGIN
+                IF to_regclass('items') IS NOT NULL THEN DELETE FROM items; END IF;
+            END $$;
+        """))
+
+
+class FreshnessIsPerFileTests(unittest.TestCase):
+    def test_later_file_altering_a_table_created_earlier_is_checked(self):
+        # The first file is new (the table is fresh there); the second may ship after the first, so it is an ALTER of
+        # an existing table and is checked.
+        self.assertEqual(["add_constraint_unique_fk_exclude"], _rules(
+            (NEW, "CREATE TABLE fresh (id text PRIMARY KEY, a text);"),
+            ("20261215000002_next.sql", "ALTER TABLE fresh ADD CONSTRAINT fresh_a_key UNIQUE (a);"),
+        ))
+
+    def test_same_file_creation_and_alteration_stays_exempt(self):
+        self.assertEqual([], _rules((NEW, """
+            CREATE TABLE fresh (id text PRIMARY KEY, a text);
+            ALTER TABLE fresh ADD CONSTRAINT fresh_a_key UNIQUE (a);
+        """)))
+
+
+class WatermarkRuleTests(unittest.TestCase):
+    def test_lowering_is_refused(self):
+        self.assertIsNotNone(mcc.watermark_problem(100, 200, 99))
+
+    def test_raise_past_base_migrations_is_refused(self):
+        # A raise to a version no migration on the base reaches would exempt unshipped migrations.
+        self.assertIsNotNone(mcc.watermark_problem(100, 150, 151))
+
+    def test_raise_to_shipped_version_is_allowed(self):
+        self.assertIsNone(mcc.watermark_problem(100, 150, 150))
+
+    def test_base_without_watermark_and_unchanged_are_allowed(self):
+        self.assertIsNone(mcc.watermark_problem(None, 0, 150))
+        self.assertIsNone(mcc.watermark_problem(100, 100, 100))
+
+    def test_unshipped_migration_below_watermark_is_refused(self):
+        keys = {"manager/20261208000000_old_looking.sql", "manager/20261215000001_fine.sql", "hub/0551_x.sql"}
+        self.assertEqual(["hub/0551_x.sql", "manager/20261208000000_old_looking.sql"],
+                         mcc.unshipped_below_watermark(keys))
+
+    def test_grandfathered_count_is_pinned(self):
+        self.assertIsNone(mcc.grandfathered_count_problem(mcc.GRANDFATHERED_COUNT))
+        self.assertIsNotNone(mcc.grandfathered_count_problem(mcc.GRANDFATHERED_COUNT + 1))
+
+
 if __name__ == "__main__":
     unittest.main()
+

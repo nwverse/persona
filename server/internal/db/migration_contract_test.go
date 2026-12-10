@@ -146,3 +146,79 @@ func TestCheckMigrationSourcesExpandOnlyContractRules(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckMigrationSourcesGapRules covers the gap rules: they apply to migrations above migrationGapRulesAfter, on
+// tables N-1 already has (a table created by a gap-checked migration is exempt).
+func TestCheckMigrationSourcesGapRules(t *testing.T) {
+	const oldName, newName = "20261209000000_old.sql", "20261215000001_new.sql"
+	const setup = "CREATE TABLE items (id text PRIMARY KEY, a text, b text);"
+	cases := []struct {
+		name string
+		mig  string
+		want []string
+	}{
+		{"unique index on existing table", "CREATE UNIQUE INDEX items_a ON items (a);", []string{"create_unique_index"}},
+		{"plain index allowed", "CREATE INDEX items_a ON items (a);", nil},
+		{"add unique constraint", "ALTER TABLE items ADD CONSTRAINT items_a_key UNIQUE (a);", []string{"add_constraint_unique_fk_exclude"}},
+		{"add foreign key", "ALTER TABLE items ADD CONSTRAINT items_b_fk FOREIGN KEY (b) REFERENCES other (id);", []string{"add_constraint_unique_fk_exclude"}},
+		{"add check", "ALTER TABLE items ADD CONSTRAINT items_a_ok CHECK (length(a) > 0);", []string{"add_check_constraint"}},
+		{"add column with check", "ALTER TABLE items ADD COLUMN c text CHECK (c IN ('x', 'y'));", []string{"add_check_constraint"}},
+		{"trigger on existing table", "CREATE TRIGGER items_touch BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch();", []string{"create_trigger"}},
+		{"replace function", "CREATE OR REPLACE FUNCTION touch() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql;", []string{"replace_function"}},
+		{"drop function", "DROP FUNCTION touch();", []string{"drop_function_or_trigger"}},
+		{"plain function allowed", "CREATE FUNCTION fresh_fn() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;", nil},
+		{"delete on existing table", "DELETE FROM items WHERE a = 'x';", []string{"data_delete"}},
+		{"update of existing column", "UPDATE items SET b = 'y' WHERE a = 'x';", []string{"data_update"}},
+		{"update of column added in the same file", "ALTER TABLE items ADD COLUMN registered_at timestamptz; UPDATE items SET registered_at = now();", nil},
+		{"gap rules inside a DO block", "DO $$ BEGIN IF to_regclass('items') IS NOT NULL THEN DELETE FROM items; END IF; END $$;", []string{"data_delete"}},
+		{"new table is exempt", "", nil}, // checked below on its own
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "new table is exempt" {
+				// The table and everything on it is created by the gap-checked migration itself.
+				violations := CheckMigrationSources("manager", []MigrationSource{{Name: newName, SQL: `
+					CREATE TABLE fresh (id text PRIMARY KEY, a text);
+					CREATE UNIQUE INDEX fresh_a ON fresh (a);
+					ALTER TABLE fresh ADD CONSTRAINT fresh_a_check CHECK (length(a) > 0);
+					CREATE TRIGGER fresh_touch BEFORE UPDATE ON fresh FOR EACH ROW EXECUTE FUNCTION touch();
+					DELETE FROM fresh;
+					UPDATE fresh SET a = 'x';`}})
+				if len(violations) != 0 {
+					t.Fatalf("a new table must be exempt, got %+v", violations)
+				}
+				return
+			}
+			violations := CheckMigrationSources("manager", []MigrationSource{
+				{Name: oldName, SQL: setup},
+				{Name: newName, SQL: tc.mig},
+			})
+			var got []string
+			for _, v := range violations {
+				got = append(got, v.Rule)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("rules = %v, want %v (violations=%+v)", got, tc.want, violations)
+			}
+		})
+	}
+
+	t.Run("a later file altering a table created earlier is checked", func(t *testing.T) {
+		violations := CheckMigrationSources("manager", []MigrationSource{
+			{Name: newName, SQL: "CREATE TABLE fresh (id text PRIMARY KEY, a text);"},
+			{Name: "20261215000002_next.sql", SQL: "ALTER TABLE fresh ADD CONSTRAINT fresh_a_key UNIQUE (a);"},
+		})
+		if len(violations) != 1 || violations[0].Rule != "add_constraint_unique_fk_exclude" {
+			t.Fatalf("freshness must end with the creating file: %+v", violations)
+		}
+	})
+
+	t.Run("shipped migrations are exempt", func(t *testing.T) {
+		violations := CheckMigrationSources("manager", []MigrationSource{
+			{Name: oldName, SQL: setup + " CREATE UNIQUE INDEX items_a ON items (a); DELETE FROM items;"},
+		})
+		if len(violations) != 0 {
+			t.Fatalf("migrations at or below the watermark must not be gap-checked: %+v", violations)
+		}
+	})
+}
