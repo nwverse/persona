@@ -105,7 +105,8 @@ const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.C
 const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
 import { FoldRow } from "./FoldRow";
 import { ChatHeaderActions } from "./ChatHeaderActions";
-import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START, isCompactChatHeader } from "./header";
+import { CONVERSATION_TASKS, resolveChatHeaderPlacement, type ChatHeaderPlacement } from "./conversation-header-placements";
+import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
 import { mediaMatches, NARROW, NO_HOVER, PHONE, SHORT, useFinePointer, useMedia } from "../../lib/viewport";
@@ -3888,13 +3889,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return isAssistantChat ? <AssistantModelPill session={session} /> : <AgentModelPill session={session} />;
   }, [session, isAssistantChat, noRow]);
 
-  // the header's Team button (#5180): on a lead with workers, at every width (a phone has no other way to the panel); its dot
-  // says a worker needs you while the panel is shut
+  // The route already identifies the tasks panel while the session is still loading.
   const showConversationTasks = Boolean((assistant || inPage) && !embedded && !chrome && session?.space !== "health");
   const conversationTasksOpen = panel?.kind === "conversation-tasks" && panel.mid === mid && panel.sid === sid;
-  const conversationTasks = useMemo(() => (showConversationTasks
-    ? { open: conversationTasksOpen, onToggle: () => togglePanel({ kind: "conversation-tasks", mid, sid, manager: skillManager }) }
+  const conversationTasks = useMemo<ChatHeaderPlacement | undefined>(() => (showConversationTasks
+    ? { id: CONVERSATION_TASKS, checked: conversationTasksOpen, onSelect: () => togglePanel({ kind: "conversation-tasks", manager: skillManager, mid, sid }) }
     : undefined), [showConversationTasks, conversationTasksOpen, mid, sid, skillManager]);
+  // the header's Team button (#5180): on a lead with workers, at every width (a phone has no other way to the panel); its dot
+  // says a worker needs you while the panel is shut
   const teamCount = leads ? workerCount(session) : 0;
   const teamNeeds = workers.some((w) => stateOf(w) === "needs_you");
   const toggleTeam = useCallback(() => {
@@ -4244,7 +4246,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         viewDot={view === "term" && (interactions.length > 0 || state === "needs_you")}
         termDot={terminalWaits(session, interactions, outbox)}
         actions={headerActions}
-        tasks={conversationTasks}
+        placement={conversationTasks}
         team={team}
         sides={sideControl}
         panel={chrome}
@@ -5021,7 +5023,7 @@ export const Header = memo(function Header({
   viewDot,
   termDot,
   actions,
-  tasks,
+  placement,
   team,
   sides,
   panel: chrome,
@@ -5073,8 +5075,7 @@ export const Header = memo(function Header({
   termDot?: boolean;
   /** The page's own buttons, at the end of the right side (ChatView `headerActions`). */
   actions?: React.ReactNode;
-  /** The conversation's tasks panel: a button from 640 px, a row of ⋯ on a phone (the title keeps its room there). */
-  tasks?: { open: boolean; onToggle: () => void };
+  placement?: ChatHeaderPlacement;
   /** A lead with workers (#5180): its Team panel's button, whether the panel is open, and whether a worker needs you. */
   team?: { open: boolean; needs: boolean; onToggle: () => void };
   /** A session with side sessions (#7944): how many, whether its Side sessions panel is open, whether one needs you. */
@@ -5106,10 +5107,10 @@ export const Header = memo(function Header({
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(header);
+    observer.observe(header, { box: "border-box" });
     return () => observer.disconnect();
   }, []);
-  const compact = isCompactChatHeader(logicalWidth);
+  const { compact, toolbar, overflow } = resolveChatHeaderPlacement(logicalWidth, placement);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const menu = useMenu();
@@ -5241,8 +5242,6 @@ export const Header = memo(function Header({
   const feishu = externalLink(session);
   const linkedTodo = session?.todo ?? session?.completed_todo;
 
-  // Conversation tasks' button gives way on a phone: ⋯ has it there, also before the session is in
-  const tasksItem: MenuItem[] = tasks && compact ? [{ key: "conversation-tasks", label: t("sidepanel.conversation_tasks"), icon: "todo", checked: tasks.open, onSelect: tasks.onToggle }] : [];
   const menuLayout = agentMenuLayout.useModule(Boolean(session && menu.anchor));
   const own: MenuItem[] = session
     ? [
@@ -5336,7 +5335,7 @@ export const Header = memo(function Header({
           { key: "git", label: "Git", icon: "git" as const, checked: here("git"), onSelect: openGit },
         ] : []),
         ...(showFiles && reviews ? [{ key: "review", label: t("chat-chatview.review_changes"), icon: "pullRequest" as const, checked: here("review"), onSelect: openReview }] : []),
-        ...tasksItem,
+        ...overflow,
         ...sessionReviewItems,
         // a run of a comparison (#8916): back to its runs' page
         ...(compare ? [{ key: "compare", label: compare.label, icon: "branch" as const, onSelect: () => navigate({ name: "compare", id: compare.id }) }] : []),
@@ -5359,7 +5358,7 @@ export const Header = memo(function Header({
         ...(allowed.includes("resume") ? [{ key: "resume", label: t("chat-chatview.copy_resume_command"), icon: "terminal" as const, onSelect: () => copyText(resumeCommand(session)) }] : []),
         ...(menuLayout?.chatArchiveItems(session, features, archived, () => setDialog("delete")) ?? []),
       ]
-    : tasksItem;
+    : overflow;
   const panelItems = chrome?.items ?? [];
   // The menu opens once its archive actions and layout arrive. Persona follows the phone's order and sections.
   const laidOut = isAgentMenu || Boolean(assistant && session);
@@ -5379,7 +5378,7 @@ export const Header = memo(function Header({
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasToolbar = Boolean(
     session || overview || team || sides || showTerminal || openPanelTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow
-      || (tasks && !compact),
+      || toolbar,
   );
   const menuAlign = assistantTitleMenu && !(topCenter && mediaMatches(NARROW)) ? "left" : "right";
   const assistantMachine = useStore((s) => (assistant ? s.assistant?.machine_id : undefined));
@@ -5541,7 +5540,7 @@ export const Header = memo(function Header({
       )}
       {/* New chat at every width, where people look for it beside a chat's title (the sidebar's Persona chats has one too) */}
       {showNewChatButton && <IconButton icon="compose" label={t("chat-chatview.new_chat")} onClick={() => navigate({ name: "persona-new" })} />}
-      {tasks && !compact && <ChatHeaderActions label={t("sidepanel.conversation_tasks")} open={tasks.open} onSelect={tasks.onToggle} />}
+      <ChatHeaderActions action={toolbar} />
       {!chrome && actions}
       {showTakeoverButton && session &&
         <Suspense fallback={null}><TakeoverAction key={`${session.machine_id}:${session.session_id}`} session={session} /></Suspense>}
