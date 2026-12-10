@@ -24,7 +24,8 @@ The phone connects to the hub directly: HTTPS / WSS over the public internet (TL
                      stdio JSON-RPC over `ssh <host> personad node --stdio`
                      (on the hub machine itself, started directly as a child process)
                                                     ▼
-                              personad node (one per machine, lifetime follows the hub's connection)
+                              resident node (one per machine, serves successive manager sessions)
+                               ├─ node-attach.sock ◄── local and SSH relays
                                ├─ herdr socket API (~/.config/herdr/herdr.sock, CLI fallback): create tab, start claude, prompt,
                                │   send-keys, read, agent status; events.subscribe pushes changes
                                ├─ tail ~/.claude/projects/*/<session>.jsonl → structured events
@@ -38,14 +39,47 @@ The hub keeps `listen` (HTTP `:18660` by default); TLS is enabled separately wit
 
 Candidate addresses come from config and the local network interfaces, ordered IPv6, domain names, LAN, public IPv4. After auth they are sent through `/api/v1/endpoints` and the WS `hello`; address change events go only to connections that declare the `endpoints` capability. An address on an interface does not mean the modem or firewall lets traffic in; it still has to be verified from outside. Existing iOS / Watch apps, without code changes, keep using the original LAN / VPN address.
 
-A single binary `personad`, four modes:
+The same `personad` binary provides these modes.
 
 | Mode | Where it runs | What it does |
 | --- | --- | --- |
 | `hub` | An always-on machine, resident under systemd --user | The app's API, event fan-out, push delivery, forwarding to the managers (the built-in manager keeps the interactions and mail and connects to the nodes) |
-| `node --stdio` | Every machine, started by the manager over SSH | Relays local herdr / claude / transcript / hooks |
+| `node --attach` | Each computer with the resident service installed | Owns the local protocol endpoints and serves successive manager sessions |
+| `node --stdio` | Every machine, started by the manager over SSH | Relays to the resident node or serves the manager directly when the resident is absent |
 | `hook <event>` | Called by Claude Code hooks | Hands events to the node; for things a person must decide (questions, plans, permissions) it blocks waiting for the phone's answer |
 | `mcp` | Claude Code MCP (stdio) | Exposes phone data, mail and other tools; a phone tool's call goes node → manager → hub → phone |
+
+## Resident node and manager sessions
+
+The resident process holds the run lock and owns three independent local protocol listeners through
+`ResidentTransport` and `AttachWithTransport`. Each endpoint has one accept loop for the resident's lifetime.
+
+- `node-attach.sock` accepts local and SSH relays. A remote transport can also deliver a manager session to the resident.
+- `node.sock` serves hooks, MCP, CLI requests, plugin HTTP and terminal output. The connection keeps the identity of
+  the listener that accepted it and the handler selected at admission. Windows keeps this endpoint in the
+  DACL-protected socket directory and checks restricted peers before interpreting their requests.
+- `runtime.sock` serves runtime registration and streaming. Windows companions can also use the host's private
+  named pipe. The `RuntimeHost` holds registrations across manager reconnects.
+
+The node startup configuration provides the data directory and the three addresses separately. Runtime configuration,
+packages and runner data live under the data directory. The default disk layout and addresses stay compatible with
+older nodes and clients. Standalone stdio claims its local endpoints under the same write lock and yields through the
+restart barrier when a resident arrives and the work is safe to move.
+
+`Node.Serve` serves one manager session with injected local services. Authorization, pending RPCs and subscriptions
+belong to that session. A successful `rpc.resume` replaces its transport and keeps the session. A fresh manager
+connection replaces the session. During an outage the resident dispatches local requests to standby, which can
+spool notifications. When the manager returns, already accepted standby requests finish writing the spool and
+the session replays it before opening online dispatch. Entries the replay cannot deliver are retained for retry under
+the spool's delivery rules. An admitted MCP operation finishes or is canceled with its original session.
+
+A Unix executable update pauses accept so new connections stay in the kernel backlog. Upgrade checks answer three
+separate questions.
+
+1. The resident transport checks ownership of the public listeners and the binding identities of retained optional slots.
+2. `sessionhost/handover` verifies the worker identities and their applied cursors.
+3. `RuntimeHost` observes `runtime.hello` from the expected runtime instance in the replacement image. A slow companion
+   can continue reconnecting while the resident and the handed-over workers are running.
 
 ## Why it is designed this way
 
@@ -1227,7 +1261,8 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   unknown field, more than 1 MiB and more than one object, and `NewBusMethod`'s decoder would loosen that; `fn`
   answers what it refuses itself. archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
   dispatch: it reads the cases of `BusHub.request`, of each function in package assistant it hands the method name
-  to, and of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
+  to, of the components' functions it hands the name to (the rulebooks' `Request`, the models' `ModelsRequest`), and
+  of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`
   (`server/internal/assistant/inbox_module_test.go`) sends each listed name through `BusHub.request` with a kernel
   that has no module.
@@ -1793,6 +1828,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `fleet_sessions.go` compile unchanged through two one-line forwarders in the wire file. The root's integration tests
   run the live content through a whole `Service` and reach it through `hooks.go`; the builds' and the summary's own
   tests and the oracle, which need no root production code, are the component's.
+- **The knowledge component's second move** (#7891): the knowledge history import's layer (`knowledge_ui.go`: making
+  it, its `kb_history_*` tools and the module's host) and the remote knowledge folders' tools (`knowledge_folders.go`)
+  moved into `assistant/knowledge` with the codemod (`server/scripts/assistant_extract/knowledgeleft.map` has the
+  replay command and the hand edits). The layer is the component's state, so the `Service` loses its `ui` field and
+  the component's `Host` its `UI` method; the import's notice goes through `Host.HistoryNotice`, which the root
+  answers with the push tagged as the import's card (`card_layers.go`), so the `Host` does not widen. The root's
+  integration tests of both files build a whole `Service` and stay in the root; they ask the component's `HistoryTool`
+  whether the layer is there, so `hooks.go` gains nothing. The component's own tests of the moved code run on the fake
+  base.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
@@ -1812,7 +1856,14 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   it. The base's code judges, so a change it cannot read waits for code that can: a key the base's copy does not know
   is skipped with a notice, but a renamed key or moved lists are refused until code that reads both has landed,
   retiring the ratchet (its test and lists gone) is refused, and a fix to an archguard that does not build at the base
-  lands before a change to the root package, not with it. With `CI_BASE_SHA`, which check-fast's diff mode sets, the
+  lands before a change to the root package, not with it. A failure that names nothing the PR adds (no new name, no
+  list change, no count above the merge base's) is left to its own fix only when the base fails that same rule by
+  itself, which the base's ratchet tells by counting the base alone, and the merge is no further over that limit than
+  the base. Otherwise the PR's lists set the limit lower, as a baseline lowered on an older `main` does once `main` has
+  grown since, or an allowance row removed while its name is still in the tree, and the merge is refused: drop that
+  commit, rebase onto the current `main` and lower again as the last commit. A RULE line on a rule both fail that does
+  not say how far over its limit it is cannot be compared, and the merge could not be checked. With `CI_BASE_SHA`,
+  which check-fast's diff mode sets, the
   counts are held to the merge base's too, the message names the new files or fields, or says how many lines a line
   count gained over the merge base's count (whatever room its baseline had left: "above its limit" only when the count
   is), and the baseline may rise only by the allowances that landed (a fold). A line count has no allowance rows. A
