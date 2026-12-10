@@ -83,6 +83,16 @@ describe("readable hub errors", () => {
       .toBe(t("lib-api.not_found", { detail: "HTTP 404" }));
   });
 
+  it.each(["no_transcript", "unknown_session", "session_unreadable"])("gives the hub's words for history reason %s", (reason) => {
+    expect(errorText(new ApiError(404, "Persona can't find this conversation on this computer.", { code: "not_found", reason })))
+      .toBe("Persona can't find this conversation on this computer.");
+  });
+
+  it("keeps the generic line for a not_found reason the hub has no sentence of its own for", () => {
+    const error = new ApiError(404, "The requested resource was not found.", { code: "not_found", reason: "some_other_reason" });
+    expect(errorText(error)).toBe(t("lib-api.not_found", { detail: `HTTP 404: ${error.message}` }));
+  });
+
   it("declares client features including counts_view and tool_views on REST requests unless overridden", async () => {
     expect(CLIENT_FEATURES).toContain("counts_view");
     expect(CLIENT_FEATURES).toContain("tool_views");
