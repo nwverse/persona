@@ -632,6 +632,11 @@ body {
   color: var(--ink);
   text-decoration: underline;
 }
+/* The words a comment is being written for look like the browser selection that picked them (the page's and the
+   quote's, below), because that selection usually still lies on them: a selection that sets no text color shows the
+   highlight's, and the flash's --page words on the pale selection fill could not be read. */
+::highlight(persona-comment-draft) { background-color: var(--accent-tint); color: var(--ink); }
+.prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
 ::highlight(persona-comment-flash) { background-color: var(--accent-ink); color: var(--page); }
 /* The chat's trace (aligned with cindy's defaults, #1963): tool rows and their chevrons, the work group's rail, thought
    text, diff counts and the running status bar's accent. */

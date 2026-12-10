@@ -267,6 +267,56 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
     }
   });
 
+  it("keeps words readable when selected, pending a comment, commented or flashing, alone and under the live selection", () => {
+    // Highlights paint over the words and the selection over them; a layer without a text color shows the one below it
+    // (CSS Pseudo-Elements 4, highlight painting), so the selection on a pending comment shows the comment's text color.
+    const rule = (selector: string) => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const body = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]+)\\}`).exec(css)?.[1];
+      expect(body, selector).toBeTruthy();
+      return { fill: /background(?:-color)?:\s*([^;]+)/.exec(body!)![1].trim(), ink: /(?:^|;)\s*color:\s*var\(--([\w-]+)\)/.exec(body!)?.[1] };
+    };
+    // A quote keeps its own selection colors, and the pending comment follows them there.
+    const quoted = (pseudo: string) => `.prose-j :is(blockquote, blockquote *)${pseudo}`;
+    const contexts = [
+      { name: "reply", words: "ink", own: (pseudo: string) => pseudo },
+      { name: "quote", words: "ink-2", own: (pseudo: string) => (css.includes(`${quoted(pseudo)} {`) ? quoted(pseudo) : pseudo) },
+    ];
+    const states = [
+      { name: "pending", pseudo: "::highlight(persona-comment-draft)", underSelection: true },
+      { name: "commented", pseudo: "::highlight(persona-comment)", underSelection: true },
+      // A jump clears a selection lying on the words it flashes (lib/comment-highlights.ts clearSelectionOver).
+      { name: "flashing", pseudo: "::highlight(persona-comment-flash)", underSelection: false },
+    ];
+    const accents: Record<string, string>[] = [t, ...ACCENT_PRESETS.map((preset) => {
+      const roles = accentTokens(PRESET_COLORS[preset].accent, undefined, { [scheme]: tone })[scheme];
+      const tint = /^color-mix\(in srgb, (#[0-9a-f]{6}) (\d+)%, var\(--surface\)\)$/i.exec(roles["--accent-tint"]);
+      expect(tint, roles["--accent-tint"]).toBeTruthy();
+      return { ...t, accent: roles["--accent"], "accent-ink": roles["--accent-ink"], "accent-tint": mix(t.surface, tint![1], Number(tint![2]) / 100) };
+    })];
+    const paint = (colors: Record<string, string>, below: { fill: string; ink: string }, layer: { fill: string; ink?: string }) => {
+      const share = /^color-mix\(in srgb, var\(--([\w-]+)\) (\d+)%, transparent\)$/.exec(layer.fill);
+      const token = /^var\(--([\w-]+)\)$/.exec(layer.fill);
+      expect(share ?? token, layer.fill).toBeTruthy();
+      return { fill: share ? mix(below.fill, colors[share[1]], Number(share[2]) / 100) : colors[token![1]], ink: layer.ink ? colors[layer.ink] : below.ink };
+    };
+    for (const colors of accents) {
+      for (const context of contexts) {
+        const words = { fill: context.name === "quote" ? mix(t.page, colors.accent, 0.08) : t.page, ink: colors[context.words] };
+        const selection = rule(context.own("::selection"));
+        const painted = [{ state: "selected", ...paint(colors, words, selection) }];
+        for (const state of states) {
+          const lit = paint(colors, words, rule(context.own(state.pseudo)));
+          painted.push({ state: state.name, ...lit });
+          if (state.underSelection) painted.push({ state: `${state.name}, selected`, ...paint(colors, lit, selection) });
+        }
+        for (const { state, fill, ink } of painted) {
+          expect(contrast(ink, fill), `${context.name}: ${state} (accent ${colors.accent})`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+        }
+      }
+    }
+  });
+
   it("keeps linked code readable on the tone's fills at rest and on hover or focus", () => {
     // Code ink and the two fills all use neutral tokens, independent of the selected accent.
     expect(markdownLinksCss).toContain("color: var(--ink);");
