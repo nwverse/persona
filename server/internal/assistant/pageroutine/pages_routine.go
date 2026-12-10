@@ -226,7 +226,7 @@ func (c *Component) Times(ctx context.Context, id string) (lastRun, nextRun, fai
 	return t.LastRun, t.NextRun, failedAt, true
 }
 
-// BusyRun is task id's running conversation when err is runTaskNow's refusal because it runs already
+// BusyRun is task id's running conversation when err is the schedule's RunTaskNow refusing because it runs already
 // (schedule.ErrTaskBusy); false for any other err, or while the task names no conversation of its own.
 func (c *Component) BusyRun(ctx context.Context, id string, err error) (proto.Session, bool) {
 	if !errors.Is(err, schedule.ErrTaskBusy) {

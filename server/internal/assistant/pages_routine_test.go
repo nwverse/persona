@@ -441,10 +441,10 @@ func TestPageWatchDraftDiscardAndOrphanCleanup(t *testing.T) {
 
 	s.pageRoutine().CleanOrphans(ctx)
 	if _, found := findTaskByPage(t, s, orphanPageID); found {
-		t.Fatal("cleanOrphanPageRoutines did not delete orphan routine")
+		t.Fatal("CleanOrphans did not delete orphan routine")
 	}
 	if rt, found := findTaskByPage(t, s, liveID); !found || rt.ID != liveRT {
-		t.Fatalf("cleanOrphanPageRoutines removed live routine: found=%v rt=%+v", found, rt)
+		t.Fatalf("CleanOrphans removed live routine: found=%v rt=%+v", found, rt)
 	}
 }
 
@@ -903,7 +903,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 		t.Fatal("paused skip must not push")
 	}
 
-	// Unpause, check preparePageRoutineRun renders header and taskPrompt omits notify_user line.
+	// Unpause, check PrepareRun renders header and taskPrompt omits notify_user line.
 	if _, _, err := database.PauseAssistantPage(ctx, pageID, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
