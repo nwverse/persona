@@ -208,7 +208,9 @@ fun ChatDestination(
     val services = remember(context) { EntryPointAccessors.fromApplication(context, ChatServices::class.java) }
     val requested = SessionKey(route.machineId, route.sessionId)
     val source = services.chatWiring()
-    val wiring by remember(source, requested) { source.bindingsFor(requested) }.collectAsStateWithLifecycle()
+    val wiring by key(source, requested) {
+        remember { source.bindingsFor(requested) }.collectAsStateWithLifecycle()
+    }
     if (wiring == null) { androidx.compose.material3.CircularProgressIndicator(); return }
     val metadata by services.sessions().sessions.collectAsStateWithLifecycle()
     val routingState = wiring?.connection?.state?.collectAsStateWithLifecycle()?.value
