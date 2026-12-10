@@ -1,4 +1,4 @@
-package assistant
+package routes
 
 import (
 	"errors"
@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func (s *Service) writeTaskLinkError(w http.ResponseWriter, err error) {
+func (c *Component) WriteLinkError(w http.ResponseWriter, err error) {
 	var pgErr *pgconn.PgError
 	var inputErr taskapp.LinkInputError
 	var repositoryErr repository.Problem
@@ -21,14 +21,14 @@ func (s *Service) writeTaskLinkError(w http.ResponseWriter, err error) {
 		apierr.Write(w, http.StatusBadRequest, inputErr)
 	case errors.Is(err, taskapp.ErrLinkManaged):
 		apierr.WriteCode(w, http.StatusConflict, "task_link_managed", err)
-	case errors.Is(err, s.todosUnavailable()), errors.Is(err, taskapp.ErrInboxUnavailable):
-		apierr.Write(w, http.StatusServiceUnavailable, s.todosUnavailable())
+	case errors.Is(err, c.host.TodosUnavailable()), errors.Is(err, taskapp.ErrInboxUnavailable):
+		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 	case errors.Is(err, db.ErrTodoNotFound):
 		writeTaskNotFound(w)
 	case errors.Is(err, pgx.ErrNoRows):
 		apierr.WriteCode(w, http.StatusNotFound, "task_link_not_found", errors.New("task link not found"))
 	case errors.As(err, &repositoryErr):
-		s.writeTaskRepositoriesError(w, err)
+		c.host.WriteRepositoriesError(w, err)
 	case errors.As(err, &pgErr) && pgErr.Code == "23505":
 		apierr.WriteCode(w, http.StatusConflict, "task_link_exists", errors.New("the task already has this link"))
 	case pgErr != nil && pgErr.Code == "23503":

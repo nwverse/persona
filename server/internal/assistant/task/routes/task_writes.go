@@ -1,4 +1,4 @@
-package assistant
+package routes
 
 import (
 	"encoding/json"
@@ -6,42 +6,42 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/task/routes"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// handleTodoAndTask installs both public entries for one command. The handlers
+// HandleTodoAndTask installs both public entries for one command. The handlers
 // share validation, side effects and persistence, with the response at the edge.
-func (s *Service) handleTodoAndTask(todo, task string, fn http.HandlerFunc) {
-	s.handle(todo, fn)
-	s.handleTask(task, fn)
+func (c *Component) HandleTodoAndTask(todo, task string, fn http.HandlerFunc) {
+	c.host.Handle(todo, fn)
+	c.HandleTask(task, fn)
 }
 
-func (s *Service) handleTask(pattern string, fn http.HandlerFunc) {
+func (c *Component) HandleTask(pattern string, fn http.HandlerFunc) {
 	if assistantwire.IsTaskItemRoute(pattern) {
-		fn = s.taskScoped(fn)
+		fn = c.taskScoped(fn)
 	}
-	s.handle(pattern, routes.WithKernel(s.tasksKernelEnabled, fn))
+	c.host.Handle(pattern, WithKernel(c.host.TasksKernelEnabled, fn))
 }
 
-func taskItemRequest(r *http.Request) bool {
+func TaskItemRequest(r *http.Request) bool {
 	return assistantwire.IsTaskItemRoute(r.Pattern)
 }
 
-func (s *Service) taskScoped(next http.HandlerFunc) http.HandlerFunc {
-	return s.todoScopedWith(next, func(w http.ResponseWriter, r *http.Request, id string, kept bool) bool {
+func (c *Component) taskScoped(next http.HandlerFunc) http.HandlerFunc {
+	return c.host.ScopeTodo(next, func(w http.ResponseWriter, r *http.Request, id string, kept bool) bool {
 		if !kept {
 			writeTaskNotFound(w)
 			return false
 		}
-		return s.taskShownToExtension(r.Context(), w, id)
+		return c.host.ExtensionSeesTask(r.Context(), w, id)
 	})
 }
 
-func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
-	if !fullRole(r) {
+func (c *Component) PutTaskQuiet(w http.ResponseWriter, r *http.Request) {
+	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
 	}
@@ -57,11 +57,11 @@ func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, s.todosUnavailable())
+	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 		return
 	}
-	written, err := s.editTaskWritten(ctx, r.PathValue("id"), db.TodoEdit{Quiet: in.Quiet})
+	written, err := c.host.EditTask(ctx, r.PathValue("id"), db.TodoEdit{Quiet: in.Quiet})
 	switch {
 	case errors.Is(err, db.ErrTodoNotFound):
 		writeTaskNotFound(w)
@@ -72,25 +72,25 @@ func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeTaskItemNotFound(w http.ResponseWriter, r *http.Request) {
-	if taskItemRequest(r) {
+func WriteTaskItemNotFound(w http.ResponseWriter, r *http.Request) {
+	if TaskItemRequest(r) {
 		writeTaskNotFound(w)
 		return
 	}
 	apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 }
 
-// ownerTaskID gates the same records as Core detail: full credentials may
+// OwnerTaskID gates the same records as Core detail: full credentials may
 // inspect and change private links and prerequisites on their own Manager.
-func (s *Service) ownerTaskID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	if !fullRole(r) {
+func (c *Component) OwnerTaskID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return "", false
 	}
 	id := r.PathValue("id")
-	found, err := s.taskFound(r.Context(), id)
+	found, err := c.host.TaskFound(r.Context(), id)
 	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, s.todosUnavailable())
+		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 		return "", false
 	}
 	if !found {
@@ -100,7 +100,7 @@ func (s *Service) ownerTaskID(w http.ResponseWriter, r *http.Request) (string, b
 	return id, true
 }
 
-func taskCapabilities() []string {
+func Capabilities() []string {
 	return []string{assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes,
 		assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskInbox, assistantwire.CapabilityTaskSearch}
 }

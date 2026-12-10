@@ -1,4 +1,9 @@
-// Package routes serves the Core Task Kernel's HTTP surface.
+// Package routes serves the Core Task Kernel's HTTP surface: the read routes' registration and replies, and the write
+// routes (Component): it installs a task's write routes behind the kernel's setting and an extension's scope, and
+// answers the quiet write, the owner's check before a task's links and prerequisites, and the link routes' errors. The
+// write routes moved out of the root package as one component (docs/server/architecture.md "The assistant root
+// package"; step 1 of the plan on #19908): they ask the to-do book only through their Host, and the root reaches them
+// only through their exported names.
 //
 //persona:layer application
 package routes

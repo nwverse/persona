@@ -6,45 +6,92 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// The Core Task write routes' side of the root package: what the routes ask of the to-do book in narrow words, and
-// the root's own part of the Core Task's writes and links, which reads and writes the to-do book under its locks: the
-// task as written, the link routes and the inbox commands it installs through assistant/task/taskapp, and the root's
-// side of taskapp's Host.
+// The Core Task write routes' side of the root package (internal/assistant/task/routes): the component and its Host,
+// which answers from the to-do book in narrow words; the root's names for the routes that service.go, bus.go and the
+// to-do and task files of #19908's lane call; and the root's own part of the Core Task's writes and links, which reads
+// and writes the to-do book under its locks: the task as written, the link routes and inbox commands it installs
+// through assistant/task/taskapp, and the root's side of taskapp's Host.
 
-// taskShownToExtension says whether an extension may see task id, and writes its refusal when it may not: 404 as for
-// a task that does not exist, 503 when the store cannot tell, and 503 todo_not_told_yet while it cannot be told yet.
-func (s *Service) taskShownToExtension(ctx context.Context, w http.ResponseWriter, id string) bool {
-	verdict, decided, err := s.extensionTodoVerdict(ctx, id, nil, nil)
+// taskRoutesOf is the Service's Core Task write routes (internal/assistant/task/routes). They hold no state, so each
+// use makes them on the Service, a Service a test builds as a literal too, and the move adds no field; it is no
+// Service method, so the move adds none either.
+func taskRoutesOf(s *Service) *routes.Component { return routes.New(taskRoutesHost{s, s, s}) }
+
+func (s *Service) handleTodoAndTask(todo, task string, fn http.HandlerFunc) {
+	taskRoutesOf(s).HandleTodoAndTask(todo, task, fn)
+}
+
+func (s *Service) handleTask(pattern string, fn http.HandlerFunc) {
+	taskRoutesOf(s).HandleTask(pattern, fn)
+}
+
+func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
+	taskRoutesOf(s).PutTaskQuiet(w, r)
+}
+
+func (s *Service) ownerTaskID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	return taskRoutesOf(s).OwnerTaskID(w, r)
+}
+
+func taskItemRequest(r *http.Request) bool { return routes.TaskItemRequest(r) }
+
+func writeTaskItemNotFound(w http.ResponseWriter, r *http.Request) {
+	routes.WriteTaskItemNotFound(w, r)
+}
+
+func taskCapabilities() []string { return routes.Capabilities() }
+
+// taskRoutesHost is the write routes' Host: the Service it forwards to, held in a field (platform_host.go says why).
+type taskRoutesHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+var _ routes.Host = taskRoutesHost{}
+
+func (h taskRoutesHost) TasksKernelEnabled(ctx context.Context) bool {
+	return h.s.tasksKernelEnabled(ctx)
+}
+
+func (h taskRoutesHost) ScopeTodo(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
+	return h.s.todoScopedWith(fn, allowed)
+}
+
+func (h taskRoutesHost) ExtensionSeesTask(ctx context.Context, w http.ResponseWriter, id string) bool {
+	verdict, decided, err := h.s.extensionTodoVerdict(ctx, id, nil, nil)
 	return !writeTaskSubjectRefusal(w, verdict, decided, err, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
 }
 
-// editTaskWritten applies e to task id and answers the task as written.
-func (s *Service) editTaskWritten(ctx context.Context, id string, e db.TodoEdit) (assistantwire.TaskWritten, error) {
-	t, err := s.editTodo(ctx, id, e)
+func (h taskRoutesHost) EnsureTodosLoaded(ctx context.Context) error {
+	return h.s.ensureTodosLoaded(ctx)
+}
+
+func (h taskRoutesHost) EditTask(ctx context.Context, id string, e db.TodoEdit) (assistantwire.TaskWritten, error) {
+	t, err := h.s.editTodo(ctx, id, e)
 	if err != nil {
 		return assistantwire.TaskWritten{}, err
 	}
-	return s.taskWritten(t), nil
+	return h.s.taskWritten(t), nil
 }
 
-// taskFound says whether task id is in the to-do book, once the book is loaded.
-func (s *Service) taskFound(ctx context.Context, id string) (bool, error) {
-	_, found, err := s.todo(ctx, id)
+func (h taskRoutesHost) TaskFound(ctx context.Context, id string) (bool, error) {
+	_, found, err := h.s.todo(ctx, id)
 	return found, err
 }
 
-// todosUnavailable is the error of a to-do book that could not be loaded (errTodosUnavailable).
-func (s *Service) todosUnavailable() error { return errTodosUnavailable }
+func (h taskRoutesHost) TodosUnavailable() error { return errTodosUnavailable }
 
-// writeTaskRepositoriesError writes a task's repositories error (taskRepositoriesError).
-func (s *Service) writeTaskRepositoriesError(w http.ResponseWriter, err error) {
+func (h taskRoutesHost) WriteRepositoriesError(w http.ResponseWriter, err error) {
 	taskRepositoriesError(w, err)
 }
 
@@ -115,8 +162,9 @@ func (s *Service) TaskInboxChanged(ctx context.Context, forward bool) {
 }
 
 func (s *Service) taskLinkRoutes() {
-	taskapp.NewLinks(s).Register(s.handleTask, s.ownerTaskID, s.writeTaskLinkError)
-	taskapp.RegisterInbox(s.handleTask, fullRole, s)
+	c := taskRoutesOf(s)
+	taskapp.NewLinks(s).Register(c.HandleTask, c.OwnerTaskID, c.WriteLinkError)
+	taskapp.RegisterInbox(c.HandleTask, fullRole, s)
 }
 
 func (s *Service) RepositoryTaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {
