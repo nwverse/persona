@@ -29,6 +29,8 @@ const (
 	// ringLate is how late the clock may still ring (the manager was down at the time); later in the meeting's slot a
 	// push says the time has come instead, and after the slot nothing is sent.
 	ringLate = 10 * time.Minute
+	// ringAttemptTimeout gives an admitted call time to open its conversation and receive the Hub's ring receipt.
+	ringAttemptTimeout = time.Minute
 	// briefMax bounds the review in the call conversation's first message (bytes).
 	briefMax = 16000
 	// briefItemMax bounds one line of a page in it (runes).
@@ -204,11 +206,18 @@ func (s *service) timeHasCome(ctx context.Context, r assistantwire.WeeklyReview,
 // chose notifications only, it is inside the to-dos' or the calls' quiet hours, another call is on, or no iPhone took
 // it.
 func (s *service) ringMeeting(ctx context.Context, r assistantwire.WeeklyReview, rec *meetingRecord) {
-	if settingsOf(s.port.Setting(ctx)).Call != assistantwire.WeeklyReviewCallModeRing {
+	mode := settingsOf(s.port.Setting(ctx)).Call
+	if ctx.Err() != nil {
+		return
+	}
+	if mode != assistantwire.WeeklyReviewCallModeRing {
 		s.timeHasCome(ctx, r, rec, true)
 		return
 	}
-	res, err := s.call(ctx, r)
+	// The Hub can take a ring before replying. Join the admitted call through its receipt on disable.
+	ringCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ringAttemptTimeout)
+	defer cancel()
+	res, err := s.call(ringCtx, r)
 	switch {
 	case res.ID != "":
 		rec.Call, rec.State = res.ID, assistantwire.WeeklyReviewMeetingCallRinging

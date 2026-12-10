@@ -48,6 +48,9 @@ type cancelledRingPort struct {
 func (p cancelledRingPort) CallMeeting(ctx context.Context, call modapi.WeeklyReviewCall) (modapi.WeeklyReviewCallResult, error) {
 	res, err := p.fakePort.CallMeeting(ctx, call)
 	p.cancel()
+	if ctx.Err() != nil {
+		return modapi.WeeklyReviewCallResult{}, ctx.Err()
+	}
 	return res, err
 }
 
