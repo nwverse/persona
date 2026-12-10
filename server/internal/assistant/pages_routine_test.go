@@ -670,6 +670,21 @@ func TestPageRoutineDataGrantAndRefusals(t *testing.T) {
 	}
 }
 
+// The root's adapter hands the component a session's recorded origin, machine and ref in that order: a task's own
+// conversation known only to the origin book is the task's on its machine and on no other.
+func TestOriginTaskRefReadsTheOriginBook(t *testing.T) {
+	s, ctx := newTestService(t, newFakeHub().withMachine()), t.Context()
+	s.originSet(ctx, "server", "o-run", OriginTask, "rt_x", "")
+	s.originSet(ctx, "server", "o-chat", OriginUser, "", "")
+	for _, tc := range []struct{ machine, session, ref string }{
+		{"server", "o-run", "rt_x"}, {"laptop", "o-run", ""}, {"server", "o-chat", ""}, {"server", "o-none", ""},
+	} {
+		if ref, ok := s.originTaskRef(ctx, tc.machine, tc.session); ref != tc.ref || ok != (tc.ref != "") {
+			t.Errorf("originTaskRef(%q, %q) = %q, %v; want %q", tc.machine, tc.session, ref, ok, tc.ref)
+		}
+	}
+}
+
 // page patch items validation (types preserved, unknown keys/duplicate keys/>50/floor violations refused) and
 // watch update rules (display fixed once kept, alert rule change turns Alert.On off).
 func TestPagePatchValidationAndWatchUpdate(t *testing.T) {
@@ -909,7 +924,7 @@ func TestPageRoutineRateLimitAndNoPush(t *testing.T) {
 	}
 	header, skipErr := s.pageRoutine().PrepareRun(ctx, rt)
 	if skipErr != nil {
-		t.Fatalf("preparePageRoutineRun on active page: %v", skipErr)
+		t.Fatalf("PrepareRun on active page: %v", skipErr)
 	}
 	if !strings.Contains(header, pageID) || !strings.Contains(header, "Queue Depth") || !strings.Contains(header, "Queue depth") || !strings.Contains(header, `{"value":`) {
 		t.Fatalf("unexpected run header: %s", header)
