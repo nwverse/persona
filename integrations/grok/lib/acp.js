@@ -67,8 +67,8 @@ export class GrokAcp extends EventEmitter {
     if (!child || !child.pid || child.exitCode !== null || child.signalCode) return Promise.resolve()
     const existing = this.retiring.get(child)
     if (existing) return existing
+    let settled = false
     const donePromise = new Promise((resolve) => {
-      let settled = false
       let timer = null
       const finish = () => {
         if (settled) return
@@ -89,7 +89,7 @@ export class GrokAcp extends EventEmitter {
       timer.unref?.()
       try { if (!child.kill('SIGTERM')) finish() } catch { finish() }
     })
-    this.retiring.set(child, donePromise)
+    if (!settled) this.retiring.set(child, donePromise)
     return donePromise
   }
 

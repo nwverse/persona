@@ -246,3 +246,30 @@ test('stdout, stderr, and readline error events are handled without crashing and
   assert.ok(child2.exitCode !== null || child2.signalCode !== null)
 })
 
+test('synchronous kill() failure or false return does not leak retiring entry or hang stop()', async (t) => {
+  // Case 1: child.kill('SIGTERM') returns false synchronously.
+  const acp1 = new GrokAcp({ bin: process.execPath, args: ['-e', SCRIPT], killGraceMs: 100 })
+  await acp1.ready()
+  const child1 = acp1.child
+  assert.ok(child1?.pid)
+  const realKill1 = child1.kill.bind(child1)
+  t.after(() => { try { realKill1('SIGKILL') } catch {} })
+  child1.kill = () => false
+
+  await acp1.stop()
+  assert.equal(acp1.retiring.size, 0, 'synchronous false kill() must not leave a stale retiring entry')
+
+  // Case 2: child.kill('SIGTERM') throws synchronously.
+  const acp2 = new GrokAcp({ bin: process.execPath, args: ['-e', SCRIPT], killGraceMs: 100 })
+  await acp2.ready()
+  const child2 = acp2.child
+  assert.ok(child2?.pid)
+  const realKill2 = child2.kill.bind(child2)
+  t.after(() => { try { realKill2('SIGKILL') } catch {} })
+  child2.kill = () => { throw new Error('ESRCH') }
+
+  await acp2.stop()
+  assert.equal(acp2.retiring.size, 0, 'synchronous throwing kill() must not leave a stale retiring entry')
+})
+
+
