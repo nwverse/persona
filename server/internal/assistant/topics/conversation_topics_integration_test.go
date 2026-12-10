@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -181,32 +182,32 @@ func TestConversationTopicsPatchReadFailureIsUnavailable(t *testing.T) {
 }
 
 func TestConversationTopicsManualAddAndRefresh(t *testing.T) {
-	s, _, d, _, model := conversationTopicIntegrationFixture(t)
-	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+	s, _, d, _, model := conversationTopicIntegrationFixtureTP2(t)
+	w := conversationTopicHTTPTP2(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
 		`{"expected_version":0,"title":"Owner-added topic","status":"needs_action"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("manual add: %d %s", w.Code, w.Body)
 	}
-	read := platformtest.ReadConversationTopics(t, s)
+	read := platformtest.ReadConversationTopics(t, routesTP2(s))
 	if read.Board.Version != 1 || read.Board.Freshness != "stale" || len(read.Board.Topics) != 1 || !read.Board.Topics[0].UserOverride || model.Calls() != 0 {
 		t.Fatalf("manual add called the model or did not commit: %+v, calls=%d", read.Board, model.Calls())
 	}
-	w = conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/refresh", "")
+	w = conversationTopicHTTPTP2(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/refresh", "")
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("refresh: %d %s", w.Code, w.Body)
 	}
-	resolved, err := s.topics().ResolveTopics(t.Context(), "server", "side-chat")
+	resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitForCondition(t, 10*time.Second, "asynchronous topic refresh", func() bool {
+	waitForConditionTP2(t, 10*time.Second, "asynchronous topic refresh", func() bool {
 		snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.Key)
 		return err == nil && snapshot != nil && snapshot.Board.Version == 2 && snapshot.Board.Freshness == "fresh" && model.Calls() == 1
 	})
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/refresh", nil)
-	r.Header.Set(RoleHeader, roleScoped)
+	r.Header.Set(assistantwire.RoleHeader, roleScopedTP2)
 	w = httptest.NewRecorder()
-	s.ServeHTTP(w, r)
+	routesTP2(s).ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("read-only refresh = %d, want 403", w.Code)
 	}

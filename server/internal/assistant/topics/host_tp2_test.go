@@ -104,6 +104,10 @@ func (h *tp2Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.ServeHTTP(w, r)
 }
 
+// roleScopedTP2 is the root's roleScoped (machine_resources_routes.go): the role header of a scoped device, which may
+// not do everything a full device may (requestrole.Full).
+const roleScopedTP2 = "scoped"
+
 // routesTP2 is the handler of s's routes: its host's ServeHTTP.
 func routesTP2(s *Component) http.Handler { return s.host.(http.Handler) }
 
