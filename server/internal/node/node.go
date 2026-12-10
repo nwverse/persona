@@ -3810,12 +3810,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.gitWrite(ctx, method, params) // the Git panel's writes and pull request (gitwrite.go, gitpr.go)
 	case "skills.import":
 		return n.importSkill(ctx, params)
-	case assistantwire.DeviceCLICapabilities:
-		var in assistantwire.CLICapabilitiesRequest
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		return n.cliCapabilities(in), nil
 	case "skills.list": // the skills the assistant gets on this machine (docs/operations/hub-update.md "Skills move out of the binary")
 		var catalog struct {
 			skillCatalogRequest
