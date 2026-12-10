@@ -28,7 +28,7 @@
   "reply-highlight_question": "How much is left?",
   "reply-highlight_time": "Worked for 1 min",
   "reply-highlight_bold": "Check 505 GiB in",
-  "reply-highlight_link": "View details",
+  "reply-highlight_link": "View inventory details",
   "extension_over": "The extension theme \"{name}\" lays its colors over the theme color; set the extension theme to Default to see it.",
   "text_size": "Text size",
   "tray_height": "Task panel height limit",
