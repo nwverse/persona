@@ -1282,7 +1282,7 @@ test('permission cards forward always_label, honor always responses, and never s
 
 test('interrupt refuses with turn_over_background when only background work remains, and still cancels an active turn', async (t) => {
   let agyDir = ''
-  const { n, record, start, refresh } = await agyRuntime(t, { beforeStart: (dir) => { agyDir = dir } })
+  const { n, record, start, status, refresh } = await agyRuntime(t, { beforeStart: (dir) => { agyDir = dir } })
   const pid = await start('reply')
   await n.peer.call('session.watch', { session_id: pid })
   await until('initial reply finished', () => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)?.last_text === 'Finished.', SLOW)
@@ -1315,7 +1315,9 @@ test('interrupt refuses with turn_over_background when only background work rema
   // A native foreground turn (outside Persona's activeTurns/queuedTurns/autonomousTurns) with
   // background work still running is cancelled rather than refused as turn_over_background.
   nativeSummary(agyDir, 'CASCADE_RUN_STATUS_RUNNING', 2)
-  assert.equal(await refresh(pid), 'working')
+  await n.peer.call('session.rename', { session_id: pid, title: 'Renamed' })
+  // A push can still come from a list that started before the summary write; wait for the working row itself.
+  await until('native summary reports a working foreground turn', () => status(pid) === 'working', SLOW)
   await n.peer.call('session.interrupt', { session_id: pid })
   assert.ok(received(record).filter((m) => m.method === 'session/cancel').length >= 2)
 })
