@@ -4,7 +4,9 @@
 package tooltelemetry
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -21,6 +23,8 @@ const (
 // Database is the Manager's Postgres store.
 type Database interface {
 	Transaction(context.Context, func(pgx.Tx) error) error
+	Setting(context.Context, string, any) (bool, error)
+	UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
 }
 
 // DatabaseOf narrows the Manager's store to the capability component's database port.
@@ -41,11 +45,11 @@ type Component struct {
 }
 
 func New(managerID string, database func() Database, logf func(string, ...any)) *Component {
-	return &Component{managerID: managerID, database: database, logf: logf}
+	return &Component{managerID: cmp.Or(managerID, assistantwire.AssistantID), database: database, logf: logf}
 }
 
 type bucketKey struct {
-	day   string
+	day   time.Time
 	kind  assistantwire.CapabilityKind
 	name  string
 	scene string
@@ -58,7 +62,7 @@ func (c *Component) Record(kind assistantwire.CapabilityKind, name string, scene
 		return
 	}
 	at = at.UTC()
-	key := bucketKey{day: at.Format(time.DateOnly), kind: kind, name: name, scene: scene.Name()}
+	key := bucketKey{day: at.Truncate(24 * time.Hour), kind: kind, name: name, scene: scene.Name()}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

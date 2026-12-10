@@ -79,6 +79,7 @@ func TestDailyUsageUpsertAndFinalFlush(t *testing.T) {
 }
 
 type stalledDatabase struct {
+	Database
 	entered chan struct{}
 	release chan struct{}
 }
@@ -94,7 +95,7 @@ func (s stalledDatabase) Transaction(ctx context.Context, _ func(pgx.Tx) error) 
 }
 
 func TestRecordContinuesDuringFailedFlush(t *testing.T) {
-	store := stalledDatabase{make(chan struct{}), make(chan struct{})}
+	store := stalledDatabase{entered: make(chan struct{}), release: make(chan struct{})}
 	logged := make(chan struct{}, 1)
 	recorder := New("owner", func() Database { return store }, func(string, ...any) { logged <- struct{}{} })
 	record := func() {

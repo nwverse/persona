@@ -41,6 +41,11 @@ const runtimeCLITool = "phone_runtime_cli"
 // are ok and give their tools to agents too (mail); for the assistant also its own, then Cua's, ego's and those of
 // the connectors only it gets (Feishu, GitHub…).
 func (s *Service) mcpTools(ctx context.Context, assistant bool) []proto.Tool {
+	tools, _, _ := s.mcpCatalog(ctx, assistant)
+	return tools
+}
+
+func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool, []proto.Tool, []proto.Tool) {
 	ctx = i18n.With(ctx, s.lang(ctx))
 	var agents, assistantOnly []proto.Tool
 	if s.ext != nil {
@@ -63,7 +68,14 @@ func (s *Service) mcpTools(ctx context.Context, assistant bool) []proto.Tool {
 		}
 	}
 	tools = append(tools, s.fileTransferTools(ctx)...) // file_transfer, unless agents.file_transfer is off (file_transfer.go)
-	return localizedMCPTools(tools, s.toolLanguage(ctx))
+	return localizedMCPTools(tools, s.toolLanguage(ctx)), agents, assistantOnly
+}
+
+func (s *Service) capabilityCatalog(ctx context.Context) tooltelemetry.Catalog {
+	tools, agents, assistantOnly := s.mcpCatalog(ctx, true)
+	space := exttools.FilterMainSpace(slices.Clone(tools), s.ext, "space")
+	visibility, _ := s.toolVisibilityPolicies(ctx)
+	return tooltelemetry.NewCatalog(tools, space, visibility, s.ToolFoldingOn(ctx), s.loadAllTools(ctx), s.ToolFoldingSensitiveMode(ctx), agents, assistantOnly)
 }
 
 // phoneToolTries is how many times a tool list asks the hub for the phone's tools, phoneToolRetry apart, before it takes the ones the hub last listed (#6422); tests shorten the wait.
@@ -77,6 +89,12 @@ type keptPhoneTools struct {
 	mu    sync.Mutex
 	tools []proto.Tool
 	ok    bool
+}
+
+func (k *keptPhoneTools) recognizes(name string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.ContainsFunc(k.tools, func(tool proto.Tool) bool { return tool.Name == name })
 }
 
 // phoneTools are the phone's tools for a tool list, as the hub lists them now. Tool refresh is driven by task links,
@@ -388,6 +406,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest, callerGuest)
 	extTool, extResult, extRefused := exttools.BeforeCall(s.ext, assistant, name, callerSpace)
 	if extRefused {
+		tooltelemetry.RecognizeTool(ctx, name)
 		return extResult // NotOfferedResult is already an error result with the exact sentence
 	}
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
@@ -477,6 +496,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	case name == runtimeCLITool:
 		return proto.TextResult("unknown tool "+name, true)
 	case strings.HasPrefix(name, "phone_"):
+		if s.phoneKept.recognizes(name) {
+			tooltelemetry.RecognizeTool(ctx, name)
+		}
 		var phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace string
 		var phoneNotifyDecision notifyGateDecision
 		if name == "phone_notify" {

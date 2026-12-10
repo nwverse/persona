@@ -57,7 +57,7 @@ func (c *Component) flush(closing bool) {
 	}
 	rows := make([]dailyRow, 0, len(pending))
 	for key, row := range pending {
-		row.Day, row.Kind, row.Name, row.Scene = key.day, key.kind, key.name, key.scene
+		row.Day, row.Kind, row.Name, row.Scene = key.day.Format(time.DateOnly), key.kind, key.name, key.scene
 		rows = append(rows, row)
 	}
 	ctx, cancel := context.WithTimeout(db.Background(context.Background()), flushTimeout)
