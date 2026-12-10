@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,12 +42,6 @@ func (s *Service) historyTool(ctx context.Context, name string, args json.RawMes
 		return "", errors.New("unknown tool " + name)
 	}
 	return s.ui.Tool(ctx, name, args)
-}
-
-// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the
-// core's, with or without the module.
-func (s *Service) kbDaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return kbsent.Day(ctx, s.store(), dayStart, e, p)
 }
 
 // knowledgeUIHost is the Service as the module reaches it (knowledgeuihost.Host).

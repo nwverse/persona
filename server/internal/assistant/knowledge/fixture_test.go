@@ -422,8 +422,8 @@ func newComponent(t *testing.T, h interface {
 
 func (f *fakeHub) fake() *fakeHub { return f }
 
-// rootDayHub is a hub whose DaySent is what the root's is (knowledge_ui.go's Service.kbDaySent): kbsent.Day over the
-// assistant's store, with the day starting as the root's dayStart has it (feedwindow.DayStart).
+// rootDayHub is a hub whose DaySent is what the root's is (knowledge_wire.go's knowledgeHost.DaySent): kbsent.Day
+// over the assistant's store, with the day starting as the root's dayStart has it (feedwindow.DayStart).
 func rootDayHub() *fakeHub {
 	f := newFakeHub()
 	f.sentMarks = true

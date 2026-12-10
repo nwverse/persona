@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -90,8 +91,10 @@ func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledg
 
 func (h knowledgeHost) AttendResume(e *kb.Engine) { h.s.attendResume(e) }
 
+// DaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the core's,
+// with or without the knowledge history import's module.
 func (h knowledgeHost) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return h.s.kbDaySent(ctx, e, p)
+	return kbsent.Day(ctx, h.s.store(), dayStart, e, p)
 }
 
 func (h knowledgeHost) EveningClock() (int, int)        { return h.s.eveningClock() }

@@ -150,7 +150,7 @@ func readHistoryStatus(t *testing.T, data string) map[string]historyStatusLine {
 // historyIndexedNow: the knowledge base the module reaches through its host is open on data and has the search
 // index (what the import of data waits for).
 func historyIndexedNow(s *Service, data string) bool {
-	e := knowledgeUIHost{s}.Current()
+	e := s.knowledge.Current()
 	return e != nil && e.Store.Dir == data && e.Store.SearchIndexReady()
 }
 
