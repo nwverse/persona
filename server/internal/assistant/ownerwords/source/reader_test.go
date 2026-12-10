@@ -260,11 +260,11 @@ func TestOwnerScanReadsBackToTheWindow(t *testing.T) {
 		t.Fatalf("calls %+v", sc.evidence.calls)
 	}
 	// A computer none of whose sessions answered is unread once, as a whole.
-	if got := ownerGapList(sc.unread, ""); strings.Join(got, "|") != "Laptop: offline|Studio: every read failed" {
+	if got := gapList(sc.unread, ""); strings.Join(got, "|") != "Laptop: offline|Studio: every read failed" {
 		t.Fatalf("unread %q", got)
 	}
 	if len(sc.incomplete) != 0 {
-		t.Fatalf("incomplete %q", ownerGapList(sc.incomplete, ""))
+		t.Fatalf("incomplete %q", gapList(sc.incomplete, ""))
 	}
 	// mbp: pages (5,6], (3,4], (1,2]; the last reaches before the lookback and ends the read. studio: one failed read.
 	if n := pages.calls.Load(); n != 4 {

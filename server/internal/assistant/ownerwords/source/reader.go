@@ -53,9 +53,16 @@ const (
 	// ownerPageBytes is the most of the rows' JSON one answer carries, whatever limit asks: the MCP boundary passes
 	// 48 KB of a result and keeps only the head and the tail of a longer one (mcpserver/result_guard.go), which would
 	// drop rows from the middle of a page while next_cursor still pointed past them.
-	ownerPageBytes   = 32 << 10
+	ownerPageBytes = 32 << 10
+	// ownerAnswerBytes is the most one whole answer comes to, unread, incomplete and next_cursor included: under the
+	// MCP boundary's 48 KB with room to spare. The rows get what the rest leaves, ownerPageBytes at most.
+	ownerAnswerBytes = 44 << 10
+	// ownerGapBytes is the most unread and incomplete together come to: each of their entries may be a long title in
+	// three- or four-byte characters, and twenty of each would otherwise crowd the rows past the boundary.
+	ownerGapBytes    = 8 << 10
 	ownerListMax     = 20          // entries of unread and of incomplete one answer lists; a last one counts the rest
 	ownerEntryMax    = 240         // runes of one such entry
+	ownerEntryBytes  = 480         // and its bytes
 	ownerRecordSlack = time.Minute // a record is kept when the hub took the send, just before its line was written
 )
 
@@ -262,8 +269,8 @@ func (r *Reader) Answer(ctx context.Context, raw json.RawMessage) (string, error
 		return "", err
 	}
 	rows := ownerRowsOf(scan, r.records(ctx, from), prefix, loc)
-	res := ownerResult{Since: from.In(loc).Format(time.RFC3339), Until: until.In(loc).Format(time.RFC3339),
-		Counts: map[string]int{}, Unread: ownerGapList(scan.unread, machineID), Incomplete: ownerGapList(scan.incomplete, machineID)}
+	res := ownerResult{Since: from.In(loc).Format(time.RFC3339), Until: until.In(loc).Format(time.RFC3339), Counts: map[string]int{}}
+	res.Unread, res.Incomplete = ownerGapLists(scan, machineID)
 	var kept []ownerRow
 	for _, r := range rows {
 		if machineID != "" && r.key.machine != machineID {
@@ -275,7 +282,8 @@ func (r *Reader) Answer(ctx context.Context, raw json.RawMessage) (string, error
 		}
 	}
 	res.Total = len(kept)
-	res.Messages, res.NextCursor = ownerPageOf(kept, cursor.start(kept), limit)
+	head, _ := json.Marshal(res) // all but the rows and the cursor; ownerPageOf counts those
+	res.Messages, res.NextCursor = ownerPageOf(kept, cursor.start(kept), limit, min(ownerPageBytes, ownerAnswerBytes-len(head)))
 	out, err := json.Marshal(res)
 	return string(out), err
 }
@@ -590,25 +598,54 @@ func sortGaps(gaps []ownerGap) {
 	sort.Slice(gaps, func(i, j int) bool { return gaps[i].text < gaps[j].text })
 }
 
+// ownerGapLists are a result's unread and incomplete for machine (every computer's for ""), both together within
+// ownerGapBytes of JSON: each has half of it, and what the other leaves of its half.
+func ownerGapLists(sc *ownerScan, machine string) (unread, incomplete []string) {
+	half := ownerGapBytes / 2
+	room := half
+	ownerGapList(sc.incomplete, machine, &room)
+	took := half - room // what incomplete takes of its half
+	room = ownerGapBytes - took
+	unread = ownerGapList(sc.unread, machine, &room)
+	room += took // incomplete's own, and what unread left
+	return unread, ownerGapList(sc.incomplete, machine, &room)
+}
+
 // ownerGapList is what a result lists of gaps: those of machine (every computer's for ""), each at most
-// ownerEntryMax runes, at most ownerListMax of them and then a count of the rest.
-func ownerGapList(gaps []ownerGap, machine string) []string {
+// ownerEntryMax runes and ownerEntryBytes bytes, at most ownerListMax of them while their JSON fits in room (which
+// it takes from), and then a count of the rest.
+func ownerGapList(gaps []ownerGap, machine string, room *int) []string {
 	var out []string
 	more := 0
 	for _, g := range gaps {
 		if machine != "" && g.machine != machine {
 			continue
 		}
-		if len(out) == ownerListMax {
-			more++
-			continue
+		if more == 0 && len(out) < ownerListMax {
+			entry := textfmt.ClipBytes(textfmt.Clip(g.text, ownerEntryMax), ownerEntryBytes)
+			if n := ownerJSONLen(entry) + 1; n+ownerMoreBytes <= *room {
+				*room -= n
+				out = append(out, entry)
+				continue
+			}
 		}
-		out = append(out, textfmt.Clip(g.text, ownerEntryMax))
+		more++ // once one does not fit, the rest are counted, so what is listed stays a prefix of the order
 	}
 	if more > 0 {
-		out = append(out, "… and "+strconv.Itoa(more)+" more")
+		last := "… and " + strconv.Itoa(more) + " more"
+		*room -= ownerJSONLen(last) + 1
+		out = append(out, last)
 	}
 	return out
+}
+
+// ownerMoreBytes is what an "… and N more" entry takes at most, kept free for it while entries are listed.
+const ownerMoreBytes = 32
+
+// ownerJSONLen is how many bytes s takes as a JSON string.
+func ownerJSONLen(s string) int {
+	b, _ := json.Marshal(s)
+	return len(b)
 }
 
 // ownerCursor is where a page starts: after the row a position names (next_cursor: the last row the page before
@@ -668,14 +705,15 @@ func (c ownerCursor) start(rows []ownerRow) int {
 	return sort.Search(len(rows), func(i int) bool { return c.after.before(rows[i].key) })
 }
 
-// ownerPageOf is the page of rows from start: at most limit rows and ownerPageBytes of them (at least one row), and
-// the cursor of the next page while rows remain.
-func ownerPageOf(rows []ownerRow, start, limit int) ([]ownerRow, string) {
+// ownerPageOf is the page of rows from start: at most limit rows, whose JSON and the next page's cursor after them
+// come to at most budget bytes (at least one row), and the cursor of the next page while rows remain.
+func ownerPageOf(rows []ownerRow, start, limit, budget int) ([]ownerRow, string) {
 	page := []ownerRow{}
 	size, i := 0, start
 	for ; i < len(rows) && len(page) < limit; i++ {
 		b, _ := json.Marshal(rows[i])
-		if len(page) > 0 && size+len(b)+1 > ownerPageBytes {
+		cursor := len(`,"next_cursor":""`) + len(ownerCursorOf(rows[i].key))
+		if len(page) > 0 && size+len(b)+1+cursor > budget {
 			break
 		}
 		size += len(b) + 1

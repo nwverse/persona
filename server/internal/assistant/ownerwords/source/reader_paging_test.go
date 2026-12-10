@@ -134,29 +134,29 @@ func TestOwnerScanBudgetIsPerComputer(t *testing.T) {
 	if !got["Quiet line one."] || !got["Quiet line two."] {
 		t.Fatalf("the quiet computer's lines were not read: %v", got)
 	}
-	if u := ownerGapList(sc.unread, ""); len(u) != 0 {
+	if u := gapList(sc.unread, ""); len(u) != 0 {
 		t.Fatalf("unread %q", u)
 	}
-	if inc := ownerGapList(sc.incomplete, ""); len(inc) != 1 || !strings.HasPrefix(inc[0], "Busy / long (long): not read back") {
+	if inc := gapList(sc.incomplete, ""); len(inc) != 1 || !strings.HasPrefix(inc[0], "Busy / long (long): not read back") {
 		t.Fatalf("incomplete %q", inc)
 	}
 
 	// One page for a computer of two one-page sessions: one is read, the other never reached.
 	sc = ownerScanTargets(context.Background(), []ownerTarget{target("pair", "one"), target("pair", "two")}, from, until, pages.read, nil, 1)
-	if u := ownerGapList(sc.unread, ""); len(u) != 1 || !strings.Contains(u[0], "not read (the read's time or page budget ran out first)") ||
+	if u := gapList(sc.unread, ""); len(u) != 1 || !strings.Contains(u[0], "not read (the read's time or page budget ran out first)") ||
 		len(sc.lines) != 1 {
 		t.Fatalf("unread %q, %d lines", u, len(sc.lines))
 	}
 	// No page at all: the computer is unread as a whole, its sessions not listed one by one.
 	sc = ownerScanTargets(context.Background(), []ownerTarget{target("nothing", "x"), target("nothing", "xx")}, from, until, pages.read, nil, 0)
-	if u := ownerGapList(sc.unread, ""); strings.Join(u, "|") != "Nothing: not read (the read's time or page budget ran out first)" {
+	if u := gapList(sc.unread, ""); strings.Join(u, "|") != "Nothing: not read (the read's time or page budget ran out first)" {
 		t.Fatalf("unread %q", u)
 	}
 	// A read whose time ran out before a computer answered: unread, not an empty computer.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	sc = ownerScanTargets(ctx, []ownerTarget{target("quiet", "a")}, from, until, pages.read, nil, ownerPageBudget)
-	if u := ownerGapList(sc.unread, ""); len(u) != 1 || !strings.HasPrefix(u[0], "Quiet: not read") {
+	if u := gapList(sc.unread, ""); len(u) != 1 || !strings.HasPrefix(u[0], "Quiet: not read") {
 		t.Fatalf("unread after the deadline %q", u)
 	}
 }
@@ -239,20 +239,120 @@ func TestOwnerMessagesPagesFitAndTheCursorReachesTheEnd(t *testing.T) {
 	}
 }
 
+// gapList is ownerGapList with the whole of ownerGapBytes to fill.
+func gapList(gaps []ownerGap, machine string) []string {
+	room := ownerGapBytes
+	return ownerGapList(gaps, machine, &room)
+}
+
 // unread and incomplete list at most ownerListMax entries of the computer asked about, each clipped, then a count
-// of the rest.
+// of the rest; long entries in four-byte characters stop the list at ownerGapBytes, and unread and incomplete share
+// that room.
 func TestOwnerGapListIsBounded(t *testing.T) {
 	var gaps []ownerGap
 	for i := range 30 {
 		gaps = append(gaps, ownerGap{machine: "mac", text: fmt.Sprintf("Mac / s%02d: %s", i, strings.Repeat("x", 400))})
 	}
 	gaps = append(gaps, ownerGap{machine: "studio", text: "Studio: offline"})
-	all := ownerGapList(gaps, "")
+	all := gapList(gaps, "")
 	if len(all) != ownerListMax+1 || all[ownerListMax] != "… and 11 more" || len([]rune(all[0])) > ownerEntryMax+1 {
 		t.Fatalf("%d entries, last %q, first %d runes", len(all), all[len(all)-1], len([]rune(all[0])))
 	}
-	if studio := ownerGapList(gaps, "studio"); len(studio) != 1 || studio[0] != "Studio: offline" {
+	if studio := gapList(gaps, "studio"); len(studio) != 1 || studio[0] != "Studio: offline" {
 		t.Fatalf("studio %q", studio)
+	}
+
+	var wide []ownerGap
+	for i := range 30 {
+		wide = append(wide, ownerGap{machine: "mac", text: fmt.Sprintf("Mac / s%02d: %s", i, strings.Repeat("🛰", 400))})
+	}
+	sc := &ownerScan{unread: wide, incomplete: wide}
+	unread, incomplete := ownerGapLists(sc, "")
+	for _, list := range [][]string{unread, incomplete} {
+		more := 0
+		if _, err := fmt.Sscanf(list[len(list)-1], "… and %d more", &more); err != nil {
+			t.Fatalf("the last entry %q does not count the rest", list[len(list)-1])
+		}
+		if len(list)-1+more != len(wide) {
+			t.Fatalf("%d listed and %d counted of %d", len(list)-1, more, len(wide))
+		}
+		for _, e := range list {
+			if len(e) > ownerEntryBytes {
+				t.Fatalf("an entry of %d bytes", len(e))
+			}
+		}
+	}
+	b, _ := json.Marshal(map[string][]string{"unread": unread, "incomplete": incomplete})
+	if len(b) > ownerGapBytes+64 || len(unread) < 4 || len(incomplete) < 4 {
+		t.Fatalf("%d bytes; unread %d entries, incomplete %d: the room is not shared", len(b), len(unread), len(incomplete))
+	}
+	// What one list leaves, the other may take.
+	unread, incomplete = ownerGapLists(&ownerScan{unread: wide[:1], incomplete: wide}, "")
+	if len(unread) != 1 || len(incomplete) <= len(wide)/2 {
+		t.Fatalf("unread %d entries, incomplete %d: incomplete did not get what unread left", len(unread), len(incomplete))
+	}
+}
+
+// A computer fleet whose unread and incomplete lists are full of long titles in three- and four-byte characters still
+// answers every page whole under the MCP boundary (48 KB), and next_cursor still reaches every row once: the rows
+// get what the lists leave.
+func TestOwnerMessagesFullGapListsStillFitTheBoundary(t *testing.T) {
+	from := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	long := strings.Repeat("🛰这一段话很长，", 400) // i18n-ignore: an invented long message; ownerTextMax clips it
+	var machines []fakeMachine
+	items := map[string][]proto.Item{}
+	senders := map[string]func(proto.SendersRequest) (proto.SendersResult, error){}
+	incomplete := func(proto.SendersRequest) (proto.SendersResult, error) {
+		return proto.SendersResult{Senders: []proto.SenderMatch{}, Stats: proto.SendersStats{Complete: false}}, nil
+	}
+	for m := range 25 {
+		machines = append(machines, fakeMachine{id: fmt.Sprintf("off%02d", m), name: fmt.Sprintf("%02d %s", m, strings.Repeat("🛰", 300))})
+		id := fmt.Sprintf("on%02d", m)
+		machines = append(machines, fakeMachine{id: id, name: fmt.Sprintf("%02d %s", m, strings.Repeat("长", 300)), reachable: true, // i18n-ignore: an invented computer name
+			sessions: []proto.Session{{SessionID: "s", Title: "S", UpdatedAt: from.Add(100 * time.Hour)}}})
+		for k := 1; k <= 3; k++ {
+			items[id+"/s"] = append(items[id+"/s"], ownerText(k, from.Add(time.Duration(m*3+k)*time.Hour), fmt.Sprintf("%s-%d %s", id, k, long)))
+		}
+		senders[id] = incomplete
+	}
+	r := New((&fakeHost{owners: true, machines: machines, pages: &ownerPages{items: items}, senders: senders}).start(t))
+	seen := map[string]int{}
+	cursor, pages := "", 0
+	for {
+		args := map[string]any{"since": "2026-11-10", "until": "2026-12-10", "limit": 200}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		res, raw, err := askOwner(t, r, context.Background(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) >= 48<<10 || len(raw) > ownerAnswerBytes {
+			t.Fatalf("page %d is %d bytes (unread %d entries, incomplete %d): the MCP boundary would cut rows out of it",
+				pages, len(raw), len(res.Unread), len(res.Incomplete))
+		}
+		if len(res.Unread) < 2 || len(res.Incomplete) < 2 || !strings.HasPrefix(res.Unread[len(res.Unread)-1], "… and ") ||
+			!strings.HasPrefix(res.Incomplete[len(res.Incomplete)-1], "… and ") {
+			t.Fatalf("the fixture's gap lists are not full: unread %d, incomplete %d", len(res.Unread), len(res.Incomplete))
+		}
+		for _, row := range res.Messages {
+			seen[strings.Fields(row.Text)[0]]++
+		}
+		pages++
+		if cursor = res.NextCursor; cursor == "" {
+			break
+		}
+		if pages > 100 {
+			t.Fatal("the cursor never reached the end")
+		}
+	}
+	if len(seen) != 75 {
+		t.Fatalf("%d rows seen of 75 over %d pages", len(seen), pages)
+	}
+	for k, n := range seen {
+		if n != 1 {
+			t.Errorf("%s listed %d times", k, n)
+		}
 	}
 }
 
