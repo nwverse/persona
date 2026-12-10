@@ -465,7 +465,7 @@ final class MessageLiftUITests: XCTestCase {
                     app = XCUIApplication()
                     launchWithLines(chat, persona: persona, style: style)
                     let tag = "matrix-\(style)-\(persona ? "persona" : "agents")"
-                    checkTheWordsStay("在 Persona 服务器上运行下面这条", tag + "-answer", moves: true, close: true)
+                    checkTheWordsStay("在 hub 上运行下面这条", tag + "-answer", moves: true, close: true)
                     checkTheWordsStay("你先把管理密钥存到本机文件", tag + "-mine", moves: true, reveal: true)
                 }
             }
