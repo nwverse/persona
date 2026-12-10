@@ -132,6 +132,12 @@ func TestNodeHubFeaturesFollowDefaultManager(t *testing.T) {
 	push(true)
 	status(b, off)
 	push(false)
+	if err := b.call(assistantwire.MethodHello, busManagerHello{ID: other, Features: on}, nil); err != nil {
+		t.Fatal(err)
+	}
+	push(true) // A legacy manager can repeat hello instead of publishing a live status.
+	status(b, off)
+	push(false)
 	noPush() // The offline machine has yet to receive a live call.
 	report(true)
 	handoff(offline, false)
