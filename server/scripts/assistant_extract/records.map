@@ -8,14 +8,15 @@
 #     -map scripts/assistant_extract/platform.map,scripts/assistant_extract/records.map rewrite
 # Without -tests: no root test changes; the one root test that calls a tool itself (task_repository_links_test.go)
 # reaches it through the root's forwarder.
-# Then the hand edits, which the move's commit lists: the component holds no state, so the Service gains no field
-# (service.go comes back from the commit before the move) and s.zzrecords.X becomes taskRecordsOf(s).X, a function, not
-# a Service method, that makes the component at each use; the generated zzrecords_wire.go folds into records_wire.go,
-# whose adapter answers the Host itself, so the preparation's narrow Service methods go; task_tools.go (#19908's lane)
-# comes back from the commit before the move and calls the root's one-line forwarders toolTaskGates, toolTaskLinks,
-# toolTaskDecisions and toolTaskExternalRun; records/host.go (the package doc, the layer, the Host over platform.Base,
-# Component and New); records/shared.go (the copies the ident lines below name, each naming its source); and the doc
-# comments of the exported names. The component's own tests on the platform's fake base come in the next commit.
+# Then the hand edits, which the move's commit lists: the component holds no state, so the Service gains no field (the
+# rewrite leaves service.go alone and prints a TODO to construct s.zzrecords in New, which is not done) and
+# s.zzrecords.X becomes taskRecordsOf(s).X, a function, not a Service method, that makes the component at each use; the
+# generated zzrecords_wire.go folds into records_wire.go, whose adapter answers the Host itself, so the preparation's
+# narrow Service methods go; task_tools.go (#19908's lane) comes back from the commit before the move and calls the
+# root's one-line forwarders toolTaskGates, toolTaskLinks, toolTaskDecisions and toolTaskExternalRun; records/host.go
+# (the package doc, the layer, the Host over platform.Base, Component and New); records/shared.go (the copies the ident
+# lines below name, each naming its source); and the doc comments of the exported names. The component's own tests on
+# the platform's fake base come in the next commit.
 #
 # What stays in the root, and why: the rest of step 1 (task_reads.go, task_writes.go, task_links.go, task_stages.go,
 # task_stage_kind.go). They are the root's glue between the to-do book, the task view and revision books, the reports'
