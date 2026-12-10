@@ -136684,30 +136684,6 @@
         }
       }
     },
-    "Running [Assistant Sidebar da8df3]": {
-      "comment": "Sidebar section heading: Persona chats at work right now.",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Running"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "実行中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在运行"
-          }
-        }
-      }
-    },
     "Scheduled check [Supervision Trigger]": {
       "localizations": {
         "en": {
@@ -137314,30 +137290,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "いつでもオフにして、従来の描画方法に戻せます。"
-          }
-        }
-      }
-    },
-    "Unread [Assistant Sidebar 1a36ab]": {
-      "comment": "Sidebar section heading: Persona chats holding a reply nobody has read.",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unread"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未読"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "完成未看"
           }
         }
       }

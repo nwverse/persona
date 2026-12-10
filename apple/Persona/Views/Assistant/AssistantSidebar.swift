@@ -2032,9 +2032,9 @@ extension AssistantSidebar {
                                                        background: model.assistantConfig?.backgroundSupervisor,
                                                        tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats,
                                                        order: model.conversationOrder, open: attentionOpen)
-        attentionSections(sections)
-        if !sections.recent.isEmpty {
-            recentHeading(sections.recent)
+        waitingSection(sections)
+        if !sections.recent.isEmpty || sections.foldAt == .recent {
+            recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil)
         }
         // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
         // archived ones are All Chats' Archived filter there, as on the web; the other layouts keep their All Chats row
@@ -2185,21 +2185,14 @@ extension AssistantSidebar {
         .padding(.bottom, Theme.Space.xs)
     }
 
-    /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
-    /// kept on this device. The open conversation's row still shows while folded, so folding never hides where a
-    /// message lands. A row pressed and held lifts and moves to another place in Recent (#23285): the system's reorder,
-    /// which a long press shares with the row's menu (the menu comes up; a finger that moves on drags the row instead).
-    /// Waiting for You, Running and Unread above Recent (#28606): every such chat, none taking one of Recent's places, at
-    /// most `attentionLimit` together before a row folds the rest. Where a row is drawn follows its state, so its menu
-    /// does not move it up or down (no `among`).
-    @ViewBuilder private func attentionSections(_ sections: AssistantSidebarGroups.Sections) -> some View {
-        ForEach(AssistantSidebarGroups.Attention.allCases, id: \.self) { kind in
-            let rows = sections.rows(kind)
-            if !rows.isEmpty {
-                heading(kind.title) { EmptyView() }
-                ForEach(rows) { row($0) }
-            }
-            if sections.foldAfter == kind {
+    /// Waiting for You above Recent (#28606, as the web's sidebar has it): every chat waiting on you, none taking one of
+    /// Recent's places; the running and unread ones stay in Recent. Where a waiting row is drawn follows its state, so its
+    /// menu does not move it up or down (no `among`). The limit's fold row ends it when the limit reaches into it.
+    @ViewBuilder private func waitingSection(_ sections: AssistantSidebarGroups.Sections) -> some View {
+        if !sections.waiting.isEmpty {
+            heading(AssistantSidebarGroups.Attention.waitingTitle) { EmptyView() }
+            ForEach(sections.waiting) { row($0) }
+            if sections.foldAt == .waiting {
                 attentionFoldRow(sections.folded)
             }
         }
@@ -2236,7 +2229,12 @@ extension AssistantSidebar {
         .accessibilityIdentifier("sidebar-attention-fold")
     }
 
-    @ViewBuilder private func recentHeading(_ recent: [Session]) -> some View {
+    /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
+    /// kept on this device. The open conversation's row still shows while folded, so folding never hides where a
+    /// message lands. A row pressed and held lifts and moves to another place in Recent (#23285): the system's reorder,
+    /// which a long press shares with the row's menu (the menu comes up; a finger that moves on drags the row instead).
+    /// `fold`: what the limit folds away, when its row ends Recent (#28606).
+    @ViewBuilder private func recentHeading(_ recent: [Session], fold: [AssistantSidebarGroups.Attention: Int]? = nil) -> some View {
         let holdsCurrent = current.map { key in recent.contains { $0.key == key } } ?? false
         let open = !recentFolded || holdsCurrent
         Button {
@@ -2270,6 +2268,9 @@ extension AssistantSidebar {
             let shown = recent.map(\.sessionID)
             ForEach(recent) { row($0, among: shown) }
                 .onMove { model.moveConversation(in: shown, from: $0, to: $1) }
+            if let fold {
+                attentionFoldRow(fold)
+            }
         }
     }
 
@@ -2731,14 +2732,8 @@ struct ConversationMark: View {
 
 /// The sidebar's conversations by day, newest first: Today, Yesterday, Previous 7 Days, Earlier (and those without a time).
 nonisolated extension AssistantSidebarGroups.Attention {
-    /// Its section's heading.
-    var title: String {
-        switch self {
-        case .waiting: String(localized: "Waiting for You [Assistant Sidebar dd81ed]")
-        case .running: String(localized: "Running [Assistant Sidebar da8df3]")
-        case .unread: String(localized: "Unread [Assistant Sidebar 1a36ab]")
-        }
-    }
+    /// Waiting for You's heading (the running and unread chats have none: they stay in Recent).
+    static var waitingTitle: String { String(localized: "Waiting for You [Assistant Sidebar dd81ed]") }
 
     /// The fold row's words (#28606): "3 more running" for one kind, "5 more: 2 running, 3 unread" for several.
     static func foldedText(_ folded: [Self: Int]) -> String {
@@ -2812,10 +2807,9 @@ nonisolated enum AssistantSidebarGroups {
     /// How many conversations the sidebar's Recent lists (#4873); the rest are in All Chats.
     static let recentLimit = 5
 
-    /// How many chats Waiting for You, Running and Unread show together above Recent before a row folds the rest
-    /// (#28606). Not measured from anyone's chats: 8 was picked first, then lowered to the most that still leaves the
-    /// start of Recent (its heading and first chat) on the drawer's first screen of the smallest iPhone (iPhone SE, 3rd
-    /// generation, default text size) with all three sections and the fold row showing; 4 hid that first chat.
+    /// How many chats waiting on you, running or unread show together before a row folds the rest (#28606). Not measured
+    /// from anyone's chats: 8 was picked first, then set to the most that still leaves the start of Recent's other chats
+    /// on the drawer's first screen of the smallest iPhone (iPhone SE, 3rd generation, default text size) in any mix.
     /// Fixed here: no setting changes it, on iPhone or iPad.
     static let attentionLimit = 3
 
@@ -2832,25 +2826,20 @@ nonisolated enum AssistantSidebarGroups {
         return nil
     }
 
-    /// The sidebar's chats under its directions (#28606): Waiting for You, Running and Unread, each in Recent's order and
-    /// at most `attentionLimit` together (in that order), then Recent, the first `recentLimit` of the others.
+    /// The sidebar's chats under its directions (#28606), as on the web: Waiting for You, then Recent, which keeps its
+    /// running and unread chats in its own order and adds the first `recentLimit` of the others. The waiting, running
+    /// and unread ones take none of those places and show at most `attentionLimit` together, the places going to the
+    /// waiting ones first, then in Recent's order.
     struct Sections: Equatable {
         var waiting: [Session] = []
-        var running: [Session] = []
-        var unread: [Session] = []
         var recent: [Session] = []
         /// How many of each kind the limit folds away; the same while they are shown (the row then offers Show Less).
         var folded: [Attention: Int] = [:]
-        /// The section the fold row ends: the one its last row before the limit is in; nil with nothing to fold.
-        var foldAfter: Attention?
+        /// Where the fold row goes: under Waiting for You when the limit reaches into it, else at the end of Recent;
+        /// nil with nothing to fold.
+        var foldAt: FoldPlace?
 
-        func rows(_ kind: Attention) -> [Session] {
-            switch kind {
-            case .waiting: waiting
-            case .running: running
-            case .unread: unread
-            }
-        }
+        enum FoldPlace: Equatable { case waiting, recent }
     }
 
     /// `open`: the rows past the limit are shown too (a tap on the fold row).
@@ -2859,23 +2848,21 @@ nonisolated enum AssistantSidebarGroups {
                          limit: Int = attentionLimit, open: Bool = false) -> Sections {
         let listed = ordered(sessions, leaders: leaders, main: main, background: background, tasks: tasks,
                              withTasks: withTasks, order: order)
-        var byKind: [Attention: [Session]] = [:]
-        var others: [Session] = []
-        for s in listed {
-            if let kind = attention(of: s) { byKind[kind, default: []].append(s) } else { others.append(s) }
+        let waiting = listed.filter { attention(of: $0) == .waiting }
+        let rest = listed.filter { attention(of: $0) != .waiting }
+        let over = Array((waiting + rest.filter { attention(of: $0) != nil }).dropFirst(limit))
+        var out = Sections()
+        for s in over { if let kind = attention(of: s) { out.folded[kind, default: 0] += 1 } }
+        let hidden = open ? Set<String>() : Set(over.map(\.sessionID))
+        out.waiting = waiting.filter { !hidden.contains($0.sessionID) }
+        var ordinary = 0
+        out.recent = rest.filter { s in
+            if hidden.contains(s.sessionID) { return false }
+            if attention(of: s) != nil { return true }
+            ordinary += 1
+            return ordinary <= recentLimit
         }
-        let priority = Attention.allCases.flatMap { kind in (byKind[kind] ?? []).map { (kind, $0) } }
-        var out = Sections(recent: Array(others.prefix(recentLimit)))
-        for (kind, _) in priority.dropFirst(limit) { out.folded[kind, default: 0] += 1 }
-        if priority.count > limit { out.foldAfter = priority[max(limit, 1) - 1].0 }
-        let shown = open ? priority : Array(priority.prefix(limit))
-        for (kind, s) in shown {
-            switch kind {
-            case .waiting: out.waiting.append(s)
-            case .running: out.running.append(s)
-            case .unread: out.unread.append(s)
-            }
-        }
+        if !over.isEmpty { out.foldAt = waiting.count > limit ? .waiting : .recent }
         return out
     }
 
