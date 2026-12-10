@@ -2041,6 +2041,22 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`todo_readiness.go`) is read through unexported fields by the root's start, placement and projection code; the gate
   routes (`todo_blockers_routes.go`) write through the to-do book's topology write. The root's integration tests stay
   in the root; the rules' own tests are the package's.
+- **The supervised task's restart recovery** is `assistant/task/recovery` (#7891, #16099; step 4 of the move plan on
+  #19908): the checkpoint of a linked, supervised Agent seen working, its reset when the task makes progress or
+  completes, and the sweep that resumes the Agent of a task a manager or computer restart interrupted, or reports the
+  task to its supervisor, over the ledger and policy of `assistant/todo/runtime`. `todo_recovery.go` moved with the
+  codemod (`server/scripts/assistant_extract/taskrecovery.map` has the replay command and the hand edits, so an open
+  branch of #19908 can replay the move). It holds no state, so the root makes it at each use through
+  `taskRecoveryOf(s)` (`taskrecovery_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field.
+  Its `Host` asks in narrow words: the task's conversation and whether it may be recovered now rather than the `Todo`,
+  the open asks as a set of task ids, the supervisor's report as the checkpoint, and a stopped Agent's resume as one
+  call, so no root type is in its signatures. The supervision sweep, the task starts, the reviews and the to-do tools
+  compile unchanged through one-line forwarders in the wire file. The rest of step 4 stays in the root for now: the
+  delivery outbox and the PR delivery send the supervisor's signals and the relay's messages, the context handoff and
+  snapshot and the continuation guards serve the continuation that waits for #26817, and the plan recovery reads the
+  task plan's centre file. The root's integration tests (`todo_recovery_test.go`) run the recovery through a whole
+  `Service` and stay in the root, reaching the delivery's session check through `hooks.go`; the component's own tests
+  run on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
