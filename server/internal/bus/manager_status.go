@@ -2,10 +2,12 @@ package bus
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ManagerStatusReporter sends a manager's live roster state over a client connection.
@@ -18,6 +20,8 @@ type ManagerStatusReporter struct {
 	helloPendingRestart bool       // the restart flag sent in the handshake
 	pendingRestart      bool       // waiting to restart onto a replaced binary
 	pendingSince        time.Time  // when pendingRestart last became true, for the switch object
+	sentPeer            *rpc.Peer
+	sentStatus          assistantwire.ManagerStatus
 }
 
 // NewManagerStatusReporter uses read to sample the manager's current effective capabilities and module flags.
@@ -99,6 +103,13 @@ func (r *ManagerStatusReporter) send(restartChanged bool) {
 	status := assistantwire.ManagerStatus{PendingRestart: r.pendingRestart, Switch: r.switchStatus()}
 	if r.live {
 		status = r.snapshot()
+		if peer == r.sentPeer && status.PendingRestart == r.sentStatus.PendingRestart &&
+			slices.Equal(status.Capabilities, r.sentStatus.Capabilities) &&
+			slices.Equal(status.ModuleFeatures, r.sentStatus.ModuleFeatures) {
+			return
+		}
 	}
-	_ = peer.Notify(assistantwire.EventManagerStatus, status)
+	if err := peer.Notify(assistantwire.EventManagerStatus, status); err == nil && r.live {
+		r.sentPeer, r.sentStatus = peer, status
+	}
 }
