@@ -189,6 +189,8 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 }
 
 func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
+	m.configureMu.Lock()
+	defer m.configureMu.Unlock()
 	reply, theirs := m.d.hubConnected(ctx, m, at)
 	switch {
 	case theirs:
