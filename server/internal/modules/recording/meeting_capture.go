@@ -125,7 +125,9 @@ func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) e
 	if !c.s.meetingWritable(ctx, e) {
 		return kbwire.ErrReadOnly
 	}
-	_, err = writersOf(e).SetAttendance(id, attendance)
+	if _, err = writersOf(e).SetAttendance(id, attendance); err == nil {
+		c.s.meetingKick(id) // the room is told its new role (roomRole)
+	}
 	return err
 }
 
@@ -169,6 +171,46 @@ func (c capturePort) AppendLive(ctx context.Context, id string, from int, segs [
 	}
 	l, _, err := writersOf(e).LiveAppend(id, from, segs)
 	return len(l.Segments), err
+}
+
+// MarkCaptureOwnerAsked keeps in recording id's capture that its owner was sent the card authorizing hearing the
+// meeting as them (meetingbot owner_identity.go), so a restarted hub sends no second one.
+func (c capturePort) MarkCaptureOwnerAsked(ctx context.Context, id string, at time.Time) error {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.s.meetingWritable(ctx, e) {
+		return kbwire.ErrReadOnly
+	}
+	return writersOf(e).UpdateCaptureOwnerAsked(id, at)
+}
+
+// AskFromCaptions asks recording id's meeting about a caption that named Persona, ending at at (seconds on its
+// timeline): a heard question (as POST …/ask with at, the lines before it its context) that a meeting bot hearing the
+// meeting only through its captions asks (meetingbot captions_ask.go). It is answered only when the caption speaks to
+// Persona itself; a mention of Persona, or a question for the owner or anyone else, ends no_answer. askID (a UUID)
+// makes it once: asking again with it gives the stored question. It waits for the answer until ctx ends and gives the
+// question as it stands then (pending when the answer is still coming).
+func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at float64) (recordingwire.LiveAsk, error) {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return recordingwire.LiveAsk{}, err
+	}
+	a, done, err := c.s.askStart(ctx, e, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
+	if err != nil {
+		return a, err
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	if now, ok := c.s.askNow(e, id, a.ID); ok {
+		a = now
+	}
+	return a, nil
 }
 
 func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire.CaptureLiveSnapshot, error) {
@@ -810,6 +852,7 @@ func (f *captureFeed) SetCanSpeak(canSpeak bool) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 
@@ -828,6 +871,7 @@ func (f *captureFeed) SetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 
