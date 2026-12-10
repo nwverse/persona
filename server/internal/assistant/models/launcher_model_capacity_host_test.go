@@ -70,9 +70,9 @@ func TestAGYCapacityCooldownIsShortModelScopedAndDoesNotPoisonHealthOrQuota(t *t
 		Agent: "agy", Model: "gemini-4-carbon", Kind: ErrKindUsageLimit,
 		Err: "Individual quota reached. Resets in 2h.", ResetsAt: &reset, Source: HealthSourceSession,
 	})
-	d := newFleetDevsL2()
+	d := newFleetDevsT5()
 	d.add("l4", "l4")
-	setDevsL2(f, d)
+	f.setDevsT5(d)
 	d.setSessions("l4", []proto.Session{{
 		SessionID: "neon-ok", Launcher: "agy", Agent: "agy", Model: "gemini-4-neon-high",
 		Status: proto.StatusDone, LastText: "Completed", UpdatedAt: t0.Add(20 * time.Second),
@@ -104,9 +104,9 @@ func TestAGYCapacityFailoverAcrossAccountsCandidatesAndHighWatermarkContinuation
 		{Name: "agy", Agent: "agy", Source: "agy", QuotaScope: proto.RuntimeQuotaScope("agy", "agy")},
 		{Name: "agy-backup", Agent: "agy"},
 	}
-	d := newFleetDevsL2()
+	d := newFleetDevsT5()
 	d.add("server", "server")
-	setDevsL2(f, d)
+	f.setDevsT5(d)
 	now := time.Now().UTC()
 
 	// 1. Primary AGY hits 503 No capacity on gemini-4-neon-high -> picks agy-backup with capacity detour note.

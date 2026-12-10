@@ -21,13 +21,13 @@ import (
 // policyService is the root's policyService (candidate_policy_test, kept there for the root's own tests): machine
 // server lists claude and codex, both checked healthy, with one Claude account and the economy profile in use with an
 // ordered and a pace tier.
-func policyService(t *testing.T) (*Component, *fleetDevsL2, *serviceHost) {
+func policyService(t *testing.T) (*Component, *fleetDevsT5, *serviceHost) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex"}}
 	s := newTestService(t, f)
 	now := time.Now().UTC()
-	d := newFleetDevsL2()
+	d := newFleetDevsT5()
 	d.accounts = []proto.UsageAccount{{
 		ID: "claude-policy", Provider: "claude", SampledAt: now,
 		Windows: []proto.UsageWindow{
@@ -35,7 +35,8 @@ func policyService(t *testing.T) (*Component, *fleetDevsL2, *serviceHost) {
 			paceAt(now, "7d", 10080, 4*24*time.Hour, 55, ""),
 		},
 	}}
-	setDevsL2(f, d)
+	withRootHostL2(f)
+	f.setDevsT5(d)
 	s.RecordHealth(context.Background(), "server", "claude", HealthResult{Ok: true, Agent: "claude", Source: HealthSourceCheck})
 	s.RecordHealth(context.Background(), "server", "codex", HealthResult{Ok: true, Agent: "codex", Source: HealthSourceCheck})
 	putTierProfilesL2(t, s, "economy", map[string]ModelTier{

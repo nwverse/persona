@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,74 +13,42 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devices"
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The host's parts and the root's test helpers that the models' launcher health, launcher list cache and candidate
 // policy tests use (launcher_health, launcher_list_cache, launcher_health_record_rules, candidate_policy,
 // capacity_routing_gaps, launcher_health_runtime, launcher_model_capacity and launcher_model_family, moved from the
-// root package for #7891). Names that another move may add too carry the suffix L2. None is a method of serviceHost:
-// what the root's host answers and serviceHost does not is rootHostL2's, the nil Host's stand-in.
+// root package for #7891). What the move of the models' device tests added is used as it is (host_t5_test.go: the
+// device layer setDevsT5 gives and its fleetDevsT5, the session row, the turn errors, the placement notes and
+// waitForT5). Names that another move may add too carry the suffix L2. None is a method of serviceHost: what the
+// root's host answers and serviceHost does not is rootHostL2's, the nil Host's stand-in.
 
 // rootHostL2 is the nil Host with the root's answers (models_wire.go's modelsHost) to what these tests reach and
-// serviceHost leaves to the nil Host: the latest turn's error and usage limit (limitOfTurn, latestTurnError), the
-// settle delay, the device layer's cached sessions (nodeSessionsWhere), a launcher's gateway quota pool, the
-// logical devices' live target, the placement notes, which start failures are the connection's and how long a start
-// waits for a launcher list. serviceHost's own methods come first, so
-// these answer only where it has none.
+// serviceHost leaves to the nil Host: the settle delay, a launcher's gateway quota pool, the logical devices' live
+// target, which start failures are the connection's and how long a start waits for a launcher list. It wraps the
+// stand-in setDevsT5 gives the nil Host (deviceSessionsHostT5, the root's nodeSessionsWhere), so a host has both
+// whichever of withRootHostL2 and setDevsT5 a test calls first. serviceHost's own methods come first, so these
+// answer only where it has none.
 type rootHostL2 struct {
 	Host
 	h *serviceHost
 }
 
-// withRootHostL2 gives f's nil Host the root's answers (rootHostL2), once, before the test runs anything on it.
+// withRootHostL2 gives f's nil Host the root's answers (rootHostL2) once, before the test runs anything on it. It
+// wraps what already stands in for the nil Host (deviceSessionsHostT5 when setDevsT5 ran first). On a nil Host it
+// wraps a new deviceSessionsHostT5, the stand-in setDevsT5 would give, and a later setDevsT5 keeps it.
 func withRootHostL2(f *serviceHost) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.serviceHostStub.Host == nil {
-		f.serviceHostStub.Host = rootHostL2{h: f}
+	switch inner := f.serviceHostStub.Host.(type) {
+	case rootHostL2:
+	case nil:
+		f.serviceHostStub.Host = rootHostL2{Host: deviceSessionsHostT5{h: f}, h: f}
+	default:
+		f.serviceHostStub.Host = rootHostL2{Host: inner, h: f}
 	}
-}
-
-// LatestTurnError is the root's latestTurnError (fleet.go): the error a session's last turn ended on and its kind.
-func (r rootHostL2) LatestTurnError(sess proto.Session) (text, kind string) {
-	return latestTurnErrorL2(sess)
-}
-
-// LimitOfTurn is the root's limitOfTurn (limit_fallback.go): what a session's last turn says of a usage limit.
-func (r rootHostL2) LimitOfTurn(sess proto.Session) proto.Session {
-	out := proto.Session{TurnErrorResetsAt: sess.TurnErrorResetsAt, UpdatedAt: sess.UpdatedAt}
-	out.TurnError, out.TurnErrorKind = latestTurnErrorL2(sess)
-	decorateLimitL2(&out)
-	return out
-}
-
-// NodeSessionsWhere is the root's nodeSessionsWhere (fleet_machines.go), which serviceHost leaves to the nil Host
-// once there is a device layer: the sessions of machine keep accepts, read from a device layer that keeps the
-// machines' session lists, and how many its node listed. Any other device layer is the nil Host's.
-func (r rootHostL2) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
-	d, ok := r.h.DeviceLayer().(sessionListsL2)
-	if !ok {
-		return r.Host.NodeSessionsWhere(machine, keep)
-	}
-	listed := 0
-	kept, _ := d.SessionsWhere(machine, func(sess *proto.Session) bool {
-		listed++
-		return keep(sess)
-	})
-	return kept, listed
-}
-
-// sessionListsL2 is what the root's Devices answers of the machines' session lists (devices.Session and
-// devices.SessionsWhere).
-type sessionListsL2 interface {
-	Session(machine, id string) (proto.Session, bool)
-	SessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, bool)
 }
 
 // GatewayPool is the root's gatewayPool (gateway_quota_wait.go): none when the admission setting as saved turns the
@@ -102,15 +68,6 @@ func (r rootHostL2) GatewayPool(ctx context.Context, launcher string) (GatewayQu
 // the root's logical devices, so no machine is redirected to another.
 func (r rootHostL2) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
-// PlacementHit, PlacementCandidate and PlacementReason are the root's placement notes (placement.go): each notes on
-// the placement ctx carries, and does nothing on a context that carries none, as every context these tests hand in.
-
-func (r rootHostL2) PlacementHit(context.Context, string, string, i18n.Args) {}
-
-func (r rootHostL2) PlacementCandidate(context.Context, string, *int) {}
-
-func (r rootHostL2) PlacementReason(context.Context, string) {}
-
 // TransientStartErr is the root's transientStartErr (tasks_start.go): a start that failed on the connection, not on
 // the launcher (the node's link closed, the machine offline, its terminal not ready yet).
 func (r rootHostL2) TransientStartErr(err error) bool {
@@ -126,59 +83,6 @@ func (r rootHostL2) AgentStartListTimeout() time.Duration { return 15 * time.Sec
 // SettleDelay is the root's settleDelay (tasks.go): how long a finished turn stays still before it counts as the end.
 func (r rootHostL2) SettleDelay(ctx context.Context) time.Duration {
 	return time.Duration(r.h.Hello(ctx).DoneDelayMS) * time.Millisecond
-}
-
-func latestTurnErrorL2(sess proto.Session) (text, kind string) {
-	kind = strings.TrimSpace(sess.TurnErrorKind)
-	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, kind
-	}
-	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, kind
-	}
-	if kind != "" {
-		return "", kind
-	}
-	return "", ""
-}
-
-// decorateLimitL2 is the root's decorateLimit (usage_limit.go), with its usageLimitTurnText.
-func decorateLimitL2(sess *proto.Session) {
-	if sess.TurnErrorKind == "" {
-		if kind, _ := transcript.GatewayErrorKind(sess.TurnError, sess.UpdatedAt); kind != "" {
-			sess.TurnErrorKind = kind
-		} else if usageLimitTurnTextL2(sess.TurnError) {
-			sess.TurnErrorKind = proto.TurnErrorUsageLimit
-		}
-	}
-	if sess.TurnError == "" || sess.TurnErrorKind != proto.TurnErrorUsageLimit {
-		sess.TurnErrorResetsAt, sess.TurnErrorResumes, sess.TurnErrorAfterWork = nil, false, false
-		return
-	}
-	if sess.TurnErrorResetsAt == nil {
-		if t, ok := UsageLimitResetText(sess.TurnError, sess.UpdatedAt); ok {
-			sess.TurnErrorResetsAt = &t
-		}
-	}
-}
-
-func usageLimitTurnTextL2(text string) bool {
-	if transcript.UsageLimitText(text) {
-		return true
-	}
-	if kind, _ := proto.CLIErrorKind(text); kind != "" {
-		return kind == proto.CLIErrorQuota
-	}
-	return ClassifyLauncherError(text) == ErrKindUsageLimit
-}
-
-// setDevsL2 is the root's s.devs = d: the device layer the host answers from now on, with the root's answers
-// (withRootHostL2).
-func setDevsL2(f *serviceHost, d DeviceLayer) {
-	withRootHostL2(f)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.devs = d
 }
 
 // launcherHealthHubL2 is the root's launcherHealthHub (testkit_launcher): launcherHealthHub with the root's answers
@@ -270,8 +174,8 @@ func checkHooksOnL2(f *serviceHost) *checkHooksL2 {
 // launchers.list with the root fake hub's gate (fakeHub.launcherGate: when set, each answer waits until it closes or
 // the call gives up), a machine's list for a start in its engine host when the call names one
 // (fakeHub.hostLaunchers), and a test's own answer to every launchers.list in the hub's place (onLaunchersList, the
-// root's concurrentLauncherHub); and the root's nodeSession (fleet_machines.go), the device layer's session row. A
-// test makes it the component's host (useHostL2) before it runs anything on the component.
+// root's concurrentLauncherHub). A test makes it the component's host (useHostL2) before it runs anything on the
+// component.
 type hostL2 struct {
 	*serviceHost
 	gate            chan struct{}
@@ -284,15 +188,6 @@ func useHostL2(s *Component, f *serviceHost) *hostL2 {
 	h := &hostL2{serviceHost: f}
 	s.host = h
 	return h
-}
-
-// NodeSession is the root's nodeSession: the device layer's row when the layer keeps the machines' session lists, as
-// the root's fleetDevs does. Otherwise it is serviceHost's.
-func (h *hostL2) NodeSession(machine, id string) (proto.Session, bool) {
-	if d, ok := h.DeviceLayer().(sessionListsL2); ok {
-		return d.Session(machine, id)
-	}
-	return h.serviceHost.NodeSession(machine, id)
 }
 
 func (h *hostL2) Call(ctx context.Context, device, method string, params, out any) error {
@@ -390,190 +285,20 @@ func launcherListTestClockL2(s *Component) func(time.Duration) {
 	}
 }
 
-// waitForL2 is the root's waitFor (testkit_task): poll ok until it holds, failing the test after 30 seconds.
-func waitForL2(t testing.TB, what string, ok func() bool) {
-	t.Helper()
-	for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(min(time.Since(start)+time.Millisecond, 10*time.Millisecond)) { // sleep-ok: poll interval of a deadline loop, doubling from 1 ms to 10 ms: most conditions hold within a few ms (#26136)
-		if ok() {
-			return
-		}
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-// fleetDevsL2 is the root's fleetDevs (testkit_fleet), the part of it the models read (DeviceLayer and the session
-// lists): machines with the sessions their nodes list, and the usage accounts, gateway inventory, gateway URLs and
-// capacity snapshot a test sets.
-type fleetDevsL2 struct {
-	mu          sync.Mutex
-	machines    map[string]*fleetNodeL2
-	order       []string
-	capacity    proto.CapacitySnapshot
-	accounts    []proto.UsageAccount
-	gateways    proto.GatewayAccounts
-	gatewayURLs map[string]string // source id → gateway base URL (UsageGatewaySourceForURL)
-}
-
-type fleetNodeL2 struct {
-	name, home string
-	sessions   []proto.Session
-	connected  time.Time
-}
-
-func newFleetDevsL2() *fleetDevsL2 { return &fleetDevsL2{machines: map[string]*fleetNodeL2{}} }
-
-// add puts a machine on the devices.
-func (d *fleetDevsL2) add(id, name string) *fleetNodeL2 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := &fleetNodeL2{name: name, home: "/home/u"}
-	d.machines[id] = n
-	d.order = append(d.order, id)
-	return n
-}
-
-// setSessions is the node's list now (as devices keeps it before the manager is told).
-func (d *fleetDevsL2) setSessions(id string, list []proto.Session) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for i := range list {
-		list[i].MachineID = id
-	}
-	d.machines[id].sessions = list
-}
-
-func (d *fleetDevsL2) Has(id string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.machines[id] != nil
-}
-
-// CallNode answers as the root's nodes do when no test answers for them: the session list and whether a session
-// exists from the node's list, {} to anything else.
-func (d *fleetDevsL2) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil {
-		return nil, devices.ErrNoMachine
-	}
-	switch method {
-	case assistantwire.DeviceSessionsList:
-		return json.Marshal(map[string]any{"sessions": append([]proto.Session(nil), n.sessions...)})
-	case devicewire.MethodSessionsExists:
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		_ = json.Unmarshal(params, &p)
-		return json.Marshal(map[string]any{"exists": slices.ContainsFunc(n.sessions, func(s proto.Session) bool { return proto.SessionNamesID(s, p.SessionID) })})
-	}
-	return json.RawMessage(`{}`), nil
-}
-
-func (d *fleetDevsL2) Canonical(id string) string { return id }
-
-// Summary is the machine's entry in the devices' list, found without the others as the devices do.
-func (d *fleetDevsL2) Summary(id string) (devices.Summary, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil || !slices.Contains(d.order, id) {
-		return devices.Summary{}, false
-	}
-	return devices.Summary{ID: id, Name: n.name, Home: n.home, Online: true, Reachable: true}, true
-}
-
-// SessionsWhere copies out only what keep accepts, as the devices do.
-func (d *fleetDevsL2) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil {
-		return nil, false
-	}
-	var out []proto.Session
-	for i := range n.sessions {
-		if keep(&n.sessions[i]) {
-			out = append(out, n.sessions[i])
-		}
-	}
-	return out, true
-}
-
-// Session finds one session in place, as devices.Session does.
-func (d *fleetDevsL2) Session(id, session string) (proto.Session, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if n := d.machines[id]; n != nil {
-		for i := range n.sessions {
-			if n.sessions[i].SessionID == session {
-				return n.sessions[i], true
-			}
-		}
-	}
-	return proto.Session{}, false
-}
-
-func (d *fleetDevsL2) ConnectedAt(id string) time.Time {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if n := d.machines[id]; n != nil {
-		return n.connected
-	}
-	return time.Time{}
-}
-
-func (d *fleetDevsL2) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.capacity
-}
-
-func (d *fleetDevsL2) UsageAccounts(context.Context) []proto.UsageAccount {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]proto.UsageAccount(nil), d.accounts...)
-}
-
-func (d *fleetDevsL2) UsageGatewayAccounts() proto.GatewayAccounts {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.gateways
-}
-
-func (d *fleetDevsL2) UsageGatewaySourceForURL(baseURL string) (string, bool) {
-	want := NormalGatewayEndpoint(baseURL)
-	if want == "" {
-		return "", false
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	matched := ""
-	for src, raw := range d.gatewayURLs {
-		if NormalGatewayEndpoint(raw) != want {
-			continue
-		}
-		if matched != "" && matched != src {
-			return "", false
-		}
-		matched = src
-	}
-	return matched, matched != ""
-}
-
 // routingRigL2 is the root's routingRig (testkit_models): a manager with two machines, a settings store and a fleet
 // fake whose usage, capacity and gateway inventory a test controls.
-func routingRigL2(t *testing.T) (*Component, *fleetDevsL2) {
+func routingRigL2(t *testing.T) (*Component, *fleetDevsT5) {
 	t.Helper()
 	f := newFakeHub()
 	f.devices = []assistantwire.Device{
 		{ID: "m1", Name: "m1", Home: "/home/me", Online: true, Reachable: true},
 		{ID: "m2", Name: "m2", Home: "/home/me", Online: true, Reachable: true},
 	}
-	d := newFleetDevsL2()
+	d := newFleetDevsT5()
 	d.add("m1", "m1")
 	d.add("m2", "m2")
-	setDevsL2(f, d)
+	withRootHostL2(f)
+	f.setDevsT5(d)
 	return newComponentOn(t, f, &platformtest.MemStore{}), d
 }
 

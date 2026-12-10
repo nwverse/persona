@@ -350,7 +350,7 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 		answers <- answer{r, g, c}
 	}()
 	<-entered
-	waitForL2(t, "the in-flight probe", func() bool {
+	waitForT5(t, "the in-flight probe", func() bool {
 		s.HealthState().Mu.Lock()
 		n := len(s.HealthState().Recheck)
 		s.HealthState().Mu.Unlock()
@@ -364,7 +364,7 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	}()
 	// Both callers must be parked in recheckLauncherNow before the probe is allowed to finish, or the second one
 	// could arrive after the cleanup and take the throttle branch instead of joining the probe.
-	waitForL2(t, "the second caller to join the probe", func() bool {
+	waitForT5(t, "the second caller to join the probe", func() bool {
 		s.HealthState().Mu.Lock()
 		rc := s.HealthState().Recheck[HealthKey("l4", "work")]
 		joined := rc != nil && rc.Waiters >= 1

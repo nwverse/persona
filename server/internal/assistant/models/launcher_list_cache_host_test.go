@@ -39,7 +39,7 @@ func (r launcherListTestRead) want(t *testing.T, name string) {
 }
 
 type stubConnectedAtDevices struct {
-	*fleetDevsL2 // newFleetDevsL2(), never nil, as the root's
+	*fleetDevsT5 // newFleetDevsT5(), never nil, as the root's
 	mu           sync.Mutex
 	conn         map[string]time.Time
 }
@@ -119,8 +119,9 @@ func TestLauncherListCacheStaleBoundaries(t *testing.T) {
 				f.launcherList = []proto.Launcher{{Name: "before"}}
 				s := newComponentOn(t, f, nil)
 				h := useHostL2(s, f)
-				devs := &stubConnectedAtDevices{fleetDevsL2: newFleetDevsL2(), conn: map[string]time.Time{"server": time.Now()}}
-				setDevsL2(f, devs)
+				devs := &stubConnectedAtDevices{fleetDevsT5: newFleetDevsT5(), conn: map[string]time.Time{"server": time.Now()}}
+				withRootHostL2(f)
+				f.setDevsT5(devs)
 				advance := launcherListTestClockL2(s)
 				ctx := context.Background()
 				readLauncherListForTest(ctx, s).want(t, "before")
@@ -351,8 +352,9 @@ func TestLauncherListCacheFailureWindow(t *testing.T) {
 			f := newFakeHub().withMachine()
 			f.launcherList = nil
 			s := newComponentOn(t, f, nil)
-			devs := &stubConnectedAtDevices{fleetDevsL2: newFleetDevsL2(), conn: map[string]time.Time{"server": time.Now()}}
-			setDevsL2(f, devs)
+			devs := &stubConnectedAtDevices{fleetDevsT5: newFleetDevsT5(), conn: map[string]time.Time{"server": time.Now()}}
+			withRootHostL2(f)
+			f.setDevsT5(devs)
 			advance := launcherListTestClockL2(s)
 			ctx := context.Background()
 
