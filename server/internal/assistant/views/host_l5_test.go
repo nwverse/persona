@@ -25,11 +25,12 @@ import (
 // tests use (views_inline_host, views_store, views and pages, moved from the root package's files of those names for
 // #7891). Each Host answers as the root's viewsHost does for the Service the root's test built; the rest of the Host
 // is nil, so a method none of these tests needs panics instead of answering a guess. The root keeps its own copies for
-// the tests that stay.
+// the tests that stay. The copies keep the root's names, so the moved tests read as they did; the hubs, Hosts and
+// constructors new here carry the L5 suffix.
 
-// nodeHub is the root's fakeHub for these tests: the views' fakeHub (the assistant's machine "server"), whose
+// nodeHubL5 is the root's fakeHub for these tests: the views' fakeHub (the assistant's machine "server"), whose
 // machines' nodes answer as the root fake's DeviceCall does.
-type nodeHub struct {
+type nodeHubL5 struct {
 	*fakeHub
 	mu    sync.Mutex
 	nodes map[string]nodeAnswer
@@ -39,27 +40,27 @@ type nodeHub struct {
 // nodeAnswer answers a node call on machine with params, as the root's nodeAnswer does.
 type nodeAnswer func(machine string, params json.RawMessage) (any, error)
 
-// newNodeHub is the root's newFakeHub().withMachine().
-func newNodeHub() *nodeHub {
-	f := &nodeHub{fakeHub: newFakeHub().withMachine()}
+// newNodeHubL5 is the root's newFakeHub().withMachine().
+func newNodeHubL5() *nodeHubL5 {
+	f := &nodeHubL5{fakeHub: newFakeHub().withMachine()}
 	f.base.HandleCalls(f.call)
 	return f
 }
 
 // setSessions sets machine's sessions, as the root fake's setSessions does.
-func (f *nodeHub) setSessions(machine string, list ...proto.Session) {
+func (f *nodeHubL5) setSessions(machine string, list ...proto.Session) {
 	f.base.SetSessions(machine, list...)
 }
 
 // setItems sets what session.items answers, as the root fake's setItems does.
-func (f *nodeHub) setItems(items ...proto.Item) {
+func (f *nodeHubL5) setItems(items ...proto.Item) {
 	f.mu.Lock()
 	f.items = items
 	f.mu.Unlock()
 }
 
 // answerNode has the machines' nodes answer method with answer, as the root fake's answerNode does.
-func (f *nodeHub) answerNode(method string, answer nodeAnswer) {
+func (f *nodeHubL5) answerNode(method string, answer nodeAnswer) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.nodes == nil {
@@ -71,7 +72,7 @@ func (f *nodeHub) answerNode(method string, answer nodeAnswer) {
 // call is the root fake's DeviceCall for the calls the views make here: a machine it does not list is no device; a
 // method answerNode set answers itself; session.get is the listed session; session.items is what setItems set (these
 // tests page nothing and send nothing, so the root's pages and sent items are none); any other method answers {}.
-func (f *nodeHub) call(ctx context.Context, machine, method string, params any) (any, error) {
+func (f *nodeHubL5) call(ctx context.Context, machine, method string, params any) (any, error) {
 	list, err := f.base.Sessions(ctx, machine)
 	if err != nil {
 		return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, machine)
@@ -102,27 +103,27 @@ func (f *nodeHub) call(ctx context.Context, machine, method string, params any) 
 	return map[string]any{}, nil
 }
 
-// nodeHost is the root's newServiceOn Service for these tests: the views on f with store as their database.
-type nodeHost struct {
-	*nodeHub
+// nodeHostL5 is the root's newServiceOn Service for these tests: the views on f with store as their database.
+type nodeHostL5 struct {
+	*nodeHubL5
 	store platform.Store
 }
 
-// newNodeComponent is the root's newServiceOn(t, f, st): the views on f with st as their database (the root wraps a
+// newNodeComponentL5 is the root's newServiceOn(t, f, st): the views on f with st as their database (the root wraps a
 // *db.DB in repositorystore.New, so a test that hands it one passes that).
-func newNodeComponent(t testing.TB, f *nodeHub, st platform.Store) *Component {
+func newNodeComponentL5(t testing.TB, f *nodeHubL5, st platform.Store) *Component {
 	t.Helper()
-	return New(&nodeHost{nodeHub: f, store: st})
+	return New(&nodeHostL5{nodeHubL5: f, store: st})
 }
 
-func (h *nodeHost) Store() platform.Store { return h.store }
+func (h *nodeHostL5) Store() platform.Store { return h.store }
 
 // ConversationAvailable is the root's conversationAvailable: nil, as no conversation here is deleted or a web bundle
 // review's.
-func (h *nodeHost) ConversationAvailable(context.Context, string, string) error { return nil }
+func (h *nodeHostL5) ConversationAvailable(context.Context, string, string) error { return nil }
 
 // ConversationEvent is the root's conversationEvent: ev told to the apps as JSON (no conversation here is deleted).
-func (h *nodeHost) ConversationEvent(ctx context.Context, _ string, ev any) {
+func (h *nodeHostL5) ConversationEvent(ctx context.Context, _ string, ev any) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return
@@ -135,7 +136,7 @@ func (h *nodeHost) ConversationEvent(ctx context.Context, _ string, ev any) {
 
 // BroadcastFeedItem is the root's broadcastFeedItem: item told to the apps as a feed change (no conversation here is
 // deleted).
-func (h *nodeHost) BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
+func (h *nodeHostL5) BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
 	h.ConversationEvent(ctx, conversation, assistantwire.FeedEvent{
 		Conversation: conversation,
 		Item:         item,
@@ -144,7 +145,7 @@ func (h *nodeHost) BroadcastFeedItem(ctx context.Context, conversation string, i
 }
 
 // ScrubViewError is the root's scrubViewError.
-func (h *nodeHost) ScrubViewError(e string) string { return scrubViewError(e) }
+func (h *nodeHostL5) ScrubViewError(e string) string { return scrubViewError(e) }
 
 // The root's scrubViewError and its patterns (context_view_errors.go), verbatim.
 
@@ -166,7 +167,7 @@ func scrubViewError(e string) string {
 
 // inlineFullHub is the root's inlineFullHub: the node answers session.item with full.
 type inlineFullHub struct {
-	*nodeHost
+	*nodeHostL5
 	full proto.Item
 }
 
@@ -178,13 +179,13 @@ func (h inlineFullHub) Call(ctx context.Context, device, method string, params, 
 		}
 		return json.Unmarshal(raw, out)
 	}
-	return h.nodeHost.Call(ctx, device, method, params, out)
+	return h.nodeHostL5.Call(ctx, device, method, params, out)
 }
 
 // recordingInlineHub is the root's recordingInlineHub, as far as these tests read it: the assistant_view_block events
 // the views told the apps.
 type recordingInlineHub struct {
-	*nodeHub
+	*nodeHubL5
 }
 
 type inlineViewBroadcast struct {
@@ -359,12 +360,12 @@ const antigravityInlineCard = "```persona-view\n" +
 
 // newViewService is the root's newViewService (views_test.go): the views on the in-memory card store, with
 // conversations conversation-a and conversation-b and the ordinary session "ordinary" on server.
-func newViewService(t *testing.T) (*Component, *nodeHub, *fakeViewsStore) {
+func newViewService(t *testing.T) (*Component, *nodeHubL5, *fakeViewsStore) {
 	t.Helper()
-	f := newNodeHub()
+	f := newNodeHubL5()
 	f.setSessions("server", proto.Session{SessionID: "conversation-a", Assistant: true}, proto.Session{SessionID: "conversation-b", Assistant: true}, proto.Session{SessionID: "ordinary", Assistant: false})
 	st := &fakeViewsStore{}
-	s := newNodeComponent(t, f, st)
+	s := newNodeComponentL5(t, f, st)
 	return s, f, st
 }
 

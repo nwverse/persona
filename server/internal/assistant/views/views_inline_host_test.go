@@ -26,11 +26,11 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
-	f := newNodeHub()
+	f := newNodeHubL5()
 	conversation := "unwatched-" + randomHex(8)
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true}, proto.Session{SessionID: "ordinary"})
 	f.setItems(proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "A long conclusion before the card", FullSize: 100000})
-	h := inlineFullHub{nodeHost: &nodeHost{nodeHub: f, store: database}, full: proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[]}\n```\n"}}
+	h := inlineFullHub{nodeHostL5: &nodeHostL5{nodeHubL5: f, store: database}, full: proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[]}\n```\n"}}
 	s := New(h)
 	ref := assistantwire.SessionRef{MachineID: "server", SessionID: conversation}
 	s.RegisterInlineTurn(ctx, assistantwire.SessionRef{MachineID: "server", SessionID: "ordinary"})
@@ -46,9 +46,9 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 }
 
 func TestInlineViewPageRepairsWithoutRecordingErrors(t *testing.T) {
-	f := newNodeHub()
+	f := newNodeHubL5()
 	st := newMemInlineViewStore()
-	s := newNodeComponent(t, f, st)
+	s := newNodeComponentL5(t, f, st)
 	const sid = "history-with-invalid-view"
 	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusDone})
 	full := proto.Item{
@@ -74,9 +74,9 @@ func TestInlineViewPageRepairsWithoutRecordingErrors(t *testing.T) {
 }
 
 func TestInlineViewPageSkipsKnownKeysAndRegistersMissingBlocks(t *testing.T) {
-	f := newNodeHub()
+	f := newNodeHubL5()
 	st := newMemInlineViewStore()
-	s := newNodeComponent(t, f, st)
+	s := newNodeComponentL5(t, f, st)
 	const sid = "history-with-known-view"
 	f.setSessions("server", proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusInterrupted})
 	p := assistantwire.SessionItems{MachineID: "server", SessionID: sid, Items: []proto.Item{{
@@ -94,9 +94,9 @@ func TestInlineViewPageSkipsKnownKeysAndRegistersMissingBlocks(t *testing.T) {
 
 func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 	ctx := context.Background()
-	f := newNodeHub()
+	f := newNodeHubL5()
 	st := newMemInlineViewStore()
-	s := newNodeComponent(t, f, st)
+	s := newNodeComponentL5(t, f, st)
 	conversation := "inline-newest-first-full-cache"
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true, Status: proto.StatusDone})
 	ref := assistantwire.SessionRef{MachineID: "server", SessionID: conversation}
@@ -250,12 +250,12 @@ func TestInlineViewsNewestFirstAndSkipsRescannedFullText(t *testing.T) {
 
 func TestInlineViewWorkingPaginatedHistoryVsMidTurnWindow(t *testing.T) {
 	ctx := context.Background()
-	f := newNodeHub()
-	h := &recordingInlineHub{nodeHub: f}
+	f := newNodeHubL5()
+	h := &recordingInlineHub{nodeHubL5: f}
 	st := newMemInlineViewStore()
 	// The root built its Service on h, whose Broadcast recorded the blocks; here h.viewBlocks reads the events the
 	// views tell f's apps, so the component sits on f.
-	s := newNodeComponent(t, f, st)
+	s := newNodeComponentL5(t, f, st)
 
 	const sid = "agy-paged-working"
 	f.setSessions("server", proto.Session{SessionID: sid, Agent: "agy", Assistant: true, Status: proto.StatusWorking, Rev: 505})

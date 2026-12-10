@@ -20,7 +20,7 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	f := newNodeHub()
+	f := newNodeHubL5()
 	conversation := "view-test-" + randomHex(8)
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true})
 	slot := func() *Component {
@@ -29,7 +29,7 @@ func TestViewsSnapshotFollowsAnotherProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(database.Close)
-		return newNodeComponent(t, f, repositorystore.New(database))
+		return newNodeComponentL5(t, f, repositorystore.New(database))
 	}
 	blue, green := slot(), slot()
 	out, err := blue.ToolView(ctx, "server", conversation, "view_show", json.RawMessage(`{"view":{"fallback":"Before","sections":[]}}`))
