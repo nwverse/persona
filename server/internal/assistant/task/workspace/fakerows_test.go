@@ -202,6 +202,42 @@ func TestProjectCountsFollowTheListRollupWhenGiven(t *testing.T) {
 	}
 }
 
+func TestProjectSidebarCountsACarriedStepThatNeedsYouOnlyWhenItsParentDoesNot(t *testing.T) {
+	needsYou := assistantwire.TodoBoardSectionKeyNeedsYou
+	waiting := assistantwire.TodoBoardSectionKeyWaiting
+	viewNeedsYou := &assistantwire.TodoSummary{Section: assistantwire.TodoListSectionNeedsYou}
+	in := rows(
+		&fakeRow{id: "ask", section: needsYou},
+		// Surfaced (its section needs you) and folded (only its view does) steps the parent carries, and one it does
+		// not carry: an outside decision.
+		&fakeRow{id: "ask-surfaced", partOf: "ask", section: needsYou, carriable: true},
+		&fakeRow{id: "ask-folded", partOf: "ask", section: waiting, carriable: true, view: viewNeedsYou},
+		&fakeRow{id: "ask-decision", partOf: "ask", section: needsYou},
+		&fakeRow{id: "work", section: assistantwire.TodoBoardSectionKeyInProgress},
+		&fakeRow{id: "work-surfaced", partOf: "work", section: needsYou, carriable: true},
+		&fakeRow{id: "work-folded", partOf: "work", section: waiting, carriable: true, view: viewNeedsYou},
+	)
+	list := assistantwire.TodoCounts{NeedsYou: 4, Open: 7}
+	board := Project(in, nil, true, false, &list)
+
+	nodes := map[wireids.TodoID]assistantwire.TodoBoardSidebarNode{}
+	for _, n := range board.SidebarTree {
+		nodes[n.TodoID] = n
+	}
+	// A parent that needs you already counts its carried steps' asks; one that does not counts them.
+	for id, want := range map[wireids.TodoID]int{"ask": 2, "work": 2} {
+		if n, ok := nodes[id]; !ok || n.NeedsYouCount != want {
+			t.Fatalf("sidebar node %s = %+v, want %d that need you", id, n, want)
+		}
+	}
+	if n := nodes["ask"]; !reflect.DeepEqual(n.ChildIds, ids("ask-folded")) || !reflect.DeepEqual(n.SurfacedChildIds, ids("ask-decision", "ask-surfaced")) {
+		t.Fatalf("ask node = %+v, want ask-folded folded and both other steps surfaced", n)
+	}
+	if n := nodes["work"]; !reflect.DeepEqual(n.ChildIds, ids("work-folded")) || !reflect.DeepEqual(n.SurfacedChildIds, ids("work-surfaced")) {
+		t.Fatalf("work node = %+v, want work-folded folded and work-surfaced surfaced", n)
+	}
+}
+
 func TestProjectOrdersDirectionGroups(t *testing.T) {
 	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	in := rows(
