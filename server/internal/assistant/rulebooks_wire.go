@@ -189,7 +189,7 @@ func (h tonecardsHost) Lang(ctx context.Context) assistantwire.ToneLang {
 func (h tonecardsHost) Changed(context.Context, assistantwire.ToneRevision) {}
 
 // AskOwner puts ask on the owner's phone: an outward decision when the change can reach what is written as the owner.
-// An extension has at most toneProposalsEach cards waiting at once, all of them toneProposalsMost (tone_busy).
+// An extension has at most toneProposalsEach cards waiting at once, and all extensions 8 (ownerSettingsCard): tone_busy.
 func (h tonecardsHost) AskOwner(ctx context.Context, ask tonecards.Ask) (assistantwire.ToneApprovalID, error) {
 	class, ix := proto.DecisionOwnerKnows, proto.Interaction{}
 	if ask.Outward() {
