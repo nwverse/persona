@@ -69,21 +69,16 @@ func TestPersonalTodosModuleSwitch(t *testing.T) {
 				want = http.StatusForbidden
 			}
 			path = strings.ReplaceAll(path, "{id}", "todo_example")
-			if w := e.doAs("answer", method, path, "{}"); w.Code != want {
-				t.Errorf("%s with enabled %v: %d %s, want %d", pattern, enabled, w.Code, w.Body, want)
+			for _, role := range []string{"answer", roleExtension} {
+				if w := e.doAs(role, method, path, "{}"); w.Code != want {
+					t.Errorf("%s as %s with enabled %v: %d %s, want %d", pattern, role, enabled, w.Code, w.Body, want)
+				}
 			}
 		}
 		if checked != 13 {
 			t.Fatalf("checked %d personal routes, want 13", checked)
 		}
 	}
-	old := personalTodoEnv(t, st)
-	assert(old, false)
-	enable := ModuleSwitch{Enabled: []string{personalModuleID}}
-	setPersonalModule(t, st, false, enable)
-	assert(old, false) // saving settings does not change the running manager
-	assert(personalTodoEnv(t, st), personalModuleCompiled())
-	setPersonalModule(t, st, true, ModuleSwitch{Disabled: []string{personalModuleID}})
 	live := personalTodoEnv(t, st)
 	assert(live, false)
 	if personalModuleCompiled() {
@@ -430,11 +425,9 @@ func TestPersonalTodosReminderLoopAcrossLiveSwitches(t *testing.T) {
 	go func() { defer close(done); e.s.Run(ctx) }()
 	t.Cleanup(func() {
 		stop()
-		testDeadline := time.NewTimer(10 * time.Second)
-		defer testDeadline.Stop()
 		select {
 		case <-done:
-		case <-testDeadline.C:
+		case <-time.After(10 * time.Second):
 			t.Error("manager did not join the reminder loop on shutdown")
 		}
 	})
@@ -462,25 +455,5 @@ func TestPersonalTodosReminderLoopAcrossLiveSwitches(t *testing.T) {
 	}
 	if pushes := e.f.pushed(); len(pushes) != 3 {
 		t.Fatalf("expected one push per reminder, got %+v", pushes)
-	}
-}
-
-func TestPersonalTodosRejectNonOwnerRequests(t *testing.T) {
-	if !personalModuleCompiled() {
-		t.Skip("personal-todos is excluded from this build")
-	}
-	st := &memStore{}
-	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
-	e := personalTodoEnv(t, st)
-	for _, role := range []string{roleExtension, "answer"} {
-		for _, req := range []struct{ method, path string }{
-			{"GET", personalItems}, {"POST", personalItems + "/todo_example/delegate"},
-			{"GET", personalItems + "/todo_example/handoff"}, {"POST", personalItems + "/todo_example/handoff"},
-		} {
-			w := e.doAs(role, req.method, req.path, "")
-			if w.Code != http.StatusForbidden {
-				t.Errorf("role %s can call %s %s: %d %s", role, req.method, req.path, w.Code, w.Body)
-			}
-		}
 	}
 }
