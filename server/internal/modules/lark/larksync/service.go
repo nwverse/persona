@@ -377,8 +377,10 @@ type Service struct {
 	ownerMu  sync.Mutex
 	ownerAsk *ownerAsk
 	ownerSeq int
-	// ownerPoll replaces the wait between polls of the owner's device authorization (tests).
-	ownerPoll time.Duration
+	// ownerPoll replaces the wait between polls of the owner's device authorization (tests); ownerJoined runs when a
+	// meeting has joined the authorization under way and the lock is let go (tests).
+	ownerPoll   time.Duration
+	ownerJoined func()
 }
 
 // NewService constructs a Lark user sync service over host.

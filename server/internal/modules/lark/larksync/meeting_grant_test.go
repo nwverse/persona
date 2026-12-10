@@ -373,7 +373,7 @@ func TestAskOwnerReplacesOneAboutToRunOut(t *testing.T) {
 	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
 		t.Fatal(err)
 	}
-	w.advance(300*time.Second - ownerShareMin + time.Second) // the fake's authorizations last 300 s
+	w.advance(3*time.Minute + time.Second) // the fake's authorizations last 300 s: 119 s left, under two minutes
 	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -440,5 +440,56 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 		case <-deadline:
 			t.Fatalf("timed out waiting for %s", what)
 		}
+	}
+}
+
+// NB-R2-1: a meeting that joins the authorization under way just as the only other meeting waiting for it ends keeps
+// it polled. It joins under the lock that stopping the ask takes, so the ask is never stopped with a meeting still
+// waiting on it. The hook ends the other meeting at the moment the lock is let go, deterministically: before the fix,
+// the join registered after that moment, on an ask already stopped.
+func TestAskOwnerJoinWhileTheLastOtherMeetingEnds(t *testing.T) {
+	w, _, _, _ := newOwnerWorld(t)
+	first, endFirst := context.WithCancel(t.Context())
+	if _, err := w.svc.AskOwner(first, "ou_owner", MeetingScope, nil); err != nil {
+		t.Fatal(err)
+	}
+	waiters := func() int {
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		if w.svc.ownerAsk == nil {
+			return -1
+		}
+		return len(w.svc.ownerAsk.waiters)
+	}
+	firstGone := func() bool { // the first meeting's place (the first one this service gave) is gone
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		if w.svc.ownerAsk == nil {
+			return true
+		}
+		_, ok := w.svc.ownerAsk.waiters[1]
+		return !ok
+	}
+	w.svc.ownerJoined = func() {
+		endFirst()
+		waitFor(t, "the first meeting to stop waiting", firstGone)
+	}
+	told := make(chan struct{}, 1)
+	if !w.svc.AwaitOwner(t.Context(), "ou_owner", func() { told <- struct{}{} }) {
+		t.Fatal("the second meeting found no authorization under way")
+	}
+	w.svc.ownerJoined = nil
+	if n := waiters(); n != 1 {
+		t.Fatalf("waiters = %d once the first meeting ended, want the one that joined (-1: the ask was stopped under it)", n)
+	}
+	w.ua.mu.Lock()
+	w.ua.devicePoll = []larksyncwire.DevicePoll{{Status: larksyncwire.DeviceDone, Token: larksyncwire.Token{AccessToken: "acc-meet",
+		RefreshToken: "ref-meet", ExpiresAt: w.now().Add(2 * time.Hour), OpenID: "ou_owner", TenantKey: "t1",
+		Scopes: []string{MeetingScope, scopeOffline}}}}
+	w.ua.mu.Unlock()
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the meeting that joined was never told the grant came in")
 	}
 }
