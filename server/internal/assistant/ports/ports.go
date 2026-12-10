@@ -89,7 +89,7 @@ type Devices interface {
 	// Sessions copies the whole list out: the caller owns its rows (not their slices, shared and never written into).
 	Sessions(id string) ([]proto.Session, bool)
 	// AppendSessions is Sessions appended to dst: a reader that copies the same machine's list again and again passes
-	// its last copy as dst[:0] and keeps one array (liveLoop).
+	// its last copy as dst[:0] and keeps one array (fleetlive's Loop).
 	AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool)
 	// SessionsWhere copies out only the sessions keep accepts, read in place under the devices' lock (keep must not
 	// change or keep them, nor call the devices): a view that keeps a few rows of a busy machine copies only those.
