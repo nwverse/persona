@@ -300,9 +300,9 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 	}}, nil
 }
 
-// LoadFactbooks are the managed factbooks the owner set up (assistant.factbooks), each valid one in the order saved.
+// loadFactbooks are the managed factbooks the owner set up (assistant.factbooks), each valid one in the order saved.
 // The pure configuration policy lives in internal/assistant/factbooks.
-func (s *Component) LoadFactbooks(ctx context.Context) []assistantwire.FactbookConfig {
+func (s *Component) loadFactbooks(ctx context.Context) []assistantwire.FactbookConfig {
 	if !s.host.StoreInstalled() {
 		return []assistantwire.FactbookConfig{}
 	}
@@ -317,7 +317,7 @@ func (s *Component) LoadFactbooks(ctx context.Context) []assistantwire.FactbookC
 
 // GetFactbooks is assistant.factbooks as saved, a JSON list.
 func (c *Component) GetFactbooks(ctx context.Context) (string, error) {
-	raw, err := json.Marshal(c.LoadFactbooks(ctx))
+	raw, err := json.Marshal(c.loadFactbooks(ctx))
 	return "now: " + string(raw) + "\n", err
 }
 
@@ -328,7 +328,7 @@ func (c *Component) SetFactbooks(ctx context.Context, raw json.RawMessage) (*Cha
 	if err != nil {
 		return nil, factbooks.BadSettingsError(err)
 	}
-	before := c.LoadFactbooks(ctx)
+	before := c.loadFactbooks(ctx)
 	if factbooks.SameConfigs(before, value) || len(before) == 0 && len(value) == 0 {
 		return &Change{summary: factbooks.UnchangedSummary(c.host.Lang(ctx))}, nil
 	}

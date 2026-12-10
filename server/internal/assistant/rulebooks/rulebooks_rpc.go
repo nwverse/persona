@@ -63,7 +63,7 @@ func (c *Component) Request(ctx context.Context, method string, params json.RawM
 				return nil, true, rulebookDenied(method, extwire.ScopeAssistantEntriesRead)
 			}
 		}
-		return assistantwire.RulebooksListResult{Rulebooks: c.LoadRulebooks(ctx), Factbooks: c.LoadFactbooks(ctx)}, true, nil
+		return assistantwire.RulebooksListResult{Rulebooks: c.LoadRulebooks(ctx), Factbooks: c.loadFactbooks(ctx)}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
 		// The entry bytes are decoded apart from the envelope: the outer
 		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
@@ -451,7 +451,7 @@ func wireLedgerIDs(in []string) []assistantwire.LedgerEntryID {
 type factbookHost struct{ s *Component }
 
 func (h factbookHost) Configs(ctx context.Context) []assistantwire.FactbookConfig {
-	return h.s.LoadFactbooks(ctx)
+	return h.s.loadFactbooks(ctx)
 }
 
 func (h factbookHost) Store() factbooks.Store {

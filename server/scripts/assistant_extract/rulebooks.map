@@ -21,7 +21,8 @@
 # copies below); the moved tests without the root's shard tag, with copies of the root's example rulebook and rule
 # (rulebooks/shared_test.go); doc comments and comments that name a moved file or symbol; and rulebooks/hooks.go, for
 # what only the root's view tests take (the views' push, pending state and debounce, sendRulebookView and
-# rulebookViewChanged, and the three reasons), which this map keeps unexported.
+# rulebookViewChanged, and the three reasons), which this map keeps unexported. A later commit makes LoadFactbooks
+# loadFactbooks, which only a root test read outside the component, and gives that test the hook FactbookConfigs.
 #
 # What stays in the root, and why: leader_rulebooks.go (a leader's rulebooks in its context; #19908's lane owns it)
 # and the settings tool's list (settings_tool.go), which read the rulebooks through one-line forwarders in
@@ -43,7 +44,8 @@ ident exampleRulebook exampleRulebook
 ident exampleRule exampleRule
 
 # What the rest of the package uses of the set, under the component's names (LoadRulebooks, LoadFactbooks and
-# RenderRulebook are exported already; RenderRulebook becomes Render by hand).
+# RenderRulebook are exported already; RenderRulebook becomes Render by hand, and a later commit makes LoadFactbooks
+# loadFactbooks).
 export rulebookActive Active
 export rulebookEntries Entries
 export getRulebooks GetRulebooks

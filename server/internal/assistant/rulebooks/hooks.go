@@ -8,10 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The rulebooks' test hooks (#7891): what only the root's view tests (rulebook_materialize_test.go) take of the
-// component, because they still push the views through the whole Service and its devices. Each goes when the last
-// root test that uses it moves into this package (docs/server/architecture.md "The assistant root package"). The names
-// are the component's own: a hook production code could name by accident can never be deleted.
+// The rulebooks' test hooks (#7891): what only the root's view tests (rulebook_materialize_test.go) and its factbooks
+// settings test (rulebooks_test.go) take of the component, because they still run the rulebooks through the whole
+// Service and its devices. Each goes when the last root test that uses it moves into this package
+// (docs/server/architecture.md "The assistant root package"). The names are the component's own: a hook production
+// code could name by accident can never be deleted.
 
 // Why a view is pushed, as the root's view tests send and read it.
 const (
@@ -19,6 +20,11 @@ const (
 	ViewExpiry    = rulebookViewExpiry
 	ViewReconnect = rulebookViewReconnect
 )
+
+// FactbookConfigs are the managed factbooks the owner set up, each valid one in the order saved (loadFactbooks).
+func (c *Component) FactbookConfigs(ctx context.Context) []assistantwire.FactbookConfig {
+	return c.loadFactbooks(ctx)
+}
 
 // SendView renders cfg from entries at now and has its computer write it, as a push does (sendRulebookView).
 func (c *Component) SendView(ctx context.Context, cfg assistantwire.RulebookConfig, entries []proto.AssistantEntry, now time.Time, reason string, force bool) {

@@ -325,7 +325,7 @@ func TestFactbookSettingsWiring(t *testing.T) {
 	if _, err := change.apply(ctx); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	got := e.s.rulebooks().LoadFactbooks(ctx)
+	got := e.s.rulebooks().FactbookConfigs(ctx)
 	if len(got) != 1 || got[0].Slug != "book-a" || !got[0].ExtensionSelfWrite || !slices.Equal(got[0].AllowedExtensions, []string{"ext-a"}) {
 		t.Fatalf("saved factbooks: %+v", got)
 	}

@@ -1641,9 +1641,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`leader_rulebooks.go`, which #19908's lane owns), and so does the settings tool's list; both read the component
   through one-line forwarders under the names they had (`LoadRulebooks`, `rulebookEntries`, `RenderRulebook`,
   `rulebookActive`, the four settings get/set), so neither changed. The root's integration tests stay in the root
-  while they build a `Service`; its view tests reach the copies' state through `hooks.go`, and the tests that need no
-  root production code (the rendering, the setting's check, an entry's scope and id, the write's strict params) are
-  the component's own.
+  while they build a `Service`; its view tests reach the copies' state, and its factbooks settings test the saved
+  factbooks, through `hooks.go`, and the tests that need no root production code (the rendering, the setting's check,
+  an entry's scope and id, the write's strict params) are the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
