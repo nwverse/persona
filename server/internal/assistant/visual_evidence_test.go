@@ -1757,3 +1757,244 @@ func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
 		t.Fatalf("to-do images must require individual inspection, risk = %q", risk)
 	}
 }
+
+// TestTaskReviewNamesRejectedScreenshotAndMarksItUnavailable is the focused acceptance test for #28548:
+// one screenshot inside the configured artifact root is prepared and rendered; one outside every
+// allowed root is rejected, named with its reason in the task_review result, rendered as an
+// "Image unavailable" marker next to its label on the card, and exposed to clients as
+// unavailable without an image URL. The card is still sent (fail-open).
+func TestTaskReviewNamesRejectedScreenshotAndMarksItUnavailable(t *testing.T) {
+	needsLarkLayer(t)
+	pngBytes := visualTestPNG(t)
+
+	s, f, todo, posts, _ := conclusionService(t, true)
+	f.setLocale(string(i18n.En))
+	ctx := context.Background()
+
+	// Allowed image: inside the hub-local decision scratch root.
+	root := t.TempDir()
+	s.decisionScratchRoot = root
+	allowed := filepath.Join(root, "allowed-chart.png")
+	if err := os.WriteFile(allowed, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Rejected image: a real PNG outside the scratch root (and outside the bound agent Cwd).
+	outsideDir := t.TempDir()
+	rejected := filepath.Join(outsideDir, "outside-evidence.png")
+	if err := os.WriteFile(rejected, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var uploads atomic.Int32
+	f.answerApp(AppFeishu, FeishuUploadImage, func(raw json.RawMessage) (any, error) {
+		uploads.Add(1)
+		return map[string]any{"image_key": "img_v3_allowed_28548"}, nil
+	})
+
+	hubMachine := strings.TrimSpace(s.settings(ctx).MachineID)
+	if hubMachine == "" {
+		t.Fatal("fixture requires a host machine id")
+	}
+
+	waitsForReview(t, s, f, todo.ID, "Evidence captures are ready.")
+	res := reviewTask(t, s, todo.ID, map[string]any{
+		"verdict":         "needs_user",
+		"reason":          "Choose the release window.",
+		"recommend":       "Ship today",
+		"cost_of_waiting": "The release slips a day.",
+		"options": []map[string]any{
+			{"label": "Ship today", "leads_to": "Release the evidence-backed build."},
+			{"label": "Wait", "leads_to": "Keep investigating."},
+		},
+		"visual_evidence": map[string]any{"screenshots": []map[string]any{
+			{"label": "Allowed chart", "path": allowed, "machine_id": hubMachine},
+			{"label": "Outside scratch", "path": rejected, "machine_id": hubMachine},
+		}},
+	})
+
+	// 1. The tool result names the rejected item and why, and says the card still went out.
+	for _, want := range []string{"Outside scratch", "outside", "card"} {
+		if !strings.Contains(strings.ToLower(res), strings.ToLower(want)) {
+			t.Errorf("task_review result missing %q:\n%s", want, res)
+		}
+	}
+	if strings.Contains(res, rejected) {
+		t.Errorf("tool result must not echo the local rejected path:\n%s", res)
+	}
+	if strings.Contains(res, hubMachine) {
+		t.Errorf("tool result must not expose the machine id:\n%s", res)
+	}
+
+	// 2. Exactly one card went out (fail-open), with one rendered image and one unavailable marker.
+	cards := posts()
+	if len(cards) != 1 {
+		t.Fatalf("got %d cards, want exactly 1 (rejected screenshot must not block the card)", len(cards))
+	}
+	card := cards[0]
+	if !strings.Contains(card, "img_v3_allowed_28548") {
+		t.Errorf("card missing the allowed uploaded image key:\n%s", card)
+	}
+	if !strings.Contains(card, "Allowed chart") || !strings.Contains(card, "Outside scratch") {
+		t.Errorf("card must keep both screenshot labels:\n%s", card)
+	}
+	if !strings.Contains(card, i18n.T(i18n.En, "assistant-reports.decision_visual_screenshot_unavailable_badge")) {
+		t.Errorf("card must mark the dropped item with the English unavailable marker:\n%s", card)
+	}
+	for _, leak := range []string{rejected, hubMachine, "outside-evidence.png"} {
+		if strings.Contains(card, leak) {
+			t.Errorf("card leaked local path/machine/id fragment %q:\n%s", leak, card)
+		}
+	}
+	if uploads.Load() != 1 {
+		t.Errorf("upload calls = %d, want exactly 1 (only the allowed image)", uploads.Load())
+	}
+
+	// 3. The sanitized client view carries the unavailable flag for exactly the rejected shot.
+	ask := listedAsk(t, s, todo.ID)
+	ve, ok := ask["visual_evidence"].(map[string]any)
+	if !ok {
+		t.Fatalf("listedAsk missing visual_evidence: %+v", ask)
+	}
+	shots, ok := ve["screenshots"].([]any)
+	if !ok || len(shots) != 2 {
+		t.Fatalf("visual_evidence.screenshots = %#v, want 2 entries", ve["screenshots"])
+	}
+	first := shots[0].(map[string]any)
+	second := shots[1].(map[string]any)
+	if first["unavailable"] == true {
+		t.Errorf("allowed screenshot must not be unavailable: %+v", first)
+	}
+	if first["image_url"] == nil || first["image_url"] == "" {
+		t.Errorf("allowed screenshot must carry an image_url: %+v", first)
+	}
+	if second["unavailable"] != true {
+		t.Errorf("rejected screenshot must be unavailable=true: %+v", second)
+	}
+	if second["image_url"] != nil && second["image_url"] != "" {
+		t.Errorf("rejected screenshot must not carry an image_url: %+v", second)
+	}
+	veRawBytes, err := json.Marshal(ve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	veRaw := string(veRawBytes)
+	for _, forbidden := range []string{rejected, hubMachine, "machine_id", "upload_error", "outside-evidence.png"} {
+		if strings.Contains(veRaw, forbidden) {
+			t.Errorf("client visual_evidence leaked %q: %s", forbidden, veRaw)
+		}
+	}
+}
+
+// TestVisualEvidenceRejectionReasonsNamed covers every deterministic rejection class from #28548:
+// outside the allowed roots, unreadable, too large and wrong type. Each leaves a stable code on the
+// screenshot and the tool-result notice names its label and reason without echoing the path.
+func TestVisualEvidenceRejectionReasonsNamed(t *testing.T) {
+	s, _, todo, _, _ := conclusionService(t, true)
+	ctx := context.Background()
+	pngBytes := visualTestPNG(t)
+
+	root := t.TempDir()
+	s.visualEvidenceRoot = root
+	s.decisionScratchRoot = ""
+
+	outsideDir := t.TempDir()
+	outsidePNG := filepath.Join(outsideDir, "outside.png")
+	if err := os.WriteFile(outsidePNG, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badType := filepath.Join(root, "not-an-image.png")
+	if err := os.WriteFile(badType, []byte("this is definitely not a PNG"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tooLarge := filepath.Join(root, "huge.png")
+	if err := os.WriteFile(tooLarge, make([]byte, visualEvidenceMaxImageBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirAsImage := filepath.Join(root, "a-directory.png")
+	if err := os.Mkdir(dirAsImage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		label string
+		path  string
+		code  string
+	}{
+		{"outside root", "Outside shot", outsidePNG, "invalid_path"},
+		{"wrong type", "Text disguised", badType, "invalid_format"},
+		{"too large", "Huge shot", tooLarge, "too_large"},
+		{"not a regular file", "Directory shot", dirAsImage, "invalid_path"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ask := acceptAsk{VisualEvidence: &visualEvidence{
+				Screenshots: []visualScreenshot{{Label: tc.label, Path: tc.path}},
+			}}
+			s.prepareVisualEvidence(ctx, todoNow(s, todo.ID), &ask)
+			shot := ask.VisualEvidence.Screenshots[0]
+			if shot.UploadError != tc.code {
+				t.Fatalf("UploadError = %q, want %q (shot=%+v)", shot.UploadError, tc.code, shot)
+			}
+			if code := visualScreenshotRejectCode(shot); code != tc.code {
+				t.Fatalf("reject code = %q, want %q", code, tc.code)
+			}
+			notice := visualEvidenceRejectionNotice(ask.VisualEvidence)
+			if !strings.Contains(notice, tc.label) {
+				t.Errorf("notice does not name label %q:\n%s", tc.label, notice)
+			}
+			if !strings.Contains(notice, "Visual evidence warning") || !strings.Contains(notice, "Image unavailable") {
+				t.Errorf("notice lacks warning/marker wording:\n%s", notice)
+			}
+			if strings.Contains(notice, tc.path) {
+				t.Errorf("notice must not contain the local path %q:\n%s", tc.path, notice)
+			}
+			view := ask.VisualEvidence.ToTodoView()
+			if len(view.Screenshots) != 1 || !view.Screenshots[0].Unavailable {
+				t.Fatalf("todo view must mark the shot unavailable: %+v", view.Screenshots)
+			}
+			if view.Screenshots[0].FileIndex != 0 {
+				t.Fatalf("rejected shot must not get an image FileIndex: %+v", view.Screenshots[0])
+			}
+		})
+	}
+}
+
+// TestTaskReviewVisualRejectionNoticeProbesUnprepared covers the can_wait / bot-unavailable path:
+// when no prepared ask carries rejection codes yet, the notice classifies unresolved path shots
+// read-only and still names the rejected item.
+func TestTaskReviewVisualRejectionNoticeProbesUnprepared(t *testing.T) {
+	s, _, todo, _, _ := conclusionService(t, true)
+	outside := filepath.Join(t.TempDir(), "late-outside.png")
+	if err := os.WriteFile(outside, visualTestPNG(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cur := todoNow(s, todo.ID)
+	ve := &visualEvidence{Screenshots: []visualScreenshot{{Label: "Late shot", Path: outside}}}
+	notice := s.taskReviewVisualRejectionNotice(context.Background(), cur, ve)
+	if !strings.Contains(notice, "Late shot") || !strings.Contains(notice, "Visual evidence warning") {
+		t.Fatalf("probe notice must name the rejected item:\n%s", notice)
+	}
+	if strings.Contains(notice, outside) {
+		t.Fatalf("notice must not echo the path:\n%s", notice)
+	}
+	// The probe is read-only: the fallback evidence stays without an error code.
+	if ve.Screenshots[0].UploadError != "" {
+		t.Fatalf("probe mutated fallback evidence: %+v", ve.Screenshots[0])
+	}
+}
+
+// TestVisualEvidenceTransientFailureIsNotPermanentlyMarked ensures timeout/upload failures stay
+// retryable and are not classified as deterministic "image unavailable" rejections.
+func TestVisualEvidenceTransientFailureIsNotPermanentlyMarked(t *testing.T) {
+	ve := &visualEvidence{Screenshots: []visualScreenshot{
+		{Label: "Timeout shot", UploadError: "timeout"},
+		{Label: "Upload failed shot", UploadError: "upload_failed"},
+	}}
+	if visualScreenshotRejectCode(ve.Screenshots[0]) != "" || visualScreenshotRejectCode(ve.Screenshots[1]) != "" {
+		t.Fatalf("transient codes must not be deterministic rejections: %+v", ve.Screenshots)
+	}
+	if notice := visualEvidenceRejectionNotice(ve); notice != "" {
+		t.Fatalf("transient failures must not produce the rejection notice: %s", notice)
+	}
+}
