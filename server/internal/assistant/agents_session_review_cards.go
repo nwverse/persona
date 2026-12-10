@@ -55,25 +55,6 @@ func collectPendingReviewCards(reviews []sessionReview, kept []proto.Interaction
 	return kept
 }
 
-func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Interaction, bool) {
-	reviews, err := s.sessionReviewRecords(ctx)
-	if err != nil {
-		// Keep the cards already published rather than withdrawing a finished result during a store outage.
-		s.fleet.mu.Lock()
-		var kept []proto.Interaction
-		seen := map[string]bool{}
-		for _, p := range s.fleet.interactions {
-			if p.ix.ToolName == sessionReviewTool {
-				kept = append(kept, p.ix)
-				seen[p.ix.ID] = true
-			}
-		}
-		s.fleet.mu.Unlock()
-		return collectPendingReviewCards(reviews, kept, seen), errors.Is(err, errSessionReviewStore)
-	}
-	return collectPendingReviewCards(reviews, nil, nil), true
-}
-
 func (s *Service) applySessionReviewResult(ctx context.Context, e sessionReview, res assistantwire.CodeReviewResult) {
 	if strings.TrimSpace(res.Reply) != "" && res.FailureText == "" && res.Cancelled == "" {
 		s.finishSessionReview(ctx, e, res.Reply)
@@ -303,38 +284,9 @@ func (s *Service) sessionReviewForAnswer(ctx context.Context, id string) (sessio
 	return e, sessionReviewInteraction(e), nil
 }
 
-func (s *Service) startListedReviewWaiter(ctx context.Context, id string) (*askedOne, error) {
-	s.pubMu.Lock()
-	defer s.pubMu.Unlock()
-	e, ix, err := s.sessionReviewForAnswer(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if e.State != sessionReviewPending || !time.Now().Before(ix.ExpiresAt) {
-		return nil, errGone(id)
-	}
-	s.reconcilePhoneAsks([]proto.Interaction{ix}, func(string) bool { return false })
-	s.fleet.askMu.Lock()
-	defer s.fleet.askMu.Unlock()
-	q := s.fleet.asked[id]
-	if q == nil || q.ready == nil {
-		return nil, errGone(id)
-	}
-	return q, nil
-}
-
 func (s *Service) readySessionReview(ctx context.Context, id string) (sessionReview, error) {
-	q, err := s.startListedReviewWaiter(ctx, id)
-	if err != nil {
+	if err := s.awaitListedSessionReview(ctx, id); err != nil {
 		return sessionReview{}, err
-	}
-	select {
-	case <-ctx.Done():
-		return sessionReview{}, ctx.Err()
-	case <-q.ready:
-	}
-	if q.registrationErr != nil {
-		return sessionReview{}, q.registrationErr
 	}
 	e, ix, err := s.sessionReviewForAnswer(ctx, id)
 	if err != nil {
@@ -363,11 +315,8 @@ func (s *Service) prepareSessionReviewAnswer(ctx context.Context, id string, r p
 	if e.State != sessionReviewPending {
 		return true, false, e, "", nil
 	}
-	if r.EditedText != "" {
-		return true, true, e, "", errInvalidEditedAnswer
-	}
-	if r.SelectedSender != "" {
-		return true, true, e, "", errInvalidSenderSelection
+	if err := s.sessionReviewAnswerRefusal(r); err != nil {
+		return true, true, e, "", err
 	}
 	action := codereview.ClassifyAnswer(ix, r)
 	if action == "" {
@@ -396,9 +345,9 @@ func (s *Service) sessionReviewResolve(ctx context.Context, id string, r proto.R
 		return mine, err
 	}
 	if !pending {
-		return true, s.resolveAnswer(ctx, id, r, true, nil, approver)
+		return true, s.resolveSessionReviewAnswer(ctx, id, r, approver)
 	}
-	if err := s.resolveAnswer(ctx, id, r, true, nil, approver); err != nil {
+	if err := s.resolveSessionReviewAnswer(ctx, id, r, approver); err != nil {
 		return true, err
 	}
 	return true, s.finishSessionReviewAnswer(ctx, e, action)

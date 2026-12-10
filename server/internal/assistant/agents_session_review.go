@@ -114,8 +114,6 @@ var (
 	errSessionReviewStore    = errors.New("the independent review book is unavailable")
 )
 
-func newSessionReviewUUID() string { return codereview.NewUUID() }
-
 func cloneSessionReviewDocument(doc sessionReviewDocument) sessionReviewDocument {
 	doc.Reviews = slices.Clone(doc.Reviews)
 	return doc
@@ -123,7 +121,7 @@ func cloneSessionReviewDocument(doc sessionReviewDocument) sessionReviewDocument
 
 // sessionReviewRecords reads the book once. A failed read never becomes an empty book that a later write could erase.
 func (s *Service) sessionReviewRecords(ctx context.Context) ([]sessionReview, error) {
-	if s.storeFn.Load() == nil {
+	if !s.storeInstalled() {
 		return nil, errSessionReviewStore
 	}
 	b := &s.sessionReviews
@@ -147,7 +145,7 @@ func (s *Service) sessionReviewRecords(ctx context.Context) ([]sessionReview, er
 // changeSessionReviews serializes local writers, uses acknowledged CAS on the real store, and updates memory only
 // after the write succeeds. The in-memory test store uses its acknowledged PutSetting; production always has CAS.
 func (s *Service) changeSessionReviews(ctx context.Context, change func(*sessionReviewDocument) error) error {
-	if s.storeFn.Load() == nil {
+	if !s.storeInstalled() {
 		return errSessionReviewStore
 	}
 	b := &s.sessionReviews
@@ -247,7 +245,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot start a review"))
 		return
 	}
-	m, ok := s.fleetMachine(r.PathValue("mid"))
+	machine, ok := s.sessionReviewMachine(r.PathValue("mid"))
 	if !ok {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 		return
@@ -259,7 +257,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	lang := s.models().RequestCtxLang(ctx)
-	c, ok := s.session(ctx, m.ID, r.PathValue("sid"))
+	c, ok := s.session(ctx, machine, r.PathValue("sid"))
 	if !ok || c.Assistant {
 		apierr.WriteCode(w, http.StatusNotFound, "no_session", codereview.Err(lang, "no_session"))
 		return
@@ -280,13 +278,13 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	target := codereview.ResolveTarget(req, reviewCode, c.Launcher)
 	now := time.Now().UTC()
 	e := sessionReview{
-		ID: sessionReviewPrefix + randomHex(8), MachineID: m.ID, SessionID: c.SessionID,
+		ID: sessionReviewPrefix + randomHex(8), MachineID: machine, SessionID: c.SessionID,
 		ReviewerID: codereview.NewUUID(), SessionTitle: agentLabel(c), Cwd: c.Cwd, ReviewCwd: cwd,
 		Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
 		Language: string(lang), StartedAt: now, State: sessionReviewRunning,
 	}
 	if err := s.changeSessionReviews(ctx, func(doc *sessionReviewDocument) error {
-		if _, running := sessionReviewRunningOn(doc.Reviews, m.ID, c.SessionID); running {
+		if _, running := sessionReviewRunningOn(doc.Reviews, machine, c.SessionID); running {
 			return errSessionReviewRunning
 		}
 		doc.Reviews = append(doc.Reviews, e)
@@ -299,7 +297,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	rev, scope, err := s.reviewChange(ctx, m.ID, cwd)
+	rev, scope, err := s.reviewChange(ctx, machine, cwd)
 	if err != nil {
 		s.abortSessionReview(ctx, e, "no_diff")
 		apierr.Call(w, err)
@@ -324,11 +322,11 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	rctx, rcancel := context.WithTimeout(ctx, sessionReviewStartWait)
 	resolved, _, err := s.models().ResolveLaunch(rctx, models.LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
-			Machine: m.ID, Workdir: cwd, Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
+			Machine: machine, Workdir: cwd, Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
 			Capability: "readonly", ReadonlyWork: true,
 		},
 		DraftFn:            launchadapt.DraftFromSessionReview,
-		Caller:             assistantwire.LaunchCallerInput{Ceiling: "readonly", ParentMachine: m.ID, ParentSession: c.SessionID, Outbound: "denied"},
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "readonly", ParentMachine: machine, ParentSession: c.SessionID, Outbound: "denied"},
 		SkipModelDefaults:  true,
 		KeepLegacyDefaults: true,
 		OutAgent:           &startAgent,
@@ -349,14 +347,14 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	e.Effort = cmp.Or(resolved.Effort, e.Effort)
 
 	coord, host := s.codeReviewCoord(), s.codeReviewHost()
-	sfKey := codereview.BuildKey(wireids.MachineID(m.ID), cmp.Or(rev.Root, cwd), *rev, e.Launcher, e.Model, e.Effort, proto.ModePlan)
+	sfKey := codereview.BuildKey(wireids.MachineID(machine), cmp.Or(rev.Root, cwd), *rev, e.Launcher, e.Model, e.Effort, proto.ModePlan)
 	fl, waiterID, isLeader := coord.Flights().Acquire(sfKey)
 	coord.BindFlight(e.ID, fl, waiterID)
 	if !isLeader {
 		select {
 		case <-fl.Started():
 		case <-ctx.Done():
-			coord.ReleaseOrClean(ctx, host, e.ID, m.ID, "", "")
+			coord.ReleaseOrClean(ctx, host, e.ID, machine, "", "")
 			s.abortSessionReview(context.WithoutCancel(ctx), e, "cancelled")
 			apierr.Write(w, http.StatusRequestTimeout, ctx.Err())
 			return
@@ -377,7 +375,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 			v.ReviewerID, v.Worktree, v.Scope, v.Launcher, v.Model, v.Effort = e.ReviewerID, e.Worktree, e.Scope, e.Launcher, e.Model, e.Effort
 			return nil
 		}); err != nil {
-			coord.ReleaseOrClean(ctx, host, e.ID, m.ID, e.ReviewerID, e.Worktree)
+			coord.ReleaseOrClean(ctx, host, e.ID, machine, e.ReviewerID, e.Worktree)
 			s.abortSessionReview(ctx, e, "store")
 			apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
 			return
@@ -393,7 +391,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	failFlight := func(wt, why string) {
 		published = true
 		info, clean := coord.Flights().PublishStart(fl, assistantwire.CodeReviewStartInfo{
-			MachineID: wireids.MachineID(m.ID), Worktree: wt, FailureText: why,
+			MachineID: wireids.MachineID(machine), Worktree: wt, FailureText: why,
 			Outcome: assistantwire.AutoReviewOutcomeFailed, CloseAction: assistantwire.CodeReviewCloseSessionStop,
 		})
 		if clean {
@@ -407,10 +405,10 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	ask := codereview.SessionReviewAsks(ctx, host, m.ID, c.SessionID)
+	ask := codereview.SessionReviewAsks(ctx, host, machine, c.SessionID)
 	var snap proto.WorktreeSnapshot
 	qctx, cancel := context.WithTimeout(ctx, sessionReviewStartWait)
-	err = s.call(qctx, m.ID, "worktree.snapshot", map[string]any{"cwd": cwd, "name_hint": c.Title}, &snap)
+	err = s.call(qctx, machine, "worktree.snapshot", map[string]any{"cwd": cwd, "name_hint": c.Title}, &snap)
 	cancel()
 	if err != nil || snap.Path == "" {
 		failFlight("", errText(err))
@@ -423,7 +421,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.Worktree = snap.Path
-	if info, clean := coord.Flights().SetWorktree(fl, wireids.MachineID(m.ID), snap.Path, assistantwire.CodeReviewCloseSessionStop); clean {
+	if info, clean := coord.Flights().SetWorktree(fl, wireids.MachineID(machine), snap.Path, assistantwire.CodeReviewCloseSessionStop); clean {
 		coord.CleanResources(ctx, host, fl, info)
 	}
 	if err := s.mutateSessionReview(ctx, e.ID, func(v *sessionReview) error {
@@ -449,7 +447,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	}
 	sctx, cancel := context.WithTimeout(ctx, sessionReviewStartWait)
 	started, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{
-		ParentMachine: m.ID, ParentSession: c.SessionID, Origin: sourceReview,
+		ParentMachine: machine, ParentSession: c.SessionID, Origin: sourceReview,
 	})
 	cancel()
 	if err == nil && (started.SessionID == "" || started.StartError != "") {
@@ -464,7 +462,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	e.ReviewerID = started.SessionID // a node that assigned its own id is correlated by this acknowledged answer
 	published = true
 	if info, clean := coord.Flights().PublishStart(fl, assistantwire.CodeReviewStartInfo{
-		MachineID: wireids.MachineID(m.ID), ReviewerSessionID: wireids.SessionID(e.ReviewerID), Worktree: snap.Path,
+		MachineID: wireids.MachineID(machine), ReviewerSessionID: wireids.SessionID(e.ReviewerID), Worktree: snap.Path,
 		Launcher: e.Launcher, Model: e.Model, Effort: e.Effort, CloseAction: assistantwire.CodeReviewCloseSessionStop,
 	}); clean {
 		coord.CleanResources(ctx, host, fl, info)
@@ -476,7 +474,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		v.ReviewerID = e.ReviewerID
 		return nil
 	}); err != nil {
-		coord.ReleaseOrClean(ctx, host, e.ID, m.ID, e.ReviewerID, e.Worktree)
+		coord.ReleaseOrClean(ctx, host, e.ID, machine, e.ReviewerID, e.Worktree)
 		s.abortSessionReview(ctx, e, "store")
 		apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
 		return
@@ -502,14 +500,14 @@ func (s *Service) sessionReviewOptions(ctx context.Context, machine string) []as
 }
 
 func (s *Service) sessionReviewState(w http.ResponseWriter, r *http.Request) {
-	m, ok := s.fleetMachine(r.PathValue("mid"))
+	machine, ok := s.sessionReviewMachine(r.PathValue("mid"))
 	if !ok {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 		return
 	}
 	ctx := r.Context()
 	lang := s.models().RequestCtxLang(ctx)
-	c, ok := s.session(ctx, m.ID, r.PathValue("sid"))
+	c, ok := s.session(ctx, machine, r.PathValue("sid"))
 	if !ok || c.Assistant {
 		apierr.WriteCode(w, http.StatusNotFound, "no_session", codereview.Err(lang, "no_session"))
 		return
@@ -530,17 +528,17 @@ func (s *Service) sessionReviewState(w http.ResponseWriter, r *http.Request) {
 		DefaultModel:    def.Model,
 		DefaultEffort:   def.Effort,
 	}
-	if running, ok := sessionReviewRunningOn(reviews, m.ID, c.SessionID); ok {
+	if running, ok := sessionReviewRunningOn(reviews, machine, c.SessionID); ok {
 		out.Running, out.StartedAt = true, running.StartedAt.Format(time.RFC3339)
 		apierr.WriteJSON(w, out)
 		return
 	}
-	out.Reviewers = s.sessionReviewOptions(ctx, m.ID)
+	out.Reviewers = s.sessionReviewOptions(ctx, machine)
 	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked {
 		apierr.WriteJSON(w, out)
 		return
 	}
-	if err := codereview.FillSessionReviewState(&out, cmp.Or(c.WorkspaceCwd, c.Cwd), func(dir string) (*proto.GitReview, string, error) { return s.reviewChange(ctx, m.ID, dir) }); err != nil {
+	if err := codereview.FillSessionReviewState(&out, cmp.Or(c.WorkspaceCwd, c.Cwd), func(dir string) (*proto.GitReview, string, error) { return s.reviewChange(ctx, machine, dir) }); err != nil {
 		apierr.Call(w, err)
 		return
 	}
