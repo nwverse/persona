@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -213,7 +214,7 @@ func oracleLinkAttention(l i18n.Lang, agents []oracleInput, ixs []proto.Interact
 		sess := n.agent.Session
 		it := link.AttentionItem{MachineID: sess.MachineID, SessionID: sess.SessionID, Title: fit(agentTitle(&sess, linkTextMax), linkTextMax),
 			Place: fit(agentPlace(n.agent.Machine, &sess, linkTextMax), linkTextMax), Kind: proto.IxScreen,
-			Detail: i18n.T(l, "hub-liveactivity.screen"), Muted: n.agent.Muted, Route: sessionPath(sess.MachineID, sess.SessionID, false)}
+			Detail: i18n.T(l, "hub-liveactivity.screen"), Muted: n.agent.Muted, Route: deeplink.Session(sess.MachineID, sess.SessionID)}
 		if ix := n.card; ix != nil {
 			it.Kind, it.Detail, it.InteractionID = ix.Kind, fit(oneLine(interactionDetail(l, *ix)), linkDetailMax), ix.ID
 		}
