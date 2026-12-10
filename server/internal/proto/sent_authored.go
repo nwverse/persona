@@ -41,11 +41,12 @@ func (a SentAuthored) Valid() bool {
 // ByModel says whether a model wrote the text, edited by the owner afterwards or not.
 func (a SentAuthored) ByModel() bool { return a == SentAuthoredModel || a == SentAuthoredModelEdited }
 
-// ToneCardIDMost is the longest tone card id the ledger keeps, in characters.
-const ToneCardIDMost = 128
+// ToneCardIDMost is the longest tone card id the ledger keeps, in characters: as long as a tone card's id may be in the
+// core (assistantwire.ToneCardID, StyleCardID in schema/extension/style.schema.json).
+const ToneCardIDMost = 64
 
-// ToneCardID names the tone (style) card a composing path used for a message it sent as the owner. It is opaque to
-// the ledger: the core's tone cards and an extension's own both name theirs here.
+// ToneCardID names the tone (style) card a composing path used for a message it sent as the owner: a core tone card's
+// id (assistantwire.ToneCardID) or an extension's own, held to the same length. It is opaque to the ledger.
 type ToneCardID string
 
 // String returns the id as it is on the wire.
@@ -67,12 +68,14 @@ func (id ToneCardID) Valid() bool {
 	return true
 }
 
-// ToneCardVersionMost is the highest tone card version the ledger keeps (the column is an integer).
-const ToneCardVersionMost = 1<<31 - 1
+// ToneCardVersionMost is the highest tone card version the ledger keeps: the largest whole number JSON carries exactly,
+// the bound of the core's tone card revisions (assistantwire.ToneRevisionMost).
+const ToneCardVersionMost = 1<<53 - 1
 
-// ToneCardVersion is the version of the tone card a message was composed with (#28305): tone cards change, so the id
-// alone does not say which wording was used. 0 is none; a kept one is 1 to ToneCardVersionMost, and only beside a card.
-type ToneCardVersion int
+// ToneCardVersion is the version of the tone card a message was composed with (#28305), as the core numbers a card's
+// versions (assistantwire.ToneCardVersion, from 1): tone cards change, so the id alone does not say which wording was
+// used. 0 is none; a kept one is 1 to ToneCardVersionMost, and only beside a card.
+type ToneCardVersion int64
 
 // Valid reports whether v can be kept: 1 to ToneCardVersionMost.
 func (v ToneCardVersion) Valid() bool { return v >= 1 && v <= ToneCardVersionMost }

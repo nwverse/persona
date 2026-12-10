@@ -21,7 +21,7 @@ func TestSentAuthoredAndToneCardID(t *testing.T) {
 		t.Error("ByModel: only model and model_edited are the model's")
 	}
 	long := strings.Repeat("x", ToneCardIDMost)
-	for _, ok := range []ToneCardID{"warm-brief", "card:2026/1", ToneCardID(long), ToneCardID(strings.Repeat("é", ToneCardIDMost))} {
+	for _, ok := range []ToneCardID{"warm-brief", "card:2026/1", "tc_0123456789abcdef", ToneCardID(long), ToneCardID(strings.Repeat("é", ToneCardIDMost))} {
 		if !ok.Valid() || ok.String() != string(ok) {
 			t.Errorf("ToneCardID(%q).Valid() = false, want true", ok)
 		}

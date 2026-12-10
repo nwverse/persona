@@ -2,6 +2,7 @@ package outboundvoice
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -122,13 +123,16 @@ func HandDraft(drafts []string, text string) []string {
 	return out[max(0, len(out)-HandedDraftsMost):]
 }
 
-// ModelDraft is a model's text an Inbox reply box was handed (#28305): where it came from (Surface), the text, and the
-// conversation that wrote it (Author; nil: not known).
+// ModelDraft is a model's text an Inbox reply box was handed (#28305): where it came from, the text, and the
+// conversation that wrote it (nil: not known). Only ReplyDraft reads the rest; the zero ModelDraft is none.
 type ModelDraft struct {
-	Surface assistantwire.InboxDraftSurface
-	Text    string
-	Author  *assistantwire.SessionRef
+	surface assistantwire.InboxDraftSurface
+	text    string
+	author  *assistantwire.SessionRef
 }
+
+// Text is the draft's text; "" for none.
+func (d ModelDraft) Text() string { return d.text }
 
 // ReplyBoxDrafts are the model's texts an Inbox item's reply box was handed, latest last: its reply suggestion
 // (suggestion, by author; "" for none), which old clients show as agent.draft too, then the drafts POST /draft handed
@@ -136,67 +140,97 @@ type ModelDraft struct {
 func ReplyBoxDrafts(suggestion string, author *assistantwire.SessionRef, handed []string) []ModelDraft {
 	var out []ModelDraft
 	if strings.TrimSpace(suggestion) != "" {
-		out = append(out, ModelDraft{Surface: assistantwire.InboxDraftSuggestion, Text: suggestion, Author: author})
+		out = append(out, ModelDraft{surface: assistantwire.InboxDraftSuggestion, text: suggestion, author: author})
 	}
 	for _, d := range handed {
-		out = append(out, ModelDraft{Surface: assistantwire.InboxDraftOnDemand, Text: d})
+		out = append(out, ModelDraft{surface: assistantwire.InboxDraftOnDemand, text: d})
 	}
 	return out
 }
 
-// MadeFrom is the one of drafts (latest last) that sent was made from (#28305): the latest that sent is as it was,
-// line endings and the space around it aside, else the latest the owner edited and kept at least half of
-// (DraftKept). The zero ModelDraft (Text "") when there is none: sent is the owner's own, whatever the reply box was
-// handed before.
+// madeFromPairsLeast is how many distinct pairs of adjacent characters a send's own words must share with a draft
+// before its text alone says it was made from that draft (MadeFrom): about a sentence. Short replies ("OK", "Thanks,
+// will do.", a laugh) and repeated acknowledgements fall below it: the owner may well have typed them, and a line
+// taken for the model's leaves the owner's own words (kbsent marks it, and the owner-style samples skip it), so a
+// missed short draft is the lesser fault.
+const madeFromPairsLeast = 16
+
+// MadeFrom is the one of drafts (latest last) that sent was made from (#28305), judged by the text alone, so only on
+// enough evidence: their own words (ownWords: without what either quotes or forwards) share at least
+// madeFromPairsLeast distinct pairs of characters, and then the latest draft sent's own words are as it was, else the
+// latest one whose pairs sent keeps at least half of (pairsKept). The zero ModelDraft when there is none: sent is the
+// owner's own, whatever the reply box was handed before. A confirmed suggestion, a card and a handoff name their draft
+// themselves and never come here.
 func MadeFrom(drafts []ModelDraft, sent string) ModelDraft {
+	own := ownWords(sent)
+	pairs := charPairs(own)
+	if len(pairs) < madeFromPairsLeast {
+		return ModelDraft{}
+	}
 	for i := len(drafts) - 1; i >= 0; i-- {
-		if strings.TrimSpace(drafts[i].Text) != "" && !DraftEdited(drafts[i].Text, sent) {
+		if ownWords(drafts[i].text) == own {
 			return drafts[i]
 		}
 	}
 	for i := len(drafts) - 1; i >= 0; i-- {
-		if DraftKept(drafts[i].Text, sent) {
+		if pairsKept(charPairs(ownWords(drafts[i].text)), pairs) {
 			return drafts[i]
 		}
 	}
 	return ModelDraft{}
 }
 
-// DraftKept says whether sent keeps at least half of draft: the Dice coefficient of the two texts' pairs of
-// characters, case and space aside, is 0.5 or more. Deterministic, and blind to meaning: an owner who rewrote a draft
-// in their own words is not taken for the model.
-func DraftKept(draft, sent string) bool {
-	a, b := charPairs(draft), charPairs(sent)
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
+// pairsKept says whether sent, as its distinct pairs of characters, keeps at least half of draft's and shares at least
+// madeFromPairsLeast of them: the Dice coefficient of the two sets is 0.5 or more. Deterministic, and blind to meaning:
+// an owner who rewrote a draft in their own words is not taken for the model, and a pair repeated ("哈哈哈") counts once.
+func pairsKept(draft, sent map[[2]rune]bool) bool {
 	common := 0
-	for p, n := range a {
-		common += min(n, b[p])
+	for p := range draft {
+		if sent[p] {
+			common++
+		}
 	}
-	total := 0
-	for _, n := range a {
-		total += n
-	}
-	for _, n := range b {
-		total += n
-	}
-	return 2*common*2 >= total
+	return common >= madeFromPairsLeast && 4*common >= len(draft)+len(sent)
 }
 
-// charPairs counts the adjacent pairs of characters of s, lower-cased, without whitespace.
-func charPairs(s string) map[[2]rune]int {
+// charPairs is the set of adjacent pairs of characters of s, lower-cased, without whitespace.
+func charPairs(s string) map[[2]rune]bool {
 	var rs []rune
 	for _, r := range strings.ToLower(s) {
 		if !unicode.IsSpace(r) {
 			rs = append(rs, r)
 		}
 	}
-	out := map[[2]rune]int{}
+	out := map[[2]rune]bool{}
 	for i := 1; i < len(rs); i++ {
-		out[[2]rune{rs[i-1], rs[i]}]++
+		out[[2]rune{rs[i-1], rs[i]}] = true
 	}
 	return out
+}
+
+// What a reply quotes or forwards rather than says, by the rules ownerwords/pasted reads the owner's words with: a
+// line quoted with ">", a mail app's line introducing the quote, and a forwarded message from its header to the end.
+var (
+	quotedLine = regexp.MustCompile(`^ {0,3}>`)
+	// i18n-ignore: the lines mail apps write
+	quoteHeadLine = regexp.MustCompile(`^\s*(?:On\s.+\swrote:|在.+写道[:：]|.+が書きました[:：])\s*$`)
+	// i18n-ignore: the headers mail apps write
+	forwardLine = regexp.MustCompile(`^\s*(?:-{2,}\s*(?:Forwarded message|Original Message|转发的(?:邮件|消息)|原始邮件|転送されたメッセージ|元のメッセージ)\s*-{2,}|Begin forwarded message:)`)
+)
+
+// ownWords is s without what it quotes or forwards, line endings "\n" and the space around it trimmed: two answers to
+// one quoted message share the quote, not each other's words.
+func ownWords(s string) string {
+	var keep []string
+	for _, line := range strings.Split(normalizeLineEndings(s), "\n") {
+		if forwardLine.MatchString(line) {
+			break
+		}
+		if !quotedLine.MatchString(line) && !quoteHeadLine.MatchString(line) {
+			keep = append(keep, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(keep, "\n"))
 }
 
 // HandedDraftSent is the draft an audited send's authorship (StampSentAuthorship) is told of for a send from the reply
@@ -240,12 +274,12 @@ func (d *SentDraft) Text() string {
 // edited), else the one of drafts, the model's texts the item's reply box was handed (ReplyBoxDrafts), that text was
 // made from (MadeFrom); nil for the owner's own words.
 func ReplyDraft(fromCard bool, cardDraft string, drafts []ModelDraft, text string) *SentDraft {
-	d := ModelDraft{Surface: assistantwire.InboxDraftTaskCard, Text: cardDraft}
+	d := ModelDraft{surface: assistantwire.InboxDraftTaskCard, text: cardDraft}
 	if !fromCard {
 		d = MadeFrom(drafts, text)
 	}
-	if strings.TrimSpace(d.Text) == "" {
+	if strings.TrimSpace(d.text) == "" {
 		return nil
 	}
-	return &SentDraft{sent: InboxDraftSent(d.Surface, d.Text, text, proto.ToneCardRef{}, d.Author), text: d.Text}
+	return &SentDraft{sent: InboxDraftSent(d.surface, d.text, text, proto.ToneCardRef{}, d.author), text: d.text}
 }

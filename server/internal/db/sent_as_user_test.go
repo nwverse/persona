@@ -622,7 +622,7 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	modelID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
-		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief", ToneCardVersion: 3})
+		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "tc_0123456789abcdef", ToneCardVersion: proto.ToneCardVersionMost}) // a core card's id, the highest version
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +633,7 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 	}
 	check := func(label string, rows []SentAsUser) {
 		t.Helper()
-		want := map[int64][3]string{legacyID: {"", "", "0"}, modelID: {"model_edited", "warm-brief", "3"}, ownerID: {"owner", "", "0"}}
+		want := map[int64][3]string{legacyID: {"", "", "0"}, modelID: {"model_edited", "tc_0123456789abcdef", "9007199254740991"}, ownerID: {"owner", "", "0"}}
 		if len(rows) != len(want) {
 			t.Fatalf("%s: %d rows, want %d", label, len(rows), len(want))
 		}
@@ -653,7 +653,7 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("SentAsUsersForArchive", archived)
-	if one, ok, err := d.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "warm-brief" {
+	if one, ok, err := d.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "tc_0123456789abcdef" {
 		t.Fatalf("SentAsUserByID: %+v ok=%v err=%v", one, ok, err)
 	}
 	var null bool
@@ -674,9 +674,10 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 	for name, stmt := range map[string]string{
 		"authored_chk":  `INSERT INTO sent_as_user (connector, action, authored) VALUES ('larkcli', 'send', 'assistant')`,
 		"tone_card_chk": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', '')`,
-		"tone_card_len": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', repeat('x', 129))`,
+		"tone_card_len": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', repeat('x', 65))`,
 		"version_alone": `INSERT INTO sent_as_user (connector, action, tone_card_version) VALUES ('larkcli', 'send', 2)`,
 		"version_zero":  `INSERT INTO sent_as_user (connector, action, tone_card, tone_card_version) VALUES ('larkcli', 'send', 'warm-brief', 0)`,
+		"version_high":  `INSERT INTO sent_as_user (connector, action, tone_card, tone_card_version) VALUES ('larkcli', 'send', 'warm-brief', 9007199254740992)`,
 	} {
 		if _, err := d.pool.Exec(ctx, stmt); err == nil {
 			t.Errorf("CHECK constraint %s did not refuse its insert", name)

@@ -639,8 +639,12 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		}
 	case inboxSurfaceTaskDraft:
 		draft = sent.Text() // the message card's (sentDraft)
-	case inboxSurfaceReply:
-		handed = outboundvoice.MadeFrom(replyModelDrafts(live), r.text).Text
+	case inboxSurfaceReply: // a confirmed suggestion names its draft; else only enough shared text says one was used
+		if a, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt); a != nil && a.Proposal != nil {
+			handed = a.Proposal.Text
+		} else {
+			handed = outboundvoice.MadeFrom(replyModelDrafts(live), r.text).Text()
+		}
 		draft = handed
 	}
 	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)

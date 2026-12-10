@@ -60,13 +60,13 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" || s["draft"] != nil {
 		t.Fatalf("the reply asked of the hub: %v", s)
 	}
-	// Legacy callers continue to send without target validation. With no reply policy, a plain /reply of the reply
-	// suggestion (old clients' agent.draft), as it was or edited, or of a draft POST /draft handed the composer since the
-	// last send, goes out directly and is still the model's (#28305); other words are the owner's.
-	for i, c := range [][2]string{{"AI draft reply.", "map[authored:model surface:inbox_suggestion]"}, {"AI draft reply, edited", "map[authored:model_edited surface:inbox_suggestion]"},
-		{"legacy", "map[authored:model_edited surface:inbox_draft]"}, {"Something else entirely.", "<nil>"}} {
-		item.Suggestion, item.Agent, item.HandedDrafts = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "AI draft reply."}, &InboxAgent{State: AgentDrafted, Draft: "AI draft reply."}, []string{"legacy."}
-		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", `{"text":"`+c[0]+`"}`); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
+	// Legacy callers send without target validation. With no reply policy a plain /reply of the suggestion (agent.draft) or of a draft POST
+	// /draft handed the composer since the last send is still the model's (#28305); short words, or another answer under the same quote, are the owner's.
+	ai, quote := "Thanks for the report, I will send the updated invoice tomorrow morning.", "> The invoice for November went to the old address and its date was wrong. Could you check?\n\n"
+	for i, c := range [][2]string{{quote + ai, "map[authored:model surface:inbox_suggestion]"}, {"Thanks for the report! I'll send the updated invoice tomorrow.", "map[authored:model_edited surface:inbox_suggestion]"},
+		{"Can we move the call to Friday afternoon?", "map[authored:model_edited surface:inbox_draft]"}, {"Something else entirely.", "<nil>"}, {"OK", "<nil>"}, {quote + "Please hold the payment until I approve it.", "<nil>"}} {
+		item.Suggestion, item.Agent, item.HandedDrafts = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: quote + ai}, &InboxAgent{State: AgentDrafted, Draft: quote + ai}, []string{"OK", "Can we move the call to Friday afternoon instead?"}
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", fmt.Sprintf(`{"text":%q}`, c[0])); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
 			t.Fatalf("legacy reply %q: %d %v, sent %v", c[0], code, out, h.in.mail.sent[i+1:])
 		}
 	}

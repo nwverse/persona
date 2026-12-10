@@ -297,7 +297,7 @@ func TestSentRowsSayWhoWroteThem(t *testing.T) {
 		"a tone card too long":          `{"contribution":"authorchat","target":{},"text":"x","tone_card":"` + strings.Repeat("x", proto.ToneCardIDMost+1) + `"}`,
 		"a version without its card":    `{"contribution":"authorchat","target":{},"text":"x","tone_card_version":2}`,
 		"a version of 0":                `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":0}`,
-		"a version too high":            `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":2147483648}`,
+		"a version too high":            `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":9007199254740992}`,
 		"a version that is no integer":  `{"contribution":"authorchat","target":{},"text":"x","tone_card":"warm-brief","tone_card_version":1.5}`,
 	} {
 		wantRPCCode(t, what, sentRecord(spec, params), "invalid_params")

@@ -6904,14 +6904,15 @@ type ConnectorSentRecordParams struct {
 	// the model's text before it went out) or owner (the owner typed it). Without it the hub records model. The
 	// extension's own word, which the hub cannot check; a value outside the list is invalid_params.
 	Authored string `json:"authored,omitempty"`
-	// The id of the tone (style) card the text was composed with, when one was (#28305). Opaque to the hub; one it
-	// cannot keep (empty, longer than 128 characters, space at either end, control, format or line-separator characters
-	// such as a bidi override) is invalid_params.
+	// The id of the tone (style) card the text was composed with, when one was (#28305): a tone card's id as
+	// style.current gives it (StyleCardID), or the extension's own, as long at most. Opaque to the hub; one it cannot
+	// keep (empty, longer than 64 characters, space at either end, control, format or line-separator characters such as
+	// a bidi override) is invalid_params.
 	ToneCard string `json:"tone_card,omitempty"`
-	// The version of that tone card, when the extension knows it (#28305): tone cards change, so the id alone does not
-	// say which wording was used. Only with tone_card; one below 1, above 2147483647 or without tone_card is
-	// invalid_params. A hub from before the field ignores it.
-	ToneCardVersion int `json:"tone_card_version,omitempty"`
+	// The version of that tone card, when the extension knows it (#28305), as style.current numbers a card's versions:
+	// tone cards change, so the id alone does not say which wording was used. Only with tone_card; one below 1, above
+	// 9007199254740991 or without tone_card is invalid_params. A hub from before the field ignores it.
+	ToneCardVersion int64 `json:"tone_card_version,omitempty"`
 }
 
 type ConnectorGhToken struct {
@@ -7230,7 +7231,7 @@ type KBSentMarker struct {
 	// The tone card the marked line was written with, when its ledger row names one.
 	ToneCard string `json:"tone_card,omitempty"`
 	// That tone card's version, when its ledger row knows it.
-	ToneCardVersion int `json:"tone_card_version,omitempty"`
+	ToneCardVersion int64 `json:"tone_card_version,omitempty"`
 }
 
 type KBSentMarkersResult struct {
@@ -7724,7 +7725,7 @@ type KBDayMessage struct {
 	// The tone card a marked line was written with, when its ledger row names one.
 	ToneCard string `json:"tone_card,omitempty"`
 	// That tone card's version, when its ledger row knows it.
-	ToneCardVersion int `json:"tone_card_version,omitempty"`
+	ToneCardVersion int64 `json:"tone_card_version,omitempty"`
 }
 
 // KBSearchParams: kb.search: lines that match, messages too unless messages is false.

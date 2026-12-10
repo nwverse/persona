@@ -4,7 +4,7 @@
 --
 -- Go contract types:
 --   authored:  proto.SentAuthored (server/internal/proto/sent_authored.go)
---   tone_card: proto.ToneCardID (server/internal/proto/sent_authored.go, at most 128 characters)
+--   tone_card: proto.ToneCardID (server/internal/proto/sent_authored.go, at most 64 characters, as a core tone card id)
 ALTER TABLE sent_as_user
     ADD COLUMN IF NOT EXISTS authored TEXT CHECK (authored IS NULL OR authored IN ('model', 'model_edited', 'owner')),
-    ADD COLUMN IF NOT EXISTS tone_card TEXT CHECK (tone_card IS NULL OR char_length(tone_card) BETWEEN 1 AND 128);
+    ADD COLUMN IF NOT EXISTS tone_card TEXT CHECK (tone_card IS NULL OR char_length(tone_card) BETWEEN 1 AND 64);

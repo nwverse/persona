@@ -2,6 +2,7 @@ package outboundvoice
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -98,7 +99,8 @@ func TestStampSentAuthorshipAndInboxDraft(t *testing.T) {
 }
 
 // A draft POST /draft handed the composer is the model's when the owner sends it as it was or edited and kept at least
-// half of it, and the owner's when they wrote their own instead; the item keeps the last few, once each (#28305).
+// half of it, and the owner's when they wrote their own instead, or something too short to tell; the item keeps the
+// last few, once each (#28305).
 func TestHandedDrafts(t *testing.T) {
 	drafts := HandDraft(nil, "  Thanks, I will send the report by Friday.  ")
 	drafts = HandDraft(drafts, "Sounds good, see you on Monday.")
@@ -114,10 +116,10 @@ func TestHandedDrafts(t *testing.T) {
 		{"Thanks, I will send the report by Friday.\n", "Thanks, I will send the report by Friday.", true},
 		{"Thanks! I'll send the report by Friday morning.", "Thanks, I will send the report by Friday.", true},
 		{"Can we talk about this tomorrow instead?", "", false},
-		{"Two.", "Two.", true},
+		{"Two.", "", false}, // the draft as it was, but too short to tell from the owner's own
 		{"", "", false},
 	} {
-		if got := MadeFrom(ReplyBoxDrafts("", nil, drafts), c.sent); got.Text != c.want || (got.Surface == assistantwire.InboxDraftOnDemand) != c.ok {
+		if got := MadeFrom(ReplyBoxDrafts("", nil, drafts), c.sent); got.Text() != c.want || (got.surface == assistantwire.InboxDraftOnDemand) != c.ok {
 			t.Errorf("%q: got %+v, want %q %v", c.sent, got, c.want, c.ok)
 		}
 	}
@@ -136,7 +138,7 @@ func TestHandedDrafts(t *testing.T) {
 		ReplyDraft(true, " ", box, "Two.") != nil || ReplyDraft(false, "", box, "Something else entirely.") != nil {
 		t.Fatal("ReplyDraft: a card's")
 	}
-	if d := ReplyDraft(false, "", box, "Two."); d.Sent() == nil || d.Sent().Surface != assistantwire.InboxDraftOnDemand || d.Sent().Authored != proto.SentAuthoredModel {
+	if d := ReplyDraft(false, "", box, "Thanks, I will send the report by Friday."); d.Sent() == nil || d.Sent().Surface != assistantwire.InboxDraftOnDemand || d.Sent().Authored != proto.SentAuthoredModel {
 		t.Fatalf("ReplyDraft: a handed one: %+v", d.Sent())
 	}
 	var none *SentDraft
@@ -156,7 +158,7 @@ func TestReplyBoxDrafts(t *testing.T) {
 	author := &assistantwire.SessionRef{MachineID: "mac", SessionID: "inbox-1"}
 	suggestion := "Thanks for the report, I will send the updated invoice tomorrow morning."
 	box := ReplyBoxDrafts(suggestion, author, []string{"Thanks for the report, I will send the updated invoice tomorrow.", "Sounds good, see you at the Monday meeting."})
-	if len(box) != 3 || box[0].Surface != assistantwire.InboxDraftSuggestion || box[2].Surface != assistantwire.InboxDraftOnDemand ||
+	if len(box) != 3 || box[0].surface != assistantwire.InboxDraftSuggestion || box[2].surface != assistantwire.InboxDraftOnDemand ||
 		len(ReplyBoxDrafts(" ", author, nil)) != 0 {
 		t.Fatalf("box %+v", box)
 	}
@@ -180,5 +182,59 @@ func TestReplyBoxDrafts(t *testing.T) {
 	if got := d.Sent(); got == nil || got.Surface != assistantwire.InboxDraftSuggestion || got.Authored != proto.SentAuthoredModelEdited ||
 		got.SessionID != "inbox-1" || d.Text() != suggestion {
 		t.Fatalf("an edited suggestion: %+v", got)
+	}
+}
+
+// Text alone never makes the owner's own words the model's (#28305): a short reply, a repeated acknowledgement or an
+// answer that only shares a quoted message with a draft is the owner's, even sent as the draft was, since a line taken
+// for the model's is left out of the owner's words. A long draft, as it was or edited, still is the model's, quoted or
+// not.
+func TestMadeFromNeedsEvidence(t *testing.T) {
+	quote := "> On Friday the invoice for the November work was sent to the old address, and the date on it was wrong.\n> Could you check?\n\n"
+	for _, c := range []struct{ suggestion, sent string }{
+		{"OK", "Okay"},
+		{"OK", "OK"},
+		{"好的", "好的呀"}, // i18n-ignore: an owner's short reply
+		{"收到", "收到啦"}, // i18n-ignore: an owner's short reply
+		{"Thanks", "Thank you"},
+		{"Thanks, will do.", "Thanks, will do."},
+		{"哈哈哈", "哈哈"},      // i18n-ignore: an owner's laugh
+		{"谢谢谢谢谢谢", "谢谢谢谢"}, // i18n-ignore: a repeated thanks
+		{"Got it, thanks a lot!", "Thanks a lot, got it!"},
+		{quote + "I will send the invoice and confirm the date tomorrow.", quote + "Please wait for my approval before sending anything; Friday is better."},
+		{"I will send the invoice and confirm the date tomorrow.\n\n---------- Forwarded message ----------\nFrom: billing@example.com\nThe invoice for November is attached; the total is due on the 15th of December.",
+			"Do not pay it yet.\n\n---------- Forwarded message ----------\nFrom: billing@example.com\nThe invoice for November is attached; the total is due on the 15th of December."},
+	} {
+		if d := ReplyDraft(false, "", ReplyBoxDrafts(c.suggestion, nil, nil), c.sent); d != nil {
+			t.Errorf("%q sent for the suggestion %q was taken for the model's: %+v", c.sent, c.suggestion, d.Sent())
+		}
+	}
+	for _, c := range []struct {
+		suggestion, sent string
+		authored         proto.SentAuthored
+	}{
+		{"I will send the invoice and confirm the date tomorrow.", "I will send the invoice and confirm the date tomorrow.", proto.SentAuthoredModel},
+		{"I will send the invoice and confirm the date tomorrow.", "I'll send the invoice and confirm the date tomorrow morning.", proto.SentAuthoredModelEdited},
+		{quote + "I will send the invoice and confirm the date tomorrow.", quote + "I will send the invoice and confirm the date on Monday.", proto.SentAuthoredModelEdited},
+		{"我明天上午把更新后的发票发给你，并确认一下日期。", "我明天上午把更新后的发票发给你，再确认日期。", proto.SentAuthoredModelEdited}, // i18n-ignore: an edited draft
+	} {
+		d := ReplyDraft(false, "", ReplyBoxDrafts(c.suggestion, nil, nil), c.sent)
+		if got := d.Sent(); got == nil || got.Surface != assistantwire.InboxDraftSuggestion || got.Authored != c.authored {
+			t.Errorf("%q sent for the suggestion %q: %+v, want %s", c.sent, c.suggestion, got, c.authored)
+		}
+	}
+	if got := ownWords("Yes, please.\r\n\r\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\r\n> The invoice is attached."); got != "Yes, please." {
+		t.Errorf("ownWords: %q", got)
+	}
+}
+
+// The ledger keeps every tone card the core makes (#28422): a card's id as tonecards makes one, the longest id the
+// extension schema's StyleCardID allows, and a version up to the bound of the core's revisions.
+func TestLedgerKeepsCoreToneCards(t *testing.T) {
+	core := proto.ToneCardRef{ID: proto.ToneCardID(assistantwire.ToneCardID("tc_0123456789abcdef")),
+		Version: proto.ToneCardVersion(assistantwire.ToneCardVersion(assistantwire.ToneRevisionMost))}
+	if core.Kept() != core || proto.ToneCardIDMost != 64 || !proto.ToneCardID(strings.Repeat("c", 64)).Valid() ||
+		proto.ToneCardVersionMost != assistantwire.ToneRevisionMost {
+		t.Fatalf("a core tone card is not kept as it is: %+v", core.Kept())
 	}
 }

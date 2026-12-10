@@ -487,7 +487,7 @@ func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID, vers
 		return "", fmt.Errorf("authored: one of model, model_edited, owner, not %q", authored)
 	}
 	if card != "" && !card.Valid() {
-		return "", fmt.Errorf("tone_card: 1 to %d characters, no space at either end and no control characters", proto.ToneCardIDMost)
+		return "", fmt.Errorf("tone_card: 1 to %d characters, no space at either end and no control, format or line-separator characters", proto.ToneCardIDMost)
 	}
 	if version != nil && (!version.Valid() || card == "") {
 		return "", fmt.Errorf("tone_card_version: an integer from 1 to %d, and only with tone_card", proto.ToneCardVersionMost)

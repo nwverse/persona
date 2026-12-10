@@ -7162,15 +7162,16 @@ export interface ConnectorSentRecordParams {
    */
   authored?: string;
   /**
-   * The id of the tone (style) card the text was composed with, when one was (#28305). Opaque to the hub; one it
-   * cannot keep (empty, longer than 128 characters, space at either end, control, format or line-separator characters
-   * such as a bidi override) is invalid_params.
+   * The id of the tone (style) card the text was composed with, when one was (#28305): a tone card's id as
+   * style.current gives it (StyleCardID), or the extension's own, as long at most. Opaque to the hub; one it cannot
+   * keep (empty, longer than 64 characters, space at either end, control, format or line-separator characters such as
+   * a bidi override) is invalid_params.
    */
   tone_card?: string;
   /**
-   * The version of that tone card, when the extension knows it (#28305): tone cards change, so the id alone does not
-   * say which wording was used. Only with tone_card; one below 1, above 2147483647 or without tone_card is
-   * invalid_params. A hub from before the field ignores it.
+   * The version of that tone card, when the extension knows it (#28305), as style.current numbers a card's versions:
+   * tone cards change, so the id alone does not say which wording was used. Only with tone_card; one below 1, above
+   * 9007199254740991 or without tone_card is invalid_params. A hub from before the field ignores it.
    */
   tone_card_version?: number;
 }
