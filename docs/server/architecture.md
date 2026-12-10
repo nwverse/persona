@@ -1621,10 +1621,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the raw `<at>` tag pattern into `outboundtext`), so the root's names for them are one-line forwarders. The inbox's
   side of owner style stays in the root, because it reads the inbox's book under its lock (the target an inbox item
   names, and the visibility rules the component asks for through its `Host`), and so does the entity summary's
-  cold-start check, which calls the component; the memory dream's moved on with `assistant/memorydream`. The root's integration tests of the samples stay in the
-  root while they build a `Service`, setting the tone model and the lookup's timeout and reading the samples' bounds and
-  the tone's model purpose through `hooks.go`; the tone route's own tests, which need no root production code, are the
-  component's.
+  cold-start check, which calls the component; the memory dream's check moved to `assistant/memorydream` with the
+  dreaming. The root's integration tests of the samples stay in the root while they build a `Service`, setting the tone
+  model and the lookup's timeout and reading the samples' bounds and the tone's model purpose through `hooks.go`; the
+  tone route's own tests, which need no root production code, are the component's.
 - **The conversation topics component** is `assistant/topics` (#7891): a conversation's topic board, its organization
   by the model after settled turns, the owner's own topics and corrections, a topic's handoff proof, the board's
   routes and change events, the topics' section of `<persona-context>` and their compaction recovery entry, and the
