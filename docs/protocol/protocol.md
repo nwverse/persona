@@ -8181,7 +8181,7 @@ The web shows a prefs change at once and then PUTs it. When the PUT fails (other
 ## Navigation
 
 The page the apps open on (#9071), the sidebar's arrangement and Overview's (its extension cards, #9745, and its own sections, #10905): `GET /api/v1/navigation` / `PUT /api/v1/navigation`, answered by the default manager
-(`server/internal/assistant/navigation_route.go`, the record's shape and checks in `server/internal/assistant/navprefs`,
+(`server/internal/assistant/uiplacements_compat.go`, the record's shape and checks in `server/internal/assistant/navprefs`,
 relayed by the hub like the other `assistantwire.Routes`) and kept in its
 settings table under the key `navigation`, `{"start":"<page>"}`. A hub has one owner, so this is the user's choice and
 every device of theirs follows it.
@@ -8268,7 +8268,9 @@ the current Manager cannot serve the contract.
   A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
   A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
 - Start page, sidebar arrangement, Overview arrangement and phone tabs still use `/api/v1/navigation`.
-  Read placements again after reconnect and match invalidations to the full owner reference.
+  The compatibility adapter freezes the shipped Web conversation action's default on first read, outside the old
+  setting. The original Overview and sidebar discovery feeds exclude entries annotated as default-hidden. Read
+  placements again after reconnect and match invalidations to the full owner reference.
 
 ## Tags in messages (parsed by clients)
 
