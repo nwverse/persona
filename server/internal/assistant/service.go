@@ -731,7 +731,7 @@ func New(o Options) *Service {
 	s.todoAcceptRoute()
 	s.todoRoutes()
 	s.taskReadRoutes()
-	s.handle("POST /api/v1/later/{id}/handled", s.handleLater)
+	s.handle("POST /api/v1/later/{id}/handled", schedule.LaterHandledHandler(s.laterHandled))
 	s.weeklyReviewHistoryRoutes()
 	s.handleTask(assistantwire.RouteTaskQuiet, s.putTaskQuiet)
 	s.taskLinkRoutes()
