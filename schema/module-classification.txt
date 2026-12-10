@@ -102,6 +102,7 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
+go server/internal/assistant/approvaldurable core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
 go server/internal/assistant/agentwait core
@@ -131,6 +132,7 @@ go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
+go server/internal/assistant/convattention core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
@@ -181,6 +183,7 @@ go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
+go server/internal/assistant/inboxvisibility core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/instprep core
 go server/internal/assistant/inturn core
@@ -326,6 +329,8 @@ go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
+go server/internal/assistant/uiplacements core
+go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/undelivered core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/urgentcall core

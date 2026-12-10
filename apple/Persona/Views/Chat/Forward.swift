@@ -283,15 +283,17 @@ extension ForwardTargets {
     }
 
     /// The lists for a forward on `group`'s hub: Persona's chats as the sidebar lists them (`AssistantSidebarGroups.chats`:
-    /// Directions under their names, Recent, and the rest), the Agents as the Agents list does (`AgentListSections`).
+    /// Directions under their names, Waiting for You, Recent, and the rest; what the attention limit folds away in its
+    /// place), the Agents as the Agents list does (`AgentListSections`).
     @MainActor static func lists(_ model: AppModel, group: String) -> Lists {
         let chats = AssistantSidebarGroups.chats(model.assistantConversations, model: model,
-                                                 tasks: AssistantTaskChatsStore.shared.known(on: model.api))
+                                                 tasks: AssistantTaskChatsStore.shared.known(on: model.api), open: true)
         let names = model.directionNames
         let order = AgentListSettings.projection(model).order
         return Lists(
             persona: [Section(id: "directions", title: String(localized: "Directions"), sessions: chats.directions.compactMap(\.session)),
-                      Section(id: "recent", title: String(localized: "Recent"), sessions: chats.recent)],
+                      Section(id: "waiting", title: AssistantSidebarGroups.Attention.waitingTitle, sessions: chats.sections.waiting),
+                      Section(id: "recent", title: String(localized: "Recent"), sessions: chats.sections.recent)],
             rest: chats.rest,
             agents: AgentListSections.now(model).map { Section(id: $0.id, title: $0.title, sessions: $0.sessions) },
             // every computer of the hub: an Agent the list leaves out may run on one another assistant has

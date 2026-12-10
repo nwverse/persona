@@ -163,6 +163,40 @@ var movedClusters = []struct {
 	// host, and the remote knowledge folders' tools. knowledge_wire.go (the Host, with the day marks and the import's
 	// notice the root answers) matches neither prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/knowledge", []string{"knowledge_ui", "knowledge_folders"}, nil},
+	// The durable prepared approvals (#7891, #21461): a prepared card's durable descriptor, its executors by family, the
+	// claim, a card's end, the restart's read, rehydration and fail-closed reconcile. approvaldurable_wire.go (the Host,
+	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
+	// prefix; the root's restart tests keep their files' names.
+	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
+	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
+	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
+	// the root and matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/inboxvisibility", []string{"inbox_visibility_tools", "inbox_visibility_results"}, nil},
+	// The memory dreaming (#7891): the loop that settles the runs a restart left open and runs the preferences and the
+	// style passes, and the review routes of the runs and the proposals. memorydream_wire.go (the Host, the two privacy
+	// gates, the settings switch and the forwarders service_run.go, profile.go and settings_tool.go call) is the
+	// root's side and matches no prefix; the root's integration tests keep their files' names. The names are the
+	// set's own in the root: the component exports Store and Snapshot, which the root also declares (the platform's
+	// Store, the hub's Snapshot).
+	{"assistant", "assistant/memorydream", []string{"memory_dream"}, []string{
+		"memoryDreamProgress", "memoryDreamRun", "memoryDreamChange", "memoryDreamSource", "memoryDreamKind",
+		"memoryDreamState", "memoryDreamReason", "memoryDreamWriteState", "memoryDreamKey", "dreamStyle",
+		"dreamNoChange", "dreamChanged", "dreamFailed", "dreamModel", "dreamMemory", "dreamInterrupted",
+		"dreamWriteUndone", "dreamWriteConflict", "dreamWriteMissing", "dreamBinding", "newDreamBinding", "dreamHost",
+		"memoryDreamStyleKey", "memoryDreamStyleTimeout", "memoryDreamStyleInterval", "memoryDreamStyleMinEdits",
+		"memoryDreamStyleMaxEntities", "memoryDreamStyleMaxDiffs", "memoryDreamStyleMaxPages",
+		"memoryDreamStyleMaxWatermarks", "memoryDreamStyleLookbackDays", "memoryDreamSentStore",
+		"memoryDreamStyleProgress", "memoryDreamStyleEntityState", "dreamStyleEditRow", "dreamStyleEntityRef",
+		"dreamStyleCandidate", "dreamBoundaryBucket", "parseDreamStyleEditRow", "extractDreamStyleTarget",
+		"isDreamStyleNoisePayload", "cleanDreamStyleDiffSide", "cleanDreamStyleDiffPair", "resolveDreamStyleEntity",
+		"expandDreamStylePeopleSiblingsStrict", "verifyDreamStyleProposalRecord", "listMemoryDreamProposals",
+		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
+	// The main conversation's silent-round unread cache (#7891): the cache, the bounded scan of the conversation's tail
+	// off the node's read loop, and the main row's decoration from a verdict. convattention_wire.go (the Host, the
+	// accessor and the scan's page bound under the name supervise_owner_result.go reads) and conversation_fanout.go stay
+	// in the root and match no prefix here; the root's integration tests keep their files' names.
+	{"assistant", "assistant/convattention", []string{"conversation_attention"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

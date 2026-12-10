@@ -877,6 +877,8 @@ struct AssistantSidebar: View {
     private var ui: AssistantSidebarUI { shared ?? own }
     /// Whether Recent is folded, kept on this device (#6228): default open, the choice survives relaunches.
     @StoredValue("assistant.sidebar.recent.folded") private var recentFolded = false
+    /// Whether the chats past `AssistantSidebarGroups.attentionLimit` show (#28606): a tap on the fold row, this launch only.
+    @State private var attentionOpen = false
     private let taskChats = AssistantTaskChatsStore.shared
     @FocusState private var searching: Bool
 
@@ -1997,9 +1999,9 @@ extension AssistantSidebar {
     @ViewBuilder private func conversations(_ all: [Session], archived: Int) -> some View {
         // The leader conversations are the Directions group, in the hub's order, under each direction's name
         // (docs/assistant/unified-entry.md "Leader conversations"); then Recent, the newest few of the other chats,
-        // whoever opened them (#4873, #5195); everything else is one tap away in All Chats (#4331). One function lists
-        // them, which Forward To lists Persona's chats by too (#28723).
-        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api))
+        // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
+        // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen)
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -2026,9 +2028,10 @@ extension AssistantSidebar {
             }
             .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
-        let recent = chats.recent
-        if !recent.isEmpty {
-            recentHeading(recent)
+        let sections = chats.sections
+        waitingSection(sections)
+        if !sections.recent.isEmpty || sections.foldAt == .recent {
+            recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil)
         }
         // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
         // archived ones are All Chats' Archived filter there, as on the web; the other layouts keep their All Chats row
@@ -2179,11 +2182,56 @@ extension AssistantSidebar {
         .padding(.bottom, Theme.Space.xs)
     }
 
+    /// Waiting for You above Recent (#28606, as the web's sidebar has it): every chat waiting on you, none taking one of
+    /// Recent's places; the running and unread ones stay in Recent. Where a waiting row is drawn follows its state, so its
+    /// menu does not move it up or down (no `among`). The limit's fold row ends it when the limit reaches into it.
+    @ViewBuilder private func waitingSection(_ sections: AssistantSidebarGroups.Sections) -> some View {
+        if !sections.waiting.isEmpty {
+            heading(AssistantSidebarGroups.Attention.waitingTitle) { EmptyView() }
+            ForEach(sections.waiting) { row($0) }
+            if sections.foldAt == .waiting {
+                attentionFoldRow(sections.folded)
+            }
+        }
+    }
+
+    /// The limit's row: how many it folds away and of which kinds; open, Show Less in the same place. It looks like
+    /// View All Chats (`viewAllChatsRow`): the words, then the disclosure chevron, turned around while the rest shows; the
+    /// whole row is the button, at least `Theme.Sidebar.row` (44 pt) tall.
+    private func attentionFoldRow(_ folded: [AssistantSidebarGroups.Attention: Int]) -> some View {
+        Button {
+            withAnimation(Theme.Motion.state) { attentionOpen.toggle() }
+            Haptics.tap()
+        } label: {
+            HStack(spacing: Theme.Space.xxs) {
+                Text(attentionOpen ? String(localized: "Show Less") : AssistantSidebarGroups.Attention.foldedText(folded))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(Color.secondary)
+                    .rotationEffect(.degrees(attentionOpen ? 180 : 0))
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(attentionOpen ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]"))
+        .accessibilityIdentifier("sidebar-attention-fold")
+    }
+
     /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
     /// kept on this device. The open conversation's row still shows while folded, so folding never hides where a
     /// message lands. A row pressed and held lifts and moves to another place in Recent (#23285): the system's reorder,
     /// which a long press shares with the row's menu (the menu comes up; a finger that moves on drags the row instead).
-    @ViewBuilder private func recentHeading(_ recent: [Session]) -> some View {
+    /// `fold`: what the limit folds away, when its row ends Recent (#28606).
+    @ViewBuilder private func recentHeading(_ recent: [Session], fold: [AssistantSidebarGroups.Attention: Int]? = nil) -> some View {
         let holdsCurrent = current.map { key in recent.contains { $0.key == key } } ?? false
         let open = !recentFolded || holdsCurrent
         Button {
@@ -2217,6 +2265,9 @@ extension AssistantSidebar {
             let shown = recent.map(\.sessionID)
             ForEach(recent) { row($0, among: shown) }
                 .onMove { model.moveConversation(in: shown, from: $0, to: $1) }
+            if let fold {
+                attentionFoldRow(fold)
+            }
         }
     }
 
@@ -2676,6 +2727,33 @@ struct ConversationMark: View {
 }
 
 /// The sidebar's conversations by day, newest first: Today, Yesterday, Previous 7 Days, Earlier (and those without a time).
+nonisolated extension AssistantSidebarGroups.Attention {
+    /// Waiting for You's heading (the running and unread chats have none: they stay in Recent).
+    static var waitingTitle: String { String(localized: "Waiting for You [Assistant Sidebar dd81ed]") }
+
+    /// The fold row's words (#28606): "3 more running" for one kind, "5 more: 2 running, 3 unread" for several.
+    static func foldedText(_ folded: [Self: Int]) -> String {
+        let kinds = allCases.filter { (folded[$0] ?? 0) > 0 }
+        let total = kinds.reduce(0) { $0 + (folded[$1] ?? 0) }
+        if kinds.count == 1, let kind = kinds.first {
+            switch kind {
+            case .waiting: return String(localized: "\(total) more waiting for you [Assistant Sidebar 75a65b]")
+            case .running: return String(localized: "\(total) more running [Assistant Sidebar f54ff7]")
+            case .unread: return String(localized: "\(total) more unread [Assistant Sidebar 058f30]")
+            }
+        }
+        let parts = kinds.map { kind -> String in
+            let n = folded[kind] ?? 0
+            switch kind {
+            case .waiting: return String(localized: "\(n) waiting for you [Assistant Sidebar f33b5b]")
+            case .running: return String(localized: "\(n) running [Assistant Sidebar cc10db]")
+            case .unread: return String(localized: "\(n) unread [Assistant Sidebar dc1b1a]")
+            }
+        }.joined(separator: String(localized: ", [List Separator]"))
+        return String(localized: "\(total) more: \(parts) [Assistant Sidebar 4b11bf]")
+    }
+}
+
 nonisolated enum AssistantSidebarGroups {
     static let older = String(localized: "Earlier")
 
@@ -2725,6 +2803,66 @@ nonisolated enum AssistantSidebarGroups {
     /// How many conversations the sidebar's Recent lists (#4873); the rest are in All Chats.
     static let recentLimit = 5
 
+    /// How many chats waiting on you, running or unread show together before a row folds the rest (#28606). Not measured
+    /// from anyone's chats: 8 was picked first, then set to the most that still leaves Recent's first other chat on the
+    /// drawer's first screen of the smallest iPhone (iPhone SE, 3rd generation, default text size) in any mix; with 6,
+    /// more waiting chats than that and the fold row under them pushed it under the bottom bar.
+    /// Fixed here: no setting changes it, on iPhone or iPad.
+    static let attentionLimit = 5
+
+    /// What takes none of Recent's places (#28606): a chat waiting on you (a question or an approval, or a reply that
+    /// asked you something), one at work, one holding a reply nobody has read. Just Finished stays an ordinary chat.
+    enum Attention: CaseIterable, Sendable { case waiting, running, unread }
+
+    static func attention(of s: Session) -> Attention? {
+        // the order matters: a chat waiting on you is that before anything else
+        if s.state == .needsYou { return .waiting }
+        if case .asks = s.agentView.reason { return .waiting }
+        if s.state == .working { return .running }
+        if s.state == .unread { return .unread }
+        return nil
+    }
+
+    /// The sidebar's chats under its directions (#28606), as on the web: Waiting for You, then Recent, which keeps its
+    /// running and unread chats in its own order and adds the first `recentLimit` of the others. The waiting, running
+    /// and unread ones take none of those places and show at most `attentionLimit` together, the places going to the
+    /// waiting ones first, then in Recent's order.
+    struct Sections: Equatable {
+        var waiting: [Session] = []
+        var recent: [Session] = []
+        /// How many of each kind the limit folds away; the same while they are shown (the row then offers Show Less).
+        var folded: [Attention: Int] = [:]
+        /// Where the fold row goes: under Waiting for You when the limit reaches into it, else at the end of Recent;
+        /// nil with nothing to fold.
+        var foldAt: FoldPlace?
+
+        enum FoldPlace: Equatable { case waiting, recent }
+    }
+
+    /// `open`: the rows past the limit are shown too (a tap on the fold row).
+    static func sections(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?,
+                         tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
+                         limit: Int = attentionLimit, open: Bool = false) -> Sections {
+        let listed = ordered(sessions, leaders: leaders, main: main, background: background, tasks: tasks,
+                             withTasks: withTasks, order: order)
+        let waiting = listed.filter { attention(of: $0) == .waiting }
+        let rest = listed.filter { attention(of: $0) != .waiting }
+        let over = Array((waiting + rest.filter { attention(of: $0) != nil }).dropFirst(limit))
+        var out = Sections()
+        for s in over { if let kind = attention(of: s) { out.folded[kind, default: 0] += 1 } }
+        let hidden = open ? Set<String>() : Set(over.map(\.sessionID))
+        out.waiting = waiting.filter { !hidden.contains($0.sessionID) }
+        var ordinary = 0
+        out.recent = rest.filter { s in
+            if hidden.contains(s.sessionID) { return false }
+            if attention(of: s) != nil { return true }
+            ordinary += 1
+            return ordinary <= recentLimit
+        }
+        if !over.isEmpty { out.foldAt = waiting.count > limit ? .waiting : .recent }
+        return out
+    }
+
     /// The sidebar's Recent (#4873, #5195): the newest `recentLimit` conversations by last activity, whoever opened them
     /// (the user, Lark /agent, the Inbox…; a row says which with its source's mark), except the main one, the
     /// directions (listed above it), the hub's built-in background supervisor (#4927, listed with the scheduled tasks'
@@ -2733,15 +2871,14 @@ nonisolated enum AssistantSidebarGroups {
     /// open ones (no archived). `leaders`: the directions' session ids; `background`: the background supervisor's.
     /// `withTasks`: the user's Show Scheduled Task Chats (#8324) brings those last two back, by time with the rest.
     /// `order`: the user's own order (#23285, `ConversationOrder`): the conversations it names first, in it, then the rest
-    /// by time; Recent is the first `recentLimit` of that, as on the web.
+    /// by time; Recent is the first `recentLimit` of that that neither waits on you, works nor is unread (#28606: those
+    /// are `sections`' own), as on the web.
     static func recent(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
                        withTasks: Bool = false, order: [String] = []) -> [Session] {
-        Array(ordered(sessions, leaders: leaders, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order)
-            .prefix(recentLimit))
+        sections(sessions, leaders: leaders, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order).recent
     }
 
-    /// Recent's list before its count (#28723): the conversations Recent draws from, in its order. Recent is the first
-    /// `recentLimit` of them; the rest are in All Chats only.
+    /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
     static func ordered(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
                         withTasks: Bool = false, order: [String] = []) -> [Session] {
         let lead = Set(leaders)
@@ -2752,21 +2889,27 @@ nonisolated enum AssistantSidebarGroups {
         return ConversationOrder.sorted(newestFirst(rest), by: order)
     }
 
-    /// The sidebar's Persona chats as it lists them (#28723): Directions, then Recent, then the rest of Recent's list
-    /// (All Chats' only). The sidebar draws Directions and Recent from it, and Forward To lists Persona's chats by it.
+    /// The sidebar's Persona chats as it lists them (#28723): Directions, then Waiting for You and Recent (`sections`),
+    /// then the rest of Recent's list (`ordered`, All Chats' only). The sidebar draws Directions, Waiting for You and
+    /// Recent from it, and Forward To lists Persona's chats by it.
     struct Chats {
         var directions: [DirectionEntry]
-        var recent: [Session]
+        var sections: Sections
         var rest: [Session]
     }
 
-    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`).
-    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats) -> Chats {
+    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
+    /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
         let main = model.assistantMain
-        let list = ordered(all, leaders: model.assistantLeaders, main: main, background: model.assistantConfig?.backgroundSupervisor,
-                           tasks: tasks, withTasks: model.recentTaskChats, order: model.conversationOrder)
+        let background = model.assistantConfig?.backgroundSupervisor
+        let drawn = Self.sections(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                                  withTasks: model.recentTaskChats, order: model.conversationOrder, open: open)
+        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
+        let list = ordered(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                           withTasks: model.recentTaskChats, order: model.conversationOrder)
         return Chats(directions: directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections),
-                     recent: Array(list.prefix(recentLimit)), rest: Array(list.dropFirst(recentLimit)))
+                     sections: drawn, rest: list.filter { !shown.contains($0.sessionID) })
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).

@@ -348,8 +348,9 @@ Chat page:
   - **Forward To** (`ForwardSheet`): Share as Image, the message being forwarded, Persona (Main Chat, unless that is this
     chat) and New Agent…, then the chats in the order the app lists them elsewhere, under the same headings (#28723,
     `ForwardTargets`: same hub, takes messages, computer online, never this chat or Health). Persona's chats as the sidebar
-    lists them (`AssistantSidebarGroups.chats`, the one function the sidebar draws Directions and Recent from: Directions
-    under their names, then Recent); the Agents as the Agents list lists them (`AgentListSections`: the list's projection
+    lists them (`AssistantSidebarGroups.chats`, the one function the sidebar draws Directions, Waiting for You and Recent
+    from: Directions under their names, then Waiting for You and Recent, what the attention limit folds away in its place);
+    the Agents as the Agents list lists them (`AgentListSections`: the list's projection
     with its own settings, `AgentListSettings`, walked by `AgentListRows` with every fold open, so a folded section's or
     an idle row's Agent is in its place); Agents the list does not have, by computer in the list's order; Persona's chats
     past Recent last, under Other Persona Chats. Search only leaves out what does not match (titles, Agents, projects,
