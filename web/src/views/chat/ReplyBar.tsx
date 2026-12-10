@@ -454,7 +454,7 @@ export function TouchReplyBar({ copy, menuOpen, onMore, ts, usage, usageMs, ttft
       >
         <Icon name="more" size={14} />
       </button>
-      {ts && <span data-latest-time className="-ml-3 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
+      {ts && <span data-latest-time className="-ml-3 text-xs whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
       {usage && <TurnUsage usage={usage} ms={usageMs} ttftMs={ttftMs} persona={persona} touch />}
     </div>
   );

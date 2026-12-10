@@ -18,7 +18,7 @@ export default function SentText({ text }: { text: string }) {
           e.stopPropagation();
           if (body.current) void copyRichClipboard({ text, html: clipboardHtml(body.current) });
         }}
-        className="inline-flex items-center gap-1 self-start whitespace-nowrap text-[12px] font-semibold text-accent hover:underline"
+        className="inline-flex items-center gap-1 self-start whitespace-nowrap text-xs font-semibold text-accent hover:underline"
       >
         <Icon name="copy" size={12} />
         {t("assistant-tasks.copy")}
