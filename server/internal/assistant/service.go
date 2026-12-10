@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -540,8 +541,10 @@ type Service struct {
 	// postCardHook runs after a Feishu post's first terminal/occurrence check and
 	// before it claims the ledger (tests: an older in-flight post racing a replacement).
 	postCardHook func(proto.Interaction)
-	trust        trustBook     // machine_trust.go: the computers waiting to be confirmed
-	ready        readinessBook // readiness.go: the main conversation's readiness
+	trust        trustBook // machine_trust.go: the computers waiting to be confirmed
+	// readinessComponent is the main conversation's readiness (readiness_wire.go: readiness() reads it, and makes it
+	// for a Service a test builds as a literal).
+	readinessComponent atomic.Pointer[readiness.Component]
 
 	// pieceWriteHook, when set, runs as a write of part_of/after (editTodo, insertTodo) has passed its caller's check
 	// and is about to take todoBook.writing (tests: two writes held there both passed against the same graph).
@@ -693,7 +696,7 @@ func New(o Options) *Service {
 	s.profileRoutes()
 	s.entriesRoutes()
 	s.skillImportRoutes()
-	s.readinessRoutes()
+	s.readiness().Routes()
 	s.availability().AvailabilityRoutes()
 	s.handle(assistantwire.RouteHandoffLatency, handoffstats.Handler(s.location, func() any { return s.workDB() }, s.handoffsPending))
 	s.interactiveTurnWake = make(chan struct{}, 2)
@@ -1528,17 +1531,19 @@ func (s *Service) UserSpoke(ctx context.Context, r SessionRef) {
 }
 
 func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) {
-	s.userSpokeMessage(ctx, r, text, "")
+	s.userSpokeMessage(ctx, r, text, "", true)
 }
 
 // userSpokeMessage is session.user_spoke as the hub tells it: the owner's text when a person's own app sent it, and
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
 // carries too.
-func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string) {
+func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
-	s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
+	if countEngagement {
+		s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
+	}
 	s.clearSpawnedDone(r.MachineID, r.SessionID)
 	s.availability().AvailOwnerSpoke(r, time.Now()) // before anything else: what the conversation is doing as the message comes (availability/availability.go)
 	s.noteMainAutoCompactInput(r.MachineID, r.SessionID)
