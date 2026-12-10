@@ -187,23 +187,6 @@ func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
 	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, "", a.Proposal.Owner)
 }
 
-// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305).
-func (s *Service) sentDraft(ctx context.Context, id, card, text string) *assistantwire.InboxDraftSent {
-	if card != "" {
-		var body MessageCard
-		if c, err := s.feedItem(ctx, card); err == nil && c != nil && c.Ref == id && json.Unmarshal(c.Body, &body) == nil {
-			return outboundvoice.ReplyDraft(true, body.Draft, nil, text)
-		}
-		return nil
-	}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	if it := s.inbox.items[id]; it != nil {
-		return outboundvoice.ReplyDraft(false, "", it.HandedDrafts, text)
-	}
-	return nil
-}
-
 func classifySentOrigin(s *Service, ctx context.Context, kind, scenario, machine, session string) connectorwire.SentOriginKind {
 	if kind == "user_direct" {
 		return connectorwire.SentOriginDesktop

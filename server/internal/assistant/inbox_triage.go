@@ -653,6 +653,23 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	}
 }
 
+// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305).
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *assistantwire.InboxDraftSent {
+	if card != "" {
+		var body MessageCard
+		if c, err := s.feedItem(ctx, card); err == nil && c != nil && c.Ref == id && json.Unmarshal(c.Body, &body) == nil {
+			return outboundvoice.ReplyDraft(true, body.Draft, nil, text)
+		}
+		return nil
+	}
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.items[id]; it != nil {
+		return outboundvoice.ReplyDraft(false, "", it.HandedDrafts, text)
+	}
+	return nil
+}
+
 // finishOnDemandDraft keeps the legacy transient result only while the item remains outside reply-policy scope. Inside
 // scope, the exact same text becomes a normal reply suggestion and old-App mirror; direct /reply and workbench sends then
 // traverse edit veto, snapshot authorization and send-once instead of mistaking model output for owner-authored text.
