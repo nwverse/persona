@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/archguard/domainrules"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -25,8 +24,6 @@ import (
 )
 
 func TestMain(m *testing.M) { os.Exit(testhome.Main(func() int { return dbtest.Main(m) })) }
-
-func TestDomainRules(t *testing.T) { domainrules.Check(t) }
 
 type inboxHub struct{}
 

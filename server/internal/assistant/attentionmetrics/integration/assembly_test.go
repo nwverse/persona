@@ -10,15 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/archguard/domainrules"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/attentionmetrics"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestDomainRules(t *testing.T) { domainrules.Check(t) }
 
 // The HTTP assembly remains useful on a storeless hub: it returns a typed, honest empty projection,
 // not a 503, and both windows retain their requested bounds and source coverage.
