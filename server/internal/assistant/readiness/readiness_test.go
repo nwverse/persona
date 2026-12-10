@@ -342,7 +342,7 @@ func TestReadinessUnreadRecordKept(t *testing.T) {
 	if status, _ := serveJSONRD1(t, s, "POST", "/api/v1/assistant/readiness/dismiss", "", `{}`); status != 200 {
 		t.Fatal(status)
 	}
-	s.ForgetRecord()
+	forgetRecordRD1(s)
 	st.FailSettings(errors.New("database hiccup"))
 	getReadinessRD1(t, s, "", "")
 	if status, _ := serveJSONRD1(t, s, "POST", "/api/v1/assistant/readiness/dismiss", "", `{"dismissed":false}`); status != 500 {
@@ -549,7 +549,7 @@ func TestReadinessUnknownStatusNotWaitedFor(t *testing.T) {
 	// With no retry delay, the first readiness's prefetch and its waited read can each finish an ask. Let both finish
 	// before holding the next one, so the assertion counts this readiness's new ask rather than assuming a global total.
 	waitForRD1(t, "the first status asks to finish", func() bool {
-		return s.AuthAsksInFlight() == 0
+		return authAsksInFlightRD1(s) == 0
 	})
 	f.mu.Lock()
 	asksBefore := len(f.authAsked)

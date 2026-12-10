@@ -21,11 +21,11 @@ func TestUnreadableProviderListIsNotALauncherDeletion(t *testing.T) {
 	if err := s.host.Models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{Name: "gw", BaseURL: "http://127.0.0.1:1", Model: "m"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, state := s.FindLauncher(ctx, "server", "gw"); state != LauncherThere {
+	if _, state := s.readinessLauncher(ctx, "server", "gw"); state != launcherThere {
 		t.Fatalf("a configured managed launcher is not seen: %d", state)
 	}
 	st.FailKey(models.LaunchersManagedKey, errors.New("database is restarting"))
-	if _, state := s.FindLauncher(ctx, "server", "gw"); state != LauncherUnknownHere {
+	if _, state := s.readinessLauncher(ctx, "server", "gw"); state != launcherUnknownHere {
 		t.Fatalf("an unreadable provider list was read as a deletion: %d", state)
 	}
 }

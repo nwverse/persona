@@ -685,6 +685,21 @@ func waitForRD1(t testing.TB, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// forgetRecordRD1 forgets the record s read from the settings, as a manager that could not read it has none (the
+// root's tests called it through the component's ForgetRecord hook).
+func forgetRecordRD1(s *Component) {
+	s.ready.mu.Lock()
+	s.ready.loaded, s.ready.rec = false, Record{}
+	s.ready.mu.Unlock()
+}
+
+// authAsksInFlightRD1 is how many sign-in status questions s has on their way (the AuthAsksInFlight hook).
+func authAsksInFlightRD1(s *Component) int {
+	s.ready.mu.Lock()
+	defer s.ready.mu.Unlock()
+	return len(s.ready.authIn)
+}
+
 // limitTextRD1 is the root's limitText (testkit_fleet_test.go): Claude Code's words for a session limit.
 const limitTextRD1 = "You've hit your session limit · resets 4:20pm (UTC)"
 
