@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -279,5 +280,14 @@ func TestTellWaitsWhileTheComputerIsOffline(t *testing.T) {
 	}
 	if got := st.only(t); got.Status != assistantwire.HealthTellReceived || got.Attempts != 0 || len(h.starts)+len(h.sent) != 0 {
 		t.Fatalf("offline: row %+v, starts %v, sent %v", got, h.starts, h.sent)
+	}
+	// Listed as online, the computer may still answer the start as offline: that is no attempt either.
+	h.SetDevices(assistantwire.Device{ID: "mac", Online: true})
+	h.startErr = apierr.ErrOffline
+	if c.TellRound(ctx, st) {
+		t.Fatal("an offline start asked for another round")
+	}
+	if got := st.only(t); got.Status != assistantwire.HealthTellReceived || got.Attempts != 0 || len(h.starts) != 1 || h.unconfirm != 0 {
+		t.Fatalf("offline start: row %+v, starts %v, unconfirmed %d", got, h.starts, h.unconfirm)
 	}
 }
