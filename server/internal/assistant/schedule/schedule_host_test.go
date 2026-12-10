@@ -1,44 +1,36 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package schedule
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A run that ends after a newer run or skip of its task started is history only: the slow 09:01 run (an assistant
 // that takes a while to give up) records its failure after the 11:00 skip, and the task still says skipped (#556).
 func TestALateRunDoesNotOverwriteANewerStatus(t *testing.T) {
-	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	h := newStorelessService(t, f)
+	f := newFakeHubL4()
+	f.settings = &settingsL4{Timezone: "Asia/Shanghai"}
+	h := newStorelessL4(t, f)
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	at := func(hh, mm int) time.Time { return time.Date(2026, 10, 26, hh, mm, 0, 0, loc) }
-	setTasks(h, schedule.Task{ID: "r", Title: "早报", Prompt: "x", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true,
-		LastRun: at(11, 0).UTC(), LastStatus: schedule.RunSkipped, LastError: "Persona 停机，错过了时间"})
+	setTasks(h, Task{ID: "r", Title: "早报", Prompt: "x", Repeat: RepeatDaily, Time: "09:00", Enabled: true,
+		LastRun: at(11, 0).UTC(), LastStatus: RunSkipped, LastError: "Persona 停机，错过了时间"})
 
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunFailed, Error: "assistant machine is not configured", Of: at(9, 1).UTC()})
+	h.RecordRun(ScheduleRun{Kind: "routine", RefID: "r", Status: RunFailed, Error: "assistant machine is not configured", Of: at(9, 1).UTC()})
 	r, _ := taskByID(h, "r")
-	if r.LastStatus != schedule.RunSkipped || r.LastError != "Persona 停机，错过了时间" {
+	if r.LastStatus != RunSkipped || r.LastError != "Persona 停机，错过了时间" {
 		t.Fatalf("the late run overwrote the newer status: %+v", r)
 	}
-	sc := h.schedule().LoadSchedule(context.Background())
+	sc := h.LoadSchedule(context.Background())
 	sc.Mu.Lock()
 	n := len(sc.Runs)
 	sc.Mu.Unlock()
@@ -46,12 +38,12 @@ func TestALateRunDoesNotOverwriteANewerStatus(t *testing.T) {
 		t.Fatalf("the late run is not in the history: %d runs", n)
 	}
 	// The run of the current LastRun, and "Run now" (started after it), do set it.
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunOK, SessionID: "s2", Of: at(11, 0).UTC()})
-	if r, _ := taskByID(h, "r"); r.LastStatus != schedule.RunOK || r.LastSessionID != "s2" {
+	h.RecordRun(ScheduleRun{Kind: "routine", RefID: "r", Status: RunOK, SessionID: "s2", Of: at(11, 0).UTC()})
+	if r, _ := taskByID(h, "r"); r.LastStatus != RunOK || r.LastSessionID != "s2" {
 		t.Fatalf("the latest run's status: %+v", r)
 	}
-	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "routine", RefID: "r", Status: schedule.RunFailed, Error: "x", Manual: true, Of: at(11, 30).UTC()})
-	if r, _ := taskByID(h, "r"); r.LastStatus != schedule.RunFailed {
+	h.RecordRun(ScheduleRun{Kind: "routine", RefID: "r", Status: RunFailed, Error: "x", Manual: true, Of: at(11, 30).UTC()})
+	if r, _ := taskByID(h, "r"); r.LastStatus != RunFailed {
 		t.Fatalf("立即运行 after it: %+v", r)
 	}
 }
@@ -62,12 +54,12 @@ func TestALateRunDoesNotOverwriteANewerStatus(t *testing.T) {
 func TestUpgradeDefaultRoutines(t *testing.T) {
 	formerM, formerE := prompts.FormerMorningRoutines(), prompts.FormerEveningRoutines()
 	edited := formerM[0] + "\n另外提醒我喝水。"
-	tasks := []schedule.Task{
-		{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: formerM[0]},
-		{ID: "evening", Repeat: schedule.RepeatDaily, Prompt: formerE[0]},
-		{ID: "rt_mine", Repeat: schedule.RepeatDaily, Prompt: formerM[1]},
+	tasks := []Task{
+		{ID: "morning", Repeat: RepeatDaily, Prompt: formerM[0]},
+		{ID: "evening", Repeat: RepeatDaily, Prompt: formerE[0]},
+		{ID: "rt_mine", Repeat: RepeatDaily, Prompt: formerM[1]},
 	}
-	if !schedule.UpgradeDefaultRoutines(tasks) {
+	if !UpgradeDefaultRoutines(tasks) {
 		t.Fatal("nothing upgraded")
 	}
 	if tasks[0].Prompt != prompts.RenderMorningRoutine() || tasks[1].Prompt != prompts.RenderEveningRoutine() {
@@ -76,11 +68,11 @@ func TestUpgradeDefaultRoutines(t *testing.T) {
 	if tasks[2].Prompt != formerM[1] {
 		t.Fatal("another task holding the old text is not the default one: left alone")
 	}
-	if schedule.UpgradeDefaultRoutines(tasks) {
+	if UpgradeDefaultRoutines(tasks) {
 		t.Fatal("current prompts are not upgraded again")
 	}
-	mine := []schedule.Task{{ID: "morning", Repeat: schedule.RepeatDaily, Prompt: edited}, {ID: "evening", Repeat: schedule.RepeatDaily, Prompt: formerE[0] + " "}}
-	if schedule.UpgradeDefaultRoutines(mine) || mine[0].Prompt != edited {
+	mine := []Task{{ID: "morning", Repeat: RepeatDaily, Prompt: edited}, {ID: "evening", Repeat: RepeatDaily, Prompt: formerE[0] + " "}}
+	if UpgradeDefaultRoutines(mine) || mine[0].Prompt != edited {
 		t.Fatalf("an edited prompt is never touched: %q", mine[0].Prompt)
 	}
 	for _, p := range append(formerM, formerE...) {
@@ -91,7 +83,7 @@ func TestUpgradeDefaultRoutines(t *testing.T) {
 }
 
 func TestStoredMorningBriefingUpgrade(t *testing.T) {
-	raw, err := os.ReadFile("../compat/routine_morning_former4.md")
+	raw, err := os.ReadFile("../../compat/routine_morning_former4.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,16 +101,16 @@ func TestStoredMorningBriefingUpgrade(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := &flakyScheduleStore{data: map[string][]byte{}}
-			task := schedule.Task{ID: "morning", Title: "My morning", Repeat: schedule.RepeatDaily, Time: "08:45", Prompt: tc.prompt}
-			if err := store.PutSetting(ctx, schedule.TasksKey, []schedule.Task{task}); err != nil {
+			task := Task{ID: "morning", Title: "My morning", Repeat: RepeatDaily, Time: "08:45", Prompt: tc.prompt}
+			if err := store.PutSetting(ctx, TasksKey, []Task{task}); err != nil {
 				t.Fatal(err)
 			}
-			h := newServiceOn(t, newFakeHub(), store)
+			h := newServiceOnL4(t, newFakeHubL4(), store)
 			if got, ok := taskByID(h, task.ID); !ok || got.Prompt != tc.wantPrompt || got.Facts != tc.wantFacts {
 				t.Fatalf("loaded morning: found %t, facts %t, prompt %q", ok, got.Facts, got.Prompt)
 			}
-			var saved []schedule.Task
-			if _, err := store.Setting(ctx, schedule.TasksKey, &saved); err != nil {
+			var saved []Task
+			if _, err := store.Setting(ctx, TasksKey, &saved); err != nil {
 				t.Fatal(err)
 			}
 			if len(saved) != 1 || saved[0].Prompt != tc.wantPrompt || saved[0].Facts != tc.wantFacts ||
@@ -137,4 +129,49 @@ func TestDefaultMorningBriefingReadsCalendarWithoutScheduling(t *testing.T) {
 	if strings.Contains(prompt, "schedule_followup") {
 		t.Fatalf("the default morning briefing must not schedule meeting prep: %q", prompt)
 	}
+}
+
+// The root's helpers in schedule_test.go these tests use; the root keeps them for its tests that stay.
+
+// flakyScheduleStore keeps settings in memory; reads fail while failRead is set.
+type flakyScheduleStore struct {
+	// The root embedded noPlans: no test here reaches a plan, the feed, a placement or a model routing.
+	platform.Store
+	mu       sync.Mutex
+	failRead bool
+	data     map[string][]byte
+	puts     int
+}
+
+func (s *flakyScheduleStore) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failRead {
+		return false, errors.New("database unavailable")
+	}
+	b, ok := s.data[key]
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(b, out)
+}
+
+func (s *flakyScheduleStore) PutSetting(_ context.Context, key string, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.data[key] = b
+	s.puts++
+	return nil
+}
+
+// failReads sets whether reads fail and starts counting writes again; the service's goroutines use the store
+// meanwhile, so the test goes through the lock too.
+func (s *flakyScheduleStore) failReads(fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failRead, s.puts = fail, 0
 }
