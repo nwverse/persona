@@ -197,7 +197,7 @@ for example give one team chat the casual card, without editing card text.
 ## Revisions, versions and rollback
 
 The whole state (every card's current version and every binding) is one immutable **revision**, stored append-only in
-the manager's `assistant_tone_sets` table (`server/internal/db/migrations/manager/20261210045540_assistant_tone_cards.sql`,
+the manager's `assistant_tone_sets` table (`server/internal/db/migrations/manager/20261210090105_assistant_tone_cards.sql`,
 `server/internal/assistant/tonecardstore`); a trigger refuses updates and deletes. Revision 0 is the empty state.
 Each save is a compare-and-set: the next revision is the proposal's base plus one, recorded with the proposing
 extension, the reason and the owner's confirmation card that allowed it (one card saves at most one revision).

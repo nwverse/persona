@@ -1896,6 +1896,9 @@ final class AppModel {
             InboxHandOffMemory.forget(group: group)
             ForwardMemory.forget(group: group) // and where forwards went (#3807)
             AgentsDisplayStore.forget(group: group, in: stateFolder)
+            // And the lists saved for it (#28380): the next hub paired takes the first group again, and Demo Mode is in it
+            // too; either would show the forgotten hub's machines, Agents and cards at its next launch.
+            StateCache.remove(Self.snapshotName(group), in: stateFolder)
         }
         LarkDrafts.shared.forget()
         pairingEngineMachine = nil
@@ -4736,6 +4739,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.reconnected()
                 MeetingArtifacts.shared.reconnected()
+                HubMeetingAttendance.shared.reconnected()
             }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
@@ -4972,6 +4976,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
                 MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+                HubMeetingAttendance.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
             }
         #else
         case .meetingLive:
