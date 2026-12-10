@@ -20,8 +20,8 @@ import (
 )
 
 // refusingExtension is a meeting_audio extension that behaves as the Feishu one does when the endpoint is refused: it
-// asks for the endpoint again every few milliseconds until it gets a URL or a stop. With a URL it negotiates protocol 2
-// and sends one audio chunk; on stop it answers done.
+// asks for the endpoint again as soon as it is refused, until it gets a URL or a stop. With a URL it negotiates
+// protocol 2 and sends one audio chunk; on stop it waits for the answer to an ask still open, then answers done.
 type refusingExtension struct {
 	srv *httptest.Server
 
@@ -29,6 +29,7 @@ type refusingExtension struct {
 	conns int
 	asks  int
 	stops int
+	ends  []time.Time // when each connection's handler finished
 }
 
 func newRefusingExtension(t *testing.T) *refusingExtension {
@@ -40,6 +41,11 @@ func newRefusingExtension(t *testing.T) *refusingExtension {
 			return
 		}
 		defer c.CloseNow()
+		defer func() {
+			x.mu.Lock()
+			x.ends = append(x.ends, time.Now())
+			x.mu.Unlock()
+		}()
 		ctx := r.Context()
 		if _, _, err := c.Read(ctx); err != nil { // start
 			return
@@ -51,11 +57,13 @@ func newRefusingExtension(t *testing.T) *refusingExtension {
 			raw, _ := json.Marshal(f)
 			return c.Write(ctx, websocket.MessageText, raw)
 		}
+		open, stopped := 0, false
 		ask := func() error {
 			x.mu.Lock()
 			x.asks++
 			n := x.asks
 			x.mu.Unlock()
+			open++
 			return write(extwire.MeetingAudioFrame{Type: extwire.MAFGetEndpoint, RequestID: extwire.MeetingAudioRequestID("ep-" + strconv.Itoa(n))})
 		}
 		if ask() != nil {
@@ -72,21 +80,30 @@ func newRefusingExtension(t *testing.T) *refusingExtension {
 			}
 			switch msg.Type {
 			case extwire.MAFEndpoint:
-				if msg.URL == "" {
-					time.Sleep(15 * time.Millisecond)
+				open--
+				switch {
+				case stopped:
+					if open == 0 {
+						_ = write(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
+						return
+					}
+				case msg.URL == "":
 					if ask() != nil {
 						return
 					}
-					continue
+				default:
+					_ = write(extwire.MeetingAudioFrame{Type: extwire.MAFReady, Protocol: extwire.MeetingAudioProtocolV2, UplinkSampleRate: 24000, UplinkFrameMs: 20})
+					_ = c.Write(ctx, websocket.MessageBinary, make([]byte, 3200))
 				}
-				_ = write(extwire.MeetingAudioFrame{Type: extwire.MAFReady, Protocol: extwire.MeetingAudioProtocolV2, UplinkSampleRate: 24000, UplinkFrameMs: 20})
-				_ = c.Write(ctx, websocket.MessageBinary, make([]byte, 3200))
 			case extwire.MAFStop:
 				x.mu.Lock()
 				x.stops++
 				x.mu.Unlock()
-				_ = write(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
-				return
+				stopped = true
+				if open == 0 {
+					_ = write(extwire.MeetingAudioFrame{Type: extwire.MAFDone})
+					return
+				}
 			}
 		}
 	}))
@@ -98,6 +115,12 @@ func (x *refusingExtension) counts() (conns, asks, stops int) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.conns, x.asks, x.stops
+}
+
+func (x *refusingExtension) endTimes() []time.Time {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return slices.Clone(x.ends)
 }
 
 func (x *refusingExtension) dial(dctx context.Context, _ string) (meetingAudioConn, error) {
@@ -141,28 +164,32 @@ func startRefusalMeeting(t *testing.T, ext *refusingExtension, fn func(call int)
 }
 
 // Feishu refusing a meeting's live audio (#28501): past the join grace one refusal stops the extension, the reason
-// reaches the capture feed, Feishu is not asked again until the next probe on the slower schedule, and the probe that
-// is granted (the host changed) brings the audio and the voice uplink back and clears the reason.
+// reaches the capture feed, an ask the extension sends before it takes the stop is answered without asking Feishu,
+// the next probe waits for the slower schedule, and the probe that is granted (the host changed) brings the audio and
+// the voice uplink back and clears the reason.
 func TestRealtimeRefusedStopsExtensionAndProbesAgain(t *testing.T) {
 	ext := newRefusingExtension(t)
+	var callMu sync.Mutex
+	var calls []time.Time
 	svc, feishu, host, feed, ctx := startRefusalMeeting(t, ext, func(call int) string {
+		callMu.Lock()
+		calls = append(calls, time.Now())
+		callMu.Unlock()
 		if call < 3 {
 			return ""
 		}
 		return "wss://realtime.example.com/ws?ticket=granted"
 	}, func(s *Service) { s.SetRealtimeRefusal(-1, 300*time.Millisecond, 600*time.Millisecond) })
 
-	waitUntil(t, "the first refusal stops the extension", func() bool {
-		_, _, stops := ext.counts()
-		return stops == 1
-	})
+	waitUntil(t, "the first refused attempt ends", func() bool { return len(ext.endTimes()) == 1 })
+	if conns, asks, stops := ext.counts(); conns != 1 || asks != 2 || stops != 1 {
+		t.Fatalf("first attempt: connections %d, asks %d, stops %d; want 1, 2, 1", conns, asks, stops)
+	}
+	if hits := feishu.endpointHits.Load(); hits != 1 {
+		t.Fatalf("realtime endpoint calls in the refused attempt = %d, want 1 (the second ask answered locally)", hits)
+	}
 	if got := feed.speakReasons(); !slices.Equal(got, []recordingwire.SpeakUnavailable{recordingwire.SpeakRealtimeRefused}) {
 		t.Fatalf("feed reasons after the refusal = %v", got)
-	}
-	// The extension asked again before it took the stop; the manager answered it without asking Feishu.
-	time.Sleep(150 * time.Millisecond)
-	if hits := feishu.endpointHits.Load(); hits != 1 {
-		t.Fatalf("realtime endpoint calls before the next probe = %d, want 1", hits)
 	}
 	if sess := svc.findSession(feishu.joinMeetingID, "123123123"); sess == nil || sess.speakUnavailable() != recordingwire.SpeakRealtimeRefused {
 		t.Fatal("session lost the refusal reason")
@@ -176,6 +203,14 @@ func TestRealtimeRefusedStopsExtensionAndProbesAgain(t *testing.T) {
 	conns, _, stops := ext.counts()
 	if hits := feishu.endpointHits.Load(); hits != 3 || conns != 3 || stops != 2 {
 		t.Fatalf("endpoint calls %d, extension connections %d, stops %d; want 3, 3, 2 (one call per probe)", hits, conns, stops)
+	}
+	ends := ext.endTimes()
+	callMu.Lock()
+	gotCalls := slices.Clone(calls)
+	callMu.Unlock()
+	// Each probe waits its delay after the refused attempt ended (300 ms, then 600 ms; some slack for scheduling).
+	if len(ends) < 2 || len(gotCalls) != 3 || gotCalls[1].Sub(ends[0]) < 250*time.Millisecond || gotCalls[2].Sub(ends[1]) < 500*time.Millisecond {
+		t.Fatalf("probes came too soon: attempts ended %v, endpoint calls %v", ends, gotCalls)
 	}
 	if got := feed.speakReasons(); !slices.Equal(got, []recordingwire.SpeakUnavailable{recordingwire.SpeakRealtimeRefused, ""}) {
 		t.Fatalf("feed reasons after the grant = %v", got)
