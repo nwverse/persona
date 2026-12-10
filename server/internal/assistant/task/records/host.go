@@ -52,13 +52,14 @@ type Host interface {
 	// DecisionStoreMissing is the root's error for a hub whose database does not keep the tasks' decisions
 	// (errNoDecisionStore); nil when it keeps them.
 	DecisionStoreMissing() error
-	// TaskDecisions are task id's decisions in the store, the settled ones too when all.
+	// TaskDecisions are task id's decisions in the store, the settled ones too when all; DecisionStoreMissing's error
+	// when the store is gone by then.
 	TaskDecisions(ctx context.Context, id string, all bool) ([]db.TodoDecisionRow, error)
 	// NewTaskDecision is the outcome conversation self on machine records on task id, as the store keeps it: a new id,
 	// the texts trimmed and clipped as every decision's are, and the time now.
 	NewTaskDecision(id, question, choice, reason, machine, self string) db.TodoDecisionRow
 	// SaveTaskDecision keeps row in the store and tells the apps (Service.saveTodoDecision); false when it was kept
-	// already.
+	// already, and DecisionStoreMissing's error when the store is gone by then.
 	SaveTaskDecision(ctx context.Context, row db.TodoDecisionRow) (bool, error)
 
 	// PutTaskExternalRun links or updates (mode) task id's external run (Service.putTodoExternalRun), and answers the

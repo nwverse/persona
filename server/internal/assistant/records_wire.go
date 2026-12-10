@@ -95,8 +95,13 @@ func (h recordsHost) DecisionStoreMissing() error {
 	return nil
 }
 
+// TaskDecisions and SaveTaskDecision read the store again (Options.Store is read on every use), so each checks it.
 func (h recordsHost) TaskDecisions(ctx context.Context, id string, all bool) ([]db.TodoDecisionRow, error) {
-	return h.s.todoDB().ListTodoDecisions(ctx, id, all)
+	st := h.s.todoDB()
+	if st == nil {
+		return nil, errNoDecisionStore
+	}
+	return st.ListTodoDecisions(ctx, id, all)
 }
 
 func (h recordsHost) NewTaskDecision(id, question, choice, reason, machine, self string) db.TodoDecisionRow {
@@ -107,7 +112,11 @@ func (h recordsHost) NewTaskDecision(id, question, choice, reason, machine, self
 }
 
 func (h recordsHost) SaveTaskDecision(ctx context.Context, row db.TodoDecisionRow) (bool, error) {
-	return h.s.saveTodoDecision(ctx, h.s.todoDB(), row)
+	st := h.s.todoDB()
+	if st == nil {
+		return false, errNoDecisionStore
+	}
+	return h.s.saveTodoDecision(ctx, st, row)
 }
 
 func (h recordsHost) PutTaskExternalRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, mode string) (assistantwire.TaskWritten, bool, error) {
