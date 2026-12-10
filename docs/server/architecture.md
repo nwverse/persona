@@ -1746,6 +1746,40 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `keptLocked` forwarder, and the root keeps `keptMessage`, `undeliveredGiveUp` and `undeliveredLocked` the same way.
   The root's tests stay in the root while they build a `Service`, reaching the book through `hooks.go` and keeping
   their spellings on forwarders in `testkit_inbox_test.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **The notifications log's component** is `assistant/notifylog` (#7891): the durable log of what `notify_user` and
+  the scheduled tasks' pushes told the owner (`assistant.notifications` in `persona_settings`), the scheduled runs with
+  no record of their own merged into it, the owner's handled state, the hub's late word that a push reached no device,
+  and its two routes. `notifications_log.go` moved by hand, along the names in
+  `server/scripts/assistant_extract/notifylog.map`, whose header says why the codemod's rewrite does not fit: the log
+  shares the `Service`'s `notifs` book with root code that stays. The book keeps the log's lock and records
+  (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`), the
+  owner quotes (`notify_decision_gate.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
+  follow-ups mark records in place, and a test of #19908's lane reads the records; the log's own state (what it read,
+  the acknowledged and reopened runs, the early delivery failures and the lock-free view) is the component's, so the
+  `Service` gains no field. The root reaches it through `s.notifyLog()`, with its `Host` over `platform.Base` and
+  `platform.Routes`, which asks in narrow words: the apps' event, the follow-up of a push nobody got, the to-do's ID,
+  the main conversation and the schedule with its lock held. `recordNotification` and its entry stay the root's way to
+  write a record, so their writers (`stale_todo_owner.go`, #19908's lane, among them) compile unchanged. The root's
+  integration tests (the `notify_user` tool, the fleet's routine pushes, the snapshot, the delivery follow-ups) stay
+  in the root and take the setting's key and a restart's forgetting through `hooks.go`; the tests that need no root
+  production code are the component's own.
+- **The feed component** is `assistant/feed` (#7891): a conversation feed as the manager hands it out a page at a time
+  (the window a read covers, the cursor that continues it, the clear floor it stops at, and the cards from before the
+  window that still ask something of the owner) and what an extension's token is shown of it (the assistant's
+  conversations, whether it may read a feed, and which of the feed's items, the plans they name, their digests' rows and
+  the task cards worked out from them, failing closed), `feed_scope.go` and `feed_pagination.go` moved with the codemod
+  (`server/scripts/assistant_extract/feed.map` has the replay command and the hand edits). It holds no state, so the
+  `Service` gains no field: the root makes it on each use through `feedOf(s)` (`feed_wire.go`, with its `Host` over
+  `platform.Base`), a function, so the `Service` gains no method either. The `Host` asks for values and single steps in
+  its own words (the settings' machine check, the hidden and open to-dos, the to-dos an Agent session works on, the
+  later asks' to-dos, the routines' conversations, the feed kept without a database, handed to the component's predicate
+  under its lock), so no root type is in its signatures; a plan is read through the caller's type, which a plan card
+  decodes into, so `TaskPlan` stays in `tasks.go`. What the feed route in `tasks.go` reads besides the component stays
+  in the root: the 404 an extension's token gets, the clear window whose fields the route reads, and the feed as the
+  apps read it (`shownFeed`), which is the tasks' presentation and logical history's archive. `tasks.go` (#19908's lane)
+  and `profile.go` (Settings v2) compile unchanged through one-line forwarders under the names they call. The root's
+  integration tests of the feed stay in the root while they read it through a `Service`; the component's own tests run
+  on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
