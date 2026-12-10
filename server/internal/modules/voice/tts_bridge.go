@@ -46,10 +46,17 @@ const (
 	ttsRetryBackoff      = time.Second            // pause before a resend without Retry-After
 	ttsMaxRetryBackoff   = 5 * time.Second        // longest Retry-After honoured
 	ttsWaitPerUnit       = 250 * time.Millisecond // first-audio allowance per speech unit on top of the base
-	ttsMaxPreroll        = 20 * time.Second       // never hold a turn's ready audio longer than this
+	ttsMaxPreroll        = 20 * time.Second       // a turn's holds together never keep ready audio back longer than this
 	ttsPrerollMargin     = 300 * time.Millisecond // spare audio kept in hand when releasing
 	ttsGiveUpAfterFailed = 2                      // pieces in a row with no audio before the rest of the turn is not sent
+	ttsMaxPieceBytes     = 16 << 20               // a piece's audio beyond this is cut off (an endpoint that never stops)
 )
+
+// errTTSNoAudio is a piece with speakable text that the endpoint answered without audio.
+var errTTSNoAudio = errors.New("tts: the endpoint answered without audio")
+
+// errTTSPieceTooLong is a piece whose audio ran past ttsMaxPieceBytes.
+var errTTSPieceTooLong = errors.New("tts: the piece's audio ran past 16 MiB")
 
 type ttsBridgeConfig struct {
 	client          *ttsClient
@@ -452,11 +459,15 @@ func (b *ttsBridge) send(t *ttsTurn, p ttsPiece, send int, deferClock bool) *tts
 	wait := b.client.headerTimeout + time.Duration(p.units)*b.waitPerUnit
 	go func() {
 		defer close(f.done)
+		total := 0
 		err := b.client.streamPiece(ctx, p.text, t.voice, ttsPieceOpts{
 			firstAudio:   wait,
 			startClock:   clock,
 			onFirstAudio: func() { f.firstAt.Store(time.Now().UnixNano()) },
 		}, func(pcm []byte, rate int) error {
+			if total += len(pcm); total > ttsMaxPieceBytes {
+				return errTTSPieceTooLong
+			}
 			f.mu.Lock()
 			f.chunks = append(f.chunks, ttsPrefetchChunk{pcm: pcm, rate: rate})
 			f.mu.Unlock()
@@ -523,11 +534,15 @@ type ttsTurnStats struct {
 	firstMin, firstMax time.Duration
 	whole              int // pieces whose audio arrived in a single burst
 	resent             int
-	unspoken           int
+	cut                int // pieces cut short after some audio
+	unspoken           int // pieces with no audio at all
 	unspokenUnits      int
 }
 
+// piece counts a piece that produced audio. busy, first and burst are clamped to zero: an endpoint that
+// works on the piece sent ahead before the current one is done can answer it before its clock starts.
 func (s *ttsTurnStats) piece(units int, audio, busy, first, burst time.Duration) {
+	busy, first, burst = max(busy, 0), max(first, 0), max(burst, 0)
 	s.pieces++
 	s.units += units
 	s.audio += audio
@@ -619,6 +634,9 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 		if !hold.holding() {
 			return nil
 		}
+		if hold.due(time.Now()) {
+			return hold.releaseCapped(true)
+		}
 		if b.prerollReady(t, speed, hold, head, ahead, headAudio) {
 			return hold.release()
 		}
@@ -672,12 +690,16 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 						cancelled()
 						return
 					}
+					capC, stopCap := hold.capTimer()
 					select {
 					case <-t.notify:
+					case <-capC:
 					case <-t.ctx.Done():
+						stopCap()
 						cancelled()
 						return
 					}
+					stopCap()
 					continue
 				}
 				if !started {
@@ -757,13 +779,22 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 			if fin {
 				break
 			}
+			capC, stopCap := hold.capTimer()
 			select {
 			case <-head.more:
 			case <-head.done:
+			case <-capC:
+				if err := hold.releaseCapped(true); err != nil || isStale() {
+					stopCap()
+					cancelled()
+					return
+				}
 			case <-t.ctx.Done():
+				stopCap()
 				cancelled()
 				return
 			}
+			stopCap()
 		}
 		if isStale() {
 			cancelled()
@@ -784,7 +815,11 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 			}
 		}
 		audio := pcmDuration(outBytes, b.outputRate)
-		if err == nil && gotAudio {
+		if err == nil && !gotAudio && head.piece.units > 0 {
+			err = errTTSNoAudio // an answer with no audio is a failed piece, not a spoken one
+		}
+		if gotAudio {
+			// Measured for pre-roll only when the piece arrived whole; counted for the log either way.
 			now := head.doneAt
 			busy := head.busyFor(now)
 			first := time.Duration(0)
@@ -796,8 +831,10 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 				}
 				burst = now.Sub(firstAt)
 			}
-			speed.add(audio, busy, first, head.piece.units)
-			b.storeSpeed(t.voice, speed)
+			if err == nil {
+				speed.add(audio, busy, first, head.piece.units)
+				b.storeSpeed(t.voice, speed)
+			}
 			ts.piece(head.piece.units, audio, busy, first, burst)
 		}
 		if err != nil {
@@ -806,12 +843,25 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 				ts.resent++
 				if pause > 0 {
 					timer := time.NewTimer(pause)
-					select {
-					case <-timer.C:
-					case <-t.ctx.Done():
-						timer.Stop()
-						cancelled()
-						return
+					for waiting := true; waiting; {
+						capC, stopCap := hold.capTimer()
+						select {
+						case <-timer.C:
+							waiting = false
+						case <-capC:
+							if err := hold.releaseCapped(true); err != nil || isStale() {
+								stopCap()
+								timer.Stop()
+								cancelled()
+								return
+							}
+						case <-t.ctx.Done():
+							stopCap()
+							timer.Stop()
+							cancelled()
+							return
+						}
+						stopCap()
 					}
 				}
 				// No piece is ahead of it: the piece ahead is only sent once the current one answers.
@@ -822,11 +872,12 @@ func (b *ttsBridge) runTurn(t *ttsTurn) {
 			perr := &ttsPieceError{piece: head.piece, sends: head.send, err: err}
 			if gotAudio {
 				perr.audio = audio
+				ts.cut++
 			} else {
 				failedInRow++
+				ts.unspoken++
+				ts.unspokenUnits += head.piece.units
 			}
-			ts.unspoken++
-			ts.unspokenUnits += head.piece.units
 			lastErr = perr
 			b.reportPieceError(t.gen, perr)
 		} else if gotAudio {
@@ -901,20 +952,23 @@ func (b *ttsBridge) prerollReady(t *ttsTurn, speed *ttsSynthStats, h *ttsHold, h
 
 // logTurn writes one numbers-only line per spoken turn: how the endpoint answered and what pre-roll did.
 func (b *ttsBridge) logTurn(gen uint64, s *ttsTurnStats, h *ttsHold, skipped, skippedUnits int) {
-	if s.pieces == 0 && s.unspoken == 0 && skipped == 0 {
+	if s.pieces == 0 && s.unspoken == 0 && s.cut == 0 && skipped == 0 {
 		return
 	}
 	speed := "-"
 	if s.audio > 0 {
 		speed = fmt.Sprintf("%.2fx", s.busy.Seconds()/s.audio.Seconds())
 	}
-	line := fmt.Sprintf("tts pieces (turn %d): %d pieces %d units, %dms of audio, first audio %d-%dms after the endpoint could start, %d of %d in one burst, synthesis time %s of audio time, held %dms before playing",
+	line := fmt.Sprintf("tts pieces (turn %d): %d pieces %d units, %dms of audio, first audio %d-%dms after the endpoint could start, %d of %d in one burst, synthesis time %s of audio time, held %dms for pre-roll",
 		gen, s.pieces, s.units, s.audio.Milliseconds(), s.firstMin.Milliseconds(), s.firstMax.Milliseconds(), s.whole, s.pieces, speed, h.heldWall().Milliseconds())
 	if h.capped {
-		line += " (longest pre-roll reached)"
+		line += " (pre-roll budget used up)"
 	}
 	if s.resent > 0 {
 		line += fmt.Sprintf(", resent %d", s.resent)
+	}
+	if s.cut > 0 {
+		line += fmt.Sprintf(", cut short %d", s.cut)
 	}
 	if s.unspoken > 0 {
 		line += fmt.Sprintf(", not spoken %d (%d units)", s.unspoken, s.unspokenUnits)
@@ -933,23 +987,24 @@ func (b *ttsBridge) queueState(t *ttsTurn) (empty, ended bool) {
 }
 
 // ttsHold keeps a turn's ready frames back until pre-roll says playback will not catch up with
-// synthesis, then sends them and lets every later frame through at once. The longest hold is capped.
+// synthesis, then sends them and lets every later frame through at once. The turn's holds together
+// last at most max (the budget), and never more audio than max is kept back. Used only by the bridge's
+// worker goroutine (runTurn), so frames always reach onFrame from there; runTurn's waits include the
+// hold's deadline (capTimer) and release it when due.
 type ttsHold struct {
-	mu      sync.Mutex
 	on      bool
 	rate    int
 	max     time.Duration
 	emit    func(frame []byte) error
 	frames  [][]byte
 	bytes   int
-	firstAt time.Time
-	waited  time.Duration // ready audio held back, summed over holds
-	capped  bool
-	timer   *time.Timer
-	playEnd time.Time // when the audio sent so far finishes playing, in real time
+	since   time.Time     // when the current hold first kept audio back (zero: nothing held yet)
+	waited  time.Duration // ready audio kept back in this turn's finished holds
+	capped  bool          // a hold ran out of budget; no further hold this turn
+	playEnd time.Time     // when the audio sent so far finishes playing, in real time
 }
 
-// send emits a frame and advances the estimate of when playback runs out (h.mu held).
+// send emits a frame and advances the estimate of when playback runs out.
 func (h *ttsHold) send(frame []byte) error {
 	if err := h.emit(frame); err != nil {
 		return err
@@ -963,53 +1018,65 @@ func (h *ttsHold) send(frame []byte) error {
 }
 
 // dry says whether everything sent so far has played out.
-func (h *ttsHold) dry() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return !time.Now().Before(h.playEnd)
+func (h *ttsHold) dry() bool { return !time.Now().Before(h.playEnd) }
+
+// left is the turn's hold budget still unspent at now.
+func (h *ttsHold) left(now time.Time) time.Duration {
+	spent := h.waited
+	if !h.since.IsZero() {
+		spent += now.Sub(h.since)
+	}
+	return h.max - spent
 }
 
-// rehold starts holding frames again.
-func (h *ttsHold) rehold() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.on {
-		return
+// rehold starts holding frames again, if the turn has budget left; it reports whether it did.
+func (h *ttsHold) rehold() bool {
+	if h.on || h.capped || h.left(time.Now()) <= 0 {
+		return false
 	}
 	h.on = true
-	h.firstAt = time.Time{}
+	return true
 }
 
-// push holds frame while holding, else sends it.
+// push holds frame while holding, else sends it. Holding more audio than the budget releases the hold.
 func (h *ttsHold) push(frame []byte) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if !h.on {
 		return h.send(frame)
 	}
-	if h.firstAt.IsZero() {
-		h.firstAt = time.Now()
-		h.timer = time.AfterFunc(h.max, func() { _ = h.releaseCapped(true) })
+	if h.since.IsZero() {
+		h.since = time.Now()
 	}
 	h.frames = append(h.frames, frame)
 	h.bytes += len(frame)
+	if pcmDuration(h.bytes, h.rate) >= h.max {
+		return h.releaseCapped(true)
+	}
 	return nil
+}
+
+// due says whether the current hold has used up the turn's budget.
+func (h *ttsHold) due(now time.Time) bool { return h.on && !h.since.IsZero() && h.left(now) <= 0 }
+
+// capTimer returns a channel that fires when the current hold's budget runs out (nil when nothing is
+// held), and the function that stops it.
+func (h *ttsHold) capTimer() (<-chan time.Time, func()) {
+	if !h.on || h.since.IsZero() {
+		return nil, func() {}
+	}
+	t := time.NewTimer(max(h.left(time.Now()), 0))
+	return t.C, func() { t.Stop() }
 }
 
 func (h *ttsHold) release() error { return h.releaseCapped(false) }
 
 func (h *ttsHold) releaseCapped(capped bool) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if !h.on {
 		return nil
 	}
 	h.on = false
-	if h.timer != nil {
-		h.timer.Stop()
-	}
-	if !h.firstAt.IsZero() {
-		h.waited += time.Since(h.firstAt)
+	if !h.since.IsZero() {
+		h.waited += time.Since(h.since)
+		h.since = time.Time{}
 		h.capped = h.capped || capped
 	}
 	frames := h.frames
@@ -1024,39 +1091,30 @@ func (h *ttsHold) releaseCapped(capped bool) error {
 
 // drop discards held frames without sending them (the turn was cancelled).
 func (h *ttsHold) drop() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.on = false
-	if h.timer != nil {
-		h.timer.Stop()
-	}
 	h.frames, h.bytes = nil, 0
 }
 
-func (h *ttsHold) holding() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.on
-}
+func (h *ttsHold) holding() bool { return h.on }
 
 // heldFor is how much audio is held.
-func (h *ttsHold) heldFor() time.Duration {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return pcmDuration(h.bytes, h.rate)
-}
+func (h *ttsHold) heldFor() time.Duration { return pcmDuration(h.bytes, h.rate) }
 
-// heldWall is how long ready audio waited before playing, summed over holds.
+// heldWall is how long ready audio was kept back this turn, summed over holds.
 func (h *ttsHold) heldWall() time.Duration {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.waited
+	if h.since.IsZero() {
+		return h.waited
+	}
+	return h.waited + time.Since(h.since)
 }
 
 // ttsSynthStats measures the endpoint over a call, recent pieces weighing more: a fixed cost per
 // request plus synthesis time per second of audio (a + k*d, least squares over pieces of different
 // lengths, else the plain ratio), the share of that time before the first audio comes (f: about 1 for
 // an endpoint that answers whole pieces, small for one that streams), and audio seconds per speech unit.
+// One odd piece cannot poison it: pieces under ttsMinSampleAudio are ignored, each piece's synthesis time
+// is kept within [ttsMinK*d, ttsMaxK*d + ttsMaxA] and its audio per unit within [ttsMinSPU, ttsMaxSPU],
+// and the model's k and the audio per unit stay within the same bounds.
 type ttsSynthStats struct {
 	w, x, y, xx, xy float64 // weighted sums over pieces of audio seconds (x) and synthesis seconds (y)
 	first, units    float64
@@ -1064,43 +1122,54 @@ type ttsSynthStats struct {
 
 type ttsSynthModel struct{ a, k, f float64 }
 
-const ttsStatsDecay = 0.7
+const (
+	ttsStatsDecay     = 0.7
+	ttsMinSampleAudio = 100 * time.Millisecond
+	ttsMinK, ttsMaxK  = 0.05, 10.0 // synthesis seconds per audio second
+	ttsMaxA           = 5.0        // fixed seconds per request
+	ttsMinSPU         = 0.05       // audio seconds per speech unit
+	ttsMaxSPU         = 1.0
+	ttsDefaultSPU     = 0.2
+)
+
+func clampFloat(v, lo, hi float64) float64 { return math.Min(math.Max(v, lo), hi) }
 
 func (s *ttsSynthStats) add(audio, busy, first time.Duration, units int) {
-	if audio <= 0 || busy <= 0 {
+	if audio < ttsMinSampleAudio || busy <= 0 || units <= 0 {
 		return
 	}
-	x, y := audio.Seconds(), busy.Seconds()
+	x := audio.Seconds()
+	y := clampFloat(busy.Seconds(), ttsMinK*x, ttsMaxK*x+ttsMaxA)
+	u := x / clampFloat(x/float64(units), ttsMinSPU, ttsMaxSPU)
 	s.w = s.w*ttsStatsDecay + 1
 	s.x = s.x*ttsStatsDecay + x
 	s.y = s.y*ttsStatsDecay + y
 	s.xx = s.xx*ttsStatsDecay + x*x
 	s.xy = s.xy*ttsStatsDecay + x*y
-	s.first = s.first*ttsStatsDecay + math.Min(math.Max(first.Seconds(), 0), y)
-	s.units = s.units*ttsStatsDecay + float64(units)
+	s.first = s.first*ttsStatsDecay + clampFloat(first.Seconds(), 0, y)
+	s.units = s.units*ttsStatsDecay + u
 }
 
 func (s *ttsSynthStats) model() (ttsSynthModel, bool) {
 	if s.w == 0 || s.x <= 0 || s.y <= 0 {
 		return ttsSynthModel{}, false
 	}
-	m := ttsSynthModel{k: s.y / s.x, f: s.first / s.y}
+	m := ttsSynthModel{k: clampFloat(s.y/s.x, ttsMinK, ttsMaxK), f: clampFloat(s.first/s.y, 0, 1)}
 	if den := s.w*s.xx - s.x*s.x; den > 0.05*s.w*s.xx {
-		k := (s.w*s.xy - s.x*s.y) / den
-		a := (s.y - k*s.x) / s.w
-		if k > 0 && a >= 0 && a <= 5 {
+		k := clampFloat((s.w*s.xy-s.x*s.y)/den, ttsMinK, ttsMaxK)
+		if a := (s.y - k*s.x) / s.w; a >= 0 && a <= ttsMaxA {
 			m.a, m.k = a, k
 		}
 	}
 	return m, true
 }
 
-// secondsPerUnit is audio seconds per speech unit (about 0.2 s before anything is measured).
+// secondsPerUnit is audio seconds per speech unit (ttsDefaultSPU before anything is measured).
 func (s *ttsSynthStats) secondsPerUnit() float64 {
 	if s.units <= 0 || s.x <= 0 {
-		return 0.2
+		return ttsDefaultSPU
 	}
-	return s.x / s.units
+	return clampFloat(s.x/s.units, ttsMinSPU, ttsMaxSPU)
 }
 
 // ttsSpeeds remembers each endpoint's measured speed (by speech URL, model and voice; never a key)

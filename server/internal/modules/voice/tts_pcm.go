@@ -82,8 +82,9 @@ type ttsClient struct {
 	ownedHTTP     bool
 	logf          func(format string, args ...any)
 
-	noStream      bool
-	streamRefused atomic.Bool // the endpoint refused "stream": true once; later pieces go without it
+	noStream       bool
+	streamAccepted atomic.Bool // a request with "stream": true got audio back at least once
+	streamRefused  atomic.Bool // the endpoint refused "stream": true; later pieces go without it
 }
 
 func newTTSClient(cfg ttsClientConfig) *ttsClient {
@@ -189,8 +190,47 @@ func (e *ttsFirstAudioError) Error() string {
 	return fmt.Sprintf("tts: response header timeout after %s", e.after)
 }
 
-// errTTSStreamRefused marks a response that refused "stream": true; streamPiece retries without it.
-var errTTSStreamRefused = errors.New("tts: stream refused")
+// ttsStreamRefusal is an answer to a request sent with "stream": true that may be the endpoint refusing
+// the field: an event stream, or HTTP 400/422 (status holds it as an ordinary status error).
+type ttsStreamRefusal struct {
+	sse      bool
+	explicit bool // the 400/422 body names the field ("stream" or "streaming" as a word)
+	status   *ttsStatusError
+}
+
+func (e *ttsStreamRefusal) Error() string {
+	if e.status != nil {
+		return e.status.Error()
+	}
+	return "tts: the speech endpoint answered with an event stream"
+}
+
+// ttsNamesStream reports whether an error body names the stream field: "stream" or "streaming" as a whole
+// word (so "upstream" or "downstream" do not count), in any case.
+func ttsNamesStream(raw []byte) bool {
+	s := strings.ToLower(string(raw))
+	isWord := func(b byte) bool { return b == '_' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+	for i := 0; ; {
+		j := strings.Index(s[i:], "stream")
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len("stream")
+		if strings.HasPrefix(s[end:], "ing") {
+			end += len("ing")
+		}
+		if (start == 0 || !isWord(s[start-1])) && (end == len(s) || !isWord(s[end])) {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+// ttsBadRequest reports whether err is an HTTP 400 or 422 from the endpoint.
+func ttsBadRequest(err error) bool {
+	var status *ttsStatusError
+	return errors.As(err, &status) && (status.status == http.StatusBadRequest || status.status == http.StatusUnprocessableEntity)
+}
 
 // streamPCM posts text to the configured speech URL and invokes onChunk as 2-byte aligned
 // PCM16 mono bytes arrive. Cancelling ctx closes resp.Body immediately.
@@ -198,17 +238,34 @@ func (c *ttsClient) streamPCM(ctx context.Context, text, voice string, onChunk f
 	return c.streamPiece(ctx, text, voice, ttsPieceOpts{}, onChunk)
 }
 
-// streamPiece is streamPCM with per-piece options.
+// streamPiece is streamPCM with per-piece options. It asks the endpoint to stream unless the endpoint
+// refused that earlier in the call. An answer that may be a refusal of the field is sent again once
+// without it:
+//   - until a request with "stream": true has worked on this client, any HTTP 400/422 or event stream
+//     (an endpoint that rejects unknown fields need not name the field). Streaming stops for the call
+//     only when that plain resend is not a 400/422 itself (then the request, not the field, was bad);
+//   - after that, only an event stream or a 400/422 naming the field, and streaming stops only when the
+//     plain resend works.
 func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts ttsPieceOpts, onChunk func(pcm []byte, rate int) error) error {
 	stream := !c.noStream && !c.streamRefused.Load()
 	err := c.streamOnce(ctx, text, voice, stream, opts, onChunk)
-	if errors.Is(err, errTTSStreamRefused) {
-		if !c.streamRefused.Swap(true) && c.logf != nil {
-			c.logf("tts: the speech endpoint refused \"stream\": true; sending pieces without it")
-		}
-		err = c.streamOnce(ctx, text, voice, false, opts, onChunk)
+	var refusal *ttsStreamRefusal
+	if !stream || !errors.As(err, &refusal) {
+		return err
 	}
-	return err
+	accepted := c.streamAccepted.Load()
+	if accepted && !refusal.sse && !refusal.explicit {
+		return refusal.status
+	}
+	plain := c.streamOnce(ctx, text, voice, false, opts, onChunk)
+	refused := plain == nil
+	if !accepted {
+		refused = !ttsBadRequest(plain) && ctx.Err() == nil
+	}
+	if refused && !c.streamRefused.Swap(true) && c.logf != nil {
+		c.logf("tts: the speech endpoint refused \"stream\": true; sending pieces without it")
+	}
+	return plain
 }
 
 func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream bool, opts ttsPieceOpts, onChunk func(pcm []byte, rate int) error) error {
@@ -251,17 +308,27 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 	if firstWait <= 0 {
 		firstWait = c.headerTimeout
 	}
-	var firstTimedOut, gotHeaders atomic.Bool
+	// firstState settles once, either way: the first answer came in time, or the clock ran out first.
+	const (
+		firstPending int32 = iota
+		firstAnswered
+		firstTimedOutState
+	)
+	var firstState atomic.Int32
+	var gotHeaders atomic.Bool
 	gotFirst := make(chan struct{})
 	var firstOnce sync.Once
-	stopFirst := func(audio bool) {
-		firstOnce.Do(func() {
-			close(gotFirst)
-			if audio && opts.onFirstAudio != nil {
-				opts.onFirstAudio()
-			}
-		})
+	// stopFirst settles the clock as answered (audio: the first audio byte) and reports whether it was in
+	// time; a byte that loses the race with the clock is treated as a timeout, never as audio.
+	stopFirst := func(audio bool) bool {
+		won := firstState.CompareAndSwap(firstPending, firstAnswered)
+		firstOnce.Do(func() { close(gotFirst) })
+		if won && audio && opts.onFirstAudio != nil {
+			opts.onFirstAudio()
+		}
+		return firstState.Load() == firstAnswered
 	}
+	firstTimedOut := func() bool { return firstState.Load() == firstTimedOutState }
 	clockDone := make(chan struct{})
 	go func() {
 		defer close(clockDone)
@@ -276,8 +343,9 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 		defer t.Stop()
 		select {
 		case <-t.C:
-			firstTimedOut.Store(true)
-			reqCancel()
+			if firstState.CompareAndSwap(firstPending, firstTimedOutState) {
+				reqCancel()
+			}
 		case <-gotFirst:
 		}
 	}()
@@ -294,7 +362,7 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if firstTimedOut.Load() {
+		if firstTimedOut() {
 			return firstErr()
 		}
 		return scrubTTSKey(err, c.apiKey)
@@ -309,7 +377,7 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 	})
 	defer stopClose()
 
-	if firstTimedOut.Load() {
+	if firstTimedOut() {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -329,20 +397,22 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if stream && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
-			strings.Contains(strings.ToLower(string(raw)), "stream") {
-			return errTTSStreamRefused
-		}
 		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-		if errBodyTimedOut.Load() && len(raw) == 0 {
-			return &ttsStatusError{status: resp.StatusCode, retryAfter: retryAfter}
+		status := &ttsStatusError{status: resp.StatusCode, retryAfter: retryAfter}
+		if !errBodyTimedOut.Load() || len(raw) > 0 {
+			status.message = extractTTSErrorMessage(raw, c.apiKey)
 		}
-		msg := extractTTSErrorMessage(raw, c.apiKey)
-		return &ttsStatusError{status: resp.StatusCode, message: msg, retryAfter: retryAfter}
+		if stream && ttsBadRequest(status) {
+			return &ttsStreamRefusal{explicit: ttsNamesStream(raw), status: status}
+		}
+		return status
 	}
 	if stream && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "text/event-stream") {
 		stopFirst(false)
-		return errTTSStreamRefused
+		return &ttsStreamRefusal{sse: true}
+	}
+	if stream {
+		c.streamAccepted.Store(true)
 	}
 
 	rate := resolveTTSHeaderRate(resp.Header, c.defaultRate)
@@ -401,10 +471,15 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 			idleArmed = false
 		}
 		if n > 0 && first {
+			if !stopFirst(true) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return firstErr()
+			}
 			first = false
-			stopFirst(true)
 		}
-		if first && firstTimedOut.Load() {
+		if first && firstTimedOut() {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -448,13 +523,14 @@ func (c *ttsClient) streamOnce(ctx context.Context, text, voice string, stream b
 	}
 }
 
-// parseRetryAfter reads a Retry-After header in seconds (an HTTP date is ignored).
+// parseRetryAfter reads a Retry-After header in seconds (an HTTP date is ignored), at most an hour so a
+// huge value cannot overflow; the bridge waits far less anyway (ttsMaxRetryBackoff).
 func parseRetryAfter(v string) time.Duration {
 	n, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil || n < 0 {
 		return 0
 	}
-	return time.Duration(n) * time.Second
+	return time.Duration(min(n, 3600)) * time.Second
 }
 
 // resolveTTSHeaderRate picks the sample rate from X-Audio-Sample-Rate, then

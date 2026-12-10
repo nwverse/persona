@@ -1280,6 +1280,12 @@ const slowTTSReply = "好的，我来看一下。这个任务刚才已经交给�
 // piece errors and the bridge's log.
 func runSlowTTSTurn(t *testing.T, srv *httptest.Server, cfg ttsBridgeConfig) (start time.Time, arrivals []time.Time, pieceErrs []error, logs []string) {
 	t.Helper()
+	return runSlowTTSText(t, srv, cfg, slowTTSReply)
+}
+
+// runSlowTTSText is runSlowTTSTurn for any text.
+func runSlowTTSText(t *testing.T, srv *httptest.Server, cfg ttsBridgeConfig, text string) (start time.Time, arrivals []time.Time, pieceErrs []error, logs []string) {
+	t.Helper()
 	var mu sync.Mutex
 	doneCh := make(chan ttsDoneEvent, 1)
 	if cfg.client == nil {
@@ -1309,7 +1315,7 @@ func runSlowTTSTurn(t *testing.T, srv *httptest.Server, cfg ttsBridgeConfig) (st
 	start = time.Now()
 	gen := b.StartTurn("voice-a")
 	// The model's text streams in a few characters at a time, faster than speech.
-	for _, r := range []rune(slowTTSReply) {
+	for _, r := range []rune(text) {
 		b.Feed(gen, string(r))
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -1339,13 +1345,15 @@ func TestTTSBridgeSlowEndpointPlaysWithoutStalls(t *testing.T) {
 	const bound = 150 * time.Millisecond  // longest stall allowed once playback started
 
 	for _, tc := range []struct {
-		name  string
-		ratio float64
-		whole bool
+		name       string
+		ratio      float64
+		whole      bool
+		wantNoHold bool // fast enough that each later piece arrives before playback catches up
 	}{
-		{"whole pieces, slower than real time", 1.3, true},
-		{"whole pieces, faster than real time", 0.7, true},
-		{"streamed clauses, slower than real time", 1.3, false},
+		{"whole pieces, slower than real time", 1.3, true, false},
+		{"whole pieces, faster than real time", 0.7, true, false},
+		{"streamed clauses, slower than real time", 1.3, false, false},
+		{"streamed clauses, much faster than real time", 0.2, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &slowTTS{ratio: tc.ratio, perRune: perRune, whole: tc.whole}
@@ -1384,6 +1392,11 @@ func TestTTSBridgeSlowEndpointPlaysWithoutStalls(t *testing.T) {
 				}
 				if len(long) > maxLong {
 					t.Fatalf("call %d: playback stalled %v after starting (first audio after %v, at most %d allowed); log: %q", call+1, long, firstWait, maxLong, logs)
+				}
+				if tc.wantNoHold {
+					if held := heldMS(t, logs); len(held) != 1 || held[0] != 0 || len(stalls) != 0 {
+						t.Fatalf("call %d: held %v ms, stalls %v: a fast endpoint must play at once; log %q", call+1, held, stalls, logs)
+					}
 				}
 				t.Logf("call %d, ratio %.1f: first audio after %v, stalls %v, log %q", call+1, tc.ratio, firstWait, stalls, logs)
 			}
