@@ -225,6 +225,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
   switches.
   Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
+- On the web, **Settings › Integrations** shows each assistant's built-in capabilities and their settings. The catalog
+  chooses the real resource for a built-in module that shares its address with a service, extension or connector.
+  Its detail shows whether a saved change applies live or needs an assistant restart. Older Managers with the switch
+  endpoint provide their module list there through `GET /api/v1/assistant/modules`.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that
   port: the port is a `moduleswitch.Port`, which keeps the provider under the module's id and hands it out (`Get`)
@@ -247,7 +251,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
-| Seam | Module | Switched off at the next manager start |
+| Seam | Module | While switched off |
 | --- | --- | --- |
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, schedule facts) | every module | Not loaded: no setting, route, tool or job, and its `module.<id>` flag is gone from the hello |
 | `server/internal/extmgr/githubport` | `github` | No built-in GitHub connector: not registered, listed or polled; `/api/v1/connectors/github/auth` answers 404 |
@@ -877,18 +881,18 @@ both core data, and the evolution guide keeps reading existing data in the core.
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,
   in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgehistory.go`
   provides it under `!persona_without_knowledge_history && !persona_without_knowledge_ui && !persona_core_only` (the
-  old tag still leaves it out), through a `moduleswitch.Port`; the assistant makes one layer per manager
-  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The module
-  declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
+  old tag still leaves it out), through a `moduleswitch.Port`; the assistant's knowledge component makes one layer
+  per manager (`internal/assistant/knowledge/knowledge_ui.go`, `LoadUI`) unless the `modules` row switches it off.
+  The module declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
   `kb_history_resume`) in its `module.json` `mcp_tools`; the composition root passes those names to
   `knowledgeuihost.Provide`, and the core lists their unchanged prompt definitions through
-  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via
-  `historyTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is static per
-  build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools exactly as the
-  switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
-  the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
-  loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
-  candidates route, which asks the layer for the chats and what each would be read as.
+  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via the knowledge
+  component's `HistoryTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is
+  static per build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools
+  exactly as the switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
+  the import's shared state (one call in flight, the source running, the process's instance); the core keeps the loop
+  that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its candidates
+  route, which asks the layer for the chats and what each would be read as.
 - **The switch**: `disabled: ["knowledge-history"]` switches off the import alone. `disabled: ["knowledge-ui"]`, what an
   owner wrote before the split, keeps switching off both the pages' flag and the import (`modapi.ImpliedOff`); the
   stored row is not rewritten (`TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport`). A row a newer manager saved
@@ -1072,10 +1076,10 @@ modules, shared domain logic lives in the Go server while clients stay thin (`do
   when the hello has the marker `modules` and lacks the flag; remembered per hub before the hello). See
   `docs/apple/ios.md`, "Modules" (#13849).
 - **Android** (#13433): `:core:moduleapi` and `:module:<id>`. See `docs/android/` (written with #13433).
-- **Web** (#13434, #13846): the module host `web/src/core/module-host.ts` and `web/src/modules/<id>/`, serving routes,
-  sidebar entries, chat slots, Settings categories and card renderers. Shipped module switches are lasting browser
-  preferences in Settings › General › Optional features. The form reads the registry and the browser stores disabled
-  module ids in `persona.modules.off`. A core-only build has no module switches. See `docs/web/web.md` ("Modules").
+- **Web** (#13434, #13846): the module host `web/src/core/module-host.ts` and `web/src/modules/<id>/` serve routes,
+  sidebar entries, chat slots, integration settings and card renderers. **Hide interface in this browser** lives in the
+  detail for each registered Web module. The browser stores hidden module IDs in `persona.modules.off`. A core-only Web
+  build can manage the server's built-ins and has no module display preferences. See `docs/web/web.md` ("Modules").
 
 Web Labs admits temporary trials or a choice between stable and new implementations of one capability. A trial keeps
 the stable default and a lossless rollback, and links a tracking issue with a plan to graduate or remove it. Put
