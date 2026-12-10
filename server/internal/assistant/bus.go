@@ -812,7 +812,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		if s.keepsBehind(ctx, p) { // older owner messages to it are kept: this one goes after them (undelivered.go)
+		if s.keptMessages().KeepsBehind(ctx, p) { // older owner messages to it are kept: this one goes after them (assistant/undelivered)
 			return nil, &rpc.Error{Code: assistantwire.CodeUndeliveredAhead, Message: "older messages to this conversation wait to go in"}
 		}
 		ctx, note := models.WithLauncherNote(ctx)
@@ -825,7 +825,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		params, err := s.SendParams(ctx, p)
 		if err != nil {
 			s.notesOwnerRefused(ctx, carry)
-			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (north_star.go)
+			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (northstar/north_star.go)
 			return nil, err
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
@@ -845,7 +845,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return map[string]any{"params": params}, nil
 	case assistantwire.MethodKeepUndelivered:
 		return handleBusRequest(ctx, assistantwire.KeepUndeliveredMethod, decode, func(ctx context.Context, p assistantwire.KeepUndeliveredParams) (assistantwire.KeepUndeliveredResult, error) {
-			kept, err := s.KeepUndelivered(ctx, p)
+			kept, err := s.keptMessages().KeepUndelivered(ctx, p)
 			return assistantwire.KeepUndeliveredResult{Undelivered: &kept}, err
 		})
 	case assistantwire.MethodRename:
@@ -1238,7 +1238,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			return err
 		}
 		if p.ID != "" {
-			s.undeliveredCredentialRevoked(ctx, p.ID)
+			s.keptMessages().CredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
 			}
@@ -1252,7 +1252,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 		}
-		s.userSpokeMessage(ctx, p.SessionRef, p.Text, p.ClientMsgID.String())
+		s.userSpokeMessage(ctx, p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
 	case assistantwire.EventUserStopped:
 		var p SessionRef
 		if err := decode(&p); err != nil {

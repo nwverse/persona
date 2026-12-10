@@ -453,7 +453,19 @@ func TestDistBudget(t *testing.T) {
 	// Aborting active cold-start gate flights on reset(), guarding omitted signal, and clearing cached
 	// printMode on summary DB reopen/invalidate (`integrations/antigravity/src/{start-gate,summary-db}.ts`, #28202)
 	// adds 23 B packed (497,595 B -> 497,618 B).
-	const budget = 497_618
+	// Retaining both model name and baseModelId in gatewayModelNames and trimming
+	// whitespace-only fallback env vars in proxyUrlFor adds 32 B packed
+	// (497,618 B -> 497,650 B).
+	// Keeping a transient node/hub or runtime-update failure distinct from a dismissed permission ask, and answering
+	// ACP with an error instead of a cancellation (`integrations/runtime-sdk/lib/runtime.js`,
+	// `integrations/antigravity/lib/runtime.js`, #28359) adds 375 B packed (497,650 B -> 498,025 B).
+	// Settling an Antigravity /compact turn's compaction at its exported checkpoint, and steering queued and new
+	// messages into a /compact turn agy keeps working in afterwards (`integrations/antigravity/lib/runtime.js`,
+	// #28400), adds 705 B packed (498,025 B -> 498,730 B, measured at 2f23e692a9).
+	// Writing that code in the file's compact style, with its explanation moved to docs/integrations/runtimes.md, and
+	// removing two functions nothing calls (`extractPermissionPaths` in `lib/inbox-policy.js`, `stepsPrefixMatches` in
+	// `lib/map.js`) take 391 B back (498,730 B -> 498,339 B, measured at 7428bff835).
+	const budget = 498_339
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

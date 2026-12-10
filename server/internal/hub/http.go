@@ -104,6 +104,7 @@ func (h *Hub) routes() http.Handler {
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
 	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
+	register(h.componentRoutes)
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
@@ -1747,7 +1748,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// Agents Highlights). Only a start the owner makes now: a held start played again when its computer is back may
 		// come hours later, while they are away. The assistant's own starts come as device calls and never pass here.
 		h.asstOf(h.sessionOwner(m.cfg.ID, res.Session.SessionID)).userSpoke(context.WithoutCancel(r.Context()),
-			assistantwire.UserSpokeParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID}, At: time.Now().UTC()})
+			assistantwire.UserSpokeParams{
+				SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID},
+				At:         time.Now().UTC(),
+				Sender:     assistantwire.UserSpokeSenderPerson,
+			})
 	}
 	if poolReservation != "" {
 		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {

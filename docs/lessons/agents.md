@@ -73,6 +73,17 @@ result as its error and kept the launcher failing (#24079), and the PR watch scr
 take its last `"type":"result"` element (`claudeResult`), since a launcher alias or a configured command can add
 `--verbose` itself. `stream-json` callers already pass `--verbose` and read line by line, so they are unaffected.
 
+## A concrete sub-Agent variable is a pin, not a default (2026-12-10, #28427)
+
+Gateway starts wrote the start model into every model variable so a gateway never got a Claude ID it lacks. For the
+tiers that is right: an unset `ANTHROPIC_DEFAULT_HAIKU_MODEL` makes a sub-Agent that asks for `haiku` send
+`claude-haiku-…`. For the sub-Agent routes it was wrong: a concrete `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` replaces the
+model every workflow `agent()` names, and a concrete `CLAUDE_CODE_SUBAGENT_MODEL` keeps every step that names none on
+the start model after `/model` (Claude Code 2.1.341). `inherit` already keeps them on a model the gateway serves, the
+session's own. Before pinning a variable to guard a gateway, check with a fake gateway what Claude Code does with it set,
+set to `inherit` and unset, and whether a model the caller names still wins; the table is in
+`docs/integrations/claude-integration.md` ("Sub-Agent and workflow models").
+
 ## A background probe that limits the setting sources must carry the directory's own sign-in keys (2026-12-08, #25907)
 
 The Claude Code usage probe polls every config directory with `--setting-sources ""` so none of the owner's setup reaches
@@ -299,7 +310,7 @@ the new snapshot decides whether the record still belongs to the pane's Agent.
 
 ## Visibility-only `TurnErrorCode` values must not trip `readinessBlocks` or `CutOff` on node `TurnError` (#13372)
 
-- `readinessBlocks` (`server/internal/assistant/readiness.go`) defaults every `StepProblem` code to `mode: "setup"` unless explicitly excluded. Any non-user-fix `TurnErrorCode` (such as `upstream_unavailable`, alongside `rate_limited`, `model_fallback_unavailable`, and `tool_search_unsupported`) must be excluded in `readinessBlocks` and paired with `test_assistant` and plain-language readiness strings, or an upstream outage locks every client's composer with "Connect a model first".
+- `readiness.Blocks` (`server/internal/assistant/readiness/readiness.go`; `readinessBlocks` before #7891 moved it) defaults every `StepProblem` code to `mode: "setup"` unless explicitly excluded. Any non-user-fix `TurnErrorCode` (such as `upstream_unavailable`, alongside `rate_limited`, `model_fallback_unavailable`, and `tool_search_unsupported`) must be excluded in `readiness.Blocks` and paired with `test_assistant` and plain-language readiness strings, or an upstream outage locks every client's composer with "Connect a model first".
 - Apply `assistantwire.CutOff` (`"API Error:"` prefix check) only when falling back to `Session.LastText`, never to a node-populated `Session.TurnError` (`latestTurnError`): Codex rollouts and runtime bridges report `5xx` errors as plain messages (`unexpected status 503 Service Unavailable`) that do not start with `"API Error:"`.
 - When tracking multi-turn streaks in `transcript.Meta`, copy the streak fields in `Tail.Settle` (`server/internal/transcript/branch.go`) and preserve/merge them in `mergeModelFallback` (`server/internal/node/model_refusal.go`), which otherwise resets `m.turnErr.code` on every `bgScan` merge.
 

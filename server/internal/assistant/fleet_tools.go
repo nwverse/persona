@@ -10,10 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -238,8 +240,8 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		if assistant {
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
-			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
-			tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+			tools = append(tools, s.externalSources().SourceTools(ctx, machine, session)...)
+			tools = append(tools, s.externalSources().WatchTools(ctx, machine, session)...)
 			tools = append(tools, s.homeTerminalTools(ctx, machine, session)...)
 			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 			tools = exttools.FilterMainSpace(s.guardTools(ctx, machine, session, tools), s.ext, s.agentCallerSpace(ctx, machine, session))
@@ -351,7 +353,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		return proto.TextResult(text, false)
 	}
-	if isExternalSourceTool(name) || isExternalWatchTool(name) {
+	if externalsources.IsSourceTool(name) || externalsources.IsWatchTool(name) {
 		if !assistant {
 			return proto.TextResult("unknown tool "+name, true)
 		}
@@ -513,7 +515,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
 			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
 			if !allow {
-				s.recordNotify(ctx, machine, session, pushgrade.MissedHeld)
+				s.northStar().RecordNotify(ctx, machine, session, pushgrade.MissedHeld)
 				s.recordNotification(ctx, notificationEntry{
 					kind:       assistantwire.NotificationKindNotifyUser,
 					source:     "phone_notify",
@@ -563,7 +565,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			if phoneNotifyDecision.ConsumeQuoteKey != "" {
 				s.consumeOwnerNotifyQuote(ctx, phoneNotifyDecision.ConsumeQuoteKey, time.Now())
 			}
-			s.recordNotify(ctx, machine, session, "")
+			s.northStar().RecordNotify(ctx, machine, session, "")
 			s.recordNotification(ctx, notificationEntry{
 				kind:      assistantwire.NotificationKindNotifyUser,
 				source:    "phone_notify",
@@ -669,14 +671,16 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 // keeps only credential-free relay metadata.
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
 	policy := s.commandGate.Policy()
+	voiceGate := outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx))
 	if s.ext == nil {
-		return proto.AssistantLark{Policy: policy}, nil
+		return proto.AssistantLark{Policy: policy, OutboundVoiceGate: voiceGate}, nil
 	}
 	cfg, err := s.ext.AssistantLark(ctx)
 	if err != nil {
 		return cfg, err
 	}
 	cfg.Policy = policy
+	cfg.OutboundVoiceGate = voiceGate
 	if s.sameMachine(machine, s.settings(ctx).MachineID) {
 		return cfg, nil
 	}
@@ -690,7 +694,7 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 // command gates, the extensions' MCP servers and the manager computer's profile stay here; that machine uses its
 // lark-cli's default profile, and an absolute bin is looked up there by its base name.
 func otherMachineLark(cfg proto.AssistantLark) proto.AssistantLark {
-	out := proto.AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy}
+	out := proto.AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy, OutboundVoiceGate: cfg.OutboundVoiceGate}
 	for _, g := range cfg.Gates {
 		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
 			continue
@@ -718,14 +722,8 @@ func (s *Service) assistantSummary(ctx context.Context, tool, summary string) (s
 	return s.ext.AssistantSummary(ctx, tool, summary)
 }
 
-// Localize only fixed built-in definitions, after discovery/permission filtering. The source slices and third-party tool contracts are never rewritten.
 func localizedMCPTools(tools []proto.Tool, lang string) []proto.Tool {
-	out := slices.Clone(tools)
-	for i, t := range out {
-		localized := prompts.LocalizeTool(prompts.MCPTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, lang)
-		out[i].Description, out[i].InputSchema = localized.Description, localized.InputSchema
-	}
-	return out
+	return prompts.LocalizeWireTools(tools, lang)
 }
 
 // A zero Service can enumerate its static tools without a configured hub.
