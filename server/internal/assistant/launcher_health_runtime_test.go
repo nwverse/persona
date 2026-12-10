@@ -4,9 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,12 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A runtime's launchers as a node lists them (node/runtimes_registry.go: the source is the runtime's id): agy, which
-// can run the main chat, and a DSH one.
-var (
-	agyRuntimeLauncher = proto.Launcher{Name: "agy", Source: "antigravity", Agent: "agy", Assistant: true}
-	dshRuntimeLauncher = proto.Launcher{Name: "dsh", Source: "dsh", Agent: "dsh"}
-)
+// A runtime's launcher as a node lists it (node/runtimes_registry.go: the source is the runtime's id): agy, which can
+// run the main chat.
+var agyRuntimeLauncher = proto.Launcher{Name: "agy", Source: "antigravity", Agent: "agy", Assistant: true}
 
 const agyRouteError = `API Error: 400 no account match for model example-model`
 

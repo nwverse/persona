@@ -6,11 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,4 +182,3 @@ func TestDispatchStartHoldsAFamilyNameFromModelConfiguration(t *testing.T) {
 		t.Fatalf("starts = %v; want one start with gemini-test-neon-xhigh", starts)
 	}
 }
-

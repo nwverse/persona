@@ -5,8 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"maps"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -190,4 +188,3 @@ func TestUsageLimitRuleUnknownResetTurnOutlivesOtherFamilysPass(t *testing.T) {
 		t.Fatalf("an Opus pass admitted limited Sonnet: machine=%q starts=%v record=%+v", mid, taskStartMachines(f), healthState(s, "l4", "work"))
 	}
 }
-

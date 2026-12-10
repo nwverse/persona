@@ -5,17 +5,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"math"
-	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -119,4 +113,3 @@ func TestCandidatePolicyPersonaSettings(t *testing.T) {
 		t.Fatalf("get tiers = %q (%v)", out, err)
 	}
 }
-

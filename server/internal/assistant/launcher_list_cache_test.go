@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -479,4 +478,3 @@ func (h *concurrentLauncherHub) DeviceCall(ctx context.Context, p DeviceCall) (j
 	}
 	return h.fakeHub.DeviceCall(ctx, p)
 }
-
