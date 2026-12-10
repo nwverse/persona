@@ -65,7 +65,17 @@ func TestDecisionImageSurvivesSourceDeletionAndManagerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Exercise the reported /tmp cleanup case literally on Unix; other platforms keep their
+	// normal temporary directory because /tmp does not exist there.
 	scratch := t.TempDir()
+	if os.PathSeparator == '/' {
+		var err error
+		scratch, err = os.MkdirTemp("/tmp", "persona-28964-evidence-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(scratch) })
+	}
 	png := scratchPNG(t, scratch, "review.png")
 	rawPNG, err := os.ReadFile(png)
 	if err != nil {
