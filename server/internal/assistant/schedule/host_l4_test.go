@@ -43,7 +43,8 @@ type hubL4 struct {
 	hello assistantwire.Hello
 	// settings, when set before the Service is made, are its own (withSettings).
 	settings *settingsL4
-	// sessions are each machine's sessions; its keys are the hub's machines, each online.
+	// sessions are each machine's sessions; its keys are the hub's machines, each named by its ID, online and reachable
+	// (the root fake's devices.list with no machine down).
 	sessions map[string][]proto.Session
 	// items are what session.items answers; with pageTurns, only the last turns the node pages; page, when set, pages
 	// a real transcript instead.
@@ -111,7 +112,7 @@ func (f *hubL4) applyLocked(b *platformtest.FakeBase) {
 	b.SetHello(f.hello)
 	var devices []assistantwire.Device
 	for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
-		devices = append(devices, assistantwire.Device{ID: id, Online: true})
+		devices = append(devices, assistantwire.Device{ID: id, Name: id, Online: true, Reachable: true})
 		b.SetSessions(id, f.sessions[id]...)
 	}
 	b.SetDevices(devices...)
