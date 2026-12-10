@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A child's progress, seen in the parent's turn (the unified dispatch and supervision design, section 8 point 4). An
+// A child's progress, seen in the parent's turn. An
 // A2A child's report to the conversation that dispatched it (completed, a question, stuck, progress) waits while that
 // conversation's owner is on a turn (a2aOwnerTurnActive, up to ownerTurnMax) or it is busy: delivery needs it idle. The
 // parent would see the report only once its turn ends, which can be half an hour. So the report is also kept here, and
@@ -54,7 +54,7 @@ func (s *Service) a2aHoldInTurn(ctx context.Context, t *a2aTask, i int, to, from
 		text: a2aPrompt(t, &event, from, string(s.lang(ctx)), "")})
 }
 
-// holdConversationInTurn holds a queued conversation_send relay for the receiver's next in-turn tool block (X7/G22);
+// holdConversationInTurn holds a queued conversation_send relay for the receiver's next in-turn tool block;
 // showing the note claims the durable queue entry and renders the same text as end-of-turn delivery.
 func (s *Service) holdConversationInTurn(ctx context.Context, to string, msg relayMsg) {
 	if to == "" || msg.Tool != "conversation_send" {

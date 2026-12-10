@@ -13,8 +13,8 @@ import (
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 )
 
-// Custody: who answers for a dispatched agent (the unified dispatch and supervision design, section 3.3; package
-// custody). Every launch path records the party that started an agent in one table (assistant_custody), next to the
+// Custody: who answers for a dispatched agent (package custody). Every launch path records the party that started an
+// agent in one table (assistant_custody), next to the
 // records it already kept: the in-memory subagent index (A2A, dispatch and task_spawn links, subagent_index.go) and a
 // to-do's supervision. Reads go through custodyRows, which takes the stored record first and the older records after
 // it, so agents started before the table existed resolve the same way. The chain an agent's cards climb is

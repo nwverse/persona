@@ -3328,31 +3328,30 @@ the extension manager's hello omits the policy document.
 ## MCP tool folding
 
 The unified cross-runtime MCP tool folding design is tracked in
-[nwverse/persona#23568](https://github.com/nwverse/persona/issues/23568) and shipped in stages ST1–ST4. ST1 adds the
-pure decision library `server/internal/toolfold` and the manager-side decision and settings; ST2 makes `personad mcp`
-advertise the stable scene core plus the `persona_tools_search` / `persona_tool_call` meta-tools (with
-`work_tools_search` / `persona_call` accepted as input aliases); ST3 unifies the single namespace registration and
-the approval/display equivalence for folded calls; ST4 adds the S2 high-sensitivity class, the manifest field
-`contributes.mcp_tools[].sensitivity` and the scene baseline exclusion, and flips `assistant.tool_folding` to on by
-default.
+[nwverse/persona#23568](https://github.com/nwverse/persona/issues/23568). The manager-side decision and settings live
+in the pure decision library `server/internal/toolfold`; `personad mcp` advertises the stable scene core plus the
+`persona_tools_search` / `persona_tool_call` meta-tools (with `work_tools_search` / `persona_call` accepted as input
+aliases); namespace registration is unified and folded calls keep approval/display equivalence. The high-sensitivity
+class, the manifest field `contributes.mcp_tools[].sensitivity` and the scene baseline exclusion are part of the
+policy, and `assistant.tool_folding` defaults on.
 
 The `mcp.tools` reply (`assistantwire.MCPToolsReply`) carries an optional `folding` boolean (`json:"folding,omitempty"`).
 Full catalog replies may also carry `tool_language`, the owner locale used to localize the definitions. The node forwards
 it to `personad mcp` so the watcher can distinguish a language change from incidental changes to tool descriptions.
 With an older peer that omits it, the watcher still compares descriptions when deciding whether to announce an update.
 It is absent (false) when `assistant.tool_folding` is explicitly off (the byte-identical rollback to the legacy
-marks and full advertisement; an unset stored value reads as on since ST4), when `assistant.load_all_tools` is on,
+marks and full advertisement; an unset stored value reads as on), when `assistant.load_all_tools` is on,
 when the scene's permitted list fits its core byte budget and no tool needs folding, or for the Background/Aside/Guest
 scenes. When the scene policy engages, the manager uses the scene core and the owner's loading overrides to mark
 permitted tools `defer_loading` and sets `folding: true`. Older nodes and older MCP servers ignore
 the unknown field; the legacy `defer_loading` marks on Agent replies are likewise ignored by older MCP servers that
 only read the flag for assistant callers. The switch and the orthogonal `assistant.tool_folding_sensitive`
 (`exclude` default / `fold`) are saved through `persona_settings` and wake the tool watch via the same
-`mcpChanges.Notify()` path as `assistant.load_all_tools`. In ST4 the S2 baseline is wired at the shared list
-chokepoint and the call gate: with `exclude`, S2 tools are removed from `tools/list`, the fold search snapshot and
+`mcpChanges.Notify()` path as `assistant.load_all_tools`. The high-sensitivity baseline is wired at the shared list
+chokepoint and the call gate: with `exclude`, high-sensitivity tools are removed from `tools/list`, the fold search snapshot and
 the call chain by default in Ordinary/Space/Agent/AgentLeader/Aside unless the effective `assistant.tool_visibility`
-allowlist explicitly grants the name (the granted tool still never enters a fixed core); Main/Leader keep S2 folded
-and discoverable; `fold` makes S2 fold-only everywhere. The built-in S2 table is an exact reviewed name set in
+allowlist explicitly grants the name (the granted tool still never enters a fixed core); Main/Leader keep high-sensitivity tools folded
+and discoverable; `fold` makes high-sensitivity tools fold-only everywhere. The built-in high-sensitivity table is an exact reviewed name set in
 `server/internal/toolfold/sensitivity.go` (no name heuristics); extensions declare the class through
 `contributes.mcp_tools[].sensitivity` (`normal` default / `outward` / `high`, validated at install).
 
@@ -7957,7 +7956,7 @@ The normative text, with every rule, limit and error, is [meeting-minutes.md](..
 | POST | `/api/v1/recordings/{id}/followup` | `{"id", "text"?, "images"?}` (text or images required) → `{"followup", "created", "client_msg_id"}`: the owner's message to the meeting's follow-up conversation, made with the first one, which carries the meeting as a context block; for any recording with text or minutes (phase 6: a note, or a meeting that never had a room, too); a `client_ops` receipt from the body's `id`, as Just me; `409 meeting_running` while the recording has no `ended_at` (counted as ended 12 hours after its last upload) or its room has not settled |
 | POST / GET | `/api/v1/recordings/{id}/photos` | Phase 3 (`meeting_photos`): add a photo `{"id", "at", "mime", "data", "text"?, "caption"?}` (a JPEG or PNG of at most 1 MiB and 4096 pixels on its long side, a body of at most 2 MiB) → `{"photo"}` (`{n, id, at, mime, width, height, text?, caption?, note?, cited, forwarded, added_at}`); the same `id` returns the stored photo, another body under it is `409 op_id_reused`, the `id` of a photo the owner deleted `410 photo_deleted`; then `403 kb_read_only`, `409 not_meeting`, `409 transcript_expired`, `413 photos_full` (50). A photo added while the room attends goes into it (`photo-<id>`, source `meeting`). List them → `{"photos"}`, oldest first, also on a read-only knowledge base |
 | GET / DELETE | `/api/v1/recordings/{id}/photos/{n}` | Phase 3: the image (`GET` is the knowledge base's own read-only route and answers with the recording module off too; `DELETE` is the module's), with its `Content-Type`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`; remove it → `{"deleted": true}`, `{"deleted": false}` for one the owner deleted before (a photo that went into the room is withdrawn there, `photo-withdrawn-<id>`); `404 photo_not_found`, then for `DELETE` `403 kb_read_only` |
-| GET (WebSocket) | `/api/v1/recordings/{id}/audio` | Phase 5: the meeting's audio from the phone in hub mode (PCM16 little-endian, mono, 16 kHz, whole samples, at most 64 KiB a frame, none before `ready`), relayed to the default manager; `Authorization: Bearer` (or `?token=`). Refused before the upgrade only with `403 forbidden` and `503`; the recording's own refusals are the first frame, a fatal `error` (`recording_deleted`, `recording_not_found`, `kb_read_only`, `not_hub`, `transcript_expired`, `transcription_final`). The phone sends `start` (within 10 seconds: `at` the oldest second it holds, the whole `timeline`, whose `speaking` has only spans that have ended; a text frame is at most 8.5 MiB), `seek`, `role`, `speaking` (`on`, `at`, and on `on` the answer's `text`: sent as Persona starts and stops, so the hub holds back sentences that may be its echo until the span closes, then marks Persona's echo by the same rule as `spoken`), `end`; the hub answers `ready` (`from`, `gaps`, `next`: the live log's length), `ack` (stored, not transcribed), `interim`, `line` (the hub's own sentences, never sent again: missed ones through `GET …/live?from=`), `problem` (`upstream_unavailable`, `upstream_failed`, `no_interim`; `code: null` once transcription is back), `error` (an open set, fatal: `bad_frame`, `replaced`, `audio_full` and the refusals). One socket per recording: a new one replaces the one before (`replaced`) |
+| GET (WebSocket) | `/api/v1/recordings/{id}/audio` | the meeting's audio from the phone in hub mode (PCM16 little-endian, mono, 16 kHz, whole samples, at most 64 KiB a frame, none before `ready`), relayed to the default manager; `Authorization: Bearer` (or `?token=`). Refused before the upgrade only with `403 forbidden` and `503`; the recording's own refusals are the first frame, a fatal `error` (`recording_deleted`, `recording_not_found`, `kb_read_only`, `not_hub`, `transcript_expired`, `transcription_final`). The phone sends `start` (within 10 seconds: `at` the oldest second it holds, the whole `timeline`, whose `speaking` has only spans that have ended; a text frame is at most 8.5 MiB), `seek`, `role`, `speaking` (`on`, `at`, and on `on` the answer's `text`: sent as Persona starts and stops, so the hub holds back sentences that may be its echo until the span closes, then marks Persona's echo by the same rule as `spoken`), `end`; the hub answers `ready` (`from`, `gaps`, `next`: the live log's length), `ack` (stored, not transcribed), `interim`, `line` (the hub's own sentences, never sent again: missed ones through `GET …/live?from=`), `problem` (`upstream_unavailable`, `upstream_failed`, `no_interim`; `code: null` once transcription is back), `error` (an open set, fatal: `bad_frame`, `replaced`, `audio_full` and the refusals). One socket per recording: a new one replaces the one before (`replaced`) |
 | PUT | `/api/v1/recordings/{id}/audio?at=` | Phase 5: audio for a gap (`application/octet-stream`, PCM16 16 kHz mono, `at` in seconds), at most 10 MiB → `{"gaps"}`; after the common errors and `403 kb_read_only`: `409 not_hub`, `409 transcript_expired`, `409 transcription_final` (the final pass has started, at the latest 30 minutes after the `complete: true` upload), `413 audio_full` (12 hours of audio) |
 
 - **Conversations**: the room is a guest conversation of kind `meeting` (Claude Code only, no runtime tools, meeting tools only, none of the owner's Claude Code instructions, settings or hooks), with `origin: "meeting"`; the follow-up is a normal Persona conversation with `origin: "meeting_followup"`; both have `origin_ref` the recording id. Message source `meeting` marks the room's header, batches, heard questions and forwarded photos. A message sent into an ended room is `409 meeting_ended`.
