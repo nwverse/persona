@@ -365,9 +365,9 @@ The same holds for a crash after Confirm, which is an ordinary manager restart.
 In child mode the manager's lifetime is the hub slot's, and the hub edge (`server/internal/hubedge`) switches slots. The
 order is fixed:
 
-1. **Edge hold.** The edge holds client traffic, as it does for every slot switch. In child mode **the edge owns the
-   hold**. A hold in the hub's memory would not survive the slot switch. The 15 s budget is shared by the edge and the
-   manager handover, not 15 s each.
+1. **Edge hold.** The edge holds client traffic, as it does for every slot switch. Until activation **the edge owns the hold**:
+   a hold in the old hub's memory would not survive the slot switch. After activation the new slot's hub holds
+   manager-bound calls (step 5). The 15 s budget is shared by both, not 15 s each.
 2. **The old child** runs Freeze, Drain, Snapshot and Commit lease, then exits. There is no exec, and extensions do not
    survive in this mode: they are children of the old child and restart ([§9](#9-known-perceptible-degradations)).
 3. **The new slot's hub** starts its child with `PERSONA_MANAGER_HANDOVER=<G+1>`. That is the generation, not a secret.
@@ -379,20 +379,50 @@ order is fixed:
 4. **The edge activates the new slot.** Node and client traffic reaches the new child only from here. That is why
    Verify comes after activation.
 5. **Verify**, as in [§4.7](#47-startup-in-two-stages-new-process).
+   - From activation until the manager confirms, the **new slot's hub** holds manager-bound calls.
+   - That hold lives in the slot that will either be committed or discarded, so it does not have to survive another
+     switch.
 6. **The manager confirms**, as in [§4.8](#48-confirm).
-7. **The edge commits** the slot switch.
+7. **The new slot confirms to the edge** (`MsgConfirmed`), and the edge commits. The hub's update confirmation
+   (`finishConfirmation` in `server/internal/hub/selfupdate.go`, which calls the edge's `Confirmed`) additionally waits
+   for its child manager's `confirmed`, or for the switch to be marked a degraded restart (`fallback_restart`).
 
-**TakeBack in child mode is the slot rollback.**
+**Rollback after activation already exists.** This was verified in `server/internal/hubedge/edge_loop.go`.
 
-- The old slot's hub starts a child on the old binary with `PERSONA_MANAGER_HANDOVER=<G+1>:takeback`.
-- That child moves the lease from `e+1` (on probation) to `e+2` with `takeback_token`.
-- The new child's next renewal fails, and it exits through `onLost`.
-- The two processes may overlap for a moment; the CAS, not their order, decides who writes.
+- **The confirm window.** For a `KindUpdate` switch, `switchTo` activates the new slot and starts `confirmBy`, a timer of
+  `ConfirmWait` (`defaultConfirmWait`, 3 min), and records `confirmBuild`.
+- **Confirming.** A `MsgConfirmed` from the new slot reaches `confirm`, which clears the timer.
+- **Not confirming.** When the timer fires, `unconfirmed` takes the previous build through `RestoreUpdate`, records it
+  with `setRollback`, and restarts it. This is the hub's own blue-green confirm and timeout path in production today.
+- **Rolling back early.** The active slot can also ask for a rollback without waiting for the timer, through the
+  existing `MsgSwitch` with `Kind: rollback`.
 
-**Unverified assumption.** This needs the edge to roll back *after* it activated a slot and before it commits. That has
-not been checked against `server/internal/hubedge`. If the edge cannot do it, child-mode Verify drops the node check,
-because nodes would not reach the new child before activation, and TakeBack covers only failures found before
-activation.
+**TakeBack in child mode is therefore the slot rollback.**
+
+1. When the child manager's stage A or Verify fails, the new slot does not confirm, and asks the edge to roll back
+   early.
+2. The old build's hub starts a child with `PERSONA_MANAGER_HANDOVER=<G+1>:takeback`. That child moves the lease from
+   `e+1` (on probation) to `e+2` with `takeback_token`.
+3. Any surviving new child fails its next renewal and exits through `onLost`.
+
+The CAS, not process order, decides who writes.
+
+**Timeouts, aligned from the inside out.** Each layer gives up before the layer outside it does:
+
+| Layer | Deadline | On expiry |
+|---|---|---|
+| traffic hold (edge before activation, then the new hub) | 15 s in total | calls get `assistant_offline`; the switch goes on |
+| child manager: adopt to Confirm (stage A plus Verify, nodes within 10 s) | 20 s | the manager reports failure; the slot asks for an early rollback |
+| hub update confirmation (`updateConfirmIn`) | 2 min | the hub's own existing failure handling |
+| edge `ConfirmWait` | 3 min | `unconfirmed` rolls the slot back |
+
+The manager's 20 s sits well inside the hub's 2 min and the edge's 3 min. So the edge never rolls back a switch the
+manager is about to confirm, and a failed manager never leaves the slot waiting for the full 3 min. The 20 s and 15 s
+values are configuration, and the H8 PR adds a test that pins this ordering.
+
+A plain slot switch of kind `restart` has no confirm window. A child-mode handover therefore always runs under an
+update switch, or under a restart switch whose Verify drops the node check and has no TakeBack. The status records the
+latter as `fallback_restart`.
 
 ### 4.11 Modes and platforms
 
@@ -400,7 +430,7 @@ activation.
 |---|---|---|---|
 | Service, Linux and macOS (`PERSONA_ASSISTANT_DEPLOY=service`) | exec in place | yes | hub |
 | Standalone `manager run`, Linux and macOS | exec in place | yes | hub |
-| Hub child (`deploy: child`) | the new slot's child | no (restart) | edge |
+| Hub child (`deploy: child`) | the new slot's child | no (restart) | edge, then the new slot's hub |
 | Docker | container restart; no hot handover | no | none (stopgap applies) |
 | Windows | no manager service today (`runBoundManager` watches only on Linux and macOS) | n/a | out of scope |
 
@@ -594,7 +624,8 @@ immediately instead of retrying.
 It replays held calls in order **only after `confirmed`**, never on the probation hello. On timeout it answers
 `assistant_offline` as today. Requests with `X-Persona-Op-Id` keep their once-only meaning.
 
-In service mode the hub owns the hold. In child mode the edge does ([§4.10](#410-hub-child-mode)). Either way the total
+In service mode the hub owns the hold. In child mode the edge owns it until activation, then the new slot's hub does
+([§4.10](#410-hub-child-mode)). Either way the total
 budget is 15 s.
 
 ### 7.2 Hub `updateBusy`
@@ -800,8 +831,10 @@ An independent feasibility review of the first draft's open questions led to the
   watermark, and a stale-refusal behaviour, and the epoch-less gap is stated.
 - **Replay timing.** The hub replays held traffic only after `confirmed`.
 
-**Remaining unverified assumption:** that the hub edge can roll back after activating a slot and before committing it
-([§4.10](#410-hub-child-mode)). H8 verifies it first. If it does not hold, child-mode Verify drops the node check.
+**The last open assumption has been verified:** the hub edge can roll back after activating a slot and before it is
+confirmed. This is the existing `confirmBy`, `MsgConfirmed` and `unconfirmed` mechanism in
+`server/internal/hubedge/edge_loop.go`, described in [§4.10](#410-hub-child-mode). Child-mode Verify keeps its node
+check, and the timeouts are aligned there.
 
 ## PR plan
 
@@ -824,7 +857,7 @@ possible. The "original" column maps to the first design notes' numbering.
 | H5 | Node: hold events and manager-bound calls during a manager handover; `callNode` retry | H4 | P11 (node part) |
 | H6 | Exec handover in service and standalone mode: the full protocol of [§4.1](#41-preflight-old-process-nothing-frozen) to [§4.9](#49-takeback-and-crashes), startup stages A and B, self-reclaim, keeping the previous binary. **Hard dependency on F4** | F4, H2, H3, H4, H5, H7 | P10 |
 | H7 | Extension pipe inheritance: frame-boundary reader stop, residual bytes, `ForkLock` and `SyscallConn().Control`, `wait4` adoption, `extension.reattach` | H1 | P13 (instead of moving extensions out of the process) |
-| H8 | Hub child mode: first verify edge rollback after activation, then the order of [§4.10](#410-hub-child-mode), with the edge-owned hold | H3, H4, H6 | new |
+| H8 | Hub child mode: the order of [§4.10](#410-hub-child-mode) on the existing edge confirm window; the hub's update confirmation waits for the child manager's `confirmed`; early rollback through `MsgSwitch` `Kind: rollback`; a test that pins the timeouts (15 s hold < 20 s manager < `updateConfirmIn` < `ConfirmWait`) | H3, H4, H6 | new |
 | H9 | Live-view re-dial at the hub with a full first frame (D2) | H4, H7 | new |
 | H10 | Remove the idle gate from the service paths, so hot handover is the default; update [../operations/upgrade.md](../operations/upgrade.md) and [managers.md](managers.md) | H6, H9 | P12 |
 | **Clients** | | | |
