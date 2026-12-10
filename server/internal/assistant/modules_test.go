@@ -92,6 +92,82 @@ func TestBriefingModuleIsLoadedByDefault(t *testing.T) {
 	}
 }
 
+func TestHotBriefingFinishesAdmittedRunsAndKeepsItsRunner(t *testing.T) {
+	needsBriefingModule(t)
+	const id = "briefing"
+	const other = "other-hot"
+	info := moduleTestInfo(other)
+	info.Feature, info.HotReload = "module."+other, true
+	var mods []modapi.Module
+	for _, m := range kernel.Builtin() {
+		if m.Info().ID == id {
+			mods = append(mods, m)
+		}
+	}
+	mods = append(mods, testSlotModule{info: info})
+	st := &sideFeedStore{}
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Modules: mods, Logf: testLogf(t)})
+	ctx, now := t.Context(), time.Now()
+	runner, ok := s.briefingRunner(ctx)
+	if !ok {
+		t.Fatal("briefing has no runner")
+	}
+	s.todos.loaded = true
+	s.todos.todos = map[string]*Todo{"todo_old": {ID: "todo_old"}}
+	later, queued, _ := s.laterQueue(ctx, "todo_old", "server", "agent", "Check the result", now)
+	if !queued {
+		t.Fatal("question was not queued")
+	}
+	facts := &briefFacts{At: now, Lang: "en", Loc: time.UTC, DoneTotal: 1}
+	runner.SetTaskRun("morning", &briefRun{Facts: facts, Label: "Morning brief"})
+	switchTestModule(t, s, other, false)
+	if after, _ := s.briefingRunner(ctx); after != runner {
+		t.Fatal("unrelated switch replaced the briefing runner")
+	}
+	switchTestModule(t, s, id, false)
+	task := schedule.Task{ID: "next", Facts: true}
+	s.prepareRoutineFacts(ctx, &task, now, nil)
+	if task.PreparedBriefing || runner.TaskRunCount() != 1 {
+		t.Fatal("a routine started new briefing work while off")
+	}
+	s.briefSent(schedule.ScheduleRun{RefID: "morning", SessionID: "morning-chat", Due: now})
+	stored, err := st.Feed(ctx, "morning-chat", time.Time{}, 10)
+	if err != nil || len(stored) != 1 || stored[0].Kind != modapi.FeedKindBrief {
+		t.Fatalf("admitted briefing did not reach the feed: %+v, %v", stored, err)
+	}
+	if claim, _ := s.briefClaim("morning-chat", "⏰ Morning brief", "turn", false); claim == nil || claim.Facts != facts {
+		t.Fatal("the original briefing could not be claimed for delivery")
+	}
+	if text := s.briefPush("morning-chat", "en", true); text == "" || s.briefPush("morning-chat", "en", true) != "" {
+		t.Fatalf("the retained briefing should push once, first push %q", text)
+	}
+	for _, tc := range []struct {
+		roles []string
+		id    string
+		code  int
+	}{
+		{[]string{"", "answer"}, later.ID, http.StatusForbidden},
+		{[]string{"full", "answer"}, later.ID, http.StatusForbidden},
+		{[]string{"full"}, "%20", http.StatusConflict},
+		{[]string{"full"}, later.ID, http.StatusOK},
+		{[]string{"full"}, later.ID, http.StatusConflict},
+	} {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/later/"+tc.id+"/handled", nil)
+		for _, role := range tc.roles {
+			r.Header.Add(RoleHeader, role)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Fatalf("handle stored question as %v: %d %s, want %d", tc.roles, w.Code, w.Body, tc.code)
+		}
+	}
+	switchTestModule(t, s, id, true)
+	if after, _ := s.briefingRunner(ctx); after != runner || !after.HasSession("morning-chat") {
+		t.Fatal("re-enabling replaced the briefing runner or lost its retained index")
+	}
+}
+
 // The modules row (read when the manager starts) switches a module off: it is not loaded, its setting is hidden from persona_settings
 // but stays stored (a change to another setting keeps it), and the routines degrade: a routine with facts on opens with
 // none and keeps no briefing run, a daily report has the north star's lines alone, and the acceptance reminders wait for
@@ -149,7 +225,7 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 		path   string
 		status int
 	}{
-		{"/api/v1/later/old/handled", http.StatusNotFound},
+		{"/api/v1/later/old/handled", http.StatusConflict},     // still served: the owner can close stored questions
 		{"/api/v1/todos/review/accept", http.StatusBadRequest}, // still served: requires asked_at
 	} {
 		w := httptest.NewRecorder()

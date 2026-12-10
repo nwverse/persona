@@ -32,11 +32,12 @@ type Runtime struct {
 
 // Snapshot is one generation of the manager HTTP router, admitted modules and advertised features.
 type Snapshot struct {
-	kernel   *kernel.Kernel
-	mux      *http.ServeMux
-	routes   []string
-	features []string
-	off      []string // cold choices at boot and hot choices applied to this snapshot
+	kernel      *kernel.Kernel
+	mux         *http.ServeMux
+	routes      []string
+	features    []string
+	off         []string                   // cold choices at boot and hot choices applied to this snapshot
+	factsRunner modapi.ScheduleFactsRunner // retained to finish runs admitted by an earlier snapshot
 }
 
 // Load publishes the startup snapshot. Only this call supplies ports and module instances to the loader.
@@ -49,7 +50,7 @@ func (r *Runtime) Load(mods []modapi.Module, off []string, ports modapi.Ports, c
 	r.coreTools = coreTools
 	r.wrap = wrap
 	r.logf = logf
-	next := r.build(slices.Clone(off))
+	next := r.build(slices.Clone(off), nil)
 	r.active.Store(next)
 	r.logf("modules: loaded %s", LoadedNames(next.kernel))
 }
@@ -100,6 +101,11 @@ func (s *Snapshot) Features() []string {
 	return slices.Clone(s.features)
 }
 
+// RetainedScheduleFactsRunner finishes previously admitted runs even if their contributions have been withdrawn.
+func (s *Snapshot) RetainedScheduleFactsRunner() modapi.ScheduleFactsRunner {
+	return s.factsRunner
+}
+
 // RestartRequired reports whether cold built-ins or startup-only provider and client choices are out of sync.
 func (s *Snapshot) RestartRequired(sw settings.ModuleSwitch) bool {
 	off := sw.OffFor(settings.ModuleOptIns(s.kernel.OptIn()))
@@ -136,7 +142,7 @@ func (r *Runtime) Publish(sw settings.ModuleSwitch, changed func(toolsChanged bo
 	if slices.Equal(off, before.off) {
 		return nil
 	}
-	next := r.build(off)
+	next := r.build(off, before.factsRunner)
 	if !before.kernel.SameColdModules(next.kernel) {
 		return i18n.Err("assistant-profile.module_switch_live_conflict")
 	}
@@ -165,7 +171,7 @@ func (s *Snapshot) withHotChoices(sw settings.ModuleSwitch) []string {
 	return off
 }
 
-func (r *Runtime) build(off []string) *Snapshot {
+func (r *Runtime) build(off []string, retained modapi.ScheduleFactsRunner) *Snapshot {
 	builder := routeBuilder{bindings: slices.Clone(r.core), wrap: r.wrap, coreTools: r.coreTools}
 	k := r.loader.Load(func(id string) bool { return slices.Contains(off, id) }, builder.admit)
 	routes := make([]string, 0, len(builder.bindings))
@@ -174,7 +180,10 @@ func (r *Runtime) build(off []string) *Snapshot {
 			routes = append(routes, route.pattern)
 		}
 	}
-	return &Snapshot{kernel: k, mux: builder.router(), routes: routes, features: features(k, off), off: off}
+	if facts, ok := k.ScheduleFacts(); ok {
+		retained = facts.Runner
+	}
+	return &Snapshot{kernel: k, mux: builder.router(), routes: routes, features: features(k, off), off: off, factsRunner: retained}
 }
 
 // LoadedNames names the loaded modules for startup logs. The core-only smoke check reads this line.

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -83,6 +86,9 @@ func (s *Service) saveLaterLocked(ctx context.Context) error {
 // laterBriefed says a morning or evening routine would run with its `facts` on (enabled, daily, with a time of day), so a
 // briefing will list the queue. Without one a question left in the queue would never be seen.
 func (s *Service) laterBriefed(ctx context.Context) bool {
+	if !s.briefingOn() {
+		return false
+	}
 	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return false
@@ -211,6 +217,29 @@ func (s *Service) laterHandled(ctx context.Context, id string, now time.Time) (b
 		return false, fmt.Errorf("later: save: %w", err)
 	}
 	return true, nil
+}
+
+// handleLater lets the owner mark a stored question handled, including from a briefing sent before it was switched off.
+func (s *Service) handleLater(w http.ResponseWriter, r *http.Request) {
+	if roles := r.Header.Values(assistantwire.RoleHeader); len(roles) > 0 && (len(roles) != 1 || strings.TrimSpace(roles[0]) != roleFull) {
+		apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change the queue"))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		apierr.Write(w, http.StatusConflict, i18n.Err("assistant-feishu_cards.already_handled"))
+		return
+	}
+	ok, err := s.laterHandled(r.Context(), id, time.Now())
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
+	if !ok {
+		apierr.Write(w, http.StatusConflict, i18n.Err("assistant-feishu_cards.already_handled"))
+		return
+	}
+	apierr.WriteJSON(w, map[string]any{"ok": true})
 }
 
 // closeAskedTodo closes question to-do id, still open, as the owner's PATCH done does (editTodo tells the conversation that
