@@ -26,6 +26,7 @@ func TestModelProfileSnapshotIncludesConcreteModelAndFallbacks(t *testing.T) {
 			},
 			"quick": {
 				Launcher:    "claude",
+				Runtime:     "claude",
 				Model:       "claude-haiku-4-5",
 				Description: "Quick lookups",
 			},
@@ -104,7 +105,7 @@ func TestSetRoleCatalogIncludesFallbackModels(t *testing.T) {
 	for _, want := range []string{
 		"@dev",
 		"claude-opus-4-6",
-		"fallback: backup · gpt-5.4 · medium",
+		"fallback: gpt-5.4 · medium",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("role snapshot missing %q:\n%s", want, rendered)

@@ -24,10 +24,15 @@ func snapshotFallbackModels(cands []assistantwire.TierCandidate) []string {
 	out := make([]string, 0, len(cands)-1)
 	for _, c := range cands[1:] {
 		parts := make([]string, 0, 3)
-		if runtime := textfmt.Clip(textfmt.OneLine(cmp.Or(c.Runtime, c.Launcher)), 32); runtime != "" {
+		model := textfmt.Clip(textfmt.OneLine(c.Model), 44)
+		runtime := c.Runtime
+		if model == "" {
+			runtime = cmp.Or(runtime, c.Launcher)
+		}
+		if runtime := textfmt.Clip(textfmt.OneLine(runtime), 32); runtime != "" {
 			parts = append(parts, runtime)
 		}
-		if model := textfmt.Clip(textfmt.OneLine(c.Model), 44); model != "" {
+		if model != "" {
 			parts = append(parts, model)
 		}
 		if len(parts) > 0 {
@@ -78,7 +83,7 @@ func ModelProfileSnapshot(p *assistantwire.ModelProfile, active string, err erro
 		t := p.Tiers[name]
 		list := t.List()
 		first := t.First()
-		out.Tiers = append(out.Tiers, SnapshotTier{Name: name, Launcher: cmp.Or(first.Runtime, first.Launcher), Model: first.Model, Effort: first.Effort, Speed: first.Speed,
+		out.Tiers = append(out.Tiers, SnapshotTier{Name: name, Launcher: first.Launcher, Runtime: first.Runtime, Model: first.Model, Effort: first.Effort, Speed: first.Speed,
 			PermissionMode: first.PermissionMode, Description: t.Description, More: len(list) - 1, FallbackModels: snapshotFallbackModels(list), Aliases: t.Aliases})
 	}
 	return out
