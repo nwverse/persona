@@ -15,6 +15,7 @@ import (
 	"time"
 
 	ai "github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -776,5 +777,38 @@ func TestCaptureParticipantsAreReplaced(t *testing.T) {
 		if m.Capture == nil || !slices.Equal(m.Capture.Participants, participants) {
 			t.Errorf("revision %d: capture %+v", rev+1, m.Capture)
 		}
+	}
+}
+
+// An empty merged topic without a group, taken up by an item kept from a part, joins the group of the merged topic
+// closest in time, so a grouped summary card keeps its named groups (#28751).
+func TestCoverPartsGroupsARevivedTopic(t *testing.T) {
+	var lines []minutesLine
+	for n := 1; n <= 40; n++ {
+		lines = append(lines, minutesLine{N: n, At: float64(n) * 60, Text: "line"})
+	}
+	var merged, part minutesAnswer
+	if err := json.Unmarshal([]byte(`{"title":"t","topics":[
+	  {"title":"A1","group":"Work","points":[{"text":"a1","line":1}]},{"title":"A2","group":"Work","points":[{"text":"a2","line":5}]},
+	  {"title":"B1","group":"Other","points":[{"text":"b1","line":24}]},{"title":"B2","group":"Other","points":[{"text":"b2","line":28}]},
+	  {"title":"Beta","points":[{"text":"no note says this","line":99}]}]}`), &merged); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"topics":[{"title":"Beta","points":[{"text":"beta","line":33}]}]}`), &part); err != nil {
+		t.Fatal(err)
+	}
+	read := []minutesLine{lines[0], lines[4], lines[23], lines[27]} // what the notes cite
+	got, gotRead, _ := coverParts(merged, read, []partAnswer{{lines: lines, ans: part}})
+	if g := string(got.Topics[4].Group); g != "Other" {
+		t.Errorf("Beta's group %q", g)
+	}
+	e := goldenEngine(t, &funcModel{})
+	r := &Recording{ID: recID, StartedAt: time.Date(2026, 11, 10, 14, 0, 0, 0, goldenZone), Duration: 2400}
+	m, err := e.eng().buildMinutes(r, got, gotRead, goldenZone, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gs := groupsOf(m.Overview); !slices.Equal(gs, []string{"Work: A1, A2", "Other: B1, B2, Beta"}) {
+		t.Errorf("groups %q", gs)
 	}
 }

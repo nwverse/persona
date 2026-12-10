@@ -219,13 +219,14 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		return best
 	}
 	joinAt := func(i int, sec float64) int {
-		topics[i].at = append(topics[i].at, sec)
-		if grouped && topics[i].group == "" { // an empty merged topic taken up: grouped as its neighbour
+		// An empty merged topic taken up: grouped as its neighbour, found before sec makes it its own closest.
+		if grouped && topics[i].group == "" {
 			if j := closest(sec); j >= 0 && j != i {
 				topics[i].group = topics[j].group
 				merged.Topics[i].Group = modelText(topics[j].group)
 			}
 		}
+		topics[i].at = append(topics[i].at, sec)
 		return i
 	}
 	// topicFor is the index in merged.Topics a point or decision at sec from a part's topic titled title joins (-1: none,
