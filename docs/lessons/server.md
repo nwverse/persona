@@ -1,5 +1,22 @@
 # Lessons: hub / node and networking
 
+## Count a peer's refusal only on its word, and a 101 skips WriteHeader (2026-12-10, #28863)
+
+A mesh member counted every 401 from its center as a failed credential of the client's address. The member updated
+past its center, the center did not read the newer web app's socket sign-in, and it answered a valid token with 401;
+ten of those in a minute blocked the address for 15 minutes. The member checked that block before anything checked a
+token, so the owner's phone on the same address was refused as well.
+
+- A status code is no verdict across versions: a credential in a form an older server cannot read looks exactly like a
+  wrong one. Count only what the other side says it read and refused (`X-Persona-Peer-Auth: refused`), and never let a
+  source's block refuse a request whose credential nobody has checked yet.
+- `httputil.ReverseProxy` writes a 101 straight to the hijacked connection with the writer's headers and never calls
+  `WriteHeader`, so a wrapper that strips or rewrites headers in `WriteHeader` misses every upgrade. Change a 101's
+  headers in the proxy's `ModifyResponse` (`finishUpgrade`).
+- A client may name any header in `Connection`, and `httputil.ReverseProxy` drops what it names: a check made on the
+  request as it came in (a credential is there) can disagree with what reaches the upstream. Decide on the request as
+  it will be sent, or take the headers that matter out of `Connection` first (`keepCredentials`).
+
 ## A finished turn can still have a terminal picker (2026-12-10, #28855)
 
 Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
@@ -2284,6 +2301,9 @@ Voice-extension keys bind to service addresses (delete on host change). The firs
 allowing concurrent "set key" to pair a key with an unintended address; and only this endpoint enforced it, so other `SetConfig` callers (assistant settings edits) bypassed it. Move to registry hooks (`BoundSecrets` / `SecretNeeds`),
 checking/deleting under the same operation lock in `SetConfig` / `SetSecret`. Address changes delete unconditionally (idempotent); `SecretsSet` only decides response wording.
 For future safety-driven delete/reject decisions, don't rely on error-swallowing read APIs or split check-then-write in handlers.
+
+Later (#28946) the voice extension stopped binding its keys; the hooks now hold only a direct usage source's key. Clearing `tts_url` for a while to try the realtime service's own voice deleted `tts_key` silently, and every TTS request after `tts_url` came back answered 401: calls showed text with no sound, and nothing on the settings page said why.
+A rule that deletes an owner's credential as a side effect of another field costs more than it protects when that field is often emptied or switched for a while. Before adding one, ask whether the change itself is already the owner's own act (the settings page, or a settings card they approve that shows the old and new address).
 
 ## One large message on the bus holds up everything behind it (2026-11-13, #6574)
 
