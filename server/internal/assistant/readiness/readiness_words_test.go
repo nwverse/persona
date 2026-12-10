@@ -90,7 +90,8 @@ func TestUpstreamUnavailableReadinessStaysNonBlockingInAllLocales(t *testing.T) 
 
 // Readiness words it in every language, offers trying again rather than setting up a model, and does not hold the
 // main conversation in setup. Only a node that announces assistant_tool_search_fallback sends every tool there from
-// now on, so only for one the words say so; an older node's (or one the manager cannot ask) are plain retry advice.
+// now on, so only for one the words say so; an older node's (or one the manager cannot ask, for which the Host says no:
+// the root's TestReadinessHostNodeAnnounced) are plain retry advice.
 func TestToolSearchRefusalReadinessStep(t *testing.T) {
 	d := assistantwire.Device{ID: "mac", Name: "mac"}
 	for _, tc := range []struct {
@@ -100,7 +101,6 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 	}{
 		{"a node that falls back", New(toolSearchHost{announced: true}), true},
 		{"an older node", New(toolSearchHost{}), false},
-		{"no node to ask (the Host says no)", New(toolSearchHost{}), false},
 	} {
 		details := map[string]bool{}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
