@@ -28,18 +28,3 @@ func (*ResidentFiles) Close() {}
 func (*ResidentFiles) Exec(string, []string, []string) error {
 	return errors.New("resident listener handover requires Unix")
 }
-
-// PrepareSpawnClose closes the attach listener and releases its run lock ahead of a Windows
-// Spawn exit (os.Exit skips deferred transport.Close), so the supervisor-started replacement
-// node can bind cleanly without racing on the lock file.
-func (t *ResidentTransport) PrepareSpawnClose() {
-	if t == nil {
-		return
-	}
-	if t.Listener != nil {
-		_ = t.Listener.Close()
-	}
-	if t.lock != nil {
-		_ = t.lock.Close()
-	}
-}

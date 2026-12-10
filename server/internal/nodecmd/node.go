@@ -149,13 +149,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	defer cancel()
 	home, _ := os.UserHomeDir()
 	dataDir := identity.DataDir(home)
-	if err := prepareResidentSocketDirs(dataDir); err != nil {
-		return err
-	}
-	if node.SocketHandoverSupported {
-		node.RetainSockets() // node.sock and runtime.sock stay listening between owners and through an exec (sockkeep.go)
-	}
-	transport, err := node.OpenResidentTransport()
+	transport, err := node.OpenResidentTransport(ctx)
 	if err != nil {
 		return err
 	}

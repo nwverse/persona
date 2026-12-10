@@ -17,7 +17,7 @@ import (
 
 func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 	shortHome(t)
-	transport, err := OpenResidentTransport()
+	transport, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 	}
 	// Duplicate the ticket descriptors as exec would: old Go os.File objects must not own the newly imported fds.
 	t.Setenv(residentHandoverEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), listenerFD, lockFD))
-	next, err := OpenResidentTransport()
+	next, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestResidentReloadReapsIdleProcessesBeforeTransportEnds(t *testing.T) {
 		liveAssistants.Store(proc, struct{}{})
 		t.Cleanup(func() { liveAssistants.Delete(proc) })
 	}
-	transport, err := OpenResidentTransport()
+	transport, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

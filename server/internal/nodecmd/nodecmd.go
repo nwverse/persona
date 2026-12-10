@@ -228,7 +228,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	osproc.SealInherited()
 	procs.AtStart() // the resident node's too, above
 	relayed, err := node.Relay(ctx, os.Stdin, os.Stdout)
-	if relayed {
+	if relayed || err != nil {
 		if errors.Is(err, io.EOF) {
 			err = nil
 		}

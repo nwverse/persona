@@ -19,44 +19,28 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-// isolateKept gives a test a registry of kept sockets of its own, and closes what it kept when it ends.
-func isolateKept(t *testing.T, on bool) {
+func takeSocket(t *testing.T, owner *socketOwner, path string) *socketView {
 	t.Helper()
-	kept.mu.Lock()
-	prevOn, prevSocks := kept.on, kept.socks
-	kept.on, kept.socks = on, map[string]*keptSocket{}
-	kept.mu.Unlock()
-	t.Cleanup(func() {
-		kept.mu.Lock()
-		socks := kept.socks
-		kept.on, kept.socks = prevOn, prevSocks
-		kept.mu.Unlock()
-		for _, k := range socks {
-			k.close()
-		}
-	})
+	var view *socketView
+	if err := owner.write(t.Context(), 0, func() error {
+		var err error
+		view, err = owner.listenLocked(t.Context(), path, false, nil, nil, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	return view
 }
 
-// bindKept binds path the way listenOnce does when nothing is kept there yet.
-func bindKept(t *testing.T, path string) net.Listener {
+func openTestResident(t *testing.T) *ResidentTransport {
 	t.Helper()
-	if _, _, ok := keptView(path); ok {
-		t.Fatalf("%s is already kept", path)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(path)
-	raw, err := osproc.Listen("unix", path)
+	tr, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return keepListener(path, raw, fi)
+	t.Cleanup(tr.Close)
+	return tr
 }
 
 func sendLine(t *testing.T, path, line string) net.Conn {
@@ -104,9 +88,9 @@ func acceptLine(t *testing.T, ln net.Listener) string {
 // One socket serves every owner in turn: a connection that comes while nobody accepts waits for the next owner, and
 // the file at the path never changes.
 func TestKeptSocketQueuesBetweenOwners(t *testing.T) {
-	isolateKept(t, true)
 	path := filepath.Join(shortHome(t), "k.sock")
-	first := bindKept(t, path)
+	owner := openTestResident(t).sockets
+	first := takeSocket(t, owner, path)
 	before, _ := os.Stat(path)
 	c1 := sendLine(t, path, "one")
 	defer c1.Close()
@@ -121,10 +105,8 @@ func TestKeptSocketQueuesBetweenOwners(t *testing.T) {
 	}
 	c2 := sendLine(t, path, "two") // between owners
 	defer c2.Close()
-	next, fi, ok := keptView(path)
-	if !ok {
-		t.Fatal("the kept socket was not offered to the next owner")
-	}
+	next := takeSocket(t, owner, path)
+	fi := next.boundFileInfo
 	after, _ := os.Stat(path)
 	if !os.SameFile(before, after) || !os.SameFile(fi, before) {
 		t.Fatal("the socket file was replaced")
@@ -137,14 +119,11 @@ func TestKeptSocketQueuesBetweenOwners(t *testing.T) {
 
 // A file that went or was replaced is not kept: the caller binds anew, which replaces (and closes) the old socket.
 func TestKeptSocketIsReboundWhenItsFileGoes(t *testing.T) {
-	isolateKept(t, true)
 	path := filepath.Join(shortHome(t), "k.sock")
-	old := bindKept(t, path)
+	owner := openTestResident(t).sockets
+	old := takeSocket(t, owner, path)
 	_ = os.Remove(path)
-	if _, _, ok := keptView(path); ok {
-		t.Fatal("a vanished socket file is still offered")
-	}
-	fresh := bindKept(t, path)
+	fresh := takeSocket(t, owner, path)
 	if _, err := old.Accept(); err == nil {
 		t.Fatal("the replaced socket still accepts")
 	}
@@ -157,26 +136,22 @@ func TestKeptSocketIsReboundWhenItsFileGoes(t *testing.T) {
 
 // Without retention (a node serving by itself, or a process that never turned it on) listeners are the plain ones.
 func TestWithoutRetentionListenersArePlain(t *testing.T) {
-	isolateKept(t, false)
 	path := filepath.Join(shortHome(t), "k.sock")
-	ln := bindKept(t, path)
-	defer ln.Close()
-	if _, ok := ln.(*osproc.UnixListener); !ok {
-		t.Fatalf("listener %T", ln)
-	}
-	if _, _, ok := keptView(path); ok {
-		t.Fatal("a socket was kept without retention")
+	owner := &socketOwner{lockPath: AttachSocketPath() + ".run"}
+	ln := takeSocket(t, owner, path)
+	if _, ok := ln.Listener.(*osproc.UnixListener); !ok {
+		t.Fatalf("listener %T", ln.Listener)
 	}
 }
 
 // A view closed while it waits returns promptly, and the socket stays for the next.
 func TestClosingAViewEndsItsAccept(t *testing.T) {
-	isolateKept(t, true)
 	path := filepath.Join(shortHome(t), "k.sock")
-	v := bindKept(t, path)
+	owner := openTestResident(t).sockets
+	v := takeSocket(t, owner, path)
 	done := make(chan error, 1)
 	go func() { _, err := v.Accept(); done <- err }()
-	waitAccepting(t, v)
+	waitAccepting(t, v.Listener)
 	v.Close()
 	select {
 	case err := <-done:
@@ -186,8 +161,8 @@ func TestClosingAViewEndsItsAccept(t *testing.T) {
 	case <-time.After(2 * keptPoll):
 		t.Fatal("a closed view kept waiting")
 	}
-	if _, _, ok := keptView(path); !ok {
-		t.Fatal("closing a view closed the socket")
+	if next := takeSocket(t, owner, path); next.socketBinding != v.socketBinding {
+		t.Fatal("closing a view replaced the socket")
 	}
 }
 
@@ -219,14 +194,13 @@ func dupForExec(t *testing.T, f *os.File) int {
 // unlinked or rebound on the way.
 func TestResidentExecHandsOverNodeAndRuntimeSockets(t *testing.T) {
 	shortHome(t)
-	isolateKept(t, true)
-	transport, err := OpenResidentTransport()
+	transport, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer transport.Close()
 	hookPath, runtimePath := nodeclient.SocketPath(), RuntimeSocketPath()
-	hookLn, rtLn := bindKept(t, hookPath), bindKept(t, runtimePath)
+	hookLn, rtLn := takeSocket(t, transport.sockets, hookPath), takeSocket(t, transport.sockets, runtimePath)
 	hookBefore, _ := os.Stat(hookPath)
 	rtBefore, _ := os.Stat(runtimePath)
 
@@ -259,15 +233,11 @@ func TestResidentExecHandsOverNodeAndRuntimeSockets(t *testing.T) {
 	defer hook.Close()
 	call := sendLine(t, runtimePath, `{"method":"runtime.call"}`)
 	defer call.Close()
-	transport.Listener.Close()
-	kept.mu.Lock()
-	kept.socks = map[string]*keptSocket{} // the new image starts with nothing kept
-	kept.on = false
-	kept.mu.Unlock()
+	transport.Close()
 
 	t.Setenv(residentHandoverEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.listener), dupForExec(t, files.lock)))
 	t.Setenv(residentSocketsEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.sockets[0]), dupForExec(t, files.sockets[1])))
-	next, err := OpenResidentTransport()
+	next, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,14 +250,11 @@ func TestResidentExecHandsOverNodeAndRuntimeSockets(t *testing.T) {
 			t.Fatalf("%s was replaced instead of handed over", path)
 		}
 	}
-	hv, _, ok := keptView(hookPath)
-	if !ok {
-		t.Fatal("node.sock was not adopted")
+	if next.sockets.kept[hookPath] == nil || next.sockets.kept[runtimePath] == nil {
+		t.Fatal("node and runtime sockets were not adopted")
 	}
-	rv, _, ok := keptView(runtimePath)
-	if !ok {
-		t.Fatal("runtime.sock was not adopted")
-	}
+	hv := takeSocket(t, next.sockets, hookPath)
+	rv := takeSocket(t, next.sockets, runtimePath)
 	if got := acceptLine(t, hv); got != `{"kind":"hook"}`+"\n" {
 		t.Fatalf("hook queued across exec read %q", got)
 	}
@@ -299,13 +266,12 @@ func TestResidentExecHandsOverNodeAndRuntimeSockets(t *testing.T) {
 // An image that cannot take the sockets (socket_handover not reported) is handed none: its ticket is the old one.
 func TestSocketsAreNotHandedToAnImageWithoutSupport(t *testing.T) {
 	shortHome(t)
-	isolateKept(t, true)
-	transport, err := OpenResidentTransport()
+	transport, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	ln := bindKept(t, nodeclient.SocketPath())
+	ln := takeSocket(t, transport.sockets, nodeclient.SocketPath())
 	defer ln.Close()
 	files, err := transport.PrepareExec(false)
 	if err != nil {
@@ -333,8 +299,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			shortHome(t)
-			isolateKept(t, false)
-			transport, err := OpenResidentTransport()
+			transport, err := OpenResidentTransport(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -348,12 +313,12 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 			if sockets != "" {
 				t.Setenv(residentSocketsEnv, sockets)
 			}
-			next, err := OpenResidentTransport()
+			next, err := OpenResidentTransport(t.Context())
 			if err != nil {
 				t.Fatalf("start refused: %v", err)
 			}
 			defer next.Close()
-			if _, _, ok := keptView(nodeclient.SocketPath()); ok {
+			if len(next.sockets.kept) != 0 {
 				t.Fatal("a socket was adopted from a bad ticket")
 			}
 			if os.Getenv(residentSocketsEnv) != "" {
@@ -367,9 +332,9 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 // the Node goes away waits for standby instead of being refused.
 func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 	shortHome(t)
-	isolateKept(t, true)
 	path := nodeclient.SocketPath()
 	sb := newStandby(nil, t.Logf)
+	sb.owner = openTestResident(t).sockets
 	sb.want()
 	if !sb.listening() {
 		t.Fatal("standby does not listen")
@@ -377,6 +342,7 @@ func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 	before, _ := os.Stat(path)
 	sb.unwant()
 	n, _ := testNode(t)
+	n.socketOwner = sb.owner
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := n.listenOnce(ctx)
@@ -388,9 +354,6 @@ func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 	}
 	if after, _ := os.Stat(path); !os.SameFile(before, after) {
 		t.Fatal("the Node replaced standby's socket")
-	}
-	if why := n.sockGone(); why != "" {
-		t.Fatalf("the Node thinks its socket %s", why)
 	}
 	cancel()
 	ln.Close()                                // as the ctx's goroutine does; something it accepts from now on is left for the next owner
@@ -409,14 +372,13 @@ func TestNodeAndStandbyShareTheKeptHookSocket(t *testing.T) {
 // handover's Fd calls left the sockets non-blocking again).
 func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
 	shortHome(t)
-	isolateKept(t, true)
-	transport, err := OpenResidentTransport()
+	transport, err := OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer transport.Close()
 	path := nodeclient.SocketPath()
-	v := bindKept(t, path)
+	v := takeSocket(t, transport.sockets, path)
 	files, err := transport.PrepareExec(true)
 	if err != nil {
 		t.Fatal(err)
@@ -427,15 +389,15 @@ func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
 	}
 	closed := make(chan error, 1)
 	go func() { _, err := v.Accept(); closed <- err }()
-	waitAccepting(t, v)
+	waitAccepting(t, v.Listener)
 	v.Close()
 	select {
 	case <-closed:
 	case <-time.After(3 * keptPoll):
 		t.Fatal("an Accept after the failed exec never looked at its deadline (blocking socket)")
 	}
-	next, _, ok := keptView(path)
-	if !ok {
+	next := takeSocket(t, transport.sockets, path)
+	if next.socketBinding != v.socketBinding {
 		t.Fatal("the socket was lost with the failed exec")
 	}
 	c := sendLine(t, path, "after")

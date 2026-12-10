@@ -35,6 +35,7 @@ const SocketHandoverSupported = true
 
 type ResidentFiles struct {
 	listener, lock *os.File
+	owner          *socketOwner
 	// sockets are node.sock's and runtime.sock's listeners in residentSocketsEnv's order; nil for one not handed over.
 	sockets [2]*os.File
 }
@@ -44,7 +45,7 @@ func handedSocketPaths() [2]string { return [2]string{nodeclient.SocketPath(), R
 
 // inheritedSockets adopts the kept sockets an exec handed over (residentSocketsEnv). One that does not check out is
 // closed and its path is bound anew as before: a socket handover is never a reason not to start.
-func inheritedSockets() {
+func (o *socketOwner) inheritedSockets() {
 	ticket := os.Getenv(residentSocketsEnv)
 	_ = os.Unsetenv(residentSocketsEnv)
 	if ticket == "" {
@@ -75,11 +76,28 @@ func inheritedSockets() {
 		if err != nil {
 			continue
 		}
-		if err := adoptKept(paths[i], ln); err != nil {
+		if err := o.adoptKept(paths[i], ln); err != nil {
 			_ = ln.Close()
 			fmt.Fprintf(os.Stderr, "node: handed-over %s not adopted: %v\n", paths[i], err)
 		}
 	}
+}
+
+func (o *socketOwner) adoptKept(path string, ln net.Listener) error {
+	ul, ok := ln.(*osproc.UnixListener)
+	if !ok || ul.Addr().String() != path {
+		return fmt.Errorf("listener is for another path")
+	}
+	fi, err := socketEntry(path)
+	if err != nil {
+		return err
+	}
+	if fi == nil {
+		return fmt.Errorf("no socket file at %s", path)
+	}
+	ul.SetUnlinkOnClose(false)
+	o.keepLocked(&socketBinding{path: path, ln: ul, boundFileInfo: fi})
+	return nil
 }
 
 func inheritedResidentTransport(path string) (*ResidentTransport, bool, error) {
@@ -129,29 +147,32 @@ func inheritedResidentTransport(path string) (*ResidentTransport, bool, error) {
 	// SealInherited normally did this already. Keep it explicit for direct callers and tests.
 	syscall.CloseOnExec(lockFD)
 	ln.(*osproc.UnixListener).SetUnlinkOnClose(false)
-	inheritedSockets()
-	return &ResidentTransport{Listener: ln, lock: lock}, true, nil
+	t := newResidentTransport(path, ln, lock)
+	t.sockets.inheritedSockets()
+	return t, true, nil
 }
 
 // PrepareExec duplicates the attach listener and run lock for the next image, and with sockets (the replacement's
 // node-update-check said socket_handover) node.sock's and runtime.sock's kept listeners too. A kept socket that cannot
 // be duplicated is left out: the next image binds it anew, as without the handover.
 func (t *ResidentTransport) PrepareExec(sockets bool) (*ResidentFiles, error) {
+	o := t.sockets
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	listener, err := t.Listener.(*osproc.UnixListener).File()
 	if err != nil {
 		return nil, err
 	}
-	fd, err := unix.FcntlInt(t.lock.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	fd, err := unix.FcntlInt(o.lock.Fd(), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err
 	}
-	files := &ResidentFiles{listener: listener, lock: os.NewFile(uintptr(fd), "resident-lock")}
+	files := &ResidentFiles{listener: listener, lock: os.NewFile(uintptr(fd), "resident-lock"), owner: o}
 	if sockets {
-		kept := keptListeners()
 		for i, path := range handedSocketPaths() {
-			if ln := kept[path]; ln != nil {
-				if f, err := ln.File(); err == nil {
+			if k := o.kept[path]; k != nil && k.matchesPath() {
+				if f, err := k.ln.File(); err == nil {
 					files.sockets[i] = f
 				}
 			}
@@ -195,7 +216,9 @@ func (f *ResidentFiles) Exec(path string, args, env []string) error {
 	// Nothing in this process accepts on the kept sockets any more: what arrives waits in their backlogs for the
 	// next image (an exec that fails gives them back). First, before any Fd below: Fd puts the socket (every copy of
 	// it) in blocking mode, and an Accept still waiting on it then would never see its deadline (osproc/accept_darwin.go).
-	release := quiesceKept()
+	f.owner.mu.Lock()
+	defer f.owner.mu.Unlock()
+	release := f.owner.quiesceKept()
 	defer func() {
 		for _, s := range f.sockets { // only reached when the exec failed: the views accept again, non-blocking
 			if s != nil {

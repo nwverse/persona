@@ -238,7 +238,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 			exe := filepath.Join(binDir, "persona-node")
 			copyFixtureExe(t, oldBin, exe)
 
-			transport, err := node.OpenResidentTransport()
+			transport, err := node.OpenResidentTransport(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -431,7 +431,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	transport, err := node.OpenResidentTransport()
+	transport, err := node.OpenResidentTransport(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
