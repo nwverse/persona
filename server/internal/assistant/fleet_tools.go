@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
@@ -348,7 +349,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		return proto.TextResult(text, false)
 	}
-	if isExternalSourceTool(name) || isExternalWatchTool(name) {
+	if externalsources.IsSourceTool(name) || externalsources.IsWatchTool(name) {
 		if !assistant {
 			return proto.TextResult("unknown tool "+name, true)
 		}

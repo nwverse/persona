@@ -1,4 +1,4 @@
-package assistant
+package externalsources
 
 import (
 	"context"
@@ -23,7 +23,7 @@ type externalSourcesDurableMeta struct {
 }
 
 func buildExternalSourcesDurable(
-	call ToolCall,
+	call assistantwire.ToolCall,
 	in *externalSourcesWriteInput,
 	before any,
 	card proto.Interaction,
@@ -40,7 +40,7 @@ func buildExternalSourcesDurable(
 	case *assistantwire.ExternalBinding:
 		meta.BeforeBinding = b
 	}
-	d, err := approvalops.NewDurable(approvalops.FamilyExternalSources, externalSourcesWriteTool, rawArgs)
+	d, err := approvalops.NewDurable(approvalops.FamilyExternalSources, WriteTool, rawArgs)
 	if err != nil {
 		return nil
 	}
@@ -55,14 +55,16 @@ func buildExternalSourcesDurable(
 	return &d
 }
 
-func (s *Service) executeDurableExternalSources(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
+// ExecuteDurable applies an approved external_sources_write change that waited across a restart: the prepared
+// approval's executor for its family.
+func (c *Component) ExecuteDurable(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
 	if !r.UserAllowed() || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
 	}
-	if !s.externalSourceToolCaller(ctx, d.MachineID(), d.SessionID()) {
+	if !c.ToolCaller(ctx, d.MachineID(), d.SessionID()) {
 		return "", approvalops.ErrStale
 	}
-	store, ok := s.store().(externalSourceChangeStore)
+	store, ok := c.host.Store().(externalSourceChangeStore)
 	if !ok {
 		return "", fmt.Errorf("%w: external source routing is unavailable", approvalops.ErrNotApplied)
 	}
@@ -75,7 +77,7 @@ func (s *Service) executeDurableExternalSources(ctx context.Context, d approvalo
 		return "", fmt.Errorf("%w: invalid external source metadata: %v", approvalops.ErrNotApplied, err)
 	}
 	if in.TargetID != "" {
-		if err := s.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
+		if err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
 			return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 		}
 	}

@@ -69,7 +69,7 @@ func (s *Service) ensurePreparedExecutorsLocked() {
 		b.entries = map[string]preparedExecutorEntry{}
 	}
 	b.entries[approvalops.FamilyAssistantSetting] = preparedExecutorEntry{execute: s.executeDurableAssistantSetting}
-	b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{execute: s.executeDurableExternalSources}
+	b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{execute: s.externalSources().ExecuteDurable}
 	b.entries[approvalops.FamilyRepositoryAdd] = preparedExecutorEntry{execute: s.executeDurableRepositoryAdd}
 	b.entries[approvalops.FamilyMessageSend] = preparedExecutorEntry{
 		execute: s.executeDurableMessageSend,

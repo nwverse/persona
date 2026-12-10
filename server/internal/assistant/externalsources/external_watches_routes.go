@@ -1,4 +1,4 @@
-package assistant
+package externalsources
 
 import (
 	"context"
@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 var (
@@ -31,9 +33,9 @@ var opaqueWatchIDPrefixes = []string{
 	"feed_", "chat_", "ch_", "usr_", "cli_",
 }
 
-// externalWatchStore is the store of the watch rules: the watch_source tool, the watch routes, and the Inbox's
+// WatchStore is the store of the watch rules: the watch_source tool, the watch routes, and the Inbox's
 // delivery of a watch's matches read and write them through it.
-type externalWatchStore interface {
+type WatchStore interface {
 	CreateExternalWatch(context.Context, assistantwire.ExternalWatchID, assistantwire.ExternalWatchInput, time.Time) (assistantwire.ExternalWatch, error)
 	ExternalWatch(context.Context, assistantwire.ExternalWatchID) (assistantwire.ExternalWatch, bool, error)
 	ListExternalWatches(context.Context, string, assistantwire.ExternalWatchStatus) ([]assistantwire.ExternalWatch, error)
@@ -42,21 +44,21 @@ type externalWatchStore interface {
 	DeleteExternalWatch(context.Context, assistantwire.ExternalWatchID) error
 }
 
-type externalWatchRoutes struct{ service *Service }
+type externalWatchRoutes struct{ service *Component }
 
-// externalWatchModule is the watch routes, as the kernel's module.
-func (s *Service) externalWatchModule() seam.Module { return externalWatchRoutes{service: s} }
+// WatchRoutes is the watch routes, as the kernel's module.
+func (c *Component) WatchRoutes() seam.Module { return externalWatchRoutes{service: c} }
 
 func (externalWatchRoutes) Name() seam.ModuleName { return seam.NewModuleName("external-watches") }
 
 func (x externalWatchRoutes) Register(k seam.Kernel) {
-	route := func(pattern string, serve func(http.ResponseWriter, *http.Request, externalWatchStore)) {
+	route := func(pattern string, serve func(http.ResponseWriter, *http.Request, WatchStore)) {
 		k.Route(seam.NewRoute(pattern, func(rw http.ResponseWriter, r *http.Request) {
 			if !k.Full(r) {
 				writeExternalSourceError(rw, http.StatusForbidden, "forbidden")
 				return
 			}
-			store, ok := x.service.store().(externalWatchStore)
+			store, ok := x.service.host.Store().(WatchStore)
 			if !ok {
 				writeExternalSourceError(rw, http.StatusServiceUnavailable, "external_watches_unavailable")
 				return
@@ -70,7 +72,7 @@ func (x externalWatchRoutes) Register(k seam.Kernel) {
 	route(assistantwire.ExternalWatchesDeleteRoute, x.delete)
 }
 
-func (x externalWatchRoutes) list(rw http.ResponseWriter, r *http.Request, store externalWatchStore) {
+func (x externalWatchRoutes) list(rw http.ResponseWriter, r *http.Request, store WatchStore) {
 	q := r.URL.Query()
 	var filterStatus assistantwire.ExternalWatchStatus
 	if raw := strings.TrimSpace(q.Get("status")); raw != "" {
@@ -90,11 +92,11 @@ func (x externalWatchRoutes) list(rw http.ResponseWriter, r *http.Request, store
 		all, err = store.ListAllExternalWatches(ctx, "")
 	}
 	if err != nil {
-		x.service.logf("external watches list: %v", err)
+		x.service.host.Logf("external watches list: %v", err)
 		writeExternalSourceError(rw, http.StatusServiceUnavailable, "external_watches_unavailable")
 		return
 	}
-	l := x.service.requestLang(r)
+	l := x.service.host.RequestLang(r)
 	var counts assistantwire.ExternalWatchCounts
 	views := make([]assistantwire.ExternalWatchView, 0, len(all))
 	for _, watch := range all {
@@ -116,7 +118,7 @@ func (x externalWatchRoutes) list(rw http.ResponseWriter, r *http.Request, store
 	apierr.WriteJSON(rw, assistantwire.ExternalWatchListResponse{Watches: views, Counts: counts})
 }
 
-func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, store externalWatchStore) {
+func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, store WatchStore) {
 	id := assistantwire.ExternalWatchID(strings.TrimSpace(r.PathValue("id")))
 	if id == "" {
 		writeExternalSourceError(rw, http.StatusBadRequest, "invalid_watch_id")
@@ -125,7 +127,7 @@ func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, stor
 	ctx := r.Context()
 	existing, found, err := store.ExternalWatch(ctx, id)
 	if err != nil {
-		x.service.logf("external watches read %s: %v", id, err)
+		x.service.host.Logf("external watches read %s: %v", id, err)
 		writeExternalSourceError(rw, http.StatusServiceUnavailable, "external_watches_unavailable")
 		return
 	}
@@ -144,13 +146,13 @@ func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, stor
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.broadcastWatchesChanged(ctx)
+		x.service.host.WatchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
-	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.requestLang(r), saved)})
+	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
 }
 
-func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, store externalWatchStore) {
+func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, store WatchStore) {
 	id := assistantwire.ExternalWatchID(strings.TrimSpace(r.PathValue("id")))
 	if id == "" {
 		writeExternalSourceError(rw, http.StatusBadRequest, "invalid_watch_id")
@@ -159,7 +161,7 @@ func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, sto
 	ctx := r.Context()
 	existing, found, err := store.ExternalWatch(ctx, id)
 	if err != nil {
-		x.service.logf("external watches read %s: %v", id, err)
+		x.service.host.Logf("external watches read %s: %v", id, err)
 		writeExternalSourceError(rw, http.StatusServiceUnavailable, "external_watches_unavailable")
 		return
 	}
@@ -174,13 +176,13 @@ func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, sto
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.broadcastWatchesChanged(ctx)
+		x.service.host.WatchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
-	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.requestLang(r), saved)})
+	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
 }
 
-func (x externalWatchRoutes) delete(rw http.ResponseWriter, r *http.Request, store externalWatchStore) {
+func (x externalWatchRoutes) delete(rw http.ResponseWriter, r *http.Request, store WatchStore) {
 	id := assistantwire.ExternalWatchID(strings.TrimSpace(r.PathValue("id")))
 	if id == "" {
 		writeExternalSourceError(rw, http.StatusBadRequest, "invalid_watch_id")
@@ -191,7 +193,7 @@ func (x externalWatchRoutes) delete(rw http.ResponseWriter, r *http.Request, sto
 		x.writeStoreError(rw, err)
 		return
 	}
-	x.service.broadcastWatchesChanged(ctx)
+	x.service.host.WatchesChanged(ctx)
 	rw.WriteHeader(http.StatusNoContent)
 }
 
@@ -200,11 +202,11 @@ func (x externalWatchRoutes) writeStoreError(rw http.ResponseWriter, err error) 
 		writeExternalSourceError(rw, http.StatusNotFound, "watch_not_found")
 		return
 	}
-	x.service.logf("external watches: %v", err)
+	x.service.host.Logf("external watches: %v", err)
 	writeExternalSourceError(rw, http.StatusServiceUnavailable, "external_watches_unavailable")
 }
 
-func (s *Service) externalWatchView(ctx context.Context, l i18n.Lang, watch assistantwire.ExternalWatch) assistantwire.ExternalWatchView {
+func (c *Component) externalWatchView(ctx context.Context, l i18n.Lang, watch assistantwire.ExternalWatch) assistantwire.ExternalWatchView {
 	sourceLabel, sourceDetail := externalWatchPlainSource(l, watch.ExternalRef)
 	title := strings.TrimSpace(watch.Title)
 	if title == "" {
@@ -235,19 +237,19 @@ func (s *Service) externalWatchView(ctx context.Context, l i18n.Lang, watch assi
 		CreatedAt:       watch.CreatedAt,
 		UpdatedAt:       watch.UpdatedAt,
 		Space:           watch.Space,
-		SpaceLabel:      s.externalWatchSpaceLabel(ctx, l, watch.Space),
+		SpaceLabel:      c.externalWatchSpaceLabel(ctx, l, watch.Space),
 	}
 }
 
-func (s *Service) externalWatchSpaceLabel(ctx context.Context, l i18n.Lang, space string) string {
+func (c *Component) externalWatchSpaceLabel(ctx context.Context, l i18n.Lang, space string) string {
 	space = strings.TrimSpace(space)
 	if space == "" {
 		return ""
 	}
-	if space == SpaceHealth {
+	if space == identity.SpaceHealth {
 		return i18n.T(l, "assistant-external_watches.space_health")
 	}
-	if title, ok := s.externalSourcesTrackTitle(ctx, space); ok && strings.TrimSpace(title) != "" {
+	if title, ok := c.host.TrackTitle(ctx, space); ok && strings.TrimSpace(title) != "" {
 		return strings.TrimSpace(title)
 	}
 	return humanizeWatchSlug(space)
@@ -293,7 +295,7 @@ func externalWatchPlainSource(l i18n.Lang, ref assistantwire.ExternalRef) (label
 	case "github":
 		base = i18n.T(l, prefix+"source_github")
 		if ref.Container.Kind == assistantwire.ExternalKindRepository && strings.TrimSpace(string(ref.Container.ID)) != "" {
-			details = append(details, clip(oneLine(string(ref.Container.ID)), 64))
+			details = append(details, textfmt.Clip(textfmt.OneLine(string(ref.Container.ID)), 64))
 		}
 		switch ref.Item.Kind {
 		case assistantwire.ExternalKindPull:
@@ -400,15 +402,15 @@ func friendlyWatchURLHost(raw string) string {
 	if err != nil || u.Hostname() == "" {
 		return ""
 	}
-	return clip(oneLine(u.Hostname()), 64)
+	return textfmt.Clip(textfmt.OneLine(u.Hostname()), 64)
 }
 
 func friendlyWatchPart(raw string) string {
-	s := strings.TrimSpace(oneLine(raw))
+	s := strings.TrimSpace(textfmt.OneLine(raw))
 	if s == "" || isOpaqueWatchID(s) {
 		return ""
 	}
-	return clip(s, 64)
+	return textfmt.Clip(s, 64)
 }
 
 func isOpaqueWatchID(raw string) bool {
