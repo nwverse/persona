@@ -66,7 +66,7 @@
   "git_err_preview_changed": "選択項目の状態が変化したか、プレビューの有効期限が切れました。プレビューを更新してから削除を確認してください。",
   "git_err_invalid_selection": "クリーンアップの選択内容が無効です。更新してやり直してください。",
   "git_unavailable_title": "リアルタイムの Git 確認は利用できません：{reason}",
-  "git_unavailable_hint": "保存済みのミラー設定のみ下に表示されます。実ディスク使用量の取得と削除確認には、コンピューターがオンラインである必要があります。",
+  "git_unavailable_hint": "Persona サーバーに保存済みのミラー設定のみ下に表示されます。実ディスク使用量の取得と削除確認には、コンピューターがオンラインである必要があります。",
   "git_partial_notice": "部分的な結果：スキャン時間または件数上限に達したため、一覧やサイズは下限値です。",
   "git_summary_checkouts": "ワークツリー作業ディレクトリ",
   "git_summary_checkouts_note": "{count} 件 · Git オブジェクトストアを除く",

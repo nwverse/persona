@@ -66,7 +66,7 @@
   "git_err_preview_changed": "One or more selected items changed or the preview expired. Refresh the preview before confirming deletion.",
   "git_err_invalid_selection": "The selected cleanup request is invalid. Refresh and try again.",
   "git_unavailable_title": "Live Git inspection unavailable: {reason}",
-  "git_unavailable_hint": "Saved mirror settings are shown below, while live disk usage and cleanup confirmations need the computer to be online.",
+  "git_unavailable_hint": "Mirror settings saved on the Persona server are shown below; live disk usage and cleanup confirmations need the computer to be online.",
   "git_partial_notice": "Partial inventory: scan time or item limit was reached. Listed entries and sizes are lower bounds.",
   "git_summary_checkouts": "Worktree checkouts",
   "git_summary_checkouts_note": "{count} entries · excludes Git object stores",
