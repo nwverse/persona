@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
@@ -167,7 +168,7 @@ type Service struct {
 	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
 	history            durableHistoryRef       // durable conversation history, made on first use (durablehistory_wire.go)
 	notifs             notificationBook
-	branches           branchBook
+	branches           logicalHistoryRef // logical history and branches, made on first use (logicalhistory_wire.go)
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
 	// projectReview relays owner input and task events to the configured review session (project_review.go); nil: off.
@@ -489,7 +490,7 @@ type Service struct {
 	ownerQuestionMu    sync.Mutex                   // fleet_ix.go: ownerQuestionRings
 	ownerQuestionRings map[string]ownerQuestionRing // machine+"\x00"+session → the owner question already pushed
 	live               contextState                 // context.go
-	views              rulebookViews                // rulebook_materialize.go: the managed rulebooks' copies on computers
+	rulebooksComponent rulebooksRef                 // rulebooks_wire.go: the managed rulebooks (internal/assistant/rulebooks)
 	todos              todoBook                     // todos.go
 	personalHandoffs   singleflight.Group           // concurrent retries of the same personal to-do hand-off
 	work               workBook                     // agents_work.go: the Agents business
@@ -513,21 +514,23 @@ type Service struct {
 	inbox             inboxBook        // inbox_book.go
 	board             boardBook        // workspace_board.go: the workspace board
 
-	devs                 Devices // the computers (devices.go); nil: no fleet
-	devicesList          *devicelist.Cache[devicesListReply]
-	mcpWaitMu            sync.Mutex
-	mcpWaits             map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
-	agentArchives        agentArchiveBook
-	spaceCloses          spaceCloseBook            // close a space's previews and undos (space_close.go)
-	orphans              orphanBook                // tasks_orphan.go: the open to-dos nobody works on
-	agentNative          agentNativeBook           // the tools' own archives (agent_archive_native.go)
-	switchQ              switchQueue               // agents_switch's switches waiting for their agents' turns to end (agents_switch.go)
-	conversationSwitches conversationSwitchBook    // Assistant conversation batch switches (conversations_switch.go)
-	fleet                fleetBook                 // what comes from the nodes (fleet.go)
-	convAttention        conversationAttentionBook // the main conversation's silent-round unread cache
-	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
-	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
-	qTimeout             asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
+	devs          Devices // the computers (devices.go); nil: no fleet
+	devicesList   *devicelist.Cache[devicesListReply]
+	mcpWaitMu     sync.Mutex
+	mcpWaits      map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
+	agentArchives agentArchiveBook
+	spaceCloses   spaceCloseBook            // close a space's previews and undos (space_close.go)
+	orphans       orphanBook                // tasks_orphan.go: the open to-dos nobody works on
+	agentNative   agentNativeBook           // the tools' own archives (agent_archive_native.go)
+	switchQ       switchQueue               // agents_switch's switches waiting for their agents' turns to end (agents_switch.go)
+	fleet         fleetBook                 // what comes from the nodes (fleet.go)
+	convAttention conversationAttentionBook // the main conversation's silent-round unread cache
+	nextSug       nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
+	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
+	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches
+	// (convswitch_wire.go: convswitch() reads it, and makes it for a Service a test builds as a literal).
+	convswitchComponent atomic.Pointer[convswitch.Component]
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).
@@ -638,8 +641,8 @@ func New(o Options) *Service {
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
-	s.conversationBranchRoutes()
-	s.conversationSwitchRoutes()
+	s.logicalHistory().Routes()
+	s.convswitch().Routes()
 	s.machineHandoffRoutes()
 	s.models().ModelPickRoutes()
 	s.models().LastGoodRoutes()  // execution_lastgood.go
@@ -1708,13 +1711,13 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
 	s.todosSessionsChanged(ctx, d)
-	s.rulebookViewsListed(ctx, d) // views waiting for this computer to connect again (rulebook_materialize.go)
+	s.rulebooks().ViewsListed(ctx, d) // views waiting for this computer to connect again (rulebooks/rulebook_materialize.go)
 	s.taskSpacesSessionsChanged(ctx, d)
 	s.todoRunsChanged(d.MachineID) // a to-do's view may file it elsewhere now (todo_view_push.go)
 	s.taskStageSessions(ctx, d)
 	s.nativeArchivesListed(d.MachineID) // agent_archive_native.go
 	s.switchQueueListed(d.MachineID)    // a queued launcher switch whose turn ended (agents_switch.go)
-	s.wakeConversationSwitches()        // queued Assistant conversation batch items (conversations_switch.go)
+	s.convswitch().Wake()               // queued Assistant conversation batch items (internal/assistant/convswitch)
 	s.models().FollowStarts(ctx, d)     // the app's starts, for launcher health (launcher_health_starts.go)
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNaming().SessionsChanged(d)

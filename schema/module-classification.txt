@@ -135,6 +135,7 @@ go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
+go server/internal/assistant/convswitch core
 go server/internal/assistant/convtags core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
@@ -193,6 +194,7 @@ go server/internal/assistant/freshness core
 go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/localimage core
+go server/internal/assistant/logicalhistory core
 go server/internal/assistant/logicalrow core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
@@ -244,6 +246,7 @@ go server/internal/assistant/requestrole core
 go server/internal/assistant/reviewgate core
 go server/internal/assistant/reviews core
 go server/internal/assistant/routinecheck core
+go server/internal/assistant/rulebooks core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
 go server/internal/assistant/saved core
