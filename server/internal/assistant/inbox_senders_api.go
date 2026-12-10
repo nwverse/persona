@@ -647,14 +647,14 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		m := *live.Moment
 		liveCopy.Moment = &m
 	}
-	var machine, session string
+	var machine, session, draft string // draft: the suggestion's text, against which the sent text tells an edit (#28305)
 	var lintReport *proto.VoiceLintReport
 	if live.Agent != nil {
 		machine, session = live.Agent.MachineID, live.Agent.SessionID
 	}
 	if sel.surface == inboxSurfaceSuggestion {
 		if g := currentSuggestion(live); g != nil {
-			lintReport = outboundvoice.CloneLintReport(g.LintReport)
+			lintReport, draft = outboundvoice.CloneLintReport(g.LintReport), g.Text
 		}
 	}
 	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)
@@ -733,6 +733,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		Thread:         spec.thread,
 		SelectedSender: string(chosen.Key),
 		LintReport:     lintReport,
+		EditedFrom:     outboundvoice.EditedDraft(draft, r.text),
 	}
 
 	sendReplyTo := spec.replyTo

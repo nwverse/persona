@@ -610,6 +610,76 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 	}
 }
 
+// Who wrote a row's text and the tone card it used (#28305) are kept and read back by every reader; an older row and
+// a row that names neither keep them NULL, and a value the ledger cannot keep is refused before and by Postgres.
+func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	var legacyID int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
+		VALUES ($1, 'larkcli', 'message_send', 'written before the columns') RETURNING id`, at).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+	modelID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
+		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "warm-brief"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "larkcli", Action: "message_send",
+		Text: "Typed by hand.", Authored: proto.SentAuthoredOwner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, rows []SentAsUser) {
+		t.Helper()
+		want := map[int64][2]string{legacyID: {"", ""}, modelID: {"model_edited", "warm-brief"}, ownerID: {"owner", ""}}
+		if len(rows) != len(want) {
+			t.Fatalf("%s: %d rows, want %d", label, len(rows), len(want))
+		}
+		for _, r := range rows {
+			if w := want[r.ID]; string(r.Authored) != w[0] || string(r.ToneCard) != w[1] {
+				t.Errorf("%s: row %d authored %q tone card %q, want %q %q", label, r.ID, r.Authored, r.ToneCard, w[0], w[1])
+			}
+		}
+	}
+	listed, _, err := d.SentAsUsers(ctx, 0, 10, "larkcli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("SentAsUsers", listed)
+	archived, err := d.SentAsUsersForArchive(ctx, "larkcli", at.Add(-time.Minute), at.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("SentAsUsersForArchive", archived)
+	if one, ok, err := d.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "warm-brief" {
+		t.Fatalf("SentAsUserByID: %+v ok=%v err=%v", one, ok, err)
+	}
+	var null bool
+	if err := d.pool.QueryRow(ctx, `SELECT tone_card IS NULL FROM sent_as_user WHERE id = $1`, ownerID).Scan(&null); err != nil || !null {
+		t.Fatalf("an unset tone card is NULL: %v %v", null, err)
+	}
+	for name, bad := range map[string]SentAsUser{
+		"authored":  {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
+		"tone_card": {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
+		"long_card": {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
+	} {
+		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
+			t.Errorf("RecordSentAsUser accepted an invalid %s", name)
+		}
+	}
+	for name, stmt := range map[string]string{
+		"authored_chk":  `INSERT INTO sent_as_user (connector, action, authored) VALUES ('larkcli', 'send', 'assistant')`,
+		"tone_card_chk": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', '')`,
+		"tone_card_len": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', repeat('x', 129))`,
+	} {
+		if _, err := d.pool.Exec(ctx, stmt); err == nil {
+			t.Errorf("CHECK constraint %s did not refuse its insert", name)
+		}
+	}
+}
+
 func TestNullableLintHitsSanitizesNULAndInvalidUTF8(t *testing.T) {
 	in := &proto.VoiceLintReport{
 		Lang: proto.VoiceLintLang("z\x00h\xff"),

@@ -64,7 +64,7 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	if response.Code != http.StatusOK || len(h.in.mail.sent) != 1 || item.DoneBy != "replied" {
 		t.Fatalf("confirmed reply: %d %s, sends=%d", response.Code, response.Body, len(h.in.mail.sent))
 	}
-	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" {
+	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" || s["draft"] != nil {
 		t.Fatalf("the reply asked of the hub: %v", s)
 	}
 	// Legacy callers continue to send without target validation.

@@ -415,7 +415,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		var lt map[string]string
 		_ = json.Unmarshal(lastRow.LetThrough, &lt)
 		if lastRow.Connector != "larkcli" || lastRow.Action != "message_send" || lastRow.MessageRef != "om_example_user_1" ||
-			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" {
 			t.Fatalf("suggestion SentAsUser row = %+v let_through=%v", lastRow, lt)
 		}
 	})
@@ -536,8 +536,8 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 		st.auditMu.Unlock()
 		var lt map[string]string
 		_ = json.Unmarshal(lastRow.LetThrough, &lt)
-		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
-			t.Fatalf("reply SentAsUser let_through = %v", lt)
+		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" {
+			t.Fatalf("reply SentAsUser let_through = %v, authored %q", lt, lastRow.Authored)
 		}
 	})
 

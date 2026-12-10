@@ -1,0 +1,67 @@
+package proto
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Who wrote a message Persona sent from the owner's own account, and the tone card it was written with (#28305): kept
+// on a sent-as-user ledger row (connectorwire.SentAsUser, docs/extensions/connectors.md "Sent as the user") and on
+// the knowledge-base archive line the row marks (kbwire.DayMessage). Here, below both, as the voice gate's fields of
+// the same row are.
+
+// SentAuthored says who wrote the text of a message sent from the owner's own account: the model, the model with the
+// owner's edits before it went out, or the owner. A value this side does not know keeps its raw string on JSON
+// round-trip and is not Valid; a ledger row written before the field existed has none.
+type SentAuthored string
+
+const (
+	SentAuthoredModel       SentAuthored = "model"
+	SentAuthoredModelEdited SentAuthored = "model_edited"
+	SentAuthoredOwner       SentAuthored = "owner"
+)
+
+// SentAuthoreds lists every known SentAuthored, in order.
+var SentAuthoreds = []SentAuthored{SentAuthoredModel, SentAuthoredModelEdited, SentAuthoredOwner}
+
+// String returns the authorship as it is on the wire.
+func (a SentAuthored) String() string { return string(a) }
+
+// Valid reports whether a is one of SentAuthoreds.
+func (a SentAuthored) Valid() bool {
+	switch a {
+	case SentAuthoredModel, SentAuthoredModelEdited, SentAuthoredOwner:
+		return true
+	default:
+		return false
+	}
+}
+
+// ByModel says whether a model wrote the text, edited by the owner afterwards or not.
+func (a SentAuthored) ByModel() bool { return a == SentAuthoredModel || a == SentAuthoredModelEdited }
+
+// ToneCardIDMost is the longest tone card id the ledger keeps, in characters.
+const ToneCardIDMost = 128
+
+// ToneCardID names the tone (style) card a composing path used for a message it sent as the owner. It is opaque to
+// the ledger: the core's tone cards and an extension's own both name theirs here.
+type ToneCardID string
+
+// String returns the id as it is on the wire.
+func (id ToneCardID) String() string { return string(id) }
+
+// Valid reports whether id can be kept: 1 to ToneCardIDMost characters of valid UTF-8, no space at either end and no
+// control characters.
+func (id ToneCardID) Valid() bool {
+	s := string(id)
+	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > ToneCardIDMost || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}

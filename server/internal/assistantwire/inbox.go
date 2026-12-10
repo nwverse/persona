@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The inbox (docs/assistant/inbox.md) is the manager's: the items and their state (admission, triage, events, mutes, done,
@@ -188,6 +189,18 @@ var TranslateLanguages = map[string]string{
 type InboxSent struct {
 	Already    bool   `json:"already,omitempty"`
 	MessageRef string `json:"message_ref,omitempty"`
+}
+
+// InboxDraftSent rides on a reply (InboxReply's and InboxReplyMail's "draft") that sends a model's suggestion the
+// owner confirmed with the default sender (#28305): the extension manager then keeps the send in the sent-as-user
+// ledger, as the audited sends are. Absent for every other reply; an older extension manager ignores it and keeps no
+// row, as before. Authored is model or model_edited, ToneCard the tone card the draft used, MachineID and SessionID the
+// conversation that wrote it.
+type InboxDraftSent struct {
+	Authored  proto.SentAuthored `json:"authored"`
+	ToneCard  proto.ToneCardID   `json:"tone_card,omitempty"`
+	MachineID wireids.MachineID  `json:"machine_id,omitempty"`
+	SessionID wireids.SessionID  `json:"session_id,omitempty"`
 }
 
 // InboxChatTitleParams requests a connector's read-only display name for Target.

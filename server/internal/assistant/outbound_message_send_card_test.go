@@ -113,7 +113,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		row := st.audit[0]
 		if row.Text != "Owner-edited update." || row.Summary != "Owner-edited update." ||
 			row.OriginKind != connectorwire.SentOriginAPI || row.NodeID != "server" || row.Lang != proto.VoiceLintLangEn ||
-			row.PipelineVersion != "" || row.EditReason != "" || row.LintHits != nil {
+			row.PipelineVersion != "" || row.EditReason != "" || row.LintHits != nil || row.Authored != proto.SentAuthoredModelEdited {
 			t.Fatalf("bot audit row = %+v", row)
 		}
 		var through map[string]string
@@ -181,8 +181,8 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		if err := json.Unmarshal(st.audit[0].LetThrough, &through); err != nil {
 			t.Fatal(err)
 		}
-		if _, has := through["edited_from"]; has {
-			t.Fatalf("unexpected edited_from on unchanged send: %+v", through)
+		if _, has := through["edited_from"]; has || st.audit[0].Authored != proto.SentAuthoredModel {
+			t.Fatalf("unexpected edited_from or authorship on unchanged send: %+v %q", through, st.audit[0].Authored)
 		}
 	})
 }

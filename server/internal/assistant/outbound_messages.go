@@ -163,8 +163,19 @@ type outboundApproval struct {
 	VoiceTier                                                                                                                       connectorwire.VoiceTier
 	LintReport                                                                                                                      *proto.VoiceLintReport
 	EditReason                                                                                                                      proto.VoiceLintEditReason
+	ToneCard                                                                                                                        proto.ToneCardID // the tone card the text was written with (#28305)
 }
 type outboundApprovalKey struct{}
+
+// inboxDraftSent is what a reply sending a confirmed suggestion with the default sender tells the hub for its
+// sent-as-user row (#28305); nil for any other reply and for an automatic send, audited before it goes out.
+func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
+	a, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt)
+	if _, automatic := ctx.Value(outboundApprovalKey{}).(outboundApproval); automatic || a == nil || a.Proposal == nil {
+		return nil
+	}
+	return outboundvoice.InboxDraftSent(a.Proposal.Text, a.Text, "", a.Proposal.Owner)
+}
 
 func classifySentOrigin(s *Service, ctx context.Context, kind, scenario, machine, session string) connectorwire.SentOriginKind {
 	if kind == "user_direct" {
@@ -279,52 +290,8 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 		return false, errOutboundAlreadyAttempted
 	}
 	marshal := func(v any) json.RawMessage { raw, _ := json.Marshal(v); return raw }
-	var through map[string]string
-	if a.Kind == "user_direct" {
-		through = map[string]string{
-			"kind":            "user_direct",
-			"surface":         a.Surface,
-			"selected_sender": a.SelectedSender,
-			"outcome":         "pending",
-		}
-	} else {
-		through = map[string]string{"kind": a.Kind, "authorization_id": a.ID, "scenario": a.Scenario, "outcome": "pending"}
-		if a.Kind == "card" {
-			through["interaction_id"] = a.ID
-			if a.SelectedSender != "" {
-				through["selected_sender"] = a.SelectedSender
-			}
-			if editedFrom := outboundAuditText(a.EditedFrom); editedFrom != "" {
-				through["edited_from"] = editedFrom
-			}
-		} else if a.Kind == outboundApprovalCompositeOneShot {
-			if a.Decision != "" {
-				through["decision_id"] = a.Decision
-			}
-			if a.Todo != "" {
-				through["todo_id"] = a.Todo
-			}
-			if a.SelectedSender != "" {
-				through["selected_sender"] = a.SelectedSender
-			}
-		}
-	}
-	targetMeta := map[string]string{"chat": target, "identity": a.Identity}
-	if a.Recipient != "" && a.Recipient != target {
-		targetMeta["recipient"] = a.Recipient
-	}
-	if a.Thread != "" {
-		targetMeta["thread"] = a.Thread
-	}
-	if a.SelectedSender != "" {
-		targetMeta["connector"] = source
-	}
-	if a.ReplyTo != "" {
-		targetMeta["reply_to"] = a.ReplyTo
-	}
-	if a.ReplyInThread {
-		targetMeta["reply_in_thread"] = "true"
-	}
+	through := outboundvoice.AuditThrough(a.Kind, a.ID, a.Surface, a.Scenario, a.SelectedSender, outboundAuditText(a.EditedFrom), a.Decision, a.Todo)
+	targetMeta := outboundvoice.AuditTarget(source, target, a.Identity, a.Recipient, a.Thread, a.SelectedSender, a.ReplyTo, a.ReplyInThread)
 	row := db.SentAsUser{Connector: source, Action: "message_send",
 		Text:       outboundAuditText(text),
 		Summary:    clipRunesTo(oneLine(text), 300),
@@ -336,6 +303,7 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 		originKind = classifySentOrigin(s, ctx, a.Kind, a.Scenario, a.Machine, a.Session)
 	}
 	outboundvoice.StampSentVoiceMeta(&row, a.Identity, originKind, a.Machine, a.VoiceTier, a.LintReport, a.EditReason)
+	outboundvoice.StampSentAuthorship(&row, a.Identity, a.Kind, a.Surface, a.EditedFrom, text, a.ToneCard)
 	id, err := st.RecordSentAsUser(ctx, row)
 	if err != nil {
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
