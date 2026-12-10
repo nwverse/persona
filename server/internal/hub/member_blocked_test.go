@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // A source a member has blocked (#28863): what it may still have the center check, and what stops at the member.
@@ -135,6 +136,31 @@ func TestABlockedSourceReachesTheCenterOnlyAFewTimes(t *testing.T) {
 	}
 	if proto, status := dialWS(t, publicFront(t, member, blocked), subprotocolAuth(owner)); status != http.StatusSwitchingProtocols || proto != wsAuthSubprotocol {
 		t.Fatalf("the owner's socket from a blocked source: %d %q", status, proto)
+	}
+}
+
+// The owner's first contact after the block is the web app's socket: the center's verdict on the 101 alone has the
+// member take the token for accepted (finishUpgrade), so it goes on past the few checks a blocked source gets, over
+// HTTP and on the socket.
+func TestAnUpgradeAloneVouchesForTheCredential(t *testing.T) {
+	center, member := memberAndCenter(t)
+	handler := member.srv.Config.Handler
+	owner, _ := center.deviceToken(t, roleFull)
+	const blocked = "198.51.100.67:1"
+	blockSource(t, member, blocked)
+	front := publicFront(t, member, blocked)
+	if proto, status := dialWS(t, front, subprotocolAuth(owner)); status != http.StatusSwitchingProtocols || proto != wsAuthSubprotocol {
+		t.Fatalf("the owner's first socket from a blocked source: %d %q", status, proto)
+	}
+	if !member.h.devtok.vouched.has(owner, time.Now()) {
+		t.Fatal("the center accepted the socket's token, but the member did not take it for accepted")
+	}
+	for range 2 * blockedCheckLimits(member.h.cfg.Security).failures() {
+		requireCode(t, publicRequest(handler, http.MethodGet, "/api/v1/machines", "jd_"+randomHex(24), "", blocked), http.StatusTooManyRequests, "rate_limited")
+	}
+	requireCode(t, publicRequest(handler, http.MethodGet, "/api/v1/machines", owner, "", blocked), http.StatusOK, "")
+	if proto, status := dialWS(t, front, subprotocolAuth(owner)); status != http.StatusSwitchingProtocols || proto != wsAuthSubprotocol {
+		t.Fatalf("the owner's socket after the checks ran out: %d %q", status, proto)
 	}
 }
 
