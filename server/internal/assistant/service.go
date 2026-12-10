@@ -59,6 +59,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
@@ -446,7 +447,7 @@ type Service struct {
 	noInfoTag      bool
 	background     backgroundBook         // supervise_background.go
 	autoRuns       autoReviewBook         // supervise_autoreview.go
-	sessionReviews sessionReviewBook      // agents_session_review.go
+	sessionReviews sessionReviewRef       // sessionreview_wire.go: the independent session reviews (assistant/sessionreview)
 	reports        reportBook             // reports.go
 	dispatch       dispatchBook           // dispatch.go: dispatch_start, dispatch_read
 	admission      admissionBook          // admission.go: execution-agent resource and direction gate
@@ -737,7 +738,10 @@ func New(o Options) *Service {
 	s.agentRoutes()
 	s.sessionReviewRoutes()
 	s.workspaceBoardRoutes()
-	s.navigationRoutes() // navigation.go: the page the apps open on
+	s.navigationRoutes()
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, func(ctx context.Context, event assistantwire.UIPlacementInvalidation) {
+		s.broadcastEvent(ctx, assistantwire.UIPlacementChangedEvent{Type: assistantwire.UIPlacementChangedType, UIPlacementInvalidation: event})
+	}, upgradePlacementBaseline)
 	s.webFontRoutes()
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -821,6 +825,11 @@ func (s *Service) store() Store {
 		return (*fn)()
 	}
 	return nil
+}
+
+func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
+	st, _ := s.store().(uiplacementshttp.Store)
+	return st
 }
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
