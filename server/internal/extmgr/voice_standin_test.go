@@ -2,6 +2,8 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,9 +51,15 @@ func TestVoiceBuiltinStandsInForAnOlderOfficialPackage(t *testing.T) {
 		q.Record.StorageKey() != cur.Record.StorageKey() || !h.extensions.isVoice(q) {
 		t.Fatalf("stand-in %+v", q)
 	}
+	// The package's own command-line tools (installed with its version) stay off the stand-in's PATH: it holds the
+	// hub's own credential.
+	toolsBin := writeVoiceTools(t, h, cur.Record.Version)
 	spec, err := h.extensions.specOf(ctx, cur, &hubExtension{id: voiceExtensionID})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(spec.Env, "\n"), toolsBin) {
+		t.Fatal("the package's tools are on the stand-in's PATH")
 	}
 	if spec.Command != selfExecutable() || !slices.Equal(spec.Args, []string{"voice"}) || spec.RPC || spec.CleanEnv ||
 		!slices.Contains(spec.Env, "PERSONA_PLUGIN_ID="+voiceExtensionID) || !strings.Contains(strings.Join(spec.Env, "\n"), "PERSONA_PLUGIN_SECRETS=") {
@@ -79,12 +87,16 @@ func TestVoicePackageAtOrAboveTheRecordRunsItself(t *testing.T) {
 			if q := h.extensions.voiceStandIn(ctx, cur); q != nil {
 				t.Fatalf("the built-in stands in for %s", version)
 			}
+			toolsBin := writeVoiceTools(t, h, version)
 			spec, err := h.extensions.specOf(ctx, cur, &hubExtension{id: voiceExtensionID})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if spec.Command != filepath.Join(cur.Dir, "bin", "voice") || !spec.CleanEnv {
 				t.Fatalf("the package's own program does not run: %s clean=%v", spec.Command, spec.CleanEnv)
+			}
+			if !strings.Contains(strings.Join(spec.Env, "\n"), toolsBin) {
+				t.Fatal("the package's own program lost its tools on PATH")
 			}
 		})
 	}
@@ -144,5 +156,53 @@ func TestGatewayChangeRestartsTheStandIn(t *testing.T) {
 	spec, err := h.extensions.specOf(ctx, cur, &hubExtension{id: voiceExtensionID})
 	if err != nil || !slices.ContainsFunc(spec.Env, func(e string) bool { return strings.HasPrefix(e, "PERSONA_VOICE_GATEWAY_CONFIG=") }) {
 		t.Fatalf("the stand-in's spec lacks the gateway's upstream: %v", err)
+	}
+}
+
+// writeVoiceTools records an installed command-line tool for version of the voice package (what Registry.Tools reads)
+// and answers its bin directory, which the package's own program has first on PATH.
+func writeVoiceTools(t *testing.T, h *Manager, version string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "voice-tools-bin")
+	dir := filepath.Join(h.extensions.reg.ToolsDir(voiceExtensionID), "versions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal([]extension.ResolvedTool{{Name: "helper", Version: "1", Bin: bin, Path: filepath.Join(bin, "helper")}})
+	if err := os.WriteFile(filepath.Join(dir, version+".json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.extensions.reg.Tools(voiceExtensionID, version)) != 1 {
+		t.Fatal("the tool is not read back")
+	}
+	return bin
+}
+
+// A package the owner sandboxed runs as installed, older or not: the built-in never runs in a sandbox, and the
+// sandbox state that decides it is the one read when the stand-in is chosen (the stand-in is never confined).
+func TestVoiceSandboxedOlderPackageRunsAsInstalled(t *testing.T) {
+	needsVoiceModule(t)
+	ctx := context.Background()
+	h, phone := voiceMarketHub(t)
+	setUpBuiltinVoice(t, h, false)
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "0.0.1", false, false))
+	handoffVoice(t, h, phone, mid)
+	if code, out := call(t, h.routes(), "PUT", "/api/v1/extensions/voice/-/sandbox", h.cfg.Token, `{"enabled": true}`); code != 200 {
+		t.Fatalf("sandbox %d %v", code, out)
+	}
+	cur := h.extensions.reg.SnapshotExact(voiceExtensionID)
+	if st := h.extensions.sandboxOf(ctx, cur); !st.applies || !st.Enabled {
+		t.Fatalf("not sandboxed: %+v", st)
+	}
+	if q := h.extensions.voiceStandIn(ctx, cur); q != nil {
+		t.Fatal("the built-in stands in for a sandboxed package")
+	}
+	hp := &hubExtension{id: voiceExtensionID}
+	spec, err := h.extensions.specOf(ctx, cur, hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hp.standIn.Load() || spec.Command != filepath.Join(cur.Dir, "bin", "voice") {
+		t.Fatalf("the sandboxed package does not run as installed: %s (stand-in %v)", spec.Command, hp.standIn.Load())
 	}
 }

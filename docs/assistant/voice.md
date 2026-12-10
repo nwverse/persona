@@ -1232,14 +1232,17 @@ frame the bot sent, so the bot never spoke.
   ported code as it is now, and a digest of that code: the module's production Go files and `module.json`, the templates
   under `server/internal/prompts/voice/` and `server/internal/prompts/mcp/voice/`, `server/internal/prompts/shared/mcp_language.md`
   and the voice locale catalogs (`server/internal/i18n/locales/*/voice-*.json`); not tests, `voicetest`, `testdata` or
-  the record's own files. The port's minimal copies of other packages' declarations (`channel`, `transcript`, `proto`,
-  `nodeproto`, `compat`) are not covered: they change for other reasons, and a port checks them against its source
-  revision itself. `TestOfficialPackageRecordsThisCode` fails when the code no longer matches the digest.
+  the record's own files. Not covered, since they change for other reasons and a port checks them against its source
+  revision itself: the port's minimal copies of other packages' declarations (`channel`, `transcript`, `proto`,
+  `nodeproto`, `compat`) and the shared catalogs it also takes (`server/internal/i18n/locales/*/` `_meta.json`,
+  `apierr-apierr.json`, `channel-asks.json`, `channel-turns.json`, `hub-transcript_text.json`). `TestOfficialPackageRecordsThisCode` fails when the code no longer matches the digest.
   `scripts/ci/voice_package_record.py` (run by `scripts/hooks/merge-pr.sh` and by CI's guards with a base) reads the
-  merge as it would be made (`git merge-tree --write-tree`), not the change's head, so a change branched before the
-  record, or one that keeps a stale digest, is held to the record `main` has: it refuses a merge whose record digest is
-  not the merged code's, and one that changes the covered files without raising the version above both `main`'s and the
-  merge base's.
+  merge as it would be made, not the change's head, so a change branched before the record, or one that keeps a stale
+  digest, is held to the record `main` has: it refuses a merge whose record digest is not the merged code's, and one
+  that changes the covered files without raising the version above both `main`'s and the merge base's. A change that
+  touches neither the covered files nor the record passes without a merge; otherwise the merge is `git merge-tree
+  --write-tree` (git 2.38 and later) or, on an older git, a merge in a throwaway worktree. A conflict asks for the base
+  to be merged in first (exit 1); a git failure is "could not run" (exit 2), and `merge-pr.sh` says which.
 - **The rule for the package.** A port is published under **exactly** the version the record names at its `port.json`
   `source` revision, never another: a higher one would let a later persona change, recorded under a lower patch version,
   pass for code the package carries. A packaging-only republish therefore re-ports from a newer revision.

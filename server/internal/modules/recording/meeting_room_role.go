@@ -32,6 +32,8 @@ func (s *Recordings) roomTold(id, role, told string) string {
 		return role
 	}
 	if why == "" {
+		// Also a source that cannot speak and gives no reason: a phone, whose own meeting call speaks, or a meeting bot
+		// whose audio extension negotiated no uplink (its page says listen only, the room keeps "participant").
 		return role
 	}
 	return role + "/" + string(why)
@@ -41,8 +43,8 @@ func (s *Recordings) roomTold(id, role, told string) string {
 // first message named holds in its conversation until then, so a room switched to participant during the meeting went
 // on saying its answers show on screen only, and one whose meeting bot cannot speak would say they may be said aloud.
 // The message (meeting/room_role) names the role as the header does, with message source meeting, sent once under the
-// count of role messages (room.told_n), so a role switched back and forth is told each time and a send whose answer was
-// lost is not told twice. A room started before room.told was kept is told its role once, without saying it changed.
+// count of role messages (room.told_n) and what it tells, so a role switched back and forth is told each time and a
+// send whose answer was lost is not told twice. A room started before room.told was kept is told its role once, without saying it changed.
 // An ask goes first (the caller's gate, and the room's one-ask slot held while it sends); it waits while the room's
 // turn runs (the busy check, on the room's row as rd has it, or read now when nil).
 // When to look again; false when there is nothing to tell, or its sends keep failing (photoSendTries), so the batch may
@@ -74,7 +76,9 @@ func (s *Recordings) roomRole(ctx context.Context, e *kb.Engine, id string, r re
 	src := &proto.MessageSource{Kind: proto.SourceMeeting, Title: title}
 	_, why, _ := strings.Cut(told, "/")
 	text := prompts.RenderMeetingRoomRole(prompts.MeetingRoomRole{Title: title, Role: role, Why: why, Changed: room.Told != ""})
-	msgID := fmt.Sprintf("role-%s-%d", id, room.ToldN+1)
+	// The count and what it tells: a send whose answer was lost is not sent twice, and one retried after the role
+	// moved on is a new message, not a duplicate the node would drop while room.told takes its text.
+	msgID := fmt.Sprintf("role-%s-%d-%s", id, room.ToldN+1, strings.ReplaceAll(told, "/", "-"))
 	sent, n := s.roomSendPhoto(ctx, target.ref, msgID, text, src, nil)
 	switch {
 	case sent:

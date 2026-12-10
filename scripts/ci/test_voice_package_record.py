@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """scripts/ci/voice_package_record.py: the merge's record names the merged voice code's digest, and a change to that code
 raises the version (#28665)."""
+import contextlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -130,10 +133,14 @@ class VoicePackageRecordTest(unittest.TestCase):
         self.write(vpr.MODULE + "other.go", "package voice\n")
         self.record("1.0.3")
         self.base = self.commit("main moves on")
-        # The two edits of the record conflict: the merge itself refuses it.
-        with self.assertRaises(vpr.CannotRun):
-            vpr.check(self.root, self.base, head)
-        self.assertEqual(vpr.main(["--root", str(self.root), "--base", self.base, "--head", head]), 2)
+        # The two edits of the record conflict: the change is told to merge the base first (exit 1, not "could not
+        # run"), with git merge-tree and in a worktree alike.
+        failures = vpr.check(self.root, self.base, head)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("conflicts with the base", failures[0])
+        self.assertEqual(vpr.main(["--root", str(self.root), "--base", self.base, "--head", head]), 1)
+        with self.old_git():
+            self.assertIn("conflicts with the base", vpr.check(self.root, self.base, head)[0])
 
     def test_the_record_arriving_with_its_code(self):
         self.base = self.fork
@@ -149,6 +156,46 @@ class VoicePackageRecordTest(unittest.TestCase):
         self.branch(self.base)
         self.write(vpr.INTERNAL + "modules/lark/meetingbot/voice.go", "package meetingbot\n")
         self.assertEqual(self.check(), [])
+
+    @contextlib.contextmanager
+    def old_git(self, merge_tree_works=False):
+        """PATH with a git that has no merge-tree --write-tree (as before git 2.38), or none at all."""
+        real = shutil.which("git")
+        shim = Path(self.tmp.name) / "shim"
+        shim.mkdir(exist_ok=True)
+        (shim / "git").write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do\n'
+            '  if [ "$a" = "merge-tree" ]; then echo "usage: git merge-tree <base-tree> <branch1> <branch2>" >&2; exit 129; fi\n'
+            "done\n"
+            f'exec "{real}" "$@"\n')
+        (shim / "git").chmod(0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{shim}{os.pathsep}{old}"
+        try:
+            yield
+        finally:
+            os.environ["PATH"] = old
+
+    def test_a_git_without_merge_tree_write_tree(self):
+        self.main_with_record()
+        self.branch(self.base)
+        # A change that touches no voice code passes without a merge at all.
+        self.write(vpr.INTERNAL + "modules/lark/meetingbot/voice.go", "package meetingbot\n")
+        head = self.commit("unrelated")
+        with self.old_git():
+            self.assertEqual(vpr.main(["--root", str(self.root), "--base", self.base, "--head", head]), 0)
+        # One that does is merged in a worktree instead, with the same verdicts.
+        self.write(SESSION, "package voice\n\nfunc f() {}\n")
+        head = self.commit("voice code, record kept")
+        with self.old_git():
+            failures = vpr.check(self.root, self.base, head)
+        self.assertEqual(len(failures), 2, failures)
+        self.record("1.0.3")
+        head = self.commit("record raised")
+        with self.old_git():
+            self.assertEqual(vpr.check(self.root, self.base, head), [])
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0, "the throwaway worktree was left behind")
 
     def test_no_base_passes(self):
         self.assertEqual(vpr.main(["--root", str(self.root), "--base", ""]), 0)

@@ -39,7 +39,7 @@ func TestMeetingRoomFollowsTheAttendance(t *testing.T) {
 		text, _ := msg["text"].(string)
 		src, _ := msg["message_source"].(map[string]any)
 		id, _ := msg["client_msg_id"].(string)
-		if msg["session_id"] != sid || src["kind"] != proto.SourceMeeting || id != fmt.Sprintf("role-%s-%d", meetingRec, n) ||
+		if msg["session_id"] != sid || src["kind"] != proto.SourceMeeting || !strings.HasPrefix(id, fmt.Sprintf("role-%s-%d-", meetingRec, n)) ||
 			!strings.Contains(text, want) || !strings.Contains(text, "Your role in this meeting changed.") ||
 			!strings.Contains(text, "Write nothing in reply.") {
 			t.Fatalf("role message %v, want %q", msg, want)
@@ -153,7 +153,7 @@ func TestMeetingRoomToldItsEffectiveRole(t *testing.T) {
 	r.look(meetingRec)
 	got = r.sentOnce()
 	if len(got) != 2 || !strings.Contains(got[1]["text"].(string), "Role: participant: answers may be said aloud") ||
-		got[1]["client_msg_id"] != "role-"+meetingRec+"-2" {
+		got[1]["client_msg_id"] != "role-"+meetingRec+"-2-participant" {
 		t.Fatalf("sent once %v", got)
 	}
 	// Feishu refusing the live audio reads the same way, with its own reason; a listener is a listener whatever the bot.

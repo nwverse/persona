@@ -8,8 +8,11 @@ installed official package older than the version its own record names (server/i
 the record must say which code each version is: its `digest` is the digest of the files the port takes from persona
 (covered() below, the same rule as official_package_test.go), and a change to those files raises its `version`.
 
-This reads the merge as merge-pr.sh would make it (git merge-tree --write-tree), not the change's head: a change
-branched before the record existed, or one that keeps a stale digest, is held to the record main has. It fails when
+This reads the merge as merge-pr.sh would make it, not the change's head: a change branched before the record existed,
+or one that keeps a stale digest, is held to the record main has. A change that touches neither the covered files nor
+the record merges to the base's, so it passes without a merge. Otherwise the merge's tree comes from
+`git merge-tree --write-tree` (git 2.38 and later), or, where git does not have it, from a merge in a throwaway worktree.
+It fails when
 
 - the merge's record digest is not the digest of the merge's covered files (TestOfficialPackageRecordsThisCode would
   fail on main once it merges), unless main is already off and the change touches none of them;
@@ -18,7 +21,8 @@ branched before the record existed, or one that keeps a stale digest, is held to
   python3 scripts/ci/voice_package_record.py --base <sha> [--head <sha>] [--root <repository>]
 
 Without --base, CI_BASE_SHA; with neither there is nothing to compare (a main run) and it passes. Exit codes: 0 pass,
-1 the record is wrong for the merge, 2 the check could not run (a merge with conflicts, an unreadable record).
+1 the record is wrong for the merge, or the change conflicts with the base (merge the base into it first), 2 the check
+could not run (git failed, an unreadable record): its line says what failed.
 """
 import argparse
 import hashlib
@@ -28,6 +32,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 INTERNAL = "server/internal/"
 RECORD = INTERNAL + "modules/voice/official_package.json"
@@ -107,18 +112,55 @@ def key(version):
     return tuple(int(p) for p in version.split("."))
 
 
+class Conflict(Exception):
+    pass
+
+
+OID = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
 def merged_tree(root, base, head):
-    """The tree merge-pr.sh's merge would have, without touching the work tree."""
+    """The tree merge-pr.sh's merge would have, without touching the work tree: git merge-tree --write-tree (exit 1 is
+    a conflict), else, where git has no --write-tree (before 2.38) or it fails otherwise, a merge in a throwaway
+    worktree. Conflict when the change does not merge cleanly; CannotRun when git cannot say."""
     r = git(root, "merge-tree", "--write-tree", base, head, check=False)
-    if r.returncode != 0:
-        raise CannotRun("the change does not merge with the base cleanly; merge the base into it first")
-    return r.stdout.decode().split("\n", 1)[0].strip()
+    first = r.stdout.decode(errors="replace").split("\n", 1)[0].strip()
+    if r.returncode == 0 and OID.match(first):
+        return first
+    if r.returncode == 1 and OID.match(first):
+        raise Conflict()
+    with tempfile.TemporaryDirectory(prefix="voice-package-record-") as temp:
+        tree = Path(temp) / "tree"
+        git(root, "worktree", "add", "-q", "--detach", str(tree), base)
+        try:
+            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com", "merge", "-q",
+                         "--no-edit", "--no-ff", head, check=False)
+            if merged.returncode != 0:
+                if git(tree, "ls-files", "-u", check=False).stdout.strip():
+                    raise Conflict()
+                raise CannotRun("git merge-tree --write-tree is not available and a worktree merge failed: "
+                                + merged.stderr.decode(errors="replace").strip())
+            return git(tree, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        finally:
+            git(root, "worktree", "remove", "--force", str(tree), check=False)
+
+
+def touched(root, merge_base, head):
+    """Whether the change (merge base to head) touches a covered file or the record."""
+    out = git(root, "diff", "--no-renames", "--name-only", "-z", merge_base, head).stdout
+    return any(p == RECORD or covered(p) for p in out.decode().split("\0") if p)
 
 
 def check(root, base, head):
     """The failures, one line each ([] when the merge passes)."""
     merge_base = git(root, "merge-base", base, head).stdout.decode().strip()
-    tree = merged_tree(root, base, head)
+    if not touched(root, merge_base, head):
+        return []  # the merge has the base's covered files and record: main's to keep
+    try:
+        tree = merged_tree(root, base, head)
+    except Conflict:
+        return ["the change conflicts with the base, so the merged voice package record cannot be read: merge the base "
+                "into it first"]
     rec, rec_base, rec_mb = record_at(root, tree), record_at(root, base), record_at(root, merge_base)
     if rec is None:
         return [f"{RECORD} is gone: the hub reads the version that carries its voice code from it ({DOC})"] if rec_base else []
