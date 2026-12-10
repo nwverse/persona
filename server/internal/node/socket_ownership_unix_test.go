@@ -189,7 +189,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	shortHome(t)
 	tr := openTestResident(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	rh := NewRuntimeHost("test", "")
+	rh := testRuntimeHost(t, "test", "")
 	recoveries := &socketRecoveryCount{}
 	rh.logger = log.New(recoveries, "", 0)
 	w := rh.runtimeSocket(ctx, tr.sockets)
@@ -369,7 +369,7 @@ func TestResidentRetainsRuntimeHostAfterInitialBindFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.logger.SetOutput(io.Discard)
-	rh := NewRuntimeHost("test", "")
+	rh := testRuntimeHost(t, "test", "")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

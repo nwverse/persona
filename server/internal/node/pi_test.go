@@ -40,7 +40,7 @@ func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *RuntimeHost) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	rh := NewRuntimeHost("test", filepath.Join(dir, "r.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "r.sock"))
 	rh.logger = log.New(io.Discard, "", 0)
 	n.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())

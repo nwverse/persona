@@ -854,7 +854,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	shared := NewRuntimeHost("test", filepath.Join(sockDir, "rt.sock"))
+	shared := testRuntimeHost(t, "test", filepath.Join(sockDir, "rt.sock"))
 	shared.logger = log.New(io.Discard, "", 0)
 	shared.leaseDisconnectGrace = 40 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())

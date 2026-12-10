@@ -27,7 +27,7 @@ import (
 
 // newRuntimeHost creates a standalone RuntimeHost bound to n.runtimes without listening yet.
 func (n *Node) newRuntimeHost() *RuntimeHost {
-	rh := &RuntimeHost{reg: n.runtimes, path: n.runtimePath(), version: n.Version, logger: n.logger, autoCompanions: n.autoCompanions}
+	rh := &RuntimeHost{reg: n.runtimes, dataDir: n.dir, path: n.runtimePath(), version: n.Version, logger: n.logger, autoCompanions: n.autoCompanions}
 	if rh.reg == nil {
 		rh.reg = newRuntimeRegistry()
 	}

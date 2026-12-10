@@ -274,7 +274,7 @@ func TestSocketExecChild(t *testing.T) {
 	}
 	hook := takeSocket(t, tr.sockets, nodeclient.SocketPath())
 	rt := takeSocket(t, tr.sockets, RuntimeSocketPath())
-	rh := NewRuntimeHost(version, "")
+	rh := testRuntimeHost(t, version, "")
 	rh.logger = log.New(io.Discard, "", 0)
 	n := &Node{Version: version, logger: rh.logger, runtimes: rh.reg}
 	fmt.Printf("ready %s %d\n", version, os.Getpid())

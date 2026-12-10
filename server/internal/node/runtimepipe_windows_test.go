@@ -77,7 +77,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	handoverDir := WindowsHandoverDir(root)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	rh1 := NewRuntimeHost("v1", filepath.Join(sockDir, "runtime.sock"))
+	rh1 := testRuntimeHost(t, "v1", filepath.Join(sockDir, "runtime.sock"))
 	rh1.logger = log.New(io.Discard, "", 0)
 	if err := rh1.Listen(ctx1); err != nil {
 		cancel1()
@@ -106,7 +106,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	rh2 := NewRuntimeHost("v2", filepath.Join(sockDir, "runtime.sock"))
+	rh2 := testRuntimeHost(t, "v2", filepath.Join(sockDir, "runtime.sock"))
 	rh2.logger = log.New(io.Discard, "", 0)
 	rh2.SetHandoverPipe(reclaimed)
 	if err := rh2.Listen(ctx2); err != nil {

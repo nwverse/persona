@@ -18,7 +18,7 @@ import (
 )
 
 func companionHelloTestHost(ctx context.Context) *RuntimeHost {
-	rh := NewRuntimeHost("test", "runtime.sock")
+	rh := NewRuntimeHost("test", "", "runtime.sock")
 	rh.logger = log.New(io.Discard, "", 0)
 	rh.socket = rh.runtimeSocket(ctx, nil)
 	return rh
@@ -35,6 +35,19 @@ func wantCompanionSocketWake(t *testing.T, rh *RuntimeHost, want bool) {
 	if woke != want {
 		t.Fatalf("socket worker wake = %t, want %t", woke, want)
 	}
+}
+
+// testRuntimeHost keeps the fixture's data beside its endpoint, as in the default
+// installation. Hosted runner tests with separate directories pass both explicitly.
+func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
+	t.Helper()
+	switch path {
+	case "":
+		path = RuntimeSocketPath()
+	case "runtime.sock":
+		path = filepath.Join(shortTempDir(t), path)
+	}
+	return NewRuntimeHost(version, filepath.Dir(path), path)
 }
 
 func TestCompanionHelloTimeoutsShareSocketCheck(t *testing.T) {
@@ -138,7 +151,7 @@ func sharedHost(t *testing.T) *RuntimeHost {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	rh := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	rh.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

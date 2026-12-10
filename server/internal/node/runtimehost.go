@@ -41,6 +41,7 @@ import (
 // (runtime.hub), so they do not wait on a phone that cannot answer.
 type RuntimeHost struct {
 	reg     *runtimeRegistry
+	dataDir string
 	path    string
 	version string
 	logger  *log.Logger
@@ -101,12 +102,9 @@ func (rh *RuntimeHost) waitDone() {
 	}
 }
 
-// NewRuntimeHost is a runtime socket at path (RuntimeSocketPath when empty) for a resident node; Attach starts it.
-func NewRuntimeHost(version, path string) *RuntimeHost {
-	if path == "" {
-		path = RuntimeSocketPath()
-	}
-	rh := &RuntimeHost{reg: newRuntimeRegistry(), path: path, version: version,
+// NewRuntimeHost takes the node's data directory and the runtime endpoint address. Attach starts it.
+func NewRuntimeHost(version, dataDir, path string) *RuntimeHost {
+	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version,
 		logger: log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
 	rh.reg.logf = rh.logger.Printf
 	return rh
@@ -665,10 +663,8 @@ func (rh *RuntimeHost) dialPath() string {
 	return rh.path
 }
 
-// mcpConfig is the node's mcp.json, beside the runtime socket. It follows rh.path, never dialPath: on Windows that is
-// a pipe name, whose directory is \\.\pipe.
 func (rh *RuntimeHost) mcpConfig() string {
-	return filepath.Join(filepath.Dir(rh.path), "mcp.json")
+	return filepath.Join(rh.dataDir, "mcp.json")
 }
 
 func (rh *RuntimeHost) serveRuntimeSocket(ctx context.Context, view *socketView) {

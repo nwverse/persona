@@ -256,7 +256,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return
 		}
 	}()
-	runtimeHost := node.NewRuntimeHost(b.Version, "")
+	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, node.RuntimeSocketPath())
 	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {

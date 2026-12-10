@@ -84,7 +84,7 @@ func (w *hubEventRecorder) snapshot() []bool {
 
 func TestRuntimeHostStaleDetachDoesNotInvertHubStateAndPreservesOfflineEdge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rh := NewRuntimeHost("test", "")
+		rh := testRuntimeHost(t, "test", "")
 		rh.logger = log.New(io.Discard, "", 0)
 
 		var blockOnce sync.Once
@@ -144,7 +144,7 @@ func TestRuntimeHostStaleDetachDoesNotInvertHubStateAndPreservesOfflineEdge(t *t
 
 func TestRuntimeHostStaleAttachDoesNotInvertHubState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rh := NewRuntimeHost("test", "")
+		rh := testRuntimeHost(t, "test", "")
 		rh.logger = log.New(io.Discard, "", 0)
 
 		var blockOnce sync.Once
@@ -197,7 +197,7 @@ func TestRuntimeHostStaleAttachDoesNotInvertHubState(t *testing.T) {
 
 func TestRuntimeHostWedgedRuntimeDoesNotStarveHealthyRuntimes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rh := NewRuntimeHost("test", "")
+		rh := testRuntimeHost(t, "test", "")
 		rh.logger = log.New(io.Discard, "", 0)
 
 		var wedgeOnce sync.Once
@@ -289,7 +289,7 @@ func TestRuntimeHostHelloReplyPrecedesConcurrentHubEventsOnWire(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 
-				rh := NewRuntimeHost("test", "")
+				rh := testRuntimeHost(t, "test", "")
 				rh.logger = log.New(io.Discard, "", 0)
 
 				a := &Node{}
@@ -385,7 +385,7 @@ func TestRuntimeHostHelloReplyPrecedesConcurrentHubEventsOnWire(t *testing.T) {
 }
 
 func TestRuntimeHostConcurrentAttachHostOffAndWatchesInvariant(t *testing.T) {
-	rh := NewRuntimeHost("test", "")
+	rh := testRuntimeHost(t, "test", "")
 	rh.logger = log.New(io.Discard, "", 0)
 
 	const count = 4
@@ -513,7 +513,7 @@ func TestRuntimeHostListenFailureAndHubHoldCoalescing(t *testing.T) {
 
 	t.Run("false_true_false_coalescing_and_holder_refcount", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			rh := NewRuntimeHost("test", "")
+			rh := testRuntimeHost(t, "test", "")
 			rh.logger = log.New(io.Discard, "", 0)
 
 			rec := &hubEventRecorder{}

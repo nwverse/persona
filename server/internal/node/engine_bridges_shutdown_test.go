@@ -93,7 +93,7 @@ func TestAttachStopsEngineBridgesOnShutdown(t *testing.T) {
 	paseoStarted, paseoCtxDone, release := stubEngineBridgesForShutdownTest(t, home)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	rh := NewRuntimeHost("test", filepath.Join(home, ".persona", "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(home, ".persona", "runtime.sock"))
 	extra := make(chan net.Conn, 1)
 	listened := make(chan struct{}, 1)
 	attachDone := make(chan struct{})
