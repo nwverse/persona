@@ -484,7 +484,7 @@ final class MultiHubTests: XCTestCase {
         try revealMachine(work, toRight: true)
         for hub in workHubs { _ = try await Self.fixture(hub, "/mock/down?s=120") }
         work.tap()
-        let unreachable = "连不上这台电脑所在的 hub"
+        let unreachable = "连不上这台电脑所在的 Persona 服务器"
         let error = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@",
                                                                         "newChat.error", unreachable)).firstMatch
         XCTAssertTrue(error.waitForExistence(timeout: 45), "New Chat did not say Work's hub was unreachable:\n\(app.debugDescription)")

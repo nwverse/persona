@@ -1593,7 +1593,7 @@ struct AgentSharingTests {
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("archived"))
             #expect(unsupportedErr == "This kind of conversation can't be shared.")
-            #expect(hubOutdatedErr.localizedCaseInsensitiveContains("hub") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
+            #expect(hubOutdatedErr.localizedCaseInsensitiveContains("Persona server") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
         case "zh-Hans":
             #expect(emptyErr.contains("可分享") || emptyErr.contains("分享"))
             #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("Hub Admin"))
@@ -1601,7 +1601,7 @@ struct AgentSharingTests {
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("归档"))
             #expect(unsupportedErr == "这类会话不支持分享。")
-            #expect(hubOutdatedErr.contains("hub") || hubOutdatedErr.contains("Hub"))
+            #expect(hubOutdatedErr.contains("Persona 服务器"))
             #expect(hubOutdatedErr.contains("更新"))
         case "ja":
             #expect(emptyErr.contains("共有"))
@@ -1610,7 +1610,7 @@ struct AgentSharingTests {
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("アーカイブ"))
             #expect(unsupportedErr == "この種類の会話は共有できません。")
-            #expect(hubOutdatedErr.contains("ハブ") && hubOutdatedErr.contains("更新"))
+            #expect(hubOutdatedErr.contains("Persona サーバー") && hubOutdatedErr.contains("更新"))
         default:
             Issue.record("Unexpected locale \(localeID)")
         }

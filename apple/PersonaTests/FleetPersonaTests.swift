@@ -339,7 +339,7 @@ struct FleetPersonaTests {
         let look = FleetLook(design: "mochi", light: 1, dark: 1, package: "a/1")
         var i = IslandDiagnostics.Input(look: look, group: "group.example")
         i.hub = .some(nil)
-        #expect(IslandDiagnostics.verdict(i).contains("hub 没有这台手机的形象"))
+        #expect(IslandDiagnostics.verdict(i).contains("Persona 服务器没有这台手机的形象"))
         i.hub = .some(.standard)
         #expect(IslandDiagnostics.verdict(i).contains("Persona 服务器记下的不是设置里的形象"))
         i.hub = .some(look)
