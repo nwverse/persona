@@ -64,6 +64,8 @@ class ModuleSchemaTest(unittest.TestCase):
                 manifest = json.loads((d / "module.json").read_text())
                 self.assertEqual(self.errors(manifest), [])
                 self.assertEqual(manifest["id"], d.name)
+                self.assertTrue(manifest["categories"], "built-in modules need a primary catalog category")
+                self.assertIn(manifest["tier"], ("featured", "advanced"))
 
     def test_invalid_manifests_are_refused(self):
         for name, value in INVALID.items():
