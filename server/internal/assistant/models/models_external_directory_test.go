@@ -1,22 +1,14 @@
 package models
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -32,21 +24,21 @@ func TestExternalUnavailableUsesExistingProjection(t *testing.T) {
 		{"not an assistant engine", func(l *proto.Launcher) { l.External.Engine = "another-engine" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f, l := externalPickFixture(t)
+			s, f, l := externalPickFixtureM8(t)
 			tc.edit(&l)
-			setExternalAdvertisement(f, l)
-			r := appRequest(t, s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "", "en")
+			setExternalAdvertisementM8(f, l)
+			r := appRequestM8(t, s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "", "en")
 			var out struct {
-				Launchers   []ConfiguredLauncher         `json:"launchers"`
-				Unavailable []models.UnavailableLauncher `json:"unavailable"`
+				Launchers   []assistantwire.ConfiguredLauncher `json:"launchers"`
+				Unavailable []UnavailableLauncher              `json:"unavailable"`
 			}
 			if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
 				t.Fatalf("directory: %d %s", r.Code, r.Body.String())
 			}
-			if slices.ContainsFunc(out.Launchers, func(x ConfiguredLauncher) bool { return x.Name == l.Name }) {
+			if slices.ContainsFunc(out.Launchers, func(x assistantwire.ConfiguredLauncher) bool { return x.Name == l.Name }) {
 				t.Fatal("unavailable external connection stayed selectable")
 			}
-			i := slices.IndexFunc(out.Unavailable, func(x models.UnavailableLauncher) bool { return x.Name == l.Name })
+			i := slices.IndexFunc(out.Unavailable, func(x UnavailableLauncher) bool { return x.Name == l.Name })
 			if i < 0 || out.Unavailable[i].DisplayName != l.External.Name || out.Unavailable[i].Reason == "" || out.Unavailable[i].Code == "" {
 				t.Fatalf("unavailable source lost its reason/name: %s", r.Body.String())
 			}
@@ -55,7 +47,7 @@ func TestExternalUnavailableUsesExistingProjection(t *testing.T) {
 }
 
 func TestExternalDirectoryNameStaysTheSameWhenUnavailable(t *testing.T) {
-	s, f, l := externalPickFixture(t)
+	s, f, l := externalPickFixtureM8(t)
 	l.DisplayName = "Another display label"
 	for _, available := range []bool{true, false} {
 		if !available {
@@ -63,11 +55,11 @@ func TestExternalDirectoryNameStaysTheSameWhenUnavailable(t *testing.T) {
 			external.CredentialState = "missing"
 			l.External = &external
 		}
-		setExternalAdvertisement(f, l)
-		r := appRequest(t, s, "GET", "/api/v1/machines/server/launchers?purpose=assistant&refresh=1", "", "en")
+		setExternalAdvertisementM8(f, l)
+		r := appRequestM8(t, s, "GET", "/api/v1/machines/server/launchers?purpose=assistant&refresh=1", "", "en")
 		var out struct {
-			Launchers   []ConfiguredLauncher         `json:"launchers"`
-			Unavailable []models.UnavailableLauncher `json:"unavailable"`
+			Launchers   []assistantwire.ConfiguredLauncher `json:"launchers"`
+			Unavailable []UnavailableLauncher              `json:"unavailable"`
 		}
 		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
 			t.Fatalf("directory: %d %s", r.Code, r.Body.String())
@@ -94,7 +86,7 @@ func TestExternalDirectoryNameStaysTheSameWhenUnavailable(t *testing.T) {
 
 func TestExternalModelListKeepsDirectoryOrderWithoutGuessedModels(t *testing.T) {
 	s, f, l := externalPickFixture(t)
-	if err := s.models().PutSetting(t.Context(), models.LaunchersCustomModelsKey, []models.CustomModel{{Machine: "server", Launcher: l.Name, Model: "vendor/typed-old"}}); err != nil {
+	if err := s.PutSetting(t.Context(), LaunchersCustomModelsKey, []CustomModel{{Machine: "server", Launcher: l.Name, Model: "vendor/typed-old"}}); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
@@ -116,27 +108,27 @@ func TestExternalModelListKeepsDirectoryOrderWithoutGuessedModels(t *testing.T) 
 func TestExternalDirectoryFailureIsNotAHealthyEmptySnapshot(t *testing.T) {
 	s, f, l := externalPickFixture(t)
 	ordinary := proto.Launcher{Name: "ordinary-before", Source: "path"}
-	if err := s.models().PutSetting(t.Context(), models.LaunchersZshrcKey, map[string][]proto.Launcher{"server": {ordinary}}); err != nil {
+	if err := s.PutSetting(t.Context(), LaunchersZshrcKey, map[string][]proto.Launcher{"server": {ordinary}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.models().SyncExternalDirectory(t.Context(), f.devices[0], false); err != nil {
+	if err := s.SyncExternalDirectory(t.Context(), f.devices[0], false); err != nil {
 		t.Fatal(err)
 	}
-	f.answerNode(DeviceLaunchersList, func(_ string, _ json.RawMessage) (any, error) {
+	f.answerNode(assistantwire.DeviceLaunchersList, func(_ string, _ json.RawMessage) (any, error) {
 		return nil, &rpc.Error{Code: "adapter_timeout", Message: "example private adapter diagnostic"}
 	})
-	if err := s.models().SyncExternalDirectory(t.Context(), f.devices[0], true); err == nil || strings.Contains(err.Error(), "private") {
+	if err := s.SyncExternalDirectory(t.Context(), f.devices[0], true); err == nil || strings.Contains(err.Error(), "private") {
 		t.Fatalf("source error was hidden or leaked diagnostics: %v", err)
 	}
-	s.models().ModelsConfigState().ZshrcMu.Lock()
-	list := slices.Clone(s.models().ModelsConfigState().Zshrc["server"])
-	s.models().ModelsConfigState().ZshrcMu.Unlock()
+	s.models.ZshrcMu.Lock()
+	list := slices.Clone(s.models.Zshrc["server"])
+	s.models.ZshrcMu.Unlock()
 	if !slices.ContainsFunc(list, func(x proto.Launcher) bool { return x.Name == ordinary.Name }) {
 		t.Fatal("a failed external source removed the ordinary last-seen provider")
 	}
 	for _, item := range list {
 		if item.Name == l.Name {
-			if item.External == nil || item.External.UnavailableCode != "adapter_timeout" || models.ExternalLauncherError(item) == nil {
+			if item.External == nil || item.External.UnavailableCode != "adapter_timeout" || ExternalLauncherError(item) == nil {
 				t.Fatalf("a failed external source remained healthy: %+v", item)
 			}
 			return

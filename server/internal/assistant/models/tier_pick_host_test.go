@@ -9,8 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,16 +18,16 @@ import (
 func TestSeededTierNamesMigrateWithAliases(t *testing.T) {
 	s, _, st := modelService(t)
 	ctx := context.Background()
-	strong := models.ModelTier{Launcher: "claude", Model: "test-big", Effort: "high", Speed: "fast", PermissionMode: "plan", Description: "Design"}
-	standard := models.ModelTier{Launcher: "codex", Model: "test-coding", Effort: "medium"}
-	bulk := models.ModelTier{Launcher: "claude", Model: "test-small"}
+	strong := ModelTier{Launcher: "claude", Model: "test-big", Effort: "high", Speed: "fast", PermissionMode: "plan", Description: "Design"}
+	standard := ModelTier{Launcher: "codex", Model: "test-coding", Effort: "medium"}
+	bulk := ModelTier{Launcher: "claude", Model: "test-small"}
 	storeProfiles(t, st,
-		models.ModelProfile{ID: "performance", Name: "Performance", Tiers: map[string]models.ModelTier{"strong": strong, "standard": standard, "bulk": bulk}},
-		models.ModelProfile{ID: "economy", Name: "Economy", Tiers: map[string]models.ModelTier{"standard": standard, "dev": bulk}})
-	if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "performance"}); err != nil {
+		ModelProfile{ID: "performance", Name: "Performance", Tiers: map[string]ModelTier{"strong": strong, "standard": standard, "bulk": bulk}},
+		ModelProfile{ID: "economy", Name: "Economy", Tiers: map[string]ModelTier{"standard": standard, "dev": bulk}})
+	if err := st.PutSetting(ctx, ModelProfileStateKey, ModelProfileState{Active: "performance"}); err != nil {
 		t.Fatal(err)
 	}
-	ps, _ := storedTiers(t, s)
+	ps, _ := storedTiersL3(t, s)
 	perf, econ := ps.Profiles[0].Tiers, ps.Profiles[1].Tiers
 	if len(perf) != 3 || !slices.Equal(slices.Sorted(maps.Keys(perf)), []string{"bulk", "core", "dev"}) {
 		t.Fatalf("performance tiers: %+v", perf)
@@ -42,27 +41,27 @@ func TestSeededTierNamesMigrateWithAliases(t *testing.T) {
 		t.Fatalf("a seeded tier whose new name is taken was renamed: %+v", econ)
 	}
 	// The old names keep resolving, to the same launcher and model as before.
-	for name, want := range map[string]models.ModelTier{"strong": strong, "core": strong, "standard": standard, "dev": standard, "bulk": bulk} {
-		pick, err := s.models().PickTierCandidate(ctx, name, models.TierFacts{})
+	for name, want := range map[string]ModelTier{"strong": strong, "core": strong, "standard": standard, "dev": standard, "bulk": bulk} {
+		pick, err := s.PickTierCandidate(ctx, name, TierFacts{})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if !pick.Tier.Equal(want) || pick.Reason != models.TierReasonOnly || pick.Of != 1 || pick.Candidate != 0 || len(pick.Checks) != 0 {
+		if !pick.Tier.Equal(want) || pick.Reason != TierReasonOnly || pick.Of != 1 || pick.Candidate != 0 || len(pick.Checks) != 0 {
 			t.Fatalf("%s picked %+v", name, pick)
 		}
 	}
-	if pick, _ := s.models().PickTierCandidate(ctx, "strong", models.TierFacts{}); pick.Name != "core" {
+	if pick, _ := s.PickTierCandidate(ctx, "strong", TierFacts{}); pick.Name != "core" {
 		t.Fatalf("an alias did not resolve to its tier's own name: %+v", pick)
 	}
 	// The next write stores the new names; a read again changes nothing more.
-	if _, err := s.models().SaveModelProfile(ctx, nil, "performance", models.ProfileActor{Kind: "hub"}, func(p *models.ModelProfile, _ bool) error {
+	if _, err := s.SaveModelProfile(ctx, nil, "performance", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
 		p.Description = "saved"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var raw models.ModelProfiles
-	if _, err := st.Setting(ctx, models.ModelProfilesKey, &raw); err != nil {
+	var raw ModelProfiles
+	if _, err := st.Setting(ctx, ModelProfilesKey, &raw); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := raw.Profiles[0].Tiers["core"]; !ok || !slices.Equal(raw.Profiles[0].Tiers["core"].Aliases, []string{"strong"}) {
@@ -75,19 +74,19 @@ func TestSeededTierNamesMigrateWithAliases(t *testing.T) {
 func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
-	if _, err := s.models().SaveModelProfile(ctx, nil, "custom", models.ProfileActor{Kind: "hub"}, func(p *models.ModelProfile, _ bool) error {
+	if _, err := s.SaveModelProfile(ctx, nil, "custom", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
 		p.Name = "Custom"
-		p.Tiers = map[string]models.ModelTier{"dev": {Description: "Development",
-			Candidates: []models.TierCandidate{{Launcher: "first", Model: "m-first"}, {Launcher: "second", Model: "m-second"}, {Launcher: "third"}},
+		p.Tiers = map[string]ModelTier{"dev": {Description: "Development",
+			Candidates: []TierCandidate{{Launcher: "first", Model: "m-first"}, {Launcher: "second", Model: "m-second"}, {Launcher: "third"}},
 			Aliases:    []string{"standard"}}}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	tier := func() models.ModelTier {
+	tier := func() ModelTier {
 		t.Helper()
-		ps, _ := storedTiers(t, s)
-		got, ok := tierOf(ps, "custom", "dev")
+		ps, _ := storedTiersL3(t, s)
+		got, ok := tierOfL3(ps, "custom", "dev")
 		if !ok {
 			t.Fatal("tier dev is gone")
 		}
@@ -96,7 +95,7 @@ func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 	if got := tier(); got.Launcher != "first" || got.Model != "m-first" || len(got.Candidates) != 3 {
 		t.Fatalf("flat fields do not mirror the first candidate: %+v", got)
 	}
-	revision := func() int64 { ps, _ := storedTiers(t, s); return ps.Revision }
+	revision := func() int64 { ps, _ := storedTiersL3(t, s); return ps.Revision }
 	put := func(tiers string) {
 		t.Helper()
 		body := `{"revision":` + jsonInt(revision()) + `,"name":"Custom","tiers":` + tiers + `}`
@@ -106,7 +105,7 @@ func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 	}
 	put(`{"dev":{"launcher":"replaced","model":"m-new","effort":"high","description":"Development"}}`)
 	got := tier()
-	want := []models.TierCandidate{{Launcher: "replaced", Model: "m-new", Effort: "high"}, {Launcher: "second", Model: "m-second"}, {Launcher: "third"}}
+	want := []TierCandidate{{Launcher: "replaced", Model: "m-new", Effort: "high"}, {Launcher: "second", Model: "m-second"}, {Launcher: "third"}}
 	if !slices.Equal(got.Candidates, want) || got.Launcher != "replaced" || got.Effort != "high" || !slices.Equal(got.Aliases, []string{"standard"}) {
 		t.Fatalf("old-shape PUT lost candidates or aliases: %+v", got)
 	}
@@ -120,7 +119,7 @@ func TestModelProfilePutMergesOldShapeTiers(t *testing.T) {
 		t.Fatalf("empty lists did not clear: %+v", got)
 	}
 	// A body that sends seven candidates is refused.
-	seven := strings.Repeat(`{"launcher":"x"},`, models.MaxTierCandidates) + `{"launcher":"x"}`
+	seven := strings.Repeat(`{"launcher":"x"},`, MaxTierCandidates) + `{"launcher":"x"}`
 	body := `{"revision":` + jsonInt(revision()) + `,"name":"Custom","tiers":{"dev":{"launcher":"x","candidates":[` + seven + `]}}}`
 	if r := request(s, http.MethodPut, "/api/v1/model-profiles/custom", body); r.Code != http.StatusBadRequest {
 		t.Fatalf("seven candidates: %d %s", r.Code, r.Body.String())
@@ -140,21 +139,21 @@ func checkCapturedTierAliases(t *testing.T, tier string, aliases []string) {
 		setCollaborationRoles(t, s, true)
 	}
 	ctx := context.Background()
-	sealed, err := s.models().SealKey("test-secret-key")
+	sealed, err := s.SealKey("test-secret-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "current", Model: "test-current",
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "current", Model: "test-current",
 		BaseURL: "https://example.invalid"}, KeySealed: sealed})
-	for id, binding := range map[string]ModelBinding{
+	for id, binding := range map[string]assistantwire.ModelBinding{
 		"assistant": {Provider: "launcher.current", Model: "test-chat"},
 		"agent.new": {Provider: "launcher.current", Model: "test-agents"},
 	} {
-		if err := st.PutSetting(ctx, models.ModelRecordKey(id), models.ModelRecord{Revision: 3, Binding: binding}); err != nil {
+		if err := st.PutSetting(ctx, ModelRecordKey(id), ModelRecord{Revision: 3, Binding: binding}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	oldNames := func(where string, tiers map[string]models.ModelTier) {
+	oldNames := func(where string, tiers map[string]ModelTier) {
 		t.Helper()
 		if !slices.Equal(tiers[tier].Aliases, aliases) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
 			t.Fatalf("%s: tiers do not answer to their older names: %+v", where, tiers)
@@ -163,24 +162,24 @@ func checkCapturedTierAliases(t *testing.T, tier string, aliases []string) {
 	resolves := func(where string) {
 		t.Helper()
 		for name, want := range map[string][2]string{"strong": {tier, "test-chat"}, "standard": {"dev", "test-agents"}} {
-			pick, err := s.models().PickTierCandidate(ctx, name, models.TierFacts{})
+			pick, err := s.PickTierCandidate(ctx, name, TierFacts{})
 			if err != nil {
 				t.Fatalf("%s: %s: %v", where, name, err)
 			}
-			if pick.Name != want[0] || pick.Tier.Launcher != "current" || pick.Tier.Model != want[1] || pick.Reason != models.TierReasonOnly {
+			if pick.Name != want[0] || pick.Tier.Launcher != "current" || pick.Tier.Model != want[1] || pick.Reason != TierReasonOnly {
 				t.Fatalf("%s: %s picked %+v", where, name, pick)
 			}
 		}
 	}
-	raw := func() models.ModelProfiles {
+	raw := func() ModelProfiles {
 		t.Helper()
-		var ps models.ModelProfiles
-		if _, err := st.Setting(ctx, models.ModelProfilesKey, &ps); err != nil {
+		var ps ModelProfiles
+		if _, err := st.Setting(ctx, ModelProfilesKey, &ps); err != nil {
 			t.Fatal(err)
 		}
 		return ps
 	}
-	capturedTiers := func() map[string]models.ModelTier {
+	capturedTiers := func() map[string]ModelTier {
 		t.Helper()
 		for _, p := range raw().Profiles {
 			if p.ID == "captured" {
@@ -201,13 +200,13 @@ func checkCapturedTierAliases(t *testing.T, tier string, aliases []string) {
 	capture()
 	tiers := capturedTiers()
 	oldNames("captured, as stored", tiers)
-	if err := models.CheckModelTiers(maps.Clone(tiers)); err != nil {
+	if err := CheckModelTiers(maps.Clone(tiers)); err != nil {
 		t.Fatalf("captured tiers fail the save check: %v", err)
 	}
-	if _, err := s.models().ApplyModelProfile(ctx, "captured", models.ProfileActor{Kind: "hub"}); err != nil {
+	if _, err := s.ApplyModelProfile(ctx, "captured", ProfileActor{Kind: "hub"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, state := storedTiers(t, s); state.Active != "captured" {
+	if _, state := storedTiersL3(t, s); state.Active != "captured" {
 		t.Fatalf("captured is not in use: %+v", state)
 	}
 	resolves("captured in use")
@@ -236,7 +235,7 @@ func TestPickerTiers(t *testing.T) {
 	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
 		t.Fatalf("tiers with no profile: %s", out["tiers"])
 	}
-	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{
 		"review": {Launcher: "fast", Model: "m-review", Effort: "high", Description: "Code review"},
 		"gone":   {Launcher: "deleted"}, // a launcher this machine does not have: never offered
 		"quick":  {Launcher: "claude"},
@@ -254,19 +253,19 @@ func TestPickerTiers(t *testing.T) {
 		t.Fatalf("tiers_profile: %s", out["tiers_profile"])
 	}
 	// Hidden in Model providers, fast still runs (#4661): its tier stays among the presets, though fast leaves the list.
-	if err := s.models().PutSetting(context.Background(), models.LaunchersHiddenKey, []string{"fast"}); err != nil {
+	if err := s.PutSetting(context.Background(), LaunchersHiddenKey, []string{"fast"}); err != nil {
 		t.Fatal(err)
 	}
 	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"review"`) || strings.Contains(string(out["launchers"]), `"fast"`) {
 		t.Fatalf("hidden fast: tiers %s launchers %s", out["tiers"], out["launchers"])
 	}
-	if err := s.models().PutSetting(context.Background(), models.LaunchersHiddenKey, []string{}); err != nil {
+	if err := s.PutSetting(context.Background(), LaunchersHiddenKey, []string{}); err != nil {
 		t.Fatal(err)
 	}
 	if out := get("/api/v1/machines/server/launchers?purpose=assistant"); out["tiers"] != nil {
 		t.Fatal("the main chat's picker got the Agents' presets")
 	}
-	putTierProfiles(t, s, "", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
+	putTierProfilesL3(t, s, "", map[string]ModelTier{"quick": {Launcher: "claude"}}, nil)
 	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
 		t.Fatalf("tiers after deactivation: %s", out["tiers"])
 	}

@@ -2,21 +2,18 @@ package models
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestModelConfigSaveRefusalUsesConfigWording(t *testing.T) {
-	req := func(s *Service, method, id, body, lang string) (int, string) {
-		res, err := serveHTTP(context.Background(), s, assistantwire.HTTPRequest{
+	req := func(s *Component, method, id, body, lang string) (int, string) {
+		res, err := serveHTTP(context.Background(), s.host.(*serviceHost), assistantwire.HTTPRequest{
 			Method: method,
 			Path:   "/api/v1/model-config/purposes/" + id,
 			Body:   []byte(body),

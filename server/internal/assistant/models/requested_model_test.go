@@ -3,10 +3,7 @@ package models
 import (
 	"context"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,15 +26,15 @@ func TestResolveLauncherModel(t *testing.T) {
 		{name: "a gone small model", launcher: "gw", model: "gw-gone", ok: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := s.models().ResolveLauncherModel(ctx, "server", tc.launcher, tc.model)
+			got, ok := s.ResolveLauncherModel(ctx, "server", tc.launcher, tc.model)
 			if got != tc.want || ok != tc.ok {
 				t.Fatalf("resolveLauncherModel(%q, %q) = %q, %v; want %q, %v", tc.launcher, tc.model, got, ok, tc.want, tc.ok)
 			}
 		})
 	}
 	// A typed id is the user's own: it is offered even when the list lacks it, and comes back as typed.
-	s.models().RememberCustomModel(ctx, "server", "gw", "vendor/typed-model")
-	if got, ok := s.models().ResolveLauncherModel(ctx, "server", "gw", "vendor/typed-model"); !ok || got != "vendor/typed-model" {
+	s.RememberCustomModel(ctx, "server", "gw", "vendor/typed-model")
+	if got, ok := s.ResolveLauncherModel(ctx, "server", "gw", "vendor/typed-model"); !ok || got != "vendor/typed-model" {
 		t.Fatalf("a remembered typed id: %q, %v", got, ok)
 	}
 }
