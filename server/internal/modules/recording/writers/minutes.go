@@ -607,11 +607,12 @@ func (e *engine) writeMinutes(ctx context.Context, id string) error {
 	in := e.minutesInput(&r, zone)
 	model := e.modelFor(PurposeMeetingMinutes)
 	callTime := minutesCallTime(minutesTimeouts(&r))
-	call := func(system, user string, out *minutesAnswer) error {
+	callMax := func(system, user string, maxTokens int, out *minutesAnswer) error {
 		cctx, cancel := context.WithTimeout(ctx, callTime)
 		defer cancel()
-		return jsonMaxNoThinking(cctx, model, system, user, 6000, out)
+		return jsonMaxNoThinking(cctx, model, system, user, maxTokens, out)
 	}
+	call := func(system, user string, out *minutesAnswer) error { return callMax(system, user, minutesTokens, out) }
 	lang := e.outputLang(&r)
 	owner := e.writingOwner(lang)
 	owner.Speakers = numbered
@@ -680,13 +681,13 @@ func (e *engine) writeMinutes(ctx context.Context, id string) error {
 		each := max(2, minutesMergeItems/len(collected))
 		merge, mergedRead := buildMerge(each)
 		var merged minutesAnswer
-		err := call(prompts.RenderKBMinutesMerge(owner), prompts.RenderKBMinutesMergeInput(merge), &merged)
+		err := callMax(prompts.RenderKBMinutesMerge(owner), prompts.RenderKBMinutesMergeInput(merge), minutesMergeTokens, &merged)
 		if errors.Is(err, ai.ErrTruncated) && each > 2 {
 			smaller := max(2, each/2)
 			e.logf("recording %s: minutes: merge of %d parts truncated; retrying with %d items/part", id, len(collected), smaller)
 			merge, mergedRead = buildMerge(smaller)
 			merged = minutesAnswer{}
-			err = call(prompts.RenderKBMinutesMerge(owner), prompts.RenderKBMinutesMergeInput(merge), &merged)
+			err = callMax(prompts.RenderKBMinutesMerge(owner), prompts.RenderKBMinutesMergeInput(merge), minutesMergeTokens, &merged)
 		}
 		// An answer too long for its output even with fewer notes would be as long at the next try, and another
 		// unusable one now would leave the minutes failed: the parts' own answers are the minutes rather than none

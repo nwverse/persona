@@ -92,6 +92,17 @@ func partReply(user string, upTo int) string {
 	return string(raw)
 }
 
+// tokensModel is m keeping the longest answer each call may give.
+type tokensModel struct {
+	*funcModel
+	max []int
+}
+
+func (m *tokensModel) JSONMax(ctx context.Context, system, user string, maxTokens int, out any) error {
+	m.max = append(m.max, maxTokens)
+	return m.funcModel.JSONMax(ctx, system, user, maxTokens, out)
+}
+
 // cappedMerge is how a model that keeps to the card's limits merges a long meeting (#28751): the first 10 topics
 // discussed, at most 5 items each, and nothing from where the 11th starts on, actions and open questions included.
 func cappedMerge(user string) string {
@@ -184,7 +195,7 @@ func cmpOr(s, or string) string {
 // The minutes of a long meeting cover all of it (#28751): a merging call that keeps to the card's limits fills its
 // topics with the first part and ends normally; the stretches it cites nothing of keep the parts' own items, the last
 // section's decision (its figure bold) and action (with its owner and deadline) among them, under their part's topics
-// on the summary card, and the log says which stretches.
+// on the summary card, and the log says which stretches. The merged minutes may be longer than a part's answer.
 func TestMinutesLongMeetingKeepsItsEnd(t *testing.T) {
 	var mu sync.Mutex
 	model := &funcModel{f: func(n int, system, user string) (string, error) {
@@ -193,7 +204,8 @@ func TestMinutesLongMeetingKeepsItsEnd(t *testing.T) {
 		}
 		return partReply(user, 0), nil
 	}}
-	e := goldenEngine(t, model)
+	tokens := &tokensModel{funcModel: model}
+	e := goldenEngine(t, tokens)
 	var logs []string
 	e.Logf = func(format string, args ...any) {
 		mu.Lock()
@@ -206,8 +218,8 @@ func TestMinutesLongMeetingKeepsItsEnd(t *testing.T) {
 	if n := e.WriteMinutes(context.Background(), 1); n != 1 {
 		t.Fatalf("wrote %d", n)
 	}
-	if len(model.calls) != 3 {
-		t.Fatalf("%d calls, want two parts and the merge", len(model.calls))
+	if len(model.calls) != 3 || !slices.Equal(tokens.max, []int{minutesTokens, minutesTokens, minutesMergeTokens}) {
+		t.Fatalf("%d calls, want two parts and the merge; answers up to %v tokens", len(model.calls), tokens.max)
 	}
 	m, err := e.Store.ReadMinutes(recID)
 	if err != nil {
