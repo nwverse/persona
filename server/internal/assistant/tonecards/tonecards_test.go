@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
@@ -298,41 +299,39 @@ func TestStaleBaseAndConflictsAreRefused(t *testing.T) {
 }
 
 // H4: a commit refreshes the cached set at once, so the next resolution speaks with the new card; a save another
-// process made arrives once the cache is a minute old.
+// process made arrives once the cache is a minute old, answered from the cache at once and brought in by one read in
+// the background (synctest waits for it).
 func TestCommitRefreshesTheCache(t *testing.T) {
-	store := &memSets{}
-	h := newHost(store)
-	c := tonecards.New(h)
-	set := commit(t, c, "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
-	if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil || res.Card.Version != 1 {
-		t.Fatalf("after the first commit: %+v", res)
-	}
-	changed := ownerDraft()
-	changed.ID, changed.Rules = set.Cards[0].ID, "One line answers."
-	commit(t, c, "", assistantwire.ToneProposal{Base: 1, Cards: []assistantwire.ToneCardDraft{changed}})
-	if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil || res.Card.Version != 2 || !strings.Contains(res.Block, "One line answers.") {
-		t.Fatalf("right after the second commit: %+v", res)
-	}
-	// Another process saves revision 3 straight into the store.
-	other := tonecards.New(newHost(store))
-	changed.Rules = "Bullet points."
-	commit(t, other, "", assistantwire.ToneProposal{Base: 2, Cards: []assistantwire.ToneCardDraft{changed}})
-	if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 {
-		t.Fatalf("a fresh cache read the store again: %+v", res)
-	}
-	// Once the cache is a minute old, a resolution is answered from it at once and a read in the background brings
-	// revision 3 in: the speaking path never waits on the store.
-	h.advance(2 * time.Minute)
-	if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 && res.Card.Version != 3 {
-		t.Fatalf("a stale cache answered %+v", res)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for c.Resolve(t.Context(), ownerPlace).Card.Version != 3 {
-		if time.Now().After(deadline) {
-			t.Fatal("the background read never brought revision 3 in")
+	synctest.Test(t, func(t *testing.T) {
+		store := &memSets{}
+		h := newHost(store)
+		c := tonecards.New(h)
+		set := commit(t, c, "", assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{ownerDraft()}})
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil || res.Card.Version != 1 {
+			t.Fatalf("after the first commit: %+v", res)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		changed := ownerDraft()
+		changed.ID, changed.Rules = set.Cards[0].ID, "One line answers."
+		commit(t, c, "", assistantwire.ToneProposal{Base: 1, Cards: []assistantwire.ToneCardDraft{changed}})
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card == nil || res.Card.Version != 2 || !strings.Contains(res.Block, "One line answers.") {
+			t.Fatalf("right after the second commit: %+v", res)
+		}
+		// Another process saves revision 3 straight into the store.
+		other := tonecards.New(newHost(store))
+		changed.Rules = "Bullet points."
+		commit(t, other, "", assistantwire.ToneProposal{Base: 2, Cards: []assistantwire.ToneCardDraft{changed}})
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 {
+			t.Fatalf("a fresh cache read the store again: %+v", res)
+		}
+		h.advance(2 * time.Minute)
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 2 {
+			t.Fatalf("a stale cache did not answer from itself at once: %+v", res)
+		}
+		synctest.Wait() // the background read has landed
+		if res := c.Resolve(t.Context(), ownerPlace); res.Card.Version != 3 {
+			t.Fatalf("the background read never brought revision 3 in: %+v", res)
+		}
+	})
 }
 
 // blockingSets is a store whose reads wait until released, as a database in trouble would.

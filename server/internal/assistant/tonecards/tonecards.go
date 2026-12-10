@@ -101,11 +101,12 @@ func (c *Component) current(ctx context.Context) (assistantwire.ToneSet, tonecar
 		c.loading = make(chan struct{})
 		go c.load(context.WithoutCancel(ctx), store, c.loading)
 	}
-	done := c.loading
+	done, set, bindings := c.loading, c.set, c.bindings
 	c.mu.Unlock()
-	if first && done != nil {
-		<-done
+	if !first || done == nil {
+		return set, bindings // the cached set as this call found it; the read in the background serves the next ones
 	}
+	<-done
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.set, c.bindings
