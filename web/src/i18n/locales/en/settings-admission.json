@@ -16,7 +16,7 @@
   "section_machines": "Effective thresholds now",
   "section_machines_footer": "Resolved live from each computer's active window, computer static floor, global window, global static floor, and built-in defaults.",
   "machines_empty": "No computers are currently registered with this assistant.",
-  "badge_hub": "Hub",
+  "badge_hub": "Persona server",
   "badge_window": "Window: {name}",
   "badge_static": "Static floor",
   "badge_configured": "Custom overrides",

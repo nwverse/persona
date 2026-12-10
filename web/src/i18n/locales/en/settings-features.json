@@ -6,7 +6,7 @@
   "area_features": "Features",
   "features_group": "Features in this browser",
   "features_hint": "Turning a feature off hides it and stops loading it in this browser. Server background work and your data stay intact.",
-  "features_not_offered": "Your hub doesn't offer this feature.",
+  "features_not_offered": "Your Persona server doesn't offer this feature.",
   "features_activation": "Right away, in every tab of this browser.",
   "features_rollback": "Turn it back on anytime—nothing is deleted.",
   "module_voice": "Voice chat",
