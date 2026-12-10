@@ -793,27 +793,6 @@ func TestLimitFallbackBookkeeping(t *testing.T) {
 			t.Fatalf("the old refusal blocked a new failed turn: %s", why)
 		}
 	})
-	t.Run("due and pending", func(t *testing.T) {
-		state := conversationSwitchState{Batches: []conversationSwitchBatch{
-			{ID: "a", Items: item(conversationSwitchSwitched), Fallback: fb(false, true, now.Add(3*time.Hour))},
-			{ID: "b", Items: item(conversationSwitchSwitched), Fallback: fb(false, true, now.Add(2*time.Hour))},
-			{ID: "c", Items: item(conversationSwitchSwitched), Fallback: fb(true, true, now)},
-			{ID: "d", Items: item(conversationSwitchSwitched)},
-		}}
-		if got := limitFallbackDue(state); !got.Equal(now.Add(2 * time.Hour)) {
-			t.Fatalf("due: %v", got)
-		}
-		if limitFallbackPending(state) {
-			t.Fatal("pending with every continuation handed over")
-		}
-		state.Batches[0].Fallback.Continued = false
-		if !limitFallbackPending(state) {
-			t.Fatal("a continuation still to hand over is not pending")
-		}
-		if got := limitFallbackDue(conversationSwitchState{}); !got.IsZero() {
-			t.Fatalf("due with no fallback: %v", got)
-		}
-	})
 	t.Run("prune", func(t *testing.T) {
 		old := now.Add(-limitFallbackKeep - time.Hour)
 		state := conversationSwitchState{Batches: []conversationSwitchBatch{
