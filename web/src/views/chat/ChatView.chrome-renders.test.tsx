@@ -641,17 +641,18 @@ it.each(["already in the transcript", "only on the newest page", "pushed during 
     const saved = () => host.querySelector(`[data-answer="true"][data-items="${reply.id}"]`);
     const reads = () => fetcher.mock.calls.filter(([url]) => String(url).includes("/items?")).length;
     const before = reads();
+    const streamed = delivery === "already in the transcript" ? "The draft is ready." : "Let me";
     await act(async () => {
-      live.listeners.forEach((l) => l.delta?.("Let me"));
+      live.listeners.forEach((l) => l.delta?.(streamed));
       await vi.dynamicImportSettled();
     });
-    expect(preview()?.textContent).toContain("Let me");
+    expect(preview()?.textContent).toContain(streamed);
     expect(saved()).toBeNull();
 
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     await act(async () => applyCompleteSessions([{ ...session, state: "idle", status: "idle" }]));
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-    expect(preview()?.textContent).toContain("Let me");
+    expect(preview()?.textContent).toContain(streamed);
     expect(reads()).toBe(before);
 
     if (delivery === "pushed during the grace period") {
