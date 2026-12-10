@@ -1,4 +1,4 @@
-// Settings › Weekly review (docs/assistant/weekly-review.md "Settings"): whether Persona prepares a review on its own
+// Settings › Integrations › Weekly review (docs/assistant/weekly-review.md "Settings"): whether Persona prepares a review on its own
 // each week and when, what it may read, Review my week, and the past reviews. Off by default; every change is the whole
 // settings object, saved at once (the hub answers the settings now in force).
 import { useEffect, useRef, useState } from "react";
@@ -20,13 +20,13 @@ export function ReviewSettings({ manager }: ModuleSettingsProps) {
   const active = hubServes(weeklyReviewFeature, undefined, manager);
   return (
     <div>
-      {active && <ReviewOptions />}
-      <PastReviews canStart={active} />
+      {active && <ReviewOptions key={`options:${manager ?? ""}`} manager={manager} />}
+      <PastReviews key={`past:${manager ?? ""}`} canStart={active} manager={manager} />
     </div>
   );
 }
 
-function ReviewOptions() {
+function ReviewOptions({ manager }: { manager?: string }) {
   const [value, setValue] = useState<WeeklyReviewSettings | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -40,12 +40,12 @@ function ReviewOptions() {
   useEffect(() => {
     let live = true;
     const owner = credentialOwner();
-    getReviewSettings().then(
+    getReviewSettings(manager).then(
       (v) => { if (live && credentialOwner() === owner) setValue(v); },
       (e: unknown) => { if (live && credentialOwner() === owner) setFailed(errorText(e)); },
     );
     return () => { live = false; };
-  }, [round]);
+  }, [round, manager]);
 
   const save = async (next: WeeklyReviewSettings) => {
     if (savingRef.current) return;
@@ -56,7 +56,7 @@ function ReviewOptions() {
     setValue(next); // shown at once; put back if the hub refuses it
     setBusy(true);
     try {
-      const saved = await putReviewSettings(next);
+      const saved = await putReviewSettings(next, manager);
       if (current()) setValue(saved);
     } catch (e) {
       if (current()) {
@@ -135,7 +135,7 @@ function ReviewOptions() {
 }
 
 /** Review my week, then the kept reviews, newest first; each opens its presenter. */
-function PastReviews({ canStart }: { canStart: boolean }) {
+function PastReviews({ canStart, manager }: { canStart: boolean; manager?: string }) {
   const [list, setList] = useState<WeeklyReviewSummary[] | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [round, setRound] = useState(0);
@@ -149,12 +149,12 @@ function PastReviews({ canStart }: { canStart: boolean }) {
   useEffect(() => {
     let live = true;
     const owner = credentialOwner();
-    listReviews().then(
+    listReviews(manager).then(
       (v) => { if (live && credentialOwner() === owner) setList(v.reviews ?? []); },
       (e: unknown) => { if (live && credentialOwner() === owner) setFailed(errorText(e)); },
     );
     return () => { live = false; };
-  }, [round]);
+  }, [round, manager]);
   const start = async () => {
     if (startingRef.current) return;
     const owner = credentialOwner();
@@ -162,8 +162,8 @@ function PastReviews({ canStart }: { canStart: boolean }) {
     startingRef.current = true;
     setStarting(true);
     try {
-      const r = await startReview();
-      if (current()) navigate(reviewPath(r.id));
+      const r = await startReview(manager);
+      if (current()) navigate(reviewPath(r.id, manager));
     } catch (e) {
       if (current()) toast(t("weekly-review.start_failed", { error: errorText(e) }), "error");
     } finally {
@@ -181,7 +181,7 @@ function PastReviews({ canStart }: { canStart: boolean }) {
         <p className="px-4 py-3 text-meta text-ink-3">{t("weekly-review.none_yet")}</p>
       ) : (
         list.map((r) => (
-          <Row key={r.id} label={r.title} hint={rangeText(r.from, r.to)} onClick={() => navigate(reviewPath(r.id))}>
+          <Row key={r.id} label={r.title} hint={rangeText(r.from, r.to)} onClick={() => navigate(reviewPath(r.id, manager))}>
             {r.state === "preparing" && <Pill tone="accent" size="sm">{t("weekly-review.state_preparing")}</Pill>}
             {r.state === "failed" && <Pill tone="red" size="sm">{t("weekly-review.state_failed")}</Pill>}
           </Row>

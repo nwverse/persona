@@ -44,8 +44,14 @@ const (
 	latestMax  = 200
 	exampleMax = 300
 	modelMax   = 200 // owner_utterances' triage_model
-	// maxTokens is the room for one batch's answer (asked again with twice the room once when it is cut off).
+	// maxTokens is the room for one batch's answer (asked again with twice the room and thinking off once when it is
+	// cut off).
 	maxTokens = 4096
+	// inputMax is the most bytes of input one call is sent (#28875): the lines a batch would show over it are sorted
+	// in halves. A Persona conversation's lines bring the turns around them, and on a day of long replies 20 of them
+	// with the 80 tasks came to 250 KB; a provider may cut a long message without an error (the Antigravity CLI keeps
+	// about its first 192 KB), and the model then never sees the tasks after the cut.
+	inputMax = 160 << 10
 	// The ids a batch gives its lines, lanes and tasks: "m" and the line's id, "s" and a number, "t" and a number. A
 	// task's own id is 20 characters of hex the model miscopied (#24292); a short one it writes back as given.
 	lineIDPrefix = "m"
@@ -101,9 +107,14 @@ type spending struct {
 }
 
 // sortBatch sorts lines with one call to j's model and writes what each became through g. A failed call (no answer)
-// leaves every line pending and is the error; an answer that does not hold for a line makes it not sure.
-func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (modapi.OwnerUtteranceTriageReport, error) {
-	var report modapi.OwnerUtteranceTriageReport
+// leaves every line pending and is the error, with report.Left the lines it left so; an answer that does not hold for
+// a line makes it not sure. Lines whose input would be over inputMax are sorted in halves instead (splitBatch).
+func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (report modapi.OwnerUtteranceTriageReport, err error) {
+	defer func() {
+		if err != nil && report.Left == 0 {
+			report.Left = len(lines)
+		}
+	}()
 	b, err := newBatch(ctx, g, lines)
 	if err != nil {
 		return report, err
@@ -114,6 +125,9 @@ func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtterance
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(b.in); err != nil {
 		return report, err
+	}
+	if user.Len() > inputMax && len(lines) > 1 {
+		return splitBatch(ctx, g, j, lines)
 	}
 	answer, model, err := ask(ctx, j, system, strings.TrimSuffix(user.String(), "\n"), answerSchema(b.in))
 	if err != nil {
@@ -132,6 +146,28 @@ func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtterance
 		}
 	}
 	b.write(ctx, g, j, sorted, textfmt.Cut(cmp.Or(model, j.model.Config().Model, "unknown"), modelMax), &report)
+	return report, nil
+}
+
+// splitBatch sorts lines whose input is over inputMax in two halves, the earlier lines first, each by sortBatch (so
+// each half is split again while it is over): every line keeps its whole context and every task stays in view. A half
+// whose call fails ends it, the lines of that half and of the half after it left pending (report.Left).
+func splitBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (modapi.OwnerUtteranceTriageReport, error) {
+	var report modapi.OwnerUtteranceTriageReport
+	ordered := slices.Clone(lines)
+	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
+	half := len(ordered) / 2
+	for i, part := range [][]db.OwnerUtteranceRow{ordered[:half], ordered[half:]} {
+		got, err := sortBatch(ctx, g, j, part)
+		add(&report, got)
+		if err != nil {
+			report.Left = got.Left
+			if i == 0 {
+				report.Left += len(ordered) - half
+			}
+			return report, err
+		}
+	}
 	return report, nil
 }
 
@@ -375,6 +411,12 @@ func count(r *modapi.OwnerUtteranceTriageReport, rec sortingadapt.Record) {
 // ask asks j's model once (twice when the answer is cut off), its answer held to schema where the model's protocol
 // enforces one (ai.Request.Schema), and is the JSON object it answered ("" for none) and the model's name. Only a
 // failed call is an error: an answer that holds no object is an answer that does not hold.
+//
+// The first ask keeps the connection's effort, as a long-reasoning use does (docs/lessons/assistant.md, #17207). The
+// one ask after an answer cut off has twice the room and thinking off (ai.Request.DisableThinking): a thinking model
+// behind a gateway spent all of 4096 and then 8192 tokens on thinking and wrote no answer in 42 calls out of 42, and
+// with thinking off answered a batch of 20 lines in seconds (#28731). More room alone does not stop a model that
+// thinks until the room runs out.
 func ask(ctx context.Context, j judge, system, user string, schema *ai.Schema) (string, string, error) {
 	req := ai.Request{System: system, Messages: []ai.Message{{Role: ai.RoleUser, Content: user}}, MaxTokens: maxTokens,
 		Schema: schema}
@@ -407,6 +449,7 @@ func ask(ctx context.Context, j judge, system, user string, schema *ai.Schema) (
 			return "", r.Model, nil
 		}
 		req.MaxTokens *= 2
+		req.DisableThinking = true
 		attempt++
 	}
 }

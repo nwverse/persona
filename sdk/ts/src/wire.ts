@@ -5601,6 +5601,11 @@ export interface ConnectorTool {
    */
   defer_loading?: boolean;
   /**
+   * Marks an explicit user choice that passed visibility and sensitivity checks, keeping the tool loaded rather than
+   * folding it behind tool search. Set by Persona itself on the tool list; a connector does not need to send it.
+   */
+  pinned_loading?: boolean;
+  /**
    * Set by Persona itself on the tool list of an assistant conversation with the work guide on: the tool is found on
    * demand through the guide (#11078). A connector does not need to send it; the manager sets it on every list
    * whatever a connector sent.
@@ -9094,10 +9099,30 @@ export interface AssistantMessage {
   text: string;
   /** The text was cut for pages (a very long message). */
   truncated?: boolean;
+  /**
+   * How a user message came when the owner did not write it as it stands: voice, a voice call passed it on and text
+   * is the voice assistant's wording.
+   */
+  via?: AssistantMessageVia;
+  /**
+   * With via voice: the owner's own lines the call heard just before, as its transcription has them (a call's later
+   * messages repeat its earlier lines).
+   */
+  spoken?: string[];
+  /** The kinds of text in a user message that look pasted rather than written. Absent: nothing looked pasted. */
+  pasted?: AssistantPastedKind[];
+  /** With pasted: the message without the pasted parts; absent when nothing else is left. */
+  own_text?: string;
 }
 
 export type AssistantRole = "user" | "assistant" | (string & {});
 export const ASSISTANT_ROLES = ["user", "assistant"] as const;
+
+export type AssistantMessageVia = "voice" | (string & {});
+export const ASSISTANT_MESSAGE_VIAS = ["voice"] as const;
+
+export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | (string & {});
+export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward"] as const;
 
 /**
  * assistant.memory (assistant.memory.read): the assistant's memory entries of its own space (never the health
@@ -11096,9 +11121,9 @@ export interface MemoryPlaceRef {
  * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
  * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
  * applicable to it; reincluded names places where a later correction restores applicability; the deepest
- * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in H2 assembly
- * switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail
- * open. Off or absent, the block never filters.
+ * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in
+ * applicability assembly switch on, the hub matches the receiving conversation's place on the same wide-to-narrow
+ * line; unknown facts fail open. Off or absent, the block never filters.
  */
 export interface MemoryWhere {
   mode: MemoryApplicabilityMode;
@@ -11120,9 +11145,9 @@ export interface MemoryWhere {
 /**
  * The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry
  * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
- * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in H2
- * assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited
- * list; unknown roles fail open. Off or absent, the block never filters.
+ * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in
+ * applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and
+ * applies a limited list; unknown roles fail open. Off or absent, the block never filters.
  */
 export interface MemoryWho {
   mode: MemoryApplicabilityMode;
@@ -11149,9 +11174,9 @@ export interface MemoryWhenEnd {
  * The when dimension of applicability: the entry's own validity window, independent of its category. mode is the
  * three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
  * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
- * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in H2 assembly
- * switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose referenced
- * to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+ * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
+ * assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
+ * referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
  */
 export interface MemoryWhen {
   mode: MemoryApplicabilityMode;

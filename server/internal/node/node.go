@@ -403,7 +403,9 @@ type Node struct {
 	usageRetried map[string]time.Time
 
 	// agyIdle*: Antigravity idle auto-compaction policy, per-session idle tracking, and hub-reported pending
-	// interaction session IDs (agy_idle_compact.go).
+	// interaction session IDs (agy_idle_compact.go). agyIdlePolicyMu serializes policy disk load/persist and is
+	// always acquired before agyIdleMu.
+	agyIdlePolicyMu     sync.Mutex
 	agyIdleMu           sync.Mutex
 	agyIdleClock        func() time.Time // nil uses time.Now (tests override per-node)
 	agyIdlePolicy       *assistantwire.AgyIdleCompaction
@@ -3816,6 +3818,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.cliCapabilities(in), nil
+	case assistantwire.DeviceSkillInspect:
+		var in assistantwire.SkillInspectRequest
+		if err := json.Unmarshal(params, &in); err != nil {
+			return nil, err
+		}
+		return n.inspectSkill(ctx, in), nil
 	case "skills.list": // the skills the assistant gets on this machine (docs/operations/hub-update.md "Skills move out of the binary")
 		var catalog struct {
 			skillCatalogRequest
