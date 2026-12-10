@@ -230,6 +230,23 @@ func TestMeetingFoldReaders(t *testing.T) {
 	}
 }
 
+// RecordingsAt takes an id as the source gave it as well as stored: an id with characters the store replaces names the
+// same recordings, as the meeting the recording carries and as one folded into its row.
+func TestRecordingsAtTakesTheIDAsGiven(t *testing.T) {
+	e := foldEngine(t)
+	start := time.Date(2026, 11, 20, 10, 0, 0, 0, goldenZone)
+	putMeetings(t, e,
+		&Item{Source: "lark", ID: "join:1", Title: "Design review", At: start},
+		&Item{Source: "lark", ID: "join:2", Title: "Design review", At: start.Add(4 * time.Minute)})
+	const rec = "55555555-5555-4555-8555-555555555555"
+	carryMeeting(t, e, rec, start.Add(time.Minute), start.Add(45*time.Minute), recordingwire.CalendarMeetings, "join:1")
+	for _, id := range []string{"join:1", "join_1", "join:2", "join_2"} {
+		if rs := e.RecordingsAt(KindMeeting, id); len(rs) != 1 || rs[0].ID != rec {
+			t.Errorf("recordings at %q: %v", id, rs)
+		}
+	}
+}
+
 // seriesRec is the id of longSeries' i-th recording.
 func seriesRec(i int) recordingwire.ID {
 	return recordingwire.ID(fmt.Sprintf("%08d-0000-4000-8000-%012d", i, i))

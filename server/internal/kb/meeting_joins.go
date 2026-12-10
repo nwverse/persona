@@ -122,13 +122,15 @@ func (e *Engine) foldedMeetingFiles() func(rel string) bool {
 	}
 }
 
-// RecordingsAt are the recordings matched to calendar item kind/id (meetings or events, id as stored): as their
-// calendar item, their imported meeting (#8872), or, for a meeting its app listed once per join, as the recording whose
-// row stands for that entry too (#28748). kb_get names them under the item, as what holds its minutes.
+// RecordingsAt are the recordings matched to calendar item kind/id (meetings or events; id as stored, or as the source
+// gave it, made safe the way it is stored): as their calendar item, their imported meeting (#8872), or, for a meeting
+// its app listed once per join, as the recording whose row stands for that entry too (#28748). kb_get names them under
+// the item, as what holds its minutes.
 func (e *Engine) RecordingsAt(kind, id string) []*Recording {
+	id = SafeID(id)
 	var folded []recordingwire.ID
 	if kind == KindMeeting {
-		folded = e.meetingFold(e.Store.Items(KindMeeting))[SafeID(id)]
+		folded = e.meetingFold(e.Store.Items(KindMeeting))[id]
 	}
 	names := func(ref *recordingwire.MeetingRef) bool {
 		return ref != nil && ref.Kind == recordingwire.MeetingRefKind(kind) && SafeID(string(ref.ID)) == id
