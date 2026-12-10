@@ -11,6 +11,7 @@ import {
   type UIPlacementFormFactor,
 } from "../../lib/ui-placements-projection";
 import {
+  UIPLACEMENT_VISIBILITIES,
   uIPlacementID,
   uIPlacementRegionID,
   uIPlacementScope,
@@ -305,29 +306,51 @@ export function buildResetRegionOps(
   scope: UIPlacementScope,
   recognizedEntryIds: ReadonlySet<string>,
 ): UIPlacementEdit[] {
+  const layers = new Set(scopeLayers(scope));
+  const recBuckets = snapshot.recommendation.baseline.filter(
+    (bucket) => bucket.region_id === regionId && layers.has(bucket.scope),
+  );
+  if (!recBuckets.length) return [];
+
+  const activeEntryIds = new Set<string>();
+  for (const bucket of recBuckets) {
+    for (const entry of bucket.entries ?? []) {
+      if (entry.binding !== undefined) activeEntryIds.add(entry.id);
+    }
+  }
+  const allowedVariants = new Set(offeredVariantsAt(snapshot, regionId, scope));
+
   const ops: UIPlacementEdit[] = [];
   const overrides = overrideBucketsAt(snapshot, regionId, scope);
   const clearedVis = new Set<string>();
-  let clearedOrder = false;
+  const clearedOrder = new Set<string>();
   let clearedLimit = false;
   let clearedVariant = false;
 
   for (const bucket of overrides) {
     for (const entry of bucket.entries ?? []) {
-      if (entry.visibility !== undefined && recognizedEntryIds.has(entry.id) && !clearedVis.has(entry.id)) {
+      if (
+        entry.visibility !== undefined &&
+        UIPLACEMENT_VISIBILITIES.includes(entry.visibility) &&
+        recognizedEntryIds.has(entry.id) &&
+        activeEntryIds.has(entry.id) &&
+        !clearedVis.has(entry.id)
+      ) {
         clearedVis.add(entry.id);
         ops.push({ op: "clear_override", target: { region_id: regionId, id: entry.id }, leaf: "visibility" });
       }
     }
-    if (bucket.order?.length && !clearedOrder) {
-      clearedOrder = true;
-      ops.push({ op: "clear_override", target: { region_id: regionId }, leaf: "order" });
+    for (const entryId of bucket.order ?? []) {
+      if (recognizedEntryIds.has(entryId) && activeEntryIds.has(entryId) && !clearedOrder.has(entryId)) {
+        clearedOrder.add(entryId);
+        ops.push({ op: "clear_override", target: { region_id: regionId, id: entryId }, leaf: "order" });
+      }
     }
     if (bucket.limit !== undefined && !clearedLimit) {
       clearedLimit = true;
       ops.push({ op: "clear_override", target: { region_id: regionId }, leaf: "limit" });
     }
-    if (bucket.variant !== undefined && !clearedVariant) {
+    if (bucket.variant !== undefined && allowedVariants.has(bucket.variant) && !clearedVariant) {
       clearedVariant = true;
       ops.push({ op: "clear_override", target: { region_id: regionId }, leaf: "variant" });
     }

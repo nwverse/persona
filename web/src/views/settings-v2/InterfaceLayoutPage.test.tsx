@@ -38,6 +38,7 @@ import {
   publicPlacementsSnapshot,
   type PublicPlacements,
 } from "../../lib/ui-placements-client";
+import { scopePlacementEdit } from "../../lib/ui-placements-edits";
 import {
   WEB_UI_PLACEMENT_REGISTRY,
   type WebUIPlacementRegion,
@@ -49,8 +50,10 @@ import {
   uIPlacementRevision,
   uIPlacementScope,
   uIPlacementVariantID,
+  type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
+  type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
 import { CONVERSATION_TASKS } from "../chat/conversation-header-placements";
 import {
@@ -62,6 +65,7 @@ import {
   buildCopyScopeBatch,
   buildReorderOps,
   buildResetRegionOps,
+  buildSetVariantOp,
   resolveEffectiveScope,
   resolveWorkbenchRegion,
 } from "./interface-layout-model";
@@ -295,6 +299,47 @@ async function seedLivePlacements(
   return { fetcher, patches, socket, setCurrent: (next: PublicPlacements) => { current = next; } };
 }
 
+/** Validate a wire op against schema/wire/ui-placements.schema.json and server/internal/assistant/uiplacements/edit.go. */
+function assertValidWireOp(op: UIPlacementOp) {
+  if (op.op === "adopt_recommendation") {
+    expect(op.confirmed.length).toBeGreaterThan(0);
+    for (const c of op.confirmed) {
+      expect(c.target.scope.length).toBeGreaterThan(0);
+      expect(c.target.region_id.length).toBeGreaterThan(0);
+      if (c.leaf === "binding" || c.leaf === "visibility" || c.leaf === "order") {
+        expect(c.target.id).toBeTruthy();
+      } else {
+        expect(c.target.id).toBeUndefined();
+      }
+    }
+    return;
+  }
+  expect(op.target.scope.length).toBeGreaterThan(0);
+  expect(op.target.region_id.length).toBeGreaterThan(0);
+  switch (op.op) {
+    case "set_visibility":
+      expect(op.target.id).toBeTruthy();
+      break;
+    case "move_before":
+      expect(op.target.id).toBeTruthy();
+      expect(op.before_id).toBeTruthy();
+      expect(op.before_id).not.toBe(op.target.id);
+      break;
+    case "set_limit":
+    case "set_variant":
+      expect(op.target.id).toBeUndefined();
+      break;
+    case "clear_override":
+      expect(op.leaf).not.toBe("binding");
+      if (op.leaf === "visibility" || op.leaf === "order") {
+        expect(op.target.id).toBeTruthy();
+      } else {
+        expect(op.target.id).toBeUndefined();
+      }
+      break;
+  }
+}
+
 describe("InterfaceLayout composition-root reconciliation & pure model", () => {
   it("keeps every workbench region, editable entry ID, and named management route reconciled with WEB_UI_PLACEMENT_REGISTRY", () => {
     const allRegistryRegions = Object.values(WEB_UI_PLACEMENT_REGISTRY).flat();
@@ -352,15 +397,25 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     const snapshot = makeSnapshot({
       withSecondEntry: true,
       withAdoptableShare: true,
+      withVariants: true,
       headerRegularOverrides: [
         {
           region_id: regionId,
           scope: uIPlacementScope("web:regular"),
           entries: [
             { id: TASKS_ID, visibility: "hidden" },
+            { id: b, visibility: "glance" as UIPlacementVisibility },
             { id: uIPlacementID("module/unknown/extra"), visibility: "pinned" },
           ],
+          order: [
+            b,
+            TASKS_ID,
+            b,
+            uIPlacementID("module/unknown/extra"),
+            uIPlacementID("core/conversation.retired"),
+          ],
           limit: 3,
+          variant: uIPlacementVariantID("compact"),
         },
       ],
     });
@@ -368,11 +423,42 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       regionId,
       snapshot,
       uIPlacementScope("web:regular"),
-      new Set([CONVERSATION_TASKS]),
+      new Set([CONVERSATION_TASKS, "core/conversation.files", "core/conversation.retired"]),
     );
     expect(resetOps).toEqual([
       { op: "clear_override", target: { region_id: regionId, id: CONVERSATION_TASKS }, leaf: "visibility" },
+      { op: "clear_override", target: { region_id: regionId, id: b }, leaf: "order" },
+      { op: "clear_override", target: { region_id: regionId, id: TASKS_ID }, leaf: "order" },
       { op: "clear_override", target: { region_id: regionId }, leaf: "limit" },
+      { op: "clear_override", target: { region_id: regionId }, leaf: "variant" },
+    ]);
+    for (const op of resetOps) {
+      assertValidWireOp(scopePlacementEdit(op, uIPlacementScope("web:regular")));
+    }
+
+    // An unknown/unregistered variant override is skipped rather than failing clearLeaf on the server.
+    const unknownVariantSnap = makeSnapshot({
+      withSecondEntry: true,
+      withVariants: true,
+      headerRegularOverrides: [
+        {
+          region_id: regionId,
+          scope: uIPlacementScope("web:regular"),
+          order: [b, TASKS_ID],
+          variant: uIPlacementVariantID("future-variant"),
+        },
+      ],
+    });
+    expect(
+      buildResetRegionOps(
+        regionId,
+        unknownVariantSnap,
+        uIPlacementScope("web:regular"),
+        new Set([CONVERSATION_TASKS, "core/conversation.files"]),
+      ),
+    ).toEqual([
+      { op: "clear_override", target: { region_id: regionId, id: b }, leaf: "order" },
+      { op: "clear_override", target: { region_id: regionId, id: TASKS_ID }, leaf: "order" },
     ]);
 
     const adoptOps = buildAdoptEntryOps(snapshot, regionId, c, "pinned");
@@ -385,6 +471,9 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       },
       { op: "set_visibility", target: { region_id: regionId, id: c }, visibility: "pinned" },
     ]);
+    for (const op of [...ops, ...adoptOps, buildSetVariantOp(regionId, "compact")]) {
+      assertValidWireOp(scopePlacementEdit(op, uIPlacementScope("web:regular")));
+    }
 
     const headerDef = WORKBENCH_REGIONS.find((r) => r.id === "core/conversation.header")!;
     const resolved = resolveWorkbenchRegion(headerDef, snapshot, uIPlacementScope("web:regular"), "regular");
@@ -396,6 +485,9 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     expect(copyBatch.scope).toBe("web:compact");
     expect(copyBatch.operations.length).toBeGreaterThan(0);
+    for (const op of copyBatch.operations) {
+      assertValidWireOp(scopePlacementEdit(op, copyBatch.scope));
+    }
   });
 });
 
@@ -800,5 +892,68 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
     expect(location.search).toBe("?tab=interface-layout");
+  });
+
+  it("emits valid per-entry order clear_override ops when resetting a reordered region from the UI", async () => {
+    const regionId = uIPlacementRegionID("core/conversation.header");
+    const filesId = uIPlacementID("core/conversation.files");
+    const { patches } = await seedLivePlacements(
+      makeSnapshot({
+        withSecondEntry: true,
+        withVariants: true,
+        headerRegularOverrides: [
+          {
+            region_id: regionId,
+            scope: uIPlacementScope("web:regular"),
+            entries: [{ id: TASKS_ID, visibility: "more" }],
+            order: [filesId, TASKS_ID],
+            limit: 2,
+            variant: uIPlacementVariantID("compact"),
+          },
+        ],
+      }),
+    );
+
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush();
+
+    const resetBtn = host.querySelector<HTMLButtonElement>('[data-feed-reset="core/conversation.header"]')!;
+    expect(resetBtn.disabled).toBe(false);
+    await act(async () => resetBtn.click());
+    await flush();
+
+    expect(patches).toHaveLength(1);
+    expect(patches[0].operations).toEqual([
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: CONVERSATION_TASKS },
+        leaf: "visibility",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: "core/conversation.files" },
+        leaf: "order",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: CONVERSATION_TASKS },
+        leaf: "order",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular" },
+        leaf: "limit",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular" },
+        leaf: "variant",
+      },
+    ]);
+    for (const op of patches[0].operations) {
+      assertValidWireOp(op);
+    }
   });
 });
