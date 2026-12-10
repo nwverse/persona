@@ -191,16 +191,33 @@ type InboxSent struct {
 	MessageRef string `json:"message_ref,omitempty"`
 }
 
-// InboxDraftSent rides on a reply (InboxReply's and InboxReplyMail's "draft") that sends a model's suggestion the
-// owner confirmed with the default sender (#28305): the extension manager then keeps the send in the sent-as-user
-// ledger, as the audited sends are. Absent for every other reply; an older extension manager ignores it and keeps no
-// row, as before. Authored is model or model_edited, ToneCard the tone card the draft used, MachineID and SessionID the
-// conversation that wrote it.
+// InboxDraftSent rides on a reply (InboxReply's and InboxReplyMail's "draft") that sends, with the default sender, a
+// model's draft (#28305): a suggestion the owner confirmed, a task's message card, or a draft POST /draft handed the
+// composer. The extension manager then keeps the send in the sent-as-user ledger, as the audited sends are. Absent for
+// every other reply; an older extension manager ignores it and keeps no row, as before. Authored is model or
+// model_edited, Surface where the draft was sent from (empty: a suggestion, as before the field), ToneCard the tone card
+// the draft used, MachineID and SessionID the conversation that wrote it.
 type InboxDraftSent struct {
 	Authored  proto.SentAuthored `json:"authored"`
+	Surface   InboxDraftSurface  `json:"surface,omitempty"`
 	ToneCard  proto.ToneCardID   `json:"tone_card,omitempty"`
 	MachineID wireids.MachineID  `json:"machine_id,omitempty"`
 	SessionID wireids.SessionID  `json:"session_id,omitempty"`
+}
+
+// InboxDraftSurface is where a model's draft that a reply sends with the default sender came from: the ledger row's
+// let_through surface. A value from a newer manager that this build does not know stays as it came: Known is false.
+type InboxDraftSurface string
+
+const (
+	InboxDraftSuggestion InboxDraftSurface = "inbox_suggestion" // the item's reply suggestion, confirmed
+	InboxDraftTaskCard   InboxDraftSurface = "task_draft"       // a task's message card, sent from its conversation
+	InboxDraftOnDemand   InboxDraftSurface = "inbox_draft"      // a draft POST /draft handed the composer, sent with "Send"
+)
+
+// Known says whether this build knows the value.
+func (s InboxDraftSurface) Known() bool {
+	return s == InboxDraftSuggestion || s == InboxDraftTaskCard || s == InboxDraftOnDemand
 }
 
 // InboxChatTitleParams requests a connector's read-only display name for Target.

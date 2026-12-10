@@ -164,24 +164,44 @@ func (s *Service) messageGrant(ctx context.Context, channel, target, scenario, i
 }
 
 type outboundApproval struct {
-	ID, Kind, Surface, Scenario, Identity, Machine, Session, Thread, EditedFrom, SelectedSender, Decision, Todo, ReplyTo, Recipient string
-	ReplyInThread                                                                                                                   bool
-	OriginKind                                                                                                                      connectorwire.SentOriginKind
-	VoiceTier                                                                                                                       connectorwire.VoiceTier
-	LintReport                                                                                                                      *proto.VoiceLintReport
-	EditReason                                                                                                                      proto.VoiceLintEditReason
-	ToneCard                                                                                                                        proto.ToneCardID // the tone card the text was written with (#28305)
+	ID, Kind, Surface, Scenario, Identity, Machine, Session, Thread, EditedFrom, SelectedSender, Decision, Todo, ReplyTo, Recipient, Draft string
+	ReplyInThread                                                                                                                          bool
+	OriginKind                                                                                                                             connectorwire.SentOriginKind
+	VoiceTier                                                                                                                              connectorwire.VoiceTier
+	LintReport                                                                                                                             *proto.VoiceLintReport
+	EditReason                                                                                                                             proto.VoiceLintEditReason
+	ToneCard                                                                                                                               proto.ToneCardID // the tone card the text was written with (#28305)
 }
 type outboundApprovalKey struct{}
 
-// inboxDraftSent is what a reply sending a confirmed suggestion with the default sender tells the hub for its
-// sent-as-user row (#28305); nil for any other reply and for an automatic send, audited before it goes out.
+type sentDraftKey struct{} // the model's draft a reply with the default sender sends (sentDraft)
+// inboxDraftSent is what a reply sending a model's draft with the default sender tells the hub for its sent-as-user
+// row (#28305): a confirmed suggestion, else the card's or handed draft the request named (sentDraft); nil for any
+// other reply and for an automatic send, audited before it goes out.
 func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
 	a, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt)
 	if _, automatic := ctx.Value(outboundApprovalKey{}).(outboundApproval); automatic || a == nil || a.Proposal == nil {
+		d, _ := ctx.Value(sentDraftKey{}).(*assistantwire.InboxDraftSent) // an automatic send never comes with one
+		return d
+	}
+	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, "", a.Proposal.Owner)
+}
+
+// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305).
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *assistantwire.InboxDraftSent {
+	if card != "" {
+		var body MessageCard
+		if c, err := s.feedItem(ctx, card); err == nil && c != nil && c.Ref == id && json.Unmarshal(c.Body, &body) == nil {
+			return outboundvoice.ReplyDraft(true, body.Draft, nil, text)
+		}
 		return nil
 	}
-	return outboundvoice.InboxDraftSent(a.Proposal.Text, a.Text, "", a.Proposal.Owner)
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.items[id]; it != nil {
+		return outboundvoice.ReplyDraft(false, "", it.HandedDrafts, text)
+	}
+	return nil
 }
 
 func classifySentOrigin(s *Service, ctx context.Context, kind, scenario, machine, session string) connectorwire.SentOriginKind {
@@ -311,7 +331,7 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 		originKind = classifySentOrigin(s, ctx, a.Kind, a.Scenario, a.Machine, a.Session)
 	}
 	outboundvoice.StampSentVoiceMeta(&row, a.Identity, originKind, a.Machine, a.VoiceTier, a.LintReport, a.EditReason)
-	outboundvoice.StampSentAuthorship(&row, a.Identity, a.Kind, a.Surface, a.EditedFrom, text, a.ToneCard)
+	outboundvoice.StampSentAuthorship(&row, a.Identity, a.Kind, a.Surface, text, a.ToneCard, a.Draft, a.EditedFrom)
 	id, err := st.RecordSentAsUser(ctx, row)
 	if err != nil {
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

@@ -677,7 +677,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	if !applies && !authorization.applied {
 		// A legacy transient draft took no authorization snapshot. Unrelated triage/read updates during generation must
 		// not turn the old, policy-disabled endpoint into a stale-suggestion failure.
+		it.HandedDrafts = outboundvoice.HandDraft(it.HandedDrafts, text) // a "Send" of it is the model's in the ledger (#28305)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	if !bytes.Equal(authorization.before, itemState(it)) {
@@ -692,7 +694,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	if !applies {
+		it.HandedDrafts = outboundvoice.HandDraft(it.HandedDrafts, text)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	legacyPolicy := legacyReplyPolicyConfig(cfg.ReplyPolicy)

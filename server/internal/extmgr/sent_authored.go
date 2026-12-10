@@ -17,15 +17,22 @@ import (
 
 // Two kinds of message a model writes and the hub sends from the owner's own account outside the write gate and the
 // assistant's audited sends, kept in the ledger here (#28305; docs/extensions/connectors.md "Sent as the user"): an
-// Inbox suggestion the owner confirmed with the default sender, and a mention channel's answer.
+// Inbox reply with the default sender that sends a model's draft (a confirmed suggestion, a task's message card, a
+// draft POST /draft handed the composer), and a mention channel's answer.
 
 // sentMessageAction is a ledger row's action for a message sent to a chat outside the gate, the one the audited sends
 // use (lark-cli recalls only rows of it, with the identity in the row's target).
 const sentMessageAction = "message_send"
 
-// inboxSuggestionSurface is the let_through surface of a confirmed suggestion, as the assistant's audited sends of a
-// chosen sender write it.
-const inboxSuggestionSurface = "inbox_suggestion"
+// inboxDraftSurface is the let_through surface of an Inbox reply sending d, as the assistant's audited sends of a
+// chosen sender write it: d's own, a confirmed suggestion when it names none (an older manager) or one this build does
+// not know.
+func inboxDraftSurface(d *assistantwire.InboxDraftSent) string {
+	if d.Surface.Known() {
+		return string(d.Surface)
+	}
+	return string(assistantwire.InboxDraftSuggestion)
+}
 
 // sentRefStore says whether the ledger already has a row for a message id (db.HasSentAsUserMessage).
 type sentRefStore interface {
@@ -34,13 +41,13 @@ type sentRefStore interface {
 
 var _ sentRefStore = (*db.DB)(nil)
 
-// recordInboxDraft keeps an Inbox reply that sent a model's suggestion the owner confirmed with the default sender
-// (d, assistantwire.InboxDraftSent: nil for every other reply, which keeps no row, as before). It runs inside
+// recordInboxDraft keeps an Inbox reply that sent a model's draft with the default sender (d,
+// assistantwire.InboxDraftSent: nil for every other reply, which keeps no row, as before). It runs inside
 // sendInboxOnce's claim once the send has an outcome: a send that went out, or may have (in doubt), gets its row; one
 // the source refused (nothing went out) none, so its retry writes the only one; and a retry of a send that went out
 // never runs it (sendInboxOnce answers already), so a send has at most one row. A lark-cli reply as the bot is not the
-// owner's account and keeps none. The row is let through as a direct send of the suggestion (user_direct,
-// inbox_suggestion), as the assistant's audited sends of a chosen sender are. A row that cannot be written is logged
+// owner's account and keeps none. The row is let through as a direct send from the draft's surface (user_direct,
+// inboxDraftSurface), as the assistant's audited sends of a chosen sender are. A row that cannot be written is logged
 // and the reply stands.
 func (h *Manager) recordInboxDraft(ctx context.Context, d *assistantwire.InboxDraftSent, source, identity, thread string,
 	target map[string]string, text, messageRef string, sendErr error) {
@@ -84,7 +91,7 @@ func (h *Manager) recordInboxDraft(ctx context.Context, d *assistantwire.InboxDr
 	text = cutRunes(cleanText(text), connector.SentTextMost)
 	row := db.SentAsUser{At: time.Now(), Connector: source, Action: sentMessageAction, Target: mustJSON(where), Text: text,
 		Summary: cutRunes(oneLine(text), sentSummaryMost), Origin: mustJSON(origin),
-		LetThrough: mustJSON(map[string]string{"kind": "user_direct", "surface": inboxSuggestionSurface, "outcome": outcome}),
+		LetThrough: mustJSON(map[string]string{"kind": "user_direct", "surface": inboxDraftSurface(d), "outcome": outcome}),
 		MessageRef: proto.CleanMessageRef(messageRef), OriginKind: connectorwire.SentOriginInboxAgent, Authored: authored}
 	if d.ToneCard.Valid() {
 		row.ToneCard = d.ToneCard

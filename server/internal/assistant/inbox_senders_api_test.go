@@ -481,7 +481,7 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items["lark:r1"] = &InboxItem{
-		ID: "lark:r1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		ID: "lark:r1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now, HandedDrafts: []string{"Can we move the call to Friday?"},
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 	}
 	h.Service.inbox.items["mail:r1"] = &InboxItem{

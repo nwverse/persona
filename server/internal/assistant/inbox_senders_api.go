@@ -647,7 +647,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		m := *live.Moment
 		liveCopy.Moment = &m
 	}
-	var machine, session, draft string // draft: the suggestion's text, against which the sent text tells an edit (#28305)
+	var machine, session, draft, handed string // draft: the suggestion's text, against which the sent text tells an edit; handed: a draft POST /draft handed the composer (#28305)
 	var lintReport *proto.VoiceLintReport
 	if live.Agent != nil {
 		machine, session = live.Agent.MachineID, live.Agent.SessionID
@@ -656,6 +656,8 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		if g := currentSuggestion(live); g != nil {
 			lintReport, draft = outboundvoice.TelemetryLintReport(g.TelemetryLintReport, g.LintReport), g.Text
 		}
+	} else if sel.surface == inboxSurfaceReply {
+		handed, _ = outboundvoice.HandedDraft(live.HandedDrafts, r.text)
 	}
 	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)
 	b.mu.Unlock()
@@ -734,6 +736,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		SelectedSender: string(chosen.Key),
 		LintReport:     lintReport,
 		EditedFrom:     outboundvoice.EditedDraft(draft, r.text),
+		Draft:          outboundvoice.HandedDraftSent(handed, r.text, auditText),
 	}
 
 	sendReplyTo := spec.replyTo

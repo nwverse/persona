@@ -181,10 +181,13 @@ type InboxItem struct {
 	ReplyContextTruncated bool     `json:"reply_context_truncated,omitempty"`
 	// ReplyInstruction preserves an outstanding owner rewrite instruction even when merge resequences and trims the
 	// display chain. RejectedReplyDraft is the legacy last-rejected value; RejectedReplyDrafts retains every exact
-	// rejected on-demand text so rejecting a replacement cannot make an older card sendable. None is listed.
+	// rejected on-demand text so rejecting a replacement cannot make an older card sendable. HandedDrafts are the last
+	// drafts POST /draft handed the composer outside reply-policy scope (outboundvoice.HandDraft): a "Send" of one, as
+	// it was or edited, is kept in the sent-as-user ledger as the model's (#28305). None is listed.
 	ReplyInstruction     *InboxChainEntry `json:"reply_instruction,omitempty"`
 	RejectedReplyDraft   string           `json:"rejected_reply_draft,omitempty"`
 	RejectedReplyDrafts  []string         `json:"rejected_reply_drafts,omitempty"`
+	HandedDrafts         []string         `json:"handed_drafts,omitempty"`
 	replyClassifySerial  uint64
 	receivedInCollection bool
 	// RuleOf is Last when a rule tier stands while later passes retry the model (inbox_triage.go, #8298).
@@ -322,7 +325,7 @@ func (it *InboxItem) listed() InboxItem {
 	c.ReplyApproval = nil
 	c.ReplyPolicy = nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
-	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts = nil, "", nil
+	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts, c.HandedDrafts = nil, "", nil, nil
 	c.Status = it.status()
 	c.Now, c.TitleBy = it.nowKey(), ""
 	if it.DoneBy == "replied" && it.DoneAt != nil && it.hasChainEventAt(ChainSelfReplied, *it.DoneAt) {

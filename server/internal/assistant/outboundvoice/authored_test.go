@@ -20,7 +20,7 @@ func TestAuthoredBy(t *testing.T) {
 		want                             proto.SentAuthored
 	}{
 		{"the composer", "user_direct", SurfaceComposer, "", "typed", owner},
-		{"the Inbox reply box", "user_direct", SurfaceInboxReply, "a draft it ignores", "typed", owner},
+		{"the Inbox reply box", "user_direct", SurfaceInboxReply, "", "typed", owner},
 		{"a suggestion confirmed as it was", "user_direct", "inbox_suggestion", "See you at 3.", "See you at 3.\r\n", model},
 		{"a suggestion the owner changed", "user_direct", "inbox_suggestion", "See you at 3.", "See you at 4.", edited},
 		{"a message card", "user_direct", "task_draft", "", "From the card.", model},
@@ -65,30 +65,80 @@ func TestLedgerAuthored(t *testing.T) {
 }
 
 func TestStampSentAuthorshipAndInboxDraft(t *testing.T) {
+	if HandedDraftSent("", "typed", "typed") != "" || HandedDraftSent("Draft.", "Draft.", "Draft, audited.") != "Draft, audited." ||
+		HandedDraftSent("Draft.", "Draft, edited.", "x") != "Draft." {
+		t.Fatal("HandedDraftSent")
+	}
 	var r connectorwire.SentAsUser
-	StampSentAuthorship(&r, "user", "card", "", "draft", "final", "warm-brief")
+	StampSentAuthorship(&r, "user", "card", "", "final", "warm-brief", "", "draft")
 	if r.Authored != proto.SentAuthoredModelEdited || r.ToneCard != "warm-brief" {
 		t.Fatalf("the owner's account: %+v", r)
 	}
 	bot := connectorwire.SentAsUser{Connector: "larkcli", Target: json.RawMessage(`{"identity":"bot"}`)}
-	StampSentAuthorship(&bot, "bot", "standing_authorization", "", "", "auto", "warm-brief")
+	StampSentAuthorship(&bot, "bot", "standing_authorization", "", "auto", "warm-brief")
 	if bot.Authored != proto.SentAuthoredModel || bot.ToneCard != "" {
 		t.Fatalf("a bot's send keeps who wrote it but no tone card: %+v", bot)
 	}
-	StampSentAuthorship(&r, "user", "card", "", "", "final", " not kept")
+	StampSentAuthorship(&r, "user", "card", "", "final", " not kept")
 	if r.Authored != proto.SentAuthoredModel || r.ToneCard != "" {
 		t.Fatalf("an id the ledger cannot keep is dropped: %+v", r)
 	}
-	StampSentAuthorship(nil, "user", "card", "", "", "", "")
+	StampSentAuthorship(nil, "user", "card", "", "", "")
 
-	d := InboxDraftSent("See you at 3.", "See you at 4.", "warm-brief", &assistantwire.SessionRef{MachineID: "mac-1", SessionID: "s-1"})
+	d := InboxDraftSent(assistantwire.InboxDraftSuggestion, "See you at 3.", "See you at 4.", "warm-brief", &assistantwire.SessionRef{MachineID: "mac-1", SessionID: "s-1"})
 	if d.Authored != proto.SentAuthoredModelEdited || d.ToneCard != "warm-brief" || d.MachineID != "mac-1" || d.SessionID != "s-1" {
 		t.Fatalf("an edited draft: %+v", d)
 	}
-	if d := InboxDraftSent("Same.", "Same.", "", nil); d.Authored != proto.SentAuthoredModel || d.ToneCard != "" || d.MachineID != "" {
+	if d := InboxDraftSent(assistantwire.InboxDraftTaskCard, "Same.", "Same.", "", nil); d.Authored != proto.SentAuthoredModel || d.Surface != assistantwire.InboxDraftTaskCard || d.ToneCard != "" || d.MachineID != "" {
 		t.Fatalf("a draft sent as it was: %+v", d)
 	}
 	if EditedDraft("Draft.", "Draft.\n") != "" || EditedDraft("Draft.", "Changed.") != "Draft." || EditedDraft("", "Typed.") != "" {
 		t.Fatal("EditedDraft")
+	}
+}
+
+// A draft POST /draft handed the composer is the model's when the owner sends it as it was or edited and kept at least
+// half of it, and the owner's when they wrote their own instead; the item keeps the last few, once each (#28305).
+func TestHandedDrafts(t *testing.T) {
+	drafts := HandDraft(nil, "  Thanks, I will send the report by Friday.  ")
+	drafts = HandDraft(drafts, "Sounds good, see you on Monday.")
+	drafts = HandDraft(drafts, "Thanks, I will send the report by Friday.") // again: now the latest, kept once
+	drafts = HandDraft(HandDraft(drafts, "One."), "Two.")
+	if len(drafts) != HandedDraftsMost || drafts[0] != "Thanks, I will send the report by Friday." || drafts[2] != "Two." || len(HandDraft(drafts, " ")) != HandedDraftsMost {
+		t.Fatalf("kept %q", drafts)
+	}
+	for _, c := range []struct {
+		sent, want string
+		ok         bool
+	}{
+		{"Thanks, I will send the report by Friday.\n", "Thanks, I will send the report by Friday.", true},
+		{"Thanks! I'll send the report by Friday morning.", "Thanks, I will send the report by Friday.", true},
+		{"Can we talk about this tomorrow instead?", "", false},
+		{"Two.", "Two.", true},
+		{"", "", false},
+	} {
+		if got, ok := HandedDraft(drafts, c.sent); got != c.want || ok != c.ok {
+			t.Errorf("%q: got %q %v, want %q %v", c.sent, got, ok, c.want, c.ok)
+		}
+	}
+	if _, ok := HandedDraft(nil, "anything"); ok {
+		t.Error("a draft found with none handed")
+	}
+	// On a surface the owner types on, a handed draft makes the send the model's; without one it is the owner's.
+	if AuthoredBy("user_direct", SurfaceInboxReply, "", "Typed.") != proto.SentAuthoredOwner ||
+		AuthoredBy("user_direct", SurfaceInboxReply, "Draft.", "Draft.") != proto.SentAuthoredModel ||
+		AuthoredBy("user_direct", SurfaceInboxReply, "Draft.", "Draft, edited.") != proto.SentAuthoredModelEdited {
+		t.Fatal("AuthoredBy with a handed draft")
+	}
+	if d := ReplyDraft(true, "From the card.", nil, "From the card, edited."); d == nil || d.Surface != assistantwire.InboxDraftTaskCard || d.Authored != proto.SentAuthoredModelEdited ||
+		ReplyDraft(true, " ", drafts, "Two.") != nil || ReplyDraft(false, "", drafts, "Something else entirely.") != nil {
+		t.Fatal("ReplyDraft: a card's")
+	}
+	if d := ReplyDraft(false, "", drafts, "Two."); d == nil || d.Surface != assistantwire.InboxDraftOnDemand || d.Authored != proto.SentAuthoredModel {
+		t.Fatalf("ReplyDraft: a handed one: %+v", d)
+	}
+	var r connectorwire.SentAsUser
+	if StampSentAuthorship(&r, "user", "user_direct", SurfaceInboxReply, "Draft.", "", "", "Draft."); r.Authored != proto.SentAuthoredModel {
+		t.Fatalf("the first draft given counts: %+v", r)
 	}
 }

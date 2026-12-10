@@ -64,7 +64,7 @@ func (c *refInboxConnector) ReplyRef(_ context.Context, r connector.InboxReply) 
 	return "om_reply_" + string(rune('0'+len(c.replies))), nil
 }
 
-// A reply that sends a confirmed Inbox suggestion with the default sender (#28305) is kept in the ledger once: who
+// A reply that sends a model's draft with the default sender (#28305) is kept in the ledger once: who
 // wrote it, the tone card, the conversation that wrote it and where it went. A retry of a reply that went out, a
 // reply the source refused, a reply as lark-cli's bot and a reply without the draft (the owner's own) keep no row.
 func TestInboxDraftReplyIsKeptInTheLedger(t *testing.T) {
@@ -149,6 +149,17 @@ func TestInboxDraftReplyIsKeptInTheLedger(t *testing.T) {
 	}
 	if target := objectOf(t, rows[3].Target); target["account_id"] != "acc1" || target["mailbox"] != "INBOX" || target["uid"] != "9" {
 		t.Errorf("mail target %s", rows[3].Target)
+	}
+	// A task's message card and a draft POST /draft handed the composer are kept with their own surface; one this build
+	// does not know is kept as a suggestion's.
+	for i, c := range []struct{ surface, want string }{{"task_draft", "task_draft"}, {"inbox_draft", "inbox_draft"}, {"later_surface", "inbox_suggestion"}} {
+		d := &assistantwire.InboxDraftSent{Authored: proto.SentAuthoredModel, Surface: assistantwire.InboxDraftSurface(c.surface)}
+		if _, err := reply("send-surface-"+c.surface, d); err != nil {
+			t.Fatal(err)
+		}
+		if rows = st.all(); len(rows) != 5+i || objectOf(t, rows[4+i].LetThrough)["surface"] != c.want || rows[4+i].Authored != proto.SentAuthoredModel {
+			t.Fatalf("a %s draft: %+v", c.surface, rows[len(rows)-1])
+		}
 	}
 }
 
