@@ -708,7 +708,8 @@ func Rank(list []Entry) {
 	})
 }
 
-// List returns the entities of a kind as ranked entries; tag filters to those carrying it.
+// List returns the entities of a kind as ranked entries; tag filters to those carrying it. The meetings leave out the
+// other join entries of a meeting a recording carries (meetingJoins), so every list shows that meeting once.
 func (e *Engine) List(kind, tag string) []Entry {
 	var out []Entry
 	has := func(t []string) bool {
@@ -745,8 +746,13 @@ func (e *Engine) List(kind, tag string) []Entry {
 			}
 		}
 	case KindDoc, KindMeeting, KindEvent:
-		for _, it := range e.Store.Items(kind) {
-			if has(it.Tags) && it.Title != "" {
+		items := e.Store.Items(kind)
+		var joins map[string]bool
+		if kind == KindMeeting { // a meeting its app lists once per join is one entry, its recording's (#28748)
+			joins = e.meetingJoins(items)
+		}
+		for _, it := range items {
+			if has(it.Tags) && it.Title != "" && !joins[SafeID(it.ID)] {
 				out = append(out, itemEntry(kind, it))
 			}
 		}
