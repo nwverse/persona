@@ -78,7 +78,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
   # assistant runs a -run subset: its whole package takes about 9 minutes per tag, too long for this lane.
-  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ || exit 1; done'
+  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ || exit 1; done'
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail (docs/architecture/core-and-modules.md "Provider seams"): the extension manager reaches it through its port, so
@@ -104,7 +104,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
     # build, the extension host has no bot client (internal/botport) and no lark-cli adapter or connector
     # (internal/cliport), and their tests skip; the knowledge base's Lark import (internal/assistant/kblark) skips its
     # runs; the rest of the extension host and the assistant's Feishu paths still pass.
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ ./internal/assistant/convattention/ || exit 1; done'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then
@@ -156,8 +156,8 @@ GOFLAGS=$TEST_GOFLAGS
 for shard in node managers other; do
   shard_budget=600
   # The managers shard carries the three largest partitioned packages (internal/assistant, internal/hub and
-  # internal/modules/voice) plus roughly 166 other packages. On a loaded 8-core gate runner its warm, listing and
-  # partition phases can pass the old 900s outer budget (the lane was killed by run.py --timeout 900 at about
+  # internal/modules/voice) plus the other packages. On a loaded shared runner its warm, listing and
+  # partition phases can pass the old outer budget (one run was killed at about
   # 903-917s, exit 124). 3300s is the portable/gate outer bound; the inner per-partition Go -timeout stays 10m and
   # the hosted job's limit is 60 minutes for managers and core-managers (#28119), and this budget stops them within it.
   # The warm phase itself compiles only the non-partitioned packages, so the giant packages are not compiled twice

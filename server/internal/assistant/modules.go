@@ -83,6 +83,9 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 	s.moduleRuntime.Load(mods, off, s.modulePorts(), reservedCoreToolNames(), s.moduleRoute, s.logf)
 	s.moduleChanges = settings.NewModuleChanges(func(_ context.Context, sw ModuleSwitch) error {
 		return s.moduleRuntime.Publish(sw, func(toolsChanged bool) {
+			if ext, ok := s.ext.(interface{ SyncModules(moduleswitch.Set) }); ok {
+				ext.SyncModules(s.moduleRuntime.Current().Switch())
+			}
 			if toolsChanged {
 				s.mcpChanges.Notify()
 			}
@@ -170,6 +173,8 @@ func moduleField(v *Settings, key string) *moduleValue {
 		return &v.ProgressAway
 	case modapi.OwnerWordsTriageEnabledKey:
 		return &v.OwnerWordsTriageEnabled
+	case modapi.OwnerWordsTriageEveryKey:
+		return &v.OwnerWordsTriageEvery
 	}
 	return nil
 }
@@ -236,10 +241,7 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 			return nil, errors.New("no database on this hub")
 		}
 		change := &ownChange{
-			preview: &settingChangePreview{
-				before: redactJSONForPreview(before),
-				after:  redactJSONForPreview(after),
-			},
+			preview:        &settingChangePreview{before: redactJSONForPreview(before), after: redactJSONForPreview(after)},
 			proposalDigest: settingProposalDigest(key, "set", string(beforeRaw), string(afterRaw)),
 			cardText: func(l i18n.Lang) string {
 				return settings.ModuleChangeText(l, cardKey, m, before, after)
@@ -252,11 +254,9 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 			}}
 		if reversibleSettingAutoApproved(key) || settings.InternalFleetAutoApproved(key) {
 			change.reversible = &reversibleSetting{
-				before: beforeRaw,
-				after:  afterRaw,
-				current: func(v Settings) json.RawMessage {
-					return reversibleSettingJSON(moduleStored(v, key))
-				},
+				before:  beforeRaw,
+				after:   afterRaw,
+				current: func(v Settings) json.RawMessage { return reversibleSettingJSON(moduleStored(v, key)) },
 				assign:  func(v *Settings) error { return moduleStore(v, key, next) },
 				applied: applied,
 			}
