@@ -1,4 +1,4 @@
-package assistant
+package integrationcatalog_test
 
 import (
 	"context"
@@ -13,8 +13,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+)
+
+const (
+	roleFull      = "full"
+	roleExtension = "extension"
 )
 
 func integrationAvailable() assistantwire.IntegrationAvailability {
@@ -26,7 +32,7 @@ func integrationUnavailable(reason assistantwire.IntegrationReason) assistantwir
 }
 
 func TestIntegrationProjectionSettingsAccess(t *testing.T) {
-	s := New(Options{})
+	s := assistant.New(assistant.Options{})
 	for _, tt := range []struct {
 		name, method, path, role string
 		want                     int
@@ -48,7 +54,7 @@ func TestIntegrationProjectionSettingsAccess(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			r.Header.Set(RoleHeader, tt.role)
+			r.Header.Set(assistant.RoleHeader, tt.role)
 			s.ServeHTTP(w, r)
 			if w.Code != tt.want {
 				t.Fatalf("HTTP %d, want %d: %s", w.Code, tt.want, w.Body)
@@ -57,8 +63,18 @@ func TestIntegrationProjectionSettingsAccess(t *testing.T) {
 	}
 }
 
+type providerReads struct {
+	extensions                                                  []assistantwire.IntegrationExtensionRead
+	channels                                                    []channel.View
+	connectors                                                  []assistantwire.IntegrationConnectorRead
+	subscriptions                                               []assistantwire.IntegrationSubscriptionRead
+	services                                                    []assistantwire.IntegrationServiceRead
+	extensionsErr, channelsErr, connectorsErr, subscriptionsErr error
+}
+
 type integrationFixture struct {
-	input                integrationInput
+	assistant.ExtensionTools
+	input                providerReads
 	configurationCalls   []string
 	configurationFailure error
 	configurationGroups  []string
@@ -149,12 +165,12 @@ func TestIntegrationDetailReadsOnlyRequiredSources(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			var mu sync.Mutex
 			var calls []string
-			s := New(Options{})
-			s.integrationReads = &integrationFixture{onRead: func(source string) {
+			s := assistant.New(assistant.Options{})
+			s.SetExtensions(&integrationFixture{onRead: func(source string) {
 				mu.Lock()
 				defer mu.Unlock()
 				calls = append(calls, source)
-			}, input: integrationInput{
+			}, input: providerReads{
 				channels:   []channel.View{{ID: "apps", Source: channel.SourceBuiltin, State: channel.StateConnected}},
 				connectors: []assistantwire.IntegrationConnectorRead{{ID: "archive", Builtin: true, Availability: integrationAvailable()}},
 				services: []assistantwire.IntegrationServiceRead{
@@ -166,7 +182,7 @@ func TestIntegrationDetailReadsOnlyRequiredSources(t *testing.T) {
 					{ID: "shortcut", Push: true, Availability: integrationAvailable()},
 					{ID: "archive-feed", Connector: "archive", Availability: integrationAvailable()},
 				},
-			}}
+			}})
 			integrationGET(t, s, tc.path, tc.code, nil)
 			slices.Sort(calls)
 			if !slices.Equal(calls, tc.reads) {
@@ -176,12 +192,12 @@ func TestIntegrationDetailReadsOnlyRequiredSources(t *testing.T) {
 	}
 }
 
-func integrationGET(t *testing.T, target *Service, suffix string, status int, out any) string {
+func integrationGET(t *testing.T, target *assistant.Service, suffix string, status int, out any) string {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodGet, assistantwire.IntegrationsCatalogPath+suffix, nil)
 	// Manager identity comes from the service, even if the transport gets a contradictory header.
 	r.Header.Set(assistantwire.ManagerHeader, "other-manager")
-	r.Header.Set(RoleHeader, roleFull)
+	r.Header.Set(assistant.RoleHeader, roleFull)
 	w := httptest.NewRecorder()
 	target.ServeHTTP(w, r)
 	if w.Code != status {
@@ -200,9 +216,9 @@ func integrationGET(t *testing.T, target *Service, suffix string, status int, ou
 
 // The Web opens these responses through the catalog. Keep the fixture tied to the real HTTP projection.
 func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
-	s := New(Options{})
+	s := assistant.New(assistant.Options{})
 	mailError := integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
-	s.integrationReads = &integrationFixture{configurationGroups: []string{""}, input: integrationInput{
+	s.SetExtensions(&integrationFixture{configurationGroups: []string{""}, input: providerReads{
 		extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "imessage", Name: "Messages", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable()},
 		},
@@ -216,7 +232,7 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 			{ID: "lark", Name: "Lark", Connector: "lark", Capability: assistantwire.IntegrationFilterCapabilityData,
 				Availability: integrationAvailable(), InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true},
 		},
-	}}
+	}})
 	type projectionExpectation struct {
 		Catalog json.RawMessage `json:"catalog,omitempty"`
 		Detail  json.RawMessage `json:"detail,omitempty"`
@@ -252,7 +268,7 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 			t.Fatalf("%s must resolve to the same detail as %s", alias, canonical)
 		}
 	}
-	path := filepath.Join("..", "..", "..", "spec", "fixtures", "integrations-projection", "builtin-details.json")
+	path := filepath.Join("..", "..", "..", "..", "spec", "fixtures", "integrations-projection", "builtin-details.json")
 	got, err := json.MarshalIndent(views, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -273,8 +289,8 @@ func TestIntegrationProjectionBuiltinDetails(t *testing.T) {
 }
 
 func TestIntegrationProjectionCatalogAndOwnedDetail(t *testing.T) {
-	a, b := New(Options{}), New(Options{ID: "m-example"})
-	fixture := &integrationFixture{input: integrationInput{
+	a, b := assistant.New(assistant.Options{}), assistant.New(assistant.Options{ID: "m-example"})
+	fixture := &integrationFixture{input: providerReads{
 		extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "bridge", Name: "Bridge for personal use", Origin: assistantwire.IntegrationOriginInstalledExtension, Availability: integrationAvailable(), Contributions: map[string][]string{
 				"channel": {"messages"}, "connectors": {"records"}, "tools": {"lookup"},
@@ -296,10 +312,10 @@ func TestIntegrationProjectionCatalogAndOwnedDetail(t *testing.T) {
 				Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}},
 		},
 	}}
-	a.integrationReads = fixture
-	b.integrationReads = &integrationFixture{input: integrationInput{extensions: []assistantwire.IntegrationExtensionRead{
+	a.SetExtensions(fixture)
+	b.SetExtensions(&integrationFixture{input: providerReads{extensions: []assistantwire.IntegrationExtensionRead{
 		{ID: "bridge", Name: "Bridge for team use", Origin: assistantwire.IntegrationOriginInstalledExtension, Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}},
-	}}}
+	}}})
 
 	var list assistantwire.IntegrationCatalog
 	body := integrationGET(t, a, "", 200, &list)
@@ -365,8 +381,8 @@ func TestIntegrationProjectionCatalogAndOwnedDetail(t *testing.T) {
 }
 
 func TestIntegrationProjectionCountsOnlyOwnedSubscriptionAlerts(t *testing.T) {
-	s := New(Options{ID: "m-example"})
-	s.integrationReads = &integrationFixture{input: integrationInput{
+	s := assistant.New(assistant.Options{ID: "m-example"})
+	s.SetExtensions(&integrationFixture{input: providerReads{
 		extensions: []assistantwire.IntegrationExtensionRead{
 			{ID: "bridge", Availability: integrationAvailable()},
 			{ID: "other", Availability: integrationAvailable()},
@@ -391,7 +407,7 @@ func TestIntegrationProjectionCountsOnlyOwnedSubscriptionAlerts(t *testing.T) {
 			{ID: "conflicting-owner", Connector: "records", Extension: "other", AlertState: assistantwire.IntegrationSubscriptionAlertStateNeedsRecipe},
 			{ID: "shortcut", Connector: "records", Extension: "bridge", Push: true, Availability: integrationAvailable()},
 		},
-	}}
+	}})
 	bridgeAlert := assistantwire.IntegrationSubscriptionAlert{
 		Count: 5, State: assistantwire.IntegrationSubscriptionAlertStateFailing, Label: "Daily records", Message: "The source could not be read.",
 	}
@@ -430,7 +446,7 @@ func TestIntegrationProjectionCountsOnlyOwnedSubscriptionAlerts(t *testing.T) {
 }
 
 func TestIntegrationProjectionKeepsFeishuControlsSeparateFromCredentials(t *testing.T) {
-	s := New(Options{})
+	s := assistant.New(assistant.Options{})
 	for _, tc := range []struct {
 		name                string
 		availability        assistantwire.IntegrationAvailability
@@ -443,13 +459,13 @@ func TestIntegrationProjectionKeepsFeishuControlsSeparateFromCredentials(t *test
 		{"service read failed", integrationUnavailable(assistantwire.IntegrationReasonReadFailed), false, assistantwire.IntegrationSectionEditReadOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.integrationReads = &integrationFixture{input: integrationInput{
+			s.SetExtensions(&integrationFixture{input: providerReads{
 				services: []assistantwire.IntegrationServiceRead{
 					{ID: "feishu-bot", Channel: channel.Feishu, Connector: "larkcli", Capability: assistantwire.IntegrationFilterCapabilityChannels,
 						Availability: tc.availability, CredentialsReadOnly: tc.credentialsReadOnly},
 				},
 				connectors: []assistantwire.IntegrationConnectorRead{{ID: "larkcli", Builtin: true, Availability: integrationAvailable()}},
-			}}
+			}})
 			var detail assistantwire.IntegrationDetail
 			body := integrationGET(t, s, "/service/feishu-bot", http.StatusOK, &detail)
 			control := slices.IndexFunc(detail.Sections, func(section assistantwire.IntegrationSection) bool {
@@ -474,10 +490,10 @@ func TestIntegrationProjectionKeepsFeishuControlsSeparateFromCredentials(t *test
 }
 
 func TestIntegrationProjectionIsolatesFailedReads(t *testing.T) {
-	s := New(Options{})
+	s := assistant.New(assistant.Options{})
 	readError := errors.New("private diagnostic from the provider")
 	fixture := &integrationFixture{
-		input: integrationInput{
+		input: providerReads{
 			extensions: []assistantwire.IntegrationExtensionRead{
 				{ID: "example", Availability: integrationAvailable(), Contributions: map[string][]string{"connector": {"one"}, "channel": {"chat"}}},
 			},
@@ -487,7 +503,7 @@ func TestIntegrationProjectionIsolatesFailedReads(t *testing.T) {
 		},
 		configurationFailure: readError,
 	}
-	s.integrationReads = fixture
+	s.SetExtensions(fixture)
 	var catalog assistantwire.IntegrationCatalog
 	body := integrationGET(t, s, "", 200, &catalog)
 	if strings.Contains(body, readError.Error()) || catalog.Counts.All != 2 || catalog.Counts.Channels != 1 ||
@@ -526,8 +542,8 @@ func TestIntegrationProjectionIsolatesFailedReads(t *testing.T) {
 }
 
 func TestIntegrationProjectionModuleOffPreservesLegacyMailLink(t *testing.T) {
-	s := New(Options{})
-	fixture := &integrationFixture{input: integrationInput{
+	s := assistant.New(assistant.Options{})
+	fixture := &integrationFixture{input: providerReads{
 		services: []assistantwire.IntegrationServiceRead{
 			{ID: "mail", Connector: "mail", ModuleFeature: "module.mail", Capability: assistantwire.IntegrationFilterCapabilityData,
 				Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}},
@@ -543,7 +559,7 @@ func TestIntegrationProjectionModuleOffPreservesLegacyMailLink(t *testing.T) {
 		},
 		subscriptions: []assistantwire.IntegrationSubscriptionRead{{ID: "saved-mail", Connector: "mail", Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}}},
 	}}
-	s.integrationReads = fixture
+	s.SetExtensions(fixture)
 	var catalog assistantwire.IntegrationCatalog
 	integrationGET(t, s, "", 200, &catalog)
 	if want := (assistantwire.IntegrationCounts{All: 1, Channels: 1, Data: 1}); catalog.Counts != want ||
@@ -569,10 +585,10 @@ func TestIntegrationProjectionModuleOffPreservesLegacyMailLink(t *testing.T) {
 }
 
 func TestCapabilityCatalogHTTPAndLegacyProjection(t *testing.T) {
-	s := New(Options{ID: "m-example"})
-	s.integrationReads = &integrationFixture{input: integrationInput{channels: []channel.View{
+	s := assistant.New(assistant.Options{ID: "m-example"})
+	s.SetExtensions(&integrationFixture{input: providerReads{channels: []channel.View{
 		{ID: "example", Name: "Example channel", State: channel.StateConnected},
-	}}}
+	}}})
 	prior := integrationGET(t, s, "", http.StatusOK, nil)
 	for _, suffix := range []string{"", "/channel/example"} {
 		r := httptest.NewRequest(http.MethodGet, assistantwire.CapabilitiesCatalogPath+suffix+"?manager=m-example&lang=ja", nil)
@@ -589,15 +605,5 @@ func TestCapabilityCatalogHTTPAndLegacyProjection(t *testing.T) {
 	}
 	if got := integrationGET(t, s, "", http.StatusOK, nil); got != prior {
 		t.Fatalf("capability reads changed the legacy response: %s", got)
-	}
-}
-
-func TestIntegrationProjectionCapabilityInHello(t *testing.T) {
-	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:18660", Token: "test-token"})
-	params := b.client.HelloParams().(map[string]any)
-	for _, capability := range []string{assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityNavigationTabs} {
-		if !slices.Contains(params["capabilities"].([]string), capability) {
-			t.Fatalf("manager.hello does not advertise %s", capability)
-		}
 	}
 }
