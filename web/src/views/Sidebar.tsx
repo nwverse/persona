@@ -12,6 +12,7 @@ import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../l
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { useSpaceOrder } from "../lib/space-order";
 import { arrangePageList, SidebarPageList } from "./SidebarPageList";
+import { SidebarNavDisplayButton, SidebarRowDisplayButton } from "./SidebarDisplayControls";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../lib/agents-snapshot";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../lib/agent-chat-list";
@@ -67,7 +68,7 @@ import { sameManager, useShownManager } from "../lib/manager-choice";
 import { agentGroupLabel, agentTreeState, buildTodoTree, shareTree, worstTreeState, type TodoTree } from "../lib/todo-tree";
 import { openTodoFromTag, sortTodos, TODO_STATUS_INFO, TODO_TONE_CLASS, type TodoStatus } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
-import { Collapse, cx, Menu, sidebarFoldMotion, useMenu, useNow, type MenuItem } from "../ui/atoms";
+import { Collapse, cx, Menu, SidebarFoldChevron, useMenu, useNow, type MenuItem } from "../ui/atoms";
 import { StateTally, StatusMark } from "../ui/StatusMark";
 import { Icon, type IconName } from "../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "./agents/HubNoticeRow";
@@ -547,6 +548,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
         )}
+        <div data-sidebar-nav-display-bar className="mb-1 flex items-center justify-end px-2">
+          <SidebarNavDisplayButton />
+        </div>
         <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
@@ -583,6 +587,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   </span>
                 )}
                 {personaFolded && <UnreadTally n={unreadDrawn} />}
+                <SidebarRowDisplayButton />
                 <SectionAdd icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
               </>
             }
@@ -1081,7 +1086,7 @@ function HighlightsAgentsBlock({
             {foldable ? (
               <button type="button" aria-expanded={!folded} onClick={toggleBlock} className="touch-hit relative z-10 flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap text-left text-submeta font-semibold text-ink-3 hover:text-ink-2">
                 <span className="min-w-0 truncate">Agents</span>
-                <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 opacity-0 transition-[opacity,transform] group-hover/sec:opacity-100 [@media(hover:none)]:opacity-100" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+                <SidebarFoldChevron open={!folded} className="shrink-0 opacity-0 transition-[opacity,transform] group-hover/sec:opacity-100 [@media(hover:none)]:opacity-100" />
               </button>
             ) : (
               <span className={AGENTS_TITLE}>Agents</span>
@@ -1588,7 +1593,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       {foldable ? (
         <button type="button" aria-expanded={!folded} onClick={toggleBlock} className={`touch-hit relative z-10 flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap text-left ${SECTION_TITLE}`}>
           <span className="min-w-0 truncate">Agents</span>
-          <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+          <SidebarFoldChevron open={!folded} className="shrink-0 transition-transform" />
         </button>
       ) : (
         <span className={AGENTS_TITLE}>Agents</span>
@@ -2175,7 +2180,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         {foldable ? (
           <button type="button" aria-expanded={!folded} onClick={() => { if (folded) setOpened(true); toggleBlock(); }} className={`touch-hit relative z-10 flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap text-left ${SECTION_TITLE}`}>
             <span className="min-w-0 truncate">Agents</span>
-            <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+            <SidebarFoldChevron open={!folded} className="shrink-0 transition-transform" />
           </button>
         ) : (
           <span className={AGENTS_TITLE}>Agents</span>

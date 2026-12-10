@@ -29,7 +29,7 @@ var componentHooks = []struct {
 }{
 	{"internal/assistant/knowledge/hooks.go", 3},      // the root's iMessage, recording- and knowledge-history-module tests (#22547, #22701)
 	{"internal/assistant/models/hooks.go", 9},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
-	{"internal/assistant/views/hooks.go", 9},          // the root's integration tests on the views' state and retry waits (#23800)
+	{"internal/assistant/views/hooks.go", 8},          // the root's integration tests on the views' state and retry waits (#23800)
 	{"internal/assistant/schedule/hooks.go", 7},       // the root's integration tests that seed the schedule's state, set its two clocks and its turn poll (#23799)
 	{"internal/assistant/availability/hooks.go", 2},   // the root's integration tests that read the owner's waits through the Service (#24055)
 	{"internal/assistant/inboxtranslate/hooks.go", 2}, // the root's mail translation test that empties the translation cache, and the stream tests' two waits (#7891)
@@ -41,6 +41,7 @@ var componentHooks = []struct {
 	{"internal/assistant/logicalhistory/hooks.go", 4}, // the root's branch tests: the rewind switch, a branch's snapshot and commit, a send's edit group (#7891)
 	{"internal/assistant/rulebooks/hooks.go", 9},      // the root's view tests: a push, a change, the pending views, the push, the debounce and the reasons; the factbooks settings test's read (#7891)
 	{"internal/assistant/convswitch/hooks.go", 6},     // the root's switch tests that run a batch or an item and seed or read the saved state (#7891)
+	{"internal/assistant/searchindex/hooks.go", 18},   // the root's search tests: the index's fakes, its sweep, reads and answers, its cursors (made and read), retries and lock (#7891)
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
