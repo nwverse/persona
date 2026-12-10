@@ -399,31 +399,31 @@ func (c *Component) latestPageRoutineRun(runs []schedule.ScheduleRun, sending bo
 // own records (never an argument): Dashboards on, built-in manager, not a refused conversation class, action in {get, patch} for its own
 // page (when !listing), caller is the conversation of the routine's latest started run within 2 hours of start, the
 // page's routine_id equals the routine, the page is kept and not paused, and the data grant row exists.
-func (s *Component) pageRoutineCallerOf(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (pageRoutineCaller, error) {
-	if !s.host.Views().PagesManager() {
+func (c *Component) pageRoutineCallerOf(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (pageRoutineCaller, error) {
+	if !c.host.Views().PagesManager() {
 		return pageRoutineCaller{}, views.RefusePage("dashboards are the built-in assistant's; conversations of this manager do not use them.")
 	}
-	st, ok := s.host.Views().PageStore()
+	st, ok := c.host.Views().PageStore()
 	if !ok {
 		return pageRoutineCaller{}, views.RefusePage("dashboards need the assistant's database, which this process does not have.")
 	}
-	if !s.host.Views().DashboardsOn(ctx) {
+	if !c.host.Views().DashboardsOn(ctx) {
 		return pageRoutineCaller{}, views.RefusePage("Dashboards are off. Only the owner turns them on, in Settings › Assistant.")
 	}
 	if machine == "" || session == "" {
 		return pageRoutineCaller{}, views.RefusePage("only a routine's assistant conversation may refresh a dashboard.")
 	}
-	if _, guest, err := s.host.GuestOf(ctx, machine, session); err != nil || guest {
+	if _, guest, err := c.host.GuestOf(ctx, machine, session); err != nil || guest {
 		return pageRoutineCaller{}, views.RefusePage("a meeting guest does not write dashboards.")
 	}
-	if s.host.OutwardReader(ctx, machine, session) {
+	if c.host.OutwardReader(ctx, machine, session) {
 		return pageRoutineCaller{}, views.RefusePage("a conversation that writes to other people does not write dashboards.")
 	}
-	if s.host.IsBackground(ctx, s.host.SupervisionHoldKey(ctx, session)) {
+	if c.host.IsBackground(ctx, c.host.SupervisionHoldKey(ctx, session)) {
 		return pageRoutineCaller{}, views.RefusePage("the background supervisor does not write dashboards.")
 	}
 	if !listing {
-		if c, ok := s.host.Session(ctx, machine, session); !ok || !c.Assistant {
+		if sess, ok := c.host.Session(ctx, machine, session); !ok || !sess.Assistant {
 			return pageRoutineCaller{}, views.RefusePage("only an assistant conversation may refresh a dashboard.")
 		}
 		if action != "get" && action != "patch" {
@@ -437,7 +437,7 @@ func (s *Component) pageRoutineCallerOf(ctx context.Context, machine, session, i
 		}
 	}
 
-	tasks, runs, sending, err := s.host.Schedule().PeekSchedule(ctx)
+	tasks, runs, sending, err := c.host.Schedule().PeekSchedule(ctx)
 	if err != nil {
 		return pageRoutineCaller{}, err
 	}
@@ -453,10 +453,10 @@ func (s *Component) pageRoutineCallerOf(ctx context.Context, machine, session, i
 	if !found || cur.PageID != routinePage {
 		return pageRoutineCaller{}, errors.New("no_grant: this routine is no longer bound to this page")
 	}
-	runMachine, runSession, startedAt, hasRun := s.latestPageRoutineRun(runs, sending[cur.ID], cur)
+	runMachine, runSession, startedAt, hasRun := c.latestPageRoutineRun(runs, sending[cur.ID], cur)
 
 	now := time.Now()
-	if !hasRun || runSession != session || (runMachine != "" && !s.host.SameMachine(runMachine, machine)) || startedAt.IsZero() || now.Sub(startedAt) > pageRoutineRunWindow {
+	if !hasRun || runSession != session || (runMachine != "" && !c.host.SameMachine(runMachine, machine)) || startedAt.IsZero() || now.Sub(startedAt) > pageRoutineRunWindow {
 		return pageRoutineCaller{}, errors.New("not_current_run: only the routine's latest run within 2 hours of starting may update this page")
 	}
 
@@ -483,7 +483,7 @@ func (s *Component) pageRoutineCallerOf(ctx context.Context, machine, session, i
 		return pageRoutineCaller{}, errors.New("no_grant: this routine does not have a data grant for this page")
 	}
 	return pageRoutineCaller{
-		machine: s.host.CanonicalMachine(machine),
+		machine: c.host.CanonicalMachine(machine),
 		session: session,
 		page:    p,
 	}, nil
