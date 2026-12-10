@@ -54,7 +54,7 @@ export const DEFAULT_HARMONY_SIDEBAR_KEYS: readonly string[] = [
 export const TOP_SIDEBAR_KEYS: ReadonlySet<string> = new Set<string>(['home', 'overview', 'inbox', 'todos']);
 
 /** Use the shared page IDs on the wire while accepting Harmony's older saved keys. */
-function sharedSidebarPageKey(key: string): string {
+export function sharedSidebarPageKey(key: string): string {
   if (key === 'knowledge') return 'kb';
   if (key === 'schedules') return 'routines';
   return key;
