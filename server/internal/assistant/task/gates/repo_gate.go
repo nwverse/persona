@@ -1,4 +1,4 @@
-package assistant
+package gates
 
 import (
 	"strings"
@@ -7,8 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// repoGatePR is a single delivery pull request observation belonging to a bound repository.
-type repoGatePR struct {
+// RepoPR is a single delivery pull request observation belonging to a bound repository.
+type RepoPR struct {
 	URL       string
 	State     string // "open", "merged", "closed", or "" (unobserved)
 	Draft     bool
@@ -17,12 +17,12 @@ type repoGatePR struct {
 	Conflicts bool
 }
 
-// repoGateRepo is one bound repository's delivery gate input for aggregateRepoGate.
-type repoGateRepo struct {
-	RepoKey   string       // deterministic canonical identifier (e.g. canonical URL or repo ID)
-	RepoLabel string       // human-readable repository name (e.g. "owner/repo")
-	IsTarget  bool         // true when the repo has delivery/default links or no links; false for reference-only repos
-	PRs       []repoGatePR // delivery PRs belonging to this repository
+// Repo is one bound repository's delivery gate input for aggregateRepoGate.
+type Repo struct {
+	RepoKey   string   // deterministic canonical identifier (e.g. canonical URL or repo ID)
+	RepoLabel string   // human-readable repository name (e.g. "owner/repo")
+	IsTarget  bool     // true when the repo has delivery/default links or no links; false for reference-only repos
+	PRs       []RepoPR // delivery PRs belonging to this repository
 }
 
 type repoGateEval struct {
@@ -43,17 +43,17 @@ const (
 	gateSeverityBlockedCI       = 6
 )
 
-// aggregateRepoGate computes a deterministic weakest-link ("barrel rule") delivery gate summary
+// RepoGate computes a deterministic weakest-link ("barrel rule") delivery gate summary
 // across a to-do's bound repositories. Reference-only repositories (IsTarget == false) are counted
 // in ReferenceCount and strictly ignored for blocking and readiness calculations.
 // Returns nil when repos is empty.
-func aggregateRepoGate(repos []repoGateRepo) *assistantwire.RepoGate {
-	gate, _ := assessRepoDelivery(repos)
+func RepoGate(repos []Repo) *assistantwire.RepoGate {
+	gate, _ := AssessDelivery(repos)
 	return gate
 }
 
-// assessRepoDelivery reports readiness for review or merge, and the PRs proving that every target has merged.
-func assessRepoDelivery(repos []repoGateRepo) (*assistantwire.RepoGate, []string) {
+// AssessDelivery reports readiness for review or merge, and the PRs proving that every target has merged.
+func AssessDelivery(repos []Repo) (*assistantwire.RepoGate, []string) {
 	if len(repos) == 0 {
 		return nil, nil
 	}
@@ -86,7 +86,7 @@ func assessRepoDelivery(repos []repoGateRepo) (*assistantwire.RepoGate, []string
 
 	if targetCount == 0 {
 		return &assistantwire.RepoGate{
-			State:          repoGateReferenceOnly,
+			State:          assistantwire.TodoRepoGateStateReferenceOnly,
 			TargetCount:    0,
 			ReadyCount:     0,
 			ReferenceCount: refCount,
@@ -99,7 +99,7 @@ func assessRepoDelivery(repos []repoGateRepo) (*assistantwire.RepoGate, []string
 			merged = nil
 		}
 		return &assistantwire.RepoGate{
-			State:          repoGateReady,
+			State:          assistantwire.TodoRepoGateStateReady,
 			TargetCount:    targetCount,
 			ReadyCount:     readyCount,
 			ReferenceCount: refCount,
@@ -118,7 +118,7 @@ func assessRepoDelivery(repos []repoGateRepo) (*assistantwire.RepoGate, []string
 	}, nil
 }
 
-func evaluateTargetRepo(repo repoGateRepo) (repoGateEval, []string) {
+func evaluateTargetRepo(repo Repo) (repoGateEval, []string) {
 	name := strings.TrimSpace(repo.RepoLabel)
 	if name == "" {
 		name = strings.TrimSpace(repo.RepoKey)
@@ -147,7 +147,7 @@ func evaluateTargetRepo(repo repoGateRepo) (repoGateEval, []string) {
 	if activeOrMerged == 0 {
 		return repoGateEval{
 			severity: gateSeverityMissingPR,
-			state:    repoGateMissingPR,
+			state:    assistantwire.TodoRepoGateStateMissingPr,
 			repo:     name,
 			reason:   "missing_pr",
 		}, nil
@@ -158,7 +158,7 @@ func evaluateTargetRepo(repo repoGateRepo) (repoGateEval, []string) {
 	return *worst, merged
 }
 
-func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
+func evaluateTargetPR(repoName string, pr RepoPR) repoGateEval {
 	url := strings.TrimSpace(pr.URL)
 	state := strings.ToLower(strings.TrimSpace(pr.State))
 	review := strings.ToLower(strings.TrimSpace(pr.Review))
@@ -167,7 +167,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if state == "merged" || state == "ready" {
 		return repoGateEval{
 			severity: gateSeverityReady,
-			state:    repoGateReady,
+			state:    assistantwire.TodoRepoGateStateReady,
 			repo:     repoName,
 			pr:       url,
 		}
@@ -176,7 +176,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if isRepoGateCheckFailure(checks) {
 		return repoGateEval{
 			severity: gateSeverityBlockedCI,
-			state:    repoGateBlockedCI,
+			state:    assistantwire.TodoRepoGateStateBlockedCi,
 			repo:     repoName,
 			pr:       url,
 			reason:   "ci_failed",
@@ -185,7 +185,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if pr.Conflicts {
 		return repoGateEval{
 			severity: gateSeverityBlockedConflict,
-			state:    repoGateBlockedConflict,
+			state:    assistantwire.TodoRepoGateStateBlockedConflict,
 			repo:     repoName,
 			pr:       url,
 			reason:   "merge_conflicts",
@@ -194,7 +194,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if review == "changes_requested" {
 		return repoGateEval{
 			severity: gateSeverityBlockedChanges,
-			state:    repoGateBlockedChanges,
+			state:    assistantwire.TodoRepoGateStateBlockedChanges,
 			repo:     repoName,
 			pr:       url,
 			reason:   "changes_requested",
@@ -203,7 +203,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if pr.Draft {
 		return repoGateEval{
 			severity: gateSeverityAwaitingReview,
-			state:    repoGateAwaitingReview,
+			state:    assistantwire.TodoRepoGateStateAwaitingReview,
 			repo:     repoName,
 			pr:       url,
 			reason:   "draft_pr",
@@ -212,7 +212,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if review == "required" || review == "review_required" || review == "pending" {
 		return repoGateEval{
 			severity: gateSeverityAwaitingReview,
-			state:    repoGateAwaitingReview,
+			state:    assistantwire.TodoRepoGateStateAwaitingReview,
 			repo:     repoName,
 			pr:       url,
 			reason:   "review_required",
@@ -221,7 +221,7 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if checks == "pending" {
 		return repoGateEval{
 			severity: gateSeverityChecksPending,
-			state:    repoGateChecksPending,
+			state:    assistantwire.TodoRepoGateStateChecksPending,
 			repo:     repoName,
 			pr:       url,
 			reason:   "checks_pending",
@@ -230,14 +230,14 @@ func evaluateTargetPR(repoName string, pr repoGatePR) repoGateEval {
 	if review == "approved" && (checks == "success" || checks == "none") {
 		return repoGateEval{
 			severity: gateSeverityReady,
-			state:    repoGateReady,
+			state:    assistantwire.TodoRepoGateStateReady,
 			repo:     repoName,
 			pr:       url,
 		}
 	}
 	return repoGateEval{
 		severity: gateSeverityChecksPending,
-		state:    repoGateChecksPending,
+		state:    assistantwire.TodoRepoGateStateChecksPending,
 		repo:     repoName,
 		pr:       url,
 		reason:   "pr_open",
@@ -269,35 +269,35 @@ func isWeakerEval(candidate, current repoGateEval) bool {
 	return candidate.reason < current.reason
 }
 
-// repoGateOpenNonDraftPR reports whether g represents at least one open non-draft delivery PR on a target repository.
+// OpenNonDraftPR reports whether g represents at least one open non-draft delivery PR on a target repository.
 // Draft PRs, missing PRs, reference-only repos and ready/merged gates return false.
-func repoGateOpenNonDraftPR(g *assistantwire.RepoGate) bool {
+func OpenNonDraftPR(g *assistantwire.RepoGate) bool {
 	if g == nil || g.TargetCount <= 0 || strings.EqualFold(strings.TrimSpace(g.Reason), "draft_pr") {
 		return false
 	}
 	switch g.State {
-	case repoGateBlockedCI, repoGateBlockedConflict, repoGateBlockedChanges, repoGateAwaitingReview, repoGateChecksPending:
+	case assistantwire.TodoRepoGateStateBlockedCi, assistantwire.TodoRepoGateStateBlockedConflict, assistantwire.TodoRepoGateStateBlockedChanges, assistantwire.TodoRepoGateStateAwaitingReview, assistantwire.TodoRepoGateStateChecksPending:
 		return true
 	default:
 		return false
 	}
 }
 
-func repoGateProjection(g *assistantwire.RepoGate) *assistantwire.TodoWait {
-	if !repoGateOpenNonDraftPR(g) {
+func RepoGateWait(g *assistantwire.RepoGate) *assistantwire.TodoWait {
+	if !OpenNonDraftPR(g) {
 		return nil
 	}
 	var blocker assistantwire.TodoWaitPRBlocker
 	switch g.State {
-	case repoGateBlockedConflict:
+	case assistantwire.TodoRepoGateStateBlockedConflict:
 		blocker = assistantwire.TodoWaitPRBlockerConflicts
-	case repoGateBlockedChanges:
+	case assistantwire.TodoRepoGateStateBlockedChanges:
 		blocker = assistantwire.TodoWaitPRBlockerChangesRequested
-	case repoGateBlockedCI:
+	case assistantwire.TodoRepoGateStateBlockedCi:
 		blocker = assistantwire.TodoWaitPRBlockerChecksFailing
-	case repoGateAwaitingReview:
+	case assistantwire.TodoRepoGateStateAwaitingReview:
 		blocker = assistantwire.TodoWaitPRBlockerReviewRequired
-	case repoGateChecksPending:
+	case assistantwire.TodoRepoGateStateChecksPending:
 		if strings.EqualFold(strings.TrimSpace(g.Reason), "checks_pending") {
 			blocker = assistantwire.TodoWaitPRBlockerChecksPending
 		}

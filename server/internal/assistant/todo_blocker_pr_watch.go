@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 )
 
@@ -56,7 +57,7 @@ type externalPRCacheEntry struct {
 }
 
 func externalPRObservationKey(ref string) string {
-	return strings.ToLower(normalizeTodoBlockerPRRef(ref))
+	return strings.ToLower(gates.NormalizePRRef(ref))
 }
 
 func (c *externalPRObservations) due(targets map[string]string, now time.Time) []string {
@@ -99,7 +100,7 @@ func (c *externalPRObservations) record(ref string, fact todoBlockerPRFact, ok b
 	key := externalPRObservationKey(ref)
 	prev := c.byURL[key]
 	if ok {
-		fact.URL = normalizeTodoBlockerPRRef(ref)
+		fact.URL = gates.NormalizePRRef(ref)
 		if !preferBlockerPRFact(fact, prev.fact) {
 			prev.nextAt = finished.Add(externalPRObservationTTL)
 			c.byURL[key] = prev
@@ -163,7 +164,7 @@ func (s *Service) refreshTodoBlockers(ctx context.Context, now time.Time) error 
 		if row.Kind != todoBlockerKindPRMerged {
 			continue
 		}
-		ref := normalizeTodoBlockerPRRef(row.TargetRef)
+		ref := gates.NormalizePRRef(row.TargetRef)
 		if ref != "" {
 			key := externalPRObservationKey(ref)
 			if _, seen := targets[key]; !seen {
