@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -307,7 +308,7 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 // mcpCall runs one: a connector's, Cua's or ego's at the hub (it says whether it is one of them), else the assistant's own (for its conversations), else the phone's.
 func (s *Service) mcpCall(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) proto.ToolResult {
 	name = compat.MCPToolIdentity(name)
-	if err := s.toolVisibilityRefusal(ctx, machine, session, name, assistant); err != nil {
+	if _, err := s.toolVisibilityRefusal(ctx, machine, session, name, assistant); err != nil {
 		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 	}
 	return s.mcpCallWithOrigin(ctx, machine, session, name, args, assistant, "")
@@ -418,6 +419,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		binding, extArgs := takeClubAgentBinding(name, args) // Persona's to-do arguments never reach the connector
 		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, extArgs, assistant); ok {
+			tooltelemetry.RecognizeTool(ctx, name)
 			res = s.inboxVisibilityToolResult(ctx, machine, session, origin, name, extArgs, res)
 			if assistant && isClubAgentWrite(name) && s.ext.ConnectorTool(name) {
 				return s.clubAgentTracked(context.WithoutCancel(ctx), session, name, extArgs, binding, res)
@@ -628,7 +630,7 @@ func phoneCreateResultWithSource(tool string, res proto.ToolResult) proto.ToolRe
 func (s *Service) mailAttachment(ctx context.Context, machine string, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
 	// Not named "name": the i18n key check resolves constants by name across the package, and a constant called name would turn every "prefix."+name text wrapper into one whole key.
 	const saveAttachmentTool = "mail_save_attachment"
-	if err := s.toolVisibilityRefusal(ctx, machine, req.SessionID, saveAttachmentTool, req.Assistant); err != nil {
+	if _, err := s.toolVisibilityRefusal(ctx, machine, req.SessionID, saveAttachmentTool, req.Assistant); err != nil {
 		return proto.MailAttachment{}, err
 	}
 	if req.Assistant && !s.assistantCaller(ctx, machine, req.SessionID) {
