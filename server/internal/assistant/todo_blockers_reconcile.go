@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
@@ -17,10 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-const (
-	maxBlockedByPRURLs            = 20
-	externalPRBlockerFetchTimeout = 5 * time.Second
-)
+const externalPRBlockerFetchTimeout = 5 * time.Second
 
 // todoBlockerStore is the narrow persistence seam for persistent todos_v2 blockers (#15731).
 // Production *db.DB satisfies it directly without widening the core Store interface.
@@ -157,35 +152,6 @@ func (s *Service) bindTodoBlocker(ctx context.Context, todoID, kind, targetRef, 
 		bound, err = st.Bind(ctx, row)
 	}
 	return bound, err
-}
-
-// parseBlockedByPRURLs validates and deduplicates external PR URLs for blocked_by_pr inputs (#16099).
-func parseBlockedByPRURLs(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	if len(raw) > maxBlockedByPRURLs {
-		return nil, fmt.Errorf("blocked_by_pr accepts at most %d URLs", maxBlockedByPRURLs)
-	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		norm := normalizeTodoBlockerPRRef(item)
-		if norm == "" {
-			return nil, errors.New("blocked_by_pr contains an empty URL")
-		}
-		u, err := url.Parse(norm)
-		if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
-			return nil, fmt.Errorf("blocked_by_pr URL %q must be a valid https:// URL", item)
-		}
-		key := strings.ToLower(norm)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, norm)
-	}
-	return out, nil
 }
 
 type todoBlockerBindings []string
@@ -485,11 +451,6 @@ func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extr
 		}
 	}
 	return out
-}
-
-func laterBlockerResolution(row, previous db.TodoBlockerRow) bool {
-	return row.ResolvedAt != nil && (previous.ResolvedAt == nil || row.ResolvedAt.After(*previous.ResolvedAt) ||
-		row.ResolvedAt.Equal(*previous.ResolvedAt) && row.ID > previous.ID)
 }
 
 func (s *Service) emitTodoBlockerWake(ctx context.Context, wake todoBlockerWake) {

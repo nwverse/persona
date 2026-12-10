@@ -8,7 +8,26 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 )
+
+const (
+	todoBlockerKindTodoDone   = topology.TodoDone
+	todoBlockerKindPRMerged   = topology.PRMerged
+	todoBlockerKindManualWait = topology.ManualWait
+)
+
+type todoBlockerPRFact struct {
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	Merged    bool      `json:"merged,omitempty"`
+	CheckedAt time.Time `json:"checked_at,omitzero"`
+}
+
+func (f todoBlockerPRFact) merged() bool {
+	return f.Merged || strings.EqualFold(strings.TrimSpace(f.State), "merged")
+}
 
 const (
 	externalPRObservationTTL = time.Minute

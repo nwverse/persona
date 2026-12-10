@@ -2,30 +2,14 @@ package assistant
 
 import (
 	"cmp"
+	"errors"
+	"fmt"
+	"net/url"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 )
-
-const (
-	todoBlockerKindTodoDone   = topology.TodoDone
-	todoBlockerKindPRMerged   = topology.PRMerged
-	todoBlockerKindManualWait = topology.ManualWait
-)
-
-type todoBlockerPRFact struct {
-	URL       string    `json:"url"`
-	State     string    `json:"state"`
-	Merged    bool      `json:"merged,omitempty"`
-	CheckedAt time.Time `json:"checked_at,omitzero"`
-}
-
-func (f todoBlockerPRFact) merged() bool {
-	return f.Merged || strings.EqualFold(strings.TrimSpace(f.State), "merged")
-}
 
 type todoBlockerSharedGroup struct {
 	TargetRef  string   `json:"target_ref"`
@@ -138,4 +122,40 @@ func normalizeTodoBlockerPRRef(raw string) string {
 		authority = strings.ToLower(authority)
 	}
 	return lowerScheme + "://" + authority + suffix
+}
+
+const maxBlockedByPRURLs = 20
+
+// parseBlockedByPRURLs validates and deduplicates external PR URLs for blocked_by_pr inputs (#16099).
+func parseBlockedByPRURLs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxBlockedByPRURLs {
+		return nil, fmt.Errorf("blocked_by_pr accepts at most %d URLs", maxBlockedByPRURLs)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm := normalizeTodoBlockerPRRef(item)
+		if norm == "" {
+			return nil, errors.New("blocked_by_pr contains an empty URL")
+		}
+		u, err := url.Parse(norm)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+			return nil, fmt.Errorf("blocked_by_pr URL %q must be a valid https:// URL", item)
+		}
+		key := strings.ToLower(norm)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func laterBlockerResolution(row, previous db.TodoBlockerRow) bool {
+	return row.ResolvedAt != nil && (previous.ResolvedAt == nil || row.ResolvedAt.After(*previous.ResolvedAt) ||
+		row.ResolvedAt.Equal(*previous.ResolvedAt) && row.ID > previous.ID)
 }
