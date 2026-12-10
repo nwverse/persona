@@ -88,11 +88,22 @@ func RecordingEnd(r *Recording) time.Time {
 	return end
 }
 
-// InMatchWindow reports whether a calendar item or imported meeting starting at at can be the one r recorded: from
-// CalendarAhead before r started until r ended. The writers match a recording in it (matchCalendar), and the Meetings
-// list folds an imported meeting's other join entries in it (kb.Engine.List).
+// MatchWindow is when a calendar item or imported meeting starts that can be the one r recorded: from CalendarAhead
+// before r started (included) until r ended (excluded, RecordingEnd). The writers match a recording in it
+// (matchCalendar), and the knowledge base folds an imported meeting's other join entries in it (kb meetingFold). False
+// for no recording or one with no start, which a stored recording always has: a damaged one matches nothing rather
+// than everything since the year 1.
+func MatchWindow(r *Recording) (from, to time.Time, ok bool) {
+	if r == nil || r.StartedAt.IsZero() {
+		return time.Time{}, time.Time{}, false
+	}
+	return r.StartedAt.Add(-CalendarAhead), RecordingEnd(r), true
+}
+
+// InMatchWindow reports whether a calendar item or imported meeting starting at at is in r's MatchWindow.
 func InMatchWindow(r *Recording, at time.Time) bool {
-	return !at.Before(r.StartedAt.Add(-CalendarAhead)) && at.Before(RecordingEnd(r))
+	from, to, ok := MatchWindow(r)
+	return ok && !at.Before(from) && at.Before(to)
 }
 
 // MinutesSpan is the recording's start and end in the user's zone, to the second: the span minutes are about.

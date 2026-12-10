@@ -13,7 +13,7 @@ import (
 // A meeting the connected app lists once per join (#28748): the round links the entry starting closest as the
 // recording's imported meeting, the Meetings list leaves the meeting's other entries out, also one imported after the
 // link, and the recordings list names the one it carries, so the meeting is one row; last week's occurrence of the
-// same meeting stays a row of its own.
+// same meeting stays a row of its own. An all-day recording's meetings leave the other entries out too.
 func TestMeetingJoinsFoldIntoTheRecordingsRow(t *testing.T) {
 	e := goldenEngine(t, nil) // no model: the round matches, no minutes are written
 	at := func(h, m, s int) time.Time { return time.Date(2026, 11, 10, h, m, s, 0, goldenZone) }
@@ -63,5 +63,13 @@ func TestMeetingJoinsFoldIntoTheRecordingsRow(t *testing.T) {
 	}
 	if got := meetingsRows(); !slices.Equal(got, []string{lastWeek, first}) {
 		t.Fatalf("later: the meetings list %v", got)
+	}
+	// An all-day recording's meetings that day: the recording and the entry it carries, not the meeting's other joins.
+	var refs []string
+	for _, m := range e.eng().dayMeetings(&Recording{ID: "day", Kind: RecordingDay, Day: "2026-11-10", StartedAt: at(0, 0, 0)}, goldenZone, now) {
+		refs = append(refs, string(m.Ref.Kind)+"/"+string(m.Ref.ID))
+	}
+	if want := []string{KindEvent + "/e1", KindMeeting + "/" + first, KindRecording + "/" + recID}; !slices.Equal(slices.Sorted(slices.Values(refs)), want) {
+		t.Errorf("the day's meetings %v, want %v", refs, want)
 	}
 }

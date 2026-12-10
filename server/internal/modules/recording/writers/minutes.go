@@ -359,7 +359,7 @@ func linkImported(r *Recording, it *Item) {
 // matchCalendar is the calendar item r overlaps: one starting at most recordingwire.CalendarAhead before r and before
 // r ends (recordingwire.InMatchWindow), the closest start winning, an event (the scheduled one) before a meeting (the
 // video call held). An app that lists a meeting once per join has the other joins folded into r's row by the Meetings
-// list (kb.Engine.List), not linked here.
+// list (the knowledge base's meetingFold), not linked here.
 func matchCalendar(r *Recording, kinds ...[]*Item) *Item {
 	start := r.StartedAt
 	for _, items := range kinds {
