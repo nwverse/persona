@@ -16,7 +16,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
@@ -30,7 +29,6 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.Flow
@@ -161,22 +159,23 @@ class RuntimeSessionActionsShotsTest {
         }
     }
 
-    @Test fun nativeSearchUsesTheExistingMenuAndCallbackUntilAnAndroidPlacementIsAccepted() {
+    @Test fun nativeSearchUsesTheExistingMenuAndCallbackUntilAnAndroidPlacementIsAccepted() = verifySearchPlacement(1)
+
+    @Config(fontScale = 2f)
+    @Test fun searchUsesTheSamePlacementsAtLargeTextSize() = verifySearchPlacement(2)
+
+    private fun verifySearchPlacement(scale: Int) {
         val placements = MutableStateFlow<UIPlacementSnapshot?>(null)
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
         var round by mutableIntStateOf(0)
-        var fontScale by mutableStateOf(1f)
         var searched = 0
         rule.setContent {
             PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
                 val scope = rememberCoroutineScope()
                 val resources = androidx.compose.ui.platform.LocalResources.current
                 val chrome = remember { ChatChromeState(resources, actions, scope, {}, {}, renamer) }
-                CompositionLocalProvider(
-                    LocalUIPlacementSnapshots provides placements,
-                    LocalDensity provides Density(LocalDensity.current.density, fontScale),
-                ) {
+                CompositionLocalProvider(LocalUIPlacementSnapshots provides placements) {
                     key(round) {
                         Box(Modifier.fillMaxWidth().height(100.dp).background(PersonaTheme.palette.background).testTag("header")) {
                             ChatHeader(session, machine, listOf(session), chrome, null, false,
@@ -199,14 +198,14 @@ class RuntimeSessionActionsShotsTest {
             recommendation,
         )
 
-        for (s in AppStyle.entries) for (d in listOf(false, true)) for (scale in listOf(1f, 2f)) {
+        for (s in AppStyle.entries) for (d in listOf(false, true)) {
             val before = searched
             rule.runOnIdle {
-                style = s; dark = d; fontScale = scale; round++
-                placements.value = if (scale == 1f) null else UIPlacementSnapshot(UIPlacementLayout(), recommendation)
+                style = s; dark = d; round++
+                placements.value = if (scale == 1) null else UIPlacementSnapshot(UIPlacementLayout(), recommendation)
             }
             settle()
-            val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale.toInt()}x"
+            val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale}x"
             rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
             openMenu()
             save(rule.onNode(isDialog()).captureToImage().asAndroidBitmap(), "search-menu-$look")
@@ -232,6 +231,6 @@ class RuntimeSessionActionsShotsTest {
         rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
         openMenu()
         rule.onAllNodesWithText("Search").assertCountEquals(0)
-        rule.onNodeWithText("Close agent").assertHasClickAction()
+        rule.onNodeWithText("Session overview").assertHasClickAction()
     }
 }
