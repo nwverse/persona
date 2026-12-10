@@ -1999,8 +1999,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   stays in the root behind the `Host`'s `HidesSession`: an assistant conversation by its categories, another session
   by its space. `service.go` and `bus.go` compile unchanged through one-line forwarders in the wire file. The root's
   integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
-  stay in the root, the bus case's reading the graph through `hooks.go`; the tests that need only the store and the
-  sessions are the component's, on a `platformtest.FakeBase`.
+  stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
+  only the store and the sessions are the component's, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

@@ -124,8 +124,9 @@ func TestEntityLinksRequireExistingResources(t *testing.T) {
 	if !errors.As(err, &refusal) || refusal.Code != proto.CodeNotFound {
 		t.Errorf("missing resource over the bus: %v", err)
 	}
-	if v, err := s.entityLinks().AllLinks(t.Context()); err != nil || v.Revision != 0 || len(v.Links) != 0 {
-		t.Errorf("refused writes changed graph: %+v, %v", v, err)
+	var v proto.EntityLinksView
+	if w := request(s, http.MethodGet, "/api/v1/entities/links", ""); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Revision != 0 || len(v.Links) != 0 {
+		t.Errorf("refused writes changed graph: %d %s", w.Code, w.Body)
 	}
 }
 
