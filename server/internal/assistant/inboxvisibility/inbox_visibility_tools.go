@@ -1,4 +1,4 @@
-package assistant
+package inboxvisibility
 
 import (
 	"context"
@@ -13,9 +13,9 @@ func inboxVisibilitySource(cfg *assistantwire.InboxVisibilityConfig, source stri
 	return cfg.AppliesTo(source)
 }
 
-// inboxVisibilityTool classifies built-in Lark tools and resolves extension tools to their source. Result filtering
+// Tool classifies built-in Lark tools and resolves extension tools to their source. Result filtering
 // uses the same classification as the pre-dispatch veto so no connector-specific spelling bypasses either boundary.
-func (s *Service) inboxVisibilityTool(name string) (source, kind string, generic, known bool) {
+func (c *Component) Tool(name string) (source, kind string, generic, known bool) {
 	switch name {
 	case "lark_messages":
 		return "lark", "messages", false, true
@@ -30,11 +30,8 @@ func (s *Service) inboxVisibilityTool(name string) (source, kind string, generic
 	case "larkcli_chats":
 		return "larkcli", "chats", false, true
 	default:
-		resolve, ok := s.ext.(interface{ InboxVisibilitySource(string) (string, bool) })
-		if !ok {
-			return "", "", false, false
-		}
-		source, ok = resolve.InboxVisibilitySource(name)
+		var ok bool
+		source, ok = c.host.ToolSource(name)
 		if !ok || source == "" {
 			return "", "", false, false
 		}
@@ -48,14 +45,14 @@ func (s *Service) inboxVisibilityTool(name string) (source, kind string, generic
 	}
 }
 
-// inboxVisibilityToolRefusal is the manager-side veto for an explicitly listed target or a read an older provider
+// ToolRefusal is the manager-side veto for an explicitly listed target or a read an older provider
 // cannot authorize. A provider declaring CapInboxVisibility performs the positive group-type preflight itself; without
 // that declaration the all-direct-chats switch fails closed instead of guessing from an unverifiable chat id.
-func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, session, origin, name string, args json.RawMessage) (proto.ToolResult, bool) {
-	if !s.isInboxModelCall(ctx, machine, session, origin) {
+func (c *Component) ToolRefusal(ctx context.Context, machine, session, origin, name string, args json.RawMessage) (proto.ToolResult, bool) {
+	if !c.host.IsInboxModelCall(ctx, machine, session, origin) {
 		return proto.ToolResult{}, false
 	}
-	source, kind, generic, known := s.inboxVisibilityTool(name)
+	source, kind, generic, known := c.Tool(name)
 	if !known {
 		return proto.ToolResult{}, false
 	}
@@ -63,7 +60,7 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 		return proto.TextResult("This chat is excluded from AI and knowledge-base reads.", true), true
 	}
 	// This is an authorization read, not a display read: a newly enabled boundary cannot wait for the cache to expire.
-	fullCfg, err := s.inboxConfigFresh(ctx)
+	fullCfg, err := c.host.InboxConfigFresh(ctx)
 	if err != nil {
 		return denied()
 	}
@@ -74,8 +71,7 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 	if !inboxVisibilitySource(cfg, source) {
 		return proto.ToolResult{}, false
 	}
-	preflight, ok := s.ext.(interface{ InboxVisibilityPreflight(string) bool })
-	providerChecks := ok && preflight.InboxVisibilityPreflight(name)
+	providerChecks := c.host.ToolPreflight(name)
 	var target struct {
 		ChatID string `json:"chat_id"`
 		Chat   string `json:"chat"`
