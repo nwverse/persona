@@ -604,6 +604,10 @@ func TestCommandGateRulesASTAntiBypass(t *testing.T) {
 			{"inline_PATH_prepend_ambient", "", `PATH=` + aliasDir + `:$PATH del -rf /tmp/x`, "deny-bin-rm", proto.CommandGateActionDeny},
 			{"export_PATH_override", "", `export PATH=` + aliasDir + `:$PATH; del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
 			{"env_PATH_override", "", `env PATH=` + aliasDir + ` del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"nested_sh_c_inline_PATH", "", `PATH=` + aliasDir + ` sh -c 'del -f /tmp/x'`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"nested_bash_c_env_PATH", "", `env PATH=` + aliasDir + ` bash -c 'del -f /tmp/x'`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"nested_sh_c_dynamic_PATH_conservative", "", `PATH="$EVIL" sh -c 'del -f /tmp/x'`, "deny-bin-rm-f", proto.CommandGateActionConfirm},
+			{"inline_PATH_does_not_leak_to_sibling_stmt", "", `PATH=` + aliasDir + ` sh -c 'echo ok'; del -f /tmp/x`, "", ""},
 			{"dynamic_PATH_conservative_confirm", "", `PATH="$EVIL_DIR" del -f /tmp/x`, "deny-bin-rm-f", proto.CommandGateActionConfirm},
 			{"benign_echo_in_alias_PATH", ambientWithAlias, `echo hello`, "", ""},
 		}

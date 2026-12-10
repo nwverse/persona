@@ -603,7 +603,9 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 		if envDyn || envScript == "" {
 			out.hasOpaque = true
 		} else {
-			extractInvocationsRecursive(envScript, depth+1, vars, out)
+			childVars := cloneConstVars(vars)
+			childVars[pathStateVarKey] = callPath
+			extractInvocationsRecursive(envScript, depth+1, childVars, out)
 		}
 	}
 
@@ -683,12 +685,16 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 		if tightDyn[tightOffset+i] {
 			out.hasOpaque = true
 		} else {
-			extractInvocationsRecursive(tightRest[i], depth+1, vars, out)
+			childVars := cloneConstVars(vars)
+			childVars[pathStateVarKey] = callPath
+			extractInvocationsRecursive(tightRest[i], depth+1, childVars, out)
 		}
 		return
 	}
 	if base == "eval" {
 		out.hasShellWrapper = true
+		childVars := cloneConstVars(vars)
+		childVars[pathStateVarKey] = callPath
 		// eval may mutate arbitrary variables in the current shell.
 		for k := range vars {
 			vars[k] = constShellVar{known: false}
@@ -696,7 +702,7 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 		if slices.Contains(tightDyn[tightOffset+1:], true) {
 			out.hasOpaque = true
 		} else if len(tightRest) > 1 {
-			extractInvocationsRecursive(strings.Join(tightRest[1:], " "), depth+1, vars, out)
+			extractInvocationsRecursive(strings.Join(tightRest[1:], " "), depth+1, childVars, out)
 		}
 		return
 	}
