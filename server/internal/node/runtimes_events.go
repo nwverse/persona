@@ -25,38 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// newRuntimeHost creates a standalone RuntimeHost bound to n.runtimes without listening yet.
-func (n *Node) newRuntimeHost() *RuntimeHost {
-	rh := &RuntimeHost{reg: n.runtimes, path: n.runtimePath(), version: n.Version, logger: n.logger, autoCompanions: n.autoCompanions}
-	if rh.reg == nil {
-		rh.reg = newRuntimeRegistry()
-	}
-	if rh.reg.logf == nil && n.logger != nil {
-		rh.reg.logf = n.logger.Printf
-	}
-	return rh
-}
-
-// listenRuntimeSocket gives n a runtime socket of its own, at runtimePath, for the connection it serves itself
-// (`--stdio` with no resident node: runtimehost.go). A resident node's Nodes share one instead.
-func (n *Node) listenRuntimeSocket(ctx context.Context) (*RuntimeHost, error) {
-	rh := n.newRuntimeHost()
-	n.runtimes = rh.reg
-	if err := rh.Listen(ctx); err != nil {
-		return nil, err
-	}
-	n.runtimeHost = rh
-	rh.attach(n)
-	return rh, nil
-}
-
-func (n *Node) runtimePath() string {
-	if n.runtimeSock != "" {
-		return n.runtimeSock
-	}
-	return RuntimeSocketPath()
-}
-
 // runtimeEvent takes a runtime's push for the hub (its list is the host's: RuntimeHost.event).
 func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage) {
 	h.mu.Lock()
@@ -149,13 +117,10 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		// Antigravity's ACP stream is live replies like Claude's (#26900): the machine's switch for the engine settles
 		// whether its text goes out at all, and, as for a Claude session's live text (livereply.go), only a session the
 		// hub watches is told: a chat nobody has open gets no full text. Its turns' presence above is kept either way.
-		// A watched session's empty delta still goes out after the switch turns off: it clears text already sent without
-		// revealing any new content.
-		if h.agent() == agyAgent {
-			watched := n.runtimes.watchedOn(h, p.SessionID)
-			if !watched || n.live.agyOff.Load() && p.Text != "" {
-				return
-			}
+		// The companion can end already published text after unwatch or after the switch turns off. Forward the empty
+		// boundary so the hub clears its retained text before a later subscription.
+		if h.agent() == agyAgent && p.Text != "" && (n.live.agyOff.Load() || !n.runtimes.watchedOn(h, p.SessionID)) {
+			return
 		}
 		n.deltaMu.Lock()
 		_ = n.peer.Notify("session.delta", params)

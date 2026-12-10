@@ -65,6 +65,7 @@ go sdk/go/ext core
 go sdk/go/exttest core
 go sdk/go/wire core
 go server/cmd/password-wasm core
+go server/cmd/persona-carrier core
 go server/cmd/persona-hub core
 go server/cmd/persona-link core
 go server/cmd/persona-manager core
@@ -167,6 +168,7 @@ go server/internal/assistant/fleetstate core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
 go server/internal/assistant/githubdiag core
+go server/internal/assistant/idleness core
 go server/internal/assistant/handoffstats core
 go server/internal/assistant/histguard core
 go server/internal/assistant/hometerm core
@@ -312,8 +314,13 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/tonecard core
+go server/internal/assistant/tonecard/tonecardadapt core
+go server/internal/assistant/tonecardstore core
+go server/internal/assistant/tonecards core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
+go server/internal/assistant/trackdispatch core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
@@ -340,6 +347,7 @@ go server/internal/builtinext core
 go server/internal/bus core
 go server/internal/buswire core
 go server/internal/cachewarm core
+go server/internal/carrier core
 go server/internal/changelogwire core
 go server/internal/channel core
 go server/internal/channel/conformance core
@@ -353,6 +361,7 @@ go server/internal/collabwire core
 go server/internal/collab core
 go server/internal/compat core
 go server/internal/compatprobe core
+go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
 go server/internal/connector/conformance core
@@ -511,6 +520,7 @@ go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
 go server/internal/settingscatalog core
+go server/internal/settingshape core
 go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core

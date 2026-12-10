@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
+
+CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill
+directory as its root. A link on `SKILL.md` can lead to another directory, so deriving the root from that resolved file
+would widen which references inspection may read. Resolve each inspection file against the skill directory and open it
+through `os.Root` so a link changed during the lookup still cannot escape.
+
 ## A reverse proxy behind an HTTP/1 server enables full duplex (2026-12-10, #28352)
 
 `httputil.ReverseProxy` over an HTTP/1 `http.Transport` reads a request body twice: up to its `Content-Length`, then
@@ -996,6 +1003,12 @@ timestamp, then use `synctest.Wait` before inspecting the completed result. This
 synchronizes the observation without fixed sleeps or a shared request counter.
 Even inside `synctest`, new `time.Sleep` calls fail the repository's sleep ratchet;
 run `scripts/ci/guards.sh` as well as the server build and race checks.
+
+## Read development update metadata from the pinned commit (#28705)
+
+A shallow `blob:none` fetch still downloads the commit's trees. Fetch the SHA captured by `ls-remote` with `tree:0`
+and read its committer date with `git log -1 --format=%cI <sha>`. Even `git show -s` can ask the promisor remote for a
+missing tree. Check the metadata repository's object store after the timestamp read to catch either source of tree downloads.
 
 ## Model connection tests must match the runtime (#1732)
 
@@ -3767,3 +3780,13 @@ Check that the connection still owns the manager ID while holding the roster loc
 replace it after event dispatch checks it. Release the lock before invalidating the apps' roster. Feature reads
 can reacquire that lock through `busRoster()`. Clients reread the affected manager's entry, and client hello and
 initial Node configuration take their module flags from the default manager.
+
+
+## Verify each part of resident node recovery separately (#28492)
+
+- A manager reconnect test should keep a registered runtime stream open and verify the socket bindings through
+  transport resume, session replacement and standby. A repeated ping can succeed after a rebind, so compare the
+  original bindings and count filesystem mutations when checking ownership.
+- With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
+  request independently. For exec, also check runner identity and the applied cursor across both images. A probe
+  that accepts a connection during descriptor validation can consume a real client from the inherited backlog.

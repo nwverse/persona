@@ -225,6 +225,31 @@ Custom assistant runtimes expose user-message context only unless they explicitl
 
 Supervision event bodies contain facts only, including the signal kind and any question-routing timeout/mode. Direction/background role context and the background startup notice likewise contain role facts, not another supervision manual. All fixed and kind-conditioned handling lives in the static fragment, not in each event. `TestSupervisionInstructionsDispatchIsolation`, `TestSupervisionInstructionsFirstStartAndWarm`, `TestAssistantSupervisionStartupResumeIsolation`, `TestCodexSupervisionDeveloperInstructionsStartResume`, `TestSupervisionWarmSpareIsolation`, `TestSupervisionCapableRuntimePolicyLifecycleAndFailClosed`, `TestCapableRuntimeSideChatSupervisesOwnTasks`, `TestCapableRuntimeLeaderAndBackgroundSupervisor` and `TestCapableRuntimeFailClosedRefusalStopsRelay` exercise dispatch, startup/resume, and capable vs. non-capable runtime isolation. The instruction and event goldens pin the bytes; the size ratchet measures the fragment once along with shared instructions and event payloads.
 
+## Tone cards
+
+**Audience: the owner; details for extension authors.** A tone card changes only the wording of what Persona writes
+(tone, length, address, phrasing, emoji), chosen per place by bindings on surface, audience, channel, a derived
+setting (`familiar`, `large_group`, `public_professional`) and conversation or contact; the full design is
+[tone cards](tone-cards.md). For assistant conversations:
+
+- The manager sends the resolved card as its own node parameter `style_instructions`, set at the same choke point as
+  `supervision_instructions` (above) but never inside it: the node joins the two only when it builds the one
+  system-layer text, so the policy's bytes, its busy rule and every supervision relay stay as they were, and a card
+  change alone never refuses a send. With no cards stored the key is never sent; once a set was saved, a conversation
+  the manager knows never carries a card gets `""`, which clears one it kept (a demoted direction chat), and one it
+  cannot classify keeps what it had.
+- The background supervisor and its rounds, briefs for Agents, Agent-to-Agent messages, spawned, sub-agent and meeting
+  conversations, Agent sessions and guests never get a card; the shared `CLAUDE.md` / `AGENTS.md` is identical with
+  and without cards.
+- Owner-facing conversations also get the card as a "Tone card" section of the live snapshot, because a resumed Claude
+  conversation keeps its system prompt until compaction ("Live snapshots and prefix caching" below): a saved card then
+  applies from the next message.
+- A scheduled task run into an existing conversation uses that conversation's card; a task's own conversation resolves
+  the `briefing` surface ("Scheduled tasks" below).
+- The name the owner gave the assistant replaces the hard-coded "Persona" in the prompts that state the assistant's
+  identity, through the manager's hello, with or without a card (the design asks for the name in every prompt); the
+  default name and look keep them byte-identical ([tone cards](tone-cards.md), "The assistant's name").
+
 ## Per-criterion acceptance progress (#3635)
 
 `todo_supervision.done_when` remains the ordered list of criterion text. The additive
@@ -1171,7 +1196,7 @@ Current main chat's first message on 11-01 after 46 idle hours: 254k rewritten, 
   Measured on one synthetic snapshot (`TestSnapshotBoundsAmbientDetail`: 300 finished-unread and 300 done agents, 200 ordinary unread chats, a profile of 12 tiers each with a 100-character description, 5 more candidates and 8 older names, on top of every other section filled): rendered without the budget it went from 15,388 to 10,297 characters, and as sent from a block cut at 5,561 characters, which ended after the needs-you agents and lost the awaiting-reply agents, the chats that @ the user, the plan cards and the failed scheduled runs, to 4,461 characters, uncut. The same input for a round without a lookup (`TestSnapshotKeepsTierPurposesWithoutALookup`) is still cut, at 5,681 characters: the 12 spelled-out tiers alone are about 3,700.
   Free text is clipped where the snapshot is taken (an agent's line 160 characters, a plan step 60, a task's title 60 and current step 80, a report 160, an approval's title and gate 60, scheduled follow-ups the next eight and Inbox follow-ups the next five). Past the budget, sections are trimmed in order, least needed first: waiting agents, daily routines, Inbox follow-ups, scheduled follow-ups, the knowledge digest, unanswered questions, results waiting for verification, the open-to-do index's titles and links (keeping its IDs), tasks, approvals.
   A section left out keeps its heading and its count and names the tool that lists it (`assistant/snapshot_omitted.md`), or says to open the Inbox in the App for Inbox follow-ups: never "none", never missing, since the node sends only changed sections and a missing one would read as unchanged. Never left out: agents waiting for the user or for a reply (unread ones that stopped on the user's decision included), plan cards waiting for "Start", failed scheduled runs, the calendar and @me chats. If that is still too long, the block is cut and ends with `assistant/snapshot_cut.md`.
-- The raw hub snapshot puts the open-to-do total and `todo_list` entrance immediately after the time, before Agent details, so a hard cut still leaves a way to find the work. After the urgent Agent lists it carries an ID/title index of up to 100 open to-dos, regardless of origin or age (a question to-do is left to its own snapshot line only while that line shows it; once its ask record is pruned it is listed like any other); beyond that it keeps the total and points to `todo_list`. Under budget pressure titles and links are dropped from this index before the separate task-detail section is omitted. Full task details remain limited to 12, with open work ahead of recent closed conversation tasks. Showing a personal to-do does not enroll it for supervision or start an Agent.
+- The raw hub snapshot puts the global open-to-do total and `task_list` entrance near the top, so a hard cut still leaves a way to find the work. The ID/title index holds up to 100 open to-dos. A question to-do uses its own snapshot line while the ask record is still shown. Full task details hold up to 12 rows, with active open work ahead of unstarted tasks and recent closed work. Each conversation selects up to three unstarted tasks from its scope, favoring overdue tasks or those due within 24 hours, then high-priority tasks. When more unstarted tasks are in scope, the preview appears in the details and a single count points to `task_list` for the rest. If the snapshot still exceeds its budget, the fitter folds the preview into that count before omitting other sections, including the knowledge digest and daily routines. Showing a personal to-do does not enroll it for supervision or start an Agent.
 
 ### Recently notified in the snapshot (#20904)
 
