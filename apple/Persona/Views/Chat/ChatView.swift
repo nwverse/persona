@@ -1677,7 +1677,7 @@ struct ChatView: View {
             rise = how == .rising ? workRise(id) : 0
             pin.hold(id, from: id, slow: true, rise: rise, keep: anchored)
         }
-        if wasOpen { scratch.foldedAt = .now }
+        if wasOpen { scratch.foldedAt = .now; scratch.foldedAnchored = anchored }
         // Not taking the list: while the header settles nothing pulls it away (the pin has it) and nothing is held
         // back (the running turn opened at the newest keeps growing: it froze, #1046); then the chat goes on as before.
         holdFollow(anchored: anchored)
@@ -2679,7 +2679,16 @@ struct ChatView: View {
                 // Flipped: the scroll view's bottom edge is the top of the screen.
                 position.scrollTo(id: key, anchor: .bottomLeading)
                 try? await Task.sleep(for: .milliseconds(100))
-                if let y = scratch.workHeadY[key], scratch.listFrame.height > 0 { scrollList(to: chrome.offset + (target - y)) } // > 0: too high, toward older lowers it
+                // The rest on the list itself, as the pin moves it (`ChatPin.list`): a point asked of `ScrollPosition`
+                // was taken now as the offset, now as the offset past the content inset at the newest end (80 pt), and
+                // the header was left that much short, under the top bar (y 69 for 149, 2026-12-10), where the pin then
+                // kept it.
+                if let y = scratch.workHeadY[key], scratch.listFrame.height > 0, let list = pin.list {
+                    position = ScrollPosition(idType: String.self)
+                    // > 0: too high; toward older lowers it.
+                    let x = list.contentOffset.x
+                    list.setContentOffset(CGPoint(x: x, y: list.contentOffset.y + (target - y)), animated: false)
+                }
                 try? await Task.sleep(for: .milliseconds(100))
                 pin.hold(key, slow: true, keep: true)
             }
@@ -3805,6 +3814,8 @@ struct ChatView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     footerComposer()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if abs(footerRoom.composer - $0) >= 1 { footerRoom.composer = $0 } }
+                        .onDisappear { footerRoom.composer = 0 }
                 }
             }
             return AnyView(column)
@@ -4304,7 +4315,12 @@ struct ChatView: View {
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(TapGesture().onEnded { menu.dismiss(); Keyboard.dismiss() })
         // Only the user's own scrolling closes the bar; content streaming in also moves the offset (.animating).
-        .onScrollGeometryChange(for: ListScroll.self, of: { ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x, top: $0.contentInsets.top, content: $0.contentSize.height) }) { old, new in
+        .onScrollGeometryChange(for: ListScroll.self, of: {
+            ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x,
+                       top: $0.contentInsets.top, content: $0.contentSize.height,
+                       shown: $0.containerSize.height + $0.contentInsets.top + $0.contentInsets.bottom - under,
+                       farthest: $0.contentSize.height - $0.containerSize.height - $0.contentInsets.top)
+        }) { old, new in
             #if os(iOS)
             scratch.observeQuestionReads(questionLayout)
             #endif
@@ -4318,10 +4334,29 @@ struct ChatView: View {
             // list drew nothing there, ever: the content area blank, nothing to drag, no new line arriving in a held-back
             // chat to lay it out again, until the app was killed (#686). It is built again; all of it fits, so nothing
             // of where it was is lost. Nothing above to read any more either: it follows again.
-            if new.content < old.content, new.content <= new.height, old.content > old.height,
-               Date.now.timeIntervalSince(scratch.foldedAt) < 1.5, !scratch.userDragging {
+            // Fits on one screen by what the page shows of the list (`shown`): `height` leaves out the content insets
+            // (80 pt at each end in Persona's chat, 2026-12-09), and a work line folded to about 600 pt there, shorter
+            // than the screen and longer than `height`, was left blank now and then (ScrollToBottomTests' testC).
+            // The content goes in two steps, up to a second apart (3400, 1300, 600 pt): after the first, the list already
+            // rested past the end of what was left, blank and with ↓ up for that second. Left past its end after folding
+            // a line it held anchored (opened at the newest end, and going back there now), it is built again then too.
+            // Not after a fold where the user reads: at the oldest end the list rests past it for a moment too, and the
+            // scroll view puts it back, the tapped row under the finger (`KeepTappedRowTests`); built again, it went to
+            // the newest end.
+            if new.content < old.content, Date.now.timeIntervalSince(scratch.foldedAt) < 1.5, !scratch.userDragging,
+               new.content <= new.shown && old.content > old.shown
+                || scratch.foldedAnchored && new.offset > new.farthest + 0.5 {
                 listBuild += 1
                 setFollow { $0.follow() }
+                // Built again, the list goes to its newest end, and SwiftUI did not always report that last move: the
+                // page kept the offset from before (49 pt short) and took the chat for one not at its newest. Read from
+                // the list.
+                Task { @MainActor in
+                    for _ in 0..<12 where (pin.measuredNewestGap ?? .infinity) > 0.5 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                    reconcileNewestGeometry()
+                }
             }
             scratch.atNewest = new.offset <= -new.top + 0.5
             scratch.newestGap = new.offset + new.top
@@ -5447,9 +5482,21 @@ struct ChatView: View {
     /// The fog over the list's end: clear `newestGap` above the footer, where the newest message rests, and solid from
     /// the bottom of the capsules behind the footer down to the list's bottom edge. A fixed size at the list's bottom:
     /// scrolling and typing do not draw it again.
+    ///
+    /// Over a floating composer the list runs on under the glass, so the fog stops at the composer's top: it is solid
+    /// behind what the footer holds above the composer (the capsule row, cards, the queue) and the gap down to it, and
+    /// fades out over `newestGap` above them, so scrolled messages do not read through between those (#28095). With
+    /// nothing over the composer there is no fog at all.
     @ViewBuilder private func footerFog(under: CGFloat) -> some View {
         if !floatsComposer {
             FooterFog(height: Self.newestGap + under, solid: under > 0 ? Self.underDockSolid : 0)
+        } else if footerRoom.composer > 0 {
+            // The footer: what is over the composer, `Space.m` (the column's spacing), the composer, `Space.s` (its padding).
+            let above = footerRoom.footer - footerRoom.composer - Theme.Space.s - Theme.Space.m
+            if above > 1 {
+                FooterFog(height: above + Theme.Space.m + Self.newestGap, solid: above + Theme.Space.m)
+                    .padding(.bottom, footerRoom.composer + Theme.Space.s + paneSafeBottom)
+            }
         }
     }
 
@@ -9612,6 +9659,11 @@ private struct ListScroll: Equatable {
     /// The content inset at the newest end (the offset there is minus this).
     var top: CGFloat = 0
     var content: CGFloat = 0
+    /// What the page shows of the list, over the footer: `height` with the content insets at both ends, which
+    /// `containerSize` leaves out. Content no longer than this fits on one screen.
+    var shown: CGFloat = 0
+    /// The farthest offset the content lets the list rest at, toward the oldest end.
+    var farthest: CGFloat = 0
 }
 
 /// The composer's draft, read in a body of its own: the footer around it (cards, dock, the composer's own view) is not
@@ -9985,6 +10037,9 @@ final class ChatScratch {
     #endif
     /// When a work line was last folded (the list may follow again if that leaves it at the newest end).
     var foldedAt = Date.distantPast
+    /// That fold was of a line held anchored (`ChatFollow.hold(anchored:)`: opened at the newest end), and the list
+    /// goes back to the newest end from it; not one folded where the user reads.
+    var foldedAnchored = false
     /// Where the lazy stack last placed its first row, the end sentinel, from the stack's top (0 when laid out right;
     /// `ChatView.mendMisplacedStart`), and when the list was last built again for it.
     var startY: CGFloat = 0
