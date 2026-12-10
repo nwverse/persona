@@ -243,7 +243,8 @@ func (c *ttsClient) streamPCM(ctx context.Context, text, voice string, onChunk f
 // without it:
 //   - until a request with "stream": true has worked on this client, any HTTP 400/422 or event stream
 //     (an endpoint that rejects unknown fields need not name the field). Streaming stops for the call
-//     only when that plain resend is not a 400/422 itself (then the request, not the field, was bad);
+//     only when the endpoint answers that plain resend with audio or a status other than 400/422 (a
+//     400/422 means the request, not the field, was bad; a network error proves nothing);
 //   - after that, only an event stream or a 400/422 naming the field, and streaming stops only when the
 //     plain resend works.
 func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts ttsPieceOpts, onChunk func(pcm []byte, rate int) error) error {
@@ -260,7 +261,8 @@ func (c *ttsClient) streamPiece(ctx context.Context, text, voice string, opts tt
 	plain := c.streamOnce(ctx, text, voice, false, opts, onChunk)
 	refused := plain == nil
 	if !accepted {
-		refused = !ttsBadRequest(plain) && ctx.Err() == nil
+		var status *ttsStatusError
+		refused = plain == nil || errors.As(plain, &status) && !ttsBadRequest(plain)
 	}
 	if refused && !c.streamRefused.Swap(true) && c.logf != nil {
 		c.logf("tts: the speech endpoint refused \"stream\": true; sending pieces without it")

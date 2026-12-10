@@ -386,8 +386,8 @@ type ttsPiece struct {
 	units int // speech units (ttsSpeechUnits)
 }
 
-// ttsFlight is one request for a piece. Its audio is buffered without a bound (a piece is a few
-// hundred KiB at most) so a piece answered ahead never stalls on the piece being played.
+// ttsFlight is one request for a piece. Its audio is buffered in full, up to ttsMaxPieceBytes (16 MiB;
+// a piece is a few hundred KiB), so a piece answered ahead never stalls on the piece being played.
 type ttsFlight struct {
 	piece     ttsPiece
 	send      int // 1-based send of this piece

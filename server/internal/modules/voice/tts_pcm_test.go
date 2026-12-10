@@ -1138,3 +1138,53 @@ func TestTTSNamesStream(t *testing.T) {
 		}
 	}
 }
+
+func TestTTSClientNetworkErrorOnPlainResendKeepsStreaming(t *testing.T) {
+	// The plain resend of a refused piece meets a dropped connection: that proves nothing about the field,
+	// so streaming stays on until a plain resend is actually answered.
+	var mu sync.Mutex
+	var streams []bool
+	plain := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ttsSpeechRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		streams = append(streams, req.Stream)
+		if !req.Stream {
+			plain++
+		}
+		n := plain
+		mu.Unlock()
+		switch {
+		case req.Stream:
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		case n == 1:
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		default:
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write(buildTestPCM(10, 1))
+		}
+	}))
+	defer srv.Close()
+	cli := newTTSClient(ttsClientConfig{speechURL: srv.URL + "/v1/audio/speech", httpClient: srv.Client()})
+	speak := func(text string) error {
+		return cli.streamPCM(context.Background(), text, "voice-a", func([]byte, int) error { return nil })
+	}
+	if err := speak("Dropped."); err == nil {
+		t.Fatal("want the dropped connection's error")
+	}
+	if cli.streamRefused.Load() {
+		t.Fatal("a network error on the plain resend turned streaming off")
+	}
+	if err := speak("Answered."); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(streams, []bool{true, false, true, false}) || !cli.streamRefused.Load() {
+		t.Fatalf("stream flags %v, refused %v: want [true false true false], streaming off after the answered resend", streams, cli.streamRefused.Load())
+	}
+}

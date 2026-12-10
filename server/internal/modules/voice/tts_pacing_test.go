@@ -510,3 +510,37 @@ func TestTTSBridgeLogNeverShowsNegativeTimes(t *testing.T) {
 		t.Fatalf("negative or missing times in the log: %q", logs)
 	}
 }
+
+func TestTTSBridgeCutsOffAPieceThatNeverEnds(t *testing.T) {
+	var endlessSends atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		if !strings.HasPrefix(req.Input, "Endless") {
+			_, _ = w.Write(buildTestPCM(4800, 7)) // 200 ms
+			return
+		}
+		endlessSends.Add(1)
+		chunk := buildTestPCM(32768, 1) // 64 KiB
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	errs, logs, _ := runScripted(t, srv, "Endless audio here. Next one plays.")
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "cut short") || !strings.Contains(errs[0].Error(), "16 MiB") {
+		t.Fatalf("errors %v, want the endless piece cut short at 16 MiB", errs)
+	}
+	if n := endlessSends.Load(); n != 1 {
+		t.Fatalf("the endless piece was sent %d times, want once (its audio already played)", n)
+	}
+	if line := strings.Join(logs, "\n"); !strings.Contains(line, "2 pieces") || !strings.Contains(line, "cut short 1") {
+		t.Fatalf("log %q, want both pieces counted and one cut short", logs)
+	}
+}
