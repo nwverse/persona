@@ -157,9 +157,8 @@ type undeliveredBook struct {
 	// seen: the status each conversation with kept messages last had in its computer's session list, and whether it
 	// was compacting (by machine and conversation). A list wakes the kept messages only when it shows a change, not
 	// every time it comes (#17094); a compaction that settles while the status stays idle is a change (#18881).
-	seen  map[string]string
-	wake  chan struct{}
-	start sync.Once
+	seen map[string]string
+	wake chan struct{}
 }
 
 func (s *Service) undeliveredLocked(ctx context.Context) bool {
@@ -604,8 +603,8 @@ func (s *Service) undeliveredPass(ctx context.Context, now time.Time) {
 			b.mu.Lock()
 			delete(b.sending, id)
 			b.mu.Unlock()
-			if machine != "" && !s.hasWaitingUndelivered(id) && s.queuedFor(id) > 0 {
-				go s.drainConversations(machine, []string{id})
+			if machine != "" && !s.hasWaitingUndelivered(id) {
+				s.drainQueued(machine, id)
 			}
 		}()
 	}
@@ -679,12 +678,11 @@ func (s *Service) undeliveredSend(ctx context.Context, id string) string {
 		b.mu.Lock()
 		m := s.keptLocked(id, k.ID)
 		var saveErr error
-		var settle supervisorSettle
-		settles := false
+		settle := func(context.Context) {}
 		switch {
 		case err == nil:
 			s.dropKeptLocked(id, k.ID)
-			settle, settles = s.claimKeptSupervisorSettleLocked(k)
+			settle = s.claimKeptSettleLocked(k)
 			s.logf("undelivered: sent a kept message to %s after %d tries", short(id), k.Attempts)
 		case errors.Is(err, errKeptSignedOut):
 			b.recordRevocationLocked(k.CredentialID)
@@ -739,7 +737,7 @@ func (s *Service) undeliveredSend(ctx context.Context, id string) string {
 			s.logf("undelivered: %s still does not take a kept message (try %d): %v", short(id), k.Attempts+1, err)
 		}
 		b.mu.Unlock()
-		s.settleKeptSupervisorChoice(ctx, k, settle, settles)
+		settle(ctx)
 		if saveErr != nil {
 			// The saved mark of the try stays, in memory too: the next pass only looks for it.
 			s.logf("undelivered: the outcome of a try to %s is not saved: %v", short(id), saveErr)
@@ -777,10 +775,10 @@ func (s *Service) undeliveredLook(ctx context.Context, id string, k keptMessage)
 	b.mu.Lock()
 	if landed {
 		s.dropKeptLocked(id, k.ID)
-		settle, settles := s.claimKeptSupervisorSettleLocked(k)
+		settle := s.claimKeptSettleLocked(k)
 		b.mu.Unlock()
 		s.logf("undelivered: a kept message to %s whose try was in doubt is in the conversation, taken as delivered", short(id))
-		s.settleKeptSupervisorChoice(ctx, k, settle, settles)
+		settle(ctx)
 		return true
 	}
 	defer b.mu.Unlock()
@@ -904,7 +902,7 @@ func (s *Service) deliverKept(ctx context.Context, k keptMessage) (doubt bool, e
 	revoked = s.undelivered.revoked[k.CredentialID]
 	s.undelivered.mu.Unlock()
 	if revoked {
-		s.humanSent.voidSend(k.Session, k.ID)
+		s.voidHumanSend(k.Session, k.ID)
 		return false, errKeptSignedOut
 	}
 	tried := time.Now()
@@ -1013,8 +1011,8 @@ func (s *Service) undeliveredRoutes() {
 		}, func(ctx context.Context, machine string) {
 			s.forgetOwnerRelayLater(ctx, sid, mid)
 			s.publish(ctx)
-			if machine != "" && !s.hasWaitingUndelivered(sid) && s.queuedFor(sid) > 0 {
-				go s.drainConversations(machine, []string{sid})
+			if machine != "" && !s.hasWaitingUndelivered(sid) {
+				s.drainQueued(machine, sid)
 			}
 		})
 	})
