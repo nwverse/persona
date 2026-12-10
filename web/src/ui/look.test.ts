@@ -86,6 +86,21 @@ describe("主题色", () => {
     expect(document.getElementById("persona-accent")!.textContent).toContain("--user-bubble");
   });
 
+  it("restores Reply highlights without overriding page or terminal accents", () => {
+    setAccentChoice("coral");
+    expect(document.getElementById("persona-accent")).not.toBeNull();
+    setAccentChoice("reply-highlight");
+    expect(accentChoice()).toBe("reply-highlight");
+    expect(document.documentElement.dataset.accent).toBe("reply-highlight");
+    expect(document.getElementById("persona-accent")).toBeNull();
+    delete document.documentElement.dataset.accent;
+    applyLook();
+    expect(document.documentElement.dataset.accent).toBe("reply-highlight");
+    setAccentChoice("default");
+    expect(accentChoice()).toBe("default");
+    expect(document.documentElement.dataset.accent).toBeUndefined();
+  });
+
   it("follows the persona's accent, and is the default while the persona brings none", () => {
     setAccentChoice("persona");
     expect(document.documentElement.dataset.accent).toBeUndefined();

@@ -1,12 +1,14 @@
 // Settings › Advanced › Appearance's "Theme color", "Font" and "Sidebar icons" (#13398), and General's "Text size"
 // (ui/look.ts; the app's ThemeColorPicker and StyleSettingsPage's "Text size"), plus General's "Recent chats in the
 // sidebar" (lib/sidebar-recent.ts). Moving the rows changed no component and no browser storage key.
-import { useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
+import { useContext, useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { t } from "../../i18n";
 import { Button, cx } from "../../ui/atoms";
 import { pageToken } from "../../ui/extension-theme";
 import { setTone, TONES, toneToken, useTone, type Scheme, type Tone } from "../../ui/tone";
 import { useActiveExtensionTheme } from "../../ui/ExtensionThemePicker";
+import { contentThemeKey } from "../../ui/extension-theme-choice";
+import { PaletteContext } from "../../ui/extension-theme-provider";
 import { Icon } from "../../ui/icons";
 import {
   ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
@@ -44,7 +46,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { AgentIconPreview, PhoneNavPreviews, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { AgentIconPreview, PhoneNavPreviews, ReplyHighlightPreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
@@ -59,7 +61,7 @@ const darkNow = () => document.documentElement.classList.contains("dark");
 
 /** The accent a theme color gives a scheme in one of its tones: the same contrast floor as accentTokens; "Default"'s is styles.css's own. */
 function accentIn(c: AccentChoice, personaAccent: Pair | null, scheme: Scheme, tone: Tone): string {
-  const pair = c === "default" ? null : c === "persona" ? personaAccent : PRESET_COLORS[c].accent;
+  const pair = c === "default" || c === "reply-highlight" ? null : c === "persona" ? personaAccent : PRESET_COLORS[c].accent;
   return pair ? accentTokens(pair, undefined, { [scheme]: tone })[scheme]["--accent"] : pageToken("accent", scheme, tone);
 }
 
@@ -72,10 +74,12 @@ export function ThemeColorPicker() {
   const tones = { light: useTone("light"), dark: useTone("dark") };
   const personaAccent = usePersonaAccent();
   const persona = usePersona();
-  const extension = useActiveExtensionTheme();
+  const palette = useContext(PaletteContext);
+  const contentTheme = choice === "reply-highlight" ? palette.content.find((theme) => contentThemeKey(theme) === palette.selected) : undefined;
+  const extension = useActiveExtensionTheme() ?? contentTheme;
   const scheme = useSyncExternalStore(subscribeScheme, darkNow) ? "dark" : "light";
-  const options: AccentChoice[] = ["default", ...(personaAccent || choice === "persona" ? (["persona"] as const) : []), ...ACCENT_PRESETS];
-  const disc = (c: AccentChoice) => accentIn(c, personaAccent, scheme, tones[scheme]);
+  const options: AccentChoice[] = ["default", ...(personaAccent || choice === "persona" ? (["persona"] as const) : []), ...ACCENT_PRESETS, "reply-highlight"];
+  const disc = (c: AccentChoice) => c === "reply-highlight" ? "var(--reply-highlight-strong)" : accentIn(c, personaAccent, scheme, tones[scheme]);
   const sub = (c: AccentChoice) => (c === "persona" ? (personaAccent ? persona.name : t("ui-look.persona_none")) : t(`ui-look.${c}_sub`));
   return (
     <div className="px-4 py-3" data-settings-row="theme-color">
@@ -100,7 +104,7 @@ export function ThemeColorPicker() {
                 style={selected ? { boxShadow: `inset 0 0 0 2px ${color}` } : undefined}
               >
                 {/* the disc is data (a color to choose), like the persona picker's swatches */}
-                <span className="flex size-full items-center justify-center rounded-full text-white shadow-hairline" style={{ background: color }}>
+                <span className="flex size-full items-center justify-center rounded-full text-white shadow-hairline" style={{ background: color, color: c === "reply-highlight" ? "var(--page)" : undefined }}>
                   {selected && <Icon name="check" size={14} stroke={2.6} />}
                 </span>
               </span>
@@ -111,6 +115,7 @@ export function ThemeColorPicker() {
           );
         })}
       </div>
+      <ReplyHighlightPreview selected={choice === "reply-highlight" && !extension} />
       {extension && <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.extension_over", { name: extension.name })}</p>}
     </div>
   );

@@ -383,7 +383,7 @@ export function MessageActions({
             : "absolute top-2 right-2 rounded-[8px] bg-surface px-0.5 shadow-hairline",
         )}
       >
-        {side && ts && !latest && <span className="mr-1 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
+        {side && ts && !latest && <span data-reply-meta className="mr-1 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
         {actions
           .filter((a) => !(side && (a.key === "forward" || a.key === "context")))
           .map((a) => {
@@ -447,7 +447,7 @@ export function MessageActions({
           >
             <Icon name="more" size={14} />
           </button>
-          {pinned && ts && <span data-latest-time className="-ml-3 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
+          {pinned && ts && <span data-latest-time data-reply-meta className="-ml-3 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
           {usage && (
             <Suspense fallback={null}>
               <TurnUsage usage={usage} ms={usageMs} ttftMs={ttftMs} persona={chat?.assistant} touch />

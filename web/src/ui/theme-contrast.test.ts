@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 vi.mock("../styles.css?raw", () => ({ default: "" }));
 import { extensionThemeTokens } from "./apply-extension-theme";
-import { contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST } from "./extension-theme";
+import { contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST, pageToken } from "./extension-theme";
 import { ACCENT_PRESETS, accentTokens, PRESET_COLORS } from "./look";
 import { COLORS } from "../lib/extension-ui-v6";
 import { BUILTIN_PAGE_COLORS } from "../lib/sidebar-icons";
@@ -40,6 +40,26 @@ function tokens(scheme: "light" | "dark"): Record<string, string> {
   const block = (scheme === "light" ? /:root\s*\{([^}]+)\}/ : /\.dark\s*\{([^}]+)\}/).exec(css)?.[1] ?? "";
   return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*(#[0-9a-f]{3,8})\s*;/gi)].map((m) => [m[1], m[2]]));
 }
+
+describe("Reply highlights contrast", () => {
+  for (const [index, scheme] of (["light", "dark"] as const).entries()) {
+    it(`${scheme}: text and the neutral bubble read on every built-in tone`, () => {
+      const color = (role: string) => [...css.matchAll(new RegExp(`--reply-highlight-${role}:\\s*(#[0-9a-f]{6})\\b`, "gi"))][index]?.[1] ?? "";
+      for (const role of ["strong", "code", "link", "meta"]) {
+        const foreground = color(role);
+        expect(foreground, role).toMatch(/^#[0-9a-f]{6}$/i);
+        for (const tone of TONES) {
+          for (const background of BACKGROUNDS) {
+            expect(contrast(foreground, pageToken(background, scheme, tone)), `${tone} ${role} on ${background}`).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+      for (const tone of TONES) {
+        expect(contrast(pageToken("ink", scheme, tone), color("bubble")), tone).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+  }
+});
 
 describe("default palette contrast", () => {
   for (const scheme of ["light", "dark"] as const) {

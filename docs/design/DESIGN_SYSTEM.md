@@ -235,6 +235,11 @@ the active tone made translucent with `color-mix`, never a fixed tint: a tinted 
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
 
+Web's **Reply highlights** theme color pairs a pink strong, green inline code, and a blue underlined web link with
+neutral sent bubbles and muted reply times. The light and dark `--reply-highlight-*` tokens live in `web/src/styles.css`
+and meet the small-text contrast floor on built-in tones. The Appearance picker previews the same conversation before
+and after. File links, code blocks, cards, and terminal output use their own styles.
+
 ### 2.2 Typography
 
 Apple levels (`apple/Shared/Design/Theme.swift:286-376`). On iOS each is a Dynamic Type text style.

@@ -4365,7 +4365,9 @@ Theme color, extension theme, interface/code fonts and sidebar icon colors are i
 These choices and the default appearance (Match system / Light / Dark, `persona.theme`, `src/views/theme.ts`) are taken by every open tab of the browser at once: the others follow through the `storage` event, and their Settings show the new choice.
 The defaults add nothing to the page (no attribute, no stylesheet), so the default look is pixel-identical to before.
 
-- **Theme color** (`persona.accent`): Default (the web app's own blue), Match avatar (only shown when the current avatar has `colors.accent`), and five fixed color schemes, with values taken from iOS's `ColorSpec`.
+- **Theme color** (`persona.accent`): Default (the web app's own blue), Match avatar (only shown when the current avatar has `colors.accent`), fixed color schemes, and Reply highlights.
+  Reply highlights changes chat prose, the user's bubble, and reply timing text. It follows light and dark appearance
+  and has a before/after preview in Settings. Choose Default to go back. Extension themes still take precedence.
   Once chosen, it adds `data-accent` to `<html>` and inserts a `<style id="persona-accent">` that overrides only four tokens: `--accent`, `--accent-ink`, `--accent-tint`, and `--user-bubble`.
   The accent must be ≥ 3:1 against every page background and the text color ≥ 4.5:1; if not, it is pushed toward black (light) or white (dark) until it is, using the same function as extension themes (`meetContrast`). Coral orange in light mode ends up a touch darker because of this.
   System blue and Lark blue use iOS's light bubbles. The others are white text on colored bubbles on iOS, but the web bubbles have dark text, so they use a light tint derived from the accent instead.

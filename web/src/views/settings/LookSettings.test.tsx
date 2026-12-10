@@ -160,21 +160,21 @@ describe("主题色's options", () => {
 
   it("has no 跟随形象 while the persona brings no colors", async () => {
     const radios = await draw();
-    expect(radios).toHaveLength(1 + ACCENT_PRESETS.length);
+    expect(radios).toHaveLength(2 + ACCENT_PRESETS.length);
     expect(radios.some((r) => r.getAttribute("aria-label")?.startsWith("跟随形象"))).toBe(false);
   });
 
   it("offers 跟随形象 when the persona brings an accent", async () => {
     setPersonaAccent({ light: "#94600a", dark: "#b47a0c" });
     const radios = await draw();
-    expect(radios).toHaveLength(2 + ACCENT_PRESETS.length);
+    expect(radios).toHaveLength(3 + ACCENT_PRESETS.length);
     expect(radios[1]!.getAttribute("aria-label")).toMatch(/^跟随形象/);
   });
 
   it("keeps 跟随形象 in sight once chosen, saying this persona has none", async () => {
     setAccentChoice("persona");
     const radios = await draw();
-    expect(radios).toHaveLength(2 + ACCENT_PRESETS.length);
+    expect(radios).toHaveLength(3 + ACCENT_PRESETS.length);
     expect(radios[1]!.getAttribute("aria-checked")).toBe("true");
     expect(radios[1]!.getAttribute("aria-label")).toBe("跟随形象，该形象未设置");
   });
@@ -198,12 +198,23 @@ describe("主题色's options", () => {
     await refreshPersonas();
     expect(savedPersonaAccent()).toEqual({ light: "#2255a0", dark: "#6ba0e8" });
     const radios = await draw();
-    expect(radios).toHaveLength(2 + ACCENT_PRESETS.length);
+    expect(radios).toHaveLength(3 + ACCENT_PRESETS.length);
     const matchAvatar = radios[1] as HTMLButtonElement;
     expect(matchAvatar.getAttribute("aria-label")).toBe("跟随形象，Mikan");
     await act(async () => matchAvatar.click());
     expect(document.documentElement.dataset.accent).toBe("persona");
     expect(document.getElementById("persona-accent")?.textContent).toContain("--accent: #2255a0;");
+  });
+
+  it("selects Reply highlights and updates its live preview", async () => {
+    const radios = await draw();
+    const highlight = radios.find((radio) => radio.getAttribute("aria-label")?.startsWith(t("ui-look.reply-highlight"))) as HTMLButtonElement;
+    const after = host.querySelector('[data-reply-highlight-preview="after"]');
+    expect(after?.getAttribute("data-selected")).toBe("false");
+    act(() => highlight.click());
+    expect(highlight.getAttribute("aria-checked")).toBe("true");
+    expect(after?.getAttribute("data-selected")).toBe("true");
+    expect(localStorage.getItem("persona.accent")).toBe("reply-highlight");
   });
 });
 
