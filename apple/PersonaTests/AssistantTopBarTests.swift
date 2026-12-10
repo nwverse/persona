@@ -325,7 +325,7 @@ struct AssistantTopBarTests {
         #expect(ids(waiting.waiting) == ["w1"] && waiting.running.isEmpty && waiting.unread.isEmpty)
         #expect(waiting.foldAfter == .waiting)
         #expect(waiting.folded == [.waiting: 1, .running: 3, .unread: 2])
-        #expect(AssistantSidebarGroups.attentionLimit == 8)
+        #expect(AssistantSidebarGroups.attentionLimit == 3)
     }
 
     /// The fold row names how many it holds and of which kinds (#28606).

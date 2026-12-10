@@ -2813,9 +2813,11 @@ nonisolated enum AssistantSidebarGroups {
     static let recentLimit = 5
 
     /// How many chats Waiting for You, Running and Unread show together above Recent before a row folds the rest
-    /// (#28606). A number picked, not measured from anyone's chats; on the smallest iPhone the start of Recent still
-    /// shows on the drawer's first screen with this many. Fixed here: no setting changes it, on iPhone or iPad.
-    static let attentionLimit = 8
+    /// (#28606). Not measured from anyone's chats: 8 was picked first, then lowered to the most that still leaves the
+    /// start of Recent (its heading and first chat) on the drawer's first screen of the smallest iPhone (iPhone SE, 3rd
+    /// generation, default text size) with all three sections and the fold row showing; 4 hid that first chat.
+    /// Fixed here: no setting changes it, on iPhone or iPad.
+    static let attentionLimit = 3
 
     /// What takes none of Recent's places (#28606): a chat waiting on you (a question or an approval, or a reply that
     /// asked you something), one at work, one holding a reply nobody has read. Just Finished stays an ordinary chat.
