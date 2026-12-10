@@ -16,7 +16,7 @@ and nothing else (`server/internal/assistant/ownerwords`, wired in `server/inter
 | --- | --- | --- | --- |
 | A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected; and nothing from a conversation an extension opened (`source.ExtensionOpened`: origin `extension` or `lark_agent`, or any `opened_by`, read from the origins book, `db.ConversationOrigins`, once a page has a line to keep, #24949), whose user lines are the extension's prompt and relays, not the owner's; nor from a guest conversation that answers someone else (`source.AnswersSomeoneElse`: every guest but a meeting's room, read from the guests book, `db.GuestConversations`, #25203), whose user lines are another person's or its opener's script whichever token opened it | `persona`, `owner_app` |
 | A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` with `source.OwnerInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
-| A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer, nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
+| A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer (a line under six runes, an owner's "ok", is matched whole and only by a call that may have gone to its own session: not one aimed at another herdr pane, nor an `agent_send` naming another session, #28730), nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
 
 Lines left out:
 
@@ -210,7 +210,7 @@ input, never a rule.
 
 ```sh
 personad assistant owner-utterances triage --since 2026-11-20T00:00:00Z --until 2026-12-04T00:00:00Z --dry-run \
-  --model-file model.json [--lang zh-Hans] [--rows] [--allow-other-model] [--concurrency N]
+  --model-file model.json [--lang zh-Hans] [--rows] [--allow-other-model] [--concurrency N] [--queue]
 ```
 
 It reads the window's lines as the backfill's dry run keeps them (so it needs no queue yet), sorts them as rounds
@@ -224,7 +224,12 @@ run is offered each batch's tasks as a window run is; what it cannot see is a ta
 then.
 `--without-opened` leaves out the tasks the triage opened itself (`task_workspace_tasks`), so a window can be measured
 again after a real run as if that run had opened none (#24292). `--without-corrections` shows the model none of the owner's
-corrections, so lines corrected by hand can be measured against them without their answers among its examples (#25154). `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
+corrections, so lines corrected by hand can be measured against them without their answers among its examples (#25154).
+`--queue` reads the window's rows from the queue itself (`owner_utterances`, `[since, until)`, every channel and
+state, each with its own id and its triage cleared in memory) instead of what the backfill would keep, so the lines
+nodes report from Agents' terminals (`terminal`, rule `node_report`), which the backfill's sources do not hold, are
+measured as rounds sort them (#28732: 552 of a real hub's 1,268 rows in two and a half days); the rows' ids are the
+queue's, for matching a row of `--rows` to the table. A database without the queue's table is refused. `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
 only what the database holds, so a matter spanning two batches opens two tasks and the session hints start empty.
 
 A command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
