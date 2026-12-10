@@ -29,6 +29,10 @@ LOWERED = ("    assistant_root_test.go:675: RULE assistant-root-test-lines inter
 BASE_OVER = ("    assistant_root_test.go:675: RULE assistant-root-files internal/assistant has 1061 source files, above its "
              "limit 1060: baseline 1057 + 3 allowances in the tree; 1061 at the merge base. WHY ...\n")
 
+# The remedy a refusal for a limit the PR's lists lowered gives.
+DROP = ("Drop the commit with the lowered baseline or removed allowance row, rebase onto the current main and "
+        "lower again as the last commit (python3 scripts/ci/lower_baselines.py --only assistant-root)")
+
 
 def base_fails(*lines):
     """alone() for verdict: the base's ratchet's output on the base by itself, failing with lines (passing without)."""
@@ -82,8 +86,9 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(note, "")
         self.assertIn("RULE assistant-root-test-lines internal/assistant has 629248 test lines", lines[0])
         self.assertIn("the base passes assistant-root-test-lines on its own counts and lists", lines[-1])
-        self.assertIn("Drop the lowering commit, rebase onto the current main and lower again as the last commit "
-                      "(python3 scripts/ci/lower_baselines.py --only assistant-root)", lines[-1])
+        self.assertIn("as a baseline lowered on an older main does once main has grown since, or an allowance row "
+                      "removed while its name is still in the tree", lines[-1])
+        self.assertIn(DROP, lines[-1])
         self.assertNotIn("#7891", "\n".join(lines))
         # A failure the base has on another rule does not make this one the base's.
         lines, note = m.verdict(1, NOTICE + LOWERED, base_fails(BASE_OVER))
@@ -119,8 +124,24 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("above its limit 1057", lines[0])
         self.assertIn("the base fails assistant-root-files on its own too, but only 1 over its limit, and the merge 4 "
                       "over it", lines[-1])
-        self.assertIn("Drop the lowering commit", lines[-1])
+        self.assertIn(DROP, lines[-1])
         self.assertEqual(note, "")
+
+    def test_could_not_compare_a_rule_line_without_its_limit(self):
+        # A failure on a rule the base fails too is the base's only when the merge is no further over its limit: a RULE
+        # line that does not say how far over it is (the ratchet's wording changed) is "could not check", never the
+        # base's, whichever side's line it is.
+        unworded = OVER.replace(", above its limit 1060", ", over the limit 1060")
+        for merged, base in ((unworded, BASE_OVER), (OVER, unworded), (unworded, unworded)):
+            with self.subTest(merged=merged, base=base), self.assertRaises(m.CheckError) as caught:
+                m.verdict(1, merged, base_fails(base))
+            self.assertIn("a RULE line on assistant-root-files, which the base fails by itself too, does not say how "
+                          "far it is above its limit", str(caught.exception))
+            self.assertIn("merge: assistant_root_test.go:630: RULE assistant-root-files", str(caught.exception))
+        # A rule the base passes is refused whatever its wording.
+        lines, _ = m.verdict(1, unworded, base_fails())
+        self.assertIn("over the limit 1060", lines[0])
+        self.assertIn("the base passes assistant-root-files on its own", lines[-1])
 
     def test_passes_and_refuses_an_unexplained_failure(self):
         self.assertEqual(m.verdict(0, NOTICE, self.unused)[0], [])
@@ -276,7 +297,24 @@ class RepositoryTests(unittest.TestCase):
                         out=lambda s: None)
         self.assertEqual(seen, [("src_files 0\n", self.base), ("src_files 1\n", self.base)])
         self.assertIn("RULE assistant-root-test-lines", lines[0])
-        self.assertIn("Drop the lowering commit", lines[-1])
+        self.assertIn(DROP, lines[-1])
+
+    def test_the_base_runs_alone_in_its_worktree(self):
+        # The merge's own ratchet ran in the worktree first: a file it left there would be compiled with the base's
+        # ratchet on the base alone, so a worktree that is not the base's alone is "could not check".
+        head = self.commit(m.RATCHET_FILES[1], "src_files 0\n")
+        runs = []
+
+        def runner(tree, base):
+            runs.append(base)
+            (Path(tree) / "server/internal/archguard/zz_left_test.go").write_text("package archguard\n")
+            return 1, LOWERED + "FAIL\n"
+        with self.assertRaises(m.CheckError) as caught:
+            m.check(self.root, self.base, head, runner=runner, trusted=lambda t, w: self.fail("no merge test"),
+                    out=lambda s: None)
+        self.assertEqual(runs, [self.base])
+        self.assertIn("not the base's after the merge", str(caught.exception))
+        self.assertIn("zz_left_test.go", str(caught.exception))
 
     def test_refuses_a_root_file_or_list_that_is_a_link(self):
         # Go compiles the file a symbolic link points to; Git holds only the link's target name, so the base's copy
@@ -513,7 +551,42 @@ class RealRatchetTests(unittest.TestCase):
             lines, _ = m.verdict(code, output, lambda: alone)
             self.assertTrue(lines, output[-3000:])
             self.assertIn("RULE assistant-root-src-lines", lines[0])
-            self.assertIn("Drop the lowering commit", lines[-1])
+            self.assertIn(DROP, lines[-1])
+
+    def test_refuses_an_allowance_row_removed_while_its_name_is_in_the_tree(self):
+        # A row admits a name in the tree: removing it lowers the limit by one with no list marker and no count above
+        # the merge base's, so it goes the way a lowered baseline does, and the remedy names it.
+        repo = m.changed_ratchets.Repository(ROOT)
+        with tempfile.TemporaryDirectory(prefix="merge-assistant-root-test-") as temp:
+            for side in ("base", "merged"):
+                m.write_side(repo, "HEAD", temp, side)
+            code, output = m.run_trusted(ROOT, temp)
+            counted = re.search(r"\bsrc_files (\d+) \(baseline \d+(?: \+ (\d+) allowances in the tree)?", output)
+            count, admitted = int(counted.group(1)), int(counted.group(2) or 0)
+            rows = Path(temp, "base/internal/archguard/testdata/assistant_root_pending.txt").read_text()
+            name = sorted(p.name for p in Path(temp, "base/internal/assistant").iterdir()
+                          if not p.name.endswith("_test.go") and p.name not in rows)[0]
+            # The base: at its limit with one more row in the tree, the name's (count = baseline + admitted + 1).
+            for side in ("base", "merged"):
+                lists = Path(temp, side, "internal/archguard/testdata")
+                baseline = lists / "assistant_root.txt"
+                baseline.write_text(re.sub(r"(?m)^src_files(\s+)\d+",
+                                           r"src_files\g<1>{0}".format(count - admitted - 1), baseline.read_text(),
+                                           count=1))
+                pending = lists / "assistant_root_pending.txt"
+                pending.write_text(pending.read_text() + "src_files 1 {0}\n".format(name))
+            code, alone = m.run_trusted(ROOT, temp)
+            self.assertRegex(alone, m.MERGE_RAN)
+            self.assertNotIn("RULE assistant-root-files ", alone)
+            pending = Path(temp, "merged/internal/archguard/testdata/assistant_root_pending.txt")
+            pending.write_text(pending.read_text().replace("src_files 1 {0}\n".format(name), ""))
+            code, output = m.run_trusted(ROOT, temp)
+            self.assertRegex(output, m.MERGE_RAN)
+            lines, _ = m.verdict(code, output, lambda: alone)
+            self.assertIn("RULE assistant-root-files internal/assistant has {0} source files, above its limit {1}"
+                          .format(count, count - 1), lines[0], output[-3000:])
+            self.assertIn("the base passes assistant-root-files on its own", lines[-1])
+            self.assertIn(DROP, lines[-1])
 
 
 if __name__ == "__main__":
