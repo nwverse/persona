@@ -136,7 +136,7 @@ func TestCLICapabilityInventoryAndCustomMCPRelay(t *testing.T) {
 	n.m.online = true
 	n.m.mu.Unlock()
 	requireNoError(t, store.PutSetting(t.Context(), "assistant", assistant.Settings{MachineID: "server"}))
-	fakeExtOf(h).on(assistantwire.PluginsMCPServers, func(json.RawMessage) (any, error) {
+	fakeExtOf(h).onApp(assistantwire.AppPlugins, assistantwire.PluginsMCPServers, func(json.RawMessage) (any, error) {
 		return []proto.AssistantMCPServer{{Plugin: "example-extension", ID: "provided", Command: "example-mcp"}}, nil
 	})
 	_ = dialAssistant(t, h, srv.URL, true)
