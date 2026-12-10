@@ -21,43 +21,24 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type conversationTopicIntegrationModel struct {
-	mu       sync.Mutex
-	results  []topics.ConversationTopicModelResult
-	errs     []error
-	requests []ai.Request
-	fn       func(ai.Request) (topics.ConversationTopicModelResult, error)
-	calls    int
+	mu      sync.Mutex
+	results []topics.ConversationTopicModelResult
+	calls   int
 }
 
-func (m *conversationTopicIntegrationModel) JSONRequest(_ context.Context, req ai.Request, out any) error {
+func (m *conversationTopicIntegrationModel) JSONRequest(_ context.Context, _ ai.Request, out any) error {
 	m.mu.Lock()
 	idx := m.calls
 	m.calls++
-	m.requests = append(m.requests, req)
-	fn := m.fn
-	var injectedErr error
-	if idx < len(m.errs) {
-		injectedErr = m.errs[idx]
-	}
 	var result topics.ConversationTopicModelResult
 	if idx < len(m.results) {
 		result = m.results[idx]
 	}
 	m.mu.Unlock()
-	if fn != nil {
-		var err error
-		result, err = fn(req)
-		if err != nil {
-			return err
-		}
-	} else if injectedErr != nil {
-		return injectedErr
-	}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -69,15 +50,6 @@ func (m *conversationTopicIntegrationModel) Calls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.calls
-}
-
-func (m *conversationTopicIntegrationModel) LastRequest() ai.Request {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.requests) == 0 {
-		return ai.Request{}
-	}
-	return m.requests[len(m.requests)-1]
 }
 
 func conversationTopicIntegrationFixture(t *testing.T) (*Service, *fakeHub, *db.DB, *historyRuntime, *conversationTopicIntegrationModel) {
