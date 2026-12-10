@@ -223,7 +223,7 @@ func TestPhoneNotifyDecisionGateAndPushCap(t *testing.T) {
 	s.waitWorkEvents()
 	ns, err := s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt: %v", err)
+		t.Fatalf("ReadWindow: %v", err)
 	}
 	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser].Count; got != 0 {
 		t.Fatalf("suppressed phone_notify calls counted as %d north-star interruptions, want 0", got)
@@ -277,7 +277,7 @@ func TestPhoneNotifyDecisionGateAndPushCap(t *testing.T) {
 	s.waitWorkEvents()
 	ns, err = s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt after allowed calls: %v", err)
+		t.Fatalf("ReadWindow after allowed calls: %v", err)
 	}
 	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser].Count; got != 3 {
 		t.Fatalf("north-star notify_user count = %d, want 3 (only delivered phone_notify calls)", got)

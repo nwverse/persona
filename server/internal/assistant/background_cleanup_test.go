@@ -58,7 +58,7 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 		}
 	}
 	s.fleet.mu.Unlock()
-	// workEvent and recordSendAsync use work.mu for the same runCtx + Add scheduling gate.
+	// workEvent and startEventWrite (RecordSendAsync) use work.mu for the same runCtx + Add scheduling gate.
 	s.work.mu.Lock()
 	s.work.mu.Unlock()
 

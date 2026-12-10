@@ -1478,7 +1478,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
   compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
-  `today.go`), the north-star readout (`north_star.go`) and the health files (`health.go`, `health_tell.go`,
+  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`, `health_tell.go`,
   `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the schedule or
   answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with the
   numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration tests

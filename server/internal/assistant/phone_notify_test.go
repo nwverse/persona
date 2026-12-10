@@ -96,7 +96,7 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 
 	ns, err := s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt: %v", err)
+		t.Fatalf("ReadWindow: %v", err)
 	}
 	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser]; got.Count != 1 || got.BySource[northstar.FromDot] != 1 {
 		t.Fatalf("after assistant phone_notify, north star notify_user = %+v, want count=1 by_source[dot]=1", got)
@@ -122,7 +122,7 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 
 	ns, err = s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt after agent call: %v", err)
+		t.Fatalf("ReadWindow after agent call: %v", err)
 	}
 	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser]; got.Count != 2 || got.BySource[northstar.FromDot] != 1 || got.BySource[northstar.FromOtherSession] != 1 {
 		t.Fatalf("after agent phone_notify, north star notify_user = %+v, want count=2 dot=1 session=1", got)
@@ -181,7 +181,7 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 	}
 	ns, err = s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt after phone_device_info: %v", err)
+		t.Fatalf("ReadWindow after phone_device_info: %v", err)
 	}
 	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser].Count; got != 3 {
 		t.Fatalf("phone_device_info incremented notify_user count: got %d, want 3", got)
