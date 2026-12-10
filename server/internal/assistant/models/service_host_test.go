@@ -96,7 +96,7 @@ type serviceHost struct {
 	// ownModels: the test sets the hello's models itself, so it gets no fake model.
 	ownModels bool
 	// prefs is the root's settingsBook for the component made last: its own settings as read last.
-	prefs *settingsBook
+	prefs atomic.Pointer[settingsBook]
 }
 
 // settingsBook is the root's (profile.go): the settings read last, when, and a count of the saves, so a read begun
@@ -141,13 +141,19 @@ func newServiceOn(t *testing.T, f *serviceHost, st platform.Store) *Component {
 
 // newComponentOn is the root's New(Options{Hub: f, Store: st}): the component on f with st as its store (nil: none),
 // its secret key and its routes, and settings of its own not read yet. A second one on the same hub is the root's
-// Service made again on it (a restart): it serves its routes in place of the first one's.
+// Service made again on it (a restart). The hub keeps all it holds, as the root's fake hub does: its own fields and
+// the FakeBase made with the first one (sessions, devices, node and app handlers, logs, events), whose run and log
+// stay those of the first one's test. The new component serves its routes in place of the first one's, so no request
+// may be in flight while it is made, and it reads its settings into a cache of its own, as the root's new Service
+// does (the swap is atomic: a goroutine of the first one reads one cache or the other).
 func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component {
 	tb.Helper()
-	f.FakeBase = platformtest.NewBase(tb)
+	if f.FakeBase == nil {
+		f.FakeBase = platformtest.NewBase(tb)
+	}
 	f.SetStore(st)
 	f.mux = http.NewServeMux()
-	f.prefs = &settingsBook{}
+	f.prefs.Store(&settingsBook{})
 	c := New(f)
 	liveComponents.add(c)
 	tb.Cleanup(func() {
@@ -596,7 +602,7 @@ const rootSettingsKey = "assistant"
 // savedSettings are the root's own settings as saved (zero when never written; most tests save none), kept
 // settingsFresh as the root keeps them; false when the store cannot be read (Service.savedSettings).
 func (h *serviceHost) savedSettings(ctx context.Context) (rootSettings, bool) {
-	b := h.prefs
+	b := h.prefs.Load()
 	st := h.Store()
 	b.mu.Lock()
 	if b.cached != nil && (st == nil || time.Since(b.at) < settingsFresh) {
@@ -627,7 +633,7 @@ func (h *serviceHost) settingsLastGood(ctx context.Context) (rootSettings, bool)
 	if v, ok := h.savedSettings(ctx); ok {
 		return v, true
 	}
-	b := h.prefs
+	b := h.prefs.Load()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.cached == nil {
@@ -638,7 +644,7 @@ func (h *serviceHost) settingsLastGood(ctx context.Context) (rootSettings, bool)
 
 // updateSettings changes the saved settings with fn and saves them, as the root's updateSettings does.
 func (h *serviceHost) updateSettings(ctx context.Context, fn func(*rootSettings)) error {
-	b := h.prefs
+	b := h.prefs.Load()
 	b.change.Lock()
 	defer b.change.Unlock()
 	b.mu.Lock()
@@ -713,7 +719,7 @@ func (h *serviceHost) SavedEffectiveLauncher(ctx context.Context) (string, bool)
 // does not refresh the cache.
 func (h *serviceHost) AssistantDefaultLauncher(ctx context.Context) string {
 	var v rootSettings
-	b := h.prefs
+	b := h.prefs.Load()
 	b.mu.Lock()
 	if b.cached != nil && (h.Store() == nil || time.Since(b.at) < settingsFresh) {
 		v = *b.cached
