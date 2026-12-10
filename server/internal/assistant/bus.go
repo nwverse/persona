@@ -812,7 +812,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		if s.keptMessages().KeepsBehind(ctx, p) { // older owner messages to it are kept: this one goes after them (undelivered.go)
+		if s.keptMessages().KeepsBehind(ctx, p) { // older owner messages to it are kept: this one goes after them (assistant/undelivered)
 			return nil, &rpc.Error{Code: assistantwire.CodeUndeliveredAhead, Message: "older messages to this conversation wait to go in"}
 		}
 		ctx, note := models.WithLauncherNote(ctx)

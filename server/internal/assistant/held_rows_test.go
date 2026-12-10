@@ -20,7 +20,7 @@ import (
 // the conversations' undelivered routes carry them.
 
 // heldFleet is a fleet whose machine "mac" lists the assistant's conversation conv9, with message msg-9 kept for it
-// (undelivered.go), and the Agents agent1 and agent2; the devices hold held-1 for agent1.
+// (assistant/undelivered), and the Agents agent1 and agent2; the devices hold held-1 for agent1.
 func heldFleet(t *testing.T) (*fleetTest, proto.UndeliveredMessage, proto.UndeliveredMessage) {
 	t.Helper()
 	ft := newFleetTest(t)
