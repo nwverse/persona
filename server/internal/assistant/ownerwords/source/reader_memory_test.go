@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,24 +62,24 @@ func TestOwnerOversizedScanDoesNotEnterCache(t *testing.T) {
 }
 
 func TestOwnerCachedScanExpiresWithoutAnotherCall(t *testing.T) {
-	r := memoryTestReader()
-	r.limits.cacheTTL = 15 * time.Millisecond
-	key := ownerScanKey{from: ownerT0, until: ownerT0.Add(time.Hour)}
-	sc := startMemoryScan(r, key)
-	sc.lines = []ownerScanned{{line: ownerLine{item: ownerText(1, ownerT0, "Expire this finished read.")}}}
-	r.finishScan(key, sc)
-	if _, kept := cachedScan(r, key); !kept {
-		t.Fatal("the new scan was not cached")
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	synctest.Test(t, func(t *testing.T) {
+		r := memoryTestReader()
+		r.limits.cacheTTL = 15 * time.Millisecond
+		key := ownerScanKey{from: ownerT0, until: ownerT0.Add(time.Hour)}
+		sc := startMemoryScan(r, key)
+		sc.lines = []ownerScanned{{line: ownerLine{item: ownerText(1, ownerT0, "Expire this finished read.")}}}
+		r.finishScan(key, sc)
 		if _, kept := cachedScan(r, key); !kept {
-			return // the timer dropped it without an Answer or another keepScan
+			t.Fatal("the new scan was not cached")
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("the expired scan is still cached with no further tool call")
+
+		// The cache's own timer must remove it; no Answer, keepScan or other access happens here.
+		<-time.After(2 * r.limits.cacheTTL)
+		synctest.Wait()
+		if _, kept := cachedScan(r, key); kept {
+			t.Fatal("the expired scan is still cached with no further tool call")
+		}
+	})
 }
 
 func TestOwnerCacheEvictsTheOldestPastItsTotalBytes(t *testing.T) {
