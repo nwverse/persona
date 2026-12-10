@@ -36,12 +36,12 @@ func TestCacheMonitorDormantWhenUnavailable(t *testing.T) {
 		h := newTestManager(t)
 		h.store = store
 		if off {
-			h.opts.Modules = moduleswitch.Off(id)
+			h.SyncModules(moduleswitch.Off(id))
 		} else {
 			if _, inBuild := builtinext.CacheMonitorExtension(moduleswitch.Set{}); inBuild {
 				continue
 			}
-			h.opts.Modules = moduleswitch.Off()
+			h.SyncModules(moduleswitch.Off())
 		}
 		startTestExtensions(t, h)
 		if h.extensions.reg.Snapshot(id) != nil || h.extensions.get(id) != nil {
@@ -84,7 +84,7 @@ func TestCacheMonitorProtocolOnWebAndIOS(t *testing.T) {
 	}
 	h := newTestManager(t)
 	store := &cacheMonitorTestStore{extensionStore: newExtensionStore()}
-	h.opts.Modules = moduleswitch.Off()
+	h.SyncModules(moduleswitch.Off())
 	h.store = store
 	startTestExtensions(t, h)
 	hp := h.extensions.get(id)
