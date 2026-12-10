@@ -120,7 +120,7 @@ func (b *Book[T]) HasMatching(to string, accept func(T) bool) bool {
 	return false
 }
 
-// Merge is the texts as one block (M3: several events of one parent are seen together, not as a run of fragments):
+// Merge is the texts as one block: several events of one parent are seen together, not as a run of fragments:
 // a single text as it is, more numbered under a line that says how many there are.
 func Merge(texts []string) string {
 	texts = slices.DeleteFunc(slices.Clone(texts), func(t string) bool { return strings.TrimSpace(t) == "" })

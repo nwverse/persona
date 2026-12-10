@@ -159,7 +159,7 @@ func TestMemoryExtensionHandOffAndInbox(t *testing.T) {
 	}
 }
 
-// Standing dispatch rules carry general worker rules whole, exclude main/leader-only rules, keep fact relevance and OwnerStarted gating, and falls back unless both switches are on.
+// Standing dispatch rules carry general worker rules whole, exclude main/leader-only rules, keep fact relevance and OwnerStarted gating, and fall back unless both switches are on.
 func TestMemoryHandoffStandingWhole(t *testing.T) {
 	ctx := context.Background()
 	s, src := memoryExtensionService(t, true)

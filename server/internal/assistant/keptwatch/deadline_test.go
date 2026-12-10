@@ -8,7 +8,7 @@ import (
 
 func boolPtr(v bool) *bool { return &v }
 
-// Wake_by parsing and argument validation, including every rejected combination and the default modes.
+// `wake_by` parsing and argument validation, including every rejected combination and the default modes.
 func TestParseAndValidateWakeBy(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	pst := time.FixedZone("PST", -8*60*60)

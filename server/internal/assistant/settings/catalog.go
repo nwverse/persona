@@ -473,7 +473,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.tool_folding": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding"),
 			About: "off: the manager marks tools with the established core/leader loading rule and the tool reply is " +
-				"unchanged. on: the manager decides per conversation scene with the shared toolfold policy " +
+				"unchanged. on (the default): the manager decides per conversation scene with the shared toolfold policy " +
 				"(a small fixed core set per scene; coding Agents are marked too) and marks the reply with folding; the protocol " +
 				"meta-tools (persona_tools_search / persona_tool_call) are advertised by personad mcp. " +
 				"assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +

@@ -967,7 +967,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--convert-gui", action="store_true", help="Patch console-subsystem persona-link.exe to GUI subsystem.")
     parser.add_argument("--dry-run", action="store_true", help="Validate files and plan steps without stopping or changing anything.")
     parser.add_argument("--confirm-live", action="store_true", help="Required for live replacement or rollback on a real Windows host.")
-    parser.add_argument("--allow-c-drive-backup", action="store_true", help="Permit small backups on the C: drive.")
+    parser.add_argument("--allow-c-drive-backup", action="store_true", help="Permit small backups on C: (under 32 MiB).")
     parser.add_argument("--skip-breakaway-probe", action="store_true", help="Skip live Job Object probe when verified externally.")
     return parser.parse_args(argv)
 

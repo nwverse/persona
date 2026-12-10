@@ -298,7 +298,7 @@ func (s *Service) custodyCallerRecord(ctx context.Context, callerMachine, caller
 
 // custodyAuthorize decides whether caller may perform action on targetMachine/targetSession (running in optional
 // targetSpace): custody ancestors, the space lead, and main are allowed directly without user confirmation; others
-// defer to space defaults for list/read or require user confirmation for mutating actions (design section 3.3.3).
+// defer to space defaults for list/read or require user confirmation for mutating actions.
 func (s *Service) custodyAuthorize(ctx context.Context, callerMachine, callerSession, targetMachine, targetSession, targetSpace string, action custody.Action) custody.Access {
 	if callerSession == "" {
 		if action == custody.ActionList() || action == custody.ActionRead() {
