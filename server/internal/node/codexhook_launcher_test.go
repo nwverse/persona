@@ -105,6 +105,22 @@ func TestCodexHookCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	}
 }
 
+func TestCodexHookCommandPrefersInstalledNodeBinary(t *testing.T) {
+	dir := t.TempDir()
+	configured := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-aaaaaaaaaaaa.aaaaaa", "personad"))
+	installed := writeProgram(t, filepath.Join(dir, "bin", "persona-node"+programExeSuffix()))
+	if _, err := codexHookCommandLine(dir, dir, configured); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "bin", codexHookTargetName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(body)), installed; got != want {
+		t.Fatalf("target = %q, want installed node %q", got, want)
+	}
+}
+
 func TestCodexHookVisiblePathBeforeDataDirExists(t *testing.T) {
 	home, real := linkedHome(t)
 	dir := filepath.Join(real, ".persona")

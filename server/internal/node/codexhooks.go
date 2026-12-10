@@ -32,8 +32,13 @@ var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
+	return name == "persona-node" || name == "personad"
+}
+
+func codexHookHandlerBinary(path string) bool {
+	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
 	name = strings.TrimSuffix(name, ".cmd")
-	return name == "persona-node" || name == "personad" || name == codexHookLauncherBase
+	return codexHookBinary(name) || name == codexHookLauncherBase
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -82,7 +87,7 @@ func personaCodexHook(raw json.RawMessage) bool {
 	if len(words) > 0 && (words[0] == "exec" || words[0] == "&") {
 		words = words[1:]
 	}
-	if len(words) < 2 || !codexHookBinary(words[0]) {
+	if len(words) < 2 || !codexHookHandlerBinary(words[0]) {
 		return false
 	}
 	if words[1] == CodexHookCommand {

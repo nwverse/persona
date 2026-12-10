@@ -33,6 +33,13 @@ func codexHookLauncherName() string {
 	return codexHookLauncherBase
 }
 
+func programExeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
 func codexHookLauncherScript() []byte {
 	if runtime.GOOS == "windows" {
 		return []byte("@echo off\r\n" +
@@ -58,6 +65,10 @@ func codexHookCommandLine(home, dir, bin string) (string, error) {
 	bin = codexHookVisiblePath(bin, home)
 	if dir == "" || bin == "" {
 		return "", nil
+	}
+	nodeBin := filepath.Join(dir, "bin", "persona-node"+programExeSuffix())
+	if st, err := os.Stat(nodeBin); err == nil && st.Mode().IsRegular() {
+		bin = nodeBin
 	}
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
