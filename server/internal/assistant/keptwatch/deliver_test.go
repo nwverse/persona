@@ -168,20 +168,10 @@ func TestDeliverKeptRelaysWakesIdle(t *testing.T) {
 	if res := deliverRequest(svc, "receiver", "full"); res.Code != http.StatusOK {
 		t.Fatal(res.Code, res.Body.String())
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		hub.mu.Lock()
-		sent := append([]string(nil), hub.sent["receiver"]...)
-		hub.mu.Unlock()
-		if len(sent) > 0 {
-			if len(sent) != 1 || !strings.Contains(sent[0], "deliver this note") {
-				t.Fatal(sent)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitUntilDeadline(t, 5*time.Second, func() bool { return hubSentContains(hub, "receiver", "deliver this note") }, "idle receiver woken")
+	if n := hubMarkerSendCount(hub, "receiver", "deliver this note"); n != 1 {
+		t.Fatalf("sent %d times", n)
 	}
-	t.Fatal("idle receiver was not woken")
 }
 
 func TestDeliverKeptRelaysReservedCarry(t *testing.T) {

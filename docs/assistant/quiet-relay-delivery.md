@@ -8,6 +8,6 @@ The Web queue summary offers **Deliver now** when quiet or deferred messages are
 
 The existing relay drain wakes idle receivers and waits behind busy turns. Its durable queue and delivery identity retain retry/restart behavior. Promoted deferred sends cancel their `wake_by` waits; a timer racing the promotion sees no remaining matching kept row. Empty/repeated delivery requests are harmless.
 
-Web parses both `（不唤醒）` and `（稍后唤醒）` queue labels. iOS and Android queue-strip controls are follow-up work tracked by #28393 in `spec/cross-client-tracking.yaml`; both can use the same owner endpoint. No mobile runtime behavior or default wake behavior changes in this implementation.
+Web parses both `（不唤醒）` and `（稍后唤醒）` queue labels. iOS and Android queue-strip controls are follow-up work tracked by #28393 in `spec/cross-client-tracking.yaml`; both can use the same owner endpoint. No mobile runtime behavior or default wake behavior changes in this implementation. <!-- i18n-ignore: queue labels match the hub wire text -->
 
 Verification lives in `server/internal/assistant/keptwatch/deliver_test.go`, `server/internal/db/assistant_relay_promote_test.go`, `web/src/lib/queue-relayed.test.ts` and `web/src/views/chat/QueuePanel.interact.test.tsx`.
