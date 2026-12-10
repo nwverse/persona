@@ -45,6 +45,9 @@ func (c *Component) LauncherRoutes() {
 			apierr.WriteJSON(w, map[string]any{"launchers": launchersForExtension(views)})
 			return
 		}
+		if views == nil {
+			views = []LauncherView{} // No launchers is an empty list, never null (#28600).
+		}
 		apierr.WriteJSON(w, map[string]any{"launchers": views, "sync": launcherSyncList(zshrc)})
 	})
 	c.host.Handle("GET /api/v1/launchers/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -729,7 +732,7 @@ func (c *Component) MachineLauncherRoutes() {
 // pickMachine is the machine to ask about a launcher the machines in has have: want when it has it, else the
 // assistant's, the hub's own, then the others; the first of them online. false when none is.
 func (c *Component) pickMachine(ctx context.Context, has []string, want string) (string, bool) {
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	local := ""
 	for _, d := range devices {
 		if d.Kind == "local" {
@@ -776,7 +779,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 		found = true
 		if compat.Source(v.Source) == "persona" { // personad launch runs on every computer in the provider's scope
 			if l, ok := c.ManagedNamed(ctx, name); ok {
-				for _, d := range c.host.Devices(ctx) {
+				for _, d := range c.host.DeviceList(ctx) {
 					if c.ScopeReason(l, d.ID) == "" {
 						has = append(has, d.ID)
 					}
@@ -798,7 +801,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if everywhere {
 		has = has[:0]
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			has = append(has, d.ID)
 		}
 	}

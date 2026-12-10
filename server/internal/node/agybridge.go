@@ -56,6 +56,7 @@ type agyBridge struct {
 	instance    string
 	pid         int
 	bin         string
+	hello       companionHello
 	wakeCh      chan struct{}
 	yieldGrace  time.Duration
 	takeover    sync.Mutex
@@ -196,6 +197,14 @@ func (rh *RuntimeHost) builtinAgyInstance() string {
 	return rh.agy.instance
 }
 
+func (rh *RuntimeHost) noteAgyHello(instance string) {
+	rh.agy.mu.Lock()
+	defer rh.agy.mu.Unlock()
+	if rh.agy.instance == instance {
+		rh.agy.hello.receive()
+	}
+}
+
 func (rh *RuntimeHost) builtinAgyPID() int {
 	rh.agy.mu.Lock()
 	defer rh.agy.mu.Unlock()
@@ -251,10 +260,10 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		select {
 		case c := <-b.adopted:
 			if armed, _, _ := runnerHandoverArmed(); armed {
-				c.supervise(agyCompanionDataDir(rh), rh.dialPath())
+				c.supervise(rh.dataDir, rh.dialPath())
 			} else {
 				b.mu.Unlock()
-				c.stop(agyCompanionDataDir(rh))
+				c.stop(rh.dataDir)
 				b.mu.Lock()
 			}
 		default:
@@ -363,7 +372,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	if pkg == nil {
 		return nil, errors.New("this personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)")
 	}
-	dir, err := writePackageWithReservation(filepath.Join(filepath.Dir(rh.path), "runtime-packages", agyPackage+"-builtin"), pkg, true)
+	dir, err := writePackageWithReservation(filepath.Join(rh.dataDir, "runtime-packages", agyPackage+"-builtin"), pkg, true)
 	if err != nil {
 		return nil, fmt.Errorf("write Antigravity runtime: %w", err)
 	}
@@ -373,7 +382,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	}
 	args := []string{filepath.Join(dir, "antigravity", "companion.mjs"),
 		"--socket", rh.dialPath(), "--agy-bin", agyBin, "--no-update", "--parent-stdin",
-		"--native-proxy-file", filepath.Join(filepath.Dir(rh.path), "agy-proxy"),
+		"--native-proxy-file", filepath.Join(rh.dataDir, "agy-proxy"),
 		"--companion-source", "builtin"}
 	if instance != "" {
 		args = append(args, "--instance", instance)
@@ -384,7 +393,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 		args = append(args, "--personad-bin", bin)
 	}
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), filepath.Dir(rh.path))
+	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
@@ -476,6 +485,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 	instance := fmt.Sprintf("builtin-agy-%d-%d-%s", os.Getpid(), agyInstanceSeq.Add(1), randHex(8))
 	rh.agy.mu.Lock()
 	rh.agy.instance, rh.agy.pid, rh.agy.bin = instance, 0, agyBin
+	rh.agy.hello = companionHello{}
 	rh.agy.mu.Unlock()
 	c, err := rh.launchAgyCompanion(ctx, agyBin, instance)
 	if err != nil {
@@ -491,6 +501,7 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 	defer rh.agy.mu.Unlock()
 	if rh.agy.instance == instance {
 		rh.agy.instance, rh.agy.pid, rh.agy.bin = "", 0, ""
+		rh.agy.hello = companionHello{}
 	}
 }
 
@@ -502,11 +513,16 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 // bridge stops without a successor.
 func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanion, wake <-chan struct{}) (bool, error) {
 	instance := c.instance
-	dataDir := agyCompanionDataDir(rh)
+	dataDir := rh.dataDir
 	rh.agy.mu.Lock()
+	if rh.agy.instance != instance {
+		rh.agy.hello = companionHello{}
+	}
 	rh.agy.instance, rh.agy.pid, rh.agy.bin, rh.agy.expected = instance, c.pid(), c.binPath(), ""
+	stopHelloWait := rh.agy.hello.watch(ctx, rh, c.runner.done)
 	rh.agy.mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
+	defer stopHelloWait()
 	c.supervise(dataDir, rh.dialPath())
 	proxySig := agyProxySignature(ctx)
 	bin := c.bin // the file the companion runs; a different one later restarts it once idle (agyChange)
@@ -527,13 +543,17 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	exited := make(chan error, 1)
 	go func() {
 		<-c.runner.done
+		stopHelloWait()
 		if c.handedOff() {
 			return // the next node process supervises it; nothing of it ends here
 		}
 		<-logged
 		exited <- c.runner.wait()
 	}()
-	stopChild := func() { c.stop(dataDir) }
+	stopChild := func() {
+		stopHelloWait()
+		c.stop(dataDir)
+	}
 	probe := time.NewTicker(agyBridgeProbeEvery)
 	defer probe.Stop()
 	var change agyChange
