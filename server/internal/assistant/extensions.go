@@ -171,7 +171,10 @@ func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op 
 	return s.waitPreparedCard(ctx, ix, op)
 }
 
-func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
+// ApplyPreparedHub executes the setting the hub keeps for prepared card interactionID once the owner answered r
+// (fleet.approval_apply); approvalops.ErrStale when the hub finds it stale. The durable prepared approvals reach it
+// after a manager restart (approval_durable.go's hubPreparedBridge).
+func (b *BusHub) ApplyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
 	out, err := buswire.Call(ctx, b.client, assistantwire.FleetApprovalApplyMethod,
 		assistantwire.FleetApprovalApply{
 			InteractionID: wireids.InteractionID(interactionID),
@@ -187,7 +190,9 @@ func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r p
 	return out.Text, nil
 }
 
-func (b *BusHub) discardPreparedHub(ctx context.Context, interactionID, status string) {
+// DiscardPreparedHub drops the setting the hub keeps for prepared card interactionID, which ended unexecuted with
+// status (fleet.approval_discard).
+func (b *BusHub) DiscardPreparedHub(ctx context.Context, interactionID, status string) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, _ = buswire.Call(ctx, b.client, assistantwire.FleetApprovalDiscardMethod,
@@ -210,10 +215,10 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 		Unanswered:  unansweredText,
 		Durable:     buildHubSettingDurable(ix, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
-			return b.applyPreparedHub(ctx, ix.ID, r)
+			return b.ApplyPreparedHub(ctx, ix.ID, r)
 		},
 		Discard: func(ctx context.Context, status string) {
-			b.discardPreparedHub(ctx, ix.ID, status)
+			b.DiscardPreparedHub(ctx, ix.ID, status)
 		},
 	}
 	return b.svc.waitPreparedCard(ctx, ix, op)

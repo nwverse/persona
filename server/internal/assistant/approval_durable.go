@@ -4,21 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
-	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +26,12 @@ type preparedApprovalStore interface {
 	ScanPreparedApprovalsByState(ctx context.Context, state string, visit func(interactionID string, createdAt, expiresAt time.Time, envelope []byte) error) error
 }
 
+// interactionRecords is the store's interaction history (fleet_delegate.go's interactionRecorder): a card's stored row,
+// which a durable card's restart checks it against.
+type interactionRecords interface {
+	InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error)
+}
+
 // extDurableExecutor is implemented by extmgr.Manager for extension-owned prepared approval families.
 type extDurableExecutor interface {
 	ExecuteDurableApproval(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error)
@@ -41,8 +39,8 @@ type extDurableExecutor interface {
 
 // hubPreparedBridge is implemented by BusHub to apply or discard hub-retained settings across manager restarts.
 type hubPreparedBridge interface {
-	applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
-	discardPreparedHub(ctx context.Context, interactionID, status string)
+	ApplyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error)
+	DiscardPreparedHub(ctx context.Context, interactionID, status string)
 }
 
 type preparedExecutor func(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error)
@@ -69,7 +67,7 @@ func (s *Service) ensurePreparedExecutorsLocked() {
 		b.entries = map[string]preparedExecutorEntry{}
 	}
 	b.entries[approvalops.FamilyAssistantSetting] = preparedExecutorEntry{execute: s.executeDurableAssistantSetting}
-	b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{execute: s.externalSources().ExecuteDurable}
+	b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{execute: s.executeDurableExternalSources}
 	b.entries[approvalops.FamilyRepositoryAdd] = preparedExecutorEntry{execute: s.executeDurableRepositoryAdd}
 	b.entries[approvalops.FamilyMessageSend] = preparedExecutorEntry{
 		execute: s.executeDurableMessageSend,
@@ -83,7 +81,9 @@ func (s *Service) ensurePreparedExecutorsLocked() {
 	}
 }
 
-func (s *Service) setExtensionPreparedExecutor(e ExtensionTools) {
+// setExtensionPreparedExecutor takes the extensions' tools (ExtensionTools): the extension families run on them when
+// they execute a durable approval themselves (extmgr.Manager), and have no executor otherwise.
+func (s *Service) setExtensionPreparedExecutor(e any) {
 	b := &s.preparedExec
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -193,7 +193,7 @@ func (s *Service) persistPreparedApproval(ctx context.Context, ix proto.Interact
 		s.logf("durable approval %s: marshal refused: %v", ix.ID, err)
 		return nil, false
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	defer cancel()
 	if err := st.SavePreparedApproval(writeCtx, ix.ID, ix.CreatedAt, ix.ExpiresAt,
 		d.Family(), d.ToolName(), d.MachineID(), d.SessionID(), d.IdempotencyToken(), envelope); err != nil {
@@ -203,36 +203,24 @@ func (s *Service) persistPreparedApproval(ctx context.Context, ix proto.Interact
 	return &d, true
 }
 
-func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, deadline time.Time) error {
-	s.fleet.mu.Lock()
-	if p == nil || p.prepared == nil || p.prepared.durable == nil {
-		s.fleet.mu.Unlock()
-		return nil
-	}
-	d := *p.prepared.durable
-	ix := p.ix
-	s.fleet.mu.Unlock()
-
+// savePreparedApprovalExpiry moves the stored row of card ix's durable descriptor d to deadline, and returns the
+// descriptor with that deadline for the card to keep. It returns nil and no error when there is no store to keep it.
+func (s *Service) savePreparedApprovalExpiry(ctx context.Context, ix proto.Interaction, d approvalops.Durable, deadline time.Time) (*approvalops.Durable, error) {
 	st, ok := s.store().(preparedApprovalStore)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	updated := d.WithExpiresAt(deadline)
 	envelope, err := json.Marshal(updated)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	defer cancel()
 	if err := st.UpdatePreparedApprovalExpiry(writeCtx, ix.ID, ix.CreatedAt, deadline, envelope); err != nil {
-		return err
+		return nil, err
 	}
-	s.fleet.mu.Lock()
-	if p.prepared != nil && p.prepared.durable != nil {
-		p.prepared.durable = &updated
-	}
-	s.fleet.mu.Unlock()
-	return nil
+	return &updated, nil
 }
 
 func (s *Service) claimPreparedApprovalExecution(ctx context.Context, ix proto.Interaction, d *approvalops.Durable) error {
@@ -243,7 +231,7 @@ func (s *Service) claimPreparedApprovalExecution(ctx context.Context, ix proto.I
 	if !ok {
 		return nil
 	}
-	claimCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	claimCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	defer cancel()
 	claimed, state, err := st.ClaimPreparedApprovalExecution(claimCtx, ix.ID, ix.CreatedAt, time.Now().UTC())
 	if err != nil {
@@ -266,7 +254,7 @@ func (s *Service) finishPreparedApprovalStore(ctx context.Context, ix proto.Inte
 	if !ok {
 		return
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.durableHistoryTimeout())
 	defer cancel()
 	if err := st.FinishPreparedApproval(writeCtx, ix.ID, ix.CreatedAt, state); err != nil {
 		s.logf("finish prepared approval %s (%s): %v", ix.ID, state, err)
@@ -278,7 +266,7 @@ func (s *Service) finishExpiredDurableIfPresent(ctx context.Context, ix proto.In
 	if !ok {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	state, createdAt, expiresAt, envelope, found, err := st.GetPreparedApproval(readCtx, ix.ID)
 	cancel()
 	if err != nil || !found || state != db.PreparedApprovalPending {
@@ -296,7 +284,7 @@ func (s *Service) finishExpiredDurableIfPresent(ctx context.Context, ix proto.In
 	if !expiresAt.After(time.Now()) {
 		targetState = db.PreparedApprovalExpired
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	_ = st.FinishPreparedApproval(writeCtx, ix.ID, createdAt, targetState)
 	cancel()
 }
@@ -316,7 +304,7 @@ func (s *Service) reconcileInterruptedPreparedApprovals(ctx context.Context) {
 		envelope  []byte
 	}
 	var rows []interruptedRow
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	err := st.ScanPreparedApprovalsByState(readCtx, db.PreparedApprovalExecuting, func(id string, createdAt, _ time.Time, envelope []byte) error {
 		rows = append(rows, interruptedRow{id: id, createdAt: createdAt, envelope: append([]byte(nil), envelope...)})
 		return nil
@@ -331,16 +319,14 @@ func (s *Service) reconcileInterruptedPreparedApprovals(ctx context.Context) {
 		hasDurable := json.Unmarshal(row.envelope, &d) == nil
 
 		// Never touch an execution actively owned by this live manager process.
-		s.fleet.mu.Lock()
-		p := s.fleet.interactions[row.id]
-		ownedByLive := p != nil && p.prepared != nil && p.prepared.durable != nil &&
-			(sameTimestampMicro(p.ix.CreatedAt, row.createdAt) || (hasDurable && p.ix.CreatedAt.Equal(d.CreatedAt())))
-		s.fleet.mu.Unlock()
+		liveCreatedAt, live := s.livePreparedCreatedAt(row.id)
+		ownedByLive := live &&
+			(sameTimestampMicro(liveCreatedAt, row.createdAt) || (hasDurable && liveCreatedAt.Equal(d.CreatedAt())))
 		if ownedByLive {
 			continue
 		}
 
-		writeCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+		writeCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 		finErr := st.FinishPreparedApproval(writeCtx, row.id, row.createdAt, db.PreparedApprovalFailed)
 		cancel()
 		if finErr != nil {
@@ -363,8 +349,8 @@ func (s *Service) reconcileInterruptedPreparedApprovals(ctx context.Context) {
 				ix.CreatedAt = d.CreatedAt()
 			}
 		}
-		if recStore, ok := s.store().(interactionRecorder); ok {
-			rcCtx, rcCancel := context.WithTimeout(ctx, historyTimeout)
+		if recStore, ok := s.store().(interactionRecords); ok {
+			rcCtx, rcCancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 			rec, rcErr := recStore.InteractionRecord(rcCtx, row.id)
 			rcCancel()
 			if rcErr == nil && rec != nil && sameTimestampMicro(rec.Interaction.CreatedAt, row.createdAt) {
@@ -375,35 +361,31 @@ func (s *Service) reconcileInterruptedPreparedApprovals(ctx context.Context) {
 		histErr := s.recordEndOccurrenceStrictBy(ix, "failed", db.EndedByCleared, &r)
 		s.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 		if ix.MachineID != "" && ix.SessionID != "" {
-			s.approvalJournalFinished(ctx, ix, "failed",
+			s.finishDurableJournal(ctx, ix, "failed",
 				"The assistant restarted while the approved operation was executing. Its execution outcome is uncertain: check current state before retrying; do not assume it applied or that nothing changed.",
 				histErr == nil)
 		}
 	}
 }
 
-func (s *Service) ownsDurableWaiting(entry approvalJournalEntry) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[entry.ID]
-	return p != nil && p.prepared != nil && p.prepared.durable != nil && p.prepared.waiting && entry.matchesStored(p.ix)
-}
-
-func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJournalEntry) (bool, error) {
-	if s.ownsDurableWaiting(entry) {
+// retainStoredDurable says whether the journal's waiting durable card id, created at createdAt, is still to be kept
+// after a restart: the live manager owns it (owns), or its prepared_approvals row and its interaction both still wait,
+// unexpired, for an answer that a known executor can carry out.
+func (s *Service) retainStoredDurable(ctx context.Context, id string, createdAt time.Time, owns func() bool) (bool, error) {
+	if owns() {
 		return true, nil
 	}
 	st, ok := s.store().(preparedApprovalStore)
 	if !ok {
 		return false, nil
 	}
-	recorder, ok := s.store().(interactionRecorder)
+	recorder, ok := s.store().(interactionRecords)
 	if !ok {
 		return false, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	defer cancel()
-	state, createdAt, expiresAt, envelope, found, err := st.GetPreparedApproval(readCtx, entry.ID)
+	state, storedAt, expiresAt, envelope, found, err := st.GetPreparedApproval(readCtx, id)
 	if err != nil {
 		return false, err
 	}
@@ -414,7 +396,7 @@ func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJourna
 	if err := json.Unmarshal(envelope, &d); err != nil {
 		return false, nil
 	}
-	if !entry.CreatedAt.IsZero() && !d.CreatedAt().Equal(entry.CreatedAt) && !sameTimestampMicro(createdAt, entry.CreatedAt) {
+	if !createdAt.IsZero() && !d.CreatedAt().Equal(createdAt) && !sameTimestampMicro(storedAt, createdAt) {
 		return false, nil
 	}
 	if !s.hasPreparedExecutor(d.Family()) {
@@ -424,7 +406,7 @@ func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJourna
 	if !expiresAt.After(now) {
 		return false, nil
 	}
-	rec, err := recorder.InteractionRecord(readCtx, entry.ID)
+	rec, err := recorder.InteractionRecord(readCtx, id)
 	if err != nil {
 		return false, err
 	}
@@ -432,7 +414,7 @@ func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJourna
 		sameDurableOccurrence(d, rec.Interaction) {
 		return true, nil
 	}
-	return s.ownsDurableWaiting(entry), nil
+	return owns(), nil
 }
 
 type durableRestoreSnapshot struct {
@@ -445,15 +427,22 @@ type durableRestoreSnapshot struct {
 	hasJournal   bool
 }
 
+// Found says whether the card has a prepared_approvals row.
+func (snap durableRestoreSnapshot) Found() bool { return snap.found }
+
+// HasJournal says whether the card has an approval journal entry, which it gets once the call that asked stopped
+// waiting for the answer.
+func (snap durableRestoreSnapshot) HasJournal() bool { return snap.hasJournal }
+
 func (s *Service) readDurableApprovalForRestore(ctx context.Context, store Store, ix proto.Interaction) (durableRestoreSnapshot, error) {
-	if ix.Detachable || ix.Kind != proto.IxPermission || !ix.Resumable || outboundSettingsCard(ix) || ownerActionProposal(ix) {
+	if ix.Detachable || ix.Kind != proto.IxPermission || !ix.Resumable || s.durableRestoresItself(ix) {
 		return durableRestoreSnapshot{}, nil
 	}
 	st, ok := store.(preparedApprovalStore)
 	if !ok {
 		return durableRestoreSnapshot{}, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 	state, createdAt, expiresAt, envelope, found, err := st.GetPreparedApproval(readCtx, ix.ID)
 	cancel()
 	if err != nil {
@@ -471,8 +460,8 @@ func (s *Service) readDurableApprovalForRestore(ctx context.Context, store Store
 	if err := json.Unmarshal(envelope, &snap.durable); err == nil {
 		snap.validDurable = true
 	}
-	jCtx, jCancel := context.WithTimeout(ctx, historyTimeout)
-	_, hasJournal, jErr := s.approvalJournalRecord(jCtx, ix)
+	jCtx, jCancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
+	hasJournal, jErr := s.hasApprovalJournal(jCtx, ix)
 	jCancel()
 	if jErr != nil {
 		return durableRestoreSnapshot{}, jErr
@@ -481,9 +470,11 @@ func (s *Service) readDurableApprovalForRestore(ctx context.Context, store Store
 	return snap, nil
 }
 
-// prepareRestoredDurableLocked rehydrates a pending durable prepared card under
-// s.fleet.mu. It returns (keep, promotePreDetachDeadline, needsCleanup).
-func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interaction, snap durableRestoreSnapshot) (keep bool, promoteDeadline time.Time, cleanupState string) {
+// restoreDurableLocked decides how a pending durable prepared card comes back, under s.fleet.mu: kept as it was
+// (no row of its own), rehydrated, or not restored (cleanupState says how its row ends). To rehydrate it, it hands arm
+// the operation that executes the owner's answer and the card's deadline. It returns (keep,
+// promotePreDetachDeadline, needsCleanup).
+func (s *Service) restoreDurableLocked(stored proto.Interaction, snap durableRestoreSnapshot, arm func(op approvalops.Operation, deadline time.Time)) (keep bool, promoteDeadline time.Time, cleanupState string) {
 	if !snap.found {
 		return true, time.Time{}, ""
 	}
@@ -521,8 +512,8 @@ func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interact
 	// If the manager restarted during the initial 75s wait (before detach wrote a
 	// journal entry), promote to the remaining 24h window from original creation
 	// so the card still lasts 24h total without resetting after subsequent restarts.
-	if !snap.hasJournal && approvalWaitingWindow > 0 && !stored.CreatedAt.IsZero() {
-		target := stored.CreatedAt.Add(approvalWaitingWindow).UTC()
+	if waitingWindow := s.durableWaitingWindow(); !snap.hasJournal && waitingWindow > 0 && !stored.CreatedAt.IsZero() {
+		target := stored.CreatedAt.Add(waitingWindow).UTC()
 		if target.After(effectiveDeadline) && target.After(now) {
 			effectiveDeadline = target
 			promoteDeadline = target
@@ -530,7 +521,6 @@ func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interact
 	}
 
 	durableCopy := snap.durable.WithExpiresAt(effectiveDeadline)
-	runCtx := s.runCtx()
 	op := approvalops.Operation{
 		Replacement: durableCopy.Replacement(),
 		Denied:      durableCopy.Denied(),
@@ -545,28 +535,7 @@ func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interact
 			execEntry.discard(discardCtx, durableCopy, status)
 		}
 	}
-
-	p.ix.CanClarify = true
-	p.ix.ExpiresAt = effectiveDeadline
-	p.ix.Private = p.ix.Private || durableCopy.Private()
-	a := &preparedApproval{
-		op:               op,
-		durable:          &durableCopy,
-		caller:           runCtx,
-		release:          make(chan struct{}),
-		deliveries:       map[string]clarifyDelivery{},
-		clarified:        true,
-		waiting:          true,
-		decisionDeadline: effectiveDeadline,
-	}
-	close(a.release)
-	p.prepared = a
-	a.decisionTimer = time.AfterFunc(max(0, time.Until(effectiveDeadline)), func() {
-		if runCtx.Err() == nil {
-			s.expirePreparedGen(p, 0)
-		}
-	})
-	s.armPreparedStaleTimerLocked(p)
+	arm(op, effectiveDeadline)
 	return true, promoteDeadline, ""
 }
 
@@ -578,7 +547,7 @@ func (s *Service) finalizeUnrestoredDurable(ctx context.Context, ix proto.Intera
 		return
 	}
 	if st, ok := s.store().(preparedApprovalStore); ok && snap.state == db.PreparedApprovalPending {
-		writeCtx, cancel := context.WithTimeout(ctx, historyTimeout)
+		writeCtx, cancel := context.WithTimeout(ctx, s.durableHistoryTimeout())
 		_ = st.FinishPreparedApproval(writeCtx, ix.ID, snap.createdAt, state)
 		cancel()
 	}
@@ -607,11 +576,11 @@ func (s *Service) finalizeUnrestoredDurable(ctx context.Context, ix proto.Intera
 		allow := false
 		res = proto.Resolution{Allow: &allow}
 	}
-	histErr := s.recordEndOccurrenceStrictBy(ix, historyStatus, endedByOf(historyStatus, &res), &res)
+	histErr := s.recordEndOccurrenceStrict(ix, historyStatus, &res)
 	s.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 	if snap.hasJournal && ix.MachineID != "" && ix.SessionID != "" &&
 		(state == db.PreparedApprovalExpired || state == db.PreparedApprovalCancelled || state == db.PreparedApprovalFailed) {
-		s.approvalJournalFinished(ctx, ix, journalStatus, notice, histErr == nil)
+		s.finishDurableJournal(ctx, ix, journalStatus, notice, histErr == nil)
 	}
 }
 
@@ -630,7 +599,10 @@ type assistantSettingDurableMeta struct {
 	ApplyChecksProposal bool   `json:"apply_checks_proposal,omitempty"`
 }
 
-func (s *Service) buildAssistantSettingDurable(
+// assistantSettingDurable is the durable descriptor of a persona_settings card that changes one of the assistant's own
+// settings, or applies a batch of them (action settings.BatchAction); nil for a sensitive change, which a restart
+// never resumes.
+func assistantSettingDurable(
 	call ToolCall,
 	toolName, action, key string,
 	value json.RawMessage,
@@ -691,435 +663,7 @@ func (s *Service) executeDurableAssistantSetting(ctx context.Context, d approval
 		}
 		return settings.ApplyBatch(ctx, req, l, s.batchSettingsHooks(call), nil, meta.Proposal, meta.ExpectedDigest)
 	}
-	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: a.Action, Key: a.Key, Value: a.Value}); err != nil {
-		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
-	}
-	o, found, err := s.lookupManagedOwnSetting(ctx, a.Key)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
-	}
-	if !found {
-		return "", approvalops.ErrStale
-	}
-	fresh, err := s.prepareOwnSettingAction(ctx, o, a.Action, a.Value)
-	if err != nil {
-		return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
-	}
-	if fresh == nil || fresh.apply == nil {
-		return "", approvalops.ErrStale
-	}
-	l := i18n.Lang(meta.Lang)
-	if l == "" {
-		l = s.lang(ctx)
-	}
-	freshProposal := fresh.card(l)
-	if freshProposal != meta.Proposal || fresh.effectiveDigest(o.Key, a.Action, freshProposal) != meta.ExpectedDigest {
-		return "", approvalops.ErrStale
-	}
-	return fresh.apply(ctx)
-}
-
-type repositoryAddDurableMeta struct {
-	Binding RepositoryBinding `json:"binding"`
-}
-
-func buildRepositoryAddDurable(
-	machine, session, tool string,
-	in repositorySaveRequest,
-	binding RepositoryBinding,
-	card proto.Interaction,
-	replacement, denied, unanswered string,
-) *approvalops.Durable {
-	rawArgs, err := json.Marshal(in)
-	if err != nil {
-		return nil
-	}
-	d, err := approvalops.NewDurable(approvalops.FamilyRepositoryAdd, tool, rawArgs)
-	if err != nil {
-		return nil
-	}
-	d, err = d.WithMeta(repositoryAddDurableMeta{Binding: binding})
-	if err != nil {
-		return nil
-	}
-	d = d.WithOrigin(machine, session).
-		WithPolicy(card.DecisionClass, card.Private, false).
-		WithOccurrence(card.ID, card.CreatedAt, card.ExpiresAt).
-		WithOutcomeText(replacement, denied, unanswered)
-	return &d
-}
-
-func (s *Service) executeDurableRepositoryAdd(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
-	if !r.UserAllowed() || (d.Private() && r.Remembered) {
-		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
-	}
-	var meta repositoryAddDurableMeta
-	if err := json.Unmarshal(d.Meta(), &meta); err != nil {
-		return "", fmt.Errorf("%w: invalid repository durable metadata: %v", approvalops.ErrNotApplied, err)
-	}
-	saved, err := s.saveRepository(ctx, "", meta.Binding)
-	if errors.Is(err, repositoryProblem("duplicate")) {
-		return "", approvalops.ErrStale
-	}
-	if err != nil {
-		return "", s.repositoryToolError(ctx, err)
-	}
-	out, err := json.Marshal(struct {
-		repositoryBindingView
-		RepoID repository.RepositoryID `json:"repo_id"`
-	}{saved.view(), repository.RepositoryID(saved.ID)})
-	return string(out), err
-}
-
-type messageSendInput struct {
-	Channel        string                 `json:"channel"`
-	Target         string                 `json:"target"`
-	Text           string                 `json:"text"`
-	Mentions       []outboundtext.Mention `json:"mentions,omitempty"`
-	ReplyTo        string                 `json:"reply_to,omitempty"`
-	ReplyInThread  bool                   `json:"reply_in_thread,omitempty"`
-	SourceAccount  string                 `json:"source_account,omitempty"`
-	Key            string                 `json:"idempotency_key"`
-	MsgType        string                 `json:"msg_type,omitempty"`
-	SingleAsk      string                 `json:"single_ask,omitempty"`
-	SourceFacts    []string               `json:"source_facts,omitempty"`
-	PriorThreadRef string                 `json:"prior_thread_ref,omitempty"`
-	AllowLong      bool                   `json:"allow_long,omitempty"`
-}
-
-type messageSendDurableMeta struct {
-	SendID               string                              `json:"send_id"`
-	Identity             string                              `json:"identity"`
-	Scenario             string                              `json:"scenario"`
-	PlainBotGroupRequest bool                                `json:"plain_bot_group_request,omitempty"`
-	NeedsPrivacyReview   bool                                `json:"needs_privacy_review,omitempty"`
-	PrepHasCapOutbound   bool                                `json:"prep_has_cap_outbound,omitempty"`
-	PrepErr              bool                                `json:"prep_err,omitempty"`
-	DefaultSender        proto.SenderKey                     `json:"default_sender,omitempty"`
-	PrepOptions          []assistantwire.InboxOutboundOption `json:"prep_options,omitempty"`
-	PrepCanonicalTargets []string                            `json:"prep_canonical_targets,omitempty"`
-	LintReport           *proto.VoiceLintReport              `json:"lint_report,omitempty"`
-	TelemetryLintReport  *proto.VoiceLintReport              `json:"telemetry_lint_report,omitempty"`
-	DraftSHA256          string                              `json:"draft_sha256,omitempty"`
-	SourceFacts          string                              `json:"source_facts,omitempty"`
-}
-
-func buildMessageSendDurable(
-	machine, session string,
-	in messageSendInput,
-	meta messageSendDurableMeta,
-	ix proto.Interaction,
-	replacement, denied, unanswered string,
-) *approvalops.Durable {
-	rawArgs, err := json.Marshal(in)
-	if err != nil {
-		return nil
-	}
-	d, err := approvalops.NewDurable(approvalops.FamilyMessageSend, "message_send", rawArgs)
-	if err != nil {
-		return nil
-	}
-	d, err = d.WithMeta(meta)
-	if err != nil {
-		return nil
-	}
-	d = d.WithOrigin(machine, session).
-		WithPolicy(ix.DecisionClass, ix.Private || meta.NeedsPrivacyReview, false).
-		WithOccurrence(ix.ID, ix.CreatedAt, ix.ExpiresAt).
-		WithIdempotencyToken(meta.SendID+":"+ix.ID).
-		WithOutcomeText(replacement, denied, unanswered)
-	return &d
-}
-
-func (s *Service) recordMessageSendDecline(ctx context.Context, machine, session, cardID string, in messageSendInput, meta messageSendDurableMeta) {
-	if !meta.PlainBotGroupRequest || meta.NeedsPrivacyReview {
-		return
-	}
-	reset := map[string]bool{in.Target: true}
-	for _, opt := range meta.PrepOptions {
-		if opt.Connector == "larkcli" && validMessageChat(opt.DispatchTarget) && opt.DispatchTarget == in.Target {
-			reset[opt.DispatchTarget] = true
-		}
-	}
-	for target := range reset {
-		s.ownerMessageSendDecided(ctx, machine, session, "larkcli", target, meta.Scenario, "bot", false, cardID)
-	}
-}
-
-func (s *Service) applyPreparedMessageSend(
-	applyCtx context.Context,
-	machine, session, cardID string,
-	in messageSendInput,
-	meta messageSendDurableMeta,
-	prepared outboundtext.Message,
-	res proto.Resolution,
-	recordFailure func(error),
-) (string, error) {
-	fail := func(err error) {
-		if recordFailure != nil {
-			recordFailure(err)
-		}
-	}
-	if s.outboundSendBlocked(applyCtx, machine, session) {
-		err := errors.New("this conversation cannot send outward messages")
-		fail(err)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-	}
-	autonomousSend := !meta.NeedsPrivacyReview && proto.AutonomousAllowed(proto.Interaction{Kind: proto.IxPermission, ToolName: "message_send", Private: meta.NeedsPrivacyReview}, res, time.Now())
-	if (!res.UserAllowed() && !autonomousSend) || (meta.NeedsPrivacyReview && res.Remembered) {
-		err := errors.New("the owner did not approve: nothing was sent.")
-		fail(err)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-	}
-	if err := outboundvoice.ValidateVoiceGateResolution(proto.Interaction{
-		Kind:         proto.IxPermission,
-		ToolName:     "message_send",
-		EditableText: prepared.EditableText,
-		LintReport:   meta.LintReport,
-		DraftSHA256:  meta.DraftSHA256,
-	}, res, meta.SourceFacts); err != nil {
-		fail(err)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-	}
-	var chosen *assistantwire.InboxOutboundOption
-	if len(meta.PrepOptions) == 0 {
-		if res.SelectedSender != "" {
-			fail(errInvalidSenderSelection)
-			return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidSenderSelection)
-		}
-	} else {
-		selectedKey := res.SelectedSender
-		if selectedKey == "" {
-			selectedKey = meta.DefaultSender
-		}
-		for i := range meta.PrepOptions {
-			if meta.PrepOptions[i].Key == selectedKey {
-				chosen = &meta.PrepOptions[i]
-				break
-			}
-		}
-		if chosen == nil || chosen.Disabled {
-			fail(errInvalidSenderSelection)
-			return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidSenderSelection)
-		}
-	}
-	freshCfg, freshErr := s.inboxConfigFresh(applyCtx)
-	if freshErr != nil {
-		err := i18n.Err("assistant-outbound.prepare_failed")
-		fail(err)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-	}
-	excludedNow := outboundAnyAliasExcludedByChats(freshCfg.Visibility, in.Channel, in.Target, meta.PrepCanonicalTargets, meta.PrepOptions) ||
-		outboundAnyOptionReportsDM(freshCfg.Visibility, in.Channel, meta.PrepOptions)
-	if !excludedNow {
-		if chosen != nil {
-			excludedNow = outboundTargetExcludedByVisibility(freshCfg.Visibility, in.Channel, chosen.Connector, in.Target, chosen.DispatchTarget, chosen.ResolvedTarget, chosen.ChatScope)
-		} else {
-			excludedNow = outboundTargetExcludedByVisibility(freshCfg.Visibility, in.Channel, in.Channel, in.Target, in.Target, "", connectorwire.OutboundChatScopeUnknown)
-		}
-	}
-	if excludedNow {
-		err := i18n.Err("assistant-outbound.larkcli_chat_excluded")
-		fail(err)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-	}
-
-	finalWireText := prepared.WireText
-	finalEditableText := prepared.EditableText
-	survivingMentions := outboundtext.PreparedMentions(prepared.Bindings)
-	edited := false
-	if res.EditedText != "" {
-		if res.Remembered || !res.PlainAllowWithEditedText() {
-			fail(errInvalidEditedAnswer)
-			return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errInvalidEditedAnswer)
-		}
-		if chosen != nil && chosen.Connector != "larkcli" {
-			if !utf8.ValidString(res.EditedText) {
-				fail(outboundtext.ErrEditedUTF8)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedUTF8)
-			}
-			if strings.TrimSpace(res.EditedText) == "" {
-				fail(outboundtext.ErrEditedEmpty)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedEmpty)
-			}
-			if len(res.EditedText) > outboundtext.MaxMessageBytes {
-				fail(outboundtext.ErrEditedLimit)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedLimit)
-			}
-			finalEditableText = res.EditedText
-			edited = finalEditableText != prepared.EditableText
-			if edited {
-				survivingMentions = outboundtext.SurvivingMentions(res.EditedText, prepared.Bindings)
-			}
-		} else {
-			wire, changed, editErr := outboundtext.ApplyEdit(prepared, res.EditedText)
-			if editErr != nil {
-				fail(editErr)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, editErr)
-			}
-			finalWireText = wire
-			finalEditableText = res.EditedText
-			if res.EditedText != prepared.EditableText {
-				survivingMentions = outboundtext.SurvivingMentions(res.EditedText, prepared.Bindings)
-			}
-			edited = changed
-		}
-	}
-
-	approvalKind := "card"
-	if autonomousSend {
-		approvalKind = "autonomous"
-	}
-	a := outboundApproval{
-		ID:         cardID,
-		Kind:       approvalKind,
-		Scenario:   meta.Scenario,
-		Identity:   meta.Identity,
-		Machine:    machine,
-		Session:    session,
-		LintReport: outboundvoice.TelemetryLintReport(meta.TelemetryLintReport, meta.LintReport),
-	}
-	if edited && res.EditReason.Valid() {
-		a.EditReason = res.EditReason
-	}
-	var (
-		already        bool
-		sendErr        error
-		actualChannel  = in.Channel
-		actualTarget   = in.Target
-		actualIdentity = meta.Identity
-	)
-	if len(meta.PrepOptions) == 0 {
-		sendApproval := a
-		if edited {
-			sendApproval.EditedFrom = prepared.WireText
-		}
-		s.standingMu.Lock()
-		sendCtx := context.WithValue(applyCtx, outboundApprovalKey{}, sendApproval)
-		already, sendErr = s.connectorReply(sendCtx, in.Channel, connectorMessage(in.Target, finalWireText), meta.SendID)
-		s.standingMu.Unlock()
-	} else {
-		if res.SelectedSender == "" {
-			s.standingMu.Lock()
-			curIdentity, idErr := s.outboundIdentity(applyCtx)
-			s.standingMu.Unlock()
-			if idErr != nil {
-				if edited {
-					idErr = wrapEditedExecutionError(idErr, finalEditableText)
-				}
-				fail(idErr)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, idErr)
-			}
-			if curIdentity != meta.Identity {
-				staleErr := i18n.Err("assistant-outbound.scope_changed")
-				if edited {
-					staleErr = wrapEditedExecutionError(staleErr, finalEditableText)
-				}
-				fail(staleErr)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrStale, staleErr)
-			}
-		}
-		sendReplyTo := ""
-		sendReplyInThread := false
-		if in.ReplyTo != "" {
-			if outboundvoice.OptionSupportsNativeReply(*chosen, in.Target, in.ReplyTo) {
-				sendReplyTo = in.ReplyTo
-				sendReplyInThread = in.ReplyInThread
-			} else if in.ReplyInThread {
-				err := i18n.Err("assistant-outbound.larkcli_cross_channel_thread_unsupported")
-				fail(err)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
-			}
-		}
-		sendText := finalEditableText
-		auditText := finalEditableText
-		editedFrom := prepared.EditableText
-		sendMentions := survivingMentions
-		if chosen.Connector == "larkcli" {
-			sendText = finalWireText
-			auditText = finalWireText
-			editedFrom = prepared.WireText
-		}
-		sendApproval := a
-		sendApproval.Identity = string(chosen.Identity)
-		sendApproval.SelectedSender = string(chosen.Key)
-		sendApproval.ReplyTo = sendReplyTo
-		sendApproval.ReplyInThread = sendReplyInThread
-		if edited {
-			sendApproval.EditedFrom = editedFrom
-		}
-		dispatchTarget := chosen.DispatchTarget
-		if dispatchTarget == "" {
-			dispatchTarget = in.Target
-		}
-		actualChannel = chosen.Connector
-		actualTarget = dispatchTarget
-		actualIdentity = string(chosen.Identity)
-		already, sendErr = s.sendPreparedOutbound(applyCtx, chosen, in.Channel, dispatchTarget, sendText, auditText, meta.SendID, sendMentions, sendReplyTo, sendReplyInThread, sendApproval)
-	}
-	if sendErr != nil {
-		if edited {
-			sendErr = wrapEditedExecutionError(sendErr, finalEditableText)
-		}
-		fail(sendErr)
-		if isOutboundScopeChanged(sendErr) {
-			return "", fmt.Errorf("%w: %w", approvalops.ErrStale, sendErr)
-		}
-		if isOutboundPreTransportError(sendErr) {
-			return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, sendErr)
-		}
-		return "", sendErr
-	}
-	if already {
-		dupErr := i18n.Err("assistant-outbound.already_delivered")
-		fail(dupErr)
-		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, dupErr)
-	}
-	if res.UserAllowed() && meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
-		actualChannel == "larkcli" && actualIdentity == "bot" && actualTarget == in.Target &&
-		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
-		s.ownerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, meta.Scenario, actualIdentity, true, cardID)
-	}
-	if edited {
-		out, _ := json.Marshal(struct {
-			Sent   bool   `json:"sent"`
-			Edited bool   `json:"edited"`
-			Text   string `json:"text"`
-		}{Sent: true, Edited: true, Text: res.EditedText})
-		return string(out), nil
-	}
-	return `{"sent":true}`, nil
-}
-
-func (s *Service) executeDurableMessageSend(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
-	if !r.UserAllowed() || (d.Private() && r.Remembered) {
-		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
-	}
-	var in messageSendInput
-	if err := json.Unmarshal(d.CanonicalArgs(), &in); err != nil {
-		return "", fmt.Errorf("%w: invalid durable message_send args: %v", approvalops.ErrNotApplied, err)
-	}
-	var meta messageSendDurableMeta
-	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.SendID == "" {
-		return "", fmt.Errorf("%w: invalid durable message_send metadata", approvalops.ErrNotApplied)
-	}
-	prepared, err := outboundtext.Prepare(in.Text, in.Mentions)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
-	}
-	return s.applyPreparedMessageSend(ctx, d.MachineID(), d.SessionID(), d.InteractionID(), in, meta, prepared, r, nil)
-}
-
-func (s *Service) discardDurableMessageSend(ctx context.Context, d approvalops.Durable, status string) {
-	if status != "denied" {
-		return
-	}
-	var in messageSendInput
-	var meta messageSendDurableMeta
-	if json.Unmarshal(d.CanonicalArgs(), &in) != nil || json.Unmarshal(d.Meta(), &meta) != nil {
-		return
-	}
-	s.recordMessageSendDecline(ctx, d.MachineID(), d.SessionID(), d.InteractionID(), in, meta)
+	return s.applyDurableOwnSetting(ctx, call, a.Action, a.Key, a.Value, meta.Lang, meta.Proposal, meta.ExpectedDigest)
 }
 
 func buildHubSettingDurable(ix proto.Interaction, replacement, denied, unanswered string) *approvalops.Durable {
@@ -1142,7 +686,7 @@ func (s *Service) executeDurableHubSetting(ctx context.Context, d approvalops.Du
 	if !ok {
 		return "", fmt.Errorf("%w: hub prepared approval bridge is unavailable", approvalops.ErrNotApplied)
 	}
-	return bridge.applyPreparedHub(ctx, d.InteractionID(), r)
+	return bridge.ApplyPreparedHub(ctx, d.InteractionID(), r)
 }
 
 func (s *Service) discardDurableHubSetting(ctx context.Context, d approvalops.Durable, status string) {
@@ -1150,13 +694,5 @@ func (s *Service) discardDurableHubSetting(ctx context.Context, d approvalops.Du
 	if !ok {
 		return
 	}
-	bridge.discardPreparedHub(ctx, d.InteractionID(), status)
-}
-
-func messageSendReplacementScope(machine, session string, in messageSendInput) string {
-	replacement := machine + "\x00" + session + "\x00message_send\x00" + in.Channel + "\x00" + in.Target + "\x00" + in.Key
-	if in.ReplyTo != "" || in.ReplyInThread || in.SourceAccount != "" {
-		replacement += "\x00" + in.ReplyTo + "\x00" + strconv.FormatBool(in.ReplyInThread) + "\x00" + in.SourceAccount
-	}
-	return replacement
+	bridge.DiscardPreparedHub(ctx, d.InteractionID(), status)
 }
