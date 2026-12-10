@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
@@ -122,4 +121,8 @@ func (h knowledgeHost) TaskLessonRoutes(engine func(http.ResponseWriter, *http.R
 	h.s.taskLessonRoutes(engine)
 }
 
-func (h knowledgeHost) UI() knowledgeuihost.Layer { return h.s.ui }
+// HistoryNotice pushes the knowledge history import's notice to the owner (knowledgeuihost.Host's Notify), counted
+// as the import's card.
+func (h knowledgeHost) HistoryNotice(ctx context.Context, title, body string) {
+	h.s.push(withCard(ctx, cardKBHistory), Notification{Subtitle: "Persona", Title: title, Body: body})
+}
