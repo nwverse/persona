@@ -41,7 +41,7 @@ const ToolName = "owner_messages"
 
 const (
 	ownerMaxSpan     = 31 * 24 * time.Hour
-	ownerPageSize    = 200
+	ownerPageSize    = 500
 	ownerPageBudget  = 4000 // pages the read of one computer takes at most, across its sessions
 	ownerReadTimeout = 4 * time.Minute
 	ownerCallTimeout = 30 * time.Second
