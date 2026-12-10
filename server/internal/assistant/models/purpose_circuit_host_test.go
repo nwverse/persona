@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_models
-
-package assistant
+package models
 
 import (
 	"bytes"
@@ -17,7 +15,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,13 +23,13 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, &memStore{})
+	s := newServiceOn(t, f, newMemStoreL3())
 
 	var (
 		clockMu sync.Mutex
 		now     = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	)
-	s.models().PurposeHealthState().Now = func() time.Time {
+	s.PurposeHealthState().Now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -60,26 +57,26 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	}))
 	defer backupSrv.Close()
 
-	kp, _ := s.models().SealKey("kp")
-	kb, _ := s.models().SealKey("kb")
+	kp, _ := s.SealKey("kp")
+	kb, _ := s.SealKey("kb")
 	putLaunchers(t, s,
-		models.StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
 			Name: "primary-a", Kind: "api", BaseURL: primarySrv.URL, Model: "primary-m",
 		}},
-		models.StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
 			Name: "backup-b", Kind: "api", BaseURL: backupSrv.URL, Model: "backup-m",
 		}},
 	)
-	if err := s.models().SaveModelRecord(ctx, "kb", 0, ModelBinding{Provider: "launcher.primary-a", Model: "primary-m"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.primary-a", Model: "primary-m"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, models.PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
+	if err := s.host.Store().PutSetting(ctx, PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
 		"kb": {{Provider: "launcher.backup-b", Model: "backup-m"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	client := s.models().PurposeModel("kb.project")
+	client := s.PurposeModel("kb.project")
 	// 1. Trip primary-a (10 failures).
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "x", 16)
@@ -88,8 +85,8 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	if got, err := client.Complete(ctx, "", "x", 16); err != nil || got != "from-recovered-backup" {
 		t.Fatalf("initial fallback = %q, %v", got, err)
 	}
-	primaryKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.primary-a", Model: "primary-m"}
-	if snap := s.models().PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
+	primaryKey := PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.primary-a", Model: "primary-m"}
+	if snap := s.PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
 		t.Fatalf("expected activeFallback set, got %+v", snap)
 	}
 
@@ -101,8 +98,8 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "x", 16)
 	}
-	backupKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.backup-b", Model: "backup-m"}
-	if !s.models().PurposeHealthState().IsTripped(backupKey) {
+	backupKey := PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.backup-b", Model: "backup-m"}
+	if !s.PurposeHealthState().IsTripped(backupKey) {
 		t.Fatal("expected backup-b circuit to trip open")
 	}
 
@@ -112,7 +109,7 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	if backupHits.Load() != backupBefore {
 		t.Fatalf("tripped backup-b called while cooling down: %d -> %d", backupBefore, backupHits.Load())
 	}
-	if snap := s.models().PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "" {
+	if snap := s.PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "" {
 		t.Fatalf("stale activeFallback was not cleared on degradedPassthrough: %+v", snap)
 	}
 
@@ -133,10 +130,10 @@ func TestPurposeCircuitTrippedFallbackRecoversAndStaleFallbackClears(t *testing.
 	if err != nil || got != "from-recovered-backup" {
 		t.Fatalf("backup-b half-open recovery failed: got %q, %v", got, err)
 	}
-	if s.models().PurposeHealthState().IsTripped(backupKey) {
+	if s.PurposeHealthState().IsTripped(backupKey) {
 		t.Fatal("backup-b stayed tripped after successful half-open recovery probe")
 	}
-	if snap := s.models().PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
+	if snap := s.PurposeHealthState().PurposeSnapshot(primaryKey.Purpose, primaryKey.Provider, primaryKey.Model); snap == nil || snap.ActiveFallback != "launcher.backup-b/backup-m" {
 		t.Fatalf("expected activeFallback restored after backup-b recovery: %+v", snap)
 	}
 }
@@ -145,13 +142,13 @@ func TestPurposeCircuitDefersProbeWhenPrimaryIsAIHeld(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, &memStore{})
+	s := newServiceOn(t, f, newMemStoreL3())
 
 	var (
 		clockMu sync.Mutex
 		now     = time.Now().UTC()
 	)
-	s.models().PurposeHealthState().Now = func() time.Time {
+	s.PurposeHealthState().Now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -181,26 +178,26 @@ func TestPurposeCircuitDefersProbeWhenPrimaryIsAIHeld(t *testing.T) {
 	}))
 	defer backupSrv.Close()
 
-	kp, _ := s.models().SealKey("held-primary-key-" + t.Name())
-	kb, _ := s.models().SealKey("held-backup-key-" + t.Name())
+	kp, _ := s.SealKey("held-primary-key-" + t.Name())
+	kb, _ := s.SealKey("held-backup-key-" + t.Name())
 	putLaunchers(t, s,
-		models.StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
 			Name: "held-primary", Kind: "api", BaseURL: primarySrv.URL, Model: "m-held",
 		}},
-		models.StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
 			Name: "held-backup", Kind: "api", BaseURL: backupSrv.URL, Model: "backup-model",
 		}},
 	)
-	if err := s.models().SaveModelRecord(ctx, "kb", 0, ModelBinding{Provider: "launcher.held-primary", Model: "m-held"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.held-primary", Model: "m-held"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, models.PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
+	if err := s.host.Store().PutSetting(ctx, PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
 		"kb": {{Provider: "launcher.held-backup", Model: "backup-model"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	client := s.models().PurposeModel("kb.project")
+	client := s.PurposeModel("kb.project")
 	// 1. 10 HTTP 500s on kb.project -> trips kb.project circuit open (openUntil = T+15m).
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "x", 16)
@@ -208,12 +205,12 @@ func TestPurposeCircuitDefersProbeWhenPrimaryIsAIHeld(t *testing.T) {
 	// 2. Primary gateway ALSO receives an HTTP 429 account_quota_exhausted (e.g. via another purpose on the same
 	// connection) -> places held-primary under a 30m ai.Held pause!
 	sendQuota.Store(true)
-	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.held-primary", Model: "m-held"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "inbox.triage", 0, assistantwire.ModelBinding{Provider: "launcher.held-primary", Model: "m-held"}); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = s.models().PurposeModel("agent.title").Complete(ctx, "", "x", 16)
+	_, _ = s.PurposeModel("agent.title").Complete(ctx, "", "x", 16)
 
-	cfg, err := s.models().ApiConfig(ctx, ModelBinding{Provider: "launcher.held-primary", Model: "m-held"})
+	cfg, err := s.ApiConfig(ctx, assistantwire.ModelBinding{Provider: "launcher.held-primary", Model: "m-held"})
 	if err != nil || ai.Held(cfg) == nil {
 		t.Fatalf("expected primary to be ai.Held after quota 429, err=%v held=%v", err, ai.Held(cfg))
 	}
@@ -241,17 +238,17 @@ func TestPurposeCircuitDefersProbeWhenPrimaryIsAIHeld(t *testing.T) {
 func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 	// Subtest A: bounded entries map evicts oldest Closed entries first while preserving Open entries.
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	book := models.PurposeHealthBook{
+	book := PurposeHealthBook{
 		Now:        func() time.Time { return now },
 		MaxEntries: 4,
 	}
-	openKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.open", Model: "m0"}
+	openKey := PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.open", Model: "m0"}
 	for range 10 {
 		book.Record(openKey, errors.New("500"), false, 0, false, nil)
 	}
 	for i := 1; i <= 5; i++ {
 		now = now.Add(time.Minute)
-		k := models.PurposeHealthKey{Purpose: fmt.Sprintf("p.%d", i), Provider: "launcher.ok", Model: "m"}
+		k := PurposeHealthKey{Purpose: fmt.Sprintf("p.%d", i), Provider: "launcher.ok", Model: "m"}
 		book.Record(k, nil, false, 0, false, nil)
 	}
 	if len(book.Entries) != 4 {
@@ -260,7 +257,7 @@ func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 	if !book.IsTripped(openKey) {
 		t.Fatal("eviction dropped active open circuit instead of oldest closed entry")
 	}
-	if _, exists := book.Entries[models.PurposeHealthKey{Purpose: "p.1", Provider: "launcher.ok", Model: "m"}]; exists {
+	if _, exists := book.Entries[PurposeHealthKey{Purpose: "p.1", Provider: "launcher.ok", Model: "m"}]; exists {
 		t.Fatal("oldest closed entry p.1 was not evicted")
 	}
 
@@ -268,7 +265,7 @@ func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, &memStore{})
+	s := newServiceOn(t, f, newMemStoreL3())
 
 	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -282,32 +279,32 @@ func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 	}))
 	defer badSrv.Close()
 
-	k1, _ := s.models().SealKey("k1")
-	k2, _ := s.models().SealKey("k2")
-	k3, _ := s.models().SealKey("k3")
-	k4, _ := s.models().SealKey("k4")
+	k1, _ := s.SealKey("k1")
+	k2, _ := s.SealKey("k2")
+	k3, _ := s.SealKey("k3")
+	k4, _ := s.SealKey("k4")
 	putLaunchers(t, s,
-		models.StoredLauncher{KeySealed: k1, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: k1, ManagedLauncher: proto.ManagedLauncher{
 			Name: "primary-api", Kind: "api", BaseURL: badSrv.URL, Model: "m-bad",
 		}},
-		models.StoredLauncher{KeySealed: k2, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: k2, ManagedLauncher: proto.ManagedLauncher{
 			Name: "hidden-api", Kind: "api", BaseURL: goodSrv.URL, Model: "m-hid",
 		}},
-		models.StoredLauncher{KeySealed: k3, ViaMachine: "ghost-machine", ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: k3, ViaMachine: "ghost-machine", ManagedLauncher: proto.ManagedLauncher{
 			Name: "via-ghost-api", Kind: "api", BaseURL: goodSrv.URL, Model: "m-ghost",
 		}},
-		models.StoredLauncher{KeySealed: k4, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: k4, ManagedLauncher: proto.ManagedLauncher{
 			Name: "good-api", Kind: "api", BaseURL: goodSrv.URL, Model: "m-ok",
 		}},
 	)
-	if err := s.store().PutSetting(ctx, models.LaunchersHiddenKey, []string{"hidden-api"}); err != nil {
+	if err := s.host.Store().PutSetting(ctx, LaunchersHiddenKey, []string{"hidden-api"}); err != nil {
 		t.Fatal(err)
 	}
 
 	putFallbacks := func(payload map[string][]assistantwire.PurposeFallbackBinding) int {
 		raw, _ := json.Marshal(assistantwire.PurposeFallbacksRequest{Fallbacks: payload})
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(raw)))
+		s.host.(*serviceHost).ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(raw)))
 		return w.Code
 	}
 	if code := putFallbacks(map[string][]assistantwire.PurposeFallbackBinding{
@@ -326,7 +323,7 @@ func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 		t.Fatalf("invalid effort PUT = %d, want 400", code)
 	}
 	tooMany := map[string][]assistantwire.PurposeFallbackBinding{}
-	for i := range models.MaxPurposeFallbackKeys + 1 {
+	for i := range MaxPurposeFallbackKeys + 1 {
 		tooMany[fmt.Sprintf("k%d", i)] = nil
 	}
 	if code := putFallbacks(tooMany); code != http.StatusBadRequest {
@@ -342,10 +339,10 @@ func TestPurposeHealthMapCapAndFallbackValidationAndViaMachine(t *testing.T) {
 	}); code != http.StatusOK {
 		t.Fatalf("valid effort PUT = %d, want 200", code)
 	}
-	if err := s.models().SaveModelRecord(ctx, "kb", 0, ModelBinding{Provider: "launcher.primary-api", Model: "m-bad"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.primary-api", Model: "m-bad"}); err != nil {
 		t.Fatal(err)
 	}
-	client := s.models().PurposeModel("kb.project")
+	client := s.PurposeModel("kb.project")
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "x", 16)
 	}
@@ -359,14 +356,14 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	st := &usageStore{downStore: &downStore{memStore: &memStore{}}}
+	st := &usageStoreL3{memStoreL3: newMemStoreL3()}
 	s := newServiceOn(t, f, st)
 
 	var (
 		clockMu sync.Mutex
 		now     = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	)
-	s.models().PurposeHealthState().Now = func() time.Time {
+	s.PurposeHealthState().Now = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
@@ -402,31 +399,31 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 	}))
 	defer backupSrv.Close()
 
-	keyPrimary, err := s.models().SealKey("synthetic-primary-key")
+	keyPrimary, err := s.SealKey("synthetic-primary-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyBackup, err := s.models().SealKey("synthetic-backup-key")
+	keyBackup, err := s.SealKey("synthetic-backup-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	putLaunchers(t, s,
-		models.StoredLauncher{KeySealed: keyPrimary, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: keyPrimary, ManagedLauncher: proto.ManagedLauncher{
 			Name: "primary-api", Kind: "api", BaseURL: primarySrv.URL, Model: "primary-model",
 		}},
-		models.StoredLauncher{KeySealed: keyBackup, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: keyBackup, ManagedLauncher: proto.ManagedLauncher{
 			Name: "backup-api", Kind: "api", BaseURL: backupSrv.URL, Model: "backup-model",
 		}},
 	)
 	// Bind kb category to launcher.primary-api.
-	if err := s.models().SaveModelRecord(ctx, "kb", 0, ModelBinding{Provider: "launcher.primary-api", Model: "primary-model"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.primary-api", Model: "primary-model"}); err != nil {
 		t.Fatal(err)
 	}
 	// Put a CLI launcher ("claude") in assistant.limit_fallbacks: background API purpose MUST NEVER fall back to CLI model.run.
-	setSettings(t, s, func(v *Settings) { v.LimitFallbacks = []string{"claude"} })
+	setSettings(t, s, func(v *rootSettings) { v.LimitFallbacks = []string{"claude"} })
 
 	// Drive 15 successes + 5 failures (5/20 = 25%) on kb.project -> trips circuit open.
-	client := s.models().PurposeModel("kb.project")
+	client := s.PurposeModel("kb.project")
 	for range 15 {
 		got, err := client.Complete(ctx, "", "hello", 32)
 		if err != nil || got != "from-primary" {
@@ -466,7 +463,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 		},
 	})
 	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(reqBody)))
+	s.host.(*serviceHost).ServeHTTP(rec, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(reqBody)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT purpose-fallbacks = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -483,7 +480,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 
 	// GET /api/v1/model-config must surface the tripped child circuit status on kb category.
 	var mcBody struct {
-		Purposes []models.ModelPurpose `json:"purposes"`
+		Purposes []ModelPurpose `json:"purposes"`
 	}
 	if err := json.Unmarshal(modelRequest(s, "GET", "", "").Body.Bytes(), &mcBody); err != nil {
 		t.Fatal(err)
@@ -495,7 +492,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 			if p.Circuit == nil || p.Circuit.State != assistantwire.PurposeCircuitOpen || p.Circuit.ActiveFallback != "launcher.backup-api/backup-model" {
 				t.Fatalf("kb purpose circuit = %+v", p.Circuit)
 			}
-			if p.Status == models.ModelUnverified || p.Status == "" {
+			if p.Status == ModelUnverified || p.Status == "" {
 				t.Fatalf("kb purpose status did not reflect open circuit: %q", p.Status)
 			}
 		}
@@ -505,16 +502,16 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 	}
 
 	// Verify distinct half-open status text (no stale "until" timestamp) while a probe is in flight.
-	kbKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.primary-api", Model: "primary-model"}
+	kbKey := PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.primary-api", Model: "primary-model"}
 	clockMu.Lock()
-	now = now.Add(models.PurposeCircuitCooldown + time.Second)
+	now = now.Add(PurposeCircuitCooldown + time.Second)
 	clockMu.Unlock()
-	dec, tok := s.models().PurposeHealthState().Acquire(kbKey)
-	if dec != models.PurposeRouteProbe {
+	dec, tok := s.PurposeHealthState().Acquire(kbKey)
+	if dec != PurposeRouteProbe {
 		t.Fatalf("expected half-open probe, got %v", dec)
 	}
 	var mcHalfBody struct {
-		Purposes []models.ModelPurpose `json:"purposes"`
+		Purposes []ModelPurpose `json:"purposes"`
 	}
 	if err := json.Unmarshal(modelRequest(s, "GET", "", "").Body.Bytes(), &mcHalfBody); err != nil {
 		t.Fatal(err)
@@ -529,7 +526,7 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 			}
 		}
 	}
-	s.models().PurposeHealthState().ReleaseProbe(kbKey, tok)
+	s.PurposeHealthState().ReleaseProbe(kbKey, tok)
 
 	// Half-open probe with primary healthy again -> succeeds and restores primary!
 	primaryFail.Store(false)
@@ -551,12 +548,12 @@ func TestPurposeCircuitRoutesToConfiguredHealthyFallbackAndNeverCLI(t *testing.T
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "hello", 32)
 	}
-	if err := s.models().SaveModelRecord(ctx, "kb", 1, ModelBinding{Provider: "launcher.backup-api", Model: "backup-model"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "kb", 1, assistantwire.ModelBinding{Provider: "launcher.backup-api", Model: "backup-model"}); err != nil {
 		t.Fatal(err)
 	}
 	mcAfterSwitch := modelRequest(s, "GET", "", "")
 	var mcBodyAfter struct {
-		Purposes []models.ModelPurpose `json:"purposes"`
+		Purposes []ModelPurpose `json:"purposes"`
 	}
 	if err := json.Unmarshal(mcAfterSwitch.Body.Bytes(), &mcBodyAfter); err != nil {
 		t.Fatal(err)
@@ -572,7 +569,7 @@ func TestPurposeCircuitLimitFallbacksSkipsCLIUsesDirectAPI(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, &memStore{})
+	s := newServiceOn(t, f, newMemStoreL3())
 
 	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
@@ -587,33 +584,33 @@ func TestPurposeCircuitLimitFallbacksSkipsCLIUsesDirectAPI(t *testing.T) {
 	}))
 	defer backupSrv.Close()
 
-	kp, _ := s.models().SealKey("k1")
-	kt, _ := s.models().SealKey("k-tripped")
-	kb, _ := s.models().SealKey("k2")
+	kp, _ := s.SealKey("k1")
+	kt, _ := s.SealKey("k-tripped")
+	kb, _ := s.SealKey("k2")
 	putLaunchers(t, s,
-		models.StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kp, ManagedLauncher: proto.ManagedLauncher{
 			Name: "primary-gw", Kind: "api", BaseURL: primarySrv.URL, Model: "m1",
 		}},
-		models.StoredLauncher{KeySealed: kt, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kt, ManagedLauncher: proto.ManagedLauncher{
 			Name: "tripped-gw", Kind: "api", BaseURL: primarySrv.URL, Model: "m-bad",
 		}},
-		models.StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
+		StoredLauncher{KeySealed: kb, ManagedLauncher: proto.ManagedLauncher{
 			Name: "backup-gw", Kind: "api", BaseURL: backupSrv.URL, Model: "direct-backup",
 		}},
 	)
-	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.primary-gw", Model: "m1"}); err != nil {
+	if err := s.SaveModelRecord(ctx, "inbox.triage", 0, assistantwire.ModelBinding{Provider: "launcher.primary-gw", Model: "m1"}); err != nil {
 		t.Fatal(err)
 	}
 	// Pre-trip tripped-gw on info.tag so it must also be skipped when selecting a healthy fallback.
-	trippedKey := models.PurposeHealthKey{Purpose: "info.tag", Provider: "launcher.tripped-gw", Model: "m-bad"}
+	trippedKey := PurposeHealthKey{Purpose: "info.tag", Provider: "launcher.tripped-gw", Model: "m-bad"}
 	for range 10 {
-		s.models().PurposeHealthState().Record(trippedKey, errors.New("upstream 500"), false, 0, false, nil)
+		s.PurposeHealthState().Record(trippedKey, errors.New("upstream 500"), false, 0, false, nil)
 	}
 	// Put CLI launcher "claude" first, tripped API "tripped-gw" second, healthy direct API "backup-gw" third.
 	// Must skip both "claude" (CLI) and "tripped-gw" (open circuit) and pick "backup-gw".
-	setSettings(t, s, func(v *Settings) { v.LimitFallbacks = []string{"claude", "tripped-gw", "backup-gw"} })
+	setSettings(t, s, func(v *rootSettings) { v.LimitFallbacks = []string{"claude", "tripped-gw", "backup-gw"} })
 
-	client := s.models().PurposeModel("info.tag")
+	client := s.PurposeModel("info.tag")
 	for range 10 {
 		_, _ = client.Complete(ctx, "", "x", 16)
 	}
@@ -626,13 +623,13 @@ func TestPurposeCircuitLimitFallbacksSkipsCLIUsesDirectAPI(t *testing.T) {
 func TestPurposeHealthHTTPRoutesAndValidation(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, &memStore{})
+	s := newServiceOn(t, f, newMemStoreL3())
 
 	// Non-full role gets 403 on both GET health and PUT purpose-fallbacks.
 	r := httptest.NewRequest("GET", "/api/v1/model-config/health", nil)
-	r.Header.Set(RoleHeader, "guest")
+	r.Header.Set(assistantwire.RoleHeader, "guest")
 	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
+	s.host.(*serviceHost).ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("guest GET health = %d, want 403", w.Code)
 	}
@@ -642,7 +639,7 @@ func TestPurposeHealthHTTPRoutesAndValidation(t *testing.T) {
 		Fallbacks: map[string][]assistantwire.PurposeFallbackBinding{"kb": {{Provider: "launcher.claude"}}},
 	})
 	w = httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(badCLI)))
+	s.host.(*serviceHost).ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(badCLI)))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("CLI launcher fallback PUT = %d, want 400: %s", w.Code, w.Body.String())
 	}
@@ -652,14 +649,14 @@ func TestPurposeHealthHTTPRoutesAndValidation(t *testing.T) {
 		Fallbacks: map[string][]assistantwire.PurposeFallbackBinding{"assistant": {{Provider: "launcher.claude"}}},
 	})
 	w = httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(badPurpose)))
+	s.host.(*serviceHost).ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/model-config/purpose-fallbacks", bytes.NewReader(badPurpose)))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("launcher purpose PUT = %d, want 400: %s", w.Code, w.Body.String())
 	}
 
 	// Full role GET /api/v1/model-config/health returns valid structured JSON.
 	w = httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/model-config/health", nil))
+	s.host.(*serviceHost).ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/model-config/health", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET health = %d: %s", w.Code, w.Body.String())
 	}
