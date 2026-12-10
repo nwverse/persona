@@ -72,6 +72,17 @@ describe("readable hub errors", () => {
     expect(errorText(error)).toContain(error.message);
   });
 
+  // #28383: a live Agent whose history its computer can't find: the hub's sentence says why, not "update the app".
+  it("gives the hub's words for a computer's history not found with a reason", () => {
+    const words = "This computer has a record of this conversation, but Persona can't find its history there.";
+    expect(errorText(new ApiError(404, words, { code: "not_found", reason: "no_transcript", detail: "transcript for session s not found" }))).toBe(words);
+    // only words, never the computer's detail; and without a reason (the hub's own 404) the generic explanation stays
+    expect(errorText(new ApiError(404, "transcript for session s not found", { code: "not_found", detail: "transcript for session s not found" })))
+      .toBe(t("lib-api.not_found", { detail: "HTTP 404: transcript for session s not found" }));
+    expect(errorText(new ApiError(404, "", { code: "not_found", reason: "no_transcript" })))
+      .toBe(t("lib-api.not_found", { detail: "HTTP 404" }));
+  });
+
   it("declares client features including counts_view and tool_views on REST requests unless overridden", async () => {
     expect(CLIENT_FEATURES).toContain("counts_view");
     expect(CLIENT_FEATURES).toContain("tool_views");

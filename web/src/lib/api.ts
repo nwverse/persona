@@ -725,6 +725,9 @@ export function errorText(e: unknown): string {
     const status = `HTTP ${e.status}`;
     const detail = e.code === "internal" && e.status >= 500 ? status
       : e.message && e.message !== status ? `${status}: ${e.message}` : status;
+    // A computer that can't find a session's history says why, worded by the hub in the reader's language (#11388): that
+    // sentence, not "it may be missing or unsupported here, refresh or update" (#28383).
+    if (sessionHistoryNotFound(e) && typeof e.body.reason === "string" && e.message.trim()) return e.message.trim();
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }
