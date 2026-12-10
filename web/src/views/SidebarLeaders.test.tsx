@@ -497,11 +497,16 @@ describe("the leader conversations in the sidebar", () => {
       expect(rowIds()).toEqual(["lead-a", "lead-b", "c20", "c19", "twin", "newest", "wx", "mine", ...nums(18, 9), "c06"]);
       expect(foldRow()!.textContent).toBe(t("sidebar.more_always_unread", { count: 2 }));
       expect(foldRow()!.getAttribute("aria-expanded")).toBe("false");
+      // it looks like View all chats: a chevron after the words, turned around while the rest shows
+      const chevron = () => foldRow()!.querySelector("svg")!;
+      expect(chevron().getAttribute("class")).not.toContain("rotate-180");
       // at the end of Recent, before View all chats
       expect(foldRow()!.nextElementSibling?.getAttribute("href")).toBe("/history");
       act(() => foldRow()!.click());
       expect(rowIds()).toEqual(["lead-a", "lead-b", "c20", "c19", "twin", "newest", "wx", "mine", ...nums(18, 6)]);
       expect(foldRow()!.textContent).toBe(t("sidebar.show_less"));
+      expect(foldRow()!.getAttribute("aria-expanded")).toBe("true");
+      expect(chevron().getAttribute("class")).toContain("rotate-180");
       act(() => foldRow()!.click());
       expect(rowIds()).not.toContain("c08");
       expect(foldRow()!.textContent).toBe(t("sidebar.more_always_unread", { count: 2 }));

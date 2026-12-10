@@ -506,10 +506,13 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       {allChatsCount}
     </SidebarFooterLink>
   );
-  // the cap's row (#28535): what it folds away, by kind; open, Show less in the same place
+  // the cap's row (#28535): what it folds away, by kind; open, Show less in the same place. It looks like View all
+  // chats below it (SidebarFooterLink): the words, then a chevron, which turns around while the rest is shown; the
+  // whole row is the button, 44 px tall under a finger.
   const alwaysFold = plan.foldAt && (
-    <button type="button" data-always-fold aria-expanded={alwaysOpen} onClick={() => setAlwaysOpen((open) => !open)} className="relative z-10 flex w-full sidebar-row items-center rounded-row px-2 text-left text-label font-medium text-ink-3 transition-colors hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11">
-      {alwaysOpen ? t("sidebar.show_less") : foldedLabel(plan.folded)}
+    <button type="button" data-always-fold aria-expanded={alwaysOpen} onClick={() => setAlwaysOpen((open) => !open)} className="relative z-10 flex w-full sidebar-row items-center gap-1 rounded-row px-2 text-left text-label font-medium text-ink-3 transition-colors hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11">
+      <span className="min-w-0">{alwaysOpen ? t("sidebar.show_less") : foldedLabel(plan.folded)}</span>
+      <Icon name="chevronRight" size={11} stroke={2.2} className={cx("shrink-0 transition-transform motion-reduce:transition-none", alwaysOpen && "rotate-180")} />
     </button>
   );
   const recentContent = (
