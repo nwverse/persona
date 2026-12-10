@@ -28,8 +28,11 @@ func TestAgentWaitWakeRefusedThenConfirmed(t *testing.T) {
 				switch method {
 				case "session.items":
 					items := []proto.Item{{Role: "user", ClientMsgID: "another-message"}}
-					if queued || delivered {
-						items = append(items, proto.Item{Role: "user", ClientMsgID: id, Queued: !delivered})
+					if queued {
+						items = append(items, proto.Item{Role: "user", ClientMsgID: id, Queued: true})
+					}
+					if delivered {
+						items = append(items, proto.Item{Role: "user", ClientMsgID: id})
 					}
 					return map[string]any{"items": items}, nil
 				case "session.send":

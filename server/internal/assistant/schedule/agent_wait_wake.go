@@ -18,13 +18,17 @@ func SendAgentWaitWake(ctx context.Context, host platform.Base, target proto.Ses
 		if err := host.Call(ctx, target.MachineID, "session.items", map[string]any{"session_id": target.SessionID, "turns": 3, "lazy_images": true}, &history); err != nil {
 			return err
 		}
+		queued := false
 		for _, item := range history.Items {
 			if item.Role == "user" && item.ClientMsgID == id {
 				if !item.Queued {
 					return nil
 				}
-				return errors.New("wake is queued; delivery is not confirmed yet")
+				queued = true
 			}
+		}
+		if queued {
+			return errors.New("wake is queued; delivery is not confirmed yet")
 		}
 	}
 	var receipt struct {

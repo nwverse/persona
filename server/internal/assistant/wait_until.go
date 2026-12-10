@@ -534,7 +534,9 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 						Key: "wait-until-dialog@" + r.At.UTC().Format(time.RFC3339Nano), Machine: w.Machine, Session: w.Session,
 						Detail: i18n.T(s.lang(ctx), "assistant-wait_until.dialog_pending", i18n.Args{"agent": w.Session, "outcome": w.Outcome, "detail": re.Message})}
 					if s.signalReplacing(nil, g) {
-						_, _, _ = s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool { p.AgentWait.DialogNotified = true; return true })
+						if _, _, uerr := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool { p.AgentWait.DialogNotified = true; return true }); uerr != nil {
+							s.logf("wait_until: task %s: record dialog notice: %v", t.ID, uerr)
+						}
 					}
 				}
 				if fallback {
