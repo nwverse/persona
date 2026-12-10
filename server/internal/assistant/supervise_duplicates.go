@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ---- duplicates ----
@@ -61,73 +61,12 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 	return out
 }
 
-// issueRefs are the issue / PR numbers s names: #123, issues/123, pull/123 (three digits or more: not a list's #1).
-func issueRefs(s string) []string {
-	var out []string
-	for i := 0; i < len(s); i++ {
-		var rest string
-		switch {
-		case s[i] == '#':
-			rest = s[i+1:]
-		case strings.HasPrefix(s[i:], "issues/"):
-			rest = s[i+len("issues/"):]
-		case strings.HasPrefix(s[i:], "pull/"):
-			rest = s[i+len("pull/"):]
-		default:
-			continue
-		}
-		n := 0
-		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
-			n++
-		}
-		if n >= 3 && n <= 7 {
-			ref := "#" + rest[:n]
-			if !slices.Contains(out, ref) {
-				out = append(out, ref)
-			}
-		}
-	}
-	return out
-}
-
-func sharedRef(a, b []string) string {
-	for _, x := range a {
-		if slices.Contains(b, x) {
-			return x
-		}
-	}
-	return ""
-}
-
-// dirsOverlap: one directory is the other or inside it.
-func dirsOverlap(a, b string) bool {
-	a, b = strings.TrimRight(a, "/"), strings.TrimRight(b, "/")
-	if a == "" || b == "" {
-		return false
-	}
-	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
-}
-
-// titleSimilarity is how alike two short titles are: the Dice coefficient of their character textfmt.Bigrams (spaces and
-// punctuation dropped, letters folded), 0 to 1.
-func titleSimilarity(a, b string) float64 {
-	ga, gb := textfmt.Bigrams(a), textfmt.Bigrams(b)
-	if len(ga) == 0 || len(gb) == 0 {
-		return 0
-	}
-	common := 0
-	left := map[string]int{}
-	for _, g := range gb {
-		left[g]++
-	}
-	for _, g := range ga {
-		if left[g] > 0 {
-			left[g]--
-			common++
-		}
-	}
-	return 2 * float64(common) / float64(len(ga)+len(gb))
-}
+var (
+	issueRefs       = dispatchguard.IssueRefs
+	sharedRef       = dispatchguard.SharedRef
+	dirsOverlap     = dispatchguard.DirsOverlap
+	titleSimilarity = dispatchguard.TitleSimilarity
+)
 
 // reuseHint is an active agent on an open to-do the caller opened or supervises, working in the same directory as new
 // work being planned. Unlike duplicateHints it does not rely on title similarity: a follow-up is often worded very

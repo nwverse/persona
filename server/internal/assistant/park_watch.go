@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,7 +28,40 @@ type parkWatch struct {
 	Risk     string `json:"risk,omitempty"`
 }
 
-type parkWatchObservation = parkwatch.Observation
+type parkWatchObservation struct {
+	Baseline    string                              `json:"baseline,omitempty"`
+	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
+	Result      proto.RoutineCheckResult            `json:"result"`
+	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
+	Failures    int                                 `json:"failures,omitempty"`
+	FailureTold bool                                `json:"failure_told,omitempty"`
+	Hit         bool                                `json:"hit,omitempty"`
+}
+
+// UnmarshalJSON also reads the old string error shape; only storage reads accept it.
+func (o *parkWatchObservation) UnmarshalJSON(data []byte) error {
+	type stored parkWatchObservation
+	var next stored
+	legacy := struct {
+		*stored
+		LegacyError string `json:"error"`
+	}{stored: &next}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if next.Failure == nil && legacy.LegacyError != "" {
+		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: legacy.LegacyError}
+	}
+	*o = parkWatchObservation(next)
+	return nil
+}
+
+func (o parkWatchObservation) Message() string {
+	if o.Failure == nil {
+		return ""
+	}
+	return o.Failure.Message
+}
 
 var errInvalidWatchResult = parkwatch.ErrInvalidResult
 var errWatchUnavailable = parkwatch.ErrUnavailable
@@ -46,37 +79,9 @@ func readParkWatch(w *parkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
-	if w.Interval == 0 {
-		w.Interval = 300
-	}
-	if w.Timeout == 0 {
-		w.Timeout = 30
-	}
-	if strings.TrimSpace(w.Machine) == "" || strings.TrimSpace(w.Command) == "" || len(w.Command) > 4096 || strings.ContainsRune(w.Command, 0) {
-		return errors.New("watch requires a computer and a command of at most 4096 bytes")
-	}
-	if w.Interval < 60 || w.Interval > 30*24*60*60 || w.Timeout < 1 || w.Timeout > 120 {
-		return errors.New("watch interval must be at least 60 seconds and timeout between 1 and 120 seconds")
-	}
-	switch w.Trigger {
-	case "exit_code":
-		if w.ExitCode < 0 || w.ExitCode > 1 {
-			return errors.New("watch exit_code must be 0 or 1; other statuses are execution failures")
-		}
-	case "changed":
-	case "match":
-		if w.Match == "" || len(w.Match) > 2048 {
-			return errors.New("watch match requires a literal of at most 2048 bytes")
-		}
-	default:
-		return errors.New("watch trigger must be exit_code, changed or match")
-	}
-	risk, reason := classifyParkWatchCommand(w.Command)
-	w.Risk = risk
-	if risk == "forbidden" {
-		return fmt.Errorf("watch command refused: %s", reason)
-	}
-	return nil
+	risk, interval, timeout, err := parkwatch.Validate(w.Machine, w.Command, w.Trigger, w.Match, w.ExitCode, w.Interval, w.Timeout)
+	w.Risk, w.Interval, w.Timeout = risk, interval, timeout
+	return err
 }
 
 // parkWatchAsk is who asks to watch a command and why: the task it would park, the conversation or Agent that asked
@@ -250,8 +255,19 @@ func parkWatchPendingError(id string, agent bool) error {
 
 // observeParkWatch keeps the persisted root type while the trigger rules live in parkwatch.
 func observeParkWatch(w parkWatch, prev parkWatchObservation, result proto.RoutineCheckResult, runErr error, now time.Time) parkWatchObservation {
-	verdict := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, runErr)
-	return prev.Apply(verdict, now)
+	v := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, runErr)
+	next := prev
+	next.CheckedAt, next.Result, next.Hit = now, result, v.Hit()
+	if v.FailureCode() != "" {
+		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: v.FailureCode(), Message: v.FailureMessage()}
+		next.Failures++
+		return next
+	}
+	next.Failure, next.Failures, next.FailureTold = nil, 0, false
+	if v.Baseline() != "" {
+		next.Baseline = v.Baseline()
+	}
+	return next
 }
 
 // sweepParkWatches reconstructs jobs from the review ledger and claims due jobs from durable storage.
@@ -295,36 +311,45 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	}
 	var w parkWatch
 	var prev parkWatchObservation
-	if json.Unmarshal(row.Condition, &w) != nil || json.Unmarshal(row.Observation, &prev) != nil || readParkWatch(&w) != nil {
-		row.Stopped = true
-		_, _ = st.FinishParkWatch(ctx, row)
-		return
+	var configErr error
+	if err := json.Unmarshal(row.Condition, &w); err != nil {
+		configErr = fmt.Errorf("%w: stored condition: %v", errInvalidWatchResult, err)
+	} else if err := json.Unmarshal(row.Observation, &prev); err != nil {
+		configErr = fmt.Errorf("%w: stored observation: %v", errInvalidWatchResult, err)
+	} else if err := readParkWatch(&w); err != nil {
+		configErr = fmt.Errorf("%w: %v", errInvalidWatchResult, err)
 	}
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk == "forbidden" {
-		row.Stopped = true
-		_, _ = st.FinishParkWatch(ctx, row)
-		return
+	if configErr == nil {
+		s.parkWatchApprovedRisk(&w)
+		if w.Risk == "forbidden" {
+			configErr = fmt.Errorf("%w: command is forbidden by the current policy; recreate the park with an allowed read-only command", errInvalidWatchResult)
+		}
 	}
 	if row.WakeKey != "" {
 		s.wakeParkWatch(ctx, row, prev)
 		return
 	}
-	settingAllowed := w.Risk != "low" && s.parkWatchAllowedBySetting(ctx, &w)
-	if settingAllowed {
-		s.logf("task %s: watch execution automatically allowed by %s: computer %s, command %q", row.TodoID, parkWatchAutoApproveKey, w.Machine, clip(w.Command, 500))
-	}
-	if w.Risk != "low" && !settingAllowed {
-		approved, err := st.ParkWatchApproved(ctx, w.Machine, w.Command)
-		if err != nil || !approved {
-			return
+	if configErr == nil {
+		settingAllowed := w.Risk != "low" && s.parkWatchAllowedBySetting(ctx, &w)
+		if settingAllowed {
+			s.logf("task %s: watch execution automatically allowed by %s: computer %s, command %q", row.TodoID, parkWatchAutoApproveKey, w.Machine, clip(w.Command, 500))
+		}
+		if w.Risk != "low" && !settingAllowed {
+			approved, err := st.ParkWatchApproved(ctx, w.Machine, w.Command)
+			if err != nil || !approved {
+				return
+			}
 		}
 	}
-	result, err := s.runParkWatchCheck(ctx, &w)
-	next := observeParkWatch(w, prev, result, err, time.Now().UTC())
+	var result proto.RoutineCheckResult
+	runErr := configErr
+	if configErr == nil {
+		result, runErr = s.runParkWatchCheck(ctx, &w)
+	}
+	next := observeParkWatch(w, prev, result, runErr, time.Now().UTC())
 	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d error=%q", row.TodoID,
 		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.Message())
-	row.NextAt = now.Add(time.Duration(w.Interval) * time.Second)
+	interval := max(60, w.Interval)
 	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
 	wake := ""
 	if next.Hit {
@@ -338,13 +363,38 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		row.Stopped = true
 		wake = ""
 	}
-	row.NextAt = time.Now().UTC().Add(time.Duration(w.Interval) * time.Second)
+	row.NextAt = time.Now().UTC().Add(time.Duration(interval) * time.Second)
 	row.Observation, _ = json.Marshal(next)
 	if wake != "" && row.WakeKey == "" {
 		row.WakeKey = wake
 	}
+	if agentWaitFailure {
+		s.todos.writing.Lock()
+		_, _, publishErr := s.updateSupervision(ctx, row.TodoID, func(v *Supervision) bool {
+			p := v.parking()
+			current, exists := s.todoNow(row.TodoID)
+			if !exists || current.DoneAt != nil || p == nil || p.WatchStopped || !sameWatchRound(p.At, row.ParkAt) {
+				return false
+			}
+			p.WatchObservation = &next
+			p.WatchStopped = true
+			p.ParkEndedAt = now.UTC()
+			p.AgentWait.Outcome = agentWaitOutcomeFailed
+			p.AgentWait.Failure = next.Message()
+			return true
+		})
+		s.todos.writing.Unlock()
+		if publishErr != nil {
+			s.logf("task %s: publish failed AgentWait watch outcome; durable watch remains retryable: %v", row.TodoID, publishErr)
+			return
+		}
+	}
 	changed, err := st.FinishParkWatch(ctx, row)
 	if err != nil || !changed {
+		return
+	}
+	if agentWaitFailure {
+		s.startAgentWaitSweep(ctx, time.Now())
 		return
 	}
 	s.todos.writing.Lock()

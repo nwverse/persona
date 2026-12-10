@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ type goalSyncDevices struct {
 	mu       sync.Mutex
 	calls    []assistantwire.GoalSyncParams
 	fail     bool
+	failNext int
+	attempts int
 	sessions map[string]proto.Session
 }
 
@@ -35,6 +38,20 @@ func (d *goalSyncDevices) Session(machine, session string) (proto.Session, bool)
 	return s, ok
 }
 
+func (d *goalSyncDevices) Sessions(string) (out []proto.Session, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, session := range d.sessions {
+		out = append(out, session)
+	}
+	return out, true
+}
+
+func (d *goalSyncDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {
+	sessions, ok := d.Sessions(machine)
+	return append(dst, sessions...), ok
+}
+
 func (d *goalSyncDevices) CallNode(_ context.Context, _, method string, raw json.RawMessage) (json.RawMessage, error) {
 	if method != assistantwire.NodeGoalSync {
 		return json.RawMessage(`{}`), nil
@@ -45,7 +62,8 @@ func (d *goalSyncDevices) CallNode(_ context.Context, _, method string, raw json
 	}
 	d.mu.Lock()
 	d.calls = append(d.calls, p)
-	fail := d.fail
+	d.attempts++
+	fail := d.fail || d.failNext >= d.attempts
 	d.mu.Unlock()
 	if fail {
 		return nil, context.DeadlineExceeded
@@ -103,8 +121,8 @@ func TestCodexGoalSyncTaskParkAndWake(t *testing.T) {
 	s.syncCodexGoalsForTask(ctx, wake)
 	s.syncCodexGoalsForTask(ctx, wake)
 	calls = d.snapshot()
-	if len(calls) != 2 || calls[1].Waiting || calls[1].Generation != "clear" {
-		t.Fatalf("wake calls = %+v, want one resume after the pause", calls)
+	if len(calls) != 2 || calls[1].Waiting || !strings.HasPrefix(calls[1].Generation, "wake:park:") || !calls[1].WakeCheck {
+		t.Fatalf("wake calls = %+v, want one checked resume after the pause", calls)
 	}
 }
 
@@ -126,11 +144,44 @@ func TestCodexGoalSyncFailureIsNotRetriedForSameGeneration(t *testing.T) {
 	}
 }
 
+func TestCodexGoalWakeRetriesTransientFailureAndStopsAtThree(t *testing.T) {
+	oldDelay := goalResumeRetryDelay
+	goalResumeRetryDelay = time.Millisecond
+	t.Cleanup(func() { goalResumeRetryDelay = oldDelay })
+
+	s, d := newGoalSyncService()
+	task := goalSyncTodo(true)
+	ref := SessionRef{MachineID: "box", SessionID: "thread-1"}
+	params := assistantwire.GoalSyncParams{SessionID: "thread-1", Waiting: false, Generation: "wake:park-1", WakeCheck: true}
+	d.failNext = 1
+	if err := s.resumeCodexGoalForWake(context.Background(), task, ref, params); err != nil {
+		t.Fatalf("second attempt should recover: %v", err)
+	}
+	calls := d.snapshot()
+	if len(calls) != 2 || !calls[1].Retry {
+		t.Fatalf("transient recovery calls = %+v", calls)
+	}
+
+	s2, d2 := newGoalSyncService()
+	d2.fail = true
+	reports := 0
+	s2.goalSyncReportFailure = func(Todo, SessionRef, string) { reports++ }
+	if err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil || !strings.Contains(err.Error(), "after 3 attempts") {
+		t.Fatalf("persistent failure err = %v", err)
+	}
+	if err := s2.resumeCodexGoalForWake(context.Background(), task, ref, params); err == nil {
+		t.Fatal("completed recovery failure was forgotten")
+	}
+	if got := len(d2.snapshot()); got != 3 || reports != 1 {
+		t.Fatalf("attempts=%d reports=%d, want 3 and 1", got, reports)
+	}
+}
+
 func TestTaskReviewParkPausesAndAgentWakeResumesGoal(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	a := task.Agents[0]
 	machine, session := a.MachineID, a.SessionID
-	row := proto.Session{SessionID: session, Agent: "codex", Goal: &proto.GoalInfo{Status: proto.GoalActive}}
+	row := proto.Session{SessionID: session, Agent: "codex", Status: proto.StatusIdle, Goal: &proto.GoalInfo{Status: proto.GoalActive}}
 	s.devs = &goalSyncDevices{sessions: map[string]proto.Session{session: row}}
 	d := s.devs.(*goalSyncDevices)
 	s.goalSyncReportFailure = func(Todo, SessionRef, string) {}
@@ -147,7 +198,7 @@ func TestTaskReviewParkPausesAndAgentWakeResumesGoal(t *testing.T) {
 	s.taskWorking(t.Context(), machine, session, startRow{})
 	waitFor(t, "wake reaches the Codex node", func() bool { return len(d.snapshot()) == 2 })
 	calls = d.snapshot()
-	if calls[1].Waiting || calls[1].Generation != "clear" {
+	if calls[1].Waiting || !strings.HasPrefix(calls[1].Generation, "wake:park:") || !calls[1].WakeCheck {
 		t.Fatalf("wake sync = %+v", calls[1])
 	}
 }

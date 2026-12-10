@@ -48,7 +48,7 @@ func (e *errDuplicateQueuedStart) Error() string { return e.detail }
 // an unreachable machine or unknown live state fails closed. A freshly linked own start attempt is recognized by its
 // unresolved start marker and left to the existing idempotent recovery rather than reported as somebody else.
 func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) error {
-	if t == nil || t.TodoID == "" || t.startAttempt != nil {
+	if t == nil || t.TodoID == "" || t.Queue == nil || t.startAttempt != nil || t.run != nil || t.ReuseTodo != "" || t.reconnectReplay {
 		return nil
 	}
 	todo, ok := s.todoNow(t.TodoID)
@@ -60,8 +60,8 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 			continue
 		}
 		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
-		if listErr == nil && listed && stopped {
-			continue
+		if listErr == nil && stopped {
+			continue // a confirmed-stopped row or an authoritative absence; unknown/unreachable stays closed
 		}
 		machine, session := a.MachineID, a.SessionID
 		if listErr != nil || !listed {
@@ -69,12 +69,8 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 		} else if row.SessionID != "" {
 			session = row.SessionID
 		}
-		key := ""
-		queuedAt := ""
-		if t.Queue != nil {
-			queuedAt = t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
-		}
-		key = dispatchguard.DuplicateSignalKey(t.planID, t.planIndex, queuedAt)
+		queuedAt := t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
+		key := dispatchguard.DuplicateSignalKey(t.planID, t.planIndex, queuedAt)
 		return &errDuplicateQueuedStart{detail: dispatchguard.DuplicateStartDetail(t.TodoID, machine, session), key: key}
 	}
 	return nil
@@ -1566,7 +1562,25 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.rejectPlannedHandoff(ctx, &t, i18n.Err("assistant-tasks.request_new_plan"))
 		return
 	}
+	if !retry {
+		if err := s.checkQueuedStartDuplicate(ctx, &t); err != nil {
+			var duplicate *errDuplicateQueuedStart
+			if errors.As(err, &duplicate) {
+				s.handleDuplicateQueuedStart(ctx, &t, duplicate)
+				return
+			}
+		}
+	}
 	if err := s.queuePlanTodo(ctx, &t); err != nil {
+		if errors.Is(err, db.ErrTodoStateConflict) || errors.Is(err, db.ErrTodoRunChanged) {
+			if duplicateErr := s.checkQueuedStartDuplicate(ctx, &t); duplicateErr != nil {
+				var duplicate *errDuplicateQueuedStart
+				if errors.As(duplicateErr, &duplicate) {
+					s.handleDuplicateQueuedStart(ctx, &t, duplicate)
+					return
+				}
+			}
+		}
 		// A claimed gateway start is not swept again, so its entry has to go here once the store says the to-do no
 		// longer waits for this start: another manager on the same database closed it or linked its Agent. The
 		// refusal above comes before the start's own check (checkClaimedGatewayStart in startTaskAgent), and a

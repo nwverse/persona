@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -192,7 +191,7 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 		t.Fatal("third failure did not request review")
 	}
 	o := got.Supervision.Reviews[len(got.Supervision.Reviews)-1].WatchObservation
-	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit {
+	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit || !strings.Contains(o.Message(), errWatchUnavailable.Error()) {
 		t.Fatal("failure misreported as a hit")
 	}
 }
@@ -314,26 +313,6 @@ func TestParkWatchTypedFailureAndLegacyStorage(t *testing.T) {
 		var again parkWatchObservation
 		if err := json.Unmarshal(encoded, &again); err != nil || again.Failure.Message != o.Failure.Message {
 			t.Fatal("typed restart failed", err)
-		}
-	}
-	for _, tc := range []struct {
-		err  error
-		code assistantwire.TodoWaitWatchFailureCode
-	}{
-		{context.DeadlineExceeded, assistantwire.TodoWaitWatchFailureCodeTimeout},
-		{context.Canceled, assistantwire.TodoWaitWatchFailureCodeCancelled},
-		{errWatchUnavailable, assistantwire.TodoWaitWatchFailureCodeUnavailable},
-		{errInvalidWatchResult, assistantwire.TodoWaitWatchFailureCodeInvalidResult},
-		{errors.New("runner failed"), assistantwire.TodoWaitWatchFailureCodeExecutionFailed},
-	} {
-		prev := parkWatchObservation{Baseline: strings.Repeat("a", 64)}
-		o := observeParkWatch(parkWatch{Trigger: "changed"}, prev, proto.RoutineCheckResult{}, tc.err, time.Now())
-		if o.Failure == nil || o.Failure.Code != tc.code || o.Hit || o.Baseline != prev.Baseline {
-			t.Fatalf("typed failure: %+v", o)
-		}
-		ok := observeParkWatch(parkWatch{Trigger: "changed"}, o, proto.RoutineCheckResult{OutputHash: prev.Baseline}, nil, time.Now())
-		if ok.Failure != nil {
-			t.Fatal("successful result retained stale failure")
 		}
 	}
 }

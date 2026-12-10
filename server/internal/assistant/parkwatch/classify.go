@@ -7,11 +7,10 @@ package parkwatch
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,76 +23,27 @@ var (
 	ErrUnavailable = errors.New("computer is offline or does not support command watches")
 )
 
-// Observation is the persisted state of one watch. FailureTold belongs to the current consecutive-failure episode;
-// a successful observation clears it so a later broken episode can alert again.
-type Observation struct {
-	Baseline    string                              `json:"baseline,omitempty"`
-	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult            `json:"result"`
-	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
-	Failures    int                                 `json:"failures,omitempty"`
-	FailureTold bool                                `json:"failure_told,omitempty"`
-	Hit         bool                                `json:"hit,omitempty"`
-}
-
-// UnmarshalJSON also reads the old string error shape. Only storage reads accept it; new writes and public
-// projections always use the typed failure.
-func (o *Observation) UnmarshalJSON(data []byte) error {
-	type stored Observation
-	var next stored
-	legacy := struct {
-		*stored
-		LegacyError string `json:"error"`
-	}{stored: &next}
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return err
-	}
-	if next.Failure == nil && legacy.LegacyError != "" {
-		next.Failure = &assistantwire.TodoWaitWatchFailure{
-			Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: legacy.LegacyError,
-		}
-	}
-	*o = Observation(next)
-	return nil
-}
-
-// Message returns the current typed failure or legacy error text.
-func (o Observation) Message() string {
-	if o.Failure == nil {
-		return ""
-	}
-	return o.Failure.Message
-}
-
-// Apply advances the consecutive-failure ledger. A failed execution keeps the previous baseline. Any valid execution
-// starts a new failure episode and clears the old told marker.
-func (o Observation) Apply(v Verdict, checkedAt time.Time) Observation {
-	next := o
-	next.CheckedAt = checkedAt
-	next.Result = v.Result
-	next.Hit = v.Hit
-	if v.FailureCode != "" {
-		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: v.FailureCode, Message: v.FailureMessage}
-		next.Failures++
-		return next
-	}
-	next.Failure = nil
-	next.Failures = 0
-	next.FailureTold = false
-	if v.Baseline != "" {
-		next.Baseline = v.Baseline
-	}
-	return next
-}
-
-// Verdict is one evaluation of a watch result. Baseline is the new changed-watch baseline; Hit and Failure are
-// mutually exclusive. FailureMessage keeps the node's bounded output so a broken command can be diagnosed.
+// Verdict is one evaluation of a watch result. Its fields are exposed through accessors so the package adds no
+// exported-field record. Hit and failure are mutually exclusive.
 type Verdict struct {
-	Result         proto.RoutineCheckResult
-	Hit            bool
-	Baseline       string
-	FailureCode    assistantwire.TodoWaitWatchFailureCode
-	FailureMessage string
+	result         proto.RoutineCheckResult
+	hit            bool
+	baseline       string
+	failureCode    assistantwire.TodoWaitWatchFailureCode
+	failureMessage string
+}
+
+func (v Verdict) Result() proto.RoutineCheckResult                    { return v.result }
+func (v Verdict) Hit() bool                                           { return v.hit }
+func (v Verdict) Baseline() string                                    { return v.baseline }
+func (v Verdict) FailureCode() assistantwire.TodoWaitWatchFailureCode { return v.failureCode }
+func (v Verdict) FailureMessage() string                              { return v.failureMessage }
+
+// NormalizeBlocker ignores punctuation, whitespace and case, but keeps meaningful numbers and words.
+func NormalizeBlocker(s string) string {
+	return strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	}), " ")
 }
 
 // ParseError reports whether output contains a command-line parser's diagnostic. Watch output is untrusted data;
@@ -147,7 +97,7 @@ func clip(s string, n int) string {
 }
 
 func failure(runErr error, result proto.RoutineCheckResult, code assistantwire.TodoWaitWatchFailureCode, prefix string) Verdict {
-	return Verdict{FailureCode: code, FailureMessage: failureMessage(runErr, result, prefix)}
+	return Verdict{failureCode: code, failureMessage: failureMessage(runErr, result, prefix)}
 }
 
 func executionFailureCode(runErr error) assistantwire.TodoWaitWatchFailureCode {
@@ -169,7 +119,7 @@ func executionFailureCode(runErr error) assistantwire.TodoWaitWatchFailureCode {
 // successful zero exit: their exit 1 is an execution failure, not a non-match or an unchanged value. Parse diagnostics
 // fail every trigger, including exit_code, because they describe the command rather than the observed object.
 func Observe(trigger string, wantExit int, previousBaseline string, result proto.RoutineCheckResult, runErr error) (out Verdict) {
-	defer func() { out.Result = result }()
+	defer func() { out.result = result }()
 	if runErr != nil {
 		return failure(runErr, result, executionFailureCode(runErr), "")
 	}
@@ -187,22 +137,22 @@ func Observe(trigger string, wantExit int, previousBaseline string, result proto
 	}
 	switch trigger {
 	case "exit_code":
-		return Verdict{Hit: result.ExitCode == wantExit}
+		return Verdict{hit: result.ExitCode == wantExit}
 	case "changed":
 		if result.ExitCode != 0 {
 			return failure(nil, result, assistantwire.TodoWaitWatchFailureCodeExecutionFailed,
 				"changed watch command exited nonzero")
 		}
 		return Verdict{
-			Hit:      previousBaseline != "" && previousBaseline != result.OutputHash,
-			Baseline: result.OutputHash,
+			hit:      previousBaseline != "" && previousBaseline != result.OutputHash,
+			baseline: result.OutputHash,
 		}
 	case "match":
 		if result.ExitCode != 0 {
 			return failure(nil, result, assistantwire.TodoWaitWatchFailureCodeExecutionFailed,
 				"match watch command exited nonzero")
 		}
-		return Verdict{Hit: result.Matched}
+		return Verdict{hit: result.Matched}
 	default:
 		return failure(ErrInvalidResult, result, assistantwire.TodoWaitWatchFailureCodeInvalidResult, "unknown watch trigger")
 	}
@@ -213,11 +163,11 @@ func Observe(trigger string, wantExit int, previousBaseline string, result proto
 // always reject admission. The returned message includes the node's bounded original diagnostic.
 func Preflight(trigger string, result proto.RoutineCheckResult, runErr error) error {
 	v := Observe(trigger, 0, "", result, runErr)
-	if v.FailureCode == "" {
+	if v.failureCode == "" {
 		return nil
 	}
-	if v.FailureMessage == "" {
+	if v.failureMessage == "" {
 		return errors.New("watch preflight failed")
 	}
-	return fmt.Errorf("watch preflight failed: %s", v.FailureMessage)
+	return fmt.Errorf("watch preflight failed: %s", v.failureMessage)
 }

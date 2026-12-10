@@ -7,7 +7,7 @@ import (
 )
 
 func TestQueuedReceiptNamesBlockersAndDoesNotClaimStart(t *testing.T) {
-	got := QueuedReceipt("Build release", "Waiting for prerequisites: todo_a", []Blocker{{ID: "todo_aaa", Title: "Run tests"}, {ID: "todo_bbb", Title: "Approve plan"}})
+	got := QueuedReceipt("Build release", "Waiting for prerequisites: todo_a", []string{BlockerLabel("todo_aaa", "Run tests"), BlockerLabel("todo_bbb", "Approve plan")})
 	for _, want := range []string{"Build release", `"Run tests" (todo_aaa)`, `"Approve plan" (todo_bbb)`, "queued", "no Agent start was initiated"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("receipt %q misses %q", got, want)
@@ -19,7 +19,7 @@ func TestQueuedReceiptNamesBlockersAndDoesNotClaimStart(t *testing.T) {
 }
 
 func TestQueuedReceiptFallsBackToQueueReasonAndUnknownID(t *testing.T) {
-	got := QueuedReceipt("Ship", "waiting for workspace lock", []Blocker{{ID: "todo_gone"}})
+	got := QueuedReceipt("Ship", "waiting for workspace lock", []string{BlockerLabel("todo_gone", "")})
 	if !strings.Contains(got, "todo_gone") || strings.Contains(got, "waiting for workspace lock") {
 		t.Fatalf("known blocker IDs should replace the raw reason: %q", got)
 	}

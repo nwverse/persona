@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -39,6 +40,17 @@ func Delivered(err error) string {
 // starting anything (assistantwire.ConfigDirClaudeOnly; its own words, also from a node older than the constant).
 func ProfileRefused(err error) bool {
 	return err != nil && strings.Contains(err.Error(), assistantwire.ConfigDirClaudeOnly)
+}
+
+// GoalSyncUnsupported reports a node old enough to lack guarded goal synchronization. Such a node keeps its previous
+// send behavior during a rolling upgrade; transport failures are not compatibility skips.
+func GoalSyncUnsupported(err error) bool {
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == proto.CodeNodeOutdated || re.Code == "unsupported") {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unknown method "+assistantwire.NodeGoalSync) || strings.Contains(message, "method not found")
 }
 
 // Unsupported says whether a connector answered that it has no such method.

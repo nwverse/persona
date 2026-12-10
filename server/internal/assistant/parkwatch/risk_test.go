@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package parkwatch
 
 import (
 	"os"
@@ -62,7 +60,7 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 	for want, commands := range cases {
 		for _, command := range commands {
 			t.Run(command, func(t *testing.T) {
-				got, reason := classifyParkWatchCommand(command)
+				got, reason := ClassifyCommand(command)
 				if got != want {
 					t.Errorf("risk = %q, want %q (reason: %s)", got, want, reason)
 				}
@@ -74,62 +72,55 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 	}
 }
 
+func TestFileRiskReadsAndRevokesExactGrant(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "manager.json")
+	const command = "custom-cli jobs get 42"
+	if risk, _ := FileRisk(command, file); risk != "high" {
+		t.Fatalf("missing policy granted %s", risk)
+	}
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"park_watch":{"read_only_commands":[["custom-cli","jobs","get","42"]]}}`)
+	if risk, _ := FileRisk(command, file); risk != "low" {
+		t.Fatalf("exact policy did not grant low risk: %s", risk)
+	}
+	write(`{}`)
+	if risk, _ := FileRisk(command, file); risk != "high" {
+		t.Fatalf("revoked policy still granted %s", risk)
+	}
+	write(`bad`)
+	if risk, _ := FileRisk(command, file); risk != "high" {
+		t.Fatalf("corrupt policy granted %s", risk)
+	}
+	if risk, _ := FileRisk(command, t.TempDir()); risk != "high" {
+		t.Fatalf("unreadable policy granted %s", risk)
+	}
+}
+
 func TestParkWatchPrivateReadOnlyPolicy(t *testing.T) {
 	policy := []byte(`{"park_watch":{"read_only_commands":[["custom-cli","--json","jobs","get","42"],["custom-cli","jobs","list","--owner","me"],["custom-cli","record","get","42"],["custom-cli","status"],["custom-cli","jobs","delete","42"],["custom-cli","jobs","get","42","delete"],["custom-cli","status","--delete=true"]]}}`)
 	for _, command := range []string{"custom-cli --json jobs get 42", "custom-cli jobs list --owner me", "custom-cli record get 42", "custom-cli status"} {
 		t.Run(command, func(t *testing.T) {
-			if risk, _ := parkWatchConfiguredRisk(command, policy); risk != "low" {
+			if risk, _ := ConfiguredRisk(command, policy); risk != "low" {
 				t.Fatalf("configured read: %s", risk)
 			}
 			for _, absent := range [][]byte{nil, []byte(`{}`), []byte(`{"park_watch":null}`), []byte(`invalid`)} {
-				if risk, _ := parkWatchConfiguredRisk(command, absent); risk != "high" {
+				if risk, _ := ConfiguredRisk(command, absent); risk != "high" {
 					t.Fatalf("missing/invalid policy: %s", risk)
 				}
 			}
 		})
 	}
 	for _, command := range []string{"custom-cli jobs delete 42", "custom-cli jobs get 42 delete", "custom-cli status --delete=true", "custom-cli --json jobs get 43", "custom-cli jobs list --owner other", "custom-cli status --output file", "custom-cli status | head", "custom-cli status; custom-cli status", "custom-cli status $(whoami)"} {
-		if risk, _ := parkWatchConfiguredRisk(command, policy); risk != "high" {
+		if risk, _ := ConfiguredRisk(command, policy); risk != "high" {
 			t.Errorf("%s: %s", command, risk)
 		}
 	}
-	if risk, _ := parkWatchConfiguredRisk("custom-cli status > file", policy); risk != "forbidden" {
+	if risk, _ := ConfiguredRisk("custom-cli status > file", policy); risk != "forbidden" {
 		t.Fatalf("redirection: %s", risk)
-	}
-}
-
-func TestParkWatchPrivatePolicyReadAndRevocation(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "manager.json")
-	s := withKnowledge(&Service{repositoryConfig: file})
-	w := parkWatch{Command: "custom-cli jobs get 42", Risk: "low"}
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk != "high" {
-		t.Fatal("missing policy kept stale low risk")
-	}
-	if err := os.WriteFile(file, []byte(`{"park_watch":{"read_only_commands":[["custom-cli","jobs","get","42"]]}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk != "low" {
-		t.Fatal("private entry not read")
-	}
-	if err := os.WriteFile(file, []byte(`{}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk != "high" {
-		t.Fatal("removed policy did not revoke automatic grant")
-	}
-	if err := os.WriteFile(file, []byte(`bad`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk != "high" {
-		t.Fatal("corrupt policy did not fail closed")
-	}
-	s.repositoryConfig = t.TempDir()
-	s.parkWatchApprovedRisk(&w)
-	if w.Risk != "high" {
-		t.Fatal("unreadable policy did not fail closed")
 	}
 }

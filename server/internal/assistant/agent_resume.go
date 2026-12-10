@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -306,12 +307,20 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	}
 	full := contextFull(c) // resumeAllowed let only a compactable one through
 	goalBeforeText := c.Agent == "codex" && c.Goal != nil
+	if c.Agent == "codex" {
+		if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+			waiting, _ := taskGoalWait(t)
+			goalPaused := c.Goal != nil && c.Goal.Status == proto.GoalPaused
+			goalBeforeText = goalBeforeText || dispatchguard.WakeRequired(waiting, s.goalSync.wake.KnownPark(am.ID, c.SessionID), goalPaused)
+		}
+	}
 	startParams := resumeParams(c, text)
 	if full || goalBeforeText {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
-		// /compact first and sends once that is done (#11137).
+		// /compact first and sends once that is done (#11137). A managed Codex wake uses the second send too,
+		// because a cached row can lack goal metadata while the node still owns a paused guard goal.
 		delete(startParams, "prompt")
-	} else if !goalBeforeText {
+	} else {
 		// The text goes through Persona's route with its source, as an A2A start's: never the owner typing (#26538).
 		id, _ := params["client_msg_id"].(string)
 		startParams["client_msg_id"], startParams["message_source"] = cmp.Or(id, "agent-resume:"+randomHex(16)), params["message_source"]

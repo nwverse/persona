@@ -16,16 +16,10 @@ import (
 // QueueReminderAfter is how long a dispatch may remain queued before its supervisor gets one notice.
 const QueueReminderAfter = 15 * time.Minute
 
-// Blocker names an unmet prerequisite. Title may be empty for a deleted or unavailable to-do; ID is always retained.
-type Blocker struct {
-	ID    string
-	Title string
-}
-
-// Label uses the title and exact ID when both are known, and only the ID otherwise.
-func (b Blocker) Label() string {
-	id := strings.TrimSpace(b.ID)
-	title := strings.TrimSpace(b.Title)
+// BlockerLabel uses the title and exact ID when both are known, and only the ID otherwise.
+func BlockerLabel(id, title string) string {
+	id = strings.TrimSpace(id)
+	title = strings.TrimSpace(title)
 	if title == "" {
 		return id
 	}
@@ -35,13 +29,12 @@ func (b Blocker) Label() string {
 	return fmt.Sprintf("%q (%s)", title, id)
 }
 
-// QueuedReceipt is the truthful automatic-dispatch line for a task with a saved queue. An empty blocker list falls
+// QueuedReceipt is the truthful automatic-dispatch line for a task with a saved queue. Empty blocker labels fall
 // back to the queue's current reason (workspace, placement, request gate, and so on).
-func QueuedReceipt(title, queueReason string, blockers []Blocker) string {
-	waiting := make([]string, 0, len(blockers))
+func QueuedReceipt(title, queueReason string, blockerLabels []string) string {
+	waiting := make([]string, 0, len(blockerLabels))
 	seen := map[string]bool{}
-	for _, b := range blockers {
-		label := b.Label()
+	for _, label := range blockerLabels {
 		if label == "" || seen[label] {
 			continue
 		}

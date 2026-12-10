@@ -63,6 +63,22 @@ func TestWatchCheckMatchBeyondSummaryAcrossChunks(t *testing.T) {
 	}
 }
 
+func TestWatchCheckMatchIsLiteralNotAlternation(t *testing.T) {
+	for _, tc := range []struct {
+		match string
+		want  bool
+	}{
+		{match: "failed", want: true},
+		{match: "succeed|failed|killed|stopped|abort", want: false},
+	} {
+		raw, _ := json.Marshal(proto.RoutineCheckParams{Command: "printf failed", Timeout: 30, Match: tc.match})
+		got, err := executeRoutineCheck(t.Context(), raw, true)
+		if err != nil || got.Matched != tc.want {
+			t.Errorf("match %q: result=%+v err=%v, want matched=%t", tc.match, got, err, tc.want)
+		}
+	}
+}
+
 func TestWatchCheckRefusesNinthExecution(t *testing.T) {
 	for i := 0; i < proto.WatchCheckConcurrency; i++ {
 		watchCheckSlots <- struct{}{}

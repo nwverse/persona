@@ -162,6 +162,27 @@ func TestParkWatchChangedStillWakesAfterAgentReply(t *testing.T) {
 	}
 }
 
+func TestParkWatchPreflightRejectsParseErrorWithOutput(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	st := &parkWatchTestStore{memStore: &memStore{}}
+	s.setStore(func() Store { return st })
+	w := &parkWatch{Machine: "box", Command: "gh run list", Trigger: "match", Match: "ready", Interval: 60, Timeout: 10}
+	ask := parkWatchAsk{Todo: task, Session: "conv1", Target: "queue", Wake: "ready"}
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) {
+		return proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("a", 64), Summary: "CLI_PARSE_ERROR: unknown option --jq"}, nil
+	})
+	if err := s.approveParkWatch(t.Context(), ask, w); err == nil ||
+		!strings.Contains(err.Error(), "CLI_PARSE_ERROR") || !strings.Contains(err.Error(), "unknown option --jq") {
+		t.Fatalf("parse preflight err = %v", err)
+	}
+	f.answerNode(proto.MethodWatchCheck, func(string, json.RawMessage) (any, error) {
+		return proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("b", 64)}, nil
+	})
+	if err := s.approveParkWatch(t.Context(), ask, w); err != nil {
+		t.Fatalf("valid preflight failed: %v", err)
+	}
+}
+
 func TestParkWatchUnapprovedAdmissionDoesNotClaimSuccess(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)

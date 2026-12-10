@@ -1,4 +1,7 @@
-package assistant
+// Package toolstep renders tool calls as short localized progress lines for chat channels.
+//
+//persona:layer library
+package toolstep
 
 import (
 	"encoding/json"
@@ -8,11 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // botStep is one line of the progress card for a tool call, in l: the verb, then what it works on (code when it is a
 // command, file or pattern) and a note.
-func botStep(l i18n.Lang, it proto.Item) string {
+func BotStep(l i18n.Lang, it proto.Item) string {
 	s := stepOf(l, it)
 	line := s.verb
 	switch {
@@ -26,7 +30,7 @@ func botStep(l i18n.Lang, it proto.Item) string {
 }
 
 // botStepParts is what a tool call did, in l: the verb ("" when it is no tool call) and what it did it to.
-func botStepParts(l i18n.Lang, it proto.Item) (string, string) {
+func BotStepParts(l i18n.Lang, it proto.Item) (string, string) {
 	s := stepOf(l, it)
 	return s.verb, strings.TrimSpace(withNote(s.target, s.note))
 }
@@ -74,7 +78,7 @@ func stepOf(l i18n.Lang, it proto.Item) step {
 		if d := str("description"); d != "" {
 			s.target, s.plain = d, true
 		} else {
-			s.target = firstLine(str("command"))
+			s.target = textfmt.FirstLine(str("command"))
 		}
 	case "Read":
 		s.verb, s.target = t("step_read"), base("file_path")
@@ -143,12 +147,12 @@ func stepOf(l i18n.Lang, it proto.Item) step {
 		}
 		for _, k := range []string{"query", "q", "title", "to", "subject", "command", "cmd", "path", "file_path", "url", "name", "id"} {
 			if v := str(k); v != "" {
-				s.target = firstLine(v)
+				s.target = textfmt.FirstLine(v)
 				break
 			}
 		}
 	}
-	s.target = clip(oneLine(s.target), 60)
+	s.target = textfmt.Clip(textfmt.OneLine(s.target), 60)
 	return s
 }
 

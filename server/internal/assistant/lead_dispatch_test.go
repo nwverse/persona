@@ -100,6 +100,32 @@ func TestLeadPlanAfterPrerequisiteReceiptSaysQueuedWithTitle(t *testing.T) {
 	}
 }
 
+func TestLongPrerequisiteQueueNoticeUsesOneEpisodeKey(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	now := time.Now().UTC()
+	task := PlanTask{Title: "Downstream", TodoID: todo.ID, Queue: &TaskQueue{
+		Key: blockerWaitQueueKey, QueuedAt: now.Add(-16 * time.Minute), Blockers: []string{"dep_1"},
+	}}
+	plan := &TaskPlan{ID: "plan_wait"}
+	s.noticeLongPrerequisiteQueue(t.Context(), plan, task, now)
+	s.noticeLongPrerequisiteQueue(t.Context(), plan, task, now.Add(time.Minute))
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var keys []string
+	for _, signal := range b.pending {
+		if signal.Todo == todo.ID && signal.Kind == sigAdmissionWait {
+			keys = append(keys, signal.Key)
+			if !strings.Contains(signal.Detail, "queued: waiting for") || !strings.Contains(signal.Detail, "dep_1") {
+				t.Fatalf("notice detail = %q", signal.Detail)
+			}
+		}
+	}
+	if len(keys) != 1 || !strings.HasPrefix(keys[0], "prerequisite-wait:plan_wait@") {
+		t.Fatalf("queue notices = %v, want one stable episode key", keys)
+	}
+}
+
 func setupScheduledTurn(f *fakeHub, s *Service, machine, session, sourceKind string, noteActiveRound bool) {
 	now := time.Now().UTC()
 	src := &proto.MessageSource{Kind: sourceKind, ConversationID: session, Title: "Scheduled check-in"}

@@ -175,17 +175,25 @@ func (s *Service) noticeLongPrerequisiteQueue(ctx context.Context, p *TaskPlan, 
 	if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.Supervision == nil {
 		return
 	}
-	blockers := make([]dispatchguard.Blocker, 0, len(t.Queue.Blockers))
-	for _, id := range t.Queue.Blockers {
-		b := dispatchguard.Blocker{ID: id}
-		if dep, ok := s.todoNow(id); ok {
-			b.Title = dep.Title
-		}
-		blockers = append(blockers, b)
-	}
-	detail := dispatchguard.QueuedReceipt(t.Title, t.Queue.Reason, blockers)
+	reason, labels := s.queuedPlanDetails(t)
+	detail := dispatchguard.QueuedReceipt(t.Title, reason, labels)
 	key := "prerequisite-wait:" + p.ID + "@" + t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
 	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Key: key, At: now, Detail: detail})
+}
+
+func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string) {
+	if t.Queue == nil {
+		return "", nil
+	}
+	labels = make([]string, 0, len(t.Queue.Blockers))
+	for _, id := range t.Queue.Blockers {
+		title := ""
+		if dep, ok := s.todoNow(id); ok {
+			title = dep.Title
+		}
+		labels = append(labels, dispatchguard.BlockerLabel(id, title))
+	}
+	return t.Queue.Reason, labels
 }
 
 // prerequisiteQueueSignalHolds verifies that the exact queue episode and blockers remain before delivery.

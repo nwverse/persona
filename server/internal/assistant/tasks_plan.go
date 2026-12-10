@@ -36,19 +36,8 @@ import (
 // queuedPlanReceipt describes a task whose start was not initiated. Exact blocker IDs are resolved to titles from the
 // current to-do book; an unknown/deleted ID stays visible instead of being dropped.
 func (s *Service) queuedPlanReceipt(t PlanTask) string {
-	var blockers []dispatchguard.Blocker
-	reason := ""
-	if t.Queue != nil {
-		reason = t.Queue.Reason
-		for _, id := range t.Queue.Blockers {
-			b := dispatchguard.Blocker{ID: id}
-			if todo, ok := s.todoNow(id); ok {
-				b.Title = todo.Title
-			}
-			blockers = append(blockers, b)
-		}
-	}
-	return dispatchguard.QueuedReceipt(t.Title, reason, blockers)
+	reason, labels := s.queuedPlanDetails(t)
+	return dispatchguard.QueuedReceipt(t.Title, reason, labels)
 }
 
 // ---- the assistant's task_plan tool ----
