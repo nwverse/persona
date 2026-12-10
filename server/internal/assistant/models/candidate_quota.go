@@ -176,6 +176,9 @@ func (p TierPick) AllCapacityCooldown(now time.Time) bool {
 	}
 	found := false
 	for _, c := range p.Checks {
+		if c.executionMismatch {
+			continue
+		}
 		if c.Available {
 			return false
 		}

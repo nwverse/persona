@@ -333,11 +333,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if err := s.models().PreflightUnplacedTask(ctx, draftIn, s.lang(ctx)); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
-			if t.Tier != "" {
-				if _, err := s.models().PickTierCandidate(ctx, t.Tier, models.TierFacts{Launcher: t.Launcher, Model: t.Model, TaskDispatch: true}); err != nil {
-					return "", fmt.Errorf("task %d: %w", i+1, err)
-				}
-			}
 			if t.Continues != "" {
 				if prevTodo, ok := s.todoNow(t.Continues); ok {
 					if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, false, t.ReadonlyOwnerApproved); err != nil {

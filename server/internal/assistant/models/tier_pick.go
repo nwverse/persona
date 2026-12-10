@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -71,7 +72,7 @@ type TierPick struct {
 	Scores []candidateScore
 	// Args are the reason's arguments beyond the passed-over list: the kept candidate, the rule that switched.
 	Args map[string]any
-	// Bypass leaves an explicitly named launcher alone: the tier neither validates nor fills this start.
+	// Bypass leaves an explicit execution choice alone: the tier neither validates nor fills this start.
 	Bypass bool
 	// ResolvedModel is the caller's explicit model as accepted by the launcher's catalog (its resolved spelling).
 	ResolvedModel string
@@ -79,17 +80,18 @@ type TierPick struct {
 
 // TierCandidateCheck is one candidate as the pick judged it (several candidates only).
 type TierCandidateCheck struct {
-	Index            int    `json:"index"`
-	Launcher         string `json:"launcher"`
-	Model            string `json:"model,omitempty"`
-	Available        bool   `json:"available"`
-	ModelRejected    bool   `json:"model_rejected,omitempty"`
-	CapacityCooldown bool   `json:"capacity_cooldown,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	agent            string
-	label            string
-	headroom         candidateHeadroom
-	QuotaReset       time.Time `json:"-"`
+	Index             int    `json:"index"`
+	Launcher          string `json:"launcher"`
+	Model             string `json:"model,omitempty"`
+	Available         bool   `json:"available"`
+	ModelRejected     bool   `json:"model_rejected,omitempty"`
+	CapacityCooldown  bool   `json:"capacity_cooldown,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	agent             string
+	label             string
+	executionMismatch bool
+	headroom          candidateHeadroom
+	QuotaReset        time.Time `json:"-"`
 }
 
 // TierRankInput is what a ranker is given: the tier, the computer, and every candidate as judged, the usable ones
@@ -171,7 +173,8 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	}
 	list := slices.Clone(configured)
 	pick := TierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(), Of: len(list), Reason: TierReasonOnly}
-	if facts.Launcher != "" && facts.Launcher != list[0].Launcher || !s.tierCandidateMatchesExecution(ctx, list[0], facts) {
+	mismatches := s.tierExecutionMismatches(ctx, list, facts)
+	if facts.Launcher != "" && facts.Launcher != list[0].Launcher || len(mismatches) == len(list) {
 		pick.Candidate, pick.Bypass = -1, true
 		return pick, nil
 	}
@@ -181,8 +184,8 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		}
 	}
 	avail := s.dispatchAvailability(ctx, facts.Machine, facts.TaskDispatch)
-	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list) && len(t.List()) > 1 {
-		usable := s.chooseTierCandidate(ctx, avail, &pick, list, -1)
+	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list, mismatches) && len(list) > 1 {
+		usable := s.chooseTierCandidate(ctx, avail, &pick, list, -1, mismatches)
 		if !usable && allTierModelsRejected(pick.Checks) {
 			return TierPick{}, s.tierCandidatesRejected(ctx, name, pick.Checks)
 		}
@@ -213,10 +216,6 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		pick.Args["capacity_switched"] = true
 	}
 	c := list[pick.Candidate]
-	if pick.Candidate != 0 && !s.tierCandidateMatchesExecution(ctx, c, facts) {
-		pick.Candidate, pick.Bypass = -1, true
-		return pick, nil
-	}
 	if proto.IsExternalLauncher(c.Launcher) {
 		return TierPick{}, i18n.Err("external-adapter.purpose_unsupported")
 	}
@@ -228,29 +227,54 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	return pick, nil
 }
 
-func (s *Component) tierCandidateMatchesExecution(ctx context.Context, candidate TierCandidate, facts TierFacts) bool {
+func (s *Component) tierExecutionMismatches(ctx context.Context, list []TierCandidate, facts TierFacts) map[int]bool {
 	if facts.runtimeOverride == "" && facts.channelOverride == "" {
-		return true
+		return nil
 	}
-	runtime, channel := candidate.Runtime, candidate.Channel
-	if runtime == "" || channel == "" {
-		if alias, ok := s.ExecDecl(ctx).Alias(candidate.Launcher); ok {
-			runtime, channel = cmp.Or(runtime, alias.Spec.Runtime), cmp.Or(channel, alias.Spec.Channel)
+	d := s.ExecDecl(ctx)
+	liveLaunchers := sync.OnceValue(func() []proto.Launcher {
+		if facts.Machine == "" {
+			return nil
+		}
+		list, _ := s.LaunchersHere(ctx, facts.Machine)
+		return list
+	})
+	mismatches := make(map[int]bool)
+	for i, candidate := range list {
+		runtime, channel := candidate.Runtime, candidate.Channel
+		if runtime == "" || channel == "" {
+			if alias, ok := d.Alias(candidate.Launcher); ok {
+				runtime, channel = cmp.Or(runtime, alias.Spec.Runtime), cmp.Or(channel, alias.Spec.Channel)
+			} else if live := liveLaunchers(); len(live) > 0 {
+				if j := slices.IndexFunc(live, func(l proto.Launcher) bool { return l.Name == candidate.Launcher }); j >= 0 {
+					rt := snapshotRuntime(live[j])
+					ch, _ := snapshotChannel(live[j], rt)
+					runtime, channel = cmp.Or(runtime, rt), cmp.Or(channel, ch)
+				}
+			}
+		}
+		if (facts.runtimeOverride != "" && runtime != facts.runtimeOverride) ||
+			(facts.channelOverride != "" && channel != facts.channelOverride) ||
+			(facts.Launcher != "" && candidate.Launcher != facts.Launcher) {
+			mismatches[i] = true
 		}
 	}
-	return (facts.runtimeOverride == "" || runtime == facts.runtimeOverride) && (facts.channelOverride == "" || channel == facts.channelOverride)
+	return mismatches
 }
 
 // chooseTierCandidate judges every candidate of a tier with several on machine and takes the first usable one in
 // order (the scorer, or tierRank when set, may take another usable one); with none usable, the first one no catalog
 // refused, so a health detour can explain it. exclude (-1: none) is a candidate a continuation switched away from,
 // judged unusable for this pick.
-func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvailability, pick *TierPick, list []TierCandidate, exclude int) bool {
+func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvailability, pick *TierPick, list []TierCandidate, exclude int, mismatches map[int]bool) bool {
 	machine := avail.machine
 	usable := -1
 	for i, c := range list {
 		check := TierCandidateCheck{Index: i, Launcher: c.Launcher, Model: c.Model}
-		if proto.IsExternalLauncher(c.Launcher) {
+		if mismatches[i] {
+			check.executionMismatch = true
+			check.Reason = "does not match the requested execution"
+		} else if proto.IsExternalLauncher(c.Launcher) {
 			check.Reason = "no Agent starts on " + c.Launcher
 		} else if i == exclude {
 			check.Reason = "the previous Agent's candidate, switched away from"
@@ -286,13 +310,10 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		// a catalog, the caller turns this into the tier diagnostic.
 		pick.Candidate, pick.Reason = -1, TierReasonFirst
 		for i, check := range pick.Checks {
-			if !check.ModelRejected {
+			if !check.ModelRejected && !check.executionMismatch {
 				pick.Candidate = i
 				break
 			}
-		}
-		if pick.Candidate < 0 {
-			pick.Candidate = 0
 		}
 		return false
 	case usable == 0:
@@ -321,7 +342,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 // diagnostic; launcher/health exhaustion keeps the existing first-candidate path.
 func allTierModelsRejected(checks []TierCandidateCheck) bool {
 	return len(checks) > 0 && slices.ContainsFunc(checks, func(c TierCandidateCheck) bool { return c.ModelRejected }) &&
-		!slices.ContainsFunc(checks, func(c TierCandidateCheck) bool { return !c.ModelRejected })
+		!slices.ContainsFunc(checks, func(c TierCandidateCheck) bool { return !c.ModelRejected && !c.executionMismatch })
 }
 
 // tierCandidatesRejected names the tier and every catalog refusal. The caller never starts a probe conversation for it.

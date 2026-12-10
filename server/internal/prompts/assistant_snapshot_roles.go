@@ -1,6 +1,7 @@
 package prompts
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -22,16 +23,18 @@ func snapshotFallbackModels(cands []assistantwire.TierCandidate) []string {
 	}
 	out := make([]string, 0, len(cands)-1)
 	for _, c := range cands[1:] {
-		label := textfmt.Clip(textfmt.OneLine(c.Model), 44)
-		if label != "" {
-			if c.Effort != "" {
-				label += " · " + c.Effort
-			}
-		} else {
-			label = textfmt.Clip(textfmt.OneLine(c.Launcher), 32)
+		parts := make([]string, 0, 3)
+		if runtime := textfmt.Clip(textfmt.OneLine(cmp.Or(c.Runtime, c.Launcher)), 32); runtime != "" {
+			parts = append(parts, runtime)
 		}
-		if label != "" {
-			out = append(out, label)
+		if model := textfmt.Clip(textfmt.OneLine(c.Model), 44); model != "" {
+			parts = append(parts, model)
+		}
+		if len(parts) > 0 {
+			if c.Effort != "" {
+				parts = append(parts, c.Effort)
+			}
+			out = append(out, strings.Join(parts, " · "))
 		}
 	}
 	return out
@@ -54,7 +57,7 @@ func (out *Snapshot) SetRoleCatalog(profile assistantwire.ModelProfile, defaultR
 		}
 		out.Roles = append(out.Roles, SnapshotRole{
 			Handle: handle, Name: display, Description: textfmt.Clip(textfmt.OneLine(tier.Description), 100),
-			Launcher: textfmt.Clip(textfmt.OneLine(binding.Launcher), 32), Model: textfmt.Clip(textfmt.OneLine(binding.Model), 44),
+			Launcher: textfmt.Clip(textfmt.OneLine(cmp.Or(binding.Runtime, binding.Launcher)), 32), Model: textfmt.Clip(textfmt.OneLine(binding.Model), 44),
 			Effort: binding.Effort, Speed: binding.Speed, FallbackModels: snapshotFallbackModels(tier.List()),
 		})
 	}
@@ -75,7 +78,7 @@ func ModelProfileSnapshot(p *assistantwire.ModelProfile, active string, err erro
 		t := p.Tiers[name]
 		list := t.List()
 		first := t.First()
-		out.Tiers = append(out.Tiers, SnapshotTier{Name: name, Launcher: first.Launcher, Model: first.Model, Effort: first.Effort, Speed: first.Speed,
+		out.Tiers = append(out.Tiers, SnapshotTier{Name: name, Launcher: cmp.Or(first.Runtime, first.Launcher), Model: first.Model, Effort: first.Effort, Speed: first.Speed,
 			PermissionMode: first.PermissionMode, Description: t.Description, More: len(list) - 1, FallbackModels: snapshotFallbackModels(list), Aliases: t.Aliases})
 	}
 	return out

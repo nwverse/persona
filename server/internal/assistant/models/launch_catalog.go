@@ -160,7 +160,7 @@ func FormatLaunchNotices(r assistantwire.ResolvedLaunchWire, lang i18n.Lang) str
 	return launchadapt.FormatNoticesForReceipt(r, string(lang)).Text
 }
 
-// PreflightUnplacedTask validates the draft and refuses a known read-only conflict before the task is queued.
+// PreflightUnplacedTask validates the draft and tier and refuses a known read-only conflict before the task is queued.
 func (c *Component) PreflightUnplacedTask(ctx context.Context, in assistantwire.LaunchDraftInput, lang i18n.Lang) error {
 	if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(in)); df != nil {
 		return FormatLaunchFailure(df, lang)
@@ -171,6 +171,13 @@ func (c *Component) PreflightUnplacedTask(ctx context.Context, in assistantwire.
 		if errors.As(err, &refusal) && refusal.Code == "readonly_unsupported" {
 			return err
 		}
+	}
+	if in.Preset != "" {
+		_, err := c.PickTierCandidate(ctx, in.Preset, TierFacts{
+			Launcher: strings.TrimSpace(in.Launcher), Model: strings.TrimSpace(in.Model), TaskDispatch: true,
+			runtimeOverride: strings.TrimSpace(in.Runtime), channelOverride: strings.TrimSpace(in.Channel),
+		})
+		return err
 	}
 	return nil
 }
@@ -498,9 +505,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
 			effectiveDefault: useDefaultRole,
 		}
-		if rolesEnabled {
-			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(draftIn.Runtime), strings.TrimSpace(draftIn.Channel)
-		}
+		facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(draftIn.Runtime), strings.TrimSpace(draftIn.Channel)
 		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
 		if err != nil {
 			return assistantwire.ResolvedLaunchWire{}, nil, err
@@ -552,9 +557,13 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	if strings.TrimSpace(draftIn.Runtime) != "" && selLauncher == "" {
 		aliases = append(aliases, draftIn.Runtime)
 	}
-	if rolesEnabled && selLauncher == "" {
-		aliases = append(aliases, strings.TrimSpace(spaceDefs.Runtime))
-		for _, channel := range []string{draftIn.Channel, spaceDefs.Channel} {
+	if selLauncher == "" {
+		channels := []string{draftIn.Channel}
+		if rolesEnabled {
+			aliases = append(aliases, strings.TrimSpace(spaceDefs.Runtime))
+			channels = append(channels, spaceDefs.Channel)
+		}
+		for _, channel := range channels {
 			channel = strings.TrimSpace(channel)
 			if runtime, ok := proto.NativeChannelRuntime(channel); ok {
 				aliases = append(aliases, runtime)
