@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -94,12 +95,22 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					// A client without the queued receipt would close the card on any 2xx.
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
+			case errors.Is(err, errCodexTerminalReview), errors.Is(err, errCodexTerminalOnly):
+				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
+			case errors.Is(err, errNativeQuestionUnavailable):
+				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
 			case errors.Is(err, errCodexAnswerUnconfirmed):
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
 				apierr.Write(w, http.StatusBadRequest, err)
 			case errors.Is(err, errOutboundSettingsChanged):
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
+			case errors.Is(err, outboundvoice.ErrApprovedTextMismatch):
+				apierr.WriteCode(w, http.StatusConflict, "approved_text_mismatch", err)
+			case errors.Is(err, outboundvoice.ErrAckRequired):
+				apierr.WriteCode(w, http.StatusBadRequest, "voice_lint_ack_required", err)
+			case errors.Is(err, outboundvoice.ErrInvalidEditReason):
+				apierr.WriteCode(w, http.StatusBadRequest, "invalid_edit_reason", err)
 			case errors.Is(err, errOutboundOwnerAnswer):
 				apierr.Write(w, http.StatusForbidden, err)
 			case errors.Is(err, errHandoffElsewhere):
@@ -109,7 +120,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
 			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove):
+				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove), errors.Is(err, errMissingInteractionField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
 				var refusal *commandInputRefusal
@@ -306,7 +317,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			}
 			if ok {
 				clearStoppedAgentFromAssistant(&sess)
-				s.applyAssistantRewindSwitch(ctx, &sess)
+				s.logicalHistory().ApplyRewindSwitch(ctx, &sess)
 			}
 		}
 		out, err := json.Marshal(map[string]any{"session": sess, "ok": ok})
@@ -351,7 +362,8 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 		SessionID     string            `json:"session_id"`
 		InteractionID string            `json:"interaction_id"`
 		Answers       map[string]string `json:"answers"`
-		Reason        string            `json:"reason"` // interactions.answer: why the assistant answered so (interaction_answer)
+		Reason        string            `json:"reason"`         // interactions.answer: why the assistant answered so (interaction_answer)
+		SourceSession string            `json:"source_session"` // manager-only: the trusted assistant conversation that answered
 		Resolution    proto.Resolution  `json:"resolution"`
 		Text          string            `json:"text"`
 		ClientMsgID   string            `json:"client_msg_id"`
@@ -373,7 +385,7 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 			out = map[string]any{"ok": false, "status": s.interactionOutcome(ctx, a.InteractionID)}
 		}
 	case assistantwire.InteractionsAnswer:
-		ok, err := s.answerQuestion(a.MachineID, a.SessionID, a.InteractionID, a.Answers, a.Reason)
+		ok, attributionSent, err := s.answerQuestion(ctx, a.MachineID, a.SessionID, a.InteractionID, a.Answers, a.Reason, a.SourceSession)
 		if errors.Is(err, errCodexAnswerQueued) {
 			out = map[string]any{"ok": true, "status": proto.AnswerQueued}
 			break
@@ -382,7 +394,7 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 			return nil, true, err
 		}
 		if ok {
-			out = map[string]any{"ok": true}
+			out = map[string]any{"ok": true, "attribution_sent": attributionSent}
 		} else {
 			out = map[string]any{"ok": false, "status": s.interactionOutcome(ctx, a.InteractionID)}
 		}
@@ -435,6 +447,20 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		return nil, errInvalidEditedAnswer
 	}
 	if err := validateSenderSelection(ix, r); err != nil {
+		return nil, err
+	}
+	var sourceFacts string
+	s.questions.mu.Lock()
+	if q := s.questions.m[id]; q != nil {
+		sourceFacts = q.sourceFacts
+	}
+	s.questions.mu.Unlock()
+	s.fleet.mu.Lock()
+	if sf := preparedSourceFacts(s.fleet.interactions[id]); sf != "" {
+		sourceFacts = sf
+	}
+	s.fleet.mu.Unlock()
+	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
 		return nil, err
 	}
 	params := map[string]any{"interaction_id": id, "action": action, "channel": ch, "kind": ix.Kind}

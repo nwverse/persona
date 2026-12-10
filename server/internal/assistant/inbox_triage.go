@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -382,13 +384,54 @@ func (b *inboxBook) ruleTier(it *InboxItem) string {
 	return TierNoise
 }
 
-// triagePromptItem separates the latest Lark DM for triage and the no-write preview.
+// triagePromptItem separates the newest message from the older conversation
+// context the triage model sees. The larkcli DM path keeps its established
+// bare-preview boundary (#9124, pinned by goldens); other connector chat items
+// (the larkx chat connector, iMessage, …) bundle earlier history in Context while
+// Preview/Sender name only the newest message, so they get the same Latest
+// boundary with the newest sender prefixed (#25957). Non-chat kinds (bot, doc,
+// moment) and items without a bundled history keep the flat rendering.
 func (b *inboxBook) triagePromptItem(it *InboxItem, language string) prompts.InboxItem {
 	p := b.promptItemIn(it, language)
-	if it.Connector != nil && it.Source == "larkcli" && it.Kind == KindDM {
+	if it.Connector == nil {
+		return p
+	}
+	switch {
+	case it.Source == "larkcli" && it.Kind == KindDM:
 		p.Latest = it.Preview
+	case it.Source != "larkcli" && isConnectorChatKind(it.Kind) && strings.TrimSpace(it.Context) != "":
+		p.Latest = triageConnectorLatestLine(it)
 	}
 	return p
+}
+
+// isConnectorChatKind reports whether a connector item is a person-to-person or
+// group chat whose Context can bundle earlier messages around the newest one.
+func isConnectorChatKind(kind string) bool {
+	switch kind {
+	case KindDM, KindGroup, KindMention:
+		return true
+	default:
+		return false
+	}
+}
+
+// triageConnectorLatestLine renders the newest-message boundary for a non-larkcli
+// connector chat: the item's Preview is the newest message text and Sender is its
+// author (the connector fills both from the latest batch message). Prefix the
+// sender so the model can attribute the current turn separately from the older
+// lines in Context. The preview is already one-line/clipped at ingestion; the
+// rune cap is a defensive bound for connectors that send longer fields.
+func triageConnectorLatestLine(it *InboxItem) string {
+	preview := strings.TrimSpace(oneLine(it.Preview))
+	if preview == "" {
+		return ""
+	}
+	sender := strings.TrimSpace(oneLine(it.Sender))
+	if sender != "" && !strings.HasPrefix(preview, sender) {
+		return clipRunesTo(sender+": "+preview, 400)
+	}
+	return clipRunesTo(preview, 400)
 }
 
 func (b *inboxBook) promptItem(it *InboxItem) prompts.InboxItem {
@@ -464,7 +507,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	b.mu.Lock()
 	it, ok = b.items[id]
 	var item prompts.InboxItem
-	var styleTarget ownerStyleTarget
+	var styleTarget ownerstyle.Target
 	var authorization onDemandDraftAuthorization
 	var policyItem replyPolicyItemData
 	var existingSnap *InboxReplyPolicySnapshot
@@ -498,6 +541,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 		}
 		item = b.promptItemIn(it, language)
 		styleTarget = b.ownerStyleTargetLocked(it)
+		styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, instruction)
 		if policy.enabled {
 			policyItem = snapshotItemForReplyPolicyLocked(it)
 			existingSnap = cloneReplyPolicySnapshot(it.ReplyPolicy)
@@ -519,17 +563,17 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	memoryQuery := prompts.RenderInboxDraftInput(draftIn)
 	// Always re-read fresh Visibility config right before extracting style samples / cold-start profile
 	// (avoiding TOCTOU across earlier reply-policy classification LLM calls).
-	style := s.ownerStyleGuidanceForTarget(ctx, styleTarget, nil, false)
+	style := s.ownerstyle().GuidanceForTarget(ctx, styleTarget, nil, false)
 	input := memoryQuery
-	if !style.empty() {
+	if !style.Empty() {
 		if len(style.Samples) > 0 {
-			styleTag := newOwnerStyleTag(style.Samples, style.Profile)
+			styleTag := ownerstyle.NewTag(style.Samples, style.Profile)
 			d.OwnerStyleTag = styleTag
 			draftIn.OwnerStyleSamples = style.Samples
 			draftIn.OwnerStyleTag = styleTag
 		}
 		if style.Profile != "" {
-			profileTag := newOwnerStyleProfileTag(d.OwnerStyleTag, style.Samples, style.Profile)
+			profileTag := ownerstyle.NewProfileTag(d.OwnerStyleTag, style.Samples, style.Profile)
 			d.OwnerStyleProfileTag = profileTag
 			draftIn.OwnerStyleProfile = style.Profile
 			draftIn.OwnerStyleProfileTag = profileTag
@@ -542,7 +586,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	// A draft that repeats a sentence an extension marked never to quote (what it keeps about people: evaluations,
 	// guesses) is written again once, told so; if that one repeats one too, there is no draft (extension_context.go).
 	for {
-		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 1024)
+		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 4096)
 		if err != nil {
 			return "", err
 		}
@@ -689,7 +733,8 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	}
 	now := time.Now().UTC()
 	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, At: now,
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true}
+		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true,
+		LintReport: outboundvoice.LintInboxReply(text, it.Context, authorization.instruction)}
 	if it.Agent != nil {
 		g.Owner = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 	}

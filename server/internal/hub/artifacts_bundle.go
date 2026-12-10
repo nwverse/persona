@@ -111,6 +111,10 @@ func cleanArtifactRelPath(raw string) (string, error) {
 			return "", fmt.Errorf("invalid path segment in %q", raw)
 		}
 	}
+	if parts[0] == "__persona" || parts[0] == "__state" {
+		// The hub answers these paths under every page (artifacts_state.go).
+		return "", fmt.Errorf("%q is reserved: rename the top-level __persona/ or __state/ folder", raw)
+	}
 	cleaned := strings.Join(parts, "/")
 	if isArtifactCredentialPath(cleaned) {
 		return "", fmt.Errorf("credential or private file %q is not allowed in a published site", cleaned)
@@ -291,6 +295,22 @@ func computeArtifactContentSHA256(entries []assistantwire.ArtifactFileEntry, net
 	return hex.EncodeToString(sum[:])
 }
 
+func canUnwrapArtifactZipTopDir(head string) bool {
+	if head == "" || head == "." || head == ".." {
+		return false
+	}
+	for i := 0; i < len(head); i++ {
+		if head[i] < 0x20 || head[i] == 0x7f {
+			return false
+		}
+	}
+	low := strings.ToLower(head)
+	if low == "__persona" || low == "__state" {
+		return false
+	}
+	return !isArtifactCredentialPath(head)
+}
+
 // extractArtifactZip unpacks an uploaded .zip archive in memory with strict zip-bomb
 // bounds, symlink rejection, and optional stripping of a single top-level wrapper folder
 // (such as dist/index.html -> index.html).
@@ -358,7 +378,7 @@ func extractArtifactZip(raw []byte, limits ArtifactsLimitsConfig) ([]artifactFil
 			break
 		}
 		head, rest, hasSlash := strings.Cut(e.name, "/")
-		if !hasSlash || head == "" || rest == "" {
+		if !hasSlash || !canUnwrapArtifactZipTopDir(head) || rest == "" {
 			allSharePrefix = false
 			continue
 		}

@@ -1810,8 +1810,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -6077,6 +6077,11 @@ export interface ConnectorThreadMessage {
   media?: ConnectorThreadMedia[];
   reply_to?: ConnectorThreadQuote;
   edited?: boolean;
+  /**
+   * The source took this message back. Text and media are usually empty; show it as recalled and do not treat it as a
+   * new reply.
+   */
+  recalled?: boolean;
   url?: string;
   /** Empty for a message; review, code (a comment on a line), check (CI). */
   kind?: string;
@@ -6190,6 +6195,11 @@ export interface ConnectorInboxThing {
   sender?: string;
   preview_media?: ConnectorThreadMedia[];
   preview?: string;
+  /**
+   * The newest message's full text, at most 4000 characters, for matching watch-rule keywords; preview stays the
+   * short display line. Without it the hub matches against preview.
+   */
+  last_text?: string;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
   at?: string;
@@ -6663,6 +6673,13 @@ export interface ConnectorArchiveMessage {
   position?: string;
   sender_id?: string;
   sender_name?: string;
+  /**
+   * Sender class as the source reports it: "user" is a person, "bot" is a bot/app account and "agent" is an AI agent.
+   * Omit it or send an empty string when the source does not report the class; the hub treats an unreported class as
+   * a human sender (fail open). The knowledge base mentions rule can ignore bot/agent senders (selection rule
+   * ignore_bot_senders).
+   */
+  sender_type?: ConnectorArchiveSenderType;
   mine?: boolean;
   /**
    * The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
@@ -6682,6 +6699,28 @@ export interface ConnectorArchiveMessage {
   media?: string[];
   /** Raw identity clues; the hub keeps only their HMAC. */
   sender_handles?: KBHandle[];
+}
+
+/**
+ * An archived message's sender class as the source reports it: "user" is a person, "bot" is a bot/app account and
+ * "agent" is an AI agent.
+ */
+export type ConnectorArchiveSenderType = "user" | "bot" | "agent";
+export const CONNECTOR_ARCHIVE_SENDER_TYPES: readonly ConnectorArchiveSenderType[] = ["user", "bot", "agent"];
+
+/** A ConnectorArchiveSenderType this app does not know, kept as it came. */
+export interface UnknownConnectorArchiveSenderType {
+  unknown: string;
+}
+
+/** A raw ConnectorArchiveSenderType: one this app knows, or UnknownConnectorArchiveSenderType with the raw value. */
+export function parseConnectorArchiveSenderType(raw: string): ConnectorArchiveSenderType | UnknownConnectorArchiveSenderType {
+  const known = CONNECTOR_ARCHIVE_SENDER_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorArchiveSenderType = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -7173,6 +7212,27 @@ export interface ConnectorPostsPut {
 }
 
 /**
+ * connector.items.put (archive): a connector's documents, meetings and calendar events into the knowledge base's
+ * unified item store, at most 200 a call, in the same shape connector.items.list returns. The hub binds the items'
+ * source to the calling connector's id; a source the program sends is replaced.
+ */
+export interface ConnectorItemsPutParams {
+  contribution: string;
+  items: ConnectorKBItem[];
+}
+
+/**
+ * connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly
+ * stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a
+ * selection or ownership gate, a stale revision or an expired document).
+ */
+export interface ConnectorItemsPut {
+  written: number;
+  updated: number;
+  skipped: number;
+}
+
+/**
  * connector.posts.comments: replace one of its archived posts' comments, read when it had comment_count.
  */
 export interface ConnectorPostsCommentsParams {
@@ -7449,11 +7509,15 @@ export const KBKINDS = ["projects", "chats", "people", "docs", "meetings", "even
  * error.code of a knowledge-base call besides permission_denied (data {scope}, the one missing): invalid_params,
  * not_found, assistant_offline (the manager is away), kb_unavailable (not open yet), conflict (kb.update touches
  * fields the user or another extension holds; data KBConflict, nothing was written). assistant_offline and
- * kb_unavailable are worth trying again; conflict is for the user to decide. deleted: kb.put_recording of a recording
- * the user deleted, which is not made again.
+ * kb_unavailable are worth trying again; conflict is for the user to decide. deleted: a recording the user deleted,
+ * which is not made again. Recording enhancement errors: audio_not_found (no stored audio), recording_unavailable
+ * (the recording module is off), unsupported_recording (the generic speaker layer does not accept this recording),
+ * run_reused (one speaker-import run id with another body), speakers_cleared (the owner cleared the roster),
+ * transcript_expired (only minutes remain), recording_incomplete (no usable transcript yet), recording_error (an
+ * unexpected storage failure; the message contains no host path).
  */
-export type KBErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "kb_unavailable" | "conflict" | "deleted" | (string & {});
-export const KBERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "kb_unavailable", "conflict", "deleted"] as const;
+export type KBErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "kb_unavailable" | "conflict" | "deleted" | "audio_not_found" | "recording_unavailable" | "unsupported_recording" | "run_reused" | "speakers_cleared" | "transcript_expired" | "recording_incomplete" | "recording_error" | (string & {});
+export const KBERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "kb_unavailable", "conflict", "deleted", "audio_not_found", "recording_unavailable", "unsupported_recording", "run_reused", "speakers_cleared", "transcript_expired", "recording_incomplete", "recording_error"] as const;
 
 /**
  * The data of a conflict error: field → who holds it (user, or ext:<extension id>); a linked entity's field is
@@ -7669,6 +7733,28 @@ export function parseKBSpeakerState(raw: string): KBSpeakerState | UnknownKBSpea
     return known;
   }
   const unknown: UnknownKBSpeakerState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The lifecycle of a recording's minutes or day recap: pending until the round writes it, ready once written, failed
+ * when the round gave up.
+ */
+export type KBMinutesState = "pending" | "ready" | "failed";
+export const KBMINUTES_STATES: readonly KBMinutesState[] = ["pending", "ready", "failed"];
+
+/** A KBMinutesState this app does not know, kept as it came. */
+export interface UnknownKBMinutesState {
+  unknown: string;
+}
+
+/** A raw KBMinutesState: one this app knows, or UnknownKBMinutesState with the raw value. */
+export function parseKBMinutesState(raw: string): KBMinutesState | UnknownKBMinutesState {
+  const known = KBMINUTES_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBMinutesState = { unknown: raw };
   return unknown;
 }
 
@@ -8078,6 +8164,92 @@ export type KBRecordingMeetingID = string & { readonly __brand: "KBRecordingMeet
 /** A KBRecordingMeetingID from its raw string. */
 export function kBRecordingMeetingID(raw: string): KBRecordingMeetingID {
   return raw as KBRecordingMeetingID;
+}
+
+/**
+ * One engine-labelled speaking interval encoded as [start_seconds, end_seconds, cluster]. The hub validates the
+ * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or voiceprints are
+ * accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
+ */
+export type KBRawSpeakerTurn = unknown;
+
+/**
+ * kb.put_speaker_turns (permission kb.put_speaker_turns, granted by name only): import a generic raw speaker timeline
+ * into a day recording or a meeting accepted by the existing speaker layer. run identifies this attempt for
+ * idempotent retries: the same run and body change nothing, and the same run with another body returns run_reused.
+ * engine names the producing tool. covered optionally lists the analyzed spans in recording seconds. Only times and
+ * raw cluster labels are accepted; the hub never stores embeddings, voiceprint vectors, speaker names or
+ * extension-specific profile fields. A cleared roster, expired transcript, unsupported recording, deleted recording
+ * or read-only knowledge base is refused with a structured code.
+ */
+export interface KBPutSpeakerTurnsParams {
+  id: KBRecordingID;
+  /** Stable id of this import attempt; a retry must repeat the exact body. */
+  run: string;
+  /** Name and optional version of the audio-analysis tool, stored as provenance only. */
+  engine: string;
+  /** Analyzed [start, end] spans in recording seconds; omitted when unknown. */
+  covered?: (number[])[];
+  turns: KBRawSpeakerTurn[];
+}
+
+export interface KBPutSpeakerTurnsResult {
+  id: KBRecordingID;
+  /** False for an exact idempotent retry that wrote nothing. */
+  changed: boolean;
+}
+
+/**
+ * kb.read_recording_audio (permission kb.read_recording_audio, granted by name only): read the audio the hub holds
+ * for one recording. The id is a recording UUID; there is no path, chunk name or host file parameter. from_seconds is
+ * a recording-time offset (default 0), rounded to the nearest PCM sample. max_bytes is the even PCM byte budget
+ * (default 524288, maximum 4194304). A recording with no held audio returns audio_not_found; a gap at from_seconds
+ * returns zero bytes and the next held position rather than crossing the gap.
+ */
+export interface KBReadRecordingAudioParams {
+  id: KBRecordingID;
+  from_seconds?: number;
+  /** Must be even: the audio is 16-bit mono samples. */
+  max_bytes?: number;
+}
+
+export interface KBReadRecordingAudioResult {
+  id: KBRecordingID;
+  /** Always pcm_s16le: signed 16-bit little-endian PCM. */
+  format: string;
+  /** Always 16000. */
+  sample_rate: number;
+  /** Always 1 (mono). */
+  channels: number;
+  /** The sample-aligned position the bytes start at. */
+  from_seconds: number;
+  /** Standard base64 of the contiguous PCM bytes; empty when the requested position is in a gap. */
+  data: string;
+  /** Number of decoded PCM bytes before base64 encoding. */
+  bytes: number;
+  /** Every currently held audio span [start, end] in recording seconds. */
+  held: (number[])[];
+  /**
+   * The next position to request: the current position while more contiguous audio may remain, or the next held span
+   * after a gap. Absent when no held audio remains at or after this read.
+   */
+  next_from_seconds?: number;
+}
+
+/**
+ * kb.regenerate_recap (permission kb.regenerate_recap, granted by name only): ask the existing asynchronous
+ * minutes/day-recap round to regenerate this recording's text. A day recording's recap is regenerated; a supported
+ * meeting's minutes are. The call only marks the existing state due and wakes the round; it neither writes the recap
+ * directly nor waits for the model.
+ */
+export interface KBRegenerateRecapParams {
+  id: KBRecordingID;
+}
+
+export interface KBRegenerateRecapResult {
+  id: KBRecordingID;
+  /** Always pending: the existing round will write the result and notify clients. */
+  state: KBMinutesState;
 }
 
 /**
@@ -8829,6 +9001,16 @@ export interface AssistantConversation {
   title: string;
   /** The main conversation. */
   main?: boolean;
+  /**
+   * The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
+   * conversations, whose space is empty even when they plan work for a space.
+   */
+  space?: string;
+  /**
+   * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
+   * ordinary conversations without that binding.
+   */
+  project?: string;
   archived?: boolean;
   /** Who opened it: user, channel, inbox, task, spawned, lark_agent or extension. */
   origin: string;
@@ -8842,6 +9024,49 @@ export interface AssistantConversationsResult {
   items: AssistantConversation[];
   total: number;
   next_offset?: number;
+}
+
+/**
+ * assistant.session_places (assistant.read): resolve a bounded batch of known bare conversation or task-session ids
+ * without listing conversations.
+ */
+export interface AssistantSessionPlacesParams {
+  /**
+   * At most 200 raw ids. Empty ids are ignored and exact duplicates collapse; one result per remaining distinct id
+   * keeps first-seen order.
+   */
+  ids: string[];
+}
+
+/**
+ * A conversation or task-session id as assistant.session_places reads it. Opaque: never parsed.
+ */
+export type AssistantSessionPlaceID = string & { readonly __brand: "AssistantSessionPlaceID" };
+/** A AssistantSessionPlaceID from its raw string. */
+export function assistantSessionPlaceID(raw: string): AssistantSessionPlaceID {
+  return raw as AssistantSessionPlaceID;
+}
+
+export interface AssistantSessionPlace {
+  /** The requested id. */
+  id: AssistantSessionPlaceID;
+  /** The public logical conversation root; equal to id for an ordinary session. */
+  logical_id: AssistantSessionPlaceID;
+  /** False for an unknown id or a deleted/ambiguous logical mapping; the coordinate fields are then omitted. */
+  found: boolean;
+  /** The logical root is the main conversation. */
+  main?: boolean;
+  /**
+   * The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
+   * empty.
+   */
+  space?: string;
+  /** The bound knowledge-base project slug of a direction-leader conversation. */
+  project?: string;
+}
+
+export interface AssistantSessionPlacesResult {
+  items: AssistantSessionPlace[];
 }
 
 /**
@@ -8965,6 +9190,63 @@ export interface AssistantEntryDecision {
   reversible: unknown;
 }
 
+/**
+ * An extension-local memory.entries id, without the hub's memory-extension: prefix.
+ */
+export type AssistantMemoryEntryID = string & { readonly __brand: "AssistantMemoryEntryID" };
+/** A AssistantMemoryEntryID from its raw string. */
+export function assistantMemoryEntryID(raw: string): AssistantMemoryEntryID {
+  return raw as AssistantMemoryEntryID;
+}
+
+/**
+ * Receiving assistant conversation id; empty for a worker/background delivery with no such conversation.
+ */
+export type AssistantMemoryConversationID = string & { readonly __brand: "AssistantMemoryConversationID" };
+/** A AssistantMemoryConversationID from its raw string. */
+export function assistantMemoryConversationID(raw: string): AssistantMemoryConversationID {
+  return raw as AssistantMemoryConversationID;
+}
+
+/**
+ * assistant.memory_deliveries.list (assistant.entries.read): read the calling memory extension's own delivery
+ * journal. entry_ids are extension-local memory.entries ids (without the hub's memory-extension: prefix), 1 to 100 of
+ * them. since is inclusive, until exclusive; both are RFC 3339 times. limit defaults to 100 and may be 1 to 200. The
+ * caller's extension id comes from its authenticated grant and cannot be supplied in params.
+ */
+export interface AssistantMemoryDeliveriesParams {
+  entry_ids: AssistantMemoryEntryID[];
+  since: string;
+  until?: string;
+  limit?: number;
+}
+
+/**
+ * Executor role for a delivery round; empty when the current role could not be determined.
+ */
+export type AssistantMemoryRole = "" | "main" | "leader" | "worker" | "background" | (string & {});
+export const ASSISTANT_MEMORY_ROLES = ["", "main", "leader", "worker", "background"] as const;
+
+/**
+ * One recorded delivery round chunk: entry ids and assembly metadata only, never entry text. conversation_id is empty
+ * for a dispatched worker or background path with no receiving assistant conversation; space and project are empty
+ * when the assembly could not establish them.
+ */
+export interface AssistantMemoryDelivery {
+  delivered_at: string;
+  entry_ids: AssistantMemoryEntryID[];
+  conversation_id: AssistantMemoryConversationID;
+  actor: AssistantMemoryRole;
+  space: string;
+  project: string;
+  scene: string;
+}
+
+export interface AssistantMemoryDeliveriesResult {
+  deliveries: AssistantMemoryDelivery[];
+  retention_days: number;
+}
+
 export interface AssistantLedgerEntry {
   id: string;
   type: string;
@@ -9057,6 +9339,11 @@ export interface AssistantEntryWhere {
   places?: AssistantEntryPlace[];
   /** Places the owner corrected as not applicable. */
   excluded?: AssistantEntryPlace[];
+  /**
+   * Places where a later correction restores applicability after an exclusion; the deepest covering
+   * excluded/reincluded node wins (equal depth excludes), while the limited places check still applies.
+   */
+  reincluded?: AssistantEntryPlace[];
 }
 
 export interface AssistantEntryWho {
@@ -10669,7 +10956,10 @@ export interface MemoryEntriesResult {
 
 /**
  * One entry as the program keeps it. Only an active entry is carried; the others may be answered (so a page's order
- * stays the program's) and are skipped. An entry that breaks a rule here is dropped alone, never the page.
+ * stays the program's) and are skipped. A violation of the entry's own base rules (id, text, status, origin_space,
+ * categories or rank) drops this entry alone, never the page. Each applicability dimension is independent: a
+ * malformed where, who or when block is ignored as that one dimension while the entry and its other valid dimensions
+ * are kept.
  */
 export interface MemoryEntry {
   /**
@@ -10712,20 +11002,21 @@ export interface MemoryEntry {
   /**
    * Optional applicability location (where the entry's rule or fact holds): the wide-to-narrow line of system, space,
    * project/workspace and task places, with the three-way mode limited / any / unstated. Left out: the extension
-   * states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum
-   * drops this entry alone, never the page.
+   * states no location condition and the hub's current behavior is unchanged. A malformed block or an unknown enum is
+   * ignored as the where dimension alone; the entry, who and when are kept.
    */
   where?: MemoryWhere;
   /**
    * Optional applicability actor (who is doing the work the entry is for): main conversation, direction supervisor,
    * dispatched worker assistant or background processing, with the same three-way mode. Left out: no actor condition
-   * and current behavior unchanged. A malformed block or an unknown enum drops this entry alone.
+   * and current behavior unchanged. A malformed block or an unknown enum is ignored as the who dimension alone; the
+   * entry, where and when are kept.
    */
   who?: MemoryWho;
   /**
    * Optional validity window (start and end, a date or an event that closes the window), with the same three-way
    * mode. Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown
-   * enum drops this entry alone.
+   * enum is ignored as the when dimension alone; the entry, where and who are kept.
    */
   when?: MemoryWhen;
 }
@@ -10740,8 +11031,17 @@ export type MemoryApplicabilityMode = "limited" | "any" | "unstated" | (string &
 export const MEMORY_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
 
 /**
- * One level of the wide-to-narrow applicability line: system (the product or platform the words were said on), space
- * (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one task or session).
+ * One level of the wide-to-narrow applicability line, with the hub's authoritative coordinate: system is the product
+ * or platform (the current hub is persona); space is a space slug (the same vocabulary as origin_space); project is a
+ * knowledge-base project slug (not a local repository or folder name); task is the public logical-root conversation
+ * id (assistant.conversations' id, or assistant.session_places' logical_id) for an ordinary or direction-leader
+ * conversation, or a bare to-do id for a dispatched task hand-off (never a source ref such as chats/<id> or
+ * agents/<machine>/<session>). The main conversation projects to the system root: positive provenance and reach use
+ * {kind: system, id: persona}, which is equal at the main conversation and an ancestor in every lower
+ * space/project/task, so no provenance tail is attached anywhere. {kind: space, id: main} is reserved for an explicit
+ * exclusion or reinstatement of the main space: it covers the main conversation but does not cover a direction-leader
+ * conversation whose space is empty and whose project/task identify its direction. An excluded main space therefore
+ * does not cascade to direction leaders.
  */
 export type MemoryPlaceKind = "system" | "space" | "project" | "task";
 export const MEMORY_PLACE_KINDS: readonly MemoryPlaceKind[] = ["system", "space", "project", "task"];
@@ -10762,8 +11062,11 @@ export function parseMemoryPlaceKind(raw: string): MemoryPlaceKind | UnknownMemo
 }
 
 /**
- * The stable slug or id of one place, which the hub compares against the conversation's facts (same shape as an entry
- * id). Opaque: never parsed.
+ * An opaque place coordinate, never parsed. It is 1..128 Unicode code points and must contain a non-whitespace
+ * character and no Unicode control character (Cc). Unlike the entry id, it may contain spaces, slash, at sign, plus,
+ * hash, non-ASCII letters and leading dot/underscore. The hub trims the ends, collapses internal whitespace and
+ * lowercases it for validation storage and every comparison; extensions should send the authoritative coordinate in
+ * its natural form. The entry's own id keeps its stricter pattern.
  */
 export type MemoryPlaceID = string & { readonly __brand: "MemoryPlaceID" };
 /** A MemoryPlaceID from its raw string. */
@@ -10772,11 +11075,11 @@ export function memoryPlaceID(raw: string): MemoryPlaceID {
 }
 
 /**
- * One place on the wide-to-narrow applicability line. kind is the level: system (the product or platform the words
- * were said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task
- * (one task or session). id is the stable slug or id the hub compares against the conversation's facts (same shape as
- * an entry id); name is the human-readable name rendered with the entry so the line stands on its own. A place and an
- * ancestor place count as the same line when the hub checks the block.
+ * One place on the wide-to-narrow applicability line. kind is the level; id is the opaque authoritative coordinate
+ * described by MemoryPlaceID; name is the human-readable name rendered with the entry so the line stands on its own.
+ * A place and an ancestor place count as the same line when the hub checks the block. For the main conversation's
+ * positive provenance use {kind: system, id: persona}, not {kind: space, id: main}; the latter would be a descendant
+ * of the system root and could add a false provenance tail.
  */
 export interface MemoryPlaceRef {
   kind: MemoryPlaceKind;
@@ -10790,8 +11093,10 @@ export interface MemoryPlaceRef {
 /**
  * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
  * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
- * applicable to it. The hub's assembly check (a later package) matches the receiving conversation's place on the same
- * wide-to-narrow line; this protocol version only decodes and validates the block and never filters on it.
+ * applicable to it; reincluded names places where a later correction restores applicability; the deepest
+ * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in H2 assembly
+ * switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail
+ * open. Off or absent, the block never filters.
  */
 export interface MemoryWhere {
   mode: MemoryApplicabilityMode;
@@ -10801,14 +11106,21 @@ export interface MemoryWhere {
   places?: MemoryPlaceRef[];
   /** Places the owner said the entry does not apply to; corrections are evidence on the entry itself. */
   excluded?: MemoryPlaceRef[];
+  /**
+   * Places where a later correction restores applicability after an exclusion. The deepest excluded or reincluded
+   * node covering the current session wins; equal depth keeps the exclusion. A strictly deeper reincluded node lifts
+   * the shallower exclusion, and the limited places positive check still applies. Left out: no reinstatement and
+   * fully backward compatible.
+   */
+  reincluded?: MemoryPlaceRef[];
 }
 
 /**
  * The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry
  * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
- * conversation), worker (an agent dispatched on a task), background (background processing). The hub's assembly check
- * (a later package) maps the receiving conversation and the dispatch path to these roles; this version only decodes
- * and validates.
+ * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in H2
+ * assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited
+ * list; unknown roles fail open. Off or absent, the block never filters.
  */
 export interface MemoryWho {
   mode: MemoryApplicabilityMode;
@@ -10835,8 +11147,9 @@ export interface MemoryWhenEnd {
  * The when dimension of applicability: the entry's own validity window, independent of its category. mode is the
  * three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
  * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
- * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. The hub's assembly check (a
- * later package) drops an entry whose window has ended; this version only decodes and validates.
+ * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in H2 assembly
+ * switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose referenced
+ * to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
  */
 export interface MemoryWhen {
   mode: MemoryApplicabilityMode;
@@ -12209,6 +12522,7 @@ export const CALLS: Record<string, Call> = {
   "connector.secrets.save": { from: "program", params: "ConnectorSecretSaveParams", result: "Empty" },
   "connector.secrets.delete": { from: "program", params: "ConnectorParams", result: "Empty" },
   "connector.posts.put": { from: "program", params: "ConnectorPostsPutParams", result: "ConnectorPostsPut" },
+  "connector.items.put": { from: "program", params: "ConnectorItemsPutParams", result: "ConnectorItemsPut" },
   "connector.posts.comments": { from: "program", params: "ConnectorPostsCommentsParams", result: "Empty" },
   "connector.posts.pending": { from: "program", params: "ConnectorPostsPendingParams", result: "ConnectorPostsPending" },
   "connector.archive.chats": { from: "program", params: "ConnectorArchiveChatsParams", result: "ConnectorArchivedChats" },
@@ -12231,6 +12545,9 @@ export const CALLS: Record<string, Call> = {
   "kb.sent_markers": { from: "program", params: "KBSentMarkersParams", result: "KBSentMarkersResult" },
   "kb.put_recording": { from: "program", params: "KBPutRecordingParams", result: "KBPutRecordingResult" },
   "kb.put_doc": { from: "program", params: "KBPutDocParams", result: "KBPutDocResult" },
+  "kb.put_speaker_turns": { from: "program", params: "KBPutSpeakerTurnsParams", result: "KBPutSpeakerTurnsResult" },
+  "kb.read_recording_audio": { from: "program", params: "KBReadRecordingAudioParams", result: "KBReadRecordingAudioResult" },
+  "kb.regenerate_recap": { from: "program", params: "KBRegenerateRecapParams", result: "KBRegenerateRecapResult" },
   "event.kb.changed": { from: "hub", params: "KBChangedEvent", event: true },
   "event.kb.forgotten": { from: "hub", params: "KBForgottenEvent", event: true },
   "event.todo.changed": { from: "hub", params: "TodoChangedEvent", event: true },
@@ -12242,8 +12559,10 @@ export const CALLS: Record<string, Call> = {
   "model_channel.changed": { from: "program", params: "ModelChannelChangedEvent", event: true },
   "assistant.conversations": { from: "program", params: "AssistantConversationsParams", result: "AssistantConversationsResult" },
   "assistant.messages": { from: "program", params: "AssistantMessagesParams", result: "AssistantMessagesResult" },
+  "assistant.session_places": { from: "program", params: "AssistantSessionPlacesParams", result: "AssistantSessionPlacesResult" },
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },
   "assistant.entries.list": { from: "program", params: "AssistantEntriesParams", result: "AssistantEntriesResult" },
+  "assistant.memory_deliveries.list": { from: "program", params: "AssistantMemoryDeliveriesParams", result: "AssistantMemoryDeliveriesResult" },
   "assistant.rulebooks.list": { from: "program", params: "AssistantRulebooksListParams", result: "AssistantRulebooksListResult" },
   "assistant.entries.write": { from: "program", params: "AssistantEntriesWriteParams", result: "AssistantEntriesWriteResult" },
   "assistant.entries.withdraw": { from: "program", params: "AssistantEntriesWithdrawParams", result: "AssistantEntriesWithdrawResult" },

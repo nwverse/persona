@@ -64,7 +64,7 @@ func TestResumeOfANearlyFullAgentCompactsBeforeTheText(t *testing.T) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "full0001",
-		"text": "go on with the fix", "resume": true, "resume_why": "it knows the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "go on with the fix", "resume": true, "resume_why": "it knows the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestResumeOfANearlyFullAgentCompactsBeforeTheText(t *testing.T) {
 		t.Fatalf("session.start: %v", starts)
 	}
 	sends := sessionSendCalls(f)
-	if len(sends) != 1 || sends[0]["session_id"] != "full0001" || sends[0]["text"] != "go on with the fix" || sends[0]["compact_if_full"] != true {
+	if len(sends) != 1 || sends[0]["session_id"] != "full0001" || agentWords(sends[0]) != "go on with the fix" || sends[0]["compact_if_full"] != true {
 		t.Fatalf("session.send: %v", sends)
 	}
 	if !startedBeforeSent(f) {
@@ -140,7 +140,7 @@ func TestSendToARunningNearlyFullAgentCompactsFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sends := sessionSendCalls(f); len(sends) != 1 || sends[0]["compact_if_full"] != true || sends[0]["text"] != "next step" {
+	if sends := sessionSendCalls(f); len(sends) != 1 || sends[0]["compact_if_full"] != true || agentWords(sends[0]) != "next step" {
 		t.Fatalf("session.send: %v", sends)
 	}
 	if !strings.Contains(res, "after compacting its nearly full context with its own /compact") {
@@ -235,7 +235,7 @@ func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "codx0001",
-		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}

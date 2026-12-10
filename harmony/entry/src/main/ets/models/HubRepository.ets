@@ -1,6 +1,7 @@
 import {
   interactionHasEditableText,
   interactionHasSenderOptions,
+  interactionHasVoiceLintHardBlocks,
   interactionRawData,
   interactionResolution,
   SECRET_HANDOFF_REFUSED_CODE,
@@ -15,6 +16,7 @@ import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLaunche
 
 import { LocalStore } from '../platform/LocalStore';
 import { MutationStore, MutationRecord } from './MutationStore';
+import type { PersonalTodoRequest } from '../core/PersonalTodos';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
@@ -182,6 +184,13 @@ export class HubRepository {
     const data = await this.call(path, verb, body, op, undefined, false, undefined, false, undefined, extraHeaders);
     return { status: 200, data, headers: {} };
   }
+
+  callPersonalTodo(request: PersonalTodoRequest, admit?: () => boolean): Promise<Record<string, Object>> {
+    const timeout = request.method === 'POST' && request.path.endsWith('/handoff') ? 110000 : undefined;
+    return this.call(request.path, request.method, request.body || {}, '', admit, false, undefined,
+      true, undefined, request.headers, timeout);
+  }
+
   async requestDirect(
     path: string,
     method: string = 'POST',
@@ -524,7 +533,7 @@ export class HubRepository {
     if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
       throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
     }
-    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) {
+    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);

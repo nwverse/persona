@@ -6,22 +6,74 @@ subscription, a transcript download, or an alternate login credential.
 
 ## Deployment and transport
 
-Configure the hub's `sharing.public_origin` explicitly, for example
-`http://share.example.test:18081` or `https://share.example.test`. Both HTTP and HTTPS
-are supported. The origin must have no userinfo, path, query, fragment, or invalid
-port and must differ from the authenticated application's configured origin.
-The same host with a different port is an independent origin. Links never use
-request Host or forwarded headers. HTTPS is recommended, not mandatory.
+Conversation and Agent session share links work out of the box on a hub with an
+internet-reachable address (#26752). When no separate sharing address is set,
+the hub uses its own public address (`public_url` or `public.advertise`, or an
+online entry hub's public address when the primary hub sits behind a private
+network) and serves `/share/{token}`, `/share-assets/…`, and the anonymous
+`GET /api/public/agent-shares/{token}` route alongside the authenticated app.
+Published web pages (`artifacts.public_origin`, arbitrary owner HTML) keep
+their separate origin requirement and are not affected by this default.
 
-The independent viewer is the web build's `public-share/index.html` plus its
-`share-assets/` graph, deployed beneath the normal web distribution. The hub
-serves only `/share/{token}`, `/share-assets/…`, and the exact public GET API on
-the configured sharing host. Every other path is a real 404, including the
-application shell, admin, health, pairing, WebSocket, manifests and workers.
-A missing independent build fails closed and is not replaced with the app shell;
-creation is unavailable until the hub hands a configured origin to the manager.
-The public origin must actually be routed to the hub by the deployment's listeners
-or reverse proxy; configuring a URL alone does not open a listener.
+A separate sharing address (`sharing.public_origin` in `hub.json`, or set from
+the app below) is optional hardening. When a separate host or port is
+configured, the hub serves only `/share/{token}`, `/share-assets/…`, favicons,
+review share routes, and the exact public GET API on that host; every other
+path returns 404, including the application shell, admin, health, pairing,
+WebSocket, manifests and workers. In both same-origin and separate-origin
+modes, the independent viewer (`public-share/index.html` plus its isolated
+`share-assets/` bundle) runs with zero main-app scripts, strict CSP,
+`noindex`/`noarchive`/`nofollow`, `no-referrer`, `no-store`, `X-Frame-Options:
+DENY`, and no app credentials or cookies needed or forwarded; invalid share
+paths return 404 with those same headers and never fall through to the app
+shell. The web service worker passes `/share`, `/share/`, `/share-assets/`,
+and `/api/` directly to the network without intercepting them.
+
+Both HTTP and HTTPS are supported; HTTPS is preferred when choosing a default
+and recommended overall. Any configured origin must have no userinfo, path,
+query, fragment, or invalid port, and links never use unvalidated request Host
+or forwarded headers. A missing independent build fails closed and is not
+replaced with the app shell; creation is unavailable until the hub hands an
+origin to the manager. When a hub is reached through a paired entry hub, the
+primary hub advertises its active sharing origin and isolation mode in its
+mesh record so the entry hub serves the public viewer and forwards the
+credential-stripped public share API back to the primary hub.
+
+### Sharing site set in the app (#26515, #26752)
+
+When `hub.json` has no `sharing.public_origin`, the hub defaults to its own
+internet-reachable address (`source: "default"`) and needs no setup step. If
+the hub is configured only with private-network addresses (so outsiders could
+not open a link), `GET /api/v1/sharing/site` reports `origin: ""`,
+`ready: false`, `private_network: true`, and the Share dialog and Settings ›
+Hub › Sharing links explain plainly that sharing needs an internet address and
+offer a one-click button to use the public browser address when the owner
+opened Persona through a reverse proxy.
+
+The owner of a single-owner hub can also set an optional separate sharing
+address (or clear it to return to the hub's default address) in one step from
+Settings › Hub › Sharing links (`GET`/`PUT /api/v1/sharing/site`,
+`server/internal/hub/sharing_site.go`). The hub accepts what a person types (a
+missing `https://`, one trailing slash), holds it to `canonicalShareOrigin`,
+and refuses private/local addresses (`site_private_address`), origins that
+conflict with published pages, previews, or the sandbox origin
+(`site_conflict`), and any origin in private network mode
+(`site_private_network`). The value is stored in Postgres (settings
+`sharing_site`, with `same_origin`, who set it, and when), takes effect at
+once (the dispatcher reads it per request, managers receive it immediately,
+and entry hubs receive it via mesh records) and is read again at start, where
+one that no longer passes the checks is ignored and logged. `hub.json` wins
+when it sets an origin (`source: "config"`, read-only in the app). Who may set
+it: a full device credential on a primary hub with at most one owner subject
+that is, or by this request becomes (first-share enrollment below), the sole
+owner's. Otherwise `403` with `site_needs_admin`, `site_member_hub`,
+`site_config` or `site_private_network`.
+
+`GET` answers `{origin,default_origin?,source,ready,http,private_network?,can_edit,reason?}`:
+`source` is `"config"`, `"settings"`, `"default"`, or `""`; `ready` is true
+when an origin is in force and the public viewer is installed; `http` is true
+when links travel without encryption; `private_network` is true when no
+internet-reachable address is available; `reason` says why `can_edit` is false.
 
 ### Independent HTTP ingress
 
@@ -162,6 +214,38 @@ the newly issued `kind: web`, `role: full` credential to that same sole
   `approving_credential_id`, and a sanitized reason naming the approving device.
   Hub Admin surfaces automatic enrollment provenance on both **Devices** and
   **Sharing** (`auto_enrolled`, `approved_by_device_name`, and the audit feed).
+
+### Single-owner first-share enrollment (#26515)
+
+The owner of a single-owner hub shares from their own devices on first use, with no
+Hub Admin visit. When a sharing management request (or `PUT /api/v1/sharing/site`)
+on a primary hub comes from a live ordinary `full` credential that is not bound,
+the hub calls `AutoEnrollFirstShareDevice` (`server/internal/db/owner_subjects.go`)
+and admits the request again:
+
+- **Zero owner subjects** (a fresh install): it creates the first owner subject with
+  a default name in the request's language (`sharing.default_owner_name`, "Owner"
+  in English; renamed in Hub Admin › Sharing) and binds the credential to it.
+- **Exactly one owner subject**: it binds the credential to that owner.
+- **Two or more owner subjects**: nothing; the request is refused with
+  `owner_enrollment_required` as before, and an administrator approves each new
+  device in Hub Admin › Devices. Member hubs never enroll locally.
+
+Revoked, answer-only, Link, peer, extension, pairing, master and manager credentials,
+and credentials already bound (also retired bindings or bindings under another
+authority) are left alone. The transaction locks `owner_subjects` first (`SHARE ROW
+EXCLUSIVE` when it creates the first subject, so concurrent first shares create one
+owner; `SHARE` otherwise, so a concurrent `CreateOwnerSubject` cannot turn the hub
+multi-owner mid-enrollment), then the `device_tokens` row, then inserts the binding.
+Both writes are append-only `owner_enrollment_audit` rows by `system:auto`
+(`subject_created`, `auto_enrolled` with an empty approving credential and a reason
+naming the device), shown as automatic enrollment in Hub Admin. To require approval
+for every new device, an administrator adds a second owner subject; owner subjects are
+never deleted, so the hub stays multi-owner from then on.
+
+Owner artifact endpoints (Published pages) enroll the same way on a single-owner hub through
+`AutoEnrollArtifactOwnerDevice`, which shares this transaction, its locks and its audit, binds only live
+interactive owner devices and never creates an owner (`docs/server/web-publishing.md`, "Owner devices (#27892)").
 
 Owner subjects can be created and renamed (with `expected_revision` and an audit
 reason), but **retirement and merging of owner subjects are intentionally not
@@ -593,6 +677,8 @@ routes also require that the named manager currently owns the machine.
 | `POST /api/v1/sessions/{mid}/{sid}/share-preview` | Exact proposed policy below → `{preview_id,expires_at,policy_version:1,selected_count,omitted_count,messages,next_cursor,requires_insecure_transport_ack,transport_warning}` |
 | `GET /api/v1/sessions/{mid}/{sid}/share-preview/{preview_id}?cursor=&limit=100` | Same bound preview |
 | `POST /api/v1/agent-shares` | Creation below → 201 `{share:ShareMetadata,public_url}` |
+| `GET /api/v1/sharing/site` | The hub's own route, no manager header → `{origin,source,ready,http,can_edit,reason?}` ("Sharing site set in the app") |
+| `PUT /api/v1/sharing/site` | `{origin}` (empty clears) → the same view; `400 site_invalid`, `site_same_as_app`, `site_conflict`; `403 site_needs_admin`, `site_member_hub`, `site_config`, `site_private_network` |
 | `GET /api/v1/agent-shares?machine=&session_id=` | `{shares:ShareMetadata[]}` for the same owner subject across devices, with `public_url` on recoverable active shares |
 | `GET /api/v1/agent-shares/{share_id}` | `{share,can_widen,reason}`, with `share.public_url` when recoverable |
 | `GET /api/v1/agent-shares/{share_id}/messages?cursor=&limit=100` | `{revision,content_version,messages,next_cursor}` from sealed content, without reaching the node |
@@ -642,6 +728,11 @@ Creation uses that exact policy:
 ```json
 {"client_request_id":"<UUID>","machine":"<opaque>","session_id":"<opaque>","snapshot_id":"<opaque>","snapshot_version":"<opaque>","selection":{"mode":"all"},"include_future":false,"show_tools":false,"expires_in_days":3,"acknowledgement":{"sensitive_content":true,"policy_version":1,"preview_id":"<opaque>","insecure_transport":true}}
 ```
+
+An optional `"title"` (sanitized to one line of at most 200 characters) is the page's
+heading: clients send the chat's name as they show it (the name Persona gave an Agent,
+the user's rename), since the session the hub's node lists may carry the runtime's own
+title (#27787). Without it the hub uses that listed title.
 
 Future and tools default off; lifetime defaults to 3 days. Only 1, 3, 7 and 30 days
 are accepted. Every later expiry is capped at creation plus 30 days. The capability
@@ -725,8 +816,19 @@ GET /api/public/agent-shares/{token}?limit=100&cursor=<opaque>
 
 ```text
 {revision,content_version,expires_at,publication_status,
- poll_after_seconds:15|30,messages:PublicMessage[],next_cursor:string|null}
+ poll_after_seconds:15|30,target_kind:"assistant"|"agent",
+ title?,agent?,agent_label?,model?,created_at?,total_messages?,open_at?,
+ messages:PublicMessage[],next_cursor:string|null}
 ```
+
+`target_kind` is authoritative for the viewer's speaker labels. It is always present
+from current hubs; a sealed Agent share whose body predates the field (or whose
+creation had no live session metadata) normalizes the empty value to `"agent"`, so a
+metadata-less legacy Agent share is never rendered as the Persona assistant. Older
+hubs that omit `target_kind` are treated by the web viewer as `agent` (fail safe to
+the generic Agent word); absence of `agent` alone is not treated as evidence of an
+assistant share. `agent_label` is the frozen header name (for an assistant share it
+is the Persona brand when the snapshot has no custom name).
 
 Public reads consume prepared Postgres content only. The token selects one original
 manager routing identity, with no fan-out/default fallback. The manager hashes the
@@ -740,6 +842,13 @@ Unknown/unavailable authority, invalid token, revoked or expired shares return t
 same generic 404 before cursor details. Stale revision/content cursors return 409
 `share_changed`. Cursor handles expire in five minutes, are reused for equivalent
 positions, and have bounded retention.
+
+The owner's messages (`role:"user"`) are shown as plain text, line breaks kept and
+never read as Markdown, as the apps' chat bubbles show them: a command's `'*/.*'` or a
+`1) … 2) …` list stays as typed (#27787). Replies are rendered from Markdown.
+The catalog's `recent_messages` (the Share dialog's "Latest messages") carry each
+message's first lines as written, cut at a line break near 240 characters, so a reply's
+table or list still renders as one there.
 
 The viewer uses escaped plain text and a separate emitted dependency graph without
 authenticated bootstrap, PWA, telemetry or credential storage. Requests use

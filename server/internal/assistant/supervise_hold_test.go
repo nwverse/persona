@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -16,19 +17,20 @@ import (
 )
 
 func TestSupervisionHoldAcrossRestart(t *testing.T) {
-	const refusal = "this is not an unpromoted supervision turn; normal user messages cannot be hidden"
 	for _, tc := range []struct {
 		name       string
 		held       bool
 		wantSilent bool
+		wantNoop   bool
+		wantErr    error
 	}{
 		{name: "active", held: true, wantSilent: true},
-		{name: "promoted", held: true},
-		{name: "user finish", held: true},
-		{name: "released"},
-		{name: "normal send"},
-		{name: "owner send params"},
-		{name: "turn ended"},
+		{name: "promoted", held: true, wantErr: errSupervisionFinishPromoted},
+		{name: "user finish", held: true, wantErr: errSupervisionFinishPromoted},
+		{name: "released", wantNoop: true},
+		{name: "normal send", wantNoop: true},
+		{name: "owner send params", wantNoop: true},
+		{name: "turn ended", wantNoop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -85,8 +87,12 @@ func TestSupervisionHoldAcrossRestart(t *testing.T) {
 				if err != nil || !strings.Contains(result, `"visibility":"silent"`) {
 					t.Fatalf("silent finish after restart = %q, %v", result, err)
 				}
-			} else if err == nil || err.Error() != refusal {
-				t.Fatalf("silent finish after restart = %q, %v, want %q", result, err, refusal)
+			} else if tc.wantNoop {
+				if err != nil || !strings.Contains(result, `"noop":true`) || strings.Contains(result, `"visibility"`) {
+					t.Fatalf("ordinary finish after restart = %q, %v, want no-op", result, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("silent finish after restart = %q, %v, want %v", result, err, tc.wantErr)
 			}
 		})
 	}
@@ -146,9 +152,7 @@ func TestQueuedOwnerInputPreservesSupervisionFinish(t *testing.T) {
 			}
 
 			// A newer owner turn can start and run before a stopped row reaches the manager.
-			f.mu.Lock()
-			f.items = append(f.items, proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, Text: "Next request."})
-			f.mu.Unlock()
+			f.setItems(append(f.items, proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, Text: "Next request."})...)
 			if receipt, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err == nil {
 				t.Fatalf("normal user messages cannot be hidden: %s", receipt)
 			}
@@ -257,10 +261,12 @@ func TestQueuedOwnerInputSupervisionPromotion(t *testing.T) {
 	}
 }
 
+// In a synctest bubble: completionRuns.Wait also waits out the Agents business's settle window (15 s) of a turn end.
 func TestQueuedOwnerInputSupervisionPushFollowsTheEndingTurn(t *testing.T) {
 	for _, boundary := range []string{"separate turns", "continuous turns", "interrupted"} {
-		t.Run(boundary, func(t *testing.T) {
+		runBubble(t, boundary, func(t *testing.T) {
 			ft := newFleetTestOn(t, &memStore{})
+			endFleetQueue(t, ft.s)
 			fastDone(ft)
 			ctx := t.Context()
 			work := proto.Session{MachineID: "mac", SessionID: "conv1", Assistant: true, Agent: "codex", Status: proto.StatusWorking, UpdatedAt: time.Now()}
@@ -288,8 +294,8 @@ func TestQueuedOwnerInputSupervisionPushFollowsTheEndingTurn(t *testing.T) {
 				stopped := work
 				stopped.Status = proto.StatusInterrupted
 				ft.sessions(work.MachineID, stopped)
-				if _, err := ft.s.toolSupervisionFinish(ctx, work.SessionID, silentSupervisionFinish); err == nil {
-					t.Fatal("interrupted supervision kept its silent-finish eligibility")
+				if receipt, err := ft.s.toolSupervisionFinish(ctx, work.SessionID, silentSupervisionFinish); err != nil || !strings.Contains(receipt, `"noop":true`) || strings.Contains(receipt, `"visibility":"silent"`) {
+					t.Fatalf("interrupted finish = %q, %v; want non-folding no-op", receipt, err)
 				}
 				ft.sessions(work.MachineID, work)
 			}
@@ -321,8 +327,15 @@ func TestSupervisionHoldExpiry(t *testing.T) {
 	if s.supervising("expired") || !s.supervising("conv1") {
 		t.Fatal("startup did not distinguish expired and active holds")
 	}
-	if _, err := s.toolSupervisionFinish(ctx, "expired", silentSupervisionFinish); err == nil {
-		t.Fatal("an expired hold could hide an ordinary turn")
+	if receipt, err := s.toolSupervisionFinish(ctx, "expired", silentSupervisionFinish); err != nil || !strings.Contains(receipt, `"noop":true`) {
+		t.Fatalf("cleared expired hold finish = %q, %v; ordinary no-op expected", receipt, err)
+	}
+	// A persisted but not yet swept expired hold has its own actionable reason.
+	s.supervise.mu.Lock()
+	s.supervise.holds["expired-live"] = supervisionHold{At: now.Add(-superviseHoldMax - time.Minute)}
+	s.supervise.mu.Unlock()
+	if _, err := s.toolSupervisionFinish(ctx, "expired-live", silentSupervisionFinish); !errors.Is(err, errSupervisionFinishExpired) {
+		t.Fatalf("expired hold finish error = %v, want %v", err, errSupervisionFinishExpired)
 	}
 	assertStored := func(want int) {
 		t.Helper()
@@ -408,30 +421,33 @@ func TestSupervisionHoldSurvivesRoutineTools(t *testing.T) {
 }
 
 func TestSupervisionHoldClearsBeforeFinishedPush(t *testing.T) {
-	ft := newFleetTestOn(t, &memStore{})
-	fastDone(ft)
-	ctx := t.Context()
-	work := proto.Session{MachineID: "mac", SessionID: "conv1", Assistant: true, Agent: "codex", Status: proto.StatusWorking, UpdatedAt: time.Now()}
-	done := work
-	done.Status, done.LastText = proto.StatusDone, "Routine check complete."
-	if err := ft.s.holdPushes(ctx, work.SessionID); err != nil {
-		t.Fatal(err)
-	}
-	ft.sessions("mac", work)
-	ft.sessions("mac", done)
-	if ft.s.supervising(work.SessionID) {
-		t.Fatal("the completed supervision hold is still active")
-	}
-	ft.s.fleet.completionRuns.Wait()
-	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
-		t.Fatalf("quiet supervision completion was pushed: %v", got)
-	}
-	ft.sessions("mac", work)
-	done.LastText = "The requested result."
-	ft.sessions("mac", done)
-	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second); len(got) != 1 || got[0].Body != done.LastText {
-		t.Fatalf("ordinary completion push = %v", got)
-	}
+	synctest.Test(t, func(t *testing.T) { // as in TestQueuedOwnerInputSupervisionPushFollowsTheEndingTurn
+		ft := newFleetTestOn(t, &memStore{})
+		endFleetQueue(t, ft.s)
+		fastDone(ft)
+		ctx := t.Context()
+		work := proto.Session{MachineID: "mac", SessionID: "conv1", Assistant: true, Agent: "codex", Status: proto.StatusWorking, UpdatedAt: time.Now()}
+		done := work
+		done.Status, done.LastText = proto.StatusDone, "Routine check complete."
+		if err := ft.s.holdPushes(ctx, work.SessionID); err != nil {
+			t.Fatal(err)
+		}
+		ft.sessions("mac", work)
+		ft.sessions("mac", done)
+		if ft.s.supervising(work.SessionID) {
+			t.Fatal("the completed supervision hold is still active")
+		}
+		ft.s.fleet.completionRuns.Wait()
+		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
+			t.Fatalf("quiet supervision completion was pushed: %v", got)
+		}
+		ft.sessions("mac", work)
+		done.LastText = "The requested result."
+		ft.sessions("mac", done)
+		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second); len(got) != 1 || got[0].Body != done.LastText {
+			t.Fatalf("ordinary completion push = %v", got)
+		}
+	})
 }
 
 func TestSupervisionHoldClearFailurePreventsOwnerSendUntilRetry(t *testing.T) {

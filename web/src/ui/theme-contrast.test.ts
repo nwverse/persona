@@ -16,6 +16,7 @@ import { TONES } from "./tone";
 const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 // The minutes' summary card's own tokens load with the Knowledge page (#6563).
 const minutesCss = readFileSync(new URL("../modules/recording/minutes-overview.css", import.meta.url), "utf8");
+const markdownLinksCss = readFileSync(new URL("./markdown-links.css", import.meta.url), "utf8");
 const BACKGROUNDS = ["page", "canvas", "surface", "inset", "hover", "hover-2", "field"];
 const TEXT = ["ink", "ink-2", "ink-3", "accent-ink", "attention", "status-needs-ink", "green", "orange", "red", "ai", "source-desktop"];
 
@@ -249,6 +250,16 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
   const t: Record<string, string> = { "neutral-bubble": neutralBubble, ...all[scheme], ...overrides };
   // A light tooltip stays the dark default one, so it is checked only against its own text.
   const backgrounds = [...BACKGROUNDS, "stripe-bg", "accent-tint", "red-tint", "neutral-bubble", ...(scheme === "dark" ? ["tooltip-bg"] : [])];
+
+  it("keeps linked code readable on the tone's fills at rest and on hover or focus", () => {
+    // Code ink and the two fills all use neutral tokens, independent of the selected accent.
+    expect(markdownLinksCss).toContain("color: var(--ink);");
+    expect(t.hover).not.toBe(t["hover-2"]);
+    for (const fill of ["hover", "hover-2"]) {
+      expect(markdownLinksCss).toContain(`background-color: var(--${fill});`);
+      expect(contrast(t.ink, t[fill]), `code on --${fill}`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+    }
+  });
 
   it("defines the neutral palette and keeps every text role at 4.5:1 on each neutral fill", () => {
     if (tone !== "default") {

@@ -57,6 +57,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     var candidateMode = "extension"
     var candidateRows: [CandidateRow] = []
     private(set) var candidateProviders: [ModelProvider] = []
+    private(set) var providerOptionLabels: [String: String] = [:]
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var loadedPurposeID: String?
     @ObservationIgnored private(set) var requestAPI: APIClient?
@@ -126,6 +127,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         providers = detail.providers
         candidateProviders = Self.directProviders(in: detail)
         draft = detail.purpose.override
+        providerOptionLabels = ModelProviderLabels.optionLabels(candidates)
         draft.orchestrator = draft.orchestrator?.normalized()
         let selection = detail.purpose.extensionCandidates?.selection
         candidateMode = selection?.mode ?? "extension"
@@ -193,9 +195,16 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         return SessionModes.assistantModes.first { $0.id == mode }?.detail
     }
 
-    /// A use of Agents the hub lets the user set apart (Lark /agent, the Inbox's AI twin): fields of its own, following
-    /// Agents while they are empty. An older hub sends no fields for it, and it stays a read-only use of Agents.
-    static func followsAgents(_ p: ModelPurpose) -> Bool { p.parent == "agent.new" && p.hasWritableFields }
+    /// A use of Agents the hub lets the user set apart: fields of its own, following Agents while empty. That is the
+    /// Inbox's AI twin, and Lark /agent on a hub from before #25947, whose catalog still lists it under agent.new; a
+    /// current hub lists Lark /agent under Conversation defaults (`followsConversationDefaults`).
+    static func followsAgents(_ p: ModelPurpose) -> Bool {
+        p.parent == "agent.new" && p.hasWritableFields
+    }
+
+    static func followsConversationDefaults(_ p: ModelPurpose) -> Bool {
+        p.id == "lark.agent" && p.parent == "assistant" && p.hasWritableFields
+    }
 
     var isAgentsOverride: Bool { purpose.map(Self.followsAgents) ?? false }
 
@@ -213,16 +222,18 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     var isMainChatOverride: Bool { purpose.map(Self.followsMainChat) ?? false }
 
     /// A use set apart from its category (Agents or Main Chat), which it follows while its own fields are empty.
-    static func followsCategory(_ p: ModelPurpose) -> Bool { followsAgents(p) || followsMainChat(p) }
+    static func followsCategory(_ p: ModelPurpose) -> Bool { followsAgents(p) || followsMainChat(p) || followsConversationDefaults(p) }
 
-    /// 「Follow Agents」 or 「Follow Main Chat」: what the shown use follows while its fields are empty; nil for a category.
+    /// What the shown use follows while its fields are empty; nil for a category.
     var followLabel: String? {
         if isMainChatOverride { return String(localized: "Follow Main Chat") }
+        if let purpose, Self.followsConversationDefaults(purpose) { return String(localized: "Follow Conversation defaults") }
         return isAgentsOverride ? String(localized: "Follow Agents") : nil
     }
 
     func inheritanceStatus(_ p: ModelPurpose) -> String {
         guard p.override.isEmpty else { return String(localized: "Separately configured") }
+        if Self.followsConversationDefaults(p) { return String(localized: "Follow Conversation defaults") }
         return Self.followsMainChat(p) ? String(localized: "Follow Main Chat") : String(localized: "Follow Agents")
     }
 
@@ -301,7 +312,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         return p.effective.provider == nil ? String(localized: "Not set up") : String(localized: "Default [Prompt Composer 844b8c]")
     }
 
-    var effectiveOverviewItems: [EffectiveOverviewEntry] {
+    func effectiveOverviewItems(roleCatalog: ModelRoles? = nil) -> [EffectiveOverviewEntry] {
         let assistant = purposes.first { $0.id == "assistant" }
         let mainChat = purposes.first { $0.id == "assistant.main" } ?? assistant
         let scheduled = purposes.first { $0.id == "schedule" } ?? assistant
@@ -318,12 +329,12 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             )
         }
 
-        return [
-            make(.mainChat, mainChat),
-            make(.scheduled, scheduled),
-            make(.newAgent, newAgent),
-            make(.background, background),
-        ]
+        var entries = [make(.mainChat, mainChat), make(.scheduled, scheduled)]
+        if roleCatalog?.supportsRoleDispatch != true {
+            entries.append(make(.newAgent, newAgent))
+        }
+        entries.append(make(.background, background))
+        return entries
     }
 
     var activeModelForDraft: String? {

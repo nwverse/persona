@@ -71,7 +71,9 @@ def features():
                 ([] if os.environ.get("MOCK_LOOK_UPLOADS") == "off" else
                  ["look_uploads"] if os.environ.get("MOCK_LOOK_UPLOADS") == "basic" else
                  ["look_uploads", "look_uploads_states"])) + (
-                [] if os.environ.get("MOCK_TODO_IMAGES") == "off" else ["todo_images"])
+                [] if os.environ.get("MOCK_TODO_IMAGES") == "off" else ["todo_images"]) + (
+                # The default manager keeps the pages pinned to a phone's tab bar (#24479); not the hubs from before.
+                [] if os.environ.get("MOCK_NAVIGATION") in ("off", "no-overview") else ["navigation_tabs"])
     return code_intel_mock.features(text_lookup_mock.features(base))
 
 
@@ -501,6 +503,7 @@ if RESUME_TERMINAL:  # the Mac mini (#5521)
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # python3 -I leaves the script's folder out
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import machine_alerts  # noqa: E402
+import ws_auth  # noqa: E402  the web's WebSocket sign-in subprotocol (#27877)
 import text_lookup_mock  # noqa: E402  the dictionary a tapped word asks (#10977)
 import code_intel_mock  # noqa: E402  the file viewer's semantic navigation (code_intelligence)
 import add_computer_mock  # noqa: E402
@@ -2496,6 +2499,14 @@ PERSONA_QUEUE_MESSAGES = ["顺便把下周三的会也挪到下午", "请看图�
 if os.environ.get("MOCK_PERSONA_QUEUE") == "1":
     ASSISTANT[0].update({"state": "working", "status": "working", "queued_relayed": 1,
                          "queued": list(PERSONA_QUEUE_MESSAGES)})
+
+# MOCK_QUEUE=agy (#27885): the queued widget session is an Antigravity CLI pane, whose node offers Send Now but no new
+# order (`queue_send_now: true`, `queue_edit: false`, node sessions.go).
+if os.environ.get("MOCK_QUEUE") == "agy":
+    next(s for s in SESSIONS if s["session_id"] == WIDGET).update(
+        agent="agy", agent_label="Antigravity CLI", launcher="agy",
+        capabilities={"read": True, "send": True, "interrupt": True, "approve": True, "terminal": True, "modes": False,
+                      "queue_edit": False, "queue_send_now": True})
 
 # MOCK_UNDELIVERED=1 (#10194, docs/assistant/assistant.md "Messages that could not go in"): the first Persona chat could
 # not start, and its manager keeps two of the owner's messages: one it sends again by itself, one that gave up (Retry /
@@ -10547,9 +10558,13 @@ if os.environ.get("MOCK_TASK_ASK_LONG") == "1":
         {"label": "两个都用", "description": "新用例用 Swift Testing，旧用例原样保留；同一个目标里两套写法并存，评审时要多看一眼用的是哪一套"},
         {"label": "先不写", "description": "等这一版发布以后再补；这段时间网络层的改动只靠手工验证，回归风险由你来判断"}]}]
 
-# MOCK_PLAN_THEN=<mode>: the photo Agent's ExitPlanMode card records the mode that follows approval (#3784).
+# MOCK_PLAN_THEN=<mode>: the photo Agent's ExitPlanMode card records the mode that follows approval (#3784). It is
+# another card than the plain mock's, so it has an id of its own (ix_photos_plan_then): an App that met the plain one on
+# another mock keeps that card, with its legacy approval, under its id, and a test class that runs these mocks side by
+# side (#26664) saw it.
 if os.environ.get("MOCK_PLAN_THEN"):
     INTERACTIONS[1]["plan_then"] = os.environ["MOCK_PLAN_THEN"]
+    INTERACTIONS[1]["id"] = "ix_photos_plan_then"
 # MOCK_EDITABLE=1: a Claude Code Lark approval whose outgoing text may be edited before Allow, plus a deny note.
 if os.environ.get("MOCK_EDITABLE") == "1":
     INTERACTIONS.append({
@@ -10574,6 +10589,9 @@ if os.environ.get("MOCK_ASK_LONG") == "1":
 # MOCK_ASK_LONG=actions: one long multi-select question, so Submit is enabled by a deliberate pick without advancing
 # to another, shorter question (#4839). =swipe is a short single-select card for the auto-send gesture path; =review
 # has six single-select questions whose review is taller than a small phone's pending-card area. Reset restores them.
+# =swipe and =review are other asks than =1 / =actions, so each has an id of its own (ix_ask_long_swipe,
+# ix_ask_long_review): an App that met one of them on another mock keeps that card under its id, as it would for a
+# real hub's, and a test class that runs these mocks side by side (#26664) saw the earlier mock's questions.
 ASK_LONG_INTERACTIONS = []
 if os.environ.get("MOCK_ASK_LONG") in ("actions", "swipe", "review"):
     mode = os.environ["MOCK_ASK_LONG"]
@@ -10591,7 +10609,8 @@ if os.environ.get("MOCK_ASK_LONG") in ("actions", "swipe", "review"):
             {"label": "选项 %d" % n, "description": "第 %d 件事的说明：要多长时间、会碰到谁、做完之后接着做什么" % n}
             for n in range(1, 9)]}]
     ASK_LONG_INTERACTIONS.append({
-        "id": "ix_ask_long", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+        "id": {"swipe": "ix_ask_long_swipe", "review": "ix_ask_long_review"}.get(mode, "ix_ask_long"),
+        "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
         "kind": "question", "created_at": ago(minutes=1), "expires_at": later(minutes=29), "tool_name": "ask_user",
         "questions": questions})
     INTERACTIONS.extend(copy.deepcopy(ASK_LONG_INTERACTIONS))
@@ -10644,12 +10663,12 @@ if os.environ.get("MOCK_CARD_SOURCE") == "1":
 QUESTION_CANCEL_INTERACTIONS = []
 if os.environ.get("MOCK_QUESTION_CANCEL") == "1":
     for ix in INTERACTIONS + ASK_LONG_INTERACTIONS:
-        if ix["id"] in ("ix_tests", "ix_ask_long"):
+        if ix["id"] == "ix_tests" or ix["id"].startswith("ix_ask_long"):
             ix["can_cancel"] = True
     ask_long_ids = {saved["id"] for saved in ASK_LONG_INTERACTIONS}
     QUESTION_CANCEL_INTERACTIONS = [
         copy.deepcopy(ix) for ix in INTERACTIONS
-        if ix["id"] in ("ix_tests", "ix_ask_long") and ix["id"] not in ask_long_ids
+        if (ix["id"] == "ix_tests" or ix["id"].startswith("ix_ask_long")) and ix["id"] not in ask_long_ids
     ]
 # Urgent calls (docs/assistant/urgent-call.md): the settings Settings › Urgent Calls reads, and with MOCK_URGENT_CALL=1
 # urgent calls on and the call `call_mock` about a pending card in Persona's main conversation, for the call page's
@@ -11488,7 +11507,7 @@ MOCK_INTERACTIONS = INTERACTIONS + [
      "tool_input": {"command": "python3 -m unittest discover", "description": "验证格式转换与元数据保留"}},
 ]
 if os.environ.get("MOCK_PLAN_THEN"):
-    MOCK_INTERACTIONS = [ix for ix in MOCK_INTERACTIONS if ix["id"] == "ix_photos"]
+    MOCK_INTERACTIONS = [ix for ix in MOCK_INTERACTIONS if ix["id"] == "ix_photos_plan_then"]
 if os.environ.get("MOCK_ASK_LONG") == "agent":  # only the two long cards on the tests session (see above)
     MOCK_INTERACTIONS = [x for x in MOCK_INTERACTIONS if x["session_id"] != TESTS or x["id"].startswith("ix_perm_long_agent")]
 # MOCK_SCRIPT_ASK=1: a card on no session (#4059), as `personad ask` run outside herdr sends it (session_id empty).
@@ -22735,12 +22754,12 @@ if os.environ.get("MOCK_OFFICE"):
         _ext = os.path.splitext(_name)[1]
         MOCK_TREE[MOCK_REPO + "/docs/" + _name] = _body if isinstance(_body, str) else _body.decode() if _ext == ".rtf" else (
             MOCK_MIMES.get(_ext, "audio/wav" if _ext == ".wav" else "application/octet-stream"), base64.b64encode(_body).decode())
-# MOCK_TURN_IMAGES=one|many: the pictures the agent looked at in a turn, under its answer (docs/protocol/protocol.md "Images viewed this turn"),
+# MOCK_TURN_IMAGES=one|many|original: the pictures the agent looked at in a turn, under its answer (docs/protocol/protocol.md "Images viewed this turn"),
 # with the Office files it made as cards. `many`: the blog conversation's last turn reads design pictures, a phone
 # screenshot and a picture too big to keep (only its path), looks at the browser and the screen; the weather one is
 # still at it (two so far); the assistant looked at a Mac's screen. `one`: the blog turn looked at one page. All
 # pictures are drawn here (made-up pages, no binary in the repo).
-def mock_shot(w, h, bg, bar, blocks, bar_h=0.12):
+def mock_shot(w, h, bg, bar, blocks, bar_h=0.12, texture=False):
     """A made-up screenshot: a background, a top bar, and blocks given as (x0, y0, x1, y1, rgb) fractions of the page."""
     import zlib
     rows = [bytearray(bytes(bg) * w) for _ in range(h)]
@@ -22751,6 +22770,13 @@ def mock_shot(w, h, bg, bar, blocks, bar_h=0.12):
             rows[y][a * 3:b * 3] = bytes(c) * (b - a)
     rect(0, 0, 1, bar_h, bar)
     for blk in blocks: rect(*blk)
+    if texture:
+        # A synthetic raster swatch that keeps the larger PNG above a megabyte.
+        from random import Random
+        random = Random(0)
+        left, right = w * 3 // 12 * 3, w * 9 // 12 * 3
+        for y in range(h // 3, h * 2 // 3):
+            rows[y][left:right] = random.randbytes(right - left)
     raw = b"".join(b"\x00" + bytes(r) for r in rows)
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
     return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
@@ -22798,6 +22824,8 @@ def looked(name, inp, result, ts_min, *pictures):
 # only reads: how many lazy images were asked for (#559: a tile's retry asks the hub again), and whether sent photos
 # come lazy (MOCK_IMAGES_FAIL=1 with MOCK_CHAT_IMAGES).
 IMAGES_FAIL = {"on": os.environ.get("MOCK_IMAGES_FAIL") == "1", "asked": 0}
+VIEWER_ORIGINAL = "/work/sample-grid.png"
+VIEWER_ORIGINAL_READY = threading.Event()
 
 
 def lazy_images(items):
@@ -22820,7 +22848,14 @@ if os.environ.get("MOCK_TURN_IMAGES"):
         FILES[_blog + "/docs/" + _name] = mock_office.SAMPLES[_name]()
     FILES[_blog + "/docs/首页对比.md"] = "# 首页对比\n\n编造的笔记。\n".encode()
     _ask = [it("user", "text", 9, text="首页按设计稿对一下，手机和桌面都看看，差别整理成文档和表格")]
-    if os.environ["MOCK_TURN_IMAGES"] == "one":
+    if os.environ["MOCK_TURN_IMAGES"] == "original":
+        preview = mock_shot(120, 80, (246, 247, 250), (30, 41, 59), [(0.25, 0.33, 0.75, 0.67, (125, 125, 125))])
+        original = mock_shot(1920, 1280, (246, 247, 250), (30, 41, 59), [], texture=True)
+        FILES[VIEWER_ORIGINAL] = base64.b64decode(original)
+        _ask += looked("Read", {"file_path": VIEWER_ORIGINAL}, "", 8, (preview, 120, 80))
+        _ask += looked("Read", {"file_path": "/work/removed-grid.png"}, "", 7, (preview, 120, 80))
+        _ask += [it("assistant", "text", 6, text="The sample grid is ready.")]
+    elif os.environ["MOCK_TURN_IMAGES"] == "one":
         _ask += looked("mcp__persona__browser_look", {"machine": "studio"}, "已读取页面：首页", 8, (SHOT_DESKTOP, 512, 320))
         _ask += [it("assistant", "text", 6, text="桌面版首页和设计稿基本一致，只有横幅的圆角大了 4pt，已经改好。\n\n"
                                                     "对比记录在 `" + _blog + "/docs/季度报告.docx`。")]
@@ -27380,6 +27415,15 @@ class H(BaseHTTPRequestHandler):
         it opens everything until traded once on POST /api/v1/auth/tokens, then for MOCK_PAIR_GRACE seconds (default 10,
         the hub's 2 minutes made short); the device tokens it was traded for keep working (#2766)."""
         u = urlparse(self.path)
+        # The web's WebSocket carries its credential only in the persona-auth
+        # subprotocol since #27877 (browsers cannot set Authorization on an
+        # upgrade); the gate must accept it before the /api/v1/ws handler or a
+        # pair-token smoke hub 401s the upgrade first (#28192). Same precedence
+        # as the WS handler below: Authorization, then subprotocol, then query.
+        def presented_token():
+            return (self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+                    or ws_auth.token(self.headers)
+                    or (parse_qs(u.query).get("token") or [""])[0])
         if NET["reject_until"] > time.time() and u.path.startswith("/api/"):
             self.send_json({"error": "invalid token"}, 401)
             return True
@@ -27402,7 +27446,7 @@ class H(BaseHTTPRequestHandler):
                     self.end_headers()
                 return True
         if MOCK_PAIR_TOKEN and u.path.startswith("/api/") and u.path != "/api/v1/health":
-            got = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or (parse_qs(u.query).get("token") or [""])[0]
+            got = presented_token()
             ok = got in PAIR_DEVICE_TOKENS or (got == MOCK_PAIR_TOKEN and (PAIR_TRADED[0] is None or time.time() < PAIR_TRADED[0] + MOCK_PAIR_GRACE))
             if ok: return False
             print("mock: 401 %s %s (%s)" % (self.command, u.path, "pairing token" if got == MOCK_PAIR_TOKEN else "unknown token"), flush=True)
@@ -27410,7 +27454,7 @@ class H(BaseHTTPRequestHandler):
             return True
         want = os.environ.get("MOCK_DEVICE_TOKEN")
         if not want or not u.path.startswith("/api/"): return False
-        got = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or (parse_qs(u.query).get("token") or [""])[0]
+        got = presented_token()
         if got == want: return False
         self.send_json({"error": "invalid token"}, 401)
         return True
@@ -27562,6 +27606,10 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/sync/truth": return self.send_json(sync_truth(q.get("session", [""])[0]))
         if p == "/mock/bump": return self.send_json(bump(q.get("what", ["last"])[0], q.get("session", [None])[0]))
         if p == "/mock/mark": return self.send_json({"ok": True})  # a test's marker in the request log (explore)
+        if p == "/mock/viewer-original" and os.environ.get("MOCK_TURN_IMAGES") == "original":
+            if q.get("ready") == ["1"]: VIEWER_ORIGINAL_READY.set()
+            else: VIEWER_ORIGINAL_READY.clear()
+            return self.send_json({"ok": True})
         if p == "/mock/photo": return self.send_json(set_photo(q.get("on", ["1"])[0] == "1"))  # PhotoSaveTests' own fixture
         if p == "/mock/lark_send_delay": return self.send_json(set_lark_send_delay(q.get("s", [""])[0]))  # LarkSendTests
         if p == "/mock/agent_live" and AGENT_LIVE:  # an agent's reply streaming as Claude shows it (MOCK_AGENT_LIVE above)
@@ -28070,6 +28118,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"reads": copy.deepcopy(VIDEO_READS)})
         if p.startswith("/api/v1/machines/") and p.endswith("/file/download"):
             # Every file the browser and the app download (#1293); byte ranges and If-Match for the video player (#706).
+            if q.get("path") == [VIEWER_ORIGINAL] and not VIEWER_ORIGINAL_READY.wait(timeout=12):
+                return self.send_json({"error": "fixture not released"}, 503)
             value, mime = mock_file_bytes(p.split("/")[4], q, text=True)
             if value is None: return self.send_json({"error": "no such file"}, 404)
             revision = '"file-%s"' % hashlib.sha256(value).hexdigest()
@@ -28693,15 +28743,21 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.last_body or b"{}")
             start, pages = body.get("start"), body.get("pages")
             overview = None if os.environ.get("MOCK_NAVIGATION") == "no-overview" else body.get("overview")
+            # The pinned pages (#24479): page keys as for start, each once, at most 8; a manager from before drops them.
+            tabs = None if os.environ.get("MOCK_NAVIGATION") == "no-overview" else body.get("tabs")
+            if tabs is not None and (not isinstance(tabs, list) or len(tabs) > 8 or len(set(map(str, tabs))) != len(tabs)
+                                     or not all(isinstance(t, str) and NAVIGATION_START.fullmatch(t) for t in tabs)):
+                return self.send_json({"error": "tabs: page keys, each once, at most 8"}, 400)
             if os.environ.get("MOCK_NAVIGATION") == "no-overview" and start is None and pages is None:
                 return self.send_json({"error": "start or pages is required"}, 400)  # #9351's own words
-            if (start is None and pages is None and overview is None) or (start is not None and (not isinstance(start, str) or (start and not NAVIGATION_START.fullmatch(start)))) \
+            if (start is None and pages is None and overview is None and tabs is None) or (start is not None and (not isinstance(start, str) or (start and not NAVIGATION_START.fullmatch(start)))) \
                     or (pages is not None and not isinstance(pages, dict)) or (overview is not None and not navigation_overview_ok(overview)):
                 return self.send_json({"error": "start, pages or overview, of their shapes"}, 400)
             event = {"type": "navigation"}
             if start is not None: NAVIGATION["start"] = event["start"] = start
             if pages is not None: NAVIGATION["pages"] = event["pages"] = pages
             if overview is not None: NAVIGATION["overview"] = event["overview"] = overview
+            if tabs is not None: NAVIGATION["tabs"] = event["tabs"] = tabs
             for c in list(CLIENTS.values()):
                 try: c["send"](event)
                 except Exception: pass
@@ -30698,6 +30754,7 @@ class H(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key", "")
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101, "Switching Protocols")
+        ws_auth.answer(self)  # the web's `persona` subprotocol (#27877)
         self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers(); self.wfile.flush()
         lock = threading.Lock()
@@ -30767,7 +30824,7 @@ class H(BaseHTTPRequestHandler):
         # and stays in asked for the opt-in events a hub sends on either declaration (todo_view_mock.py)
         client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "asked": set(asked),
                   "close": close_going_away}
-        ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or ws_auth.token(self.headers)
         if not ws_token:
             ws_token = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
         # A legacy fixture socket has no credential and keeps the mock's full-role default.

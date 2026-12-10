@@ -26,10 +26,16 @@ import { itemRoute } from "../../lib/inbox";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { todoStageIndex } from "../../lib/todo-stage";
-import { useStore } from "../../lib/store";
-import { askOptions, askTake, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
-import { HandoverDialog } from "../../features/todos/dialogs/lazy-dialogs";
+import { hubHas, useStore } from "../../lib/store";
+import { onTodoReadsChanged } from "../../lib/todo-read-changes";
+import { useTodoLookup } from "../../lib/todo-owner-needs";
+import { askOptions, askTake, laterRound, openAsk, todoAgentState, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { stateName } from "../../lib/state-labels";
+import type { AgentState } from "../../lib/types";
+import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
+import { DecisionLaterNotice, useDecisionLater } from "../../features/tasks/DecisionLater";
 import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
+import { sayStillRunning } from "../../lib/still-running";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon, type IconName } from "../../ui/icons";
@@ -38,6 +44,7 @@ import type { MenuItem } from "../../ui/menu-model";
 import { RepositoryMark } from "../../ui/RepositoryMark";
 import { TodoStageBar } from "../TodoStageBar";
 import "./task-detail.css";
+import { AgentCommunicationScopes } from "../settings/AgentCommunicationScopes";
 import {
   acceptTask,
   addTaskGate,
@@ -70,20 +77,20 @@ import {
   setCachedTaskTimeline,
   setTaskQuiet,
   TASK_EXTERNAL_RUN_STATUSES,
-  TASK_GATE_KINDS,
   TASK_LINK_ROLES,
   taskExternalRunID,
   taskExternalRunSource,
   taskImagePath,
   taskPhaseTone,
   taskWaitKey,
+  taskWaitWords,
   unbindTaskAgent,
   undoDismissTaskDecision,
   unlinkInboxItemFromTask,
   type TaskDetailRow,
   type TaskDetailsResponse,
   type TaskExternalRunStatus,
-  type TaskGateKind,
+  type TaskGateInput,
   type TaskLinkRole,
   type TaskTimeline,
   taskStatusLabel,
@@ -94,6 +101,7 @@ import {
   type TaskDetailBreadcrumbData,
   type TaskDetailHeaderBridge,
 } from "./TaskDetailHeaderContext";
+import { BlockerTarget, TaskBlockedBySection, TaskBlocksSection } from "./TaskBlockers";
 import { TaskStartFailureCard } from "./TaskStartFailureCard";
 import { TasksRailToggle } from "./TasksRailToggle";
 import {
@@ -112,6 +120,18 @@ import {
 } from "./task-external-links";
 
 const TaskImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.ImageViewer));
+const TodoProgressTimeline = lazyPage(() => import("../todos/TodoTimelineLazy").then((m) => m.TodoTimeline), { listed: false });
+
+/** The pill tone of a linked session's state: Needs you asks for the user, Working and Unread have something on,
+ *  Seen and the rest are quiet. */
+type LinkedAgentTone = "green" | "attention" | "muted";
+function linkedAgentTone(state: AgentState): LinkedAgentTone {
+  if (state === "needs_you") return "attention";
+  return state === "working" || state === "unread" ? "green" : "muted";
+}
+
+/** Which linked session the header's Open goes to first. */
+const OPEN_FIRST: readonly AgentState[] = ["needs_you", "working", "unread"];
 
 export interface TaskDetailViewProps {
   taskId: string;
@@ -185,13 +205,6 @@ function gateStateLabel(state: string): string {
   if (state === "active") return t("tasks-core.gate_state_active");
   if (state === "satisfied") return t("tasks-core.gate_state_satisfied");
   return t("tasks-core.gate_state_cancelled");
-}
-
-function gateKindLabel(kind: string): string {
-  if (kind === "todo_done") return t("tasks-core.gate_kind_todo_done");
-  if (kind === "pr_merged") return t("tasks-core.gate_kind_pr_merged");
-  if (kind === "manual_wait") return t("tasks-core.gate_kind_manual_wait");
-  return kind;
 }
 
 function linkRoleTone(role: string): "green" | "ai" | "muted" {
@@ -504,6 +517,7 @@ export function TaskDetailView({
 }: TaskDetailViewProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const roster = useRoster();
+  const agentLookup = useTodoLookup();
   const effectiveManager = requestedManager?.trim() || defaultManager();
   const cached = getCachedTaskDetail(effectiveManager, taskId);
   const menu = useMenu();
@@ -558,8 +572,6 @@ export function TaskDetailView({
 
   // Loop 4: Gates & Links add forms
   const [gateFormOpen, setGateFormOpen] = useState(false);
-  const [gateKind, setGateKind] = useState<TaskGateKind>("todo_done");
-  const [gateTarget, setGateTarget] = useState("");
 
   const [linkFormOpen, setLinkFormOpen] = useState(false);
   const [linkRole, setLinkRole] = useState<TaskLinkRole>("reference");
@@ -570,7 +582,8 @@ export function TaskDetailView({
   const [linkUrl, setLinkUrl] = useState("");
   const [quickPasteUrl, setQuickPasteUrl] = useState("");
   const [quickPasteError, setQuickPasteError] = useState("");
-  const [historyAgentsExpanded, setHistoryAgentsExpanded] = useState(false);
+  // Past sessions start open, so no linked session takes a click to find.
+  const [historyAgentsExpanded, setHistoryAgentsExpanded] = useState(true);
 
   // Loop 5: External run editor
   const [extRunFormOpen, setExtRunFormOpen] = useState(false);
@@ -652,7 +665,7 @@ export function TaskDetailView({
     setLinkUrl("");
     setQuickPasteUrl("");
     setQuickPasteError("");
-    setHistoryAgentsExpanded(false);
+    setHistoryAgentsExpanded(true);
     setExtRunFormOpen(false);
   }, [taskId, effectiveManager, owner]);
 
@@ -733,6 +746,10 @@ export function TaskDetailView({
   const reload = useCallback(() => {
     setReloadTick((n) => n + 1);
   }, []);
+
+  useEffect(() => onTodoReadsChanged((change) => {
+    if (typeof change === "object" && change.id === taskId && (!change.manager || change.manager === effectiveManager)) reload();
+  }), [taskId, effectiveManager, reload]);
 
   const task = detail?.task;
   const targetManager = task?.manager || requestedManager || undefined;
@@ -933,7 +950,9 @@ export function TaskDetailView({
     void runAction("done", async () => {
       const reply = await editTask(task.id, { done: nextDone }, targetManager);
       applyTaskWrittenToCache(reply.task);
-      toast(t(nextDone ? "tasks-core.marked_done" : "tasks-core.reopened"), "ok");
+      // closed while its Agent still runs something (#25811): say what, with View and Undo
+      const undo = () => void editTask(task.id, { done: false }, targetManager).then((r) => { applyTaskWrittenToCache(r.task); reload(); }, () => {});
+      if (!nextDone || !sayStillRunning(reply.still_running, task.title, false, undo)) toast(t(nextDone ? "tasks-core.marked_done" : "tasks-core.reopened"), "ok");
       onMutated?.();
       reload();
     });
@@ -993,8 +1012,35 @@ export function TaskDetailView({
       : null;
   const activeDismissal = serverDismissal ?? localDismissal;
   const decisionIsDismissed = Boolean(activeDismissal && ask?.outcome === "decide");
-  const visibleAsk = decisionIsDismissed ? undefined : ask;
-  const options = visibleAsk ? askOptions(visibleAsk) : [];
+  const round = task && laterRound({ ask: task.ask ?? undefined, decision_review: task.decision_review ?? undefined });
+  const later = task?.decision_later?.round_at === round ? task?.decision_later : undefined;
+  const showProgressTimeline = useStore((s) => hubHas(s.features, "todo_timeline"));
+  const canWriteLater = canWrite && roster?.managers.some((m) =>
+    m.id === (targetManager ?? effectiveManager) && m.online && m.tasks_decision_later_v1 === true) === true;
+  const laterAction = useDecisionLater({
+    id: task?.id, manager: targetManager, round, core: { canWrite: canWriteLater },
+    onSaved: (value) => {
+      const cached = getCachedTaskDetail(targetManager, taskId)?.detail;
+      if (cached && laterRound({
+        ask: cached.task.ask ?? undefined, decision_review: cached.task.decision_review ?? undefined,
+      }) === round) {
+        setCachedTaskDetail(targetManager, taskId, { ...cached, task: { ...cached.task, decision_later: value } });
+      }
+      onMutated?.();
+      reload();
+    },
+  });
+  const visibleAsk = decisionIsDismissed || later ? undefined : ask;
+  const expiredQuestions = visibleAsk?.questions;
+  const isExpiredQuestionAsk = Boolean(expiredQuestions?.length);
+  const rawOptions = visibleAsk ? askOptions(visibleAsk) : [];
+  const options = rawOptions.length > 0
+    ? rawOptions
+    : isExpiredQuestionAsk && expiredQuestions?.length === 1 && !expiredQuestions[0].multi_select && expiredQuestions[0].options?.length
+      ? expiredQuestions[0].options
+          .filter((o) => o && typeof o.label === "string" && o.label.trim())
+          .map((o) => ({ label: o.label, leads_to: o.description ?? "" }))
+      : [];
   const takeKind = visibleAsk ? askTake(visibleAsk) : undefined;
   const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
   // a blocked round (#25490) takes only its recorded answer again; Don't handle hands it to the supervisor (#25534)
@@ -1048,8 +1094,9 @@ export function TaskDetailView({
   const acceptCurrentAsk = () => {
     if (!task || !ask || !canWrite) return;
     void runAction("accept", async () => {
-      await acceptTask(task.id, { asked_at: ask.asked_at }, targetManager);
-      toast(t("tasks-core.ask_answered"), "ok");
+      const reply = await acceptTask(task.id, { asked_at: ask.asked_at }, targetManager);
+      const undo = () => void editTask(task.id, { done: false }, targetManager).then((r) => { applyTaskWrittenToCache(r.task); reload(); }, () => {});
+      if (!sayStillRunning(reply?.still_running, task.title, true, undo)) toast(t("tasks-core.ask_answered"), "ok");
       onMutated?.();
       reload();
     });
@@ -1157,16 +1204,6 @@ export function TaskDetailView({
     });
   };
 
-  const handleAskLater = () => {
-    if (!task || !decisionAskId || !canWrite) return;
-    void runAction("ask-later", async () => {
-      await answerTaskAsk(task.id, decisionAskId, { outcome: "later" }, targetManager);
-      toast(t("tasks-core.ask_answered"), "ok");
-      onMutated?.();
-      reload();
-    });
-  };
-
   // Retry, or "Use … instead" on another launcher of its computer when `launcher` is given (#10365, #24265)
   const handleRetryStart = (launcher?: string) => {
     if (!task || !canWrite) return;
@@ -1200,17 +1237,22 @@ export function TaskDetailView({
     });
   };
 
-  // Loop 4: Gates & Links
-  const submitGate = (e: React.FormEvent) => {
-    e.preventDefault();
+  // Loop 4: Gates & Links. What the task waits for (TaskBlockers.tsx, #26743).
+  const addGate = (input: TaskGateInput) => {
     if (!task || !canWrite) return;
-    const target = gateTarget.trim();
-    if (!target) return;
     void runAction("add-gate", async () => {
-      await addTaskGate(task.id, { kind: gateKind, target }, targetManager);
-      setGateTarget("");
+      await addTaskGate(task.id, input, targetManager);
       setGateFormOpen(false);
       toast(t("tasks-core.gate_added"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+  const finishGate = (gateId: string, done: boolean) => {
+    if (!task) return;
+    void runAction(`${done ? "sat" : "rmg"}:${gateId}`, async () => {
+      await (done ? satisfyTaskGate : removeTaskGate)(task.id, gateId, targetManager);
+      toast(t(done ? "tasks-core.gate_satisfied" : "tasks-core.gate_removed"), "ok");
       onMutated?.();
       reload();
     });
@@ -1384,15 +1426,91 @@ export function TaskDetailView({
     return items;
   }, [canWrite, task, busyAction, runDoneCheck, toggleQuiet, reload]);
 
-  const activeAgents = useMemo(
-    () => (task?.agents ?? []).filter((ag) => !ag.released_at && !ag.dismissed_at),
-    [task?.agents],
+  // A linked session stays in the active list while it is still there (working, needs you, unread or seen), in link
+  // order, so a row never moves when its turn ends or the user reads it; the state is its pill. Released sessions,
+  // stopped ones, and (on a done task) everything not running go to past sessions.
+  const { activeAgents, historyAgents } = useMemo(() => {
+    const active: Array<{ agent: TodoAgent; state: AgentState }> = [];
+    const history: Array<{ agent: TodoAgent; pillLabel: string }> = [];
+    for (const ag of task?.agents ?? []) {
+      if (ag.released_at || ag.dismissed_at) {
+        history.push({ agent: ag, pillLabel: t("tasks-core.agent_released") });
+        continue;
+      }
+      const session = agentLookup(ag.machine_id, ag.session_id);
+      if (session) {
+        const st = todoAgentState(ag, session, agentLookup);
+        const running = st === "working" || st === "needs_you";
+        if (st === "offline" || (task?.done_at && !running)) history.push({ agent: ag, pillLabel: stateName(st) });
+        else active.push({ agent: ag, state: st });
+      } else if (task?.done_at) {
+        history.push({ agent: ag, pillLabel: t("tasks-core.agent_ended") });
+      } else {
+        active.push({ agent: ag, state: "unknown" });
+      }
+    }
+    return { activeAgents: active, historyAgents: history };
+  }, [task?.agents, task?.done_at, agentLookup]);
+  // The header's Open goes to the session that most needs a look, not just the first one linked.
+  const primaryActiveAgent = useMemo(() => {
+    for (const want of OPEN_FIRST) {
+      const hit = activeAgents.find((a) => a.state === want);
+      if (hit) return hit.agent;
+    }
+    return activeAgents[0]?.agent;
+  }, [activeAgents]);
+
+  const renderLinkedAgentRow = (
+    ag: TodoAgent,
+    { active, pillTone, pillLabel }: { active: boolean; pillTone: LinkedAgentTone; pillLabel: string },
+  ) => (
+    <li
+      key={`${ag.machine_id}/${ag.session_id}`}
+      className="task-detail-agent-row"
+      data-testid="task-agent-row"
+      data-agent-active={active ? "true" : "false"}
+    >
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+        <Icon name="agent" size={14} className={cx("shrink-0", active ? "text-ink-2" : "text-ink-3")} />
+        <span className={cx("truncate text-meta font-medium", active ? "text-ink" : "text-ink-2")}>
+          {ag.title?.trim() || ag.session_id}
+        </span>
+        <span className="tasks-core-pill" data-tone={pillTone}>
+          {pillLabel}
+        </span>
+        <span className="truncate text-submeta text-ink-3">
+          {[ag.machine_id, ag.agent, ago(ag.linked_at)].filter(Boolean).join(" · ")}
+        </span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          tone={active ? "secondary" : "quiet"}
+          size="sm"
+          icon="arrowUpRight"
+          onClick={() => openAgentSession(ag)}
+        >
+          {t("tasks-core.agent_open")}
+        </Button>
+        {canWrite && (
+          <Button
+            tone="quiet"
+            size="sm"
+            busy={busyAction === `ub:${ag.machine_id}/${ag.session_id}`}
+            onClick={() =>
+              void runAction(`ub:${ag.machine_id}/${ag.session_id}`, async () => {
+                await unbindTaskAgent(task!.id, ag.machine_id, ag.session_id, targetManager);
+                toast(t("tasks-core.agent_unlinked"), "ok");
+                onMutated?.();
+                reload();
+              })
+            }
+          >
+            {t("tasks-core.agent_unbind")}
+          </Button>
+        )}
+      </div>
+    </li>
   );
-  const historyAgents = useMemo(
-    () => (task?.agents ?? []).filter((ag) => Boolean(ag.released_at || ag.dismissed_at)),
-    [task?.agents],
-  );
-  const primaryActiveAgent = activeAgents[0];
 
   const externalSources = useMemo(
     () => partitionExternalSources(detail?.links ?? [], boundRepositories, externalBindings),
@@ -1502,7 +1620,7 @@ export function TaskDetailView({
             <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
             <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <Button tone="primary" onClick={() => navigate("/settings?tab=labs")}>
+              <Button tone="primary" onClick={() => navigate("/settings?tab=hub")}>
                 {t("tasks-core.open_labs")}
               </Button>
               <Button tone="secondary" icon="retry" onClick={reload}>
@@ -1544,7 +1662,7 @@ export function TaskDetailView({
   const parsedPhase = parseCoreTaskPhase(task.phase);
   const tone = taskPhaseTone(task.phase);
   const waitKey = taskWaitKey(task.wait);
-  const waitReasonText = task.wait?.reason?.trim() || (waitKey ? t(`tasks-core.wait_${waitKey}`) : "");
+  const waitReasonText = taskWaitWords(task.wait);
   const showStageBar = task.stage_kind !== "general" && todoStageIndex(task.stage) >= 0;
   const gates = detail.gates ?? [];
   const activeGates = gates.filter((g) => g.state === "active");
@@ -1944,7 +2062,9 @@ export function TaskDetailView({
               />
             )}
 
-            {(visibleAsk || activeDismissal) && (
+            {later && <DecisionLaterNotice later={later} busy={laterAction.busy}
+              onResume={laterAction.canDefer ? () => laterAction.resume(later) : undefined} />}
+            {!later && (visibleAsk || activeDismissal) && (
               <section
                 className="tasks-core-card flex flex-col gap-3"
                 data-emphasis={visibleAsk ? "attention" : undefined}
@@ -1973,9 +2093,6 @@ export function TaskDetailView({
                           <div className="flex flex-wrap gap-1.5">
                             <Button tone="primary" size="sm" icon="send" busy={busyAction === `opt:${kept}`} onClick={() => answerAskOption(kept)}>
                               {t("todos.ask_resend")}
-                            </Button>
-                            <Button tone="quiet" size="sm" busy={busyAction === "ask-later"} onClick={handleAskLater}>
-                              {t("tasks-core.ask_later")}
                             </Button>
                             <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handBlockedAnswer}>
                               {t("tasks-core.ask_dismiss")}
@@ -2019,55 +2136,71 @@ export function TaskDetailView({
                     {visibleAsk.outcome === "decide" && canWrite && !kept && (
                       <>
                         <div className="flex flex-wrap gap-1.5">
-                          <Button tone="quiet" size="sm" busy={busyAction === "resp:decide_yourself"} onClick={() => answerAskResponse("decide_yourself")}>
-                            {t("tasks-core.ask_decide_yourself")}
-                          </Button>
-                          <Button tone="quiet" size="sm" busy={busyAction === "resp:explain_first"} onClick={() => answerAskResponse("explain_first")}>
-                            {t("tasks-core.ask_explain_first")}
-                          </Button>
-                          <Button tone="quiet" size="sm" busy={busyAction === "resp:not_what_i_asked"} onClick={() => answerAskResponse("not_what_i_asked")}>
-                            {t("tasks-core.ask_not_what_i_asked")}
-                          </Button>
-                          <Button tone="quiet" size="sm" busy={busyAction === "ask-later"} onClick={handleAskLater}>
-                            {t("tasks-core.ask_later")}
-                          </Button>
-                          <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handleDismissAsk}>
-                            {t("tasks-core.ask_dismiss")}
-                          </Button>
+                          {!isExpiredQuestionAsk && (
+                            <>
+                              <Button tone="quiet" size="sm" busy={busyAction === "resp:decide_yourself"} onClick={() => answerAskResponse("decide_yourself")}>
+                                {t("tasks-core.ask_decide_yourself")}
+                              </Button>
+                              <Button tone="quiet" size="sm" busy={busyAction === "resp:explain_first"} onClick={() => answerAskResponse("explain_first")}>
+                                {t("tasks-core.ask_explain_first")}
+                              </Button>
+                              <Button tone="quiet" size="sm" busy={busyAction === "resp:not_what_i_asked"} onClick={() => answerAskResponse("not_what_i_asked")}>
+                                {t("tasks-core.ask_not_what_i_asked")}
+                              </Button>
+                            </>
+                          )}
+                          {!isExpiredQuestionAsk && (
+                            <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handleDismissAsk}>
+                              {t("tasks-core.ask_dismiss")}
+                            </Button>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={askReplyText}
-                            placeholder={t("tasks-core.ask_reply_placeholder")}
-                            onChange={(e) => setAskReplyText(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && askReplyText.trim()) {
-                                e.preventDefault();
-                                answerAskText();
-                              }
-                            }}
-                            className="tasks-core-input flex-1"
-                          />
-                          <Button
-                            tone="secondary"
-                            size="sm"
-                            disabled={!askReplyText.trim()}
-                            busy={busyAction === "ask-text"}
-                            onClick={answerAskText}
-                          >
-                            {t("tasks-core.ask_send")}
-                          </Button>
-                        </div>
+                        {(!expiredQuestions || expiredQuestions.length <= 1) && (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={askReplyText}
+                              placeholder={t("tasks-core.ask_reply_placeholder")}
+                              onChange={(e) => setAskReplyText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && askReplyText.trim()) {
+                                  e.preventDefault();
+                                  answerAskText();
+                                }
+                              }}
+                              className="tasks-core-input flex-1"
+                            />
+                            <Button
+                              tone="secondary"
+                              size="sm"
+                              disabled={!askReplyText.trim()}
+                              busy={busyAction === "ask-text"}
+                              onClick={answerAskText}
+                            >
+                              {t("tasks-core.ask_send")}
+                            </Button>
+                          </div>
+                        )}
                       </>
+                    )}
+                    {laterAction.canDefer && (
+                      <div><Button tone="quiet" className="min-h-11" disabled={!!busyAction} busy={laterAction.busy} onClick={laterAction.defer}>
+                        {t("assistant-task-actions.later")}
+                      </Button></div>
                     )}
                   </>
                 )}
               </section>
             )}
 
-            {waitReasonText && (
+            {showProgressTimeline && (
+              <Suspense fallback={null}>
+                <TodoProgressTimeline todoId={task.id} manager={targetManager} updatedAt={task.updated_at} />
+              </Suspense>
+            )}
+
+            {waitReasonText && !(waitKey === "dependency" && activeGates.length > 0) && (
               <div
                 className="task-detail-wait-banner"
                 data-tone={tone}
@@ -2090,109 +2223,23 @@ export function TaskDetailView({
               </div>
             )}
 
-            {(activeGates.length > 0 || gateFormOpen) && (
-              <section className="task-detail-active-gates" data-testid="task-gates-section">
-                <div className="task-detail-active-gates-head">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Icon name="shieldAlert" size={14} className="shrink-0" />
-                    <span>{t("tasks-core.section_active_gates")}</span>
-                    {activeGates.length > 0 && (
-                      <span className="tabular-nums opacity-80">{activeGates.length}</span>
-                    )}
-                  </span>
-                  {canWrite && !terminal && (
-                    <Button tone="quiet" size="sm" icon="plus" onClick={() => setGateFormOpen((v) => !v)}>
-                      {t("tasks-core.gate_add")}
-                    </Button>
-                  )}
-                </div>
+            <TaskBlockedBySection
+              taskId={task.id}
+              manager={targetManager}
+              gates={activeGates}
+              canWrite={canWrite}
+              terminal={terminal}
+              formOpen={gateFormOpen}
+              onFormOpen={setGateFormOpen}
+              busyAction={busyAction}
+              onAdd={addGate}
+              onMarkDone={(id) => finishGate(id, true)}
+              onRemove={(id) => finishGate(id, false)}
+              onOpen={(id) => handleSlotOpenTask(id)}
+            />
+            <TaskBlocksSection blocks={detail.blocks ?? []} manager={targetManager} onOpen={(id) => handleSlotOpenTask(id)} />
 
-                {gateFormOpen && canWrite && (
-                  <form onSubmit={submitGate} className="flex flex-col gap-2 rounded-control border border-line bg-surface p-3">
-                    <div className="flex flex-wrap gap-2">
-                      {TASK_GATE_KINDS.map((kind) => (
-                        <Button
-                          key={kind}
-                          tone={gateKind === kind ? "primary" : "secondary"}
-                          size="sm"
-                          onClick={() => setGateKind(kind)}
-                        >
-                          {gateKindLabel(kind)}
-                        </Button>
-                      ))}
-                    </div>
-                    <input
-                      type="text"
-                      value={gateTarget}
-                      placeholder={t("tasks-core.gate_target_placeholder")}
-                      onChange={(e) => setGateTarget(e.target.value)}
-                      className="tasks-core-input"
-                      required
-                    />
-                    <div className="flex flex-wrap justify-end gap-2">
-                      <Button tone="quiet" size="sm" onClick={() => setGateFormOpen(false)}>
-                        {t("tasks-core.cancel")}
-                      </Button>
-                      <Button tone="primary" size="sm" type="submit" busy={busyAction === "add-gate"}>
-                        {t("tasks-core.save")}
-                      </Button>
-                    </div>
-                  </form>
-                )}
-
-                {activeGates.length > 0 && (
-                  <ul className="task-detail-active-gate-list">
-                    {activeGates.map((g) => (
-                      <li key={g.id} className="task-detail-active-gate-row" data-testid="task-active-gate-row">
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="tasks-core-pill" data-tone={gateStateTone(g.state)}>
-                            {gateStateLabel(g.state)}
-                          </span>
-                          <span className="text-tree-row font-medium text-ink">{gateKindLabel(g.kind)}</span>
-                          <span className="min-w-0 truncate text-tree-row text-ink-2" title={g.target}>
-                            {g.target}
-                          </span>
-                        </div>
-                        {canWrite && (
-                          <div className="flex shrink-0 items-center gap-1">
-                            <Button
-                              tone="secondary"
-                              size="sm"
-                              busy={busyAction === `sat:${g.id}`}
-                              onClick={() =>
-                                void runAction(`sat:${g.id}`, async () => {
-                                  await satisfyTaskGate(task.id, g.id, targetManager);
-                                  toast(t("tasks-core.gate_satisfied"), "ok");
-                                  onMutated?.();
-                                  reload();
-                                })
-                              }
-                            >
-                              {t("tasks-core.gate_satisfy")}
-                            </Button>
-                            <Button
-                              tone="quiet"
-                              size="sm"
-                              busy={busyAction === `rmg:${g.id}`}
-                              onClick={() =>
-                                void runAction(`rmg:${g.id}`, async () => {
-                                  await removeTaskGate(task.id, g.id, targetManager);
-                                  toast(t("tasks-core.gate_removed"), "ok");
-                                  onMutated?.();
-                                  reload();
-                                })
-                              }
-                            >
-                              {t("tasks-core.gate_remove")}
-                            </Button>
-                          </div>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            )}
+            <AgentCommunicationScopes key={`${owner}:${task.manager || effectiveManager}:${task.id}`} manager={task.manager || effectiveManager} todoId={task.id} />
 
             {/* Tier 2: External Sources & Deliverables (typed by GitHub/GitLab repo cards vs Feishu/Docs/Web) */}
             {hasExternalSources && (
@@ -2821,7 +2868,7 @@ export function TaskDetailView({
               </section>
             )}
 
-            {/* Tier 3: Linked Agents (active rows compact inline; released/past sessions folded by default) */}
+            {/* Tier 3: Linked Agents (live sessions inline with their state; released and stopped ones under past sessions, open by default) */}
             {task.agents.length > 0 && (
               <section className="tasks-core-section flex flex-col gap-2" data-testid="task-agents-section">
                 <div className="tasks-core-section-heading">
@@ -2833,54 +2880,13 @@ export function TaskDetailView({
 
                 {activeAgents.length > 0 && (
                   <ul className="flex flex-col gap-1.5" data-testid="task-agents-active-list">
-                    {activeAgents.map((ag) => (
-                      <li
-                        key={`${ag.machine_id}/${ag.session_id}`}
-                        className="task-detail-agent-row"
-                        data-testid="task-agent-row"
-                        data-agent-active="true"
-                      >
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <Icon name="agent" size={14} className="shrink-0 text-ink-2" />
-                          <span className="truncate text-meta font-medium text-ink">
-                            {ag.title?.trim() || ag.session_id}
-                          </span>
-                          <span className="tasks-core-pill" data-tone="green">
-                            {t("tasks-core.agent_active")}
-                          </span>
-                          <span className="truncate text-submeta text-ink-3">
-                            {[ag.machine_id, ag.agent, ago(ag.linked_at)].filter(Boolean).join(" · ")}
-                          </span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <Button
-                            tone="secondary"
-                            size="sm"
-                            icon="arrowUpRight"
-                            onClick={() => openAgentSession(ag)}
-                          >
-                            {t("tasks-core.agent_open")}
-                          </Button>
-                          {canWrite && (
-                            <Button
-                              tone="quiet"
-                              size="sm"
-                              busy={busyAction === `ub:${ag.machine_id}/${ag.session_id}`}
-                              onClick={() =>
-                                void runAction(`ub:${ag.machine_id}/${ag.session_id}`, async () => {
-                                  await unbindTaskAgent(task.id, ag.machine_id, ag.session_id, targetManager);
-                                  toast(t("tasks-core.agent_unlinked"), "ok");
-                                  onMutated?.();
-                                  reload();
-                                })
-                              }
-                            >
-                              {t("tasks-core.agent_unbind")}
-                            </Button>
-                          )}
-                        </div>
-                      </li>
-                    ))}
+                    {activeAgents.map(({ agent: ag, state }) =>
+                      renderLinkedAgentRow(ag, {
+                        active: true,
+                        pillTone: linkedAgentTone(state),
+                        pillLabel: stateName(state),
+                      }),
+                    )}
                   </ul>
                 )}
 
@@ -2907,54 +2913,13 @@ export function TaskDetailView({
                     </button>
                     {historyAgentsExpanded && (
                       <ul className="flex flex-col gap-1.5" data-testid="task-agents-history-list">
-                        {historyAgents.map((ag) => (
-                          <li
-                            key={`${ag.machine_id}/${ag.session_id}`}
-                            className="task-detail-agent-row"
-                            data-testid="task-agent-row"
-                            data-agent-active="false"
-                          >
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                              <Icon name="agent" size={14} className="shrink-0 text-ink-3" />
-                              <span className="truncate text-meta font-medium text-ink-2">
-                                {ag.title?.trim() || ag.session_id}
-                              </span>
-                              <span className="tasks-core-pill" data-tone="muted">
-                                {t("tasks-core.agent_released")}
-                              </span>
-                              <span className="truncate text-submeta text-ink-3">
-                                {[ag.machine_id, ag.agent, ago(ag.linked_at)].filter(Boolean).join(" · ")}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <Button
-                                tone="quiet"
-                                size="sm"
-                                icon="arrowUpRight"
-                                onClick={() => openAgentSession(ag)}
-                              >
-                                {t("tasks-core.agent_open")}
-                              </Button>
-                              {canWrite && (
-                                <Button
-                                  tone="quiet"
-                                  size="sm"
-                                  busy={busyAction === `ub:${ag.machine_id}/${ag.session_id}`}
-                                  onClick={() =>
-                                    void runAction(`ub:${ag.machine_id}/${ag.session_id}`, async () => {
-                                      await unbindTaskAgent(task.id, ag.machine_id, ag.session_id, targetManager);
-                                      toast(t("tasks-core.agent_unlinked"), "ok");
-                                      onMutated?.();
-                                      reload();
-                                    })
-                                  }
-                                >
-                                  {t("tasks-core.agent_unbind")}
-                                </Button>
-                              )}
-                            </div>
-                          </li>
-                        ))}
+                        {historyAgents.map(({ agent: ag, pillLabel }) =>
+                          renderLinkedAgentRow(ag, {
+                            active: false,
+                            pillTone: "muted",
+                            pillLabel,
+                          }),
+                        )}
                       </ul>
                     )}
                   </div>
@@ -3442,16 +3407,12 @@ export function TaskDetailView({
                 <ul className="mt-2 flex flex-col gap-1.5">
                   {historicalGates.map((g) => (
                     <li key={g.id} className="tasks-core-item-row">
-                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="tasks-core-pill" data-tone={gateStateTone(g.state)}>
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <span className="tasks-core-pill shrink-0" data-tone={gateStateTone(g.state)}>
                           {gateStateLabel(g.state)}
                         </span>
-                        <span className="text-tree-row font-medium text-ink-2">{gateKindLabel(g.kind)}</span>
-                        <span className="min-w-0 truncate text-tree-row text-ink-3" title={g.target}>
-                          {g.target}
-                        </span>
+                        <BlockerTarget gate={g} manager={targetManager} onOpen={(id) => handleSlotOpenTask(id)} muted />
                       </div>
-                      <span className="text-submeta text-ink-3">{t("tasks-core.gate_epoch", { epoch: g.edge_epoch })}</span>
                     </li>
                   ))}
                 </ul>

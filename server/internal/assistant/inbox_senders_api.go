@@ -12,11 +12,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,24 +38,12 @@ var (
 	errInboxInvalidSender = i18n.Err("assistant-outbound.invalid_sender_selection")
 
 	// inboxRawAtTagRe rejects any raw <at ...> or </at> XML markup in user-supplied
-	// or inbox reply text on outbound-selected sends so untrusted markup can never
-	// smuggle <at user_id="all"> into lark-cli or leak raw XML to external plugins.
-	inboxRawAtTagRe = lazyre.New(`(?i)<\s*/?\s*at(?:\s|/|>|$)`)
+	// or inbox reply text on outbound-selected sends (outboundtext.RawAtTagRe).
+	inboxRawAtTagRe = outboundtext.RawAtTagRe
 )
 
-// ownFullDevice reports whether r was relayed from one of the user's own
-// registered full devices (never a hub master token, pairing token, extension,
-// or answer-only device). Direct in-process test requests without RoleHeader
-// continue to pass unless ExtensionHeader is present.
-func ownFullDevice(r *http.Request) bool {
-	role := r.Header.Get(RoleHeader)
-	if role == "" {
-		return r.Header.Get(ExtensionHeader) == ""
-	}
-	return role == roleFull &&
-		strings.TrimSpace(r.Header.Get(assistantwire.DeviceIDHeader)) != "" &&
-		r.Header.Get(ExtensionHeader) == ""
-}
+// ownFullDevice: r was relayed from one of the user's own registered full devices (requestrole.OwnFullDevice).
+func ownFullDevice(r *http.Request) bool { return requestrole.OwnFullDevice(r) }
 
 // inboxOutboundSpec is the server-trusted outbound destination extracted from
 // an IM inbox item. Clients never supply target, reply_to, reply_in_thread, or
@@ -321,9 +311,9 @@ func (s *Service) inboxSendersRoutes() {
 			return
 		}
 		enforceCrossChannelThreadGuard(opts, spec.channel, spec.replyInThread, lang)
-		annotateOutboundMentionHints(lang, opts, unmatchedPlain)
+		outboundtext.AnnotateMentionHints(lang, opts, unmatchedPlain)
 		defaultSender := chooseInboxDefaultSender(opts, spec, ownerIdentity)
-		protoOpts := toProtoSenderOptions(opts)
+		protoOpts := outboundvoice.ToProtoSenderOptions(opts, outboundtext.SanitizeDisplay)
 		if protoOpts == nil {
 			protoOpts = []proto.SenderOption{}
 		}
@@ -423,8 +413,8 @@ func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, er
 	if len(mentions) == 0 {
 		return nil, nil
 	}
-	if len(mentions) > maxOutboundMentions {
-		return nil, errOutboundMentionBad
+	if len(mentions) > outboundtext.MaxMentions {
+		return nil, outboundtext.ErrMentionBad
 	}
 	byRef := make(map[string]string, len(mentions))
 	byName := make(map[string]string, len(mentions))
@@ -433,26 +423,26 @@ func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, er
 		ref := string(m.ID)
 		name := m.Name
 		if !validInboxMentionRef(ref) {
-			return nil, errOutboundMentionBad
+			return nil, outboundtext.ErrMentionBad
 		}
 		if name == "" || strings.TrimSpace(name) != name || !utf8.ValidString(name) ||
-			hasUnsafeOutboundDisplay(name, false) || hasInboxFormatControlRune(name) ||
-			strings.Contains(name, "@") || utf8.RuneCountInString(name) > maxOutboundMentionNameRunes {
-			return nil, errOutboundMentionBad
+			outboundtext.HasUnsafeDisplay(name, false) || hasInboxFormatControlRune(name) ||
+			strings.Contains(name, "@") || utf8.RuneCountInString(name) > outboundtext.MaxMentionNameRunes {
+			return nil, outboundtext.ErrMentionBad
 		}
-		canon, _, isLark := normalizeLarkCLIAtUserID(ref)
+		canon, _, isLark := outboundtext.NormalizeLarkCLIAtUserID(ref)
 		dedupeKey := ref
 		if isLark {
 			dedupeKey = canon
 		}
 		if prevName, exists := byRef[dedupeKey]; exists {
 			if prevName != name {
-				return nil, errOutboundMentionBad
+				return nil, outboundtext.ErrMentionBad
 			}
 			continue
 		}
 		if prevRef, exists := byName[name]; exists && prevRef != dedupeKey {
-			return nil, errOutboundMentionBad
+			return nil, outboundtext.ErrMentionBad
 		}
 		byRef[dedupeKey] = name
 		byName[name] = dedupeKey
@@ -466,7 +456,7 @@ func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, er
 }
 
 // scanInboxProseMentions performs a single-pass prose scan over rawText using
-// the shared findProseMentionHits primitive (unified leading/trailing boundaries
+// the shared outboundtext.FindProseMentionHits primitive (unified leading/trailing boundaries
 // and protected spans). Only mentions matched in prose survive; unmatched
 // mentions are never prepended. For larkcli, matched mentions with a valid
 // ou_/all ref are emitted as XML-escaped <at user_id="...">...</at> tags; pure
@@ -475,11 +465,11 @@ func scanInboxProseMentions(rawText string, validated []validatedInboxMention, e
 	if len(validated) == 0 || !strings.ContainsRune(rawText, '@') {
 		return rawText, nil, nil
 	}
-	candidates := make([]proseMentionCandidate, len(validated))
+	candidates := make([]outboundtext.ProseMentionCandidate, len(validated))
 	for i, c := range validated {
-		candidates[i] = proseMentionCandidate{name: c.name, order: i}
+		candidates[i] = outboundtext.ProseMentionCandidate{Name: c.name, Order: i}
 	}
-	hits := findProseMentionHits(rawText, candidates)
+	hits := outboundtext.FindProseMentionHits(rawText, candidates)
 	if len(hits) == 0 {
 		return rawText, nil, nil
 	}
@@ -489,7 +479,7 @@ func scanInboxProseMentions(rawText string, validated []validatedInboxMention, e
 			if c.larkCanon == "" {
 				continue
 			}
-			tag, err := formatOutboundAtTag(c.larkCanon, c.name)
+			tag, err := outboundtext.FormatAtTag(c.larkCanon, c.name)
 			if err != nil {
 				return "", nil, err
 			}
@@ -505,8 +495,8 @@ func scanInboxProseMentions(rawText string, validated []validatedInboxMention, e
 	b.Grow(len(rawText))
 	pos := 0
 	for _, h := range hits {
-		b.WriteString(rawText[pos:h.start])
-		c := validated[h.order]
+		b.WriteString(rawText[pos:h.Start])
+		c := validated[h.Order]
 		if emitLarkXML {
 			if tag, ok := tags[c.ref]; ok {
 				b.WriteString(tag)
@@ -515,20 +505,20 @@ func scanInboxProseMentions(rawText string, validated []validatedInboxMention, e
 					matched = append(matched, connectorwire.OutboundMention{Ref: c.larkCanon, Name: c.name})
 				}
 			} else {
-				b.WriteString(rawText[h.start:h.end])
+				b.WriteString(rawText[h.Start:h.End])
 				if _, dup := seen[c.ref]; !dup {
 					seen[c.ref] = struct{}{}
 					matched = append(matched, connectorwire.OutboundMention{Ref: c.ref, Name: c.name})
 				}
 			}
 		} else {
-			b.WriteString(rawText[h.start:h.end])
+			b.WriteString(rawText[h.Start:h.End])
 			if _, dup := seen[c.ref]; !dup {
 				seen[c.ref] = struct{}{}
 				matched = append(matched, connectorwire.OutboundMention{Ref: c.ref, Name: c.name})
 			}
 		}
-		pos = h.end
+		pos = h.End
 	}
 	b.WriteString(rawText[pos:])
 	return b.String(), matched, nil
@@ -555,7 +545,7 @@ func inboxMentionsForPrepareDetail(text string, mentions []InboxMention) (surviv
 		if matchedRef[v.ref] || !strings.Contains(text, "@"+v.name) {
 			continue
 		}
-		name := sanitizeOutboundDisplay(v.name, maxOutboundMentionNameRunes)
+		name := outboundtext.SanitizeDisplay(v.name, outboundtext.MaxMentionNameRunes)
 		if name == "" {
 			continue
 		}
@@ -585,13 +575,13 @@ func inboxMentionsForPrepare(text string, mentions []InboxMention) []connectorwi
 //     contains only surviving prose-matched mentions.
 func prepareInboxOutboundPayload(rawText string, mentions []InboxMention, targetConnector string) (sendText, auditText string, wireMentions []connectorwire.OutboundMention, err error) {
 	if !utf8.ValidString(rawText) {
-		return "", "", nil, errOutboundEditedUTF8
+		return "", "", nil, outboundtext.ErrEditedUTF8
 	}
 	if strings.TrimSpace(rawText) == "" {
-		return "", "", nil, errOutboundEditedEmpty
+		return "", "", nil, outboundtext.ErrEditedEmpty
 	}
 	if inboxRawAtTagRe.MatchString(rawText) {
-		return "", "", nil, errOutboundMentionBad
+		return "", "", nil, outboundtext.ErrMentionBad
 	}
 	validated, err := validateInboxMentions(mentions)
 	if err != nil {
@@ -604,10 +594,10 @@ func prepareInboxOutboundPayload(rawText string, mentions []InboxMention, target
 	}
 	auditText = sendText
 	if strings.TrimSpace(sendText) == "" {
-		return "", "", nil, errOutboundEditedEmpty
+		return "", "", nil, outboundtext.ErrEditedEmpty
 	}
-	if len(sendText) > maxOutboundMessageBytes {
-		return "", "", nil, errOutboundEditedLimit
+	if len(sendText) > outboundtext.MaxMessageBytes {
+		return "", "", nil, outboundtext.ErrEditedLimit
 	}
 	return sendText, auditText, wireMentions, nil
 }
@@ -658,8 +648,14 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		liveCopy.Moment = &m
 	}
 	var machine, session string
+	var lintReport *proto.VoiceLintReport
 	if live.Agent != nil {
 		machine, session = live.Agent.MachineID, live.Agent.SessionID
+	}
+	if sel.surface == inboxSurfaceSuggestion {
+		if g := currentSuggestion(live); g != nil {
+			lintReport = outboundvoice.CloneLintReport(g.LintReport)
+		}
 	}
 	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)
 	b.mu.Unlock()
@@ -736,6 +732,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		Session:        session,
 		Thread:         spec.thread,
 		SelectedSender: string(chosen.Key),
+		LintReport:     lintReport,
 	}
 
 	sendReplyTo := spec.replyTo

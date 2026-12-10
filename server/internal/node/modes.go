@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -119,8 +120,13 @@ func argsPermissionMode(args []string) string {
 type sessionModes struct {
 	Mode, Effort     string
 	ModeAt, EffortAt time.Time
-	AutoDegraded     bool
-	AutoDegradedSet  bool
+	// agyEffortModel scopes a terminal agy Effort override to the model it was confirmed for.
+	agyEffortModel string
+	// ack: the mode an Antigravity runtime confirmed it applies to this assistant conversation, as against Mode, which
+	// is the mode asked for (source_permission.go runtimeAssistantEvidence, #25843).
+	ack             runtimeModeAck
+	AutoDegraded    bool
+	AutoDegradedSet bool
 	// Codex: an effort waiting for the phone's next turn/start on a Codex thread whose app-server has no
 	// thread/settings/update (codex_effort.go); nil none. Apart from Mode / Effort, which are Claude's.
 	Codex *codexPending
@@ -175,6 +181,74 @@ func (n *Node) validAssistantModes(ctx context.Context, launcher, mode, effort s
 	return validModesFor(agent, mode, effort)
 }
 
+func (n *Node) validAssistantSessionModes(ctx context.Context, id, mode, effort string) error {
+	if err := validModes(mode, ""); err != nil {
+		return err
+	}
+	if effort == "" || slices.Contains(effortLevels, effort) {
+		return nil
+	}
+	if !slices.Contains(proto.CodexEffortLevels, effort) {
+		return validModes(mode, effort)
+	}
+	n.mu.Lock()
+	p := n.procs[id]
+	n.mu.Unlock()
+	if p != nil && p.alive() {
+		if p.agent == "codex" || p.agent == traexAgent {
+			return nil
+		}
+		return validModes(mode, effort)
+	}
+	var launcher string
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok {
+			launcher = st.Launcher
+		}
+	}
+	if launcher == "" {
+		if agent := n.conversationAgent(id); agent == "codex" || agent == traexAgent {
+			return nil
+		}
+	}
+	if err := n.validAssistantModes(ctx, launcher, mode, effort); err != nil {
+		if strings.Contains(err.Error(), "unknown effort level") {
+			return validModes(mode, effort)
+		}
+		return err
+	}
+	return nil
+}
+
+func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if setProcEffort {
+		p.effort = effort
+	}
+	next := p.model
+	next.Effort = effort
+	if sameTurn(p.model, next) {
+		// auto after the model's default ("" from the hub, effortLevel null on the wire) is the same turn: the
+		// execution and its fingerprint stay what the hub sent, or the next send of it would read as a switch.
+		p.mu.Unlock()
+		return
+	}
+	p.model.Effort = effort
+	launcher, model, hasFP := p.launcher, p.model, p.fingerprint != ""
+	p.mu.Unlock()
+	if hasFP && launcher != "" {
+		fp := n.executionFingerprint(launcher, model)
+		p.mu.Lock()
+		if p.model.Effort == effort {
+			p.fingerprint = fp
+		}
+		p.mu.Unlock()
+	}
+}
+
 // modeFlags are the claude flags starting a session with a mode / effort (values already validated).
 func modeFlags(mode, effort string) string {
 	var b strings.Builder
@@ -185,6 +259,89 @@ func modeFlags(mode, effort string) string {
 		b.WriteString(" --effort " + effort)
 	}
 	return b.String()
+}
+
+const autoModeServerEnv = "CLAUDE_CODE_AUTO_MODE_SERVER"
+
+// claudeGatewayDefaultMode returns proto.ModeDefault when a fresh Claude Code start with no explicit permission mode
+// talks to a non-Anthropic gateway without a configured auto-mode classifier server and without a non-auto
+// permissions.defaultMode. Newer Claude Code releases otherwise default to auto mode, where every tool call fails with
+// no classifier verdict behind a model gateway.
+func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir string, managed proto.ManagedLauncher, managedHere bool) string {
+	var args []string
+	var ownSettings string
+	var endpoint string
+	var autoServer string
+	var p Probe
+	if configDir == "" {
+		if dir := n.claudeStartDir.Load(); dir != nil && *dir != "" {
+			configDir = proto.ExpandHome(*dir, n.home)
+		}
+	}
+	if managedHere {
+		if managed.AgentType() != "claude" {
+			return ""
+		}
+		args = managed.Args
+		if argsPermissionMode(args) != "" {
+			return ""
+		}
+		endpoint = managedBaseURL(managed)
+		if anthropicEndpoint(endpoint) {
+			return ""
+		}
+		ownSettings = settingsArg(args)
+		if configDir == "" {
+			configDir = managedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"]
+		}
+		if configDir == "" && n.home != "" {
+			configDir = filepath.Join(n.home, ".claude")
+		}
+		envHasAutoServer := false
+		for _, kv := range launcherEnvVars(managed.Env) {
+			if kv[0] == autoModeServerEnv {
+				autoServer, envHasAutoServer = strings.TrimSpace(kv[1]), true
+			}
+		}
+		if !envHasAutoServer {
+			autoServer = claudeEffectiveEnv(Probe{}, ownSettings, configDir, cwd, n.home, autoModeServerEnv)
+		}
+	} else {
+		if launcher != "" && launcher != "claude" {
+			if agent := launcherAgentType(launcher); agent != "" && agent != "claude" {
+				return ""
+			}
+			if probed, err := n.keptProbe(ctx, launcher); err == nil {
+				p = probed
+				args = p.Args
+				ownSettings = settingsArg(args)
+				if configDir == "" {
+					configDir = p.Env["CLAUDE_CONFIG_DIR"]
+				}
+			}
+		}
+		if argsPermissionMode(args) != "" {
+			return ""
+		}
+		if configDir == "" {
+			configDir = os.Getenv("CLAUDE_CONFIG_DIR")
+		}
+		if configDir == "" && n.home != "" {
+			configDir = filepath.Join(n.home, ".claude")
+		}
+		endpoint, _ = claudeEndpoint(p, ownSettings, configDir, cwd, n.home)
+		if anthropicEndpoint(endpoint) {
+			return ""
+		}
+		autoServer = claudeEffectiveEnv(p, ownSettings, configDir, cwd, n.home, autoModeServerEnv)
+	}
+	if strings.TrimSpace(autoServer) != "" {
+		return ""
+	}
+	if cfgMode := claudeSettingsDefaultMode(args, cwd, configDir, n.home); cfgMode != "" && cfgMode != "auto" {
+		return ""
+	}
+	return proto.ModeDefault
 }
 
 // setAutoDegraded records whether session id degraded from an explicit "auto" request into bypassPermissions.
@@ -231,6 +388,37 @@ func (n *Node) autoDegradedOf(id string) bool {
 	return false
 }
 
+// runtimeModeAck is the permission mode a runtime confirmed it applies to one of its assistant conversations (a
+// session.modes or session.send it answered without error, a plan approval it reported), and the runtime connection
+// that confirmed it. The zero value confirms nothing: a switch or a turn that may change the mode clears it until the
+// runtime answers, and a failure leaves it clear (#25843).
+type runtimeModeAck struct {
+	mode string
+	host *runtimeConn
+}
+
+// setRuntimeModeAck records what runtime h confirmed for conversation id; mode "" clears it.
+func (n *Node) setRuntimeModeAck(id string, h *runtimeConn, mode string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.modes == nil {
+		n.modes = map[string]sessionModes{}
+	}
+	m := n.modes[id]
+	m.ack = runtimeModeAck{}
+	if mode != "" && h != nil {
+		m.ack = runtimeModeAck{mode: mode, host: h}
+	}
+	n.modes[id] = m
+}
+
+// runtimeModeAckOf is what a runtime last confirmed for conversation id (setRuntimeModeAck).
+func (n *Node) runtimeModeAckOf(id string) runtimeModeAck {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.modes[id].ack
+}
+
 func (n *Node) noteModes(id, mode, effort string) {
 	now := time.Now()
 	n.mu.Lock()
@@ -255,10 +443,20 @@ func (n *Node) persistModes(id, mode, effort string, explicit ...bool) {
 }
 
 func (n *Node) persistModesIn(id, cwd, mode, effort string, explicit ...bool) {
+	n.writeModes(id, cwd, mode, effort, len(explicit) > 0 && explicit[0], false)
+}
+
+// persistModesWithModelEffort is persistModesIn that also makes effort the session's ModelEffort, the effort its next
+// start runs with (#27730), in the same state write: one change of modes is one write.
+func (n *Node) persistModesWithModelEffort(id, cwd, mode, effort string, explicit bool) {
+	n.writeModes(id, cwd, mode, effort, explicit, true)
+}
+
+func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bool) {
 	if n.state == nil || id == "" || (mode == "" && effort == "") {
 		return
 	}
-	markExplicit := len(explicit) > 0 && explicit[0] && mode != ""
+	markExplicit := explicit && mode != ""
 	if cwd == "" {
 		if _, ok := n.state.get(id); !ok {
 			cwd = n.sessionCwd(id)
@@ -278,6 +476,9 @@ func (n *Node) persistModesIn(id, cwd, mode, effort string, explicit ...bool) {
 		if effort != "" && st.AppEffort != effort {
 			st.AppEffort, changed = effort, true
 		}
+		if modelEffort && effort != "" && st.ModelEffort != effort {
+			st.ModelEffort, changed = effort, true
+		}
 		return changed
 	})
 }
@@ -295,8 +496,8 @@ func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
 
 func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, observedAt time.Time) (mode, effort string) {
 	mode, effort = m.mode, m.effort
-	if mode != "" && !slices.Contains(permissionModes, mode) && n.isAssistantSession(id) {
-		mode = modeFromCodex(mode, m.sandbox) // a Codex rollout records its approval policy and sandbox
+	if mode != "" && !slices.Contains(permissionModes, mode) && (m.sandbox != "" || n.isAssistantSession(id)) {
+		mode = modeFromCodex(mode, m.sandbox) // Codex rollouts record the approval policy and sandbox for both session routes
 	}
 	// An assistant conversation's mode and effort set from the app (persisted, persistModes) win over its transcript:
 	// only the node changes them, and a transcript keeps recording the mode it was started in until the next prompt.
@@ -425,10 +626,10 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			return nil
 		}
 	}
-	if err := validModes(mode, effort); err != nil {
-		return err
-	}
 	if n.isAssistantSession(id) || isGuest {
+		if err := n.validAssistantSessionModes(ctx, id, mode, effort); err != nil {
+			return err
+		}
 		isInbox := n.assistantOrigin(id) == originInbox && !isGuest
 		if isInbox && mode == proto.ModePlan && n.conversationAgent(id) == traexAgent {
 			return refusal(proto.CodeModesUnsupported, "TRAE CLI Inbox does not support plan mode", map[string]any{"delivered": "none"})
@@ -447,13 +648,8 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			p.mu.Unlock()
 			if effortRestart && !p.needsRestartFor(mode) {
 				n.noteModes(id, mode, effort)
-				n.persistModes(id, mode, effort, true)
-				p.mu.Lock()
-				active := p.busy || len(p.tasks) > 0
-				p.mu.Unlock()
-				if !active {
-					n.stopAssistant(id)
-				}
+				n.persistModesWithModelEffort(id, "", mode, effort, true)
+				n.stopIdleForModeRestart(id, p)
 				n.notifySessions()
 				markChanged()
 				return nil // an active one restarts with it at the next idle message
@@ -464,23 +660,15 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				n.noteModes(id, mode, "")
 				n.persistModes(id, mode, "", true)
 				p.mu.Lock()
-				active := p.busy || len(p.tasks) > 0
 				tui := p.tui && p.tuiNote == ""
 				p.mu.Unlock()
-				if active && tui {
+				stopped, replaced := n.stopIdleForModeRestart(id, p)
+				if stopped || replaced || tui {
 					n.noteModes(id, "", effort)
-					n.persistModes(id, "", effort)
+					n.persistModesWithModelEffort(id, "", "", effort, false)
 					n.notifySessions()
 					markChanged()
-					return nil // both wait for the restart at the next idle message
-				}
-				if !active {
-					n.stopAssistant(id)
-					n.noteModes(id, "", effort)
-					n.persistModes(id, "", effort)
-					n.notifySessions()
-					markChanged()
-					return nil
+					return nil // an active or replaced process restarts with it at the next idle message
 				}
 				mode = "" // Keep the active turn; the next idle message restarts it in bypass mode.
 			}
@@ -523,6 +711,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 					if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
 						return err
 					}
+					guestKind = guestRuntimeKind(guestKind)
 				}
 				cwd := guestCwd
 				if !isGuest {
@@ -574,6 +763,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				var res struct {
 					PermissionMode string `json:"permission_mode"`
 				}
+				if mode != "" {
+					n.setRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
+				}
 				cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 				err := h.peer.Call(cctx, "session.modes", params, &res)
 				cancel()
@@ -613,32 +805,28 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				}
 				if err == nil && mode != "" {
 					h.clearPendingPlanMode(id)
+					if !isGuest {
+						n.setRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
+					}
 				}
 			}
 		}
 		n.noteModes(id, mode, effort)
-		n.persistModes(id, mode, effort, true)
+		n.persistModesWithModelEffort(id, "", mode, effort, true)
 		if autoDegraded {
 			n.setAutoDegraded(id, true)
 		} else if requestedMode != "" {
 			n.setAutoDegraded(id, false)
 		}
-		if p != nil && p.alive() {
-			if effort != "" {
-				p.mu.Lock()
-				p.model.Effort = effort
-				p.mu.Unlock()
-				if n.state != nil {
-					n.state.update(id, func(st *sessionState) bool {
-						st.ModelEffort = effort
-						return true
-					})
-				}
-			}
-		} // else: applied when the next message starts the process
+		if effort != "" && p != nil && p.alive() {
+			n.setProcModelEffort(p, effort, false)
+		}
 		n.notifySessions()
 		markChanged()
 		return nil
+	}
+	if err := validModes(mode, effort); err != nil {
+		return err
 	}
 	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
 		return refusal(proto.CodeModesUnsupported, "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", map[string]any{"delivered": "none"})
@@ -1312,9 +1500,37 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 	p.mu.Lock()
 	if p.model.UseEffort {
 		effort = p.model.Effort
+		if effort == "" && p.effort != "" && p.effort != effortAuto &&
+			(p.model.Exec == nil || p.model.Exec.Spec.Effort == "") {
+			// A running Claude process keeps its prior apply_flag_settings effortLevel
+			// until cleared back to auto (effortLevel: null). Folded-suffix models carry
+			// effort in WireModel (Exec.Spec.Effort != "") and skip wire control.
+			effort = effortAuto
+		}
 	}
 	p.mu.Unlock()
 	return n.setAssistantModes(ctx, p, mode, effort)
+}
+
+// stopIdleForModeRestart stops p only if no operation holds assistantLife and p is still the registered, idle process
+// for id. It reports whether p was stopped and whether n.procs[id] already moved on from p.
+func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, replaced bool) {
+	unlock, ok := n.assistantLife.tryLock(id)
+	if !ok {
+		n.mu.Lock()
+		replaced = n.procs[id] != p
+		n.mu.Unlock()
+		return false, replaced
+	}
+	defer unlock()
+	if n.stopIdleAssistant(id, p) {
+		n.forgetCacheWarm(id)
+		return true, false
+	}
+	n.mu.Lock()
+	replaced = n.procs[id] != p
+	n.mu.Unlock()
+	return false, replaced
 }
 
 // applyAssistantModes is setAssistantModes for a change made in the app: the list goes out with it at once.
@@ -1395,27 +1611,15 @@ func (n *Node) recordAssistantMode(p *assistantProc, field, value string, explic
 		}
 	}
 	n = p.ownerOr(n)
-	p.mu.Lock()
 	if field == "mode" {
+		p.mu.Lock()
 		p.mode = value
-	} else {
-		p.effort, p.model.Effort = value, value
-	}
-	p.mu.Unlock()
-	if field == "mode" {
+		p.mu.Unlock()
 		n.noteModes(p.id, value, "")
 		n.persistModesIn(p.id, p.cwd, value, "", explicit...)
 	} else {
+		n.setProcModelEffort(p, value, true)
 		n.noteModes(p.id, "", value)
-		n.persistModesIn(p.id, p.cwd, "", value)
-		if n.state != nil {
-			n.state.update(p.id, func(st *sessionState) bool {
-				if st.ModelEffort == value {
-					return false
-				}
-				st.ModelEffort = value
-				return true
-			})
-		}
+		n.persistModesWithModelEffort(p.id, p.cwd, "", value, false)
 	}
 }

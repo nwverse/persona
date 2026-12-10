@@ -1,19 +1,21 @@
 // Tool approval is not part of the chat's first screen: load the complete card with the first permission interaction,
 // as CommandScreenCard does. Its optional question editor is a further chunk loaded only when that action opens.
-import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { formatList, t } from "../../i18n";
 import { useApprovalReview } from "./ApprovalReview";
 import { offersHandBack } from "../../lib/card-actions";
-import { approvalAction, approvalCommand } from "../../lib/approval-action";
+import { approvalAction, approvalCommand, sentenceCaseActions } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
 import { gatedCommandRiskLabel } from "../../lib/inbox";
 import { lazyPage } from "../../lib/lazy-page";
 import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approval";
+import { draftSha256 } from "../../lib/sha256";
 import { cardToolName } from "../../lib/turns";
 import type { Interaction } from "../../lib/types";
-import { Button, cx, Kbd, toast } from "../../ui/atoms";
+import { Button, cx, Kbd, SECRET_INPUT, toast } from "../../ui/atoms";
 import { Disclosure } from "../../ui/Disclosure";
 import { ErrorDetailsText } from "../../ui/ErrorNotice";
+import { useClamped } from "../../ui/use-clamped";
 import { isCommandInput, permissionDetail, permissionReason, summaryExtra } from "../../lib/tool-detail";
 import { DIFF_TOOLS, DiffBlocks, diffStats, editDiffs, lineDiff } from "./ActionRow";
 import { useChatCardTapGuard } from "./card-tap-guard";
@@ -26,6 +28,7 @@ import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
 import { usePermissionText } from "./permission-text";
 import { useApprovalExplanation } from "./approval-explanation";
+import { VoiceLintBanner } from "./VoiceLintBanner";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
@@ -42,6 +45,15 @@ type SourceLink = { sourceLabel?: string; sourceHref?: string; onOpenSource?: ()
 function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
   const [busy, setBusy] = useState<"allow" | "always" | "deny" | "deny-inline" | "dismiss" | null>(null);
   const [replyBusy, setReplyBusy] = useState(false);
+  const [ackHardBlocks, setAckHardBlocks] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const fieldInputs = useRef(new Map<string, HTMLInputElement>());
+  useLayoutEffect(() => {
+    const inputs = fieldInputs.current;
+    setValues({});
+    setAckHardBlocks(false);
+    return () => { for (const input of inputs.values()) input.value = ""; };
+  }, [ix.id, ix.created_at]);
   const question = useDecisionEditor(ix.created_at ?? "");
   const questionOpen = Boolean(ix.can_clarify && question.value.open);
   const closeQuestion = () => question.change();
@@ -57,8 +69,31 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     if (sending.current) return;
     sending.current = true;
     setBusy(kind);
+    setValues({});
     try {
       await resolve(ix, body);
+    } finally {
+      sending.current = false;
+      setBusy(null);
+    }
+  };
+  const hasHardBlocks = Boolean(ix.lint_report?.hard_blocks?.length);
+  const goAllow = async (body: Record<string, unknown>, kind: "allow" | "always") => {
+    if (sending.current) return;
+    sending.current = true;
+    setBusy(kind);
+    setValues({});
+    try {
+      const payload: Record<string, unknown> = { ...body };
+      if (hasHardBlocks && ackHardBlocks) {
+        payload.ack_hard_blocks = true;
+      }
+      if (ix.draft_sha256 || ix.lint_report) {
+        const effective = typeof payload.edited_text === "string" ? payload.edited_text : (ix.editable_text ?? "");
+        const sha = effective !== "" ? await draftSha256(effective) : ix.draft_sha256;
+        if (sha) payload.approved_text_sha256 = sha;
+      }
+      await resolve(ix, payload);
     } finally {
       sending.current = false;
       setBusy(null);
@@ -70,6 +105,9 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     denying: busy === "deny-inline",
     onDeny: (body) => void go(body, "deny-inline"),
   });
+  useEffect(() => {
+    setAckHardBlocks(false);
+  }, [editable.text]);
   const tone = useOutboundToneAdapt(sender.selection, {
     scopeKey: sender.scopeKey,
     enabled: ix.editable_text !== undefined,
@@ -78,7 +116,8 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     manager: ix.manager,
     disabled: anyBusy || confirming,
   });
-  const canAllow = editable.canAllow && sender.canAllow && !tone.converting;
+  const hardBlockSatisfied = !hasHardBlocks || editable.changed || ackHardBlocks;
+  const canAllow = hardBlockSatisfied && editable.canAllow && sender.canAllow && !tone.converting && !(ix.fields ?? []).some((field) => !field.optional && !(values[field.key] ?? "").trim());
   const { cancel: cancelReview } = review;
   useEffect(() => {
     if (confirming && !canAllow) cancelReview();
@@ -88,7 +127,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     const body = editable.allow();
     const senderBody = sender.payload();
     if (!body || !senderBody) return null;
-    return { ...body, ...senderBody };
+    return { ...body, ...senderBody, ...(ix.fields?.length ? { values: Object.fromEntries(ix.fields.map((field) => [field.key, values[field.key] ?? ""])) } : {}) };
   };
   const replyPhrase = ix.owner_proposal ? ix.owner_approval_phrases?.[0] : undefined;
   const canReply = Boolean(replyPhrase) && canAllow && (!sender.hasOptions || sender.selectedKey === ix.default_sender);
@@ -116,12 +155,13 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     }
     const body = allowResolution();
     if (!body) return;
-    void go(body, "allow");
+    void goAllow(body, "allow");
   };
   const allowAlways = () => {
-    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions) return;
+    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks) return;
     if (review.request("allow")) return;
-    void go({ allow: true, always: true }, "always");
+    const body = allowResolution();
+    if (body) void goAllow({ ...body, always: true }, "always");
   };
   const confirm = () => {
     if (!confirming || anyBusy || sending.current || !canAllow) return;
@@ -134,7 +174,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     }
     const body = allowResolution();
     if (!body) return;
-    void go(body, "allow");
+    void goAllow(body, "allow");
   };
   // Enter allows (the Allow button), except while the independent question
   // editor is open, text/deny editing is active, or allowing is disabled. Deny is never a card-level key away.
@@ -149,7 +189,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
   const gated = ix.gated_command;
   const title = action.verbs[0] === "unknown" && !gated && (!ix.tool_input || impactLine === "local_change")
     ? t("chat-interactions.permission_title", { tool: cardToolName(ix) })
-    : t("approval-action.sentence", { actions: formatList(action.verbs.map(verb => t(`approval-action.action_${verb}`))) });
+    : t("approval-action.sentence", { actions: formatList(sentenceCaseActions(action.verbs.map(verb => t(`approval-action.action_${verb}`)))) });
   const subtitleParts = [impactLine === "local_read" || impactLine === "local_change"
     ? t(`approval-action.${impactLine}`) : t(`approval-impact.${impactLine}`)];
   if (gated?.risk === "unknown" && impactLine !== "unknown") subtitleParts.push(t("chat-interactions.gated_script_unknown"));
@@ -163,6 +203,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       title={title}
       subtitle={subtitleParts.join(" · ")}
       subtitleRole="status"
+      subtitleTone={review.impact ? "attention" : undefined}
       previewWhenTitleHidden={gated?.script}
       cardKeys={keys}
       tapGuard={tapGuard}
@@ -213,8 +254,35 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
         </>
       }
     >
+      <VoiceLintBanner
+        report={ix.lint_report}
+        acked={ackHardBlocks}
+        onAckChange={setAckHardBlocks}
+        edited={editable.changed}
+        disabled={anyBusy || confirming}
+      />
       <PermissionBody ix={ix} complex={action.complex} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} />
       {sender.renderPicker(tone)}
+      {ix.fields?.map((field) => (
+        <label key={field.key} className="mt-2 flex flex-col gap-1 text-meta font-medium text-ink">
+          {field.label}
+          <input
+            ref={(input) => { if (input) fieldInputs.current.set(field.key, input); else fieldInputs.current.delete(field.key); }}
+            type={field.secret ? "password" : "text"}
+            value={values[field.key] ?? ""}
+            onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
+            onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }}
+            placeholder={field.placeholder}
+            disabled={anyBusy}
+            required={!field.optional}
+            autoComplete={field.secret ? "one-time-code" : "off"}
+            autoCapitalize={field.secret ? "off" : undefined}
+            autoCorrect={field.secret ? "off" : undefined}
+            {...(field.secret ? SECRET_INPUT : {})}
+            className="h-8 w-full min-w-0 rounded-control bg-surface px-2.5 text-meta text-ink shadow-btn outline-none placeholder:text-ink-3"
+          />
+        </label>
+      ))}
       {editable.editor}
       {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={closeQuestion} editor={question} /></Suspense>}
       {!review.impact && !sender.hasOptions && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
@@ -311,6 +379,8 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   const explanation = useApprovalExplanation(ix, complex);
   const gated = ix.gated_command;
   const command = approvalCommand(ix);
+  // Array-form commands keep their argument boundaries.
+  const commandText = Array.isArray(command) ? JSON.stringify(command) : command;
   const input = ix.tool_input ?? {};
   const commandKey = typeof command === "string" ? (input.command === command ? "command" : "cmd") : undefined;
   const parameters = commandKey ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== commandKey)) : input;
@@ -324,16 +394,26 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   const outward = ix.outward_write === true;
   const trusted = ix.summary && !context && ix.summary !== command && (!gated || !gated.script && gated.risk !== "unknown") ? ix.summary : undefined;
   const title = detailsTitle(ix);
+  const explanationLabel = explanation && t("approval-action.ai_label");
   return (
     <>
       {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
       {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
+      {explanation && (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <p className="text-submeta font-medium text-ink-2">{explanationLabel}</p>
+          <CardText id={`${ix.id}:explanation`} title={title} text={explanation} lines={2} details={false} data-approval-explanation-preview="" />
+        </div>
+      )}
+      {commandText && (
+        <ApprovalCommandPreview key={ix.id} commandText={commandText} />
+      )}
       <div className="flex flex-wrap items-center gap-x-2 text-label">
         {gated && <span data-gated-risk={gated.risk} className="text-ink-2">{gatedCommandRiskLabel(gated.risk)}</span>}
         <CardDetails id={`${ix.id}:details`} title={title} testId="approval-details-toggle">
           <div aria-live="polite" data-approval-details>
             {explanation && <div className="text-label text-ink-2" data-approval-explanation>
-              <p className="font-medium">{t("approval-action.ai_label")}</p>
+              <p className="font-medium">{explanationLabel}</p>
               <p className="break-words">{explanation}</p>
             </div>}
           </div>
@@ -342,8 +422,8 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
           {gated?.references?.length && (gated.script || !command) ? (
             <p className="break-words text-label text-ink-3">{gated.references.join(" · ")}</p>
           ) : null}
-          {/* what is approved, every character as it will run (a trailing line break too) */}
-          {typeof command === "string" && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{command}</pre>}
+          {/* the complete command, including any trailing line breaks in shell text */}
+          {commandText !== undefined && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{commandText}</pre>}
           {diffs && diffs.length > 0 && <div className="flex flex-col gap-2"><DiffBlocks diffs={diffs} wrap /></div>}
           {reason && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
           {trusted && <p className="whitespace-pre-wrap text-label text-ink-2" data-gated-trusted-summary={gated ? "" : undefined}>{trusted}</p>}
@@ -356,6 +436,65 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
         </CardDetails>
       </div>
     </>
+  );
+}
+
+/** Compact single-line collapsible command row inside `ApprovalDetails`: long or multi-line commands fold to one
+ *  truncated monospace line by default with an understated Expand / Collapse toggle, while short single-line commands
+ *  render cleanly on one line without extra chrome. */
+function ApprovalCommandPreview({ commandText }: { commandText: string }) {
+  const full = commandText.replace(/\s+$/, "");
+  const lines = full.split("\n");
+  const multiline = lines.length > 1;
+  const previewLine = multiline ? (lines.find((line) => line.trim()) ?? lines[0]) : full;
+  const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    setExpanded(false);
+  }, [full]);
+  const clamp = useClamped<HTMLDivElement>(expanded, "x", previewLine);
+  const collapsible = multiline || clamp.cut;
+  const bodyId = useId();
+  const expandFromRow = () => {
+    if (!collapsible || expanded) return;
+    if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+    setExpanded(true);
+  };
+  return (
+    <div
+      data-approval-command-row=""
+      data-expanded={expanded ? "true" : "false"}
+      className={cx(
+        "flex min-w-0 gap-2 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline",
+        expanded ? "items-start" : "items-center",
+      )}
+    >
+      <div
+        id={bodyId}
+        ref={clamp.ref}
+        data-approval-command-preview=""
+        onClick={!expanded && collapsible ? expandFromRow : undefined}
+        className={cx(
+          "min-w-0 flex-1 font-mono text-submeta leading-relaxed",
+          expanded
+            ? "whitespace-pre-wrap break-words text-ink"
+            : cx("truncate text-ink-2", collapsible && "cursor-pointer"),
+        )}
+      >
+        {expanded ? full : previewLine}
+      </div>
+      {collapsible && (
+        <button
+          type="button"
+          data-approval-command-toggle=""
+          aria-expanded={expanded}
+          aria-controls={bodyId}
+          onClick={() => setExpanded((value) => !value)}
+          className="touch-hit shrink-0 rounded-sm font-sans text-submeta font-medium leading-relaxed whitespace-nowrap text-ink-3 transition-colors hover:text-ink focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 motion-reduce:transition-none"
+        >
+          {t(expanded ? "ui-disclosure.collapse" : "ui-disclosure.expand")}
+        </button>
+      )}
+    </div>
   );
 }
 

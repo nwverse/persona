@@ -214,16 +214,10 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	if !s.dispatchRetry(sctx, source, a.MessageID) {
 		var rerr error
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-			Draft: assistantwire.LaunchDraftInput{
-				Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier,
-				Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher,
-				Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability,
-			},
+			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
 			DraftFn: launchadapt.DraftFromDispatchStart, Target: &am,
-			Caller: assistantwire.LaunchCallerInput{
-				Ceiling: "full", ParentMachine: machine, ParentSession: session, Outbound: "allowed",
-			},
-			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true,
+			Caller:                 assistantwire.LaunchCallerInput{Ceiling: "full", ParentMachine: machine, ParentSession: session, Outbound: "allowed"},
+			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 		})
 		if rerr != nil {
 			var re *rpc.Error
@@ -256,7 +250,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		}
 		s.finishDispatchA2A(sctx, tracker, started, attempted, startErr)
 	}()
-	from := prompts.DispatchTask{Prompt: a.Prompt}
+	from := prompts.DispatchTask{Prompt: a.Prompt, Autonomous: s.autonomousOrchestration(ctx)}
 	if fm, ok := s.machineByName(ctx, machine); ok {
 		from.FromMachine = fm.Name
 	}

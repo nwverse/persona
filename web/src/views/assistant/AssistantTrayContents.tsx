@@ -17,6 +17,7 @@ import { stateName } from "../../lib/state-labels";
 import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
 import { latestReview, reviewState } from "../../lib/supervision";
+import { acceptanceRecheckText } from "./acceptance-recheck";
 import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { InboxItem } from "../../lib/inbox";
 import type { Interaction, Session } from "../../lib/types";
@@ -63,7 +64,7 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
     const review = latestReview(item.todo.supervision);
     return { title: item.todo.title, line: ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   }
-  if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t("assistant-tasks.review_user_check") };
+  if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: acceptanceRecheckText(item.todo.supervision) || ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t(item.todo.supervision?.acceptance_recheck ? "assistant-brief.recheck_waiting" : "assistant-tasks.review_user_check") };
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   return { title: item.todo.title, kicker: waitsLabel(item.todo, item.status), danger: item.status === "failed" || item.status === "interrupted" };
 }
@@ -165,6 +166,8 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
     } : undefined;
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
   const time = !open ? needsYouTime(shown) : undefined;
+  const decisionTitle = open && shown.kind === "task" && isDecision(shown.todo);
+  const nameWrap = decisionTitle ? "[overflow-wrap:anywhere] sm:truncate" : "truncate";
   const directionPill = (cls: string) => directionLabel ? (
     <span data-needs-direction={directionId} title={directionLabel} className={cx(pillClass({ tone: "outline" }), "max-w-full text-ink-2", cls)}>
       {shortSourceName(directionLabel)}
@@ -176,7 +179,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       // from another conversation (#18618) or supervised by another direction: the label beside the title, or leading the line under it on a narrow row
       <span className="@container/task-row min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="min-w-0 truncate font-semibold">{folded.title}</span>
+          <span className={cx("min-w-0 font-semibold", nameWrap)}>{folded.title}</span>
           {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_INLINE} /> : directionPill(SOURCE_INLINE)}
         </span>
         <span className="flex min-w-0 items-start gap-1.5">
@@ -187,7 +190,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       </span>
     ) : (
       <span className="min-w-0 flex-1">
-        <span className="block truncate font-semibold">{folded.title}</span>
+        <span className={cx("block font-semibold", nameWrap)}>{folded.title}</span>
         {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
         {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
       </span>
@@ -197,7 +200,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   const chevron = <span className="flex w-4 shrink-0 justify-center"><DisclosureChevron open={open} size={15} className="text-ink-3" /></span>;
   const head = open && openTitle ? (
     <div className="flex min-w-0 items-center rounded-control py-2 pr-1 pl-3 text-sm">
-      <button type="button" data-needs-title onClick={openTitle} className="flex min-w-0 flex-1 items-center gap-2 text-left hover:underline">
+      <button type="button" data-needs-title onClick={openTitle} className={cx("flex min-w-0 flex-1 items-center gap-2 text-left hover:underline", decisionTitle && "max-sm:min-h-11")}>
         {label}
       </button>
       <button type="button" aria-expanded={open} aria-label={t("assistant-tasks.summary_collapse")} onClick={onToggle} className="touch-hit -mr-1 ml-2 flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover">
@@ -346,7 +349,10 @@ function AcceptAllButton({ conversation, rows }: { conversation: string; rows: r
       const reply = await acceptVerifications(conversation, items, manager);
       const done = reply.accepted + reply.handled;
       const left = reply.skipped + reply.failed;
+      // the tasks whose Agent still runs something are left for their own Pass, which says what runs (#25811)
+      const running = reply.results.filter((r) => r.result === "skipped" && r.code === "active_work").length;
       if (!left) toast(t("assistant-tasks.accept_all_done", { count: done }), "ok");
+      else if (running === left) toast(t("assistant-tasks.accept_all_active", { count: done, left }), "info");
       else toast(t("assistant-tasks.accept_all_partial", { count: done, left }), done ? "info" : "error");
     } catch (e) {
       toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
@@ -447,7 +453,7 @@ function useTrayDismiss(panel: React.RefObject<HTMLElement | null>, close: () =>
 }
 
 /** The tray loads when one of the assistant's capsules is opened. */
-export function AssistantTrayContents({ tray, id, label, count, openBoard, close,
+export function AssistantTrayContents({ tray, id, label, count, openTodos, close,
                                        conversation, entries, waiting, directWaiting, needsCount, ownAsks, openRows,
                                        toggleRow, openOwn, showShelved, toggleShelved, clearerReview, replying, wrapUp, summary }: {
   tray: AssistantTray;
@@ -455,7 +461,7 @@ export function AssistantTrayContents({ tray, id, label, count, openBoard, close
   label: string;
   /** The tray's capsule count, said once more beside its title (#24551): one number wherever it is shown. */
   count: number;
-  openBoard: () => void;
+  openTodos: () => void;
   close: () => void;
   conversation: string;
   entries: AssistantEntries;
@@ -543,7 +549,7 @@ export function AssistantTrayContents({ tray, id, label, count, openBoard, close
   };
   return (
     // The header stays visible while the list and its sticky actions scroll below it.
-    <section ref={panel} id={id} aria-label={label} data-verify-drawer-preview={verifyPreview || undefined} className={cx("assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card", verifyPreview && "border border-line")}>
+    <section ref={panel} id={id} aria-label={label} data-assistant-tray={tray} data-verify-drawer-preview={verifyPreview || undefined} className={cx("assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card", verifyPreview && "border border-line")}>
       {/* One header for every tray (#24551): the title and its count, at most this tray's own action, then All tasks ›
           and × in the rows' end columns: × centred on the rows' ›, All tasks › ending at their status column. */}
       <div data-tray-header className={cx("flex shrink-0 items-center gap-1 bg-surface py-1 pr-1.5 pl-3 text-sm", verifyPreview && "border-b border-line")}>
@@ -561,7 +567,7 @@ export function AssistantTrayContents({ tray, id, label, count, openBoard, close
             <Icon name="chevronRight" size={12} />
           </Button>
         ) : (
-          <Button tone="quiet" size="sm" testId="tray-all-tasks" aria-haspopup="dialog" className="touch-hit pr-1 pl-2" onClick={openBoard}>
+          <Button tone="quiet" size="sm" testId="tray-all-tasks" className="touch-hit pr-1 pl-2" onClick={openTodos}>
             {t("assistant-tasks.all_tasks")}
             <Icon name="chevronRight" size={12} />
           </Button>

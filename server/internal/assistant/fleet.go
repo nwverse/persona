@@ -86,10 +86,10 @@ type fleetBook struct {
 	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
 	// can say whether the user's devices could have been alerted.
 	handoffPush map[string]handoffPushOutcome
-	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
-	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
-	// never reads what this one writes (#4554).
-	upgradeEvery, upgradeFor time.Duration
+	// Tests shorten these overrides on their own Service before any session list or card comes, so an upgrade loop or a
+	// card's route another test left running never reads what this one writes (#4554).
+	upgradeEvery, upgradeFor time.Duration  // override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard)
+	proposalRetry, judgeWait time.Duration  // override reconcileOwnerProposalClaim's 200 ms between tries and approveStandingInteraction's 5 s (0: those)
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
@@ -180,15 +180,14 @@ type fleetBook struct {
 
 	live liveState // the Live Activity's content as last told (fleet_live.go)
 
-	started sync.Once
-	// The first reconnect and the first arriving card both wait for prior-process cleanup.
-	restored sync.Once
+	started  sync.Once
+	loops    sync.WaitGroup // expireLoop and liveLoop (fleetStart)
+	restored sync.Once      // the first reconnect and the first arriving card both wait for prior-process cleanup
 
-	q        fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
-	followMu sync.Mutex
-	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
-	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
-	unsettled map[[2]string]bool
+	q         fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
+	followMu  sync.Mutex
+	follows   map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
+	unsettled map[[2]string]bool // follows the devices did not take (fleet_follow.go): the next follow asks them again
 	mcpOps    mcpdedup.Deduper
 }
 
@@ -406,9 +405,8 @@ func (s *Service) fleetOn() bool { return s.devs != nil }
 // database that failed while the manager started does not leave every session the user had looked at unread.
 // restoreInteractions stays once: expiring the stale rows later would cancel the ones created since.
 //
-// ctx is the manager run's: the loops end with it. They used to run on with its cancellation taken off, so a run that
-// ended (a revoked token, a restart in place for a new binary) left them reading its closed store every 15 s and
-// telling the hub an old fleet (#16215). The one-time reads still finish when the run ends meanwhile.
+// The loops end with ctx or the service's run, whichever is first (#16215: run on, they read an ended run's closed store
+// and told the hub an old fleet), and fleet.loops waits for them. The one-time reads still finish if the run ends.
 func (s *Service) fleetStart(ctx context.Context) {
 	if !s.fleetOn() {
 		return
@@ -416,8 +414,10 @@ func (s *Service) fleetStart(ctx context.Context) {
 	once := context.WithoutCancel(ctx)
 	s.fleet.started.Do(func() {
 		s.restoreInteractions(once)
-		go s.expireLoop(ctx)
-		go s.liveLoop(ctx)
+		loops, stop := context.WithCancel(ctx)
+		context.AfterFunc(s.runCtx(), stop)
+		s.fleet.loops.Go(func() { s.expireLoop(loops) })
+		s.fleet.loops.Go(func() { s.liveLoop(loops) })
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
@@ -506,6 +506,9 @@ func turnErrorCode(text string) string {
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
+	case modelretry.CapacityUnavailable(t):
+		// Transient upstream model-capacity shortage (#26409): ahead of model_route in case the message also names the model.
+		return proto.TurnErrorCapacityUnavailable
 	}
 	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
 	case models.ErrKindUsageLimit:
@@ -548,6 +551,13 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
+	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
+	if c.TurnErrorCode == proto.TurnErrorCapacityUnavailable &&
+		(code == "" || code == proto.TurnErrorCapacityUnavailable ||
+			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
+		return proto.TurnErrorCapacityUnavailable
 	}
 	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

@@ -26,20 +26,20 @@ func TestCommandGatePolicyWireOmitZeroAndRoundTrip(t *testing.T) {
 
 	// Legacy flags alone marshal without a "rules" field.
 	legacyOnly := AssistantLark{
-		Policy: CommandGatePolicy{FullAccessAutoApprove: true},
+		Policy: CommandGatePolicy{RelaxNonGatedBypassScripts: true},
 	}
 	raw, err := json.Marshal(legacyOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"policy":{"full_access_auto_approve":true}}`; string(raw) != want {
+	if want := `{"policy":{"relax_non_gated_bypass_scripts":true}}`; string(raw) != want {
 		t.Fatalf("legacy flags marshaled as %s, want %s", raw, want)
 	}
 
 	// Policy with custom rules round-trips cleanly.
 	withRules := AssistantLark{
 		Policy: CommandGatePolicy{
-			FullAccessAutoApprove: true,
+			RelaxNonGatedBypassScripts: true,
 			Rules: []CommandGateRule{
 				{
 					Name:       "deny-force-push",
@@ -49,11 +49,12 @@ func TestCommandGatePolicyWireOmitZeroAndRoundTrip(t *testing.T) {
 					Reason:     "Force push is blocked.",
 				},
 				{
-					Name:     "allow-workspace-cli",
-					PathGlob: "/workspace/*/repo/**",
-					Regex:    `mycli(\.js)?\b`,
-					Modes:    []string{ModeBypass},
-					Action:   CommandGateActionAllow,
+					Name:        "allow-workspace-cli",
+					Executables: []string{"mycli", "/usr/local/bin/rg"},
+					PathGlob:    "/workspace/*/repo/**",
+					Regex:       `mycli(\.js)?\b`,
+					Modes:       []string{ModeBypass},
+					Action:      CommandGateActionAllow,
 				},
 			},
 		},
@@ -79,10 +80,11 @@ func TestCommandGatePolicyCloneAndEqual(t *testing.T) {
 		RelaxNonGatedBypassScripts: true,
 		Rules: []CommandGateRule{
 			{
-				Name:   "r1",
-				Prefix: []string{"git", "push", "--force"},
-				Modes:  []string{ModeBypass},
-				Action: CommandGateActionDeny,
+				Name:        "r1",
+				Executables: []string{"rm", "dd"},
+				Prefix:      []string{"git", "push", "--force"},
+				Modes:       []string{ModeBypass},
+				Action:      CommandGateActionDeny,
 			},
 		},
 	}
@@ -90,9 +92,10 @@ func TestCommandGatePolicyCloneAndEqual(t *testing.T) {
 	if !orig.Equal(cloned) {
 		t.Fatalf("cloned policy should equal original")
 	}
+	cloned.Rules[0].Executables[0] = "shred"
 	cloned.Rules[0].Prefix[2] = "--force-with-lease"
 	cloned.Rules[0].Modes[0] = ModeDefault
-	if orig.Rules[0].Prefix[2] != "--force" || orig.Rules[0].Modes[0] != ModeBypass {
+	if orig.Rules[0].Executables[0] != "rm" || orig.Rules[0].Prefix[2] != "--force" || orig.Rules[0].Modes[0] != ModeBypass {
 		t.Fatalf("mutating clone affected original: %+v", orig)
 	}
 	if orig.Equal(cloned) {
@@ -114,6 +117,16 @@ func TestCommandGatePolicyValidate(t *testing.T) {
 			policy: CommandGatePolicy{
 				Rules: []CommandGateRule{
 					{Name: "block-rm", Executable: "rm", Action: CommandGateActionDeny, Reason: "Destructive command"},
+				},
+			},
+		},
+		{
+			name: "executables_tool_lists_allow_and_deny",
+			policy: CommandGatePolicy{
+				Rules: []CommandGateRule{
+					{Name: "block-destructive", Executables: []string{"rm", "/bin/dd", "mkfs", "shred"}, Action: CommandGateActionDeny},
+					{Name: "allow-dev-tools", Executables: []string{"git", "go", "rg", "/usr/local/bin/mycli"}, Action: CommandGateActionAllow},
+					{Name: "deny-lark-cli-in-list", Executables: []string{"lark-cli", "rm"}, Action: CommandGateActionDeny},
 				},
 			},
 		},
@@ -246,6 +259,37 @@ func TestCommandGatePolicyValidate(t *testing.T) {
 				Rules: []CommandGateRule{{Prefix: []string{"lark-cli", "im"}, Action: CommandGateActionAllow}},
 			},
 			wantSub: "connector_gate",
+		},
+		{
+			name: "allow_reserved_lark_cli_in_executables",
+			policy: CommandGatePolicy{
+				Rules: []CommandGateRule{{Executables: []string{"git", "/usr/local/bin/lark-cli"}, Action: CommandGateActionAllow}},
+			},
+			wantSub: "connector_gate",
+		},
+		{
+			name: "executables_too_many",
+			policy: CommandGatePolicy{
+				Rules: []CommandGateRule{{
+					Executables: make([]string, MaxCommandGateRuleExecutables+1),
+					Action:      CommandGateActionDeny,
+				}},
+			},
+			wantSub: "executables count",
+		},
+		{
+			name: "executables_empty_entry",
+			policy: CommandGatePolicy{
+				Rules: []CommandGateRule{{Executables: []string{"rm", ""}, Action: CommandGateActionDeny}},
+			},
+			wantSub: "executables[1]",
+		},
+		{
+			name: "executables_wildcard_entry",
+			policy: CommandGatePolicy{
+				Rules: []CommandGateRule{{Executables: []string{"rm", "dd*"}, Action: CommandGateActionDeny}},
+			},
+			wantSub: "executables[1]",
 		},
 		{
 			name: "prefix_too_long",

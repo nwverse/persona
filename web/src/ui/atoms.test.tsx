@@ -172,6 +172,16 @@ describe("busy states for screen readers", () => {
   });
 });
 
+it("renders linked buttons as links only while they can be activated", () => {
+  const html = renderToStaticMarkup(<Button href="/example" tone="primary">Open</Button>);
+  expect(html).toMatch(/^<a href="\/example" target="_blank" rel="noopener noreferrer"/);
+  for (const state of [{ disabled: true }, { busy: true }]) {
+    const inactive = renderToStaticMarkup(<Button href="/example" tone="primary" {...state}>Open</Button>);
+    expect(inactive).toMatch(/^<button\b[^>]*\bdisabled=""/);
+    expect(inactive).not.toContain('href=');
+  }
+});
+
 describe("icon button", () => {
   it("has a 44pt hit area on touch screens (touch-hit), whatever its size", () => {
     const html = renderToStaticMarkup(<IconButton icon="x" label="关闭" size={20} />);
@@ -310,5 +320,14 @@ describe("copyText", () => {
     const ta = insecurePage(false);
     expect(await copyText("ABCD-1234", { failed: "复制失败" })).toBe(false);
     expect(ta.remove).toHaveBeenCalled();
+  });
+});
+
+describe("Button dark-mode disabled tones", () => {
+  it("subdues disabled primary buttons in dark mode using design-system tokens", () => {
+    const html = renderToStaticMarkup(<Button tone="primary" disabled>Sign in</Button>);
+    expect(html).toContain("dark:disabled:bg-hover-2");
+    expect(html).toContain("dark:disabled:text-ink-3");
+    expect(html).toContain("dark:disabled:shadow-hairline");
   });
 });

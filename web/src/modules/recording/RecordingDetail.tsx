@@ -14,10 +14,12 @@ import { useStore } from "../../lib/store";
 import { Button } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { Card } from "../../views/knowledge/KBParts";
+import { currentKBScope } from "../../views/knowledge/cache";
+import { isRecordingInProgress, useLiveRecordingRunning } from "../../views/knowledge/recording-delete";
 import { t } from "../../i18n";
 import { hasMaterial, meetingRunning } from "./meeting-thread";
 import { RecordingAsks } from "./RecordingAsks";
-import { MeetingPrivate, RecordingConversation, useRecordingMeeting } from "./RecordingConversation";
+import { MeetingAttendance, MeetingPrivate, RecordingConversation, useRecordingMeeting } from "./RecordingConversation";
 import { RecordingDayRecap } from "./RecordingDayRecap";
 import { RecordingHandoffDialog, RecordingHandoffRow, useRecordingHandoff, type MeetingHandoff } from "./RecordingHandoff";
 import { RecordingLiveView } from "./RecordingLiveView";
@@ -61,6 +63,7 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
   // photo's items or be made again: read them, and again on the next poll, reconnect or event if that read fails).
   const reloadDetail = useCallback(() => reload(), [reload]);
   const meeting = useRecordingMeeting(d, rec, auth, current, manager, reloadDetail);
+  useLiveRecordingRunning(currentKBScope(), id, Boolean(d && isRecordingInProgress(d.meta, meeting.room, d.paused)));
   const artifacts = useRecordingArtifacts(d, auth, current, manager);
   // Hub-separated meeting speakers (#17674, #17675): local-first naming, merging, unmerging and clearing.
   const speakersCtrl = useRecordingSpeakers(d, auth, current, manager, reloadDetail);
@@ -96,7 +99,8 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
     ),
     sections: d && rec && (
       <>
-        <RecordingFacts rec={rec} roomMeeting={meeting.roomMeeting} />
+        <RecordingFacts rec={rec} roomMeeting={meeting.roomMeeting} attendance={meeting.attendance ?? rec.attendance} />
+        <MeetingAttendance detail={d} rec={rec} meeting={meeting} />
         <MeetingPrivate meeting={meeting} />
         {/* An all-day recording (#4741) has a recap instead of minutes. */}
         {rec.allDay ? <RecordingDayRecap
@@ -220,7 +224,7 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
 
 /** A recording's when, how long, where it was made; and whether its transcript is still coming. A room meeting (#3862) is
  *  attended by its own room, which its Conversation section shows, not by a session named here. */
-function RecordingFacts({ rec, roomMeeting }: { rec: RecordingView; roomMeeting: boolean }) {
+function RecordingFacts({ rec, roomMeeting, attendance }: { rec: RecordingView; roomMeeting: boolean; attendance?: RecordingView["attendance"] }) {
   const rows: [string, string][] = [];
   // An all-day recording says so, with its day (and part, past the first), and its times on its own clock.
   if (rec.allDay) {
@@ -231,7 +235,8 @@ function RecordingFacts({ rec, roomMeeting }: { rec: RecordingView; roomMeeting:
   if (rec.duration) rows.push([t("recording.recording_duration"), rec.duration]);
   rows.push([t("recording.recording_device"), rec.device]);
   if (rec.language) rows.push([t("recording.recording_language"), rec.language]);
-  if (rec.attendance) rows.push([t("recording.recording_persona"), t(rec.attendance === "participant" ? "recording.recording_participant" : "recording.recording_listener")]);
+  const role = attendance ?? rec.attendance;
+  if (role) rows.push([t("recording.recording_persona"), t(role === "participant" ? "recording.recording_participant" : "recording.recording_listener")]);
   return (
     <section>
       <Card>

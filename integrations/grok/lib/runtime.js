@@ -102,6 +102,9 @@ export function createGrokRuntime(options = {}) {
     socketPath: options.socketPath, connect: options.connect, log, refreshMs: options.refreshMs || 10_000,
     pushDelayMs: options.pushDelayMs ?? 50, retryMs: options.retryMs,
   })
+  acp.on('gone', () => {
+    for (const s of sessions.values()) s.loaded = 0
+  })
   acp.on('notification', (method, params) => {
     if (method !== 'session/update') return
     const probe = probes.get(params.sessionId)
@@ -364,17 +367,28 @@ export function createGrokRuntime(options = {}) {
     for (const s of sessions.values()) {
       if (s.closed) continue
       const liveRow = row(s)
+      const liveMs = parseTsMs(liveRow.active_at || liveRow.updated_at)
       const disk = byId.get(liveRow.session_id)
       // The live row is fresher for session state, but it carries no history-only fields; keep the disk summary's
-      // real active/start times and archive mark so windowing and the wire history fields stay faithful.
+      // start time and archive mark, and pick the fresher of live and disk activity timestamps so recent live turns
+      // are never shadowed by an unflushed summary.json.
       if (disk) {
-        if (!liveRow.active_at && disk.active_at) liveRow.active_at = disk.active_at
+        const diskMs = parseTsMs(disk.active_at || disk.updated_at)
+        if (Number.isFinite(liveMs) && (!Number.isFinite(diskMs) || liveMs >= diskMs)) {
+          liveRow.active_at = new Date(liveMs).toISOString()
+        } else if (Number.isFinite(diskMs)) {
+          const diskIso = new Date(diskMs).toISOString()
+          liveRow.active_at = diskIso
+          liveRow.updated_at = diskIso
+        }
         if (!liveRow.started_at && disk.started_at) liveRow.started_at = disk.started_at
         if (!liveRow.archived && disk.archived) liveRow.archived = disk.archived
         // The live list row carries the runtime identity too; keep the disk row's agent as a
         // fallback so a merge source can never yield a history row without its agent.
         if (!liveRow.agent && disk.agent) liveRow.agent = disk.agent
         if (!liveRow.agent_label && disk.agent_label) liveRow.agent_label = disk.agent_label
+      } else if (!liveRow.active_at && Number.isFinite(liveMs)) {
+        liveRow.active_at = new Date(liveMs).toISOString()
       }
       byId.set(liveRow.session_id, liveRow)
     }
@@ -522,21 +536,31 @@ export function createGrokRuntime(options = {}) {
   }
 
   async function loaded(s) {
-    await acp.ready()
-    if (s.loaded === acp.generation) return
-    if (s.loadingPromise) return s.loadingPromise
-    s.loading = true
-    s.loadingPromise = (async () => {
-      try {
-        configuration(s, await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers: await mcp.forSession(s), _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } }))
-        s.loaded = acp.generation
-        await readTranscript(s)
-      } finally {
-        s.loading = false
-        s.loadingPromise = null
+    for (;;) {
+      if (s.closed) return
+      await acp.ready()
+      if (s.closed || s.loaded === acp.generation) return
+      if (s.loadingPromise) {
+        await s.loadingPromise
+        continue
       }
-    })()
-    return s.loadingPromise
+      s.loading = true
+      s.loadingPromise = (async () => {
+        try {
+          const mcpServers = await mcp.forSession(s)
+          if (s.closed) return
+          await acp.ready()
+          const gen = acp.generation
+          configuration(s, await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers, _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } }))
+          if (!s.closed && acp.generation === gen) s.loaded = gen
+          await readTranscript(s)
+        } finally {
+          s.loading = false
+          s.loadingPromise = null
+        }
+      })()
+      await s.loadingPromise
+    }
   }
 
   async function start(params) {
@@ -583,18 +607,26 @@ export function createGrokRuntime(options = {}) {
       s.echo = { text: params.text || '', id: params.client_msg_id }
       s.failure = null
       s.failureKey = null
-      addItem(s, { role: 'user', kind: 'text', text: params.text || '', ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}) })
-      for (const i of params.images || []) if (i.data) addItem(s, { role: 'user', kind: 'image', image: { mime: i.media_type || i.mime || 'image/png', data: i.data } })
-      rt.streamEnd(s.id)
-      push(s)
+      let echoed = false
+      const echoUser = () => {
+        if (echoed) return
+        echoed = true
+        addItem(s, { role: 'user', kind: 'text', text: params.text || '', ...(params.client_msg_id ? { client_msg_id: params.client_msg_id } : {}) })
+        for (const i of params.images || []) if (i.data) addItem(s, { role: 'user', kind: 'image', image: { mime: i.media_type || i.mime || 'image/png', data: i.data } })
+        rt.streamEnd(s.id)
+        push(s)
+      }
       try {
+        await loaded(s)
+        if (epoch !== s.epoch || s.closed || s.abort.signal.aborted) { if (msgId) s.seen.delete(msgId); return }
+        echoUser()
         await apply(s, { model: params.model, effort: params.effort, mode: params.mode || params.permission_mode })
         s.personaTools = await rt.tools({ assistant: s.assistant, sessionId: s.id })
         const context = params.context ? (contextWrapped(params.context) ? params.context + '\n\n' : `<persona-context>\n${params.context}\n</persona-context>\n\n`) : ''
         const prompt = [{ type: 'text', text: context + (params.text || '') }, ...(params.images || []).filter((i) => i.data).map((i) => ({ type: 'image', data: i.data, mimeType: i.media_type || i.mime || 'image/png' }))]
         await acp.call('session/prompt', { sessionId: s.raw, prompt }, 0)
       } catch (error) {
-        if (!s.abort.signal.aborted) { s.failure = error.message; s.failureKey = inputKey(s) }
+        if (!s.abort.signal.aborted) { echoUser(); s.failure = error.message; s.failureKey = inputKey(s) }
       } finally {
         s.running = false
         s.segment = null

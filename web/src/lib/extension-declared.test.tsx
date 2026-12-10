@@ -12,7 +12,7 @@ import { EXTENSIONS_CHANGED } from "./extension-prompts";
 
 const state = {
   conn: "online", features: ["extensions"], restored: false,
-  assistant: null as { manager?: string; settings_v2: boolean } | null,
+  assistant: null as { manager?: string; settings_v2?: boolean } | null,
 };
 const hello = new Set<() => void>();
 const themeStorageKey = "persona.extension-theme";
@@ -245,14 +245,9 @@ function serveThemes() {
   vi.mocked(api).mockImplementation(async (path) => ({ themes: path === tokenPath ? [content] : [forest] }));
 }
 
-it("discovers content themes only for the enabled assistant while Appearance is open or a content theme is saved", async () => {
+it.each([undefined, false])("discovers content themes on demand with a legacy preview value of %s", async (settings_v2) => {
   serveThemes();
-  state.assistant = { manager: "assistant-a", settings_v2: false };
-  await renderThemes(true);
-  expect(tokensRequested()).toHaveLength(0);
-  expect(host.querySelector("select")?.options[1]?.value).toBe(forestKey);
-
-  state.assistant.settings_v2 = true;
+  state.assistant = { manager: "assistant-a", settings_v2 };
   await renderThemes();
   await refresh();
   expect(tokensRequested()).toHaveLength(0);
@@ -268,15 +263,15 @@ it("discovers content themes only for the enabled assistant while Appearance is 
 
 it("does not request the content catalog for a saved palette with the picker closed", async () => {
   serveThemes();
-  state.assistant = { settings_v2: true };
+  state.assistant = {};
   localStorage.setItem(themeStorageKey, forestKey);
   await renderThemes();
   expect(api).toHaveBeenCalledExactlyOnceWith("/extensions/-/themes");
 });
 
-it("waits for the live assistant profile when the display snapshot has Settings v2 on", async () => {
+it("waits for the live assistant profile when a display snapshot is available", async () => {
   serveThemes();
-  state.assistant = { settings_v2: true };
+  state.assistant = {};
   state.restored = true;
   localStorage.setItem(themeStorageKey, contentKey);
   await renderThemes();
@@ -284,12 +279,6 @@ it("waits for the live assistant profile when the display snapshot has Settings 
   expect(contentStyle()).toBeNull();
 
   state.restored = false;
-  state.assistant.settings_v2 = false;
-  await renderThemes();
-  expect(tokensRequested()).toHaveLength(0);
-  expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
-
-  state.assistant.settings_v2 = true;
   await renderThemes();
   expect(tokensRequested()).toHaveLength(1);
   expect(contentStyle()).not.toBeNull();
@@ -297,7 +286,7 @@ it("waits for the live assistant profile when the display snapshot has Settings 
 
 it("uses one active theme and can reset, even when the two catalogs contain the same ID", async () => {
   serveThemes();
-  state.assistant = { settings_v2: true };
+  state.assistant = {};
   await renderThemes(true);
   const html = document.documentElement;
 
@@ -318,18 +307,20 @@ it("uses one active theme and can reset, even when the two catalogs contain the 
   expect(localStorage.getItem(themeStorageKey)).toBeNull();
 });
 
-it.each(["empty", "invalid", "404"])("keeps the chosen theme on a transient failure and resets after %s", async (loss) => {
+it.each(["empty", "invalid", "404"])("keeps the chosen theme on transient failures and resets after %s without settings_v2", async (loss) => {
   serveThemes();
-  state.assistant = { settings_v2: true };
+  state.assistant = { manager: "assistant-a" };
   localStorage.setItem(themeStorageKey, contentKey);
   await renderThemes();
   expect(tokensRequested()).toHaveLength(1);
   expect(contentStyle()).not.toBeNull();
 
-  vi.mocked(api).mockRejectedValue(new ApiError(503, "Unavailable", {}));
-  await refresh();
-  expect(contentStyle()).not.toBeNull();
-  expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
+  for (const error of [new ApiError(503, "Unavailable", {}), new TypeError("Failed to fetch")]) {
+    vi.mocked(api).mockRejectedValue(error);
+    await refresh();
+    expect(contentStyle()).not.toBeNull();
+    expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
+  }
 
   if (loss === "404") vi.mocked(api).mockRejectedValue(new ApiError(404, "Not found", {}));
   else vi.mocked(api).mockResolvedValue({ themes: loss === "invalid" ? [{ ...content, tokens: {} }] : [] });
@@ -338,21 +329,40 @@ it.each(["empty", "invalid", "404"])("keeps the chosen theme on a transient fail
   expect(localStorage.getItem(themeStorageKey)).toBeNull();
 });
 
-it("clears styles as soon as Labs turns off and rechecks the saved choice when enabled again", async () => {
+it("keeps a saved choice until a cold catalog read gives a definitive answer", async () => {
+  state.assistant = {};
+  localStorage.setItem(themeStorageKey, contentKey);
+  vi.mocked(api).mockRejectedValue(new ApiError(503, "Unavailable", {}));
+
+  await renderThemes();
+  expect(tokensRequested()).toHaveLength(1);
+  expect(contentStyle()).toBeNull();
+  expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
+
+  vi.mocked(api).mockResolvedValue({});
+  await refresh();
+  expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
+
   serveThemes();
-  state.assistant = { settings_v2: true };
+  await refresh();
+  expect(contentStyle()).not.toBeNull();
+});
+
+it("clears styles while the Hub does not advertise extensions and rechecks the saved choice when it does", async () => {
+  serveThemes();
+  state.assistant = {};
   localStorage.setItem(themeStorageKey, contentKey);
   await renderThemes();
   expect(contentStyle()).not.toBeNull();
 
-  state.assistant.settings_v2 = false;
+  state.features = [];
   await renderThemes();
   expect(contentStyle()).toBeNull();
   await refresh();
   expect(tokensRequested()).toHaveLength(1);
   expect(localStorage.getItem(themeStorageKey)).toBe(contentKey);
 
-  state.assistant.settings_v2 = true;
+  state.features = ["extensions"];
   await renderThemes();
   expect(tokensRequested()).toHaveLength(2);
   expect(contentStyle()).not.toBeNull();
@@ -360,7 +370,7 @@ it("clears styles as soon as Labs turns off and rechecks the saved choice when e
 
 it("does not use the previous assistant's content catalog while reading the new one", async () => {
   serveThemes();
-  state.assistant = { manager: "assistant-a", settings_v2: true };
+  state.assistant = { manager: "assistant-a" };
   localStorage.setItem(themeStorageKey, contentKey);
   await renderThemes();
   expect(contentStyle()).not.toBeNull();
@@ -380,7 +390,7 @@ it("skips extension styling and preserves the saved theme for the next normal vi
   history.replaceState(null, "", "/?safe_ui=1");
   vi.resetModules();
   const { ExtensionThemeProvider: SafeProvider, ExtensionThemePicker: SafePicker } = await import("../ui/ExtensionThemePicker");
-  state.assistant = { settings_v2: true };
+  state.assistant = {};
   localStorage.setItem(themeStorageKey, contentKey);
   serveThemes();
 

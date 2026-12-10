@@ -44,6 +44,9 @@ type Client interface {
 	Pin(ctx context.Context, messageID string) error
 	Unpin(ctx context.Context, messageID string) error
 	Pins(ctx context.Context, chatID string) ([]botcard.Pin, error)
+	// ChatKind is a group chat's chat_mode and group_message_type (GET /open-apis/im/v1/chats/:chat_id): "topic" /
+	// "thread" for a topic group chat.
+	ChatKind(ctx context.Context, chatID string) (chatMode, groupMessageType string, err error)
 	Recall(ctx context.Context, messageID string) error
 	UpdateCard(ctx context.Context, messageID, card string) error
 	Message(ctx context.Context, messageID string) ([]botcard.Item, error)
@@ -144,6 +147,16 @@ type MeetingClient = interface {
 type MeetingAudioConn = interface {
 	Read(ctx context.Context) (isBinary bool, data []byte, err error)
 	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
+	Close() error
+}
+
+// MeetingVoiceConn is one manager-side stream connection to the running voice extension (/ws),
+// declared as an unnamed alias so internal/modules/lark/meetingbot never imports botport.
+type MeetingVoiceConn = interface {
+	Read(ctx context.Context) (isBinary bool, data []byte, err error)
+	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
 	Close() error
 }
 
@@ -154,6 +167,7 @@ type MeetingHost interface {
 	Capture() recordingwire.Capture
 	HasMeetingAudio(kind string) bool
 	DialMeetingAudio(ctx context.Context, kind string) (MeetingAudioConn, error)
+	DialVoice(ctx context.Context) (MeetingVoiceConn, error)
 	MeetingPreferences(ctx context.Context) (transcription, attendance string)
 	RunContext() context.Context
 	Logf(format string, args ...any)
@@ -172,6 +186,7 @@ type MeetingService interface {
 	Start(ctx context.Context)
 	OnInvite(ctx context.Context, invite larkmeetingwire.Invite)
 	OnEnded(ctx context.Context, ended larkmeetingwire.Ended)
+	SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error)
 }
 
 // Provider is what the lark module provides.
@@ -281,6 +296,9 @@ type nopMeetingService struct{}
 func (nopMeetingService) Start(context.Context)                            {}
 func (nopMeetingService) OnInvite(context.Context, larkmeetingwire.Invite) {}
 func (nopMeetingService) OnEnded(context.Context, larkmeetingwire.Ended)   {}
+func (nopMeetingService) SetAttendance(context.Context, string, string) (*botcard.CardResponse, error) {
+	return nil, nil
+}
 
 // NopMeetingService returns a no-op MeetingService used when no meeting session implementation is wired.
 func NopMeetingService() MeetingService { return nopMeetingService{} }

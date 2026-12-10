@@ -74,7 +74,8 @@ struct PersonalAgentSessionView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { showSettings = true } label: { ThemedIcon(Theme.Icon.moreMenu) }
+                Button { showSettings = true } label: { ToolbarIcon(Theme.Icon.more) }
+                    .tint(.primary)
                     .accessibilityLabel(String(localized: "personalAgent.settings.title", defaultValue: "Conversation Settings",
                                                comment: "Personal Agent conversation: the settings sheet's title"))
                     .accessibilityIdentifier("personalAgent.settings.open")
@@ -270,7 +271,7 @@ struct PersonalAgentBubble: View {
             .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
             .background(Capsule().fill(Theme.Fill.chip))
         case "tool-call", "tool-result":
-            DisclosureGroup {
+            DisclosureSection {
                 Text(Self.summary(b.raw)).font(Theme.Font.label.monospaced()).textSelection(.enabled)
             } label: {
                 Label([b.name ?? b.type, b.status, b.summary].compactMap { $0 }.joined(separator: " · "),

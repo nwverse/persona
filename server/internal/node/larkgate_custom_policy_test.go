@@ -38,20 +38,37 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 
 		// P0 regression: dynamic command attack (`mycli ok; "$CMD" im +messages-send ...`) MUST fail closed
-		// in BOTH default and bypassPermissions modes (raises approval card instead of returning allow).
-		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
-			nAtk, fhAtk, _, workAtk := newBypassScriptPolicyTestNode(t, policy, mode, false)
-			resAtk := autoApproveCheck(t, nAtk, workAtk, dynamicConnectorAttack)
-			if resAtk.decision == "allow" || len(fhAtk.interactions()) != 1 {
-				t.Fatalf("mode=%s dynamic attack must fail closed with 1 card: decision=%q cards=%d",
-					mode, resAtk.decision, len(fhAtk.interactions()))
-			}
-			// Dynamic variable loop also fails closed for rules.allow alone.
-			nLoop, fhLoop, _, workLoop := newBypassScriptPolicyTestNode(t, policy, mode, false)
-			resLoop := autoApproveCheck(t, nLoop, workLoop, dynamicLoopCmd)
-			if resLoop.decision == "allow" || len(fhLoop.interactions()) != 1 {
-				t.Fatalf("mode=%s dynamic loop must fail closed for rules.allow alone: decision=%q cards=%d",
-					mode, resLoop.decision, len(fhLoop.interactions()))
+		// for custom allow rules in default mode (raises approval card instead of returning allow).
+		nAtk, fhAtk, _, workAtk := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
+		resAtk := autoApproveCheck(t, nAtk, workAtk, dynamicConnectorAttack)
+		if resAtk.decision == "allow" || len(fhAtk.interactions()) != 1 {
+			t.Fatalf("default mode dynamic attack must fail closed with 1 card: decision=%q cards=%d",
+				resAtk.decision, len(fhAtk.interactions()))
+		}
+		// Dynamic variable loop also fails closed for rules.allow in default mode.
+		nLoop, fhLoop, _, workLoop := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
+		resLoop := autoApproveCheck(t, nLoop, workLoop, dynamicLoopCmd)
+		if resLoop.decision == "allow" || len(fhLoop.interactions()) != 1 {
+			t.Fatalf("default mode dynamic loop must fail closed for rules.allow: decision=%q cards=%d",
+				resLoop.decision, len(fhLoop.interactions()))
+		}
+
+		// Bare-name executable allow rule must allow bare `mycli` in default mode, while rejecting
+		// path-qualified `./mycli`, `/tmp/x/mycli`, and `PATH=/tmp/evil mycli` overrides.
+		bareExecPolicy := proto.CommandGatePolicy{
+			Rules: []proto.CommandGateRule{
+				{Name: "allow-mycli-exec", Executable: "mycli", Action: proto.CommandGateActionAllow},
+			},
+		}
+		nBare, fhBare, _, workBare := newBypassScriptPolicyTestNode(t, bareExecPolicy, proto.ModeDefault, false)
+		if res := autoApproveCheck(t, nBare, workBare, `mycli status`); res.decision != "allow" || len(fhBare.interactions()) != 0 {
+			t.Fatalf("bare mycli allow in default: decision=%q cards=%d, want allow/0", res.decision, len(fhBare.interactions()))
+		}
+		for _, bypassAttempt := range []string{`./mycli status`, `/tmp/x/mycli status`, `PATH=/tmp/evil mycli status`} {
+			nTry, fhTry, _, workTry := newBypassScriptPolicyTestNode(t, bareExecPolicy, proto.ModeDefault, false)
+			resTry := autoApproveCheck(t, nTry, workTry, bypassAttempt)
+			if resTry.decision == "allow" || len(fhTry.interactions()) != 0 {
+				t.Fatalf("bare allow must not match %q: decision=%q cards=%d", bypassAttempt, resTry.decision, len(fhTry.interactions()))
 			}
 		}
 
@@ -65,30 +82,70 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			}
 		}
 
-		// In bypassPermissions, dynamic non-gated loops work via relax_non_gated_bypass_scripts + rules guardrails.
+		// In Full access (bypassPermissions), ordinary commands and dynamic non-gated loops pass without cards (#25228),
+		// while explicit deny rules (rm -f, git push --force) still block before Full access auto-approve.
 		combinedPolicy := proto.CommandGatePolicy{
-			RelaxNonGatedBypassScripts: true,
 			Rules: []proto.CommandGateRule{
 				{Name: "block-force-push", Prefix: []string{"git", "push", "--force"}, Action: proto.CommandGateActionDeny},
+				{Name: "block-rm-f", Prefix: []string{"/bin/rm", "-f"}, Action: proto.CommandGateActionDeny, Reason: "rm -f blocked"},
 			},
 		}
 		nCombo, fhCombo, _, workCombo := newBypassScriptPolicyTestNode(t, combinedPolicy, proto.ModeBypass, false)
 		resComboLoop := autoApproveCheck(t, nCombo, workCombo, dynamicLoopCmd)
-		if resComboLoop.decision != "" || len(fhCombo.interactions()) != 0 {
-			t.Fatalf("relax_non_gated_bypass_scripts + rules: decision=%q cards=%d, want empty/0",
+		if resComboLoop.decision != "allow" || len(fhCombo.interactions()) != 0 {
+			t.Fatalf("full access + rules on dynamic loop: decision=%q cards=%d, want allow/0",
 				resComboLoop.decision, len(fhCombo.interactions()))
 		}
 		resComboDeny := autoApproveCheck(t, nCombo, workCombo, `F=--force; git push "$F" origin main`)
 		if resComboDeny.decision != "deny" || len(fhCombo.interactions()) != 0 {
-			t.Fatalf("const-var force push under relax+rules: decision=%q cards=%d, want deny/0",
+			t.Fatalf("const-var force push under full access+rules: decision=%q cards=%d, want deny/0",
 				resComboDeny.decision, len(fhCombo.interactions()))
+		}
+		resComboRmF := autoApproveCheck(t, nCombo, workCombo, `rm -f /tmp/demo`)
+		if resComboRmF.decision != "deny" || resComboRmF.reason != "rm -f blocked" || len(fhCombo.interactions()) != 0 {
+			t.Fatalf("bare rm -f caught by /bin/rm prefix under full access: decision=%q reason=%q cards=%d",
+				resComboRmF.decision, resComboRmF.reason, len(fhCombo.interactions()))
+		}
+
+		// Configurable executables tool lists work uniformly for both allowlist pipelines (default mode)
+		// and destructive tool denylists (Full access).
+		toolListPolicy := proto.CommandGatePolicy{
+			Rules: []proto.CommandGateRule{
+				{
+					Name:        "deny-destructive-tools",
+					Executables: []string{"/bin/rm", "dd", "mkfs", "shred"},
+					Action:      proto.CommandGateActionDeny,
+					Reason:      "Destructive tool blocked.",
+				},
+				{
+					Name:        "allow-dev-tools",
+					Executables: []string{"git", "go", "rg"},
+					Modes:       []string{proto.ModeDefault},
+					Action:      proto.CommandGateActionAllow,
+				},
+			},
+		}
+		nDefTools, fhDefTools, _, workDefTools := newBypassScriptPolicyTestNode(t, toolListPolicy, proto.ModeDefault, false)
+		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && go test ./... | rg PASS`); res.decision != "allow" || len(fhDefTools.interactions()) != 0 {
+			t.Fatalf("allow-dev-tools pipeline in default: decision=%q cards=%d, want allow/0", res.decision, len(fhDefTools.interactions()))
+		}
+		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && rm -f /tmp/demo`); res.decision != "deny" || res.reason != "Destructive tool blocked." {
+			t.Fatalf("deny-destructive-tools in default: decision=%q reason=%q", res.decision, res.reason)
+		}
+		nBypTools, fhBypTools, _, workBypTools := newBypassScriptPolicyTestNode(t, toolListPolicy, proto.ModeBypass, false)
+		for _, badTool := range []string{`rm -f /tmp/demo`, `dd if=/dev/zero of=/tmp/x bs=1 count=1`, `shred -u /tmp/x`} {
+			if res := autoApproveCheck(t, nBypTools, workBypTools, badTool); res.decision != "deny" || len(fhBypTools.interactions()) != 0 {
+				t.Fatalf("deny-destructive-tools in full access (%q): decision=%q cards=%d", badTool, res.decision, len(fhBypTools.interactions()))
+			}
+		}
+		if res := autoApproveCheck(t, nBypTools, workBypTools, `ls -la && git status`); res.decision == "deny" || len(fhBypTools.interactions()) != 0 {
+			t.Fatalf("ordinary commands in full access with denylist: decision=%q cards=%d", res.decision, len(fhBypTools.interactions()))
 		}
 	})
 
 	t.Run("ineligible_allow_never_shadows_subsequent_deny_or_confirm", func(t *testing.T) {
-		// [allow(mycli), deny(lark-cli)] on `mycli ok && lark-cli ...` MUST hit deny.
+		// [allow(mycli), deny(lark-cli)] on `mycli ok && lark-cli ...` MUST hit deny even in Full access.
 		policyDeny := proto.CommandGatePolicy{
-			FullAccessAutoApprove: true,
 			Rules: []proto.CommandGateRule{
 				{Name: "allow-mycli", Regex: `mycli`, Action: proto.CommandGateActionAllow},
 				{Name: "deny-lark-cli", Executable: "lark-cli", Action: proto.CommandGateActionDeny, Reason: "lark-cli blocked by rule"},
@@ -100,9 +157,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			t.Fatalf("ineligible allow shadowed deny: decision=%q reason=%q cards=%d", res.decision, res.reason, len(fhDeny.interactions()))
 		}
 
-		// [allow(mycli), confirm(lark-cli)] with full_access_auto_approve=true MUST raise confirm card.
+		// [allow(mycli), confirm(lark-cli)] in Full access MUST raise confirm card.
 		policyConfirm := proto.CommandGatePolicy{
-			FullAccessAutoApprove: true,
 			Rules: []proto.CommandGateRule{
 				{Name: "allow-mycli", Regex: `mycli`, Action: proto.CommandGateActionAllow},
 				{Name: "confirm-lark-cli", Executable: "lark-cli", Action: proto.CommandGateActionConfirm, Reason: "Confirm CLI call"},
@@ -119,19 +175,25 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 	})
 
-	t.Run("deny_and_confirm_override_full_access_auto_approve_including_redirs_and_dynamic_flags", func(t *testing.T) {
+	t.Run("deny_and_confirm_override_full_access_including_redirs_and_dynamic_flags", func(t *testing.T) {
 		prodDir := filepath.Join(t.TempDir(), "prod")
 		if err := os.MkdirAll(prodDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		policy := proto.CommandGatePolicy{
-			FullAccessAutoApprove: true,
 			Rules: []proto.CommandGateRule{
 				{
 					Name:   "block-force-push",
 					Prefix: []string{"git", "push", "--force"},
 					Action: proto.CommandGateActionDeny,
 					Reason: "Force push is blocked by policy.",
+				},
+				{
+					Name:       "block-rm",
+					Executable: "/bin/rm",
+					Regex:      `(^|\s)-[a-zA-Z]*f`,
+					Action:     proto.CommandGateActionDeny,
+					Reason:     "Forced rm is blocked by policy.",
 				},
 				{
 					Name:     "protect-prod",
@@ -154,7 +216,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			return proto.Resolution{Allow: &yes}
 		}
 
-		// 1. Direct & const-var force push denied with 0 cards.
+		// 1. Direct & const-var force push and bare/path-qualified rm -f denied with 0 cards even in Full access.
 		for _, cmd := range []string{
 			`git push --force origin main`,
 			`F=--force; git push "$F" origin main`,
@@ -165,6 +227,18 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 				t.Fatalf("cmd=%q: decision=%q reason=%q cards=%d", cmd, res.decision, res.reason, len(fh.interactions()))
 			}
 		}
+		for _, rmCmd := range []string{
+			`rm -f /tmp/demo`,
+			`rm -rf /tmp/demo`,
+			`/bin/rm -f /tmp/demo`,
+			`/usr/bin/rm -rf /tmp/demo`,
+			`echo ok && rm -f /tmp/demo`,
+		} {
+			res := autoApproveCheck(t, n, work, rmCmd)
+			if res.decision != "deny" || len(fh.interactions()) != 0 || res.reason != "Forced rm is blocked by policy." {
+				t.Fatalf("rmCmd=%q: decision=%q reason=%q cards=%d", rmCmd, res.decision, res.reason, len(fh.interactions()))
+			}
+		}
 
 		// 2. Redirection into protected prod path denied with 0 cards.
 		resRedir := autoApproveCheck(t, n, work, "echo x > "+filepath.Join(prodDir, "config"))
@@ -172,7 +246,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			t.Fatalf("redir into prod: decision=%q reason=%q cards=%d", resRedir.decision, resRedir.reason, len(fh.interactions()))
 		}
 
-		// 3. Unresolved dynamic flag & conditional branch overwrite conservatively raise confirm cards even under auto-approve.
+		// 3. Unresolved dynamic flag & conditional branch overwrite conservatively raise confirm cards even under Full access.
 		for i, dynCmd := range []string{
 			`git push "$EXT_FLAG" origin main`,
 			`F=--force; false && F=safe; git push "$F" origin main`,
@@ -186,7 +260,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 
 		// 4. Unresolved dynamic redirections and dynamic path args (including prefixed paths like `/tmp/"$FILE"`
-		// that could traverse via `..` or symlinks) conservatively raise confirm cards even under auto-approve.
+		// that could traverse via `..` or symlinks) conservatively raise confirm cards even under Full access.
 		for idx, dynPathCmd := range []string{
 			`echo x > "$OUT"`,
 			`echo x > /tmp/"$OUT"`,
@@ -201,11 +275,11 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			}
 		}
 
-		// 5. Custom confirm raises a phone card even when full_access_auto_approve is true.
+		// 5. Custom confirm raises a phone card even in Full access.
 		resConfirm := autoApproveCheck(t, n, work, `kubectl apply -f prod.yaml`)
 		cards := fh.interactions()
 		if resConfirm.decision != "allow" || len(cards) != 8 {
-			t.Fatalf("custom confirm under auto-approve: decision=%q cards=%d, want allow after 8th card",
+			t.Fatalf("custom confirm under full access: decision=%q cards=%d, want allow after 8th card",
 				resConfirm.decision, len(cards))
 		}
 		if !strings.Contains(cards[7].Summary, "[confirm-kube-apply]") || !strings.Contains(cards[7].Summary, "Cluster change needs confirmation.") {
@@ -215,10 +289,9 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			t.Fatalf("custom confirm card must not attach AlwaysKeys: %v", cards[7].AlwaysKeys)
 		}
 
-		// 6. Single-executable deny rule (`executable: "git"`) conservatively raises a confirm card on `"$GIT" push --force` under auto-approve.
+		// 6. Single-executable deny rule (`executable: "git"`) conservatively raises a confirm card on `"$GIT" push --force` under Full access.
 		nGitExec, fhGitExec, _, workGitExec := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{
-			FullAccessAutoApprove: true,
-			Rules:                 []proto.CommandGateRule{{Name: "deny-git", Executable: "git", Action: proto.CommandGateActionDeny}},
+			Rules: []proto.CommandGateRule{{Name: "deny-git", Executable: "git", Action: proto.CommandGateActionDeny}},
 		}, proto.ModeBypass, false)
 		fhGitExec.answer = func(proto.Interaction) proto.Resolution {
 			yes := true
@@ -226,14 +299,13 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 		resDynExec := autoApproveCheck(t, nGitExec, workGitExec, `"$GIT" push --force origin main`)
 		if resDynExec.decision != "allow" || len(fhGitExec.interactions()) != 1 {
-			t.Fatalf("single-executable dynamic command under auto-approve: decision=%q cards=%d, want 1 card",
+			t.Fatalf("single-executable dynamic command under full access: decision=%q cards=%d, want 1 card",
 				resDynExec.decision, len(fhGitExec.interactions()))
 		}
 	})
 
 	t.Run("custom_confirm_on_proxied_gated_call_mints_proxy_grant_on_approval", func(t *testing.T) {
 		policy := proto.CommandGatePolicy{
-			FullAccessAutoApprove: true,
 			Rules: []proto.CommandGateRule{
 				{
 					Name:       "confirm-all-ol",
@@ -343,13 +415,18 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 	const dynamicConnectorAttack = `mycli ok; "$CMD" im +messages-send --chat-id example --text hi`
 
 	rulesPolicy := proto.CommandGatePolicy{
-		FullAccessAutoApprove: true,
 		Rules: []proto.CommandGateRule{
 			{
 				Name:   "deny-force-push",
 				Prefix: []string{"git", "push", "--force"},
 				Action: proto.CommandGateActionDeny,
 				Reason: "Force push denied by rule.",
+			},
+			{
+				Name:   "deny-rm-f",
+				Prefix: []string{"/bin/rm", "-f"},
+				Action: proto.CommandGateActionDeny,
+				Reason: "rm -f denied by rule.",
 			},
 			{
 				Name:       "confirm-kube",
@@ -366,7 +443,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		},
 	}
 
-	// Policy without full_access_auto_approve to test dynamic attack fail-closed in default & bypass across all 3 engines.
+	// Allow-only policy to test dynamic attack fail-closed in default mode across all 3 engines.
 	allowOnlyPolicy := proto.CommandGatePolicy{
 		Rules: []proto.CommandGateRule{
 			{Name: "allow-mycli", Regex: `mycli(\.js)?\b`, Action: proto.CommandGateActionAllow},
@@ -412,7 +489,15 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			}
 		}
 
-		// 2. Custom confirm opens 1 card even with full_access_auto_approve=true.
+		// 2. Custom confirm opens 1 card even in Full access, and /bin/rm prefix blocks bare `rm -f`.
+		outRm, err := callHook(n, work, `rm -f /tmp/demo`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hsoRm, _ := outRm["hookSpecificOutput"].(map[string]any)
+		if hsoRm["permissionDecision"] != "deny" || hsoRm["permissionDecisionReason"] != "rm -f denied by rule." || len(fh.interactions()) != 0 {
+			t.Fatalf("claude rm -f deny: out=%+v cards=%d", outRm, len(fh.interactions()))
+		}
 		out, err := callHook(n, work, `kubectl apply -f app.yaml`)
 		if err != nil {
 			t.Fatal(err)
@@ -442,21 +527,19 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatalf("claude default allow: out=%+v cards=%d", out, len(fh.interactions()))
 		}
 
-		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default & bypass.
-		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
-			nAtk, fhAtk, _, workAtk := newBypassScriptPolicyTestNode(t, allowOnlyPolicy, mode, false)
-			fhAtk.answer = func(proto.Interaction) proto.Resolution {
-				no := false
-				return proto.Resolution{Allow: &no}
-			}
-			out, err = callHook(nAtk, workAtk, dynamicConnectorAttack)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hso, _ = out["hookSpecificOutput"].(map[string]any)
-			if hso["permissionDecision"] != "deny" || len(fhAtk.interactions()) != 1 {
-				t.Fatalf("claude dynamic attack (mode=%s): out=%+v cards=%d, want 1 card", mode, out, len(fhAtk.interactions()))
-			}
+		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default mode.
+		nAtk, fhAtk, _, workAtk := newBypassScriptPolicyTestNode(t, allowOnlyPolicy, proto.ModeDefault, false)
+		fhAtk.answer = func(proto.Interaction) proto.Resolution {
+			no := false
+			return proto.Resolution{Allow: &no}
+		}
+		out, err = callHook(nAtk, workAtk, dynamicConnectorAttack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hso, _ = out["hookSpecificOutput"].(map[string]any)
+		if hso["permissionDecision"] != "deny" || len(fhAtk.interactions()) != 1 {
+			t.Fatalf("claude dynamic attack (default): out=%+v cards=%d, want 1 card", out, len(fhAtk.interactions()))
 		}
 	})
 
@@ -545,7 +628,11 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatalf("agy deny: res=%+v cards=%d", res, cards)
 		}
 
-		// 2. Custom confirm opens 1 card even with full_access_auto_approve=true.
+		// 2. Bare `rm -f` is blocked by /bin/rm prefix, and custom confirm opens 1 card even in Full access.
+		res, cards = askAgy(proto.ModeBypass, `rm -f /tmp/demo`)
+		if cards != 0 || res.Allow == nil || *res.Allow || res.Reason != "gate_rule" || res.Message != "rm -f denied by rule." {
+			t.Fatalf("agy rm -f deny: res=%+v cards=%d", res, cards)
+		}
 		res, cards = askAgy(proto.ModeBypass, `kubectl apply -f app.yaml`)
 		if cards != 1 || res.Allow == nil || !*res.Allow {
 			t.Fatalf("agy confirm: res=%+v cards=%d", res, cards)
@@ -566,18 +653,11 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatalf("agy default allow: res=%+v cards=%d", res, cards)
 		}
 
-		// 5. P0 regression: dynamic command attack MUST fail closed and open 1 card in both default and bypass.
+		// 5. P0 regression: dynamic command attack MUST fail closed and open 1 card in default mode.
 		setPolicy(allowOnlyPolicy)
 		res, cards = askAgy(proto.ModeDefault, dynamicConnectorAttack)
 		if cards != 1 {
 			t.Fatalf("agy default dynamic attack: cards=%d, want 1", cards)
-		}
-		if _, err := nodeCall(t, n, "session.modes", map[string]string{"session_id": sid, "permission_mode": proto.ModeBypass}); err != nil {
-			t.Fatal(err)
-		}
-		res, cards = askAgy(proto.ModeBypass, dynamicConnectorAttack)
-		if cards != 1 {
-			t.Fatalf("agy bypass dynamic attack: cards=%d, want 1", cards)
 		}
 	})
 
@@ -606,7 +686,13 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatalf("codex deny: res=%v cards=%d", resDeny, len(fh.interactions()))
 		}
 
-		// 2. Custom confirm raises 1 card even under full_access_auto_approve=true.
+		// 2. Bare `rm -f` is declined by /bin/rm prefix, and custom confirm raises 1 card even in Full access.
+		resRm := f.request(11, "item/commandExecution/requestApproval", map[string]any{
+			"threadId": testThread, "itemId": "call_rm_deny", "command": `rm -f /tmp/demo`, "cwd": cwd,
+		})
+		if resRm["decision"] != "decline" || len(fh.interactions()) != 0 {
+			t.Fatalf("codex rm -f deny: res=%v cards=%d", resRm, len(fh.interactions()))
+		}
 		resConfirm := f.request(2, "item/commandExecution/requestApproval", map[string]any{
 			"threadId": testThread, "itemId": "call_confirm", "command": `kubectl apply -f app.yaml`, "cwd": cwd,
 		})
@@ -631,7 +717,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatalf("codex default allow: res=%v cards=%d", resDefaultAllow, len(fh.interactions()))
 		}
 
-		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default & bypass.
+		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default mode.
 		cfgAllow := olCfg()
 		cfgAllow.Policy = allowOnlyPolicy
 		n.mu.Lock()
@@ -646,13 +732,6 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		})
 		if resAtkDef["decision"] != "decline" || len(fh.interactions()) != 2 {
 			t.Fatalf("codex default dynamic attack: res=%v cards=%d, want decline and 2nd card", resAtkDef, len(fh.interactions()))
-		}
-		n.noteModes(testThread, proto.ModeBypass, "")
-		resAtkByp := f.request(6, "item/commandExecution/requestApproval", map[string]any{
-			"threadId": testThread, "itemId": "call_atk_byp", "command": dynamicConnectorAttack, "cwd": cwd,
-		})
-		if resAtkByp["decision"] != "decline" || len(fh.interactions()) != 3 {
-			t.Fatalf("codex bypass dynamic attack: res=%v cards=%d, want decline and 3rd card", resAtkByp, len(fh.interactions()))
 		}
 	})
 }

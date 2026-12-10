@@ -16,7 +16,10 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantConfig
@@ -45,8 +48,10 @@ object AssistantSettingsPreview {
     @Volatile var open: String? = null
 }
 
+internal enum class AssistantSettingsStart { Home, Repositories, Skills }
+
 private enum class SettingsPart {
-    Home, Notes, Memory, MemoryFile, Places, PlaceEditor, Proactive, Skills, Prompts,
+    Home, Notes, Memory, MemoryFile, MemoryDreamHistory, MemoryDreamRun, Places, PlaceEditor, Proactive, Skills, Prompts,
     TaskTrust, DirectionNotes, DirectionNotesEditor, Repositories, RepositoryEditor,
 }
 private enum class SettingsSheet { Machine, Zone }
@@ -74,13 +79,15 @@ internal fun AssistantSettingsScreen(
     initialManager: String? = null,
     /** Existing manager API shared by Settings; test hosts may provide it through [management] or the composition local. */
     managers: HubManagers? = management as? HubManagers ?: LocalAssistantManagers.current,
+    /** Entry destination when opened from Settings home directly (e.g. Repositories or Skills). */
+    initialStart: AssistantSettingsStart = AssistantSettingsStart.Home,
 ) {
     // The current assistant's profile (docs/assistant/managers.md "Clients"); another one current, the page reads that one's.
     val owner = initialManager?.takeIf(String::isNotBlank) ?: persona.core.designsystem.currentAssistant().id
-    key(management, owner) {
+    key(management, owner, initialStart) {
         val scoped = remember(management, owner) { management.forManager(owner) }
         AssistantSettingsDetails(scoped, machines, onBack, onMoved, inPlace, onOpenConversation, onModelConfiguration,
-            onStandingAuthorizations, owner, conversations, managers)
+            onStandingAuthorizations, owner, conversations, managers, initialStart)
     }
 }
 
@@ -90,6 +97,7 @@ private fun AssistantSettingsDetails(
     inPlace: Boolean, onOpenConversation: (SessionKey) -> Unit, onModelConfiguration: ((String, String) -> Unit)?,
     onStandingAuthorizations: (() -> Unit)?,
     owner: String, conversations: AssistantRepository?, managers: HubManagers?,
+    initialStart: AssistantSettingsStart,
 ) {
     val context = LocalContext.current
     val moved by rememberUpdatedState(onMoved)
@@ -100,10 +108,17 @@ private fun AssistantSettingsDetails(
             recentTaskChatsChanged = { conversations?.recentTaskChatsUpdater() ?: { _ -> } }) { moved() }
     }
     val state by controller.state.collectAsStateWithLifecycle()
+    val dreamModel = remember(management) { MemoryDreamFeedbackModel(management) }
+    val dreamFeedback by dreamModel.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
     val savedPrompts = LocalSavedPromptsStore.current
     val preview = remember { AssistantSettingsPreview.open.also { AssistantSettingsPreview.open = null } }
+    val rootPart = when (initialStart) {
+        AssistantSettingsStart.Home -> SettingsPart.Home
+        AssistantSettingsStart.Repositories -> SettingsPart.Repositories
+        AssistantSettingsStart.Skills -> SettingsPart.Skills
+    }
     var part by rememberSaveable { mutableStateOf(when (preview) {
         "notes" -> SettingsPart.Notes
         "memory", "memory-file", "memory-edit", "memory-delete" -> SettingsPart.Memory
@@ -115,9 +130,11 @@ private fun AssistantSettingsDetails(
         "task-trust" -> SettingsPart.TaskTrust
         "direction-notes" -> SettingsPart.DirectionNotes
         "repositories" -> SettingsPart.Repositories
-        else -> SettingsPart.Home
+        else -> rootPart
     }) }
     var memoryName by rememberSaveable { mutableStateOf<String?>(null) }
+    var dreamRun by rememberSaveable { mutableStateOf<String?>(null) }
+    var historyOpenedRun by rememberSaveable { mutableStateOf(false) }
     var placeId by rememberSaveable { mutableStateOf<String?>(null) }
     var leaderId by rememberSaveable { mutableStateOf<String?>(null) }
     var repoId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -147,6 +164,21 @@ private fun AssistantSettingsDetails(
             launch { controller.loadMemory() }
         }
     }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val dreamGroup = LocalManagerGroup.current
+    val memoryDreamsVisible = part == SettingsPart.Memory || part == SettingsPart.MemoryDreamHistory || part == SettingsPart.MemoryDreamRun
+    LaunchedEffect(dreamModel, lifecycle, memoryDreamsVisible) {
+        if (memoryDreamsVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { dreamModel.watch() }
+    }
+    fun openDreamRun(id: String, fromHistory: Boolean) {
+        dreamRun = id
+        historyOpenedRun = fromHistory
+        part = SettingsPart.MemoryDreamRun
+    }
+    fun closeDreamRun() {
+        dreamRun = null
+        part = if (historyOpenedRun) SettingsPart.MemoryDreamHistory else SettingsPart.Memory
+    }
     // Captures of a memory file and of the move warning wait for the data they show.
     LaunchedEffect(state.memory.entries, state.places.entries, state.config, machines) {
         if (preview in setOf("memory-file", "memory-edit", "memory-delete") && memoryName == null) state.memory.entries?.firstOrNull()?.let {
@@ -166,14 +198,15 @@ private fun AssistantSettingsDetails(
         val style = if (notice.error) FeedbackStyle.Error else FeedbackStyle.Info
         if (feedback?.notice(notice.text.resolve(resources), style) == true) controller.clearNotice()
     }
-    BackHandler(part != SettingsPart.Home || inPlace) {
+    BackHandler(part != rootPart || inPlace) {
         when (part) {
-            SettingsPart.Home -> onBack()
-            SettingsPart.MemoryFile -> part = SettingsPart.Memory
+            rootPart -> onBack()
+            SettingsPart.MemoryFile, SettingsPart.MemoryDreamHistory -> part = SettingsPart.Memory
+            SettingsPart.MemoryDreamRun -> closeDreamRun()
             SettingsPart.PlaceEditor -> part = SettingsPart.Places
             SettingsPart.DirectionNotesEditor -> { controller.clearDirectionConflict(); part = SettingsPart.DirectionNotes }
             SettingsPart.RepositoryEditor -> part = SettingsPart.Repositories
-            else -> part = SettingsPart.Home
+            else -> part = rootPart
         }
     }
     // With the shell's notice the page draws none of its own (not even for the frame before it is handed over).
@@ -211,6 +244,7 @@ private fun AssistantSettingsDetails(
         onWorkspacePreference = { pref -> scope.launch { val _ = controller.setTaskWorkspacePreference(pref) } },
         onTaskLessons = { on -> scope.launch { val _ = controller.setTaskLessons(on, expectedOwner = owner) } },
         onAgentTasks = { on -> scope.launch { val _ = controller.setAgentTasks(on) } },
+        onWaitUntil = { on -> scope.launch { val _ = controller.setWaitUntil(on) } },
         onFoldRoutineRelayReplies = { on -> scope.launch { val _ = controller.setFoldRoutineRelayReplies(on) } },
         onClaudeInteractive = { on -> scope.launch { val _ = controller.setClaudeInteractive(on) } },
         onInboxSignals = { on -> scope.launch { val _ = controller.setInboxSignals(on) } },
@@ -237,6 +271,7 @@ private fun AssistantSettingsDetails(
             digestMinutes = { field, minutes -> scope.launch { controller.setSupervisionDigestMinutes(field, minutes) } },
             standingMemory = { scope.launch { controller.setStandingMemoryBytes(it) } },
             closeEndedTerminals = { scope.launch { controller.setCloseEndedTerminals(it) } },
+            parkWatchAutoApprove = { scope.launch { controller.setParkWatchAutoApprove(it) } },
             ownerApproval = { scope.launch { controller.setOwnerReplyApproval(it) } },
             persistentOwnerCards = { scope.launch { controller.setPersistentOwnerActionCards(it) } },
             ownerApprovalPhrases = { scope.launch { controller.setOwnerApprovalPhrases(it) } },
@@ -252,18 +287,33 @@ private fun AssistantSettingsDetails(
             }
         }
         SettingsPart.Notes -> NotesPart(shown, onBack = { part = SettingsPart.Home }) { text -> controller.saveNotes(text) }
-        SettingsPart.Memory -> MemoryPart(shown, machine, machineName, owner, onBack = { part = SettingsPart.Home },
+        SettingsPart.Memory -> MemoryPart(shown, machine, machineName, owner, dreamFeedback, onBack = { part = SettingsPart.Home },
             onRefresh = {
                 scope.launch {
                     launch { controller.load() }
                     launch { controller.loadMemory() }
+                    launch { dreamModel.load() }
                 }
             },
-            onMemoryDreaming = { scope.launch { controller.setMemoryDreaming(it) } },
+            onMemoryDreaming = { scope.launch { controller.setMemoryDreaming(it); dreamModel.load() } },
+            onRefreshDreams = { scope.launch { dreamModel.load() } },
+            onOpenDreamHistory = { part = SettingsPart.MemoryDreamHistory },
+            onOpenDreamRun = { openDreamRun(it, fromHistory = false) },
             onOpen = { memoryName = it; part = SettingsPart.MemoryFile })
         SettingsPart.MemoryFile -> MemoryFilePart(shown, memoryName, preview, onBack = { part = SettingsPart.Memory },
             onSave = controller::saveMemory,
             onDelete = { name -> if (controller.deleteMemory(name)) part = SettingsPart.Memory })
+        SettingsPart.MemoryDreamHistory -> MemoryDreamHistoryPage(dreamFeedback, onBack = { part = SettingsPart.Memory }) {
+            openDreamRun(it, fromHistory = true)
+        }
+        SettingsPart.MemoryDreamRun -> MemoryDreamRunPage(dreamFeedback, dreamRun, onBack = ::closeDreamRun,
+            onOpenSource = { openMemoryDreamConversation(it, dreamGroup, onOpenConversation) },
+            onUndo = { id ->
+                scope.launch {
+                    dreamModel.undo(id)
+                    controller.loadMemory()
+                }
+            })
         SettingsPart.Places -> PlacesPart(
             if (preview == "places-empty") shown.copy(places = PlacesState(entries = emptyList())) else shown,
             onBack = { part = SettingsPart.Home },
@@ -278,7 +328,8 @@ private fun AssistantSettingsDetails(
             onSave = { place -> controller.savePlace(place) },
             onDelete = { place -> controller.deletePlace(place) },
         )
-        SettingsPart.Skills -> SkillsPart(shown.skills, machineName, onBack = { part = SettingsPart.Home },
+        SettingsPart.Skills -> SkillsPart(shown.skills, machineName,
+            onBack = { if (rootPart == SettingsPart.Skills) onBack() else part = SettingsPart.Home },
             onRefresh = { scope.launch { controller.loadSkills() } })
         // Keeps its own sub-pages and back; back on its first page returns here (the handler above).
         SettingsPart.Proactive -> AssistantProactiveScreen(onBack = { part = SettingsPart.Home }, onOpenConversation = onOpenConversation,
@@ -312,7 +363,7 @@ private fun AssistantSettingsDetails(
         )
         SettingsPart.Repositories -> RepositoriesListPart(
             state = shown,
-            onBack = { part = SettingsPart.Home },
+            onBack = { if (rootPart == SettingsPart.Repositories) onBack() else part = SettingsPart.Home },
             onRefresh = { scope.launch { controller.loadRepositories() } },
             onAdd = { repoId = null; part = SettingsPart.RepositoryEditor },
             onEdit = { id -> repoId = id; part = SettingsPart.RepositoryEditor },
@@ -421,6 +472,7 @@ private fun SettingsHome(
     digestMinutes: (SupervisionDigestMinutesField, Int) -> Unit = { _, _ -> },
     standingMemory: (StandingMemoryBytes) -> Unit = {},
     closeEndedTerminals: (Boolean) -> Unit = {},
+    parkWatchAutoApprove: (Boolean) -> Unit,
     ownerApproval: (Boolean) -> Unit = {},
     persistentOwnerCards: (Boolean) -> Unit = {},
     ownerApprovalPhrases: (List<String>) -> Unit = {},
@@ -713,6 +765,11 @@ private fun SettingsHome(
             if (governance != null) {
                 assistantGovernanceSections(state, config, owner, governance)
             }
+            parkWatchAutoApproveSection(
+                config = config,
+                busy = state.busy,
+                onToggle = parkWatchAutoApprove,
+            )
 
             item("zone") { JSectionHeader(stringResource(R.string.assistant_settings_zone)) }
             val hubZone = config.timezone?.takeIf { it.isNotBlank() }
@@ -840,8 +897,9 @@ private fun NotesPart(state: AssistantSettingsUiState, onBack: () -> Unit, onSav
 
 @Composable
 private fun MemoryPart(
-    state: AssistantSettingsUiState, machine: Machine?, machineName: String, owner: String, onBack: () -> Unit,
-    onRefresh: () -> Unit, onMemoryDreaming: (Boolean) -> Unit, onOpen: (String) -> Unit,
+    state: AssistantSettingsUiState, machine: Machine?, machineName: String, owner: String,
+    dreamFeedback: MemoryDreamFeedbackState, onBack: () -> Unit, onRefresh: () -> Unit, onMemoryDreaming: (Boolean) -> Unit,
+    onRefreshDreams: () -> Unit, onOpenDreamHistory: () -> Unit, onOpenDreamRun: (String) -> Unit, onOpen: (String) -> Unit,
 ) {
     val memory = state.memory
     val entries = memory.entries.orEmpty()
@@ -879,6 +937,7 @@ private fun MemoryPart(
                 Caption(stringResource(R.string.assistant_settings_memory_dreaming_footer))
             }
         }
+        memoryDreamOverview(dreamFeedback, onRefreshDreams, onOpenDreamHistory, onOpenDreamRun)
         if (memory.failed) item("failed") {
             JNotice(if (machine != null && !machine.online) stringResource(R.string.assistant_settings_memory_offline, machineName)
                 else stringResource(R.string.assistant_settings_memory_failed),

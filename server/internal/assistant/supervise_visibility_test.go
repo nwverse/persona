@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ This message does not replace or complete your assigned task. Answer it separate
 </persona-context>
 <persona-side-conversation />
 Can you explain a different change?`
-	if len(messages) != 1 || messages[0] != want {
+	if len(messages) != 1 || messages[0] != want || sentSources(f)[0] != "side_conversation conv-other" {
 		t.Fatalf("side instruction = %q, want %q", messages, want)
 	}
 	if _, err := s.runTool(ctx, "server", "conv1", "agent_send", args); err != nil {
@@ -265,8 +266,8 @@ func TestSupervisionFinishVisibility(t *testing.T) {
 	s, _ := newQuietService(t)
 	ctx := context.Background()
 	args := json.RawMessage(`{"visibility":"silent","summary":"Checked: no task delivery occurred."}`)
-	if _, err := s.toolSupervisionFinish(ctx, "normal-user-turn", args); err == nil {
-		t.Fatal("normal user input could be hidden")
+	if res, err := s.toolSupervisionFinish(ctx, "normal-user-turn", args); err != nil || !strings.Contains(res, `"noop":true`) || strings.Contains(res, `"visibility"`) {
+		t.Fatalf("ordinary turn finish = %q, %v; want a harmless no-op without a fold disposition", res, err)
 	}
 	s.holdPushes(ctx, "conv1")
 	res, err := s.toolSupervisionFinish(ctx, "conv1", args)

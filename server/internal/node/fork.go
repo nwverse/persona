@@ -35,7 +35,7 @@ func (n *Node) forkable(s proto.Session) bool { return n.forkableIn(s, nil) }
 // forkableIn is forkable with the session list's guest-directory memo (sessionListIn). The guest checks read the disk,
 // so they run last, only for a session that could otherwise be forked: the conditions are all required, so their
 // order changes no answer (#24466 asked them first, for every row of every list).
-func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
+func (n *Node) forkableIn(s proto.Session, pass *codexListPass) bool {
 	if !forkTarget(s) {
 		return false
 	}
@@ -43,10 +43,10 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 	var t string
 	if s.SourceKind == proto.SourceRuntime {
 		if s.Capabilities != nil && s.Capabilities.Fork {
-			ok = true
+			ok = n.assistantOrigin(s.SessionID) != originInbox
 		} else {
 			t = n.runtimes.transcriptOf(s.SessionID)
-			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistant(s.SessionID) && n.claudeTranscript(t, false) != ""
+			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistantIn(s.SessionID, pass) && n.claudeTranscript(t, false) != ""
 		}
 	} else {
 		switch s.SourceKind {
@@ -54,7 +54,7 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistant(s.SessionID) {
+		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
 		ok = n.claudeTranscript(s.SessionID, false) != ""
@@ -62,11 +62,11 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 	if !ok {
 		return false
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(s.SessionID, s.Cwd, false, dirs); isGuest {
+	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(s.SessionID, s.Cwd, false, pass); isGuest {
 		return false
 	}
 	if t != "" {
-		if isGuest, _, _, _, _ := n.guestSessionInfoLookup(t, s.Cwd, false, dirs); isGuest {
+		if isGuest, _, _, _, _ := n.guestSessionInfoLookup(t, s.Cwd, false, pass); isGuest {
 			return false
 		}
 	}
@@ -75,6 +75,17 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 
 func forkTarget(s proto.Session) bool {
 	return !s.Starting && !s.Archived && !s.IsSubagent && !strings.Contains(s.SessionID, subagentSep) && s.Agent != "codex"
+}
+
+// clearForkCap clears Capabilities.Fork on s copy-on-write so shared capability pointers from normalizeRuntimeRows
+// are never mutated.
+func clearForkCap(s *proto.Session) {
+	if s == nil || s.Capabilities == nil || !s.Capabilities.Fork {
+		return
+	}
+	cp := *s.Capabilities
+	cp.Fork = false
+	s.Capabilities = &cp
 }
 
 // claudeTranscript is session id's own Claude transcript (<id>.jsonl), or "". look: find it when it is not known yet;
@@ -318,7 +329,7 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 		caps := h.hello.Caps
 		h.mu.Unlock()
 		if caps.Fork {
-			if !forkTarget(s) {
+			if !forkTarget(s) || (s.Capabilities != nil && !s.Capabilities.Fork) {
 				return "", refusal("fork_unsupported", "This session cannot be forked", nil)
 			}
 			return n.forkOnRuntime(ctx, h, s, at)

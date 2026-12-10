@@ -7,6 +7,7 @@ package ownerwordstest
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -28,8 +29,10 @@ type Store struct {
 	Lines   []db.SearchHitRow
 	Events  []db.WorkEvent
 	NoTable bool
-	// Origins are the conversations' origins by session id (settings assistant.origins).
+	// Origins are the conversations' origins by session id (settings assistant.origins); Guests the guest
+	// conversations' kinds by session id (settings assistant.guests).
 	Origins map[string]db.ConversationOrigin
+	Guests  map[string]string
 	// The triage's side (triage_store.go): the owner's open tasks, the turns around a line by its item id (before,
 	// after), whether another holder has the background lease, how many triage writes are to fail, and the Task
 	// Workspace's links. Quiet are the tasks that are quiet (todos.quiet), by id.
@@ -43,6 +46,8 @@ type Store struct {
 	OnRenew       func() error
 	tw            *taskWords
 	pw            *progressWords
+	closed        map[string]db.TriageTask // tasks CloseTask closed, for ReopenTask
+	asks          []db.InteractionRecord   // ask_user cards (Ask), for Interactions
 	counts        int
 	leaseRequests int
 	renewals      int
@@ -62,6 +67,15 @@ func (s *Store) PutOwnerUtterance(_ context.Context, r db.OwnerUtteranceRow) (bo
 			return false, nil
 		}
 	}
+	// A chat search line with a client message id moves the chat search line of its conversation that holds it.
+	if rule, sent := searchSent(r.Evidence); rule == "chat_search_index" && sent != "" {
+		for i, x := range s.rows {
+			if xr, xs := searchSent(x.Evidence); x.MachineID == r.MachineID && x.SessionID == r.SessionID && xr == rule && xs == sent {
+				s.rows[i].ItemID = r.ItemID
+				return false, nil
+			}
+		}
+	}
 	if r.Source != db.UtteranceSourceOwnerApp && r.Source != db.UtteranceSourceOwnerTyped || len(r.Evidence) == 0 || r.Evidence[0] != '{' {
 		return false, fmt.Errorf("a row the table's checks refuse: %+v", r)
 	}
@@ -69,6 +83,16 @@ func (s *Store) PutOwnerUtterance(_ context.Context, r db.OwnerUtteranceRow) (bo
 	r.ID, r.TriageState = s.next, db.UtteranceStatePending
 	s.rows = append(s.rows, r)
 	return true, nil
+}
+
+// searchSent is the rule and client message id of an evidence object.
+func searchSent(evidence []byte) (string, string) {
+	var ev struct {
+		Rule        string `json:"rule"`
+		ClientMsgID string `json:"client_msg_id"`
+	}
+	_ = json.Unmarshal(evidence, &ev)
+	return ev.Rule, ev.ClientMsgID
 }
 
 // OwnerUtterances is the page q asks for, in (at, id) order.
@@ -135,6 +159,11 @@ func (s *Store) SearchUserItemsBetween(_ context.Context, from, to time.Time, li
 // ConversationOrigins are Origins.
 func (s *Store) ConversationOrigins(context.Context) (map[string]db.ConversationOrigin, error) {
 	return s.Origins, nil
+}
+
+// GuestConversations are Guests.
+func (s *Store) GuestConversations(context.Context) (map[string]string, error) {
+	return s.Guests, nil
 }
 
 // OwnerInputEventsBetween is the work events of kind in [from, to).

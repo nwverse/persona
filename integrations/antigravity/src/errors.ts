@@ -3,13 +3,16 @@ const INTERRUPTED_ERROR_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?
 const STEP_DESYNC_RE =
   /^agent executor error: expected (?:pending )?tool step at index \d+, got (?:status CORTEX_STEP_STATUS_[A-Z_]+|CORTEX_STEP_TYPE_[A-Z_]+)$/;
 const STREAMED_ERROR_RE = /^⚠ ([A-Z][A-Z_]* \(code (\d{3})\): [^\n]+)$/;
+const STREAMED_VERIFICATION_REQUIRED_RE = /^⚠\uFE0F?\s+(Verification Required\b[^\n]*)$/i;
+const VERIFICATION_REQUIRED_TEXT_RE = /^(?:⚠\uFE0F?\s*)?Verification Required\b/i;
 const CANCELLED_STATUSES = ["CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"] as const;
 const AUTH_REQUIRED_RE = /\bauth(?:entication)?[ _-]required\b/i;
+const CAPACITY_UNAVAILABLE_RE = /\b(?:no capacity(?:\s+available)?|at capacity|capacity\s+(?:is\s+)?(?:temporarily\s+)?unavailable)\b/i;
 
 export interface TurnErrorInfo {
   turn_error: string;
   turn_error_kind?: "usage_limit" | "transient" | "user";
-  turn_error_code?: "rate_limited" | "runtime_step_desync";
+  turn_error_code?: "rate_limited" | "runtime_step_desync" | "capacity_unavailable";
   turn_error_resets_at?: string;
 }
 
@@ -96,6 +99,15 @@ function applyHttpErrorClassification(
       out.turn_error += ` (${reason})`;
     }
   }
+  if (
+    !out.turn_error_kind &&
+    !out.turn_error_code &&
+    !(errorCode >= 400 && errorCode < 500) &&
+    (errorCode === 503 || CAPACITY_UNAVAILABLE_RE.test(out.turn_error))
+  ) {
+    out.turn_error_kind = "transient";
+    out.turn_error_code = "capacity_unavailable";
+  }
 }
 
 function nativeErrorStep(
@@ -136,6 +148,8 @@ function nativeErrorStep(
   if (typeof quotaReset === "string" && Number.isFinite(Date.parse(quotaReset))) {
     turnError.turn_error_kind = "usage_limit";
     turnError.turn_error_resets_at = new Date(quotaReset).toISOString();
+  } else if (VERIFICATION_REQUIRED_TEXT_RE.test(turnError.turn_error)) {
+    turnError.turn_error_kind = "user";
   }
   applyHttpErrorClassification(turnError, Number(err.errorCode), detailEntries);
   if (recoverOpts?.recover && STEP_DESYNC_RE.test(turnError.turn_error)) {
@@ -156,11 +170,21 @@ function nativeErrorStep(
 }
 
 function streamedErrorInfo(text: unknown): TurnErrorInfo | null {
-  const match = typeof text === "string" ? STREAMED_ERROR_RE.exec(text.trim()) : null;
-  if (!match?.[1]) return null;
-  const turnError: TurnErrorInfo = { turn_error: match[1] };
-  applyHttpErrorClassification(turnError, Number(match[2]));
-  return turnError;
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  const match = trimmed ? STREAMED_ERROR_RE.exec(trimmed) : null;
+  if (match?.[1]) {
+    const turnError: TurnErrorInfo = { turn_error: match[1] };
+    applyHttpErrorClassification(turnError, Number(match[2]));
+    return turnError;
+  }
+  const verifyMatch = trimmed ? STREAMED_VERIFICATION_REQUIRED_RE.exec(trimmed) : null;
+  if (verifyMatch?.[1]) {
+    return {
+      turn_error: verifyMatch[1].trim(),
+      turn_error_kind: "user",
+    };
+  }
+  return null;
 }
 
 // Inspect only protocol error discriminators; never copy provider payloads into recovery errors.

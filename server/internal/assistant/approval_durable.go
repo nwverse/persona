@@ -15,6 +15,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -904,14 +906,19 @@ func (s *Service) executeDurableRepositoryAdd(ctx context.Context, d approvalops
 }
 
 type messageSendInput struct {
-	Channel       string            `json:"channel"`
-	Target        string            `json:"target"`
-	Text          string            `json:"text"`
-	Mentions      []outboundMention `json:"mentions,omitempty"`
-	ReplyTo       string            `json:"reply_to,omitempty"`
-	ReplyInThread bool              `json:"reply_in_thread,omitempty"`
-	SourceAccount string            `json:"source_account,omitempty"`
-	Key           string            `json:"idempotency_key"`
+	Channel        string                 `json:"channel"`
+	Target         string                 `json:"target"`
+	Text           string                 `json:"text"`
+	Mentions       []outboundtext.Mention `json:"mentions,omitempty"`
+	ReplyTo        string                 `json:"reply_to,omitempty"`
+	ReplyInThread  bool                   `json:"reply_in_thread,omitempty"`
+	SourceAccount  string                 `json:"source_account,omitempty"`
+	Key            string                 `json:"idempotency_key"`
+	MsgType        string                 `json:"msg_type,omitempty"`
+	SingleAsk      string                 `json:"single_ask,omitempty"`
+	SourceFacts    []string               `json:"source_facts,omitempty"`
+	PriorThreadRef string                 `json:"prior_thread_ref,omitempty"`
+	AllowLong      bool                   `json:"allow_long,omitempty"`
 }
 
 type messageSendDurableMeta struct {
@@ -925,6 +932,9 @@ type messageSendDurableMeta struct {
 	DefaultSender        proto.SenderKey                     `json:"default_sender,omitempty"`
 	PrepOptions          []assistantwire.InboxOutboundOption `json:"prep_options,omitempty"`
 	PrepCanonicalTargets []string                            `json:"prep_canonical_targets,omitempty"`
+	LintReport           *proto.VoiceLintReport              `json:"lint_report,omitempty"`
+	DraftSHA256          string                              `json:"draft_sha256,omitempty"`
+	SourceFacts          string                              `json:"source_facts,omitempty"`
 }
 
 func buildMessageSendDurable(
@@ -974,7 +984,7 @@ func (s *Service) applyPreparedMessageSend(
 	machine, session, cardID string,
 	in messageSendInput,
 	meta messageSendDurableMeta,
-	prepared parsedOutboundMessage,
+	prepared outboundtext.Message,
 	res proto.Resolution,
 	recordFailure func(error),
 ) (string, error) {
@@ -988,8 +998,19 @@ func (s *Service) applyPreparedMessageSend(
 		fail(err)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 	}
-	if !res.UserAllowed() || (meta.NeedsPrivacyReview && res.Remembered) {
+	autonomousSend := !meta.NeedsPrivacyReview && proto.AutonomousAllowed(proto.Interaction{Kind: proto.IxPermission, ToolName: "message_send", Private: meta.NeedsPrivacyReview}, res, time.Now())
+	if (!res.UserAllowed() && !autonomousSend) || (meta.NeedsPrivacyReview && res.Remembered) {
 		err := errors.New("the owner did not approve: nothing was sent.")
+		fail(err)
+		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
+	}
+	if err := outboundvoice.ValidateVoiceGateResolution(proto.Interaction{
+		Kind:         proto.IxPermission,
+		ToolName:     "message_send",
+		EditableText: prepared.EditableText,
+		LintReport:   meta.LintReport,
+		DraftSHA256:  meta.DraftSHA256,
+	}, res, meta.SourceFacts); err != nil {
 		fail(err)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 	}
@@ -1036,9 +1057,9 @@ func (s *Service) applyPreparedMessageSend(
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 	}
 
-	finalWireText := prepared.wireText
-	finalEditableText := prepared.editableText
-	survivingMentions := preparedOutboundMentions(prepared.bindings)
+	finalWireText := prepared.WireText
+	finalEditableText := prepared.EditableText
+	survivingMentions := outboundtext.PreparedMentions(prepared.Bindings)
 	edited := false
 	if res.EditedText != "" {
 		if res.Remembered || !res.PlainAllowWithEditedText() {
@@ -1047,44 +1068,52 @@ func (s *Service) applyPreparedMessageSend(
 		}
 		if chosen != nil && chosen.Connector != "larkcli" {
 			if !utf8.ValidString(res.EditedText) {
-				fail(errOutboundEditedUTF8)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedUTF8)
+				fail(outboundtext.ErrEditedUTF8)
+				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedUTF8)
 			}
 			if strings.TrimSpace(res.EditedText) == "" {
-				fail(errOutboundEditedEmpty)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedEmpty)
+				fail(outboundtext.ErrEditedEmpty)
+				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedEmpty)
 			}
-			if len(res.EditedText) > maxOutboundMessageBytes {
-				fail(errOutboundEditedLimit)
-				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, errOutboundEditedLimit)
+			if len(res.EditedText) > outboundtext.MaxMessageBytes {
+				fail(outboundtext.ErrEditedLimit)
+				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundtext.ErrEditedLimit)
 			}
 			finalEditableText = res.EditedText
-			edited = finalEditableText != prepared.editableText
+			edited = finalEditableText != prepared.EditableText
 			if edited {
-				survivingMentions = survivingOutboundMentions(res.EditedText, prepared.bindings)
+				survivingMentions = outboundtext.SurvivingMentions(res.EditedText, prepared.Bindings)
 			}
 		} else {
-			wire, changed, editErr := applyEditedOutboundText(prepared, res.EditedText)
+			wire, changed, editErr := outboundtext.ApplyEdit(prepared, res.EditedText)
 			if editErr != nil {
 				fail(editErr)
 				return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, editErr)
 			}
 			finalWireText = wire
 			finalEditableText = res.EditedText
-			if res.EditedText != prepared.editableText {
-				survivingMentions = survivingOutboundMentions(res.EditedText, prepared.bindings)
+			if res.EditedText != prepared.EditableText {
+				survivingMentions = outboundtext.SurvivingMentions(res.EditedText, prepared.Bindings)
 			}
 			edited = changed
 		}
 	}
 
+	approvalKind := "card"
+	if autonomousSend {
+		approvalKind = "autonomous"
+	}
 	a := outboundApproval{
-		ID:       cardID,
-		Kind:     "card",
-		Scenario: meta.Scenario,
-		Identity: meta.Identity,
-		Machine:  machine,
-		Session:  session,
+		ID:         cardID,
+		Kind:       approvalKind,
+		Scenario:   meta.Scenario,
+		Identity:   meta.Identity,
+		Machine:    machine,
+		Session:    session,
+		LintReport: meta.LintReport,
+	}
+	if edited && res.EditReason.Valid() {
+		a.EditReason = res.EditReason
 	}
 	var (
 		already        bool
@@ -1096,7 +1125,7 @@ func (s *Service) applyPreparedMessageSend(
 	if len(meta.PrepOptions) == 0 {
 		sendApproval := a
 		if edited {
-			sendApproval.EditedFrom = prepared.wireText
+			sendApproval.EditedFrom = prepared.WireText
 		}
 		s.standingMu.Lock()
 		sendCtx := context.WithValue(applyCtx, outboundApprovalKey{}, sendApproval)
@@ -1126,7 +1155,7 @@ func (s *Service) applyPreparedMessageSend(
 		sendReplyTo := ""
 		sendReplyInThread := false
 		if in.ReplyTo != "" {
-			if optionSupportsNativeReply(*chosen, in.Target, in.ReplyTo) {
+			if outboundvoice.OptionSupportsNativeReply(*chosen, in.Target, in.ReplyTo) {
 				sendReplyTo = in.ReplyTo
 				sendReplyInThread = in.ReplyInThread
 			} else if in.ReplyInThread {
@@ -1137,12 +1166,12 @@ func (s *Service) applyPreparedMessageSend(
 		}
 		sendText := finalEditableText
 		auditText := finalEditableText
-		editedFrom := prepared.editableText
+		editedFrom := prepared.EditableText
 		sendMentions := survivingMentions
 		if chosen.Connector == "larkcli" {
 			sendText = finalWireText
 			auditText = finalWireText
-			editedFrom = prepared.wireText
+			editedFrom = prepared.WireText
 		}
 		sendApproval := a
 		sendApproval.Identity = string(chosen.Identity)
@@ -1179,7 +1208,7 @@ func (s *Service) applyPreparedMessageSend(
 		fail(dupErr)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, dupErr)
 	}
-	if meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
+	if res.UserAllowed() && meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
 		actualChannel == "larkcli" && actualIdentity == "bot" && actualTarget == in.Target &&
 		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
 		s.ownerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, meta.Scenario, actualIdentity, true, cardID)
@@ -1207,7 +1236,7 @@ func (s *Service) executeDurableMessageSend(ctx context.Context, d approvalops.D
 	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.SendID == "" {
 		return "", fmt.Errorf("%w: invalid durable message_send metadata", approvalops.ErrNotApplied)
 	}
-	prepared, err := prepareOutboundMessage(in.Text, in.Mentions)
+	prepared, err := outboundtext.Prepare(in.Text, in.Mentions)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 	}

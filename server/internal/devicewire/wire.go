@@ -611,11 +611,18 @@ var Routes = []string{
 	"POST /api/v1/machines/{mid}/storage/trash/purge",
 	"GET /api/v1/machines/{mid}/claude-dirs",
 	"PUT /api/v1/machines/{mid}/claude-dirs/blocked",
+	// Blocked Codex home folders (#24650, internal/devices codexdirs.go).
+	"GET /api/v1/machines/{mid}/codex-dirs",
+	"PUT /api/v1/machines/{mid}/codex-dirs/blocked",
 	// Hidden Agent folders, beside the blocked Claude config folders (internal/devices agentdirs.go).
 	"GET /api/v1/machines/{mid}/agent-dirs/hidden",
 	"PUT /api/v1/machines/{mid}/agent-dirs/hidden",
 	"GET /api/v1/machines/{mid}/claude-live-replies",
 	"PUT /api/v1/machines/{mid}/claude-live-replies",
+	// The per-machine live replies switch for every engine it covers (#26900, internal/devices live_replies.go): the
+	// old claude-live-replies route above stays as it was.
+	"GET /api/v1/machines/{mid}/live-replies",
+	"PUT /api/v1/machines/{mid}/live-replies",
 	// Sharing the machine's clipboard with the phone (#3064, internal/devices clipboard.go).
 	"GET /api/v1/machines/{mid}/clipboard",
 	"PUT /api/v1/machines/{mid}/clipboard",

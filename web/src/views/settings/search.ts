@@ -63,6 +63,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-extensionthemepicker.label"), anchor: "extension-theme" },
   { tab: "appearance", group: t("ui-look.typography"), anchor: "typography" },
   { tab: "appearance", group: t("ui-look.text_size"), anchor: "text-size" },
+  { tab: "appearance", group: t("ui-look.tray_height"), anchor: "tray-height" },
   { tab: "appearance", group: t("ui-look.font"), hint: words(t("ui-look.font_sans"), t("ui-look.font_mono"), t("ui-look.font_browser")), anchor: "font" },
   { tab: "appearance", group: t("ui-look.icons_and_nav"), anchor: "icons-nav" },
   { tab: "appearance", group: t("ui-look.agent_icon_backdrop"), hint: words(t("ui-look.agent_icon_backdrop_none"), t("ui-look.agent_icon_backdrop_circle")), anchor: "agent-icon-backdrop" },
@@ -86,13 +87,14 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint"), t("settings.put_in_terminal"), t("settings.put_in_terminal_hint")), anchor: "agent-preferences" },
   { tab: "general", group: t("settings-agentopen.label"), hint: words(t("settings-agentopen.panel"), t("settings-agentopen.page")), anchor: "agent-open" },
   { tab: "general", group: t("context.details"), anchor: "agent-details" },
-  // General › hubs, this browser, about
+  // Legacy General bookmarks for linked hubs and browser settings resolve to Hub and Devices.
   { tab: "general", group: t("hubs.group_title"), hint: t("hubs.add_hub"), anchor: "hubs" },
   { tab: "general", group: t("settings.this_browser"), hint: words(t("settings.hub"), t("settings.linked_hubs")), anchor: "this-browser" },
   { tab: "general", group: t("settings.hub_address"), anchor: "hub-address" },
   { tab: "general", group: t("settings.computers"), anchor: "computers" },
   { tab: "general", group: t("settings.install_app"), anchor: "install-app" },
   { tab: "general", group: t("settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
+  // General owns About Persona and its source link.
   { tab: "general", group: t("settings.source_code"), hint: t("settings.about_persona"), anchor: "about-persona" },
   // Advanced
   { tab: "general", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
@@ -126,7 +128,53 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.dashboards"), anchor: "dashboards" },
   { tab: "persona", group: t("settings-assistantsettings.start_requested"), hint: t("settings-assistantsettings.start_title"), anchor: "start-requested" },
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },
+  {
+    tab: "persona",
+    group: t("settings-assistantsettings.workspace_cleanup_retention"),
+    hint: words(
+      t("settings-assistantsettings.workspace_cleanup_retention_hint"),
+      t("settings-assistantsettings.workspace_cleanup_retention_off"),
+      t("settings-assistantsettings.workspace_cleanup_retention_immediate"),
+      t("settings-assistantsettings.workspace_cleanup_retention_24h"),
+      t("settings-assistantsettings.workspace_cleanup_retention_168h"),
+    ),
+    anchor: "workspace-cleanup-retention",
+  },
+  {
+    tab: "persona",
+    group: t("workspace-naming.title"),
+    hint: words(
+      t("workspace-naming.base_directory"),
+      t("workspace-naming.task_directory_template"),
+      t("workspace-naming.branch_template"),
+    ),
+    anchor: "workspace-naming",
+  },
   { tab: "persona", group: t("settings-assistantsettings.trust_title"), anchor: "task-trust" },
+  {
+    tab: "persona",
+    group: t("settings-assistantsettings.task_attention_title"),
+    hint: words(
+      t("settings-labs.todos_v2_prefs_title"),
+      t("settings-labs.todos_v2_auto_seen_label"),
+      t("settings-labs.todos_v2_pending_review_sla_label"),
+      t("settings-labs.todos_v2_can_wait_sla_label"),
+      t("settings-labs.todos_v2_quiet_hours_label"),
+      t("settings-labs.todos_v2_digest_window_label"),
+      t("settings-labs.todos_v2_fold_children_label"),
+    ),
+    anchor: "task-attention",
+  },
+  {
+    tab: "persona",
+    group: t("settings-features.manager_modules_title"),
+    hint: words(
+      t("settings-labs.personal_todos_module_title"),
+      t("settings-labs.task_workspace_module_title"),
+      t("settings-features.manager_modules_search_hint"),
+    ),
+    anchor: "manager-modules",
+  },
   {
     tab: "persona",
     group: t("settings-assistantsettings.agents_title"),
@@ -137,6 +185,12 @@ const SHARED_INDEX: SearchGroup[] = [
     ),
     anchor: "agents",
   },
+  {
+    tab: "persona",
+    group: path(t("settings-assistantsettings.agents_title"), t("settings-assistantsettings.wait_until")),
+    hint: t("settings-assistantsettings.wait_until_hint"),
+    anchor: "wait-until",
+  },
   { tab: "persona", group: t("settings-assistantsettings.inbox_todo_forward"), anchor: "inbox-todo-forward" },
   { tab: "persona", group: t("settings-assistantsettings.advanced_automation"), anchor: "advanced-automation" },
   ...([
@@ -144,6 +198,10 @@ const SHARED_INDEX: SearchGroup[] = [
     ["auto_supervision_mode", "auto-supervision-mode"],
     ["supervision_triage", "supervision-triage"],
     ["supervision_digest", "supervision-digest"],
+    ["stale_todo_enabled", "stale-todo-enabled"],
+    ["stale_todo_supervisor", "stale-todo-after-minutes"],
+    ["stale_todo_brief", "stale-todo-brief-after-minutes"],
+    ["stale_todo_owner", "stale-todo-owner-after-minutes"],
     ["delivery_gate", "delivery-gate"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
@@ -183,10 +241,12 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.knows_title"), hint: words(t("settings-assistantsettings.about_me"), t("settings-assistantsettings.memory")), anchor: "knows" },
   { tab: "persona", group: t("settings-assistantsettings.memory_dreaming"), hint: t("settings-assistantsettings.memory_dreaming_hint"), anchor: "memory-dreaming" },
   { tab: "persona", group: t("settings-assistantsettings.idle_auto_rotate"), hint: t("settings-assistantsettings.idle_auto_rotate_hint"), anchor: "main-auto-rotate" },
+  { tab: "persona", group: t("settings-assistantsettings.fresh_section_title"), hint: t("settings-assistantsettings.fresh_section_hint"), anchor: "auto-fresh-segment" },
   { tab: "persona", group: t("settings-assistantsettings.standing_memory"), hint: t("settings-assistantsettings.standing_memory_hint"), anchor: "standing-memory" },
   { tab: "persona", group: t("settings-directionnotes.title"), anchor: "direction-notes" },
   { tab: "persona", group: t("settings-assistantsettings.task_lessons"), hint: t("settings-assistantsettings.task_lessons_hint"), anchor: "task-lessons" },
   { tab: "persona", group: t("settings-repositories.title"), anchor: "repositories" },
+  { tab: "persona", group: t("settings-repositories.mirror_defaults_title"), hint: t("settings-repositories.mirror_defaults_mode_hint"), anchor: "repository-mirror-defaults" },
   { tab: "persona", group: t("settings-skills.title"), anchor: "skills" },
   { tab: "persona", group: t("settings-assistantsettings.machine"), hint: t("settings-assistantsettings.runs_on_title"), anchor: "runs-on-machine" },
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
@@ -226,9 +286,11 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "knowledge", group: t("settings-knowledge.items"), anchor: "knowledge-items" },
   { tab: "knowledge", group: t("settings-knowledge.messages"), hint: words(t("settings-knowledge.include_all"), t("settings-knowledge.context")), anchor: "knowledge-messages" },
   { tab: "knowledge", group: t("settings-knowledge.docs"), anchor: "knowledge-docs" },
+  { tab: "knowledge", group: t("settings-knowledge.source_overrides"), hint: words(t("settings-knowledge.override_source"), t("settings-knowledge.reset_rule")), anchor: "knowledge-source-overrides" },
   // Messages (independent device-local Messages settings)
   { tab: "messaging", group: t("settings-messages.entry_group"), hint: t("settings-messages.show_label"), anchor: "messages-entry" },
   { tab: "messaging", group: t("settings-messages.sources_group"), anchor: "messages-sources" },
+  { tab: "messaging", group: t("settings-messages.collab_group"), hint: words(t("settings-messages.collab_label"), t("settings-messages.collab_lark_label"), t("settings-messages.collab_lark_template")), anchor: "messages-collab" },
   { tab: "messaging", group: t("settings-messages.agents_group"), hint: words(t("settings-messages.mix_label"), t("settings-messages.coding_mix_label")), anchor: "messages-agents" },
   // Notifications
   { tab: "notifications", group: t("settings-notifications.system_title"), anchor: "system" },
@@ -242,6 +304,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "notifications", group: t("settings-notifications.quiet"), hint: words(t("settings-notifications.quiet_start"), t("settings-notifications.quiet_end")), anchor: "notify-quiet" },
   // the hub's switch (#8157), by its group, which it draws on any hub and while it loads (LowDistractionSettings.tsx)
   { tab: "notifications", group: t("settings-notifications.low_distraction"), hint: t("settings-notifications.low_distraction_hint"), anchor: "low-distraction" },
+  { tab: "notifications", group: t("settings-notifications.extension_alerts_title"), hint: t("settings-notifications.extension_alerts_footer"), anchor: "extension-alerts" },
   // Shortcuts: each command by its name
   { tab: "shortcuts", group: t("settings-shortcutsettings.enable_all"), anchor: "shortcuts-all" },
   ...SHORTCUTS.map((s): SearchGroup => ({ tab: "shortcuts", group: s.label, anchor: `shortcut-${s.id}` })),
@@ -253,12 +316,15 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.todo_detail_area"), t("settings-labs.todo_detail_title")), anchor: "todo-detail-layout-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
   { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },
-  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.todos_v2_title")), anchor: "configuration-assistant-todos-v2-todos_v2" },
-  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.tasks_kernel_title")), hint: t("settings-labs.personal_todos_module_title"), anchor: "configuration-assistant-tasks-kernel-tasks_kernel" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.collaboration_roles_title")), anchor: "configuration-assistant-collaboration-roles-collaboration_roles" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
+  { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.worktree_build_cache_title")), hint: t("settings-labs.worktree_build_cache_hint"), anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },
+  { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_local_output_title")), hint: t("settings-labs.terminal_local_output_hint"), anchor: "configuration-terminal-local-output-local_output" },
+  { tab: "labs", group: path(t("settings-labs.area_sidebar"), t("settings-labs.sidebar_derived_nav_title")), hint: t("settings-labs.sidebar_derived_nav_hint"), anchor: "configuration-sidebar-derived-nav-derived_nav" },
   // This hub
+  { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
   { tab: "hub", group: t("settings-hubsettings.version"), hint: words(t("settings-hubsettings.last_check"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-version" },
   { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev")), anchor: "hub-channel" },
@@ -280,6 +346,12 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "devices", group: t("settings.revoke"), anchor: "devices" },
   { tab: "devices", group: t("settings-connectdevice.add"), anchor: "devices" },
   { tab: "devices", group: t("settings-browser-extension.title"), hint: words(t("settings-browser-extension.download"), t("settings-browser-extension.setup"), "Chrome", "Chromium"), anchor: "browser-extension" },
+  {
+    tab: "persona",
+    group: t("settings-park-watch.auto_approve"),
+    hint: t("settings-park-watch.hint"),
+    anchor: "park-watch-auto-approve",
+  },
 ];
 
 /** General › Optional features follows the registry, including modules switched off on this browser. */

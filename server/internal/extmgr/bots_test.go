@@ -122,12 +122,24 @@ type fakeOpenAPI struct {
 	read  map[string]any // message id -> what GET /messages/:id answers (its items)
 	// rejectInteractive, when set, is the business code returned for interactive message sends (card rejection).
 	rejectInteractive int
-	rejectReply       int              // business code for /reply, e.g. 230011 parent withdrawn
-	readCode          map[string]int   // message id -> business code GET /messages/:id answers instead of its items
-	readFail          map[string]int   // message id -> how many more GETs answer HTTP 500 (the client reads again)
-	botInfoFail       bool             // GET /bot/v3/info answers a business error
-	beforeBotInfo     func(app string) // optional response barrier, called outside mu with the asking app (token t-<app>)
-	pins              []map[string]any // what GET /pins answers (its items)
+	rejectReply       int                                  // business code for /reply, e.g. 230011 parent withdrawn
+	readCode          map[string]int                       // message id -> business code GET /messages/:id answers instead of its items
+	readFail          map[string]int                       // message id -> how many more GETs answer HTTP 500 (the client reads again)
+	botInfoFail       bool                                 // GET /bot/v3/info answers a business error
+	beforeBotInfo     func(app string)                     // optional response barrier, called outside mu with the asking app (token t-<app>)
+	beforeRead        func(ctx context.Context, id string) // optional hook before GET /messages/:id responds
+	pins              []map[string]any                     // what GET /pins answers (its items)
+	chatModes         map[string]string                    // chat id -> chat_mode GET /chats/:id answers; others are not faked (404)
+}
+
+// chatMode makes GET /open-apis/im/v1/chats/:chat answer chat_mode (with "thread" messages for a topic chat).
+func (f *fakeOpenAPI) chatMode(chat, mode string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.chatModes == nil {
+		f.chatModes = map[string]string{}
+	}
+	f.chatModes[chat] = mode
 }
 
 func newFakeOpenAPI(t *testing.T) *fakeOpenAPI {
@@ -179,6 +191,19 @@ func newFakeOpenAPI(t *testing.T) *fakeOpenAPI {
 			reply(map[string]any{"code": 0})
 		case r.Method == "DELETE" && strings.HasPrefix(p, "/open-apis/im/v1/messages/") && !strings.Contains(p, "/reactions/"):
 			reply(map[string]any{"code": 0})
+		case r.Method == "GET" && strings.HasPrefix(p, "/open-apis/im/v1/chats/") && !strings.Contains(strings.TrimPrefix(p, "/open-apis/im/v1/chats/"), "/"):
+			f.mu.Lock()
+			mode, ok := f.chatModes[strings.TrimPrefix(p, "/open-apis/im/v1/chats/")]
+			f.mu.Unlock()
+			if !ok {
+				reply(map[string]any{"code": 404, "msg": "not faked: " + p})
+				return
+			}
+			msgType := "chat"
+			if mode == "topic" {
+				msgType = "thread"
+			}
+			reply(map[string]any{"code": 0, "data": map[string]any{"chat_mode": mode, "group_message_type": msgType}})
 		case r.Method == "GET" && strings.HasPrefix(p, "/open-apis/im/v1/messages/"):
 			id := strings.TrimPrefix(p, "/open-apis/im/v1/messages/")
 			f.mu.Lock()
@@ -187,7 +212,14 @@ func newFakeOpenAPI(t *testing.T) *fakeOpenAPI {
 			if flaky {
 				f.readFail[id]--
 			}
+			beforeRead := f.beforeRead
 			f.mu.Unlock()
+			if beforeRead != nil {
+				beforeRead(r.Context(), id)
+				if r.Context().Err() != nil {
+					return
+				}
+			}
 			if flaky {
 				w.WriteHeader(http.StatusInternalServerError)
 				return

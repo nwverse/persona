@@ -52,6 +52,7 @@ import { unlistedConversations } from "./conversation-origins";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
+import { wsAuthProtocols } from "./ws-auth";
 import { currentCountsHub, parseCountsView, readCountsViews, reduceCountsViews, writeCountsViews, type CountsViewEvent, type KeptCountsViews } from "./counts-view";
 import { forgetNodeVersions, noteNodeVersions } from "./thumb-epoch";
 
@@ -131,7 +132,7 @@ export interface State {
   /** Per-manager cursors for closed rows older than the bounded default list (#15683). */
   closedCursors: Record<string, TodoClosedCursor>;
   closedLoading: boolean;
-  closedError: string | null;
+  closedErrors: Partial<Record<string, { cursor: string; message: string }>>;
   /** Optional server-computed `board` projection tree from GET /todos under todos_v2 (#15800). */
   todoBoard: TodoBoardProjection | null;
   /** Per-assistant boards from the same response as the rows and the merged board. */
@@ -167,7 +168,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     sharedBlockers: [],
     closedCursors: {},
     closedLoading: false,
-    closedError: null,
+    closedErrors: {},
     todoBoard: null,
     boardsByManager: undefined,
     scopedTodoBoard: undefined,
@@ -449,25 +450,34 @@ export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries"
 }
 
 const taskRowsAsked = new Set<string>();
-/** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded): one
- *  exact lookup for it (`sessions_lookup`), then the list's deltas keep it (#3274). */
+const TASK_LOOKUPS_AT_ONCE = 4;
+/** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded):
+ *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274). */
 async function lookUpTaskAgents() {
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return;
   const listed = new Set(state.sessionSummaries.map(runtimeIdentity));
   const missing = [...openTaskAgents()].filter((id) => !taskRowsAsked.has(id) && !listed.has(id) && !(id in state.taskRows)
-    && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id));
-  for (const id of missing.slice(0, 20)) {
-    taskRowsAsked.add(id);
-    const [mid, sid] = JSON.parse(id) as [string, string];
-    const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
-    try {
-      const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
-      const row = page?.sessions?.[0];
-      if (row && runtimeIdentity(row) === id) keepTaskRows([row]);
-    } catch {
-      taskRowsAsked.delete(id); // asked again with the next todos or connection
+    && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id)).slice(0, 20);
+  if (!missing.length) return;
+  for (const id of missing) taskRowsAsked.add(id);
+  const found: Session[] = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < missing.length) {
+      const id = missing[cursor++];
+      const [mid, sid] = JSON.parse(id) as [string, string];
+      const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
+      try {
+        const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
+        const row = page?.sessions?.[0];
+        if (row && runtimeIdentity(row) === id) found.push(row);
+      } catch {
+        taskRowsAsked.delete(id); // asked again with the next todos or connection
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(TASK_LOOKUPS_AT_ONCE, missing.length) }, worker));
+  if (found.length) keepTaskRows(found);
 }
 
 /** The exact lookups of pending cards' sessions (#8584): the row the hub returned (none: it has no such session) and
@@ -928,7 +938,8 @@ export function connect() {
   if (probeAbort && probeOwner !== sockOwner) cancelLinkProbe();
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
-  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${wsQuery(socketToken, cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)])}`);
+  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
+  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws${query ? `?${query}` : ""}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
@@ -1664,6 +1675,20 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
   set({ sessions: { ...state.sessions, [s.machine_id]: next }, ...syncAssistant(s.machine_id, [s]) });
 }
 
+/**
+ * Optimistically records an archive/unarchive on the machine's live session row (#26006).
+ * The archive POST succeeds and `refreshAssistant()` drops the conversation from the
+ * assistant snapshot (withArchived=false), but the WS `sessions` list can lag; without
+ * this flag `sidebarConversations` re-injects the stale unarchived live row into Recent
+ * until the next push. The hub's own next sessions push agrees (it carries archived).
+ */
+export function setConversationArchived(machineId: string, sessionId: string, archived: boolean) {
+  const list = state.sessions[machineId];
+  if (!list?.some((x) => x.session_id === sessionId)) return;
+  const next = list.map((x) => (x.session_id === sessionId ? { ...x, archived } : x));
+  set({ sessions: { ...state.sessions, [machineId]: next }, ...syncAssistant(machineId, next) });
+}
+
 /** What became of each conversation the assistant was read again for (unlistedConversations), by the page it was read
  *  for (pageOf: another manager's page reads its own answer): the reads so far, at most UNLISTED_TRIES; whether one is
  *  on its way; and whether a row of it came meanwhile (archived, renamed: a state newer than that read's), in which case
@@ -1950,7 +1975,7 @@ function numbered(path: string) {
 // Memory only, one login's: reset() drops it, and a tag kept under another login is not sent.
 type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[] };
 
-let todoBoardReads: typeof import("../features/todos/board-reads") | undefined;
+let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
 async function readTodos(dedupe = false) {
@@ -1969,7 +1994,7 @@ async function readTodos(dedupe = false) {
   });
   // A failed chunk load leaves the rows usable and lets another read try the board again.
   const boardReady = !(answer?.board || answer?.boards_by_manager)
-    || !!(todoBoardReads ??= await import("../features/todos/board-reads").catch(() => undefined));
+    || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
   return { answer, owner, etag, revision, notModified, boardReady };
 }
 
@@ -2096,9 +2121,9 @@ function applyTodos({ answer, owner, etag, revision, notModified, boardReady }: 
     boardsByManager,
     todoRead: { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager },
     scopedTodoBoard: board && !boardsByManager ? scopedTodoBoard : undefined,
+    // A full refresh invalidates in-flight history reads but preserves the cursors and their failures.
     closedCursors: { ...answer.closed_cursors, ...state.closedCursors },
     closedLoading: false,
-    closedError: null,
     todosSupported: true,
     todosLoaded: true,
     todosError: null,
@@ -2184,8 +2209,8 @@ export function putTodo(todo: Todo, insert = false) {
   publishTodoCache(replaceTodo(cache, before, { ...before, ...todo, primary_wait: todo.primary_wait, wait: todo.wait }));
 }
 
-export function setClosedHistoryLoading(closedLoading: boolean, closedError: string | null) {
-  set({ closedLoading, closedError });
+export function setClosedHistoryLoading(closedLoading: boolean) {
+  set({ closedLoading });
 }
 
 export function updateTodoCache(

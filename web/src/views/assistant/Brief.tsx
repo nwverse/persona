@@ -1,3 +1,6 @@
+import { acceptanceRecheckText } from "./acceptance-recheck";
+import { DecisionContent } from "./DecisionContent";
+import { useClamped } from "../../ui/use-clamped";
 import { TaskGoal, GoalReturn } from "./TaskGoal";
 // The `brief` item of a morning or evening routine's conversation: the fixed part of the run (what waits for the user,
 // what happened in the last hours, what is to be verified), as the hub worked it out when the run started; the same
@@ -10,7 +13,7 @@ import { clickLink, linkHref } from "../../lib/links";
 import { conversationRoute } from "../../lib/conversation-page";
 import { type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { lazyPage } from "../../lib/lazy-page";
-import { errorText } from "../../lib/api";
+import { ApiError, errorText } from "../../lib/api";
 import { getState, putTodo, refreshTodos, useStore } from "../../lib/store";
 import { updateTodo, type Todo } from "../../lib/todos";
 import { sameManager } from "../../lib/manager-choice";
@@ -113,6 +116,12 @@ function BriefAcceptRow({ row, manager }: { row: BriefRow; manager?: string }) {
 export function AcceptRow({ row, handled = false, manager, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false, hideDeliverables = false, verifyDrawerContent, card = false }: { /** In the chat's brief: an acceptance draws as a card of its own (card audit P1, Q4); lists keep the row. */ card?: boolean; row: BriefRow; handled?: boolean; manager?: string; verification?: Todo; hideDeliverables?: boolean; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean; verifyDrawerContent?: ReactNode }) {
   const [result, setState] = useState<Accepting>("idle");
   const [returnBusy, setReturnBusy] = useState(false);
+  const recheck = verification?.supervision?.acceptance_recheck;
+  const [awaitingRecheck, setAwaitingRecheck] = useState(false);
+  // A live ledger update can arrive before the original 422 response. A newer review
+  // clears that response's transient fallback as well as the server's waiting projection.
+  useEffect(() => { setAwaitingRecheck(false); }, [recheck, verification?.supervision?.updated_at, row.asked_at]);
+  const reviewWaiting = !!recheck || awaitingRecheck;
   const state = handled && result === "idle" ? "handled" : result;
   // Admit either action synchronously, before React disables the other button.
   const ownAdmission = useRef(false);
@@ -126,7 +135,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
   // A decision with nothing recommended can still be finished, but has nothing to take.
   const takes = !deciding || !!row.recommend;
   const accept = () => {
-    if (!row.asked_at || admitted.current || state !== "idle") return;
+    if (!row.asked_at || admitted.current || state !== "idle" || reviewWaiting) return;
     admitted.current = true;
     onBusyChange?.(true);
     setState("busy");
@@ -136,9 +145,15 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         admitted.current = false;
         onBusyChange?.(false);
         setState("idle");
-        // kept, refused before anything was typed: not a failed answer; Accept again sends it (#25289)
-        if (recordedRefusal(e)) toast(t("assistant-brief.recorded_refused"));
-        else toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
+        if (e instanceof ApiError && e.code === "todo_accept_delivery_changed") {
+          setAwaitingRecheck(true);
+          void refreshTodos({ invalidate: true });
+        } else if (recordedRefusal(e)) {
+          // kept, refused before anything was typed: not a failed answer; Accept again sends it (#25289)
+          toast(t("assistant-brief.recorded_refused"));
+        } else {
+          toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
+        }
       },
     );
   };
@@ -164,6 +179,12 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
       },
     );
   };
+  const reviewStatus = reviewWaiting && (
+    <div role="status" data-acceptance-recheck className="rounded-control border border-line bg-surface p-3 text-sm leading-relaxed">
+      <div className="font-medium text-ink">{recheck ? acceptanceRecheckText(verification?.supervision) : t("assistant-brief.recheck_loading")}</div>
+      {recheck && <div className="mt-1 text-label text-ink-2">{t(recheck.queued ? "assistant-brief.recheck_queued" : "assistant-brief.recheck_retrying")}</div>}
+    </div>
+  );
   const actions = <>
     {!settled && secondary}
     {settled ? (
@@ -171,7 +192,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         {t(state === "finished" ? "assistant-brief.finished" : state === "handled" ? "assistant-brief.handled" : state === "recorded" ? "assistant-brief.recorded_not_delivered" : state === "pending" ? "assistant-brief.recorded_pending_delivery" : deciding ? "assistant-brief.taken" : row.outcome ? "assistant-brief.noted" : "assistant-brief.accepted")}
       </span>
     ) : takes ? (
-      <Button tone="primary" size={acceptance ? "sm" : undefined} className={cx(full, acceptance && "font-normal!", verifyDrawerContent != null && "touch-hit")} busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing" || returnBusy} title={button.title} onClick={accept}>
+      <Button tone="primary" size={acceptance ? "sm" : undefined} className={cx(full, acceptance && "font-normal!", verifyDrawerContent != null && "touch-hit")} busy={state === "busy"} disabled={blocked || reviewWaiting || !row.asked_at || state === "finishing" || returnBusy} title={button.title} onClick={accept}>
         {verifyDrawerContent != null ? t("assistant-tasks.verify_pass") : button.label}
       </Button>
     ) : null}
@@ -182,6 +203,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
       <EvidenceLinks verification ask={{ link: row.evidence_link, links: row.links }} todoId={row.id} />
       {acceptance && !settled && <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} textLink />}
     </>}>
+      {reviewStatus}
       {verifyDrawerContent}
     </VerifyDrawerLayout>
   );
@@ -209,11 +231,12 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         <EvidenceLinks verification ask={{ link: row.evidence_link, links: row.links }} todoId={row.id} />
       </CardBlock>
       <div className="text-label text-ink-3" data-brief-meta>{meta(row)}</div>
+      {reviewStatus}
       {!settled && (
         <div className="flex flex-col gap-1.5" data-accept-options>
           {takes && (
             <CardOption label={t("assistant-brief.accept")} detail={t("assistant-brief.accept_card_pass_detail")} recommended
-              busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing" || returnBusy} onClick={accept} testId="accept-pass" onFill />
+              busy={state === "busy"} disabled={blocked || reviewWaiting || !row.asked_at || state === "finishing" || returnBusy} onClick={accept} testId="accept-pass" onFill />
           )}
           <GoalReturn todo={verification} disabled={blocked || state !== "idle"} onBusyChange={setReturnBusy} option={{ detail: t("assistant-brief.accept_card_return_detail") }} />
         </div>
@@ -225,7 +248,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
     </div>
   );
   return (
-    <div className="@container" data-brief-row="accept">
+    <div className="@container" data-brief-row="accept" data-tray-accept={stacked && !!verification && !settled || undefined}>
     {/* Narrow (the tray, a phone's chat column; `stacked` always): the words take the whole width, the secondary buttons
         one row under them and the primary its own full-width line, so the words are never a four-letter column (#5569). */}
     <div className={cx("flex items-center", stacked ? "flex-wrap gap-x-2 gap-y-3 py-0.5" : "gap-3 py-1.5 @max-md:flex-wrap @max-md:gap-y-2")}>
@@ -233,12 +256,13 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
           follow after a larger gap, so the words and the actions read as two groups */}
       <div className={cx("min-w-0", stacked ? "flex w-full flex-col gap-1.5" : "flex-1 @max-md:w-full @max-md:flex-none")}>
         {!hideTitle && <div className={cx("font-medium [overflow-wrap:anywhere]", stacked ? "text-sm font-semibold" : "text-[13.5px]")}>{row.title}</div>}
+        {reviewStatus}
         {row.verdict && (
           <div className={cx("[overflow-wrap:anywhere]", stacked ? "text-sm leading-relaxed" : "text-[12.5px]")} data-brief-verdict={row.outcome ?? "deployed"}>
             {row.verdict}
           </div>
         )}
-        {row.detail && <div className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "line-clamp-4 leading-relaxed")} title={row.detail}>{row.detail}</div>}
+        {row.detail && <BriefDetail row={row} />}
         {verification && !hideDeliverables && <><TaskGoal todo={verification} /><Suspense fallback={null}><TaskDeliverables todo={verification} /></Suspense></>}
         <EvidenceLinks verification={!row.outcome} ask={{ link: row.evidence_link, links: row.links }} todoId={row.id} />
         {row.recommend && <div className="text-label text-ink-2 [overflow-wrap:anywhere]" data-brief-recommend>{t("assistant-brief.recommend", { option: row.recommend })}</div>}
@@ -252,7 +276,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
           {t("assistant-brief.finish")}
         </Button>
       )}
-      <div data-acceptance-footer={acceptance || undefined} className={acceptance ? "mt-2 flex w-full justify-end gap-2 border-t border-line pt-3" : "contents"}>
+      <div data-acceptance-footer={acceptance || undefined} data-tray-accept-actions={stacked && !!verification && !settled || undefined} className={cx(acceptance ? "mt-2 flex w-full flex-wrap justify-end gap-2 border-t border-line py-2" : "contents", stacked && verification && !settled && "[[data-assistant-tray]_&]:flex [[data-assistant-tray]_&]:w-full [[data-assistant-tray]_&]:flex-wrap [[data-assistant-tray]_&]:justify-end [[data-assistant-tray]_&]:gap-2 [[data-assistant-tray]_&]:py-2")}>
       {actions}
       </div>
     </div>
@@ -375,4 +399,16 @@ export function BriefCard({ item }: { item: FeedItem }) {
       {body.setup.length > 0 && <Suspense fallback={null}><BriefSetupRows setup={body.setup} /></Suspense>}
     </div>
   );
+}
+
+function BriefDetail({ row }: { row: BriefRow }) {
+  const [expanded, setExpanded] = useState(false);
+  const clamp = useClamped<HTMLDivElement>(expanded, "y", row.detail);
+  const long = !row.outcome && (row.detail?.length ?? 0) > 2000;
+  return <div>
+    <div ref={clamp.ref} className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "leading-relaxed", long && !expanded && "line-clamp-[30]")}>
+      <DecisionContent text={row.detail ?? ""} mid={row.machine_id} />
+    </div>
+    {long && (expanded || clamp.cut) && <button type="button" className="touch-hit text-label text-accent" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{t(expanded ? "ui-disclosure.show_less" : "ui-disclosure.full_text")}</button>}
+  </div>;
 }

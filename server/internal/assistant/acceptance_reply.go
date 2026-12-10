@@ -320,7 +320,8 @@ type acceptResult struct {
 	taken             bool
 	undelivered       error
 	supervisorHandled bool
-	delivery          string // "pending" when the answer is durable but Agent delivery is not confirmed
+	delivery          string         // "pending" when the answer is durable but Agent delivery is not confirmed
+	stillRunning      *taskCloseWork // the owner's Pass closed it while its Agent ran this (#25811)
 }
 
 func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
@@ -411,6 +412,10 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 		byDefault && (findingDrop || !(decideAsk(a) && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !time.Now().Before(a.Deadline))) {
 		b.mu.Unlock()
 		return acceptResult{}, nil
+	}
+	if ownerCheck && pendingDeliveryRecheck(t.Supervision) != nil {
+		b.mu.Unlock()
+		return acceptResult{}, db.ErrTodoDeliveryChanged
 	}
 	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
 		b.mu.Unlock()

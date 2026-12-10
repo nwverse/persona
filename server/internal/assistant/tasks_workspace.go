@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -189,15 +191,16 @@ type BackendLaunchRepository struct {
 
 // TaskWorkspaceResolved is the server-computed checkout or directory. WorkspaceID belongs to the engine.
 type TaskWorkspaceResolved struct {
-	BackendWorkspaceID string                    `json:"backend_workspace_id,omitempty"`
-	OperationID        string                    `json:"operation_id,omitempty"`
-	Repositories       []BackendLaunchRepository `json:"repositories,omitempty"`
-	Machine            string                    `json:"machine"`
-	Path               string                    `json:"path"`
-	Branch             string                    `json:"branch,omitempty"`
-	WorkspaceID        string                    `json:"workspace_id,omitempty"`
-	Created            bool                      `json:"created,omitempty"`
-	Reused             bool                      `json:"reused,omitempty"`
+	BackendWorkspaceID string                         `json:"backend_workspace_id,omitempty"`
+	OperationID        string                         `json:"operation_id,omitempty"`
+	Repositories       []BackendLaunchRepository      `json:"repositories,omitempty"`
+	Machine            string                         `json:"machine"`
+	Path               string                         `json:"path"`
+	Branch             string                         `json:"branch,omitempty"`
+	WorkspaceID        string                         `json:"workspace_id,omitempty"`
+	Origin             repositorywire.WorkspaceOrigin `json:"origin,omitempty"`
+	Created            bool                           `json:"created,omitempty"`
+	Reused             bool                           `json:"reused,omitempty"`
 	// Shared: the engine could not prepare a checkout for an inferred new workspace, so the task runs in a cwd
 	// another active task also writes in, as every task did before workspaces existed.
 	Shared bool `json:"shared,omitempty"`
@@ -513,6 +516,9 @@ func (s *Service) resolveTaskWorkspaceForDispatch(ctx context.Context, t *PlanTa
 	default:
 		return fmt.Errorf("unknown task workspace policy %q", t.Workspace.Mode)
 	}
+	if t.Workspace.Mode == workspaceExisting {
+		res.Origin = repositorywire.WorkspaceOriginBorrowedLocal
+	}
 	t.WorkspaceResolved = res
 	return nil
 }
@@ -533,23 +539,32 @@ func repositoryWithoutCommits(err error) bool {
 	return errors.As(err, &re) && re.Code == proto.CodeWorktreeNoCommits
 }
 
-// taskWorkspaceOwner is the open to-do that writes in a folder overlapping cwd on machine: an admission claim (the
-// gap between admission and linking) or an Agent of its that still holds the folder (taskAgentHoldsWorkspace).
-// Callers that admit a writer hold workspaceMu as well. Directories compare by taskDirKey (on a Windows machine, case
-// aside, and a linked home's two spellings as one), and overlap as taskDirsOverlap says: the same folder, one inside
-// the other, the home and the folders above it aside (#22426).
+// taskWorkspaceOwner is the open to-do occupying a folder overlapping cwd on machine (#22426).
 func (s *Service) taskWorkspaceOwner(ctx context.Context, machine, cwd, except string) *Todo {
+	owner, _ := s.taskWorkspaceOccupant(ctx, machine, cwd, except, false)
+	return owner
+}
+
+// taskWorkspaceOccupant returns the open to-do and occupying path overlapping cwd on machine.
+// When isolated is true (dedicated task worktree or scratch directory), only the same directory
+// or a path inside it conflicts; a plain ancestor directory never locks descendant worktrees.
+func (s *Service) taskWorkspaceOccupant(ctx context.Context, machine, cwd, except string, isolated bool) (*Todo, string) {
 	key, container := s.taskDirScope(ctx, machine)
-	machine, cwd = s.effectiveBoardMachine(machine), key(cwd)
-	overlaps := func(dir string) bool { return taskDirsOverlap(key(dir), cwd, container) }
+	machine, want := s.effectiveBoardMachine(machine), key(cwd)
+	overlaps := func(dir string) bool {
+		if isolated {
+			return managedworkspace.DirsOverlapIsolatedWorktree(key(dir), want)
+		}
+		return managedworkspace.DirsOverlap(key(dir), want, container)
+	}
 	s.tasks.mu.Lock()
-	owner := s.tasks.workspaceClaims[machine+"\x00"+cwd]
+	owner, ownerDir := s.tasks.workspaceClaims[machine+"\x00"+want], cwd
 	if owner == "" || owner == except {
-		owner = ""
+		owner, ownerDir = "", ""
 		for claim, id := range s.tasks.workspaceClaims {
 			m, dir, ok := strings.Cut(claim, "\x00")
 			if ok && m == machine && id != except && overlaps(dir) {
-				owner = id
+				owner, ownerDir = id, dir
 				break
 			}
 		}
@@ -557,7 +572,7 @@ func (s *Service) taskWorkspaceOwner(ctx context.Context, machine, cwd, except s
 	s.tasks.mu.Unlock()
 	if owner != "" {
 		if t, ok := s.todoNow(owner); ok {
-			return &t
+			return &t, ownerDir
 		}
 	}
 	for _, t := range s.todosOf(ctx, "*") {
@@ -566,17 +581,14 @@ func (s *Service) taskWorkspaceOwner(ctx context.Context, machine, cwd, except s
 		}
 		for _, a := range t.Agents {
 			if s.effectiveBoardMachine(a.MachineID) == machine && overlaps(a.Cwd) && s.taskAgentHoldsWorkspace(ctx, a) {
-				return &t
+				return &t, a.Cwd
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
 
-// taskAgentHoldsWorkspace: a, an Agent of an open to-do, still holds its folder. The hold follows the run, not the
-// row: a released or dismissed link, one whose Agent never started (start_error), and one whose session has ended
-// (todoAgentStopped's listed answer: stopped or archived, or its computer gone from the hub) hold nothing. An Agent
-// waiting on its owner still holds it, and one whose state is not known stays fail-closed as holding it.
+// taskAgentHoldsWorkspace: a, an Agent of an open to-do, still holds its folder.
 func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool {
 	if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
 		return false
@@ -585,95 +597,21 @@ func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool
 	return !stopped
 }
 
-// taskDirScope is taskDirKey, and which keyed folders on machine are containers rather than workspaces: the
-// filesystem root, the home and every folder above it. An Agent there does not hold the projects below it.
+// taskDirScope is taskDirKey, and which keyed folders on machine are containers rather than workspaces.
 func (s *Service) taskDirScope(ctx context.Context, machine string) (key func(string) string, container func(string) bool) {
-	key = s.taskDirKey(ctx, machine)
 	m, ok := s.machineByName(ctx, machine)
 	if effective := s.effectiveBoardMachine(machine); !ok && effective != machine {
 		m, _ = s.machineByName(ctx, effective)
 	}
-	home := ""
-	if proto.NodeAbs(m.Home) {
-		home = taskDirSlash(key(m.Home))
-	}
-	return key, func(dir string) bool {
-		dir = taskDirSlash(dir)
-		return !strings.Contains(dir, "/") || home != "" && (dir == home || taskDirUnder(home, dir))
-	}
+	return managedworkspace.DirScope(s.settings(ctx).WorkspaceRules, m.Home, m.HomeReal)
 }
 
-// taskDirsOverlap: keyed folders a and b are one workspace for occupancy: the same folder, or one inside the other
-// unless the outer one is a container (taskDirScope). Siblings never overlap.
-func taskDirsOverlap(a, b string, container func(string) bool) bool {
-	a, b = taskDirSlash(a), taskDirSlash(b)
-	switch {
-	case a == "" || b == "":
-		return false
-	case a == b:
-		return true
-	case taskDirUnder(a, b):
-		return !container(b)
-	case taskDirUnder(b, a):
-		return !container(a)
-	}
-	return false
-}
-
-// taskDirSlash is a keyed folder with forward slashes and no trailing one ("/" itself becomes "").
-func taskDirSlash(dir string) string {
-	return strings.TrimRight(strings.ReplaceAll(dir, `\`, "/"), "/")
-}
-
-// taskDirUnder: slashed folder dir lies strictly inside slashed folder parent.
-func taskDirUnder(dir, parent string) bool {
-	return strings.HasPrefix(dir, parent+"/")
-}
-
-// taskDirKey is how task folders on machine compare: proto.NodeKey's form, with a directory under the home as its
-// links resolve (the node's HomeReal) written under the home as its node names it. A node names the folder an Agent
-// starts in by the home's own spelling (workspace.resolve terminal, #10365), while a claim or an Agent's folder from
-// before, from an older node or from a terminal host that reports it physically has the resolved one: either must
-// find the same writer.
 func (s *Service) taskDirKey(ctx context.Context, machine string) func(string) string {
-	m, ok := s.machineByName(ctx, machine)
-	if effective := s.effectiveBoardMachine(machine); !ok && effective != machine {
-		m, _ = s.machineByName(ctx, effective)
-	}
-	return func(dir string) string { return homeDirKey(dir, m.Home, m.HomeReal) }
+	key, _ := s.taskDirScope(ctx, machine)
+	return key
 }
 
-// homeDirKey is proto.NodeKey(dir), with dir under real (a home as its links resolve) written under home; the key
-// alone when either home is unknown, they are one path, or are of different systems.
-func homeDirKey(dir, home, real string) string {
-	dir = proto.NodeKey(dir)
-	if !proto.NodeAbs(home) || !proto.NodeAbs(real) || proto.WindowsPath(home) != proto.WindowsPath(real) {
-		return dir
-	}
-	home, real = proto.NodeKey(home), proto.NodeKey(real)
-	sep := "/"
-	if proto.WindowsPath(real) {
-		sep = `\`
-	}
-	under := strings.TrimSuffix(real, sep) + sep
-	if home == real || strings.HasPrefix(home, under) { // a home inside its own target is no spelling to fold
-		return dir
-	}
-	if dir == real {
-		return home
-	}
-	if rest, ok := strings.CutPrefix(dir, under); ok {
-		return strings.TrimSuffix(home, sep) + sep + rest
-	}
-	return dir
-}
-
-func (s *Service) taskWorkspaceBusy(ctx context.Context, machine, cwd, except string) error {
-	if owner := s.taskWorkspaceOwner(ctx, machine, cwd, except); owner != nil {
-		return i18n.ErrEnglish("assistant-tasks_workspace.busy", i18n.Args{"id": owner.ID, "title": owner.Title, "machine": machine, "path": cwd})
-	}
-	return nil
-}
+func homeDirKey(dir, home, real string) string { return managedworkspace.HomeDirKey(dir, home, real) }
 
 // admitTaskWorkspace resolves at the final placement and claims the actual cwd
 // before any session can start.
@@ -731,7 +669,7 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 			return err
 		}
 		if t.Workspace.Mode == workspaceNew {
-			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.plan != nil {
+			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.Plan() != nil {
 				s.tasks.workspaceMu.Unlock()
 				locked = false
 				return s.admitDispatchedWorkspace(ctx, t)
@@ -739,7 +677,7 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 			var wt proto.WorktreeCreateResult
 			var reused bool
 			var err error
-			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.reuse {
+			if t.dispatchedWorkspace != nil && t.dispatchedWorkspace.ExistingPath() != "" {
 				// An explicit branch already has a checkout. Recheck its
 				// usability without letting a missing checkout trigger creation.
 				wt, reused, err = s.findTaskWorktree(ctx, t)
@@ -757,6 +695,9 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 			}
 			t.WorkspaceResolved = &TaskWorkspaceResolved{Machine: t.Machine, Path: proto.NodeClean(wt.Path),
 				Branch: firstNonEmpty(wt.Branch, t.WorkspaceResolved.Branch), WorkspaceID: string(wt.WorkspaceID), Created: !reused, Reused: reused}
+			if reused && t.Workspace.Branch != "" {
+				t.WorkspaceResolved.Origin = repositorywire.WorkspaceOriginBorrowedLocal
+			}
 			// Once allocated it is machine-local, including automatic and explicit retries.
 			t.MachinePolicy = machineFixed
 		}
@@ -773,7 +714,8 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 		s.resolveTaskRepo(ctx, t)
 	}
 	if t.Workspace.Mode != workspaceNone {
-		if owner := s.taskWorkspaceOwner(ctx, t.Machine, t.Cwd, t.TodoID); owner != nil {
+		isolated := t.Workspace.Mode == workspaceNew || t.Workspace.Mode == workspaceScratch
+		if owner, _ := s.taskWorkspaceOccupant(ctx, t.Machine, t.Cwd, t.TodoID, isolated); owner != nil {
 			if s.shouldQueueExistingWorkspace(ctx, *t, owner) {
 				return &workspaceBusyQueueError{
 					machine:    s.effectiveBoardMachine(t.Machine),
@@ -841,7 +783,7 @@ func (s *Service) findTaskWorktree(ctx context.Context, t *PlanTask) (proto.Work
 				return proto.WorktreeCreateResult{}, false, i18n.ErrEnglish("assistant-tasks_workspace.own_checkout_elsewhere",
 					i18n.Args{"branch": branch, "path": at.Path})
 			}
-			if owner := s.taskWorkspaceOwner(ctx, t.Machine, at.Path, t.TodoID); owner != nil {
+			if owner, _ := s.taskWorkspaceOccupant(ctx, t.Machine, at.Path, t.TodoID, true); owner != nil {
 				return proto.WorktreeCreateResult{}, false, i18n.ErrEnglish("assistant-tasks_workspace.busy",
 					i18n.Args{"id": owner.ID, "title": owner.Title, "machine": t.Machine, "path": at.Path})
 			}

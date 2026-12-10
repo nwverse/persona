@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -43,28 +44,6 @@ type notifyGateDecision struct {
 	HeldReason      string
 	ConsumeQuoteKey string
 	Hush            bool
-}
-
-// isDecisionGateHeldReason reports whether reason came from the default decision-rights gate (push grading off).
-func isDecisionGateHeldReason(reason string) bool {
-	switch reason {
-	case assistantwire.PushHeldDecisionGate,
-		assistantwire.PushHeldDecisionGateQuoteUnverified,
-		assistantwire.PushHeldDecisionGateQuoteUsed:
-		return true
-	default:
-		return false
-	}
-}
-
-// isOwnerSubscribedTask reports whether scheduled task t is an owner-subscribed routine, watch, or follow-up
-// reminder rather than a dashboard refresh, supervised to-do progress patrol, device workout report, or
-// internal background/inbox task.
-func isOwnerSubscribedTask(t schedule.Task) bool {
-	if t.PageID != "" || t.TodoID != "" || t.WorkoutID != "" || t.Internal {
-		return false
-	}
-	return t.CreatedBy != "device"
 }
 
 // isInternalScheduleCaller reports whether session is an internal non-owner conversation (Inbox AI twin or
@@ -108,21 +87,21 @@ func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, ses
 	// 1. Dedicated task conversation (RunSessionID).
 	for _, t := range sc.Tasks {
 		if t.RunSessionID == session && (machine == "" || t.RunMachineID == "" || t.RunMachineID == machine) {
-			return t, isOwnerSubscribedTask(t)
+			return t, t.OwnerSubscribed()
 		}
 	}
 	// 2. Active scheduled round currently running in this conversation (same-chat follow-up or watch).
 	if hasLiveRound {
 		if i := sc.IndexLocked(round.Task); i >= 0 {
 			t := sc.Tasks[i]
-			return t, isOwnerSubscribedTask(t)
+			return t, t.OwnerSubscribed()
 		}
 	}
 	// 3. FreshEachRun or rotated conversation whose recorded origin is OriginTask.
 	if originTaskID != "" {
 		if i := sc.IndexLocked(originTaskID); i >= 0 {
 			t := sc.Tasks[i]
-			return t, isOwnerSubscribedTask(t)
+			return t, t.OwnerSubscribed()
 		}
 	}
 	// 4. Post-restart fallback for a same-chat follow-up whose liveRound was cleared before turn end.
@@ -154,7 +133,7 @@ func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, ses
 		}
 	}
 	if foundRun {
-		return bestTask, isOwnerSubscribedTask(bestTask)
+		return bestTask, bestTask.OwnerSubscribed()
 	}
 	return schedule.Task{}, false
 }
@@ -235,7 +214,7 @@ func (s *Service) consumeOwnerNotifyQuote(ctx context.Context, token string, now
 // each owner request authorizes at most one notification.
 func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, quote string, now time.Time) (token, heldReason string) {
 	quote = strings.Join(strings.Fields(quote), " ")
-	if utf8.RuneCountInString(quote) < urgentQuoteMin {
+	if utf8.RuneCountInString(quote) < urgentcall.QuoteMin {
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
 	if machine == "" || session == "" {
@@ -244,7 +223,7 @@ func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, 
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
-	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": urgentQuoteTurns}, &res); err != nil {
+	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": urgentcall.QuoteTurns}, &res); err != nil {
 		s.logf("assistant: verify notify owner_quote (%s/%s): %v", machine, short(session), err)
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
@@ -270,7 +249,7 @@ func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, 
 		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil {
 			continue
 		}
-		if !it.TS.IsZero() && now.Sub(it.TS) > urgentQuoteWindow {
+		if !it.TS.IsZero() && now.Sub(it.TS) > urgentcall.QuoteWindow {
 			continue
 		}
 		norm := strings.Join(strings.Fields(it.Text), " ")
@@ -373,17 +352,6 @@ func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session,
 	})
 	decision.CappedLevel, decision.Hush = result.Level, result.Hush
 	return result.Allow, result.HeldReason, decision
-}
-
-func decisionGateAnswerText(l i18n.Lang, reason string) string {
-	switch reason {
-	case assistantwire.PushHeldDecisionGateQuoteUnverified:
-		return i18n.T(l, "assistant-notify.decision_gate_quote_unverified")
-	case assistantwire.PushHeldDecisionGateQuoteUsed:
-		return i18n.T(l, "assistant-notify.decision_gate_quote_used")
-	default:
-		return i18n.T(l, "assistant-notify.decision_gate_notice")
-	}
 }
 
 func phoneNotifyHeldText(l i18n.Lang, reason string) string {

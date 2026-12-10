@@ -206,6 +206,9 @@ func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedA
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
 // filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
+	if isAskTodo(ask.todo) {
+		return s.answerExpiredQuestionAsk(ctx, ask, in, out)
+	}
 	if in.Option != "" || in.Text != "" {
 		choice := in.Option
 		if choice == "" {
@@ -296,6 +299,7 @@ func (r acceptResult) answered(out *assistantwire.TodoAskAnswered, ask ownAsk) e
 	case r.undelivered != nil || r.supervisorHandled:
 		out.Delivered = "none"
 	}
+	out.StillRunning = r.stillRunning.stillRunning() // a Pass that closed it while its Agent runs something (#25811)
 	return nil
 }
 

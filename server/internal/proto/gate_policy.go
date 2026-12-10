@@ -18,9 +18,9 @@ MODULE CHARTER: Command Gate Policy Wire Validation & Value Semantics
      without breaking existing wire callers or legacy boolean flags.
 
 3. Legacy Compatibility:
-   - Preserves 100% wire compatibility with all four existing boolean switches
+   - Preserves 100% wire compatibility with all existing boolean switches
      (allow_local_download_paths, relax_non_gated_bypass_scripts,
-     allow_inbox_local_readonly_bash, full_access_auto_approve).
+     allow_inbox_local_readonly_bash).
    - Implements IsZero() so AssistantLark.Policy (`json:"policy,omitzero"`)
      produces byte-for-byte identical "{}" payloads when no policy or an empty
      rules slice is configured, keeping rolling upgrades with older hubs/nodes
@@ -59,6 +59,8 @@ import (
 const (
 	// MaxCommandGateRules bounds the number of custom command_gate rules to keep evaluation fast.
 	MaxCommandGateRules = 128
+	// MaxCommandGateRuleExecutables bounds the number of entries in CommandGateRule.Executables.
+	MaxCommandGateRuleExecutables = 128
 	// MaxCommandGateRulePrefixWords bounds the length of CommandGateRule.Prefix.
 	MaxCommandGateRulePrefixWords = 16
 	// MaxCommandGateRuleRegexBytes bounds the byte length of CommandGateRule.Regex.
@@ -77,7 +79,6 @@ func (p CommandGatePolicy) IsZero() bool {
 	return !p.AllowLocalDownloadPaths &&
 		!p.RelaxNonGatedBypassScripts &&
 		!p.AllowInboxLocalReadOnlyBash &&
-		!p.FullAccessAutoApprove &&
 		len(p.Rules) == 0
 }
 
@@ -87,7 +88,6 @@ func (p CommandGatePolicy) Equal(other CommandGatePolicy) bool {
 	if p.AllowLocalDownloadPaths != other.AllowLocalDownloadPaths ||
 		p.RelaxNonGatedBypassScripts != other.RelaxNonGatedBypassScripts ||
 		p.AllowInboxLocalReadOnlyBash != other.AllowInboxLocalReadOnlyBash ||
-		p.FullAccessAutoApprove != other.FullAccessAutoApprove ||
 		len(p.Rules) != len(other.Rules) {
 		return false
 	}
@@ -117,6 +117,7 @@ func (p CommandGatePolicy) Clone() CommandGatePolicy {
 func (r CommandGateRule) Equal(other CommandGateRule) bool {
 	return r.Name == other.Name &&
 		r.Executable == other.Executable &&
+		slices.Equal(r.Executables, other.Executables) &&
 		slices.Equal(r.Prefix, other.Prefix) &&
 		r.PathGlob == other.PathGlob &&
 		r.Regex == other.Regex &&
@@ -125,9 +126,14 @@ func (r CommandGateRule) Equal(other CommandGateRule) bool {
 		r.Reason == other.Reason
 }
 
-// Clone returns a deep copy of r with independent Prefix and Modes slices.
+// Clone returns a deep copy of r with independent Executables, Prefix, and Modes slices.
 func (r CommandGateRule) Clone() CommandGateRule {
 	out := r
+	if len(r.Executables) > 0 {
+		out.Executables = slices.Clone(r.Executables)
+	} else {
+		out.Executables = nil
+	}
 	if len(r.Prefix) > 0 {
 		out.Prefix = slices.Clone(r.Prefix)
 	} else {
@@ -175,8 +181,8 @@ func (r CommandGateRule) Validate() error {
 	if hasControlRune(r.Reason) {
 		return fmt.Errorf("reason must not contain control characters")
 	}
-	if r.Executable == "" && len(r.Prefix) == 0 && r.PathGlob == "" && r.Regex == "" {
-		return fmt.Errorf("rule must specify at least one of executable, prefix, path_glob, or regex")
+	if r.Executable == "" && len(r.Executables) == 0 && len(r.Prefix) == 0 && r.PathGlob == "" && r.Regex == "" {
+		return fmt.Errorf("rule must specify at least one of executable, executables, prefix, path_glob, or regex")
 	}
 	if r.Executable != "" {
 		if err := validateRuleExecutable(r.Executable); err != nil {
@@ -184,6 +190,19 @@ func (r CommandGateRule) Validate() error {
 		}
 		if r.Action == CommandGateActionAllow && isReservedLarkCLIExecutable(r.Executable) {
 			return fmt.Errorf("executable %q cannot use action allow in command_gate rules; use connector_gate instead", r.Executable)
+		}
+	}
+	if len(r.Executables) > 0 {
+		if len(r.Executables) > MaxCommandGateRuleExecutables {
+			return fmt.Errorf("executables count %d exceeds maximum %d", len(r.Executables), MaxCommandGateRuleExecutables)
+		}
+		for idx, exec := range r.Executables {
+			if err := validateRuleExecutable(exec); err != nil {
+				return fmt.Errorf("executables[%d]: %w", idx, err)
+			}
+			if r.Action == CommandGateActionAllow && isReservedLarkCLIExecutable(exec) {
+				return fmt.Errorf("executables[%d] %q cannot use action allow in command_gate rules; use connector_gate instead", idx, exec)
+			}
 		}
 	}
 	if len(r.Prefix) > 0 {

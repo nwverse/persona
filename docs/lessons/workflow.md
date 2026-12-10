@@ -339,6 +339,32 @@ set `max-parallel`, and measure normal-load PRs separately from peak queues.
   one that takes seconds gets skipped. `scripts/ci/changed_ratchets.py` reads only the changed files from Git objects (0.14 s
   per merge, median, over those commits) and leaves a file `main` already fails to its own fix.
 
+## A new wire field holding an id needs `x-id` before the merge (2026-12-08, #25875, #26215)
+
+- #25875 added `TodoStillRunning` with `machine_id` and `session_id` as plain `"type": "string"`. The build, archguard,
+  `changed_ratchets.py`, `merge_assistant_root.py` and the doc tests all passed. Then `scripts/hooks/merge-pr.sh` refused
+  the merge: `merge_wire_types.py` counts a bare string id as a new weak type. The fix (`"x-id": "MachineID"` /
+  `"SessionID"`, as the same schema's other refs have, then regenerating every platform) changed a head that had already
+  been reviewed. It also broke a fixture in the web PR stacked on it.
+- A schema field that holds an id gets its `x-id` (`MachineID`, `SessionID`, `TodoID` and the rest of
+  `wireids`) from the start. That includes `schema/extension/`: the SDK's generated `sdk/go/wire` is a counted package,
+  so a plain string id there fails the same way (#26717, fixed by #26983). In Go, convert at the constructor (`wireids.MachineID(raw)`); in web fixtures, use
+  `machineID()` / `sessionID()` from `lib/ids-wire.ts`. Before asking for review of a PR that changes `schema/wire/` or a
+  contract package, run `python3 scripts/ci/merge_wire_types.py --root "$PWD" --base "$(git merge-base origin/main HEAD)"
+  --head HEAD`.
+
+## A PR stacked on one that was squash-merged (2026-12-08, #25895, #26215)
+
+- #25895 (web) was branched from #25875's (hub) branch. Once #25875 was squash-merged, `git merge origin/main` into the
+  web branch still saw the old merge base. Every file the hub PR changed conflicted: the schema, the hand-written
+  contract and the generated wire files of all five platforms. `main` held a later version of them than the commit the
+  web branch was stacked on.
+- For each conflicted file, check whether the stacked branch ever changed it:
+  `git diff --quiet <base PR's commit the branch was stacked on> <stacked head> -- <file>`. If it didn't, take main's
+  copy (`git checkout --theirs`). Afterwards `git diff --cached --stat origin/main` should list only the stacked PR's own
+  files. Then build: changes the base PR made after the stack point can still break the stacked PR's code. Here that was
+  the typed IDs in a test fixture.
+
 ## Make work visible early so it doesn't collide (2026-11-15, #8186)
 
 - Push the branch and open a draft PR on the day you claim an issue, with the plan in its body. Work kept only on a local
@@ -396,3 +422,65 @@ Apple builds, where a cold build costs the most:
 
 - Routed questions without offered options need one text answer in both structured normalization and final validation
   (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.
+
+## A shot script's mock from another worktree, and a fetch that stops a chain (2026-12-08, #24893)
+
+Two quiet ways a lane tested something other than what it changed:
+
+- **The mock ran from the other worktree.** A screenshot script built the app from worktree A and started the mock hub
+  from worktree B (`cd "$CAL"` near its top), while the mock change was only in A. Three rounds of shots showed the old
+  behaviour. Start the mock from the worktree that holds the change, and read the mock's request log for the route the
+  shot depends on before looking at the pictures.
+- **A failed fetch stopped an `&&` chain before its checkout.** `git fetch -q origin && git checkout -b new origin/main
+  && <edit files>` lost a ref race with another worktree's fetch (`cannot lock ref 'refs/remotes/origin/main'`), so the
+  checkout never ran and the edits landed on the branch already checked out. Retry the fetch on its own
+  (`for i in 1 2 3; do git fetch -q origin && break; sleep 3; done`), and check `git branch --show-current` before
+  editing. Edits that landed on the wrong branch move cleanly as a patch (`git diff > p; git checkout -- files;
+  git checkout -b …; git apply -3 p`).
+
+## A gate only `merge-pr.sh` runs does not see a merge made on GitHub (2026-12-09, #26830)
+
+`scripts/hooks/merge-pr.sh` refuses a merge that grows the assistant root package, raises a baseline, leaks a private
+value and more, but it runs only on the machine that merges with it. No hosted check runs those gates on a PR, so a PR
+merged with GitHub's button skips them all. On one day nine such merges took the root package more than 2,000 test
+lines over its limit while `main` was already red, each of which `merge_assistant_root.py` refuses when run against
+its parent. A red guard on `main` that keeps growing is the sign: list the commits that grew it and run the gate on
+each against its parent.
+
+A one-off raise of such a count to `main`'s value (approved by the user) has to be measured right before the merge,
+not when the PR opens: `main` moved twice between the first measurement and the merge, once by 744 lines.
+
+## A struct moved into a contract package brings its weak fields in as new (2026-12-09, #26799, #26934, #26999)
+
+- #26799 moved `TodoContextHandoff` from the assistant package into `assistantwire` and typed its ids, but left a string
+  `DeliveryStatus`, a string `DeliveryError` and a `*time.Time` `DeliveredAt`. The wire types ratchet lets a field
+  lifted from Core through only when the baseline's "wide" counts already hold it, and they never counted a struct Core
+  gained after they were made, so all three failed as new names on `main`. #26425 did the same with a new
+  `GoalSyncReply.Error`. Moving or adding a contract struct is the time to type its fields.
+- Typing them can leave the JSON as it is: a status is a closed set with `Valid()`; an error the far side words is a named
+  text type (`LauncherErrorText`, `TodoHandoffDeliveryError`, `GoalSyncError`); a `*time.Time` that is nil exactly when
+  it is unset is a `time.Time` with `omitzero`, and the adapter turns the row's NULL into the zero time and back.
+- The root package's untyped constants (`handoffDeliveryPending = "pending"`) compare with the typed field and still fit
+  the string-typed fake stores; typed constants would have broken the fakes. Type-check the package's test files too
+  (`go vet ./internal/assistant`, about 20 s here): a test calling `strings.Contains` on the field compiled only after a
+  conversion, and the first run that found it was on the test machine.
+
+## What a removal or a new package leaves to whole-tree checks (2026-12-09, #27870)
+
+Four merges in one day passed their own tests and turned `main` red in checks that read the whole repository. None of
+these checks is run by `scripts/hooks/merge-pr.sh`, so the merge saw nothing:
+
+- A new Go package needs a line in `schema/module-classification.txt` (`scripts/test/test_module_classification.py`):
+  #27357 added `server/internal/shellread` without one. Classify it the way its importers and its nearest neighbours
+  are; the file is a core path, so the line goes through core review.
+- A deleted file is still cited by docs and specs (`scripts/test/test_doc_paths.py`): #27813 deleted three web files
+  that `docs/`, `spec/cross-client-tracking.yaml` and `spec/fixtures/tasks-ga/README.md` named. `merge_docs_checks.py`
+  runs only for a PR that changes a doc, so `git grep` a deleted path before merging. A generated doc
+  (`docs/cross-client-tracking.md`) is fixed in its source and regenerated.
+- Removing the last code that reads a hub string leaves the string in the catalogs (`internal/i18n`
+  `TestEveryKeyIsUsed`): #27786 removed dead To-dos v2 branches and kept their two strings. Delete such a key from
+  `en`, `zh-Hans` and `ja` in the same PR.
+- Changing what a writer gives a model breaks tests of the whole flow in other packages: #27653 put Persona's spoken
+  lines into the minutes input, and `internal/assistant` `TestHubTranscriptionEndToEnd` still asserted that the
+  sentence stayed out. `git grep` the behaviour's texts and helpers outside the changed package, and update an
+  expectation the change makes out of date in the same PR, saying why.

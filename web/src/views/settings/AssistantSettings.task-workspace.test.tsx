@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// Legacy Assistant Settings owns Repositories with Task Workspace on or off.
-// Workspace naming and direction notes move to Task Workspace when it is active.
+// Legacy Assistant Settings owns Repositories, workspace preference, and Workspace Naming
+// with Task Workspace on or off. Direction notes move to Task Workspace when it is active.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,7 @@ vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
@@ -162,7 +163,7 @@ function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } =
 }
 
 describe("AssistantSettings transitional convergence for task-workspace", () => {
-  it("opens repositories in Assistant Settings when Task Workspace is active", async () => {
+  it("keeps Workspace Naming and Repositories in Assistant Settings when Task Workspace is active", async () => {
     const { writes } = stubAssistantFetch({ tasks_kernel: true });
     Object.assign(getState(), {
       loaded: true,
@@ -173,7 +174,8 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     act(() => root.render(<AssistantSettings />));
     await flush();
 
-    expect(host.querySelector('[data-settings-group="workspace-naming"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="workspace-naming"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="workspace-naming"] .workspace-naming-toggle')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="direction-notes"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="repositories"] [data-repository="repo_1"]')).not.toBeNull();
     expect(host.querySelector('[data-task-workspace-enable-cta]')).toBeNull();
@@ -187,6 +189,7 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     expect(host.querySelector('[data-settings-group="dispatch-tasks"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="start-requested"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="workspace-preference"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="workspace-cleanup-retention"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="default-permissions"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="knows"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="task-lessons"]')).not.toBeNull();
@@ -207,7 +210,7 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     });
   });
 
-  it("keeps all 3 sections and shows a Labs enablement CTA when task-workspace is OFF, auto-expanding #repositories", async () => {
+  it("keeps all 3 sections and shows a Modules enablement CTA when task-workspace is OFF, auto-expanding #repositories", async () => {
     stubAssistantFetch({ tasks_kernel: false });
     Object.assign(getState(), {
       loaded: true,
@@ -227,7 +230,7 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
 
     const enableCta = host.querySelector<HTMLAnchorElement>('[data-task-workspace-enable-cta]');
     expect(enableCta).not.toBeNull();
-    expect(enableCta?.getAttribute("href")).toBe("/settings?tab=labs#configuration-assistant-tasks-kernel-tasks_kernel");
+    expect(enableCta?.getAttribute("href")).toBe("/settings?tab=persona#manager-modules");
   });
 
   it("keeps all 3 sections when tasks_kernel is ON but task-workspace is switched off in this browser", async () => {

@@ -442,12 +442,6 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
 	}
-	// X10: redirect this Claude terminal agent's plan files to a per-session directory under its cwd
-	// (<cwd>/.persona/plans/<id>) via a merged per-session settings file, so plan files no longer pile up in the
-	// shared global ~/.claude/plans. Best effort: on failure the launch keeps its previous settings.
-	if plansSettings := n.prepareClaudePlansIsolation(cwd, id, lineSpec.Settings); plansSettings != "" {
-		lineSpec.Settings = plansSettings
-	}
 	// Refresh the shared mcp.json from the same hub-capability snapshot the --allowedTools line below reads
 	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
 	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
@@ -460,8 +454,12 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	planThen := planThenOf(mode, execution.PlanThen)
-	line := n.claudeCommandLine(lineSpec, args+modeFlags(mode, effort)+planThenFlags(mode, planThen), localShellQuote)
+	effectiveMode := mode
+	if resume == "" && effectiveMode == "" {
+		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	}
+	planThen := planThenOf(effectiveMode, execution.PlanThen)
+	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
@@ -487,6 +485,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
 		// one records none: it resumes in its profile's default, as it started.
 		st.AppMode, st.AppModeExplicit = mode, true
+	} else if effectiveMode != "" {
+		st.AppMode = effectiveMode
 	}
 	if prev, ok := n.state.get(id); ok && resume != "" {
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
@@ -505,7 +505,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.EngineHistory = legs
 	}
 	n.putAgentState(ctx, launch, id, st)
-	n.noteModes(id, mode, effort) // shown before the first prompt writes them down
+	n.noteModes(id, effectiveMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
@@ -968,6 +968,19 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	confirmGone := func() error {
 		paneGone = true
 		return n.confirmHerdrPaneGone(ctx, id, a.PaneID)
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
+	if ref.Kind == host.Herdr {
+		if err := n.saveFinishedTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id); err != nil {
+			if herdr.IsPaneNotFound(err) {
+				return confirmGone()
+			}
+			return err
+		}
 	}
 	if before != nil {
 		if err := before(); err != nil {

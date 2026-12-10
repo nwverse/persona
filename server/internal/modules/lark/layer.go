@@ -174,7 +174,7 @@ type Host interface {
 	EndedText(l i18n.Lang, status, fallback string) string
 	ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 	ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error)
-	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error)
+	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
 	ValidateClarifyQuestion(text string) error
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
@@ -377,6 +377,12 @@ func (l *Layer) chat() core { return l.turns.sink().s }
 // order they came.
 func (l *Layer) Message(ctx context.Context, p assistantwire.FeishuMessage) error {
 	return l.chat().FeishuMessage(ctx, p)
+}
+
+// Menu takes the owner's press on the bot's menu (feishu.menu): in line with the messages, once, and in the
+// background (menu.go).
+func (l *Layer) Menu(ctx context.Context, p assistantwire.FeishuMenu) error {
+	return l.chat().FeishuMenu(ctx, p)
 }
 
 // Action answers a press of one of the bot's cards (feishu.card_action, or a companion's); action is the owner's

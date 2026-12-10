@@ -72,6 +72,13 @@ nonisolated enum AgentShareSelection: Codable, Equatable, Sendable {
 
 nonisolated struct AgentShareToolResult: Codable, Equatable, Sendable {
     var text: String
+
+    /// The results a preview shows: a tool call that ended with nothing to publish is encoded as one result with empty
+    /// text (`{"results":[{"text":""}]}`, #26757), which shows no Results heading and no empty row. A call with no result
+    /// at all (`[]`, still running or interrupted) shows none either.
+    static func shown(_ results: [Self]) -> [Self] {
+        results.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 }
 
 /// Tagged execution item attached to an assistant message when `show_tools` is enabled.
@@ -176,6 +183,9 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
     var transportWarning: String?
     var messages: [AgentShareCatalogMessage]
     var nextCursor: String?
+    /// The assistant's name frozen on an assistant-conversation snapshot (#27354); nil for an Agent session and from
+    /// older hubs. The sheet names the assistant's messages with it (`AgentSharingCopy.role`).
+    var agentLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case canShare = "can_share"
@@ -199,6 +209,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         case transportWarning = "transport_warning"
         case messages
         case nextCursor = "next_cursor"
+        case agentLabel = "agent_label"
     }
 
     init(canShare: Bool, reason: String? = nil, canIncludeFuture: Bool = false, canClaim: Bool = false,
@@ -208,7 +219,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
          omissionCounts: [String: Int] = [:], firstMessageAt: String? = nil, lastMessageAt: String? = nil,
          recentMessages: [AgentSharePublicMessage]? = nil, automatedSummaryWarning: Bool = false,
          requiresInsecureTransportAck: Bool = false, transportWarning: String? = nil,
-         messages: [AgentShareCatalogMessage] = [], nextCursor: String? = nil) {
+         messages: [AgentShareCatalogMessage] = [], nextCursor: String? = nil, agentLabel: String? = nil) {
         self.canShare = canShare
         self.reason = reason
         self.canIncludeFuture = canIncludeFuture
@@ -230,6 +241,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         self.transportWarning = transportWarning
         self.messages = messages
         self.nextCursor = nextCursor
+        self.agentLabel = agentLabel
     }
 
     init(from decoder: Decoder) throws {
@@ -255,6 +267,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         transportWarning = try c.decodeIfPresent(String.self, forKey: .transportWarning)
         messages = try c.decodeIfPresent([AgentShareCatalogMessage].self, forKey: .messages) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        agentLabel = try c.decodeIfPresent(String.self, forKey: .agentLabel)
     }
 }
 
@@ -473,6 +486,9 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
     var nextCursor: String?
     var requiresInsecureTransportAck: Bool
     var transportWarning: String?
+    /// The assistant's name frozen on the share an assistant-conversation preview would make or update (#27354); nil
+    /// for an Agent session and from older hubs.
+    var agentLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case previewID = "preview_id"
@@ -489,12 +505,13 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
         case nextCursor = "next_cursor"
         case requiresInsecureTransportAck = "requires_insecure_transport_ack"
         case transportWarning = "transport_warning"
+        case agentLabel = "agent_label"
     }
 
     init(previewID: String, expiresAt: String, policyVersion: Int, canCreate: Bool = true, reason: String? = nil,
          selectedCount: Int, omittedCount: Int, omissions: [String] = [], omissionCounts: [String: Int] = [:],
          automatedSummaryWarning: Bool = false, messages: [AgentSharePublicMessage], nextCursor: String? = nil,
-         requiresInsecureTransportAck: Bool = false, transportWarning: String? = nil) {
+         requiresInsecureTransportAck: Bool = false, transportWarning: String? = nil, agentLabel: String? = nil) {
         self.previewID = previewID
         self.expiresAt = expiresAt
         self.policyVersion = policyVersion
@@ -509,6 +526,7 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
         self.nextCursor = nextCursor
         self.requiresInsecureTransportAck = requiresInsecureTransportAck
         self.transportWarning = transportWarning
+        self.agentLabel = agentLabel
     }
 
     init(from decoder: Decoder) throws {
@@ -527,6 +545,7 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
         requiresInsecureTransportAck = try c.decodeIfPresent(Bool.self, forKey: .requiresInsecureTransportAck) ?? false
         transportWarning = try c.decodeIfPresent(String.self, forKey: .transportWarning)
+        agentLabel = try c.decodeIfPresent(String.self, forKey: .agentLabel)
     }
 }
 
@@ -618,19 +637,25 @@ nonisolated struct AgentShareMessagePage: Codable, Equatable, Sendable {
     var contentVersion: Int64
     var messages: [AgentSharePublicMessage]
     var nextCursor: String?
+    /// The assistant's name frozen on a sealed assistant-conversation share (#27354); nil for an Agent session and
+    /// from older hubs.
+    var agentLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case revision
         case contentVersion = "content_version"
         case messages
         case nextCursor = "next_cursor"
+        case agentLabel = "agent_label"
     }
 
-    init(revision: Int64, contentVersion: Int64, messages: [AgentSharePublicMessage] = [], nextCursor: String? = nil) {
+    init(revision: Int64, contentVersion: Int64, messages: [AgentSharePublicMessage] = [], nextCursor: String? = nil,
+         agentLabel: String? = nil) {
         self.revision = revision
         self.contentVersion = contentVersion
         self.messages = messages
         self.nextCursor = nextCursor
+        self.agentLabel = agentLabel
     }
 
     init(from decoder: Decoder) throws {
@@ -639,6 +664,7 @@ nonisolated struct AgentShareMessagePage: Codable, Equatable, Sendable {
         contentVersion = try c.decode(Int64.self, forKey: .contentVersion)
         messages = try c.decodeIfPresent([AgentSharePublicMessage].self, forKey: .messages) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        agentLabel = try c.decodeIfPresent(String.self, forKey: .agentLabel)
     }
 }
 
@@ -657,6 +683,54 @@ nonisolated struct AgentShareRevokeResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// The hub's effective sharing address and the caller's ability to change it.
+nonisolated struct AgentSharingSite: Decodable, Equatable, Sendable {
+    enum Source: String, Decodable, Equatable, Sendable {
+        case config, settings
+        case hubDefault = "default"
+        case unset = ""
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .unknown
+        }
+    }
+
+    let origin: String
+    let defaultOrigin: String?
+    let source: Source
+    let ready: Bool
+    let http: Bool
+    let privateNetwork: Bool?
+    let canEdit: Bool
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case origin, source, ready, http, reason
+        case defaultOrigin = "default_origin"
+        case privateNetwork = "private_network"
+        case canEdit = "can_edit"
+    }
+}
+
+nonisolated struct AgentSharingSiteUpdate: Encodable, Sendable {
+    /// An empty origin clears the override and lets the hub choose its default.
+    let origin: String
+}
+
+nonisolated enum AgentSharingSiteErrorCode: String, Equatable, Sendable {
+    case invalid = "site_invalid"
+    case privateAddress = "site_private_address"
+    case sameAsApp = "site_same_as_app"
+    case conflict = "site_conflict"
+    case privateNetwork = "site_private_network"
+    case config = "site_config"
+    case memberHub = "site_member_hub"
+    case needsAdmin = "site_needs_admin"
+    case unavailable = "site_unavailable"
+}
+
 /// Structural sharing failure carrying only an allowlisted code and optional HTTP status—never raw bodies, tokens, or URLs.
 nonisolated struct AgentShareError: Error, Equatable, Sendable, CustomStringConvertible {
     var code: String
@@ -672,40 +746,130 @@ nonisolated struct AgentShareError: Error, Equatable, Sendable, CustomStringConv
 
 /// Validates returned public share URLs before presenting them to the user.
 nonisolated enum AgentSharePublicURLValidator {
-    private static let tokenPathRegex = try! NSRegularExpression(pattern: #"^/share/[A-Za-z0-9_-]{64}$"#)
+    private static let tokenPathRegex = try! NSRegularExpression(pattern: #"\A/share/[A-Za-z0-9_-]{64}\z"#)
 
-    static func isValid(_ raw: String, hubOrigin: URL?, insecureTransportAcknowledged: Bool) -> Bool {
+    static func isValid(_ raw: String, insecureTransportAcknowledged: Bool) -> Bool {
         guard let components = URLComponents(string: raw),
               let scheme = components.scheme?.lowercased(),
               scheme == "https" || (scheme == "http" && insecureTransportAcknowledged),
-              let host = components.host?.lowercased(), !host.isEmpty,
+              let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil else {
             return false
         }
+        if let port = components.port, !(1...65535).contains(port) { return false }
         let path = components.percentEncodedPath
         let range = NSRange(path.startIndex..., in: path)
-        guard tokenPathRegex.firstMatch(in: path, range: range) != nil else { return false }
-        if let hubOrigin, sameOrigin(components, hubOrigin) { return false }
-        return true
+        return tokenPathRegex.firstMatch(in: path, range: range) != nil
+    }
+}
+
+/// Expiry choices shown when editing an active link (same durations as create, plus Keep).
+nonisolated enum AgentShareEditExpiry: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case keep
+    case oneDay = "1"
+    case threeDays = "3"
+    case sevenDays = "7"
+    case thirtyDays = "30"
+
+    var id: String { rawValue }
+
+    var days: Int? {
+        switch self {
+        case .keep: nil
+        case .oneDay: 1
+        case .threeDays: 3
+        case .sevenDays: 7
+        case .thirtyDays: 30
+        }
+    }
+}
+
+/// Detects whether a connected hub URL is an internet-reachable public origin (e.g. a reverse proxy),
+/// matching Web's `publicBrowserOrigin()` (#26752).
+nonisolated enum AgentSharingSiteOrigin {
+    private static let privateHostSuffixes = [
+        ".localhost", ".local", ".home.arpa", ".internal", ".lan", ".localdomain", ".invalid",
+    ]
+
+    static func publicOrigin(from url: URL?) -> String? {
+        guard let url else { return nil }
+        return publicOrigin(from: url.absoluteString)
     }
 
-    private static func sameOrigin(_ a: URLComponents, _ bURL: URL) -> Bool {
-        guard let b = URLComponents(url: bURL, resolvingAgainstBaseURL: false),
-              let sA = a.scheme?.lowercased(), let sB = b.scheme?.lowercased(),
-              let hA = a.host?.lowercased(), let hB = b.host?.lowercased() else {
-            return false
+    static func publicOrigin(from raw: String?) -> String? {
+        guard let raw, !raw.isEmpty,
+              let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil, components.password == nil,
+              let rawHost = components.host, !rawHost.isEmpty else {
+            return nil
         }
-        return sA == sB && hA == hB && effectivePort(scheme: sA, port: a.port) == effectivePort(scheme: sB, port: b.port)
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        guard !host.isEmpty else { return nil }
+        if host.contains(":") {
+            guard !isPrivateIPv6(host) else { return nil }
+        } else if isIPv4Literal(host) {
+            guard !isPrivateIPv4(host) else { return nil }
+        } else {
+            guard host != "localhost",
+                  host.contains("."),
+                  !host.hasPrefix("."),
+                  !host.contains(".."),
+                  !privateHostSuffixes.contains(where: { host.hasSuffix($0) }) else {
+                return nil
+            }
+        }
+        let defaultPort = scheme == "https" ? 443 : 80
+        let hostText = host.contains(":") ? "[\(host)]" : host
+        if let port = components.port, port != defaultPort {
+            guard (1...65535).contains(port) else { return nil }
+            return "\(scheme)://\(hostText):\(port)"
+        }
+        return "\(scheme)://\(hostText)"
     }
 
-    private static func effectivePort(scheme: String, port: Int?) -> Int? {
-        if let port { return port }
-        switch scheme {
-        case "https": return 443
-        case "http": return 80
-        default: return nil
+    private static func isIPv4Literal(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+    }
+
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return true }
+        let nums = parts.compactMap { Int($0) }
+        guard nums.count == 4, nums.allSatisfy({ (0...255).contains($0) }) else { return true }
+        let (a, b) = (nums[0], nums[1])
+        return a == 0
+            || a == 10
+            || (a == 100 && (64...127).contains(b))
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16...31).contains(b))
+            || (a == 192 && b == 168)
+            || a >= 224
+    }
+
+    private static func isPrivateIPv6(_ host: String) -> Bool {
+        let ip = host.lowercased()
+        if ip == "::" || ip == "::1" { return true }
+        if ip.hasPrefix("::ffff:") {
+            let tail = String(ip.dropFirst("::ffff:".count))
+            if isIPv4Literal(tail) { return isPrivateIPv4(tail) }
+            let hexParts = tail.split(separator: ":", omittingEmptySubsequences: false)
+            if hexParts.count == 2,
+               let hi = UInt16(hexParts[0], radix: 16),
+               let lo = UInt16(hexParts[1], radix: 16) {
+                return isPrivateIPv4("\(hi >> 8).\(hi & 0xFF).\(lo >> 8).\(lo & 0xFF)")
+            }
         }
+        let first = ip.split(separator: ":", omittingEmptySubsequences: false).first.map(String.init) ?? "0"
+        guard let head = UInt16(first.isEmpty ? "0" : first, radix: 16) else { return true }
+        return (head & 0xFE00) == 0xFC00 || (head & 0xFFC0) == 0xFE80 || (head & 0xFF00) == 0xFF00
     }
 }
 

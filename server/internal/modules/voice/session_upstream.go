@@ -281,7 +281,7 @@ func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *P
 // (only the owner's name of in's owner fields, never their notes).
 func (c *conversation) instructions(in prompts.VoiceInstructions, tools []string) string {
 	if c.meeting != nil {
-		return fitMeeting(meetingInstructions(in, len(tools) > 0))
+		return fitMeeting(meetingInstructions(in, len(tools) > 0, c.meeting.continuous))
 	}
 	in.Tools = c.toolMode(tools)
 	return fitInstructions(in)
@@ -483,7 +483,10 @@ func (c *conversation) toolSet() []string {
 		return nil
 	case c.meeting != nil:
 		// A meeting call hands every question to the room, and has nothing else: the room may hear what a tool
-		// brings back (meeting.go).
+		// brings back (meeting.go). Continuous online meetings also declare remain_silent.
+		if c.meeting.continuous {
+			return meetingDuplexTools
+		}
 		return meetingTools
 	case c.version >= 2:
 		// Bound to a conversation: what hands work over goes to it (delegate_task); send_to_agent and ask_persona would
@@ -566,22 +569,83 @@ func (c *conversation) readUpstream(up upLink, gen int) {
 			events = c.w.decode(b)
 		}
 		for _, e := range events {
-			c.handle(gen, e)
+			if pcm := c.handleLocked(gen, e); pcm != nil {
+				outSpace := c.outSpace
+				closedCh := c.closedSignalLocked()
+				c.mu.Unlock()
+				if !c.enqueueAudioUnlocked(pcm, outSpace, closedCh) {
+					return
+				}
+				c.mu.Lock()
+				if c.gen != gen || c.closed {
+					c.mu.Unlock()
+					return
+				}
+			}
 		}
 		c.mu.Unlock()
 	}
 }
 
+// enqueueAudioUnlocked sends pcm to c.out without holding c.mu, reserving control-frame headroom when
+// outSpace is wired and aborting promptly on shutdown or context cancellation.
+func (c *conversation) enqueueAudioUnlocked(pcm []byte, outSpace, closedCh <-chan struct{}) bool {
+	reserve := 0
+	if outSpace != nil && cap(c.out) > 64 {
+		reserve = 32
+	}
+	for {
+		if outSpace != nil && reserve > 0 {
+			select {
+			case <-outSpace:
+			default:
+			}
+			if cap(c.out)-len(c.out) <= reserve {
+				select {
+				case <-outSpace:
+					continue
+				case <-closedCh:
+					return false
+				case <-c.ctx.Done():
+					return false
+				}
+			}
+		}
+		select {
+		case c.out <- outFrame{audio: pcm}:
+			return true
+		case <-closedCh:
+			return false
+		case <-c.ctx.Done():
+			return false
+		}
+	}
+}
+
 // handle applies one upstream event (mu held).
 func (c *conversation) handle(gen int, e event) {
+	if pcm := c.handleLocked(gen, e); pcm != nil {
+		select {
+		case c.out <- outFrame{audio: pcm}:
+		case <-c.ctx.Done():
+		}
+	}
+}
+
+// handleLocked applies one upstream event (mu held) and returns audio bytes that must be sent to c.out
+// after unlocking c.mu when c.out is at or near capacity.
+func (c *conversation) handleLocked(gen int, e event) []byte {
 	if c.dictation {
 		c.handleDictation(gen, e)
-		return
+		return nil
 	}
 	switch e.kind {
 	case evAudio:
 		if c.tts != nil {
-			return // streaming TTS replaces upstream audio (including text-only refusal fallback)
+			return nil // streaming TTS replaces upstream audio (including text-only refusal fallback)
+		}
+		if c.silencedTurn {
+			return nil
 		}
 		now := time.Now()
 		c.replyVoiced = true
@@ -590,7 +654,7 @@ func (c *conversation) handle(gen int, e event) {
 		}
 		c.lastAudio = now
 		if c.dropAudio {
-			return // the rest of an answer cut off: the user never hears it, so it answers nothing (nudge.go)
+			return nil // the rest of an answer cut off: the user never hears it, so it answers nothing (nudge.go)
 		}
 		if !c.turnsEnd && c.replyAudio.chunks > 0 && now.Sub(c.replyAudio.lastAt) > 1500*time.Millisecond {
 			c.finishReplyAudio(false) // upstream sends no turn-end signal: flush the earlier reply after a quiet gap
@@ -599,12 +663,16 @@ func (c *conversation) handle(gen int, e event) {
 		c.modelActed(now) // before its caption of the user's line closes, if that is still open: this answers it
 		c.pace.played(now, len(e.audio), c.outRate)
 		c.closeUser()
-		select {
-		case c.out <- outFrame{audio: e.audio}:
-		case <-c.ctx.Done():
+		if c.outSpace == nil || cap(c.out) <= 64 || cap(c.out)-len(c.out) > 32 {
+			select {
+			case c.out <- outFrame{audio: e.audio}:
+				return nil
+			default:
+			}
 		}
+		return e.audio
 	case evUser:
-		c.dropAudio, c.cutAt = false, time.Time{}
+		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
 		if c.tts != nil && !c.turnsEnd {
 			c.ttsDropText = false
 		}
@@ -615,6 +683,9 @@ func (c *conversation) handle(gen int, e event) {
 		}
 		c.userLineDone(c.userText(e.text, e.replace, e.final, spoke)) // a line the service ends itself (codex)
 	case evAssistant:
+		if c.silencedTurn {
+			return nil
+		}
 		if strings.TrimSpace(e.text) != "" && !(c.tts != nil && c.ttsDropText) {
 			c.modelActed(time.Now())
 		}
@@ -624,7 +695,8 @@ func (c *conversation) handle(gen int, e event) {
 		}
 	case evReply:
 		c.signals, c.turnsEnd = true, true
-		c.reply, c.replyVoiced = e.id, false
+		c.reply, c.replyVoiced, c.silencedTurn = e.id, false, false
+		c.dropAudio, c.cutAt = false, time.Time{}
 		c.replying = true
 		if c.tts != nil {
 			if c.ttsCurGen != 0 {
@@ -641,7 +713,8 @@ func (c *conversation) handle(gen int, e event) {
 			c.openReply(time.Now())
 		}
 	case evTurnEnd:
-		c.dropAudio, c.cutAt = false, time.Time{}
+		wasSilenced := c.silencedTurn
+		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
 		c.turnsEnd = true
 		c.replying = false
 		if c.createOwed {
@@ -661,11 +734,11 @@ func (c *conversation) handle(gen int, e event) {
 			c.ttsReplyHadTurn = false
 			c.ttsDropText = false
 			c.ttsCutReply = ""
-			if !hadTurn && !wasCut && e.id != "" && e.id == c.reply && !c.replyVoiced {
+			if !hadTurn && !wasCut && !wasSilenced && e.id != "" && e.id == c.reply && !c.replyVoiced {
 				c.markSilentLocked(e.id)
 			}
 		} else {
-			if e.id != "" && e.id == c.reply && !c.replyVoiced {
+			if !wasSilenced && e.id != "" && e.id == c.reply && !c.replyVoiced {
 				c.markSilentLocked(e.id)
 			}
 			c.closeReply(false)
@@ -679,7 +752,7 @@ func (c *conversation) handle(gen int, e event) {
 			// A reply that was over already, superseded by the next one (a tool's result, a say): nothing of it is left
 			// to drop, and a clear would cut the end of it the app still plays (docs/lessons/voice.md"Other behavior"). On
 			// either protocol (#4719): protocol 1's apps play behind the upstream the same way.
-			return
+			return nil
 		}
 		if c.tts != nil {
 			now := time.Now()
@@ -689,13 +762,13 @@ func (c *conversation) handle(gen int, e event) {
 					c.ttsDropText = true
 				}
 				c.closeAsst()
-				return
+				return nil
 			}
 			c.ttsCutLocked(now, true)
 			c.pace.playEnd = now // the app drops what it had not played
 			c.barge = barge{}
 			c.closeAsst()
-			return
+			return nil
 		}
 		c.sendApp(map[string]any{"type": "clear"})
 		c.closeReply(true)
@@ -706,7 +779,7 @@ func (c *conversation) handle(gen int, e event) {
 		c.closeUser()
 		c.pace.delegated = time.Now()
 		if e.id == "" {
-			return
+			return nil
 		}
 		c.delegations[e.id] = gen
 		c.count(func(l *callLog) { l.delegations++ })
@@ -723,14 +796,16 @@ func (c *conversation) handle(gen int, e event) {
 					c.startTask(id, text, at, reply)
 				}
 			})
-			return
+			return nil
 		}
 		c.logf("delegation %s: made in session %d", e.id, sessionNo(gen))
 		c.startTask(e.id, e.text, at, reply)
 	case evToolCall:
 		c.modelActed(time.Now())
 		c.closeUser()
-		c.pace.delegated = time.Now()
+		if compat.Tool(e.name) != "remain_silent" {
+			c.pace.delegated = time.Now()
+		}
 		c.count(func(l *callLog) { l.calls++ })
 		c.logf("function call %s (call %s, delegation %s, session %d)", compat.Tool(e.name), firstNonEmpty(e.callID, "-"),
 			firstNonEmpty(e.id, "-"), sessionNo(gen))
@@ -753,6 +828,7 @@ func (c *conversation) handle(gen int, e event) {
 		}
 		c.serviceRefused(e)
 	}
+	return nil
 }
 
 // sendUp writes to the current upstream session, if it is still gen (any gen when gen < 0).

@@ -63,7 +63,7 @@ class Router(
         NewTodoRoute -> ResolvedRoute(AppTab.Agents, key)
         is CompareRunsRoute -> key.takeIf { it.groupId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         ConnectionSettingsRoute -> resolve(SettingsPageRoute(SettingsPage.Diagnostics))
-        PairingRoute, SavedPromptsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
+        PairingRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
         is ExtensionUiRoute -> key.takeIf { it.extensionId.isNotBlank() && it.uiId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ExtensionRoute -> key.takeIf { it.extensionId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is InboxItemRoute -> key.takeIf { it.itemId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
@@ -171,6 +171,10 @@ class Router(
     private fun resolveLinkedScreen(key: NavKey): ResolvedRoute? = when (key) {
         TodosRoute -> ResolvedRoute(AppTab.Agents, key)
         is TodoDetailRoute -> key.takeIf { it.todoId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
+        CoreTasksRoute -> ResolvedRoute(AppTab.Persona, key)
+        is CoreTaskDetailRoute -> key.takeIf { it.manager.isNotBlank() && it.taskId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
+        PersonalTodosRoute -> ResolvedRoute(AppTab.Persona, key)
+        is PersonalTodoDetailRoute -> key.takeIf { it.manager.isNotBlank() && it.todoId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is CompareRunsRoute -> key.takeIf { it.groupId.isNotBlank() }?.let { ResolvedRoute(AppTab.Agents, it) }
         MachinesRoute -> ResolvedRoute(AppTab.Persona, key)
         is MachineDetailRoute -> key.takeIf { it.machineId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
@@ -258,7 +262,7 @@ fun restoreSecondaryParents(stack: MutableList<NavKey>) {
     while (index < stack.size) {
         val key = stack[index]
         val parent = when (key) {
-            PairingRoute, ConnectionSettingsRoute, SavedPromptsRoute, is SettingsPageRoute, is ExtensionRoute,
+            PairingRoute, ConnectionSettingsRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is SettingsPageRoute, is ExtensionRoute,
             is ModelProviderRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute,
             ExtensionMarketRoute, ExtensionMarketsRoute, is ExtensionCatalogRoute -> SettingsRoute.takeUnless { hasSettings }
             // An extension page keeps the Assistant, Inbox or Settings stack it was opened from.

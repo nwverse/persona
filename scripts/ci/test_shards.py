@@ -342,7 +342,7 @@ class ServerShardCommandTests(unittest.TestCase):
 
         with mock.patch.object(sys, "argv", ["server-shards.py", "other", "--database-file", db, "--race", "--max-procs", "2"]), \
                 mock.patch.object(server, "capture_grouped", side_effect=fake_capture), \
-                mock.patch.object(server.go_partitions.os, "cpu_count", return_value=64), \
+                mock.patch.object(server.go_partitions, "usable_cpus", return_value=64), \
                 mock.patch.object(server, "run_grouped", side_effect=fake_warm), \
                 mock.patch.object(server.subprocess, "Popen", side_effect=FakeProcess), \
                 mock.patch.object(sys, "stdout", io.StringIO()):
@@ -549,16 +549,19 @@ class ShardTests(unittest.TestCase):
     def test_managers_outer_budget_lets_the_inner_go_timeout_report(self):
         script = (ROOT / "scripts/ci/server.sh").read_text()
         self.assertIn("shard_budget=600", script)
-        self.assertIn('if [ "$shard" = managers ]; then shard_budget=1800; fi', script)
+        self.assertIn('if [ "$shard" = managers ]; then shard_budget=3300; fi', script)
         self.assertIn('ci_run "Server $shard tests with Postgres" "$shard_budget"', script)
         self.assertIn('GOFLAGS="$GOFLAGS -tags=persona_core_only" ci_run "Server $shard tests with Postgres, core only" "$shard_budget"', script)
         workflow = (ROOT / ".github/workflows/server-test.yml").read_text()
-        self.assertIn("timeout-minutes: 20", workflow)
+        # The hosted job limit: 60 minutes for managers and core-managers, 20 for the other shards (#28119).
+        self.assertIn("timeout-minutes: ${{ (matrix.shard == 'managers' || matrix.shard == 'core-managers') && 60 || 20 }}", workflow)
         # The inner Go timeout, test selection and assertions stay unchanged: a genuinely stuck test still gets 10m.
         shards = (ROOT / "scripts/ci/server-shards.py").read_text()
         self.assertIn('"--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]', shards)
-        # The managers outer bound (1800s) stays comfortably above the inner per-process 10m Go timeout (600s).
-        self.assertGreater(1800, 600)
+        # The managers outer bound (3300s) stays above the inner per-process 10m Go timeout (600s) and inside the
+        # hosted 60-minute job limit (#28119).
+        self.assertGreater(3300, 600)
+        self.assertLess(3300, 60 * 60)
 
     def test_warm_and_listing_defaults_are_raised_and_env_overridable(self):
         self.assertEqual(server.DEFAULT_WARM_TIMEOUT_SECONDS, 1200)
@@ -604,12 +607,12 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(run_grouped.call_args.kwargs["timeout"], 9.0)
 
     def test_diagnostic_tail_keeps_last_lines_and_redacts_paths_and_secrets(self):
-        text = "\n".join([f"compile progress line {i} /home/ci-runner/checkout/server/pkg{i}" for i in range(100)])
+        text = "\n".join([f"compile progress line {i} /home/user/checkout/server/pkg{i}" for i in range(100)])
         tail = server.diagnostic_tail(text, max_lines=10, max_chars=4000)
         self.assertIn("compile progress line 99", tail)
         self.assertIn("compile progress line 90", tail)
         self.assertNotIn("compile progress line 0", tail)
-        self.assertNotIn("/home/ci-runner", tail)
+        self.assertNotIn("/home/user", tail)
         self.assertIn("/home/<user>", tail)
         secret = server.diagnostic_tail("token=abc123secret-value\npassword: hunter2\nnormal line", max_lines=10)
         self.assertNotIn("abc123secret-value", secret)
@@ -622,12 +625,21 @@ class ShardTests(unittest.TestCase):
 
     def test_server_go_cache_is_saved_only_by_main_dispatches(self):
         # actions/cache saves on every ref; branch entries pushed main's out of the 10 GB repository cache.
+        # One save per cache key, each job under its own key (#28091: the compile-only job saves server-go-build-v1-…,
+        # the test shards server-go-v1-…), so two jobs never write one key and crowd the other out.
         workflow = (ROOT / ".github/workflows/server-test.yml").read_text()
         self.assertNotIn("actions/cache@", workflow)
-        self.assertEqual(workflow.count("actions/cache/save@v4"), 1)
-        save = workflow.split("- name: Save shard Go caches", 1)[1]
-        self.assertIn("if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", save)
-        self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
+        jobs = workflow.split("\njobs:\n", 1)[1].split("\n  build:\n")
+        keys = []
+        for job in jobs:
+            self.assertEqual(job.count("actions/cache/save@v4"), 1)
+            save = job.split("- name: Save shard Go caches", 1)[1]
+            self.assertIn("if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", save)
+            self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
+            restore = job.split("- name: Restore shard Go caches", 1)[1].split("- name: Save shard Go caches", 1)[0]
+            keys.append(restore.split("          key: ", 1)[1].split("-${{", 1)[0])
+        self.assertEqual(workflow.count("actions/cache/save@v4"), len(jobs))
+        self.assertEqual(len(set(keys)), len(keys), keys)
 
 
 # Synthetic go -> compile process tree for the group-reaping tests. The driver stands in for the `go test` wrapper
@@ -686,7 +698,7 @@ except BaseException:
 WARM_TAIL_DRIVER_SOURCE = """\
 import sys, time
 for i in range(6):
-    print(f"warm compile marker {i} /home/ci-runner/build/pkg{i}.go", flush=True)
+    print(f"warm compile marker {i} /home/user/build/pkg{i}.go", flush=True)
 print("warm stderr marker", file=sys.stderr, flush=True)
 time.sleep(30)
 """
@@ -882,7 +894,7 @@ class ServerProcessGroupReapTests(unittest.TestCase):
             self.assertIn("warm compile marker 5", text)
             self.assertIn("warm stderr marker", text)
             self.assertIn("redacted, bounded", text)
-            self.assertNotIn("/home/ci-runner", text)
+            self.assertNotIn("/home/user", text)
             self.assertIn("/home/<user>", text)
 
     def test_run_commands_reaps_a_worker_group_when_result_handling_raises(self):

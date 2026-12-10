@@ -136,9 +136,22 @@ DOMAINS = [
     "card_actions_mock",  # a task decision's card as the hub declares it (#24224), MOCK_CARD_ACTIONS
     "withdrawn_turn_mock",  # a message Claude Code took back on Esc before answering it (#24231), MOCK_WITHDRAWN
     "core_tasks_mock",  # Core Task reads, idle tasks saying why they are idle (#24266), MOCK_CORE_TASKS
+    "dispatch_prerequisites_mock",  # a dispatched task waiting for a prerequisite to be done (#26928), MOCK_DISPATCH_PREREQ
     "personal_todos_mock",  # Personal To-dos module routes and items around today (#24892), MOCK_PERSONAL_TODOS
     "other_conversation_mock",  # the to-dos' conversation as another one, not the main (#25010), MOCK_MAIN_OTHER
     "today_times_mock",  # the Today card's task rows with the hub's times (#25119, #25225), MOCK_TODAY_AT
+    "row_steps_mock",  # In Progress rows' step counts, checklists, summaries and subtasks (#25668), MOCK_ROW_STEPS
+    "screen_held_mock",  # Claude Code's held message from another session as a card (#25941), MOCK_SCREEN_HELD
+    "still_running_mock",  # a closed task's Agent still running something: still_running on close (#25811), MOCK_STILL_RUNNING
+    "link_press_mock",  # links to press and hold at the end of the main conversation (#26211), MOCK_LINK_PRESS
+    "assistant_archived_mock",  # n archived Persona chats for the drawer's and All Chats' Archived (#25970), MOCK_ASSISTANT_ARCHIVED
+    "dev_device_mock",  # a reply naming /dev/vda1 that an older node's stat calls a file (D8) and G16's titles, MOCK_DEV_DEVICE
+    "model_names_mock",  # gateway model ids, a re-routed reply and a model switch in Persona chats (#26534), MOCK_MODEL_NAMES
+    "web_publishing_mock",  # published pages with page data and owner sign-in (#26631), MOCK_WEB_PUBLISHING
+    "ask_preview_mock",  # an Agent's question whose options show previews (options[].preview), MOCK_ASK_PREVIEW
+    "requested_model_mock",  # an Agent started on a model of its own, before its first reply (#27911), MOCK_REQUESTED_MODEL
+    "extension_model_fields_mock",  # an extension form with linked model/effort pickers and an object list (#27904), MOCK_EXTENSION_MODEL_FIELDS
+    "compact_handoff_mock",  # a to-do's compact handoff: the divider's saved record and its source ranges, MOCK_COMPACT_HANDOFF
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

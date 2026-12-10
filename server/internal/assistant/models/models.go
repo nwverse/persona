@@ -40,6 +40,10 @@ type ModelRecord struct {
 	Binding  assistantwire.ModelBinding `json:"binding"`
 	// Candidates: an extension's purpose only, what the user decided about its candidate models (model_candidates.go).
 	Candidates *CandidateSetting `json:"candidates,omitempty"`
+	// Role holds the supplementary fields of assistant.supervise. Its launch binding is Binding above.
+	Role *supervisionRole `json:"role,omitempty"`
+	// Pool is an optional node execution pool reference (purpose_pools.go), active when the execution-pools module is on.
+	Pool proto.ExecutionPoolID `json:"pool,omitempty"`
 }
 
 // ModelProvider is one provider as Settings › Model configuration offers it: never its key.
@@ -113,6 +117,8 @@ type ModelPurpose struct {
 	Usage *db.ModelUsage `json:"usage,omitempty"`
 	// Circuit is the live sliding-window error-rate health of an API purpose (purpose_circuit.go), omitted when untouched.
 	Circuit *assistantwire.PurposeModelHealth `json:"circuit,omitempty"`
+	// Pool is the node execution pool reference saved on this purpose, omitted when unset or when execution-pools is off.
+	Pool proto.ExecutionPoolID `json:"pool,omitempty"`
 }
 
 // LaunchForm is the purpose's execution form, independent of its provider.
@@ -143,9 +149,9 @@ var ModelCategoryIDs = []string{"assistant", "agent.new", "kb", "inbox.triage", 
 // was listed keep their order; category-default assignment and model profiles must not write them.
 var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
 
-// AgentsOverride: a use of Agents the user may set apart, the AI twin (#4232) or Lark /agent. With nothing saved it
-// follows Agents; every other use follows its category only.
-func AgentsOverride(id string) bool { return id == PurposeAgent || id == PurposeLarkAgent }
+// AgentsOverride: a use of Agents the user may set apart (the AI twin, #4232). Lark /agent keeps its own record and
+// storage namespace but follows the conversation defaults, so it is not an Agents override.
+func AgentsOverride(id string) bool { return id == PurposeAgent }
 
 const PurposeMain = "assistant.main"
 
@@ -172,19 +178,21 @@ type SettingsView struct {
 	defaultPermissionMode string
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
 	limitFallbacks []string
+
+	collaborationRoles bool
 }
 
 // NewSettingsView is the settings the models read: the assistant's own computer, the main conversation and the
 // computer it runs on, the main chat's launcher, new conversations' permission mode and the usage-limit fallbacks.
-func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string) SettingsView {
+func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
-		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks}
+		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.
 const (
 	PurposeAgent = "inbox.agent" // the inbox's model 3: the AI twin's own conversation (a launcher)
-	// PurposeTranslate translates mail and short texts (translation, inbox_translate.go).
+	// PurposeTranslate translates mail and short texts (translation, internal/assistant/inboxtranslate).
 	PurposeTranslate = "translate"
 	// PurposeCaptureSort is the model use that sorts and tags a capture: Sorting's model until it is given its own.
 	PurposeCaptureSort = "capture.sort"
@@ -207,8 +215,8 @@ const (
 // ModelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
 // localized.
 var ModelPurposes = []ModelPurpose{
-	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []modelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}}},
-	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}, {Name: "use_lark_agent"}}},
+	{ID: "assistant", Group: "group_default", Kind: "launcher", ConfigDirs: assistantConfigDirs, Uses: []modelUse{{Name: "use_chat"}, {Name: "use_schedule"}, {Name: "use_meeting_room"}, {Name: "use_lark_agent"}}},
+	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}}},
 	{ID: "kb", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_draft"}, {Name: "use_knowledge"}, {Name: "use_projects"}, {Name: "use_titles"},
 		{Name: "use_meeting_minutes"}, {Name: "use_meeting_answer"}}},
 	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}},
@@ -216,7 +224,10 @@ var ModelPurposes = []ModelPurpose{
 	{ID: "agent.delegate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_delegate"}}},
 	{ID: "translate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_translate"}}},
 	{ID: "inbox.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
-	{ID: "lark.agent", Group: "group_agents", Kind: "launcher", Parent: "agent.new"},
+	// larkx's /agent and self-mention conversations run as ordinary assistant conversations unless this is set apart.
+	// It follows the conversation defaults, not interactive Agents: the unified channel pipeline already ran these
+	// on assistant before the purpose was connected (#25834).
+	{ID: PurposeLarkAgent, Group: "group_agents", Kind: "launcher", Parent: "assistant"},
 	{ID: "inbox.judge", Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
 	{ID: "agent.triage", Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
 	// Tagging what a conversation says with information categories (info_tag.go, #13246): short calls with no tools,
@@ -277,7 +288,7 @@ var ModelPurposes = []ModelPurpose{
 // the opt-in overrides of Agents, a scheduled task's own use, the background supervisor's, the In-meeting
 // conversation's and Meeting minutes' (#7980). With nothing saved it follows its category.
 func OwnModelRecord(id string) bool {
-	return AgentsOverride(id) || IsTaskPurpose(id) || id == PurposeMain || id == PurposeSupervise || id == kb.PurposeMeetingRoom || id == kb.PurposeMeetingMinutes || id == assistantwire.PurposeOwnerWordsProgress
+	return AgentsOverride(id) || id == PurposeLarkAgent || IsTaskPurpose(id) || id == PurposeMain || id == PurposeSupervise || id == kb.PurposeMeetingRoom || id == kb.PurposeMeetingMinutes || id == assistantwire.PurposeOwnerWordsProgress
 }
 
 // Mc is a assistant-models text in l.
@@ -344,7 +355,7 @@ func ModelKey(id string) string { return ModelKeyPrefix + id }
 // dormant records (model_config.inbox.agent, model_config.lark.agent, model_config.task.<id>) inert, including their
 // revisions. Only a new user save creates such a record.
 func ModelRecordKey(id string) string {
-	if AgentsOverride(id) || IsTaskPurpose(id) {
+	if AgentsOverride(id) || id == PurposeLarkAgent || IsTaskPurpose(id) {
 		return ModelOverrideKeyPrefix + id
 	}
 	return ModelKey(id)
@@ -415,7 +426,7 @@ func (c *Component) SaveModelRecord(ctx context.Context, id string, revision int
 
 // WriteModelRecord is saveModelRecord that also sets an extension purpose's candidate setting when setCandidates
 // (nil: the extension's own list); otherwise the stored setting is kept.
-func (c *Component) WriteModelRecord(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool) error {
+func (c *Component) WriteModelRecord(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, pool ...*proto.ExecutionPoolID) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
 	}
@@ -424,7 +435,14 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		return i18n.Err("assistant-models.err_no_database")
 	}
 	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates}
-	if !setCandidates && isExtensionPurpose(id) { // a binding change keeps what the user decided about candidates
+	var poolPatch *proto.ExecutionPoolID
+	if len(pool) > 0 {
+		poolPatch = pool[0]
+	}
+	if poolPatch != nil {
+		r.Pool = *poolPatch
+	}
+	if id == PurposeSupervise || (!setCandidates && isExtensionPurpose(id)) || (poolPatch == nil && poolPurpose(id)) {
 		var old ModelRecord
 		if _, err := st.Setting(ctx, ModelRecordKey(id), &old); err != nil {
 			return err
@@ -432,7 +450,22 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		if old.Revision != revision {
 			return ErrModelConflict
 		}
-		r.Candidates = old.Candidates
+		if poolPatch == nil {
+			r.Pool = old.Pool
+		}
+		if id == PurposeSupervise {
+			if old.Role != nil {
+				role := *old.Role
+				if b == (assistantwire.ModelBinding{}) {
+					role.Speed, role.Fallbacks = "", nil
+				} else if b.Provider != old.Binding.Provider {
+					role.Speed = ""
+				}
+				r.Role = &role
+			}
+		} else {
+			r.Candidates = old.Candidates // keep what the user decided about candidates
+		}
 	}
 	if cas, ok := st.(interface {
 		CompareSetting(context.Context, string, int64, any) (bool, error)

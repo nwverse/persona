@@ -167,7 +167,10 @@ func (s *Recordings) finalLook(ctx context.Context, e *kb.Engine, id string, now
 		run := s.hubRunOf(string(rec.ID))
 		open := run != nil && run.socketOpen()
 		waited := complete && now.Sub(t.CompleteAt) >= s.tm().finalGapWait
-		if !stale && !waited && (open || len(t.Gaps) > 0) {
+		held, heldErr := writersOf(e).AudioHeld(string(rec.ID))
+		noAudio := heldErr == nil && len(held) == 0
+		waitForGaps := len(t.Gaps) > 0 && !noAudio && !isBotRecording(rec)
+		if !stale && !waited && (open || waitForGaps) {
 			return // waits for the socket's end and the gap uploads
 		}
 	}
@@ -518,7 +521,8 @@ func (s *Recordings) replay(ctx context.Context, e *kb.Engine, id string, held [
 	if err != nil {
 		return err
 	}
-	start := extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: extwire.TranscriptionReplay, Speed: 4,
+	speed := float64(time.Second) / float64(s.tm().replaySecond) // four times real time, the replaySecond timing's default
+	start := extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: extwire.TranscriptionReplay, Speed: speed,
 		Language: recordingLanguage(rec), Glossary: s.transcriptionGlossary(ctx, rec), At: extwire.F(float64(pos) / recordingwire.AudioRate),
 		Speakers: ask}
 	if err := jc.Send(rctx, start); err != nil {

@@ -42,8 +42,30 @@ func (r LauncherHealth) AgyModelQuota(model string) (*time.Time, bool) {
 
 func (c *Component) ModelQuotaUnavailable(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
 	h, _ := c.LauncherHealth(ctx, machine, launcher)
-	_, blocked := h.AgyModelQuota(model)
-	return h, blocked
+	if _, blocked := h.AgyModelQuota(model); blocked {
+		return h, true
+	}
+	if !h.AgyQuota() || h.State == HealthOK || model == "" || len(h.LimitFamilies()) == 0 {
+		return h, false
+	}
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		if res, err := c.AskLauncherModels(ctx, machine, launcher, false); err == nil {
+			rows = res.Models
+		}
+	}
+	for _, m := range rows {
+		ids := append([]string{m.ID, m.Resolved}, m.Aliases...)
+		if !slices.ContainsFunc(ids, func(id string) bool { return id != "" && strings.EqualFold(id, model) }) {
+			continue
+		}
+		for _, id := range ids {
+			if _, blocked := h.AgyModelQuota(id); blocked {
+				return h, true
+			}
+		}
+	}
+	return h, false
 }
 
 // AgyDefaultModelExhausted: launcher, an Antigravity launcher on machine, has a live quota record naming the model it
@@ -69,7 +91,7 @@ func (c *Component) AgyDefaultModelExhausted(ctx context.Context, machine, launc
 		if !m.Default {
 			continue
 		}
-		for _, id := range []string{m.ID, m.Resolved} {
+		for _, id := range append([]string{m.ID, m.Resolved}, m.Aliases...) {
 			if _, blocked := h.AgyModelQuota(id); blocked {
 				return true
 			}
@@ -112,6 +134,13 @@ func (c modelQuotaCooldown) Delay() time.Duration {
 	return min(delay, agyQuotaCooldownMax)
 }
 
+func (r LauncherHealth) agyModelCooldown(key string) modelQuotaCooldown {
+	if cooldown, ok := r.ModelCooldowns[key]; ok {
+		return cooldown
+	}
+	return modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
+}
+
 // A reset is only an estimate. Only a real successful call clears a model's quota failure.
 func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 	var earliest time.Time
@@ -119,10 +148,7 @@ func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 		if !strings.HasPrefix(key, "model:") {
 			continue
 		}
-		cooldown, ok := r.ModelCooldowns[key]
-		if !ok {
-			cooldown = modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
-		}
+		cooldown := r.agyModelCooldown(key)
 		next := cooldown.CheckedAt.Add(cooldown.Delay())
 		if model == "" || next.Before(earliest) {
 			model = strings.TrimPrefix(key, "model:")
@@ -182,16 +208,17 @@ func (s *Component) HealthRoundDelay(now time.Time, interval time.Duration) time
 		if !h.AgyQuota() || h.State == HealthOK {
 			continue
 		}
-		if len(h.ModelCooldowns) == 0 {
-			failures := h.Fails
-			if len(h.LimitFamilies()) > 0 {
-				failures = 1
+		hasModel := false
+		for _, key := range h.LimitFamilies() {
+			if !strings.HasPrefix(key, "model:") {
+				continue
 			}
-			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: failures}).Delay()))
-		} else {
-			for _, c := range h.ModelCooldowns {
-				consider(c.CheckedAt.Add(c.Delay()))
-			}
+			hasModel = true
+			cooldown := h.agyModelCooldown(key)
+			consider(cooldown.CheckedAt.Add(cooldown.Delay()))
+		}
+		if !hasModel {
+			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: h.Fails}).Delay()))
 		}
 	}
 	return delay

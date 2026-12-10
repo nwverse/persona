@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The user compacting an assistant conversation (docs/assistant/assistant.md "Manual compaction"): /compact to claude, the way an idle
@@ -166,6 +167,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		var agentKind string
 		if !proto.IsExternalLauncher(launcher) {
+			if err := n.ensureManaged(ctx, launcher); err != nil {
+				return err
+			}
 			var err error
 			agentKind, err = n.assistantAgent(ctx, launcher)
 			if err != nil {
@@ -180,7 +184,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// A guest (a meeting's room too) starts as on any resume: spawnClaude reads its tools and kind from its record
 		// (no built-in tools, strict MCP config, project setting sources, its own settings and profile), and
 		// spawnAssistant refuses one whose launcher runs another agent by now.
-		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, Origin: st.Origin, OriginKnown: st.OriginKnown}
+		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, Origin: st.Origin, OriginKnown: st.OriginKnown, FollowsSetting: st.FollowsSetting, PersistedModel: st.Model != "" && !isGuest}
 		resolved, current, _ := n.assistantModelDecision(ctx, id)
 		if current.OriginKnown {
 			execution.Origin, execution.OriginKnown = current.Origin, true
@@ -210,9 +214,17 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if held := n.takeAssistant(id); held != nil {
 				stopAndWait([]*assistantProc{held})
 			}
-		} else if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
-			// An older or unavailable hub leaves the saved window in effect.
-			execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+		} else {
+			if execution.PersistedModel && execution.Model != "" {
+				n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
+			}
+			if execution.Effort != "" && validModesFor(agentKind, "", execution.Effort) != nil {
+				execution.Effort = ""
+			}
+			if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
+				// An older or unavailable hub leaves the saved window in effect.
+				execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+			}
 		}
 		if agentKind == "codex" {
 			if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
@@ -485,7 +497,7 @@ func (n *Node) sweepCompactions() {
 
 // compactionInProgress reports whether the process is itself running a compaction: an idle compaction
 // (p.compacting), an explicit /compact (p.manual, whose end is reported on the turn result/boundary), or the
-// main-chat compaction before an idle release (p.releaseCompaction). Callers need not hold p.mu; the flags are
+// compaction before an idle release (p.releaseCompaction). Callers need not hold p.mu; the flags are
 // read under the lock.
 func (p *assistantProc) compactionInProgress() bool {
 	p.mu.Lock()
@@ -529,11 +541,10 @@ func compactFailure(lang i18n.Lang, canceled, isError bool, result string, detai
 // ---- what a new main conversation is told about the old one ----
 
 const (
-	handoffSummaryMax = 12000 // characters of the compaction summary
-	handoffTurnMax    = 800   // characters of each recent message
-	handoffRecentMax  = 6000  // characters of the recent messages together
-	handoffTurns      = 12
-	handoffPageLimit  = 400
+	handoffTurnMax   = 800  // characters of each recent message
+	handoffRecentMax = 6000 // characters of the recent messages together
+	handoffTurns     = 12
+	handoffPageLimit = 400
 )
 
 // HandoffTurn is one recent message of a conversation handed off: role user or assistant.
@@ -575,7 +586,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	}
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
-	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at, skipBackground)}, nil
+	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes), Recent: recentTurns(page, at, skipBackground)}, nil
 }
 
 // lastCompactSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
@@ -664,6 +675,8 @@ func compactSummary(line []byte) (string, bool) {
 	return "", false
 }
 
+// clipHandoff clips one recent message turn in runes. Compaction summaries use the shared byte ceiling in
+// textfmt.ClipHandoffSummaryBytes instead.
 func clipHandoff(s string, max int) string {
 	r := []rune(s)
 	if len(r) <= max {

@@ -121,8 +121,9 @@ func TestCommandGateRulesASTAntiBypass(t *testing.T) {
 		// Clean static calls succeed when allowEligible is true.
 		for _, okCmd := range []string{
 			`mycli inspect item1`,
-			`/usr/local/bin/mycli list && mycli inspect item2`,
+			`mycli list && mycli inspect item2`,
 			`git status --short`,
+			`FOO=bar mycli inspect item3`,
 		} {
 			got, ok := matchCommandGateRules(execAndPrefixRules, commandGateRuleRequest{
 				rawCommand:     okCmd,
@@ -219,6 +220,236 @@ func TestCommandGateRulesASTAntiBypass(t *testing.T) {
 				allowEligible:  true,
 			}); ok {
 				t.Fatalf("combo allow must reject %q, got %+v", badCombo, got)
+			}
+		}
+	})
+
+	t.Run("directional_executable_and_prefix_matching", func(t *testing.T) {
+		// Tightening rules: absolute-path rules must also catch normal PATH invocations,
+		// alternate absolute paths with the same basename, relative paths, and symlink aliases.
+		tmpDir := t.TempDir()
+		aliasLink := filepath.Join(tmpDir, "del")
+		if err := os.Symlink("/bin/rm", aliasLink); err != nil {
+			t.Fatal(err)
+		}
+		tighteningRules := []proto.CommandGateRule{
+			{Name: "deny-bin-rm-f", Prefix: []string{"/bin/rm", "-f"}, Action: proto.CommandGateActionDeny, Reason: "rm -f blocked"},
+			{Name: "deny-bin-rm", Executable: "/bin/rm", Action: proto.CommandGateActionDeny, Reason: "rm blocked"},
+			{Name: "deny-usr-git-force", Prefix: []string{"/usr/bin/git", "push", "--force"}, Action: proto.CommandGateActionDeny},
+		}
+		tightCases := []struct {
+			name     string
+			cmd      string
+			wantRule string
+			wantAct  proto.CommandGateAction
+		}{
+			{"bare_rm_f_caught_by_abs_prefix", `rm -f foo.txt`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"abs_rm_f_caught_by_abs_prefix", `/bin/rm -f foo.txt`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"usr_bin_rm_f_caught_by_abs_prefix", `/usr/bin/rm -f foo.txt`, "deny-bin-rm-f", proto.CommandGateActionDeny},
+			{"bare_rm_rf_caught_by_abs_exec", `rm -rf x`, "deny-bin-rm", proto.CommandGateActionDeny},
+			{"rel_rm_caught_by_abs_exec", `./rm -rf x`, "deny-bin-rm", proto.CommandGateActionDeny},
+			{"symlink_alias_caught_by_abs_exec", aliasLink + ` -rf x`, "deny-bin-rm", proto.CommandGateActionDeny},
+			{"bare_git_caught_by_abs_prefix", `git push --force origin main`, "deny-usr-git-force", proto.CommandGateActionDeny},
+			{"usr_bin_git_caught_by_abs_prefix", `/usr/bin/git push --force origin main`, "deny-usr-git-force", proto.CommandGateActionDeny},
+			{"dynamic_slashed_exec_conservative", `/usr/bin/"$CMD" -rf x`, "deny-bin-rm", proto.CommandGateActionConfirm},
+			{"dynamic_matching_prefix_conservative", `r"$X" -rf x`, "deny-bin-rm", proto.CommandGateActionConfirm},
+			{"benign_ls_unaffected", `ls -la`, "", ""},
+			{"benign_git_status_unaffected", `git status`, "", ""},
+			{"benign_echo_rm_unaffected", `echo rm -f`, "", ""},
+			{"contradicting_dynamic_exec_no_fp", `mycli-"$SUB" status`, "", ""},
+		}
+		for _, tc := range tightCases {
+			t.Run("tightening/"+tc.name, func(t *testing.T) {
+				got, ok := matchCommandGateRules(tighteningRules, commandGateRuleRequest{
+					rawCommand:     tc.cmd,
+					cwd:            tmpDir,
+					permissionMode: proto.ModeBypass,
+					allowEligible:  true,
+				})
+				if tc.wantRule == "" {
+					if ok {
+						t.Fatalf("cmd=%q: expected no match, got %+v", tc.cmd, got)
+					}
+					return
+				}
+				if !ok || got.rule.Name != tc.wantRule || got.action != tc.wantAct {
+					t.Fatalf("cmd=%q: got (%+v, %v), want (rule=%q, action=%q)", tc.cmd, got, ok, tc.wantRule, tc.wantAct)
+				}
+			})
+		}
+
+		// Allow rules (bare name): must ONLY allow bare argv0 resolved through trusted PATH.
+		bareAllowRules := []proto.CommandGateRule{
+			{Name: "allow-mycli", Executable: "mycli", Action: proto.CommandGateActionAllow},
+			{Name: "allow-make-test", Prefix: []string{"make", "test"}, Action: proto.CommandGateActionAllow},
+		}
+		for _, okCmd := range []string{`mycli status`, `make test`, `make test -v`} {
+			if got, ok := matchCommandGateRules(bareAllowRules, commandGateRuleRequest{
+				rawCommand:     okCmd,
+				cwd:            "/home/u/proj",
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); !ok || got.action != proto.CommandGateActionAllow {
+				t.Fatalf("bare allow should permit %q, got (%+v, %v)", okCmd, got, ok)
+			}
+		}
+		for _, badCmd := range []string{
+			`./mycli status`,
+			`/tmp/x/mycli status`,
+			`/usr/local/bin/mycli status`,
+			`./make test`,
+			`/tmp/make test`,
+			`PATH=/tmp/evil mycli status`,
+			`export PATH=/tmp/evil; mycli status`,
+			`LD_PRELOAD=/tmp/evil.so mycli status`,
+			`DYLD_INSERT_LIBRARIES=/tmp/evil.dylib mycli status`,
+			`env PATH=/tmp/evil mycli status`,
+			`sudo mycli status`,
+			`env -C /prod mycli status`,
+		} {
+			if got, ok := matchCommandGateRules(bareAllowRules, commandGateRuleRequest{
+				rawCommand:     badCmd,
+				cwd:            "/home/u/proj",
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); ok {
+				t.Fatalf("bare allow rule must reject %q, got %+v", badCmd, got)
+			}
+		}
+
+		// Allow rules (path-qualified): require a path-qualified argv0 with exact cleaned-path match.
+		absAllowRules := []proto.CommandGateRule{
+			{Name: "allow-abs-mycli", Executable: "/usr/local/bin/mycli", Action: proto.CommandGateActionAllow},
+			{Name: "allow-abs-make-test", Prefix: []string{"/opt/tools/make", "test"}, Action: proto.CommandGateActionAllow},
+		}
+		for _, tc := range []struct {
+			cwd string
+			cmd string
+		}{
+			{"/home/u/proj", `/usr/local/bin/mycli status`},
+			{"/home/u/proj", `/usr/local/bin/./mycli status`},
+			{"/usr/local/bin", `./mycli status`},
+			{"/home/u/proj", `/opt/tools/make test`},
+		} {
+			if got, ok := matchCommandGateRules(absAllowRules, commandGateRuleRequest{
+				rawCommand:     tc.cmd,
+				cwd:            tc.cwd,
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); !ok || got.action != proto.CommandGateActionAllow {
+				t.Fatalf("path-qualified allow should permit %q (cwd=%q), got (%+v, %v)", tc.cmd, tc.cwd, got, ok)
+			}
+		}
+		for _, tc := range []struct {
+			cwd string
+			cmd string
+		}{
+			{"/home/u/proj", `mycli status`},
+			{"/home/u/proj", `./mycli status`},
+			{"/home/u/proj", `/tmp/x/mycli status`},
+			{"/home/u/proj", `make test`},
+			{"/home/u/proj", `PATH=/tmp/evil /usr/local/bin/mycli status`},
+			{"/home/u/proj", `sudo /usr/local/bin/mycli status`},
+		} {
+			if got, ok := matchCommandGateRules(absAllowRules, commandGateRuleRequest{
+				rawCommand:     tc.cmd,
+				cwd:            tc.cwd,
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); ok {
+				t.Fatalf("path-qualified allow must reject %q (cwd=%q), got %+v", tc.cmd, tc.cwd, got)
+			}
+		}
+	})
+
+	t.Run("executables_tool_lists_for_both_allowlist_and_denylist", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		aliasShred := filepath.Join(tmpDir, "wipe")
+		if err := os.Symlink("/usr/bin/shred", aliasShred); err != nil {
+			t.Fatal(err)
+		}
+
+		// Denylist / confirm tool list: ANY matching executable (bare, absolute, symlink, compound, unparsed) fires.
+		denyList := []proto.CommandGateRule{
+			{
+				Name:        "deny-destructive-tools",
+				Executables: []string{"/bin/rm", "dd", "mkfs", "shred", "wipefs", "shutdown", "reboot"},
+				Action:      proto.CommandGateActionDeny,
+				Reason:      "Destructive system tool blocked.",
+			},
+		}
+		for _, tc := range []struct {
+			name    string
+			cmd     string
+			wantAct proto.CommandGateAction
+		}{
+			{"bare_rm_f", `rm -f /tmp/a`, proto.CommandGateActionDeny},
+			{"usr_bin_rm", `/usr/bin/rm -rf /tmp/a`, proto.CommandGateActionDeny},
+			{"dd_in_compound", `echo ok && dd if=/dev/zero of=/tmp/img bs=1M count=1`, proto.CommandGateActionDeny},
+			{"sudo_mkfs", `sudo /sbin/mkfs -t ext4 /dev/loop0`, proto.CommandGateActionDeny},
+			{"symlink_shred", aliasShred + ` -u /tmp/secret`, proto.CommandGateActionDeny},
+			{"unparsed_fallback_dd", `if then; dd if=/dev/zero "unclosed`, proto.CommandGateActionConfirm},
+			{"dynamic_exec_matching_prefix_sh", `sh"$X" -u /tmp/secret`, proto.CommandGateActionConfirm},
+			{"dynamic_exec_contradicting_all", `mycli-"$X" status`, ""},
+			{"ordinary_git_status", `git status`, ""},
+			{"ordinary_go_test", `go test ./...`, ""},
+		} {
+			t.Run("denylist/"+tc.name, func(t *testing.T) {
+				got, ok := matchCommandGateRules(denyList, commandGateRuleRequest{
+					rawCommand:     tc.cmd,
+					cwd:            tmpDir,
+					permissionMode: proto.ModeBypass,
+					allowEligible:  true,
+				})
+				if tc.wantAct == "" {
+					if ok {
+						t.Fatalf("cmd=%q: expected no match, got %+v", tc.cmd, got)
+					}
+					return
+				}
+				if !ok || got.rule.Name != "deny-destructive-tools" || got.action != tc.wantAct {
+					t.Fatalf("cmd=%q: got (%+v, %v), want action %q", tc.cmd, got, ok, tc.wantAct)
+				}
+			})
+		}
+
+		// Allowlist tool list: EVERY invocation in a pipeline/compound command must match the allowlist strictly.
+		allowList := []proto.CommandGateRule{
+			{
+				Name:        "allow-dev-tools",
+				Executables: []string{"git", "go", "rg", "jq", "/usr/local/bin/mycli"},
+				Action:      proto.CommandGateActionAllow,
+			},
+		}
+		for _, okCmd := range []string{
+			`git status`,
+			`git status && go test ./... | rg PASS`,
+			`/usr/local/bin/mycli list | jq .`,
+		} {
+			if got, ok := matchCommandGateRules(allowList, commandGateRuleRequest{
+				rawCommand:     okCmd,
+				cwd:            tmpDir,
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); !ok || got.action != proto.CommandGateActionAllow {
+				t.Fatalf("allowlist should permit %q, got (%+v, %v)", okCmd, got, ok)
+			}
+		}
+		for _, badCmd := range []string{
+			`git status && rm -f /tmp/a`,
+			`./git status`,
+			`/tmp/rg pattern`,
+			`mycli list`,
+			`PATH=/tmp/evil git status`,
+			`sudo git status`,
+		} {
+			if got, ok := matchCommandGateRules(allowList, commandGateRuleRequest{
+				rawCommand:     badCmd,
+				cwd:            tmpDir,
+				permissionMode: proto.ModeDefault,
+				allowEligible:  true,
+			}); ok {
+				t.Fatalf("allowlist must reject %q, got %+v", badCmd, got)
 			}
 		}
 	})

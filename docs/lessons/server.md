@@ -1,5 +1,29 @@
 # Lessons: hub / node and networking
 
+## Content from another service reaches jsonb with U+0000 in it (2026-12-09, #27789)
+
+A Lark message or document can carry U+0000. encoding/json writes it as `\u0000`, which jsonb refuses with `22P05`;
+malformed UTF-8 and lone surrogates need no such care, as encoding/json writes them as U+FFFD. The Lark sync commits a
+run's content and its cursors in one transaction, so one such message failed the whole run, left the cursors where
+they were, and every retry read the same batch and failed again. A jsonb column that holds text read from elsewhere goes
+through `sanitizeSettingJSONB` / `marshalSettingJSONB` at the write, and its test runs against PostgreSQL: an in-memory
+store takes the payload the database refuses.
+
+## A `recover()` around the package's own code in a goroutine it starts (2026-12-09, #26864, #26945)
+
+#26864 coalesced identical `user_inputs` scans on the node into one background goroutine and turned a panic of that scan
+into an error for every waiter. archguard's recover-site rule failed on `main`: `recover_sites.txt` takes only a boundary
+that must outlive a panic of code it does not own, and the scan is the node's own. Before the change the same scan ran
+on the request's goroutine, where a panic ended the node; dropping the `recover()` keeps that, and the deferred cleanup
+(cancel the flight, drop it from the map, wake the waiters) stays. A test that panics on purpose to check the recovery
+goes with it.
+
+## A reconnect timer can stop while the computer sleeps (2026-12-09, #26880)
+
+On systems where Go's monotonic clock pauses during sleep, a retry timer can still have almost its full delay left at wake.
+Compare wall and monotonic elapsed time from the same samples to detect sleep during the wait. Require a positive lead of
+more than five seconds so small clock corrections and backward steps leave the retry schedule in place.
+
 ## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
 
 - In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
@@ -31,8 +55,11 @@ the startup and shutdown concurrently under the race detector.
 - A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
   the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
   `io.ReadAll(r.Body)` first.
-- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
-  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+- `assistantwire.DeviceIDHeader` previously used the non-canonical spelling `X-Persona-Device-ID` while `bus_forward`
+  wrote raw map keys and manager `serveHTTP` cast `HTTPRequest.Header` directly to `http.Header`, making `r.Header.Get`
+  miss the value. `DeviceIDHeader` is now canonical (`X-Persona-Device-Id`) and both hub and manager canonicalize bus
+  HTTP headers via `assistantwire.CanonicalizeHeader`, so routes read `r.Header.Get(assistantwire.DeviceIDHeader)`
+  directly without per-route workarounds.
 
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
@@ -100,6 +127,12 @@ never asked (`result=deadline took=0s sent=false`, the fallback running on an ex
   01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
   commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
   has the same pitfall).
+  Two more on 2026-12-09: a journey test seeded a to-do at 2026-12-05 07:00 UTC with a lifecycle expiring 96 hours
+  later, and from 2026-12-09 07:00 UTC its next action read `expired` (#27100). A virtual clock is no shelter when the
+  code under it also stamps with `time.Now()`: the urgent relay test pinned the wake clock to 2026-12-07 15:00 UTC,
+  `a2aTask.append` dates events with the real clock, and once that day had passed the 5-minute queue alert never came
+  due, red at its own merge commit (#27223). Start such a clock from `time.Now()` (just ahead of it when a threshold
+  compares the two), or give the code the virtual clock everywhere it reads one.
 
 ## A stale write gives way only to a newer one already written (2026-11-28, #17826)
 
@@ -737,6 +770,8 @@ Reject nonpublic paths before proxying and pin the upstream sharing authority;
 strip credentials in both directions and protect local gateway errors too.
 Changing `sharing.public_origin` on disk does not hot-reload the running hub.
 Use its normal release/configuration lifecycle, not an unrelated reload endpoint.
+The sharing site set in the app (#26515) is the live path: it is checked against the
+same rules and handed to the managers at once (docs/server/agent-sharing.md).
 A loopback proxy also shares the upstream's aggregate IP budget unless a separately
 reviewed trusted-address protocol is in place; do not silently trust X-Forwarded-For.
 
@@ -2895,6 +2930,22 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 - A writer that knows the answer's size grows the bus recorder once (`recorder.Grow`) instead of letting the buffer double as the pieces come: at 400 items the GET allocates 594 KB for a 542 KB answer.
 - `BusHub.request` built `fleetHandler(d.Handler(s))`, two ServeMuxes with twenty routes, for every relayed request: 0.13 ms and 43 KB each. Route registration that only stores closures can be done once per service (`BusHub.httpHandler`); rebuild when the service changes and test that the new service is the one answering.
 
+## Hot paths: parsing the same Inbox task refs on every pass (2026-12-09, #26352)
+
+- A 60-second profile of an idle manager attributed about 670 ms of CPU (23%) to `linkInboxTaskURLs`. Parsing closing
+  claims took about 320 ms, and matching item refs took about 180 ms. String concatenation and copying accounted for
+  about 250 ms in that profile. On the devbox, `BenchmarkInboxTaskLinkPass` used 2,000 items and 200 tasks (`-count=5`).
+  The uncached pass took about 555 ms/op, 13.0 MB/op, and 23,636 allocs/op. The warm-cache pass took about
+  0.45 ms/op, 99 KB/op, and 667 allocs/op.
+- Keep parsed refs by item ID. Compare the original title, preview, context, URL, source, thread, and tags by value
+  before joining text. Parse from the saved inputs and keep an owned tag copy, since connector updates can edit tags
+  in place. On a hit, retain the current equal strings so the next comparison can share their backing bytes. Prune
+  deleted IDs on the next pass.
+- Build the task and closes indexes from current state. A PR's cached claims contribute only while the current
+  visibility check admits it. Manual rechecks also validate closing claims against the current items. The warm
+  lookup allocation test exercises both parsed results, and the pass benchmark builds the task index before timing
+  closes and matching.
+
 ## Embedded code: stored raw, copied per package, read whole on first use (2026-11-10, #3455)
 
 - `//go:embed` stores files as they are. The runtime packages (`server/internal/runtimepkg`) went into `personad`, `persona-node` and `persona-manager` raw: 1.63 MB, 1.06 MB of it one package's bundled bridge, and `runtime-sdk` three times over. Generate writes each `integrations/` directory a package takes as one gzipped tar, stored once however many packages take it: 425 KB. A release archive is gzipped anyway, so the download stays the same (within 0.1%); what shrinks is the binary on disk and in memory, by about 0.93 MB.
@@ -3604,3 +3655,65 @@ transaction per attempt. Every failed credential now goes through one function (
 the block once the credential has failed, then the source's count and the proxy's total. A code the lookup saw as
 traded fails without the transaction. When a limiter check moves, search for every caller of the limiter
 (`failures.fail(`), not only the middleware, and test a credential the middleware accepts but the handler refuses.
+
+## Resume multi-repository workspace cleanup from the Node receipt (2026-12-08, #25963)
+
+Scheduled cleanup and cross-machine dispatch both need a fresh identity and occupancy check. Dispatch needs a
+complete checkout. A cleanup retry can use the same operation after the Node records `Removed` for one member and
+a later removal fails. Check the remaining worktrees and send the original operation back to the Node. A test that
+calls Node cleanup directly misses the Manager gate that can prevent the retry from reaching the Node.
+
+## Searching a paged list, across managers that may not all search (2026-12-08, #25673)
+
+A client that filters the rows it has loaded misses everything on later pages: the Tasks list comes 50 a page, and a
+search over the loaded rows found almost nothing in Closed. The search went to the server (`GET /api/v1/tasks?q=`), and
+three choices kept it honest during rolling upgrades:
+
+- **A cursor names its search.** The page cursor carries a short digest of `q`, and a cursor read with other words is
+  `400 invalid_task_cursor`, so the pages of two searches never mix.
+- **A merged read refuses what it cannot answer whole.** An older manager ignores `q` and answers its whole list; merged
+  with a newer manager's filtered page, the client would show a page half searched. The hub checks every manager it would
+  ask and answers `409 task_search_unavailable` before asking any, and the clients fall back to searching the loaded rows
+  and say so. A roster read moments earlier does not rule this out: a manager can connect in between.
+- **Clients decide from the roster entries, not the hello.** An older hub forwards the default manager's hello features,
+  so its hello can name a capability its merge does not handle; its roster has no such field, so a client reading the
+  roster entries of the managers it reads stays on the safe side.
+
+## One rule on both sides of the module boundary: one fixture both tests read (2026-12-08, #25695)
+
+Personal To-dos needed the To-dos board's due buckets (overdue, due today, later) for its own list, but a module reaches
+the core only through `modapi` and cannot import `assistant/todo/duegroups`. The rule was written a second time in the
+module, and the board's table tests moved into `spec/fixtures/due-groups/cases.json`, which both packages' tests read
+(two time zones, the steps across a boundary, the machine's own zone, the empty answer's exact JSON). A change to either
+copy that the other does not make fails a test, which a note saying "keep these in step" would not do.
+
+## A program that needs a small part of a package it may not link: move the part, not the list (2026-12-09, #26848)
+
+The hub's Mac self-update needed `nodeupdate.OfficialSigned` (a codesign check) and `nodesign`'s signer, a few hundred
+lines that import only shared packages. Importing them linked the whole node update engine into persona-hub, and
+`TestPersonaHubDoesNotLinkTheManager` failed. Adding both packages to depguard's lists would have hidden the engine
+behind the hub too. The part moved instead into `internal/update`, which both programs already link
+(`update/macsign.go`, `update/macsign_official.go`); the node packages kept thin wrappers, and their tests, which
+replace the codesign runs, stayed unchanged.
+
+- Move the file with `git mv` and keep its code. `changed_ratchets.py` then reads the move and carries the file's
+  exported records to the new package (`TestDomainCarry`): the domain baseline's line leaves one package and the other's
+  count rises by the same number. Without a rename that git detects, the rise reads as a new record.
+- A shared package may already use the moved file's names (`update` had `Load` and a test helper `describe`): rename
+  with a prefix (`LoadMacSign`, `MacSigner`) and check every name the file and its tests declare against the package.
+- Build and vet the change merged with the latest `main` before merging: a new caller of an old name elsewhere breaks
+  the build only after the merge.
+
+## Clearing a count or a hard-coded text red where it stands (2026-12-09, #27747, #27754)
+
+- `app-exported-record` counts an exported type name that has an exported field. In an application package that
+  predates the rules, keep the name, make the fields private and give each one a method of the same name, as
+  `settings.BatchPlan` does: call sites change only by `()` (`plan.Summary()`), a function field becomes a method value
+  (`plan.Edit`), and the assistant root stays line for line. Two structs with the same fields that differ only in a
+  list's type are one generic type (`settings.AgentRulePlan[T]`).
+- `i18n.Err` keeps `Error()` as the default language's text, so a sentinel that other code compares by text, even
+  across an RPC (`strings.Contains(err.Error(), quota.ErrUnsupported.Error())`), moves into a catalog unchanged, and
+  `errors.Is` still holds because it is the same pointer. An error that an `http.Client` wraps (`CheckRedirect`) and
+  `Do` flattens to text stays in the default language. Pin "word for word" with a test that compares
+  `i18n.Localize(err, "")` and zh-Hans against the old literal, and run it once against the old file: only the en
+  and ja cases may fail.

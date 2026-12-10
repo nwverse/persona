@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ type Hub struct {
 	projectReview projectReviewRelay
 	passwordLogin passwordLoginState
 	browserLogin  browserLoginState
+	urlSign       urlSignState
 	// errs: the hub's own error reports on their way to the managers (error_reports.go).
 	errs hubErrors
 
@@ -55,9 +57,11 @@ type Hub struct {
 	cfg        *Config
 	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
 	version    string
-	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
+	build      update.Build     // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater         // updating itself to the publisher's release (selfupdate.go)
+	shareSite  sharingSiteState // the sharing site set in the app (sharing_site.go)
+	recovery   recoveryService  // read-only whole-install Recovery inventory (recovery_routes.go)
+	changelog  hubChangelog     // deployment history and derived highlights (changelog.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -209,6 +213,7 @@ type Hub struct {
 	readonlyMu      sync.Mutex            // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
 	viewLinks       viewLinkStore         // short-lived read-only view link tokens (view_links.go)
 	shareIngress    shareIngress          // anonymous admission limits; no sharing business state
+	review          reviewRuntimeState    // isolated external snapshot review rate limits & IP salt (review_shares.go)
 	artifacts       artifactsRuntimeState // published static pages runtime state (artifacts_*.go)
 	shareTurnProofs turnStartProofBook    // short-lived one-time start proofs for delegated sharing claims
 	public          publicState           // TLS identity, listener and advertised addresses (public.go)
@@ -440,6 +445,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
+	h.loadSharingSite(ctx)  // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
 	go h.machineTrustLoop(ctx)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
@@ -692,6 +698,44 @@ func (h *Hub) callPhone(ctx context.Context, name string, args json.RawMessage) 
 
 // callPhoneWithWait is callPhone with the ephemeral reporter for an opted-in MCP call; nil keeps the old behavior.
 func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind)) proto.ToolResult {
+	return h.callPhoneWithWaitAutonomous(ctx, name, args, report, false)
+}
+
+// phoneToolAutonomousEligible is the hub's independent secondary check for autonomous phone writes.
+// OS permission sheets (phone_health_request_access), secret clipboard files (phone_clipboard_set with file),
+// and physical home-security controls (locks/doors/garage/security systems) always stay owner-confirmed.
+func phoneToolAutonomousEligible(name string, args json.RawMessage) bool {
+	if name == "phone_health_request_access" {
+		return false
+	}
+	if name == "phone_clipboard_set" {
+		var in struct {
+			File string `json:"file"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		return strings.TrimSpace(in.File) == ""
+	}
+	if !phoneConfirmedTools[name] {
+		return false
+	}
+	if name == "phone_home_control" {
+		var in struct {
+			Control string `json:"control"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(in.Control)) {
+		case "lock", "door", "garage_door", "security_system":
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) proto.ToolResult {
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return result
 	}
@@ -778,14 +822,19 @@ func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawM
 		delete(h.calls, id)
 		h.mu.Unlock()
 	}()
-	c.sendJSON(map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args})
+	autoEligible := autonomous && phoneToolAutonomousEligible(name, args)
+	wireCall := map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args}
+	if autoEligible {
+		wireCall["autonomous"] = true
+	}
+	c.sendJSON(wireCall)
 	wait, confirmed := phoneCallWait, phoneConfirmedTools[name]
 	if confirmed {
 		wait = phoneConfirmWait
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if confirmed && report != nil {
+	if confirmed && !autoEligible && report != nil {
 		report(proto.MCPWaitApproval)
 		defer report(proto.MCPWaitComputer)
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -177,8 +178,8 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 			}
 
 			// 1. agent.title inherits kb and passes DisableThinking: true.
-			if gotTitle := s.tabNameWithTimeout(context.Background(), "fix the login crash on startup", 5*time.Second); gotTitle != "fix-login-crash" {
-				t.Fatalf("agent.title = %q, want fix-login-crash", gotTitle)
+			if gotTitle := s.tabNameWithTimeout(context.Background(), "fix the login crash on startup", 5*time.Second); gotTitle != "Fix Login Crash" {
+				t.Fatalf("agent.title = %q, want Fix Login Crash", gotTitle)
 			}
 
 			// 2. conversation topics uses kb directly and passes DisableThinking: true + BoundOutput: true.
@@ -197,18 +198,18 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 				t.Fatal(err)
 			}
 			topicStore := &memConversationTopicStore{logical: &logical}
-			resolved := conversationTopicResolved{
-				key: db.AssistantConversationTopicKey{
+			resolved := topics.ConversationTopicResolved{
+				Key: db.AssistantConversationTopicKey{
 					MachineID:             "server",
 					LogicalConversationID: "conv-gpt-1",
 				},
-				logical: &logical,
-				store:   topicStore,
+				Logical: &logical,
+				Store:   topicStore,
 			}
-			if err := s.organizeConversationTopics(context.Background(), resolved); err != nil {
+			if err := s.topics().Organize(context.Background(), resolved); err != nil {
 				t.Fatalf("organizeConversationTopics: %v", err)
 			}
-			snap, err := topicStore.AssistantConversationTopics(context.Background(), resolved.key)
+			snap, err := topicStore.AssistantConversationTopics(context.Background(), resolved.Key)
 			if err != nil || snap == nil || snap.Board.Freshness != "fresh" || snap.Board.Goal != "Ship release" || len(snap.Topics) != 1 {
 				t.Fatalf("conversation topics board = %+v, err=%v; want fresh board with 1 topic", snap, err)
 			}

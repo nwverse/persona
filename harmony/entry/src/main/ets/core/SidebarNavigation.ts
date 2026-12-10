@@ -516,3 +516,57 @@ export function arrangeHarmonyNavigationPages(
   }
   return { shownSpaces, hiddenSpaces, orderedCanonicalKeys: orderedCanon };
 }
+
+export const DERIVED_SIDEBAR_TABS: readonly string[] = ['assistant', 'projects', 'sessions'];
+
+export interface SidebarDerivedItem {
+  readonly id: string;
+  readonly kind?: string;
+  readonly derived?: boolean;
+  readonly origin?: string;
+}
+
+/**
+ * Resolves whether 3-tab derived sidebar navigation & inline derived work links are active (`#25967`).
+ * Strictly gated behind `LAB_ID_SIDEBAR_DERIVED_NAV` (`false` by default).
+ */
+export function resolveSidebarDerivedNavActive(labsFlag: boolean | undefined | null): boolean {
+  return labsFlag === true;
+}
+
+/** Filters sidebar entries so derived-work / origin items appear only when `derivedNavEnabled` is true (`#25967`). */
+export function filterSidebarDerivedEntries<T extends SidebarDerivedItem>(
+  entries: readonly T[],
+  derivedNavEnabled: boolean
+): T[] {
+  if (derivedNavEnabled === true) {
+    return entries.slice();
+  }
+  return entries.filter((entry: T) => entry.derived !== true && entry.kind !== 'derived');
+}
+
+/** Gates derived todo lineage & origin-conversation navigation links behind the Labs switch (`#25967`). */
+export function shouldShowDerivedTodoLineage(derivedNavEnabled: boolean, hasOriginOrLineage: boolean): boolean {
+  return derivedNavEnabled === true && hasOriginOrLineage === true;
+}
+
+/** Filters arbitrary conversation rows through `filterSidebarDerivedEntries` using the Labs toggle (`#25967`). */
+export function filterSidebarConversationRows<T>(
+  rows: readonly T[],
+  labsFlag: boolean | undefined | null,
+  readDerived: (row: T) => boolean,
+  readKind: (row: T) => string,
+  readId?: (row: T) => string
+): T[] {
+  interface WrappedDerivedEntry extends SidebarDerivedItem {
+    readonly row: T;
+  }
+  const wrapped: WrappedDerivedEntry[] = rows.map((row: T, idx: number): WrappedDerivedEntry => ({
+    id: readId ? readId(row) : String(idx),
+    derived: readDerived(row),
+    kind: readKind(row),
+    row
+  }));
+  const active = resolveSidebarDerivedNavActive(labsFlag);
+  return filterSidebarDerivedEntries(wrapped, active).map((entry: WrappedDerivedEntry): T => entry.row);
+}

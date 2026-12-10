@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -372,10 +373,6 @@ func ownerActionCardProof(ix proto.Interaction, source string) ownerReplyProof {
 	}
 }
 
-func (s *Service) resolveOwnerProposal(ctx context.Context, ix proto.Interaction, r proto.Resolution, proof ownerReplyProof) error {
-	return s.resolveOwnerProposalAt(ctx, ix, r, proof, nil)
-}
-
 // claimOwnerProposal arbitrates the live card against timeout before the
 // durable decision can commit. The persisting marker makes a timeout wait for
 // the decision rather than recording a competing expiry.
@@ -532,17 +529,10 @@ func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, 
 			s.releaseOwnerProposalClaim(p, reconcileErr, true)
 			return
 		}
-		timer := time.NewTimer(200 * time.Millisecond)
 		select {
 		case <-runCtx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			return
-		case <-timer.C:
+		case <-time.After(cmp.Or(s.fleet.proposalRetry, 200*time.Millisecond)):
 		}
 	}
 }

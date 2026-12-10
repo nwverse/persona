@@ -12,6 +12,7 @@ import {
   messageAnchorId,
   messageView,
   parseMessageHash,
+  speakerLabels,
   stateView,
 } from "./render";
 import {
@@ -66,12 +67,16 @@ function stickyHeaderBottom(): number {
   return headerEl ? headerEl.getBoundingClientRect().bottom : 0;
 }
 
-function buildMessageFragment(messages: readonly PublicShareMessage[]): DocumentFragment {
+function buildMessageFragment(
+  messages: readonly PublicShareMessage[],
+  labels: { user: string; assistant: string } | undefined,
+): DocumentFragment {
   const frag = document.createDocumentFragment();
   for (const msg of messages) {
     frag.append(
       messageView(msg, t, {
         open: openedWork.has(msg.message_id),
+        labels,
         onToggleWork: (isOpen) => {
           if (isOpen) openedWork.add(msg.message_id);
           else openedWork.delete(msg.message_id);
@@ -216,7 +221,7 @@ function render(state: ViewerState): void {
   ) {
     const anchor = captureScrollAnchor(messagesHost, stickyHeaderBottom());
     const added = state.page.messages.slice(0, state.deltaCount);
-    const frag = buildMessageFragment(added);
+    const frag = buildMessageFragment(added, speakerLabels(state.page, t));
     const firstExisting = messagesHost.firstElementChild;
     if (firstExisting) {
       messagesHost.insertBefore(frag, firstExisting);
@@ -240,7 +245,7 @@ function render(state: ViewerState): void {
     messagesHost
   ) {
     const added = state.page.messages.slice(state.page.messages.length - state.deltaCount);
-    messagesHost.append(buildMessageFragment(added));
+    messagesHost.append(buildMessageFragment(added, speakerLabels(state.page, t)));
     lastPage = state.page;
     syncEdgeLoaders(state);
     updateJumpControls();
@@ -284,7 +289,7 @@ function render(state: ViewerState): void {
     if (!state.page.messages.length) {
       content.append(element("p", t("public-share.empty"), "share-empty"));
     } else {
-      content.append(buildMessageFragment(state.page.messages));
+      content.append(buildMessageFragment(state.page.messages, speakerLabels(state.page, t)));
     }
 
     newerSlot = element("div", undefined, "share-edge-slot share-edge-slot-bottom");
@@ -317,9 +322,15 @@ function render(state: ViewerState): void {
     return;
   }
 
-  document.title = `${t("public-share.title")} — ${t("public-share.brand")}`;
   const phase = state.phase === "unavailable" ? "unavailable" : state.phase === "error" ? "error" : "loading";
-  const main = element("main", undefined, "share-main");
+  const stateTitle =
+    phase === "unavailable"
+      ? t("public-share.unavailable_title")
+      : phase === "error"
+        ? t("public-share.error_title")
+        : t("public-share.title");
+  document.title = `${stateTitle} — ${t("public-share.brand")}`;
+  const main = element("main", undefined, "share-main share-main-state");
   const box = stateView(phase, t, state.busy, phase === "error" ? () => viewer.retry() : undefined);
   const footer = footerView(null, lang, t);
   main.append(box, footer);

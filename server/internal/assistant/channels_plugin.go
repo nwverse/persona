@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -441,7 +442,13 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: ext,
 		Started: time.Now().UTC(), Probe: channel.Probe(in.Text, append(slices.Clone(in.Files), in.Forward, in.Quote)...)}
 	if rt.isNew {
-		return &preparedChannelTurn{Run: run, Start: &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}}, nil
+		start := &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}
+		// larkx's /agent and self-mention share this one channel. Its separately opened, non-main conversations are
+		// the Lark /agent model purpose; an explicit target:main turn keeps the main chat's model (#25834).
+		if v.ID == "larkx" && !rt.main {
+			start.Purpose = models.PurposeLarkAgent
+		}
+		return &preparedChannelTurn{Run: run, Start: start}, nil
 	}
 	sid := rt.session.SessionID
 	run.SessionID = sid
@@ -846,7 +853,7 @@ func (s *Service) channelAnswerAsk(ctx context.Context, binding threadBindingRef
 	if !a.CreatedAt.IsZero() {
 		expected = &a.CreatedAt
 	}
-	ok, err := s.resolveInteractionAt(ctx, id, a.ID, r, action, expected)
+	receipt, err := s.resolveInteractionAt(ctx, id, a.ID, r, action, expected)
 	sameOccurrence := func(x *channel.Ask) bool {
 		return x.ID == a.ID && x.CreatedAt.Equal(a.CreatedAt)
 	}
@@ -874,7 +881,7 @@ func (s *Service) channelAnswerAsk(ctx context.Context, binding threadBindingRef
 	switch {
 	case err != nil:
 		reply(i18n.T(l, "assistant-channels_plugin.answer_not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
-	case !ok:
+	case !receipt.OK:
 		reply(i18n.T(l, "assistant-channels_plugin.answered_elsewhere"))
 	default:
 		reply(channel.Answered(l, r))
@@ -889,19 +896,18 @@ func (s *Service) channelAnswerAsk(ctx context.Context, binding threadBindingRef
 // hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
 // false when it is no longer pending.
 func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto.Resolution, action string) (bool, error) {
-	return s.resolveInteractionAt(ctx, ch, id, r, action, nil)
+	receipt, err := s.resolveInteractionAt(ctx, ch, id, r, action, nil)
+	return receipt.OK, err
 }
 
-func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
-	var res struct {
-		OK bool `json:"ok"`
-	}
+func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
+	var res assistantwire.InteractionResolveReceipt
 	params := map[string]any{"interaction_id": id, "resolution": r, "action": action, "channel": ch}
 	if expected != nil {
 		params["created_at"] = expected.Format(time.RFC3339Nano)
 	}
 	err := s.appCall(ctx, AppInteractions, InteractionsResolve, params, &res)
-	return res.OK, err
+	return res, err
 }
 
 // clarifyInteraction sends a question through the channel's owner-action

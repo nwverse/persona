@@ -121,6 +121,11 @@ struct TodoListView: View {
             }
         }
         .onChange(of: model.draft) { _, draft in if let draft { creating = model.capture(draft) } }
+        .onChange(of: model.openCoveringTodoID) { _, id in
+            guard let id else { return }
+            pushedTodo = TodoDetailRoute(id: id)
+            model.clearCoveringTodo()
+        }
         // The arrangement is kept on this device, as ⋯ left it.
         .onChange(of: model.sort) { _, s in sort = s }
         .onChange(of: model.byProject) { _, on in byProject = on }
@@ -786,9 +791,10 @@ private struct TodosFoldWords: View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
             Text(verbatim: fold.title + TodoTimeWords.separator + String(fold.keys.count))
                 .lineLimit(1)
-            ThemedIcon(fold.open ? Theme.Icon.collapse : Theme.Icon.expand)
+            DisclosureChevron(open: fold.open)
                 .font(Theme.Font.labelHeavy)
                 .accessibilityHidden(true)
+                .foregroundStyle(Theme.accent)
         }
         .foregroundStyle(Color.secondary)
     }

@@ -260,3 +260,57 @@ func TestBookDeletedTodoPreservesOriginalCancelTime(t *testing.T) {
 		t.Fatalf("expected original cancel time %v, got %+v", cancelAt, evs)
 	}
 }
+
+// The first sweep this process recorded stays the first, whatever is swept later; before any sweep there is none.
+func TestBookKeepsTheFirstSweepTime(t *testing.T) {
+	base := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	var b Book
+	if at := b.StatusSnapshot().FirstSweepAt(); !at.IsZero() {
+		t.Fatalf("first sweep before any sweep = %v", at)
+	}
+	b.RecordSweep(base, assistantwire.SelfCheckAutopullNoReadyTodos, nil)
+	b.RecordGlobalSweep(base.Add(30*time.Minute), []string{"lead1"}, assistantwire.SelfCheckAutopullLeaderBusy)
+	snap := b.StatusSnapshot()
+	if !snap.FirstSweepAt().Equal(base) || !snap.LastSweepAt().Equal(base.Add(30*time.Minute)) {
+		t.Fatalf("first sweep %v, last sweep %v, want %v and half an hour later", snap.FirstSweepAt(), snap.LastSweepAt(), base)
+	}
+}
+
+func TestBookReplenishDirSnapshotConcurrentNoRace(t *testing.T) {
+	ctx := t.Context()
+	base := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	var b Book
+	// Seed initial tracked IDs and deleted events so the slices are non-empty before racing.
+	for i := 0; i < 4; i++ {
+		b.RecordReplenishTodoCreated(ctx, nil, nil, "lead1", fmt.Sprintf("todo_%d", i))
+		ts := base.Add(time.Duration(1000-i) * time.Second)
+		b.RecordReplenishTodoDeleted(ctx, nil, nil, NewDeletedTodoEvent(fmt.Sprintf("del_seed_%d", i), ReplenishMarker, "lead1", "", "", false, true, &ts, &ts, time.Time{}, time.Time{}, time.Time{}), base)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			// Descending timestamps force slices.SortFunc to mutate existing elements in place.
+			ts := base.Add(time.Duration(500-i) * time.Second)
+			b.RecordReplenishTodoDeleted(ctx, nil, nil, NewDeletedTodoEvent(fmt.Sprintf("del_%d", i), ReplenishMarker, "lead1", "", "", false, true, &ts, &ts, time.Time{}, time.Time{}, time.Time{}), base)
+			b.RecordReplenishTodoCreated(ctx, nil, nil, "lead1", fmt.Sprintf("todo_new_%d", i))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 400; i++ {
+			_ = b.ReplenishDeletedEvents("lead1")
+			_ = b.ReplenishTrackedTodoIDs("lead1")
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+}

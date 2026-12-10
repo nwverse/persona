@@ -19,11 +19,8 @@ import (
 // TRAE CLI (`traex`) and other unsupported launchers stay refused (`capabilities.rewind = false`).
 
 // codexAssistantRewindSupported reports whether a Codex assistant session row can advertise capabilities.rewind=true.
-func (n *Node) codexAssistantRewindSupported(id string, st sessionState) bool {
-	if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, st.Cwd); isGuest {
-		return false
-	}
-	return st.Guest == nil && st.GuestKind == "" && !n.roomState(st) && !st.SegmentRetired
+func (n *Node) codexAssistantRewindSupported(id, cwd string, st sessionState, pass *codexListPass) bool {
+	return !n.assistantRewindForbidden(id, cwd, st, pass)
 }
 
 func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
@@ -90,7 +87,32 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			st, _ = n.state.get(id)
 		}
 		launcher := cmp.Or(st.Launcher, "codex")
-		spawned, err := n.spawnCodexWithMode(id, st.Cwd, launcher, true, false, n.codexPermissionMode(id))
+		if err := n.ensureManaged(rctx, launcher); err != nil {
+			return nil, rewindError(rewindFailed, "Could not resume the Codex assistant to rewind: %v", err)
+		}
+		execution := modelExecution{
+			Source:                  st.ModelSource,
+			Model:                   st.Model,
+			Effort:                  st.ModelEffort,
+			UseEffort:               st.ModelFingerprint != "",
+			Fingerprint:             st.ModelFingerprint,
+			IsMain:                  st.IsMain,
+			MainCompactWindow:       st.MainCompactWindow,
+			ConfigDir:               st.ConfigDir,
+			SupervisionInstructions: st.SupervisionInstructions,
+			SupervisionRole:         st.SupervisionRole,
+			Origin:                  st.Origin,
+			OriginKnown:             st.OriginKnown,
+			FollowsSetting:          st.FollowsSetting,
+			PersistedModel:          st.Model != "",
+		}
+		if execution.PersistedModel && execution.Model != "" {
+			n.sanitizePersistedModel(rctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
+		}
+		if execution.Effort != "" && validModesFor("codex", "", execution.Effort) != nil {
+			execution.Effort = ""
+		}
+		spawned, err := n.spawnCodexWithMode(id, st.Cwd, launcher, true, false, n.codexPermissionMode(id), execution)
 		if err != nil {
 			return nil, rewindError(rewindFailed, "Could not resume the Codex assistant to rewind: %v", err)
 		}
@@ -265,11 +287,12 @@ func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt str
 		groups = append(groups, lineGroup{prefix: pref, firstID: it.ID, seq: it.Seq, items: []proto.Item{it}})
 	}
 
-	type authoredTurn struct {
-		prefix  string
-		firstID string
-		seq     int
-		raw     string
+	type codexInput struct {
+		prefix    string
+		firstID   string
+		seq       int
+		raw       string
+		matchText bool
 	}
 	authoredText := func(list []proto.Item) (string, bool) {
 		var parts []string
@@ -302,6 +325,43 @@ func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt str
 		}
 		return strings.Join(parts, "\n"), true
 	}
+	// codexInputGroup matches every transcript group produced from a Codex UserMessage item (including mid-turn
+	// steers, heartbeats, peer relays, wake notices, supervision rounds, and injected prompts) so occurrence and
+	// promptsAfter stay aligned with Codex app-server's turn items in codexAssistantRewindTarget / codexRewindTarget.
+	codexInputGroup := func(list []proto.Item) (string, bool, bool) {
+		hasUserItem := false
+		for _, it := range list {
+			if it.Role == "user" && (it.Kind == proto.KindText || (it.Kind == proto.KindImage && it.ToolUseID == "")) {
+				hasUserItem = true
+				break
+			}
+		}
+		var parts []string
+		hasContent := false
+		matchText := true
+		for _, it := range list {
+			switch {
+			case it.Role == "user" && it.Kind == proto.KindText:
+				if it.From != "" || it.Source != nil {
+					// Transcript parsing strips peer-relay and heartbeat envelopes that raw Codex turn items retain.
+					matchText = false
+				}
+				parts = append(parts, it.Text)
+				hasContent = true
+			case it.Role == "user" && it.Kind == proto.KindImage && it.ToolUseID == "":
+				hasContent = true
+			case it.Role == "system" && it.Kind == proto.KindNotice && (it.Wake || hasUserItem):
+				matchText = false
+				hasContent = true
+			default:
+				return "", false, false
+			}
+		}
+		if !hasContent {
+			return "", false, false
+		}
+		return strings.Join(parts, "\n"), matchText, true
+	}
 
 	targetIdx, ok := byPrefix[wantPrefix]
 	if !ok {
@@ -314,21 +374,22 @@ func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt str
 		return "", 0, 0, "", rewindError(proto.CodeRewindBeforeCompact, "Messages before a context compaction cannot be rewound. You can branch to a new chat from there instead.")
 	}
 
-	var authored []authoredTurn
+	var inputs []codexInput
 	chosenPos := -1
 	for i := range groups {
-		raw, isAuthored := authoredText(groups[i].items)
-		if !isAuthored {
+		raw, matchText, isInput := codexInputGroup(groups[i].items)
+		if !isInput {
 			continue
 		}
 		if i == targetIdx {
-			chosenPos = len(authored)
+			chosenPos = len(inputs)
 		}
-		authored = append(authored, authoredTurn{
-			prefix:  groups[i].prefix,
-			firstID: groups[i].firstID,
-			seq:     groups[i].seq,
-			raw:     raw,
+		inputs = append(inputs, codexInput{
+			prefix:    groups[i].prefix,
+			firstID:   groups[i].firstID,
+			seq:       groups[i].seq,
+			raw:       raw,
+			matchText: matchText,
 		})
 	}
 	if chosenPos < 0 {
@@ -341,15 +402,15 @@ func resolveCodexTargetItem(f *transcript.File, targetItemID string) (prompt str
 		}
 		return strings.TrimSpace(s)
 	}
-	targetPrompt := clean(authored[chosenPos].raw)
+	targetPrompt := clean(inputs[chosenPos].raw)
 	wantSquashed := squash(targetPrompt)
 	occ := 0
-	for i := len(authored) - 1; i >= chosenPos; i-- {
-		if squash(clean(authored[i].raw)) == wantSquashed {
+	for i := len(inputs) - 1; i >= chosenPos; i-- {
+		if inputs[i].matchText && squash(clean(inputs[i].raw)) == wantSquashed {
 			occ++
 		}
 	}
-	return targetPrompt, occ, len(authored) - 1 - chosenPos, authored[chosenPos].firstID, nil
+	return targetPrompt, occ, len(inputs) - 1 - chosenPos, inputs[chosenPos].firstID, nil
 }
 
 // codexAssistantRewindTarget matches a Codex assistant turn while stripping injected Persona context blocks

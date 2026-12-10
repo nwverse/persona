@@ -24,7 +24,17 @@ import (
 // background reviewer when configured (TestSupervisingConversationsRouteTheirOwnInternalCards).
 func TestAgentPermissionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "bg1" })
+	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	e.f.mu.Lock()
+	e.f.known["bg1"] = true
+	e.f.mu.Unlock()
+	convs := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+	}
+	e.sessions("server", convs...)
+	e.f.setSessions("server", convs...)
 	now := time.Now().UTC()
 
 	// Unsupervised agent permission -> main conversation (conv1), no owner push.
@@ -361,7 +371,17 @@ func TestLocalNonActionPermissionsUseNonOwnerRoute(t *testing.T) {
 // own permission; the reviewer answers as the assistant and never as the user.
 func TestSupervisingConversationsRouteTheirOwnInternalCards(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "bg1" })
+	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	e.f.mu.Lock()
+	e.f.known["bg1"] = true
+	e.f.mu.Unlock()
+	convs := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+	}
+	e.sessions("server", convs...)
+	e.f.setSessions("server", convs...)
 	for _, source := range []string{"lead1", "conv1", "bg1"} {
 		ix := askPermission("ix_own_"+source, source)
 		ix.MachineID = "server"
@@ -395,12 +415,15 @@ func TestSupervisingConversationsRouteTheirOwnInternalCards(t *testing.T) {
 func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	now := time.Now().UTC()
-
-	// Unsupervised ordinary IxQuestion -> main conversation, no push.
+	list := append(append([]proto.Session{}, e.agents...), proto.Session{SessionID: "standalone-scr", MachineID: "mac", Status: proto.StatusBlocked},
+		proto.Session{SessionID: "standalone-trust", MachineID: "mac", Status: proto.StatusBlocked})
+	e.sessions("mac", list...)
+	e.f.setSessions("mac", list...) // the dialogs' agents wait on them: listed unblocked, their cards are dropped (#28186)
+	// Unsupervised ordinary IxQuestion -> main conversation, no push. A delivery can leave the queues before a look.
 	q := askQuestion("ix_q_unsupervised", "standalone-q")
 	qDone := e.raise(q)
 	waitFor(t, "unsupervised question routed to main", func() bool {
-		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+q.ID)
+		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+q.ID) || relayRouteDelivered(e.s, q.ID, "conv1")
 	})
 	for _, msg := range laterFor(e.s, "conv1") {
 		if msg.From == cardAgentQuestion && !msg.Internal {
@@ -423,7 +446,7 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	}
 	scrDone := e.raise(scr)
 	waitFor(t, "unsupervised screen routed to main", func() bool {
-		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+scr.ID)
+		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+scr.ID) || relayRouteDelivered(e.s, scr.ID, "conv1")
 	})
 
 	// Six-class IxScreen (folder trust) -> still pushed to the owner.
@@ -455,11 +478,8 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	waitFor(t, "elicitation pushed to owner", func() bool { return e.pushesOf(elicit.ID) == 1 })
 
 	e.settle()
-	if n := e.pushesOf(q.ID); n != 0 {
-		t.Fatalf("unsupervised non-owner question pushed %d times", n)
-	}
-	if n := e.pushesOf(scr.ID); n != 0 {
-		t.Fatalf("unsupervised non-owner screen pushed %d times", n)
+	if n := e.pushesOf(q.ID, scr.ID); n != 0 {
+		t.Fatalf("unsupervised non-owner question and screen pushed %d times", n)
 	}
 
 	for _, pair := range []struct {
@@ -1098,8 +1118,7 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 	ix := askPermission("ix_nonowner_queued", "standalone-agent")
 	ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
 	now := time.Now().UTC()
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID] = &pending{
+	putPending(e.s, &pending{
 		ix: ix,
 		route: &askRoute{
 			machine:         "server",
@@ -1109,8 +1128,7 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 			held:            now,
 			standaloneUntil: now.Add(time.Hour),
 		},
-	}
-	e.s.fleet.mu.Unlock()
+	})
 	msg := routedCardRelay(ix, cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	onceID := relayMsgID("conv1", msg)
 	landedText := prompts.RelayMessageText(msg.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, onceID)

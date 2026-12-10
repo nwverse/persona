@@ -25,6 +25,32 @@ func (c *Component) ModelBaseline(ctx context.Context, p ModelPurpose) (assistan
 	return c.modelBaselineWith(ctx, p, (*Component).ResolveModel)
 }
 
+// PermissionParent is the use whose permission mode p follows when p sets none: its parent, except Lark /agent. Since
+// #25834 Lark /agent's provider, model and effort follow the Conversation defaults, while its permission mode still
+// follows Agents (agent.new), as before: moving the model did not change what it may do without asking.
+func PermissionParent(p ModelPurpose) string {
+	if p.ID == PurposeLarkAgent {
+		return "agent.new"
+	}
+	return p.Parent
+}
+
+// permissionBaseline is the binding p's permission mode is inherited from: base, its model baseline, unless
+// PermissionParent names another parent, then p's baseline under that one. A use on an external provider still reads
+// as the binding it resolved to: only its permission mode is taken.
+func (c *Component) permissionBaseline(ctx context.Context, p ModelPurpose, base assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	parent := PermissionParent(p)
+	if parent == p.Parent {
+		return base, nil
+	}
+	p.Parent = parent
+	b, _, err := c.ModelBaseline(ctx, p)
+	if err != nil && !ExternalProvider(b.Provider) {
+		return b, err
+	}
+	return b, nil
+}
+
 func (s *Component) modelBaselineWith(ctx context.Context, p ModelPurpose, resolveDep func(*Component, context.Context, string) (assistantwire.ModelBinding, error)) (assistantwire.ModelBinding, string, error) {
 	l := s.RequestCtxLang(ctx)
 	if p.Parent != "" {
@@ -192,7 +218,9 @@ func modelRunSourceSupported(source, agent string, builtinCompanion bool) bool {
 // modelRunViewSupported reports whether launcher name is known to the manager and backed by a CLI or verified built-in
 // Antigravity companion that model.run can execute (on machine when one is set, or on any machine otherwise).
 func (c *Component) modelRunViewSupported(ctx context.Context, name, machine string) bool {
-	for _, v := range c.LauncherViews(ctx) {
+	// Catalog reconciliation resolves model bindings and can reach this check again.
+	views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), c.StoredLaunchers(ctx))
+	for _, v := range views {
 		if v.Name != name {
 			continue
 		}
@@ -318,6 +346,13 @@ func (c *Component) ResolveModelRecord(ctx context.Context, id string, r *ModelR
 		r = &read
 	}
 	b := EffectiveModel(p, base, r.Binding)
+	if PermissionParent(p) != p.Parent {
+		perm, err := c.permissionBaseline(ctx, p, base)
+		if err != nil {
+			return b, err
+		}
+		b.PermissionMode = MergeModel(perm, r.Binding).PermissionMode // as if p still followed parent (MergeModel's provider rule)
+	}
 	if err := checkExternalPurpose(b); err != nil {
 		return b, err
 	}

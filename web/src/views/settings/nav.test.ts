@@ -17,6 +17,9 @@ describe("settings location", () => {
     expect(redirectLegacySettings("?tab=hub&page=recovery&manager=work", "")).toBeNull();
     expect(redirectLegacySettings("?tab=hub&manager=work", "#hub-recovery-mirrors")).toBeNull();
     expect(redirectLegacySettings("?tab=advanced", "#outward-confirmation")).toBe("/settings?tab=general#outward-confirmation");
+    expect(redirectLegacySettings("?tab=task-workspace&manager=work", "#workspace-naming")).toBe("/settings?tab=persona&manager=work#workspace-naming");
+    expect(redirectLegacySettings("?tab=task-workspace&manager=work", "#workspace-preference")).toBe("/settings?tab=persona&manager=work#workspace-preference");
+    expect(redirectLegacySettings("?tab=task-workspace&manager=work", "#attention-prefs")).toBeNull();
   });
 
   it("names no category on plain /settings: the phone's list (通用 on a wide screen)", () => {
@@ -94,6 +97,14 @@ describe("settings location", () => {
     const titles = [t("settings-nav.group_assistant", { name: "助手" }), t("settings-nav.group_device"), t("settings-nav.group_hub")];
     for (const k of TABS) expect(titles).not.toContain(TAB_INFO[k].label);
   });
+});
+
+it.each([
+  ["/settings/automation", "#orchestration-policy"],
+  ["/settings/safety", "#outbound-messages"],
+  ["/settings/safety", "#standing-authorizations"],
+])("opens the update notes link %s%s in the legacy Persona page", (path, hash) => {
+  expect(redirectLegacySettings("", hash, path)).toBe(`/settings?tab=persona${hash}`);
 });
 
 describe("settings sidebar groups", () => {

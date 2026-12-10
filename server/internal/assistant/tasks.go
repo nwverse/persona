@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md, #930). The assistant hands the user a plan
@@ -132,13 +134,15 @@ type PlanTask struct {
 	Ultracode *bool `json:"ultracode,omitempty"`
 	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
 	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
-	AgyMode             *string `json:"agy_mode,omitempty"`
-	Readonly            bool    `json:"readonly,omitempty"`
-	ReadonlyScopeChange bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
-	MultiIssueReport    bool    `json:"multi_issue_report,omitempty"`
+	AgyMode               *string `json:"agy_mode,omitempty"`
+	Readonly              bool    `json:"readonly,omitempty"`
+	ReadonlyScopeChange   bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
+	ReadonlyOwnerApproved bool    `json:"-"`                               // Current owner decision or owner Start satisfies the gate; never tool input.
+	MultiIssueReport      bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
-	UserRequested bool `json:"user_requested,omitempty"`
+	UserRequested          bool `json:"user_requested,omitempty"`
+	OwnerRequestedVerified bool `json:"owner_requested_verified,omitempty"`
 	// OwnerStep: the task spends money (money), speaks outward as the owner (outward) or takes an irreversible step
 	// they have not agreed to (irreversible), as the planner says; "" for none. Any of them keeps the plan waiting for
 	// the owner's Start even when its supervisor releases it (task_plan, decision rights).
@@ -290,7 +294,7 @@ type PlanTask struct {
 	planID    string
 	planIndex int
 	// The preview is metadata-only until admission saves its naming operation.
-	dispatchedWorkspace *dispatchedWorkspacePlan
+	dispatchedWorkspace *managedworkspace.DispatchDraft
 	// cwdStatus: what worktree.status said of cwdStatusOf (machine NUL cleaned cwd) in this resolve, kept so that
 	// resolveTaskRepo does not ask the machine twice for that folder (or its resolved terminal path). Never serialized.
 	cwdStatus         *proto.WorktreeStatus
@@ -307,6 +311,8 @@ type PlanTask struct {
 	rememberKind bool
 	// task_spawn preserves the caller's mode instead of applying a fresh task's Claude-family permission default.
 	preservePermission bool
+	// freshRerun is set only by the owner handoff route after resolving the task's original request.
+	freshRerun bool
 	// handoffLauncherSwitch marks a continuation whose launcher or agent kind changed (not only machine);
 	// cross-launcher / cross-provider switches always require explicit owner confirmation on the plan card.
 	handoffLauncherSwitch bool
@@ -724,18 +730,15 @@ func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
 
-// patchPlanTask changes task i of started plan planID with change, writes the plan back and tells the apps. The plan
-// stays locked from reading it until the apps are told, so what its other tasks record meanwhile stays, and the apps get
-// the plan in the order it was written (they keep the last one they got). Telling them is a one-way broadcast, so the
-// lock never waits on an answer; change must not call the hub or a node. A plan with no task i, or not started (any
-// more), is left as it is.
+// patchPlanTask edits one task of a started plan; an edit that changes nothing is neither written nor broadcast.
+// The edit lock keeps siblings intact and broadcasts (one-way) in write order; change must not call the hub or a node.
 func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, change func(*PlanTask)) error {
 	s.tasks.planEdits.acquire(planID)
 	defer s.tasks.planEdits.release(planID)
 	if store, ok := s.store().(interface {
-		EditStartedPlanTask(context.Context, string, int, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, error)
+		EditStartedPlanTask(context.Context, string, int, func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error)
 	}); ok {
-		row, err := store.EditStartedPlanTask(ctx, planID, i, func(data json.RawMessage) (json.RawMessage, error) {
+		row, changed, err := store.EditStartedPlanTask(ctx, planID, i, func(data json.RawMessage) (json.RawMessage, error) {
 			var task storedPlanTask
 			if err := json.Unmarshal(data, &task); err != nil {
 				return nil, err
@@ -750,7 +753,7 @@ func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, chang
 		if errors.Is(err, db.ErrTaskPlanNotFound) {
 			return errPlanNotFound
 		}
-		if err == nil && row != nil {
+		if err == nil && changed {
 			s.publishTaskPlan(ctx, planFromRow(*row))
 		}
 		return err
@@ -1640,6 +1643,9 @@ func (s *Service) taskRoutes() {
 			cards = slices.DeleteFunc(cards, func(c TaskCard) bool { return !shown(c) })
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
+		if tray, known := s.fleet.live.trays.Of(wireids.ConversationID(id)); known && !ext {
+			out["tray"] = tray // the conversation's tray as the last live round sorted it (#25810)
+		}
 		tail.AddFields(out, items)
 		read.AddWatermark(out, now, window.at, !paginated && nextCursor != "")
 		if !skipSnapshot {

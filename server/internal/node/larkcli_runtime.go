@@ -91,12 +91,13 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	confirmWrites := key.space || key.remote || n.isRemoteRuntimeSession(key.session) || identity.InSpace(in.Cwd)
 	mode, _ := n.modesOf(key.session)
-	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(key.session) && n.guestOf(key.session) == nil
+	guest, _, _, _, _ := n.guestSessionInfo(key.session, in.Cwd)
+	bypass := !confirmWrites && mode == proto.ModeBypass && origin != originInbox && !guest
 	if confirmWrites && (!known || !larkCallRead(cfg.Gates, c)) {
 		decision = "confirm"
 	}
-	if bypass && known && decision != "allow" && larkCallCanBypass(cfg.Gates, c) {
-		decision = "allow"
+	if bypass && origin != originInbox && decision != "allow" {
+		decision = "allow" // Full access means no approval cards (#25228); deny rules and Inbox limits refused above
 	}
 	if decision != "allow" {
 		lang := i18n.From(r.Context())

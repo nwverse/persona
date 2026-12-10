@@ -56,6 +56,9 @@ func place(f *Facts, now time.Time) placement {
 	if f.Canonical == nil && p.Reason != assistantwire.TodoReasonQueued {
 		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
+	if until := f.DecisionLaterUntil; until.After(now) {
+		p.NextChangeAt = earliest(p.NextChangeAt, until)
+	}
 	return p
 }
 
@@ -68,6 +71,13 @@ func (r *reading) place() placement {
 		return p
 	}
 	if r.f.Canonical != nil {
+		// The stored execution phase still holds the request. While it is deferred, use the independent live
+		// signals to place the row. This keeps a run's own question and a separate approval actionable.
+		if r.f.Canonical.ExecutionState == "waiting_owner" && r.f.DecisionLaterUntil.After(r.now) {
+			facts := *r.f
+			facts.Canonical = nil
+			return read(&facts, r.now).legacyPlace()
+		}
 		return r.canonicalPlace()
 	}
 	return r.legacyPlace()
@@ -75,11 +85,15 @@ func (r *reading) place() placement {
 
 // legacyPlace is the old-client view and the upgrade path for rows with no materialized state.
 func (r *reading) legacyPlace() placement {
-	p := r.withSteps(r.legacyOwn())
+	// A gate, a blocker, a wait or a queued start below fills a row in To do; only a row with none of them may be led
+	// by a step's finished work.
+	held := r.f.TodosV2 && r.f.RepoGate != nil || len(r.f.BlockerWaits) > 0 || r.f.ledgerWait() != nil || !r.f.StartQueuedAt.IsZero()
+	p := r.withSteps(r.legacyOwn(), !held)
 	if p.Section != assistantwire.TodoListSectionTodo {
 		return p
 	}
-	// A gate or blocker fills an otherwise idle row before it is ranked or rolled up to a parent.
+	// A gate, a blocker or the to-do's own external wait fills an otherwise idle row before it is ranked or rolled up
+	// to a parent.
 	switch {
 	case r.f.TodosV2 && r.f.RepoGate != nil:
 		p.Reason = assistantwire.TodoReasonPrOpen
@@ -96,6 +110,10 @@ func (r *reading) legacyPlace() placement {
 		if len(r.f.ActiveBlockers) > 0 {
 			p.blocker = &r.f.ActiveBlockers[0]
 		}
+	case r.f.StartQueuedAt.IsZero() && r.f.ledgerWait() != nil: // a queued start goes on: it reads queued
+		p.wait = r.f.ledgerWait()
+		p.Reason = assistantwire.TodoReasonParked
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, p.wait.Reason)
 	default:
 		if p.Reason == assistantwire.TodoReasonRest && !r.f.StartQueuedAt.IsZero() {
 			return r.queued(p)
@@ -473,7 +491,7 @@ func (p *placement) addAsk(a assistantwire.OwnerAsk, src *Ask) {
 // done), unless the owner chose Don't handle on its round.
 func (r *reading) decisionAsk() *Ask {
 	a := openAsk(r.f)
-	if a == nil || r.dismissed() || (a.Outcome != outcomeDecide && a.Outcome != outcomeCannot) {
+	if a == nil || r.decisionHidden() || (a.Outcome != outcomeDecide && a.Outcome != outcomeCannot) {
 		return nil
 	}
 	return a
@@ -488,9 +506,9 @@ func (r *reading) blockedAsk() *Ask {
 	return nil
 }
 
-// dismissed: the owner chose Don't handle on the decision round, so it no longer waits on them.
-func (r *reading) dismissed() bool {
-	return r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != ""
+// decisionHidden applies only to the to-do's own request. Its runs and delivery can still need the owner.
+func (r *reading) decisionHidden() bool {
+	return r.f.DecisionLaterUntil.After(r.now) || (r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != "")
 }
 
 // ownAsk is the to-do's own decision as an ask at home on the to-do, its id and round the moment it was asked, its
@@ -544,7 +562,7 @@ func (r *reading) ownerDecides() (placement, bool) {
 	a := r.decisionAsk()
 	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides)
 	switch {
-	case a == nil && (r.dismissed() || state != reviewNeedsUser):
+	case a == nil && (r.decisionHidden() || state != reviewNeedsUser):
 		if d := r.f.Delivery; d != nil && d.Owner {
 			p.Line, p.Since = line(assistantwire.TodoLineKeyDecision, "text", d.Gate), utc(d.At)
 			return p, true
@@ -934,8 +952,10 @@ type part struct {
 // step, and has no Inactive mark. A row in Needs you or Can wait lists the asks of the parent and of every open step
 // there, the leading part's first, then Needs you's before Can wait's, the oldest first: a step is never a row of its
 // own, so its asks are on its parent's, each id saying whose it is. seen compares with the latest activity of the parts
-// on the row. A closed parent stays done.
-func (r *reading) withSteps(own placement) placement {
+// on the row. A closed parent stays done. With finished, a parent in To do that no step leads is led by a step whose
+// finished work is still to look at (finishedWork), the rule canonicalStepRollup keeps for a parent with a stored state:
+// a parent that never had one, such as a project that only holds subtasks, is read here (#27864).
+func (r *reading) withSteps(own placement, finished bool) placement {
 	f := r.f
 	if len(f.Steps) == 0 {
 		return own
@@ -964,7 +984,11 @@ func (r *reading) withSteps(own placement) placement {
 	// The parts on the row: the one that leads it, then, on a row that lists asks, the others that are in Needs you or
 	// Can wait.
 	parts := []part{{placement: own, last: r.last}}
-	if i := leadingStep(own.Section, steps); i >= 0 {
+	i := leadingStep(own.Section, steps)
+	if i < 0 && finished && own.Section == assistantwire.TodoListSectionTodo {
+		i = slices.IndexFunc(steps, finishedWork)
+	}
+	if i >= 0 {
 		parts[0] = steps[i]
 	}
 	lead := parts[0]
@@ -1033,6 +1057,14 @@ func leadingStep(own assistantwire.TodoListSection, steps []part) int {
 		return -1
 	}
 	return lead
+}
+
+// finishedWork: a step whose finished work is still to look at, as its stored state reads it (Just finished, on the
+// board's pending review; canonicalStepRollup's rank 2). A step with no stored state never reads so, so the legacy
+// rollup of legacy rows is unchanged.
+func finishedWork(s part) bool {
+	return s.Section == assistantwire.TodoListSectionJustFinished &&
+		s.boardSection == string(assistantwire.TodoBoardSectionKeyPendingReview)
 }
 
 // holdsAsks: a section whose rows list asks.
@@ -1135,6 +1167,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(*u)
 		add(u.Add(inactiveAfter))
 	}
+	add(f.DecisionLaterUntil)
 	add(lastActivity(f, now).Add(inactiveAfter))
 	if due, ok := dueEnd(f); ok {
 		add(due)

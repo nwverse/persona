@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -96,14 +97,12 @@ func bigSnapshot(now time.Time) prompts.Snapshot {
 		Working:  agents(12, "hub-1"),
 		Chats:    &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "发布群", Unread: 3, Preview: line[:40*3]}}, Other: []prompts.SnapshotChat{{Name: "运维群", Unread: 9}}},
 		Calendar: &prompts.SnapshotCalendar{Events: []prompts.SnapshotEvent{{Start: now, End: now.Add(time.Hour), Title: "周会"}}},
-		KB:       strings.Repeat("知识库条目很长很长。\n", 30),
-		Tasks:    tasks, Unaccepted: unaccepted, UnacceptedTotal: 12,
+		KB:       strings.Repeat("知识库条目很长很长。\n", 30), Tasks: tasks, Unaccepted: unaccepted, UnacceptedTotal: 12,
 		Approvals: []prompts.SnapshotApproval{{ID: "todo_2", Title: "合并", Stage: "CI 绿", Gate: "等你点头"}},
 		Plans:     []prompts.SnapshotPlan{{At: now, Titles: []string{"a", "b"}, Tasks: 2}},
 		Asked:     []prompts.SnapshotAsked{{TodoID: "todo_3", Question: "先发哪个？", At: now}},
-		Followups: followups, FollowupsTotal: 11,
-		FollowingEnabled: true,
-		Following:        []prompts.SnapshotFollowing{{Title: "跟进的报价", Where: "项目群", Who: "评审", Next: "再问一次", CheckAt: now}}, FollowingTotal: 1,
+		Followups: followups, FollowupsTotal: 11, FollowingEnabled: true,
+		Following: []prompts.SnapshotFollowing{{Title: "跟进的报价", Where: "项目群", Who: "评审", Next: "再问一次", CheckAt: now}}, FollowingTotal: 1,
 		Routines: []prompts.SnapshotRoutine{{Label: "早报", Rule: "每天 09:00"}}, RoutinesTotal: 1,
 		Missed: []prompts.SnapshotMiss{{At: now, Label: "清单", Why: line[:60*3]}}, MissedTotal: 1,
 		Notified: []prompts.SnapshotNotified{{At: now, Level: "P1", Title: "构建完成了"}, {At: now, Level: "P0", Title: "发布卡住了", Held: true}}, NotifiedTotal: 2,
@@ -403,9 +402,8 @@ type memHistoryStore struct {
 
 func newMemHistoryStore() *memHistoryStore {
 	return &memHistoryStore{
-		fleetMem: newFleetMem(),
-		history:  map[searchKey]*db.ConversationHistory{},
-		items:    map[searchKey]map[string]conversationlog.Item{},
+		fleetMem: newFleetMem(), history: map[searchKey]*db.ConversationHistory{},
+		items: map[searchKey]map[string]conversationlog.Item{},
 	}
 }
 
@@ -721,9 +719,7 @@ func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context,
 		return nil
 	}
 	m.convs[[2]string{machine, session}] = &db.LogicalConversation{
-		MachineID: machine,
-		SessionID: session,
-		Epoch:     1,
+		MachineID: machine, SessionID: session, Epoch: 1,
 		Segments: []conversationlog.Segment{
 			reloadSegment(segID, 1, session, engine, "sub", "active"),
 		},
@@ -1357,14 +1353,18 @@ func ownerMessage(t *testing.T, s *Service, id, msg string) string {
 // within waits for c, failing the test after a bound instead of hanging when a regression never sends.
 func within[T any](t *testing.T, c <-chan T, what string) T {
 	t.Helper()
+	return recvWithin(t, c, 30*time.Second, what+" never came")
+}
+
+// recvWithin is c's next value, failing with msg after d: within with its own bound and failure text.
+func recvWithin[T any](t testing.TB, c <-chan T, d time.Duration, msg string) (v T) {
+	t.Helper()
 	select {
-	case v := <-c:
-		return v
-	case <-time.After(30 * time.Second):
-		t.Fatalf("%s never came", what)
-		var zero T
-		return zero
+	case v = <-c:
+	case <-time.After(d):
+		t.Fatal(msg)
 	}
+	return v
 }
 
 // dispatchedPolicy is the role policy the owner's next message to conversation id is sent with, which the node takes.
@@ -1742,13 +1742,7 @@ func callOwnerBuiltin(t *testing.T, s *Service, item ownerActionItem) proto.Tool
 	go func() {
 		done <- s.Tool(context.Background(), ToolCall{Name: item.Tool, Arguments: json.RawMessage(item.Canonical), MachineID: "server", SessionID: "main"})
 	}()
-	select {
-	case result := <-done:
-		return result
-	case <-time.After(5 * time.Second):
-		t.Fatalf("built-in item %s opened an unexpected second approval or hung", item.ID)
-		return proto.ToolResult{}
-	}
+	return recvWithin(t, done, 5*time.Second, "built-in item "+item.ID+" opened an unexpected second approval or hung")
 }
 
 func ownerBuiltinInput(tool string, input map[string]any) map[string]any {
@@ -2037,10 +2031,7 @@ func requestSendParams(t *testing.T, s *Service, machine, id string, params map[
 	b := &BusHub{svc: s, helloed: make(chan struct{})}
 	close(b.helloed)
 	raw, err := json.Marshal(assistantwire.SendParams{
-		MachineID: machine,
-		SessionID: id,
-		Params:    params,
-		Human:     true,
+		MachineID: machine, SessionID: id, Params: params, Human: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2206,6 +2197,35 @@ func stopHolds(t *testing.T, s *Service) {
 			tm.Stop()
 			delete(b.holds, id)
 		}
+	})
+}
+
+// quiesceRelaysBeforeRestore, at the test's end, waits for s's relay drains to end and stops the timers they and the test
+// armed (holds), so no drain of s runs on into the package vars a later cleanup or test writes.
+func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
+	t.Helper()
+	t.Cleanup(func() {
+		waitFor(t, "relay drains to finish", func() bool {
+			s.relays.mu.Lock()
+			defer s.relays.mu.Unlock()
+			for id, timer := range s.relays.holds {
+				if timer != nil {
+					timer.Stop()
+				}
+				delete(s.relays.holds, id)
+			}
+			for _, active := range s.relays.draining {
+				if active {
+					return false
+				}
+			}
+			for _, count := range s.relays.drainActive {
+				if count > 0 {
+					return false
+				}
+			}
+			return true
+		})
 	})
 }
 
@@ -2688,4 +2708,26 @@ func titleInputForTest(user, reply, hint string) prompts.SessionTitleInput {
 func elapse(d time.Duration) {
 	<-time.After(d)
 	synctest.Wait()
+}
+
+// The switch book's names (internal/assistant/convswitch) as the root's direction-machine test still spells them,
+// which keeps that test's file as it is.
+
+// conversationsSwitchArgs is a batch switch's arguments (convswitch.ConversationsSwitchArgs).
+type conversationsSwitchArgs convswitch.ConversationsSwitchArgs
+
+// validate trims a's fields and checks them (convswitch.ValidateArgs).
+func (a *conversationsSwitchArgs) validate(status bool) error {
+	return convswitch.ValidateArgs((*convswitch.ConversationsSwitchArgs)(a), status)
+}
+
+// conversationSwitchReport is a batch's report (convswitch.ConversationSwitchReport).
+type conversationSwitchReport = convswitch.ConversationSwitchReport
+
+// conversationSwitchReady is an item that can switch now (convswitch.Ready).
+const conversationSwitchReady = convswitch.Ready
+
+// conversationSwitchSummary is what the owner confirms for items (convswitch.SwitchSummary).
+func conversationSwitchSummary(items []convswitch.ConversationSwitchItem, a conversationsSwitchArgs) string {
+	return convswitch.SwitchSummary(items, convswitch.ConversationsSwitchArgs(a))
 }

@@ -858,3 +858,99 @@ func TestExecutionPoolCatalogViewConsistentWithConcurrentMutations(t *testing.T)
 	close(done)
 	wg.Wait()
 }
+
+func TestSaveExecutionPoolNormalizesChannelModelAndRejectsUnknownChannelDefault(t *testing.T) {
+	h := newFakeHost(t)
+	h.decl.channels["gw"] = map[string]bool{"m-base": true}
+	h.decl.normalized = map[string]map[string]fakeModelMatch{
+		"gw": {
+			"m-base-high": {canonical: "m-base", suffixEffort: "high"},
+		},
+	}
+	svc := New(h)
+	ctx := context.Background()
+
+	// 1. Runtime-optional channel candidate with an effort-suffixed model normalizes to canonical + effort.
+	saved, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:         "gw-norm",
+		Kind:       proto.ExecutionPoolNode,
+		MemberMode: proto.PoolMembersExplicit,
+		Machines:   []string{"m1"},
+		Candidates: []proto.ExecutionPoolCandidate{
+			{Spec: proto.ExecutionSpec{Channel: "gw", Model: "m-base-high"}},
+			{Spec: proto.ExecutionSpec{Channel: "gw", Model: "m-base-high", Effort: "low"}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("saveExecutionPool gw-norm: %v", err)
+	}
+	if got := saved.Candidates[0].Spec; got.Model != "m-base" || got.Effort != "high" {
+		t.Fatalf("candidate 0 spec = %+v, want model=m-base effort=high", got)
+	}
+	if got := saved.Candidates[1].Spec; got.Model != "m-base" || got.Effort != "low" {
+		t.Fatalf("candidate 1 spec = %+v, want explicit effort preserved (low)", got)
+	}
+
+	// 2. model="default" on an unknown channel is rejected instead of silently clearing model.
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:         "gw-unknown",
+		Kind:       proto.ExecutionPoolNode,
+		MemberMode: proto.PoolMembersExplicit,
+		Machines:   []string{"m1"},
+		Candidates: []proto.ExecutionPoolCandidate{
+			{Spec: proto.ExecutionSpec{Channel: "does-not-exist", Model: "default"}},
+		},
+	}, nil); err == nil {
+		t.Fatal("expected unknown channel with model=default to be rejected")
+	}
+}
+
+func TestResolveProjectPlacementPrefersMostSpecificMatch(t *testing.T) {
+	h := newFakeHost(t)
+	svc := New(h)
+	ctx := context.Background()
+
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/coding", `{"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT pool = %d %s", code, body)
+	}
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/topology", `{
+		"revision": 0,
+		"zones": [
+			{"id": "general", "name": "General", "machines": ["m1"]},
+			{"id": "secure", "name": "Secure", "machines": ["m2"]}
+		],
+		"project_routes": [
+			{"id": "work-secret", "name": "Work Secret", "match": "/repo/work/secret", "zone": "secure"},
+			{"id": "work", "name": "Work", "match": "/repo/work", "zone": "general"}
+		]
+	}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT topology = %d %s", code, body)
+	}
+
+	// Child path must match the more specific /repo/work/secret route instead of being shadowed by "work".
+	resSecret, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{
+		Pool:    "coding",
+		Project: "/repo/work/secret/service",
+	}, i18n.En)
+	if err != nil || resSecret.MatchedProject != "work-secret" || resSecret.Machine != "m2" {
+		t.Fatalf("child path resolve = %+v, err=%v; want MatchedProject=work-secret Machine=m2", resSecret, err)
+	}
+
+	// Sibling path under parent still resolves to the broader parent route.
+	resGeneral, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{
+		Pool:    "coding",
+		Project: "/repo/work/public",
+	}, i18n.En)
+	if err != nil || resGeneral.MatchedProject != "work" || resGeneral.Machine != "m1" {
+		t.Fatalf("parent path resolve = %+v, err=%v; want MatchedProject=work Machine=m1", resGeneral, err)
+	}
+
+	// Exact route ID match continues to take precedence.
+	resExact, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{
+		Pool:    "coding",
+		Project: "work",
+	}, i18n.En)
+	if err != nil || resExact.MatchedProject != "work" || resExact.Machine != "m1" {
+		t.Fatalf("exact id resolve = %+v, err=%v; want MatchedProject=work Machine=m1", resExact, err)
+	}
+}

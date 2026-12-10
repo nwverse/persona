@@ -162,6 +162,32 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     closeDraft();
   }, [selectedQuote, chat, key, closeDraft]);
 
+  const shareDraftSelection = useCallback(() => {
+    const cur = draftRef.current;
+    const shareSelection = chat?.shareSelection;
+    const el = scroller.current;
+    if (!cur || !shareSelection) return;
+    // Clone the live DOM range synchronously before clearing selection or awaiting lazy imports.
+    const liveRange =
+      (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range.cloneRange() : null) ??
+      (el && cur.anchor ? rangeFor(el, cur.anchor) : null);
+    if (!liveRange) return;
+    const startEl = liveRange.startContainer instanceof Element ? liveRange.startContainer : liveRange.startContainer.parentElement;
+    const msgEl = startEl?.closest<HTMLElement>("[data-answer], [data-user-bubble], [data-items]") ?? el;
+    const isUser = Boolean(msgEl?.matches("[data-user-bubble]"));
+    const boundary = isUser ? (msgEl?.querySelector<HTMLElement>("[data-bubble-text]") ?? msgEl) : msgEl;
+    const itemId = cur.anchor?.item || (msgEl?.dataset.items ?? "").split(/\s+/)[0] || undefined;
+    const speaker = isUser ? undefined : chat.speaker;
+    document.getSelection()?.removeAllRanges();
+    closeDraft();
+    void import("../../lib/selection-snapshot").then(({ captureSelectionSnapshot }) => {
+      if (!liveRange.startContainer.isConnected || !liveRange.endContainer.isConnected) return;
+      const snapshot = captureSelectionSnapshot(liveRange, { boundary });
+      if (!snapshot) return;
+      shareSelection({ role: isUser ? "user" : "assistant", itemId, speaker, snapshot });
+    });
+  }, [chat, scroller, closeDraft]);
+
   useEffect(() => {
     if (!draft) return;
     const press = (event: KeyboardEvent) => {
@@ -523,8 +549,14 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     [key, visitMessage],
   );
 
+  useEffect(() => {
+    if (can) return;
+    closeDraft();
+    setEditingPin(null);
+  }, [can, closeDraft]);
+
   const openPin = (id: string, e: React.MouseEvent<HTMLButtonElement>) => {
-    if (editingPinRef.current?.id === id) return;
+    if (!can || editingPinRef.current?.id === id) return;
     keepDraft();
     syncBounds();
     // Previous pin edits are already live-persisted. Escape restores this pin's note and images.
@@ -556,7 +588,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
 
   const jumpToPin = useCallback(
     (id: string) => {
-      if (!jumpToComment(id)) {
+      if (!visitMessage || !jumpToComment(id)) {
         const el = scroller.current;
         const btn = el
           ? [...el.querySelectorAll<HTMLElement>("[data-comment-pin-id]")].find((node) => node.dataset.commentPinId === id)
@@ -565,7 +597,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       }
       requestAnimationFrame(reposition);
     },
-    [scroller, reposition],
+    [scroller, reposition, visitMessage],
   );
 
   return (
@@ -609,8 +641,8 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
           number={selectionNumber}
           context={draft.text}
           selectionText={draft.text}
-          onQuoteSelection={hasFinePointer() ? () => applySelection(false) : undefined}
-          onSideQuestion={hasFinePointer() && chat?.sideQuestion ? () => applySelection(true) : undefined}
+          onSideQuestion={chat?.sideQuestion ? () => applySelection(true) : undefined}
+          onShareImage={chat?.shareSelection ? shareDraftSelection : undefined}
           onTranslateSelection={canCheckTranslation && translationAvailableFor === capabilityKey ? translateSelection : undefined}
           inputRef={barInputRef}
           autoFocus={draft.focused}

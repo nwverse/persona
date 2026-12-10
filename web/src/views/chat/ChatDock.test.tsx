@@ -20,6 +20,7 @@ import { parseAPIError } from "../../lib/api-errors";
 import { ErrorBanner } from "./Lines";
 import { setSideFold } from "../../lib/side-fold";
 import { loadPages } from "../../lib/lazy-page";
+import { SidePanelView } from "../SidePanel";
 
 await loadPages();
 
@@ -37,8 +38,9 @@ const session = {
 } as unknown as Session;
 const sibling = { ...session, session_id: "s2" } as Session;
 
-const header = (extra: Partial<Parameters<typeof Header>[0]> = {}) =>
-  renderToStaticMarkup(<Header session={session} title="补齐网络层的单元测试" machineName="MacBook" siblings={[session, sibling]} onInterrupt={() => {}} onToggleSidebar={() => {}} {...extra} />);
+const headerElement = (extra: Partial<Parameters<typeof Header>[0]> = {}) =>
+  <Header session={session} title="补齐网络层的单元测试" machineName="MacBook" siblings={[session, sibling]} onInterrupt={() => {}} onToggleSidebar={() => {}} {...extra} />;
+const header = (extra: Partial<Parameters<typeof Header>[0]> = {}) => renderToStaticMarkup(headerElement(extra));
 /** The header's markup with the brand marks' long inline pictures left out, so a failure prints what matters. */
 const bare = (html: string) => html.replace(/<img src="data:[^"]*"/g, "<img");
 
@@ -156,23 +158,33 @@ describe("Header", () => {
 
 describe("Header in a task's or an Agent's side panel (#3333, #5424)", () => {
   const todoSession = { ...session, todo: { id: "t1", title: "代理的待办" } } as unknown as Session;
+  /** The header as the side panel draws it: its Expand and Close buttons are the panel's own (SidePanel.tsx, #26198). */
+  const inPanel = (extra: Partial<Parameters<typeof Header>[0]>) => {
+    const html = renderToStaticMarkup(
+      <SidePanelView panel={{ kind: "task", todo: "t1" }} width={500} maxWidth={1100} onToggleExpanded={() => {}} onClose={() => {}}
+        onResize={() => {}} onCommitWidth={() => {}} onResetWidth={() => {}} renderPanel={() => headerElement(extra)} />,
+    );
+    return html.match(/<header[^]*<\/header>/)?.[0] ?? html;
+  };
 
   it("is the panel's only header: the task's title (its state in the tooltip), a close button at the end", () => {
-    const html = header({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "进行中 · MacBook" } });
+    const html = inPanel({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "进行中 · MacBook" } });
     expect(html).toMatch(/<h1 title="修登录崩溃 · 进行中 · MacBook"[^>]*>修登录崩溃<\/h1>/);
     expect(html).toMatch(/aria-label="关闭面板"[^]*<\/header>$/);
     expect(html).not.toContain("代理的待办");
   });
 
   it("puts what the panel gives beside the title (a task's ⌄ for its agents), with ⋯ in the right toolbar before close", () => {
-    const html = header({ panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", beside: <button aria-label="切换 Agent" /> } });
+    const html = inPanel({ panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", beside: <button aria-label="切换 Agent" /> } });
     expect(html).toMatch(/>修登录崩溃<\/h1><button aria-label="切换 Agent"><\/button>/);
     const beside = html.indexOf('aria-label="切换 Agent"');
     const more = html.indexOf('aria-label="更多操作"');
+    const expand = html.indexOf(`aria-label="${t("sidepanel.expand_fullscreen")}"`);
     const close = html.indexOf('aria-label="关闭面板"');
     expect(beside).toBeGreaterThan(-1);
     expect(more).toBeGreaterThan(beside);
-    expect(close).toBeGreaterThan(more);
+    expect(expand).toBeGreaterThan(more);
+    expect(close).toBeGreaterThan(expand);
   });
 
   it("is as before outside a panel", () => {
@@ -444,7 +456,14 @@ describe("Composer", () => {
 
 describe("tap areas", () => {
   afterEach(() => vi.unstubAllGlobals());
-  const hit = (html: string, label: string) => new RegExp(`<button[^>]*aria-label="${label}"[^>]*class="touch-hit `).test(html) || new RegExp(`<button[^>]*class="touch-hit [^"]*"[^>]*aria-label="${label}"`).test(html);
+  // A button's tap area on a touch screen: `touch-hit` (or `touch-hit-corner`) draws an invisible square of at least
+  // 44 px around it (styles.css), wherever the utility sits among its classes, and a button that clips its own overflow
+  // would cut that square back to its box. Read from the button's classes, not their order (#28140 put `button-press`
+  // first and nothing moved).
+  const classesOf = (tag: string) => tag.match(/class="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+  const reaches = (classes: string[], utility = "touch-hit") => classes.includes(utility) && !classes.some((c) => /^overflow-(hidden|clip)$/.test(c));
+  const buttons = (html: string, attr: string) => html.match(new RegExp(`<button[^>]*${attr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^>]*>`, "g")) ?? [];
+  const hit = (html: string, label: string, utility?: string) => buttons(html, `aria-label="${label}"`).some((tag) => reaches(classesOf(tag), utility));
 
   it("covers the composer's row: + and send", () => {
     vi.stubGlobal("localStorage", { getItem: () => null });
@@ -455,7 +474,7 @@ describe("tap areas", () => {
   it("covers a card's hand back, a question's options and its arrows", () => {
     const html = cards({ narrow: false, interactions: [three[1]] });
     expect(hit(html, "交给电脑处理")).toBe(true);
-    expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*class="touch-hit /);
+    expect(buttons(html, 'aria-pressed="false"').some((tag) => reaches(classesOf(tag)))).toBe(true);
     // a lone single-choice question answers on a tap: no arrow, its hint in its place (#22683)
     expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(false);
     expect(html).toContain("data-single-choice-hint");
@@ -467,7 +486,7 @@ describe("tap areas", () => {
   it("covers an attachment's remove button", () => {
     const html = renderToStaticMarkup(<AttachmentTray attachments={[{ id: "a", name: "a.png", url: "blob:a" }]} onRemove={() => {}} />);
     // grown out of the tile's corner, not centred on it: the picture's middle stays the picture's (ui/AttachmentTray.test.tsx)
-    expect(html).toMatch(/<button[^>]*aria-label="移除 a.png"[^>]*class="touch-hit-corner /);
+    expect(hit(html, "移除 a.png", "touch-hit-corner")).toBe(true);
     // its tile does not clip the area
     expect(html).not.toMatch(/group\/att relative overflow-hidden/);
   });

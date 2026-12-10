@@ -60,6 +60,14 @@ func (a larkMeetingHost) DialMeetingAudio(ctx context.Context, kind string) (bot
 	return &wsMeetingAudioConn{conn: conn, done: done}, nil
 }
 
+func (a larkMeetingHost) DialVoice(ctx context.Context) (botport.MeetingVoiceConn, error) {
+	conn, done, err := a.h.VoiceDial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &wsMeetingAudioConn{conn: conn, done: done}, nil
+}
+
 type wsMeetingAudioConn struct {
 	conn *websocket.Conn
 	done func()
@@ -73,6 +81,10 @@ func (w *wsMeetingAudioConn) Read(ctx context.Context) (bool, []byte, error) {
 
 func (w *wsMeetingAudioConn) WriteText(ctx context.Context, data []byte) error {
 	return w.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (w *wsMeetingAudioConn) WriteBinary(ctx context.Context, data []byte) error {
+	return w.conn.Write(ctx, websocket.MessageBinary, data)
 }
 
 func (w *wsMeetingAudioConn) Close() error {

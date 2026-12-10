@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const maxReorganizeIDs = 100
@@ -44,10 +43,6 @@ func (s *Service) todoReorganizeRoute() {
 	s.handle("POST /api/v1/todos/reorganize", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-			return
-		}
-		if !s.settings(r.Context()).todosV2On() {
-			apierr.WriteCode(w, http.StatusConflict, "todos_v2_disabled", i18n.Err("assistant-todos.reorganize_requires_v2"))
 			return
 		}
 		if err := s.ensureTodosLoaded(r.Context()); err != nil {
@@ -102,6 +97,9 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 	var targetDirection *string
 	if in.DirectionID != nil {
 		d := strings.TrimSpace(*in.DirectionID)
+		if err := s.checkTodoDirectionLabel(ctx, d); err != nil {
+			return todoReorganizeResponse{}, reorganizeBadRequestError{err}
+		}
 		targetDirection = &d
 	}
 

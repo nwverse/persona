@@ -110,8 +110,8 @@ struct ModelLaunchersView: View {
                         } label: {
                             HStack(spacing: Theme.Space.xs) {
                                 header(String(localized: "Hidden"), hidden.count)
-                                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong)
-                                    .rotationEffect(.degrees(open ? 90 : 0))
+                                DisclosureChevron(open: open).font(Theme.Font.labelStrong)
+                                    .foregroundStyle(Theme.accent)
                                 Spacer(minLength: 0)
                             }
                             .foregroundStyle(Color.secondary)
@@ -149,7 +149,8 @@ struct ModelLaunchersView: View {
                 Menu {
                     Button { adding = .pick } label: { Label("Add Provider", systemImage: Theme.Icon.add) }
                     Button { adding = .importZshrc } label: { Label("Import from ~/.zshrc", systemImage: Theme.Icon.terminal) }
-                } label: { ThemedIcon(Theme.Icon.add) } primaryAction: { adding = .pick }
+                } label: { ToolbarIcon(Theme.Icon.add) } primaryAction: { adding = .pick }
+                .tint(.primary)
                 .accessibilityLabel("Add Provider")
                 .accessibilityIdentifier("launchers.add")
             }
@@ -520,7 +521,7 @@ struct ModelLauncherDetailView: View {
                 }
                 if let defs = l.definitions, !defs.isEmpty {
                     Section {
-                        DisclosureGroup(isExpanded: $showDefinition) {
+                        DisclosureSection(isExpanded: $showDefinition) {
                             ForEach(defs.sorted(by: { $0.key < $1.key }), id: \.key) { id, def in
                                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                     if defs.count > 1 { Text(model.machine(model.hubRef(id))?.name ?? id).font(Theme.Font.labelStrong).foregroundStyle(.secondary) }

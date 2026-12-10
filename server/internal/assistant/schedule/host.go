@@ -315,6 +315,33 @@ type Component struct {
 	failureNoticeNow func() time.Time
 	// turnPoll is how often a run's watcher reads its turn (0: TurnPollInterval; tests shorten it).
 	turnPoll time.Duration
+
+	// Busy-defer edge machinery (schedule_busy_defer.go): busyWaiters holds the early-wake channels of durable
+	// busy-deferred dispatches keyed by machine NUL conversation; busyHeld tracks the RunDue pre-dispatch holds for
+	// the same keys; busyHoldSince records when each one-off hold started for its budget. All are in-memory only;
+	// the durable authority is assistant.delayed_waits.
+	busyMu        sync.Mutex
+	busyWaiters   map[[2]string]map[*busyWake]struct{}
+	busyHeld      map[[2]string]map[string]struct{}
+	busyHoldSince map[string]time.Time
+	// busyRetryDelay and busyBudget override the pure scheduledrun policies in tests; nil uses the production ladder.
+	busyRetryDelay func(attempt int) time.Duration
+	busyBudget     func(repeat string, everyMinutes int) time.Duration
+	// transientRetry holds optional policy overrides for bounded exponential-backoff retries on transient 401/429/5xx.
+	transientRetry *transientRetryConfig
+
+	// fleetAutonomyAllowed and fleetAutonomyAudit are wired by schedule_wire.go without widening Host.
+	fleetAutonomyAllowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool
+	fleetAutonomyAudit   func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error
+}
+
+// SetFleetAutonomy wires the fail-closed confirmed-fleet caller check and write-ahead audit recorder.
+func (c *Component) SetFleetAutonomy(
+	allowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool,
+	audit func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error,
+) {
+	c.fleetAutonomyAllowed = allowed
+	c.fleetAutonomyAudit = audit
 }
 
 // New is the schedule component on h, its books empty as the Service's were.

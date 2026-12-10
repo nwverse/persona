@@ -8,14 +8,14 @@
   },
   "files": {
     "src/cold-history.ts": {
-      "srcSha256": "19ee59e9a15eef1a49ed9433314d96a5a9c95ec53827fd950df53ab7b821f3fa",
+      "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
       "out": "lib/cold-history.js",
-      "outSha256": "80568ca479d4d0c43c99118cdd2b999a9d734eda0120fd1b8ba0849301c3a394"
+      "outSha256": "1094c6bd1269faf7f4f8734a32af77a798ea44fe45bb160065708ef86e4641f7"
     },
     "src/errors.ts": {
-      "srcSha256": "422792e58c998b5c6b7c513734400d82b7147bd431ff889837952c59b99a31e7",
+      "srcSha256": "e564400e616cce6800aeb4dc91f6bdd0f947d7507b95a13091f33805193db0d4",
       "out": "lib/errors.js",
-      "outSha256": "c8b4ad430b17aa5c7a343be876863569a2d9570201c3f7b76d56815a0521047d"
+      "outSha256": "d47fd3293f05479c2ed41b5677ccd40631a5c8034e322c816e1d936966060748"
     },
     "src/file-links.ts": {
       "srcSha256": "cf7de4d7000fa95d034094102c3e796893266546fe2e270a70a0be80e63149b2",
@@ -58,14 +58,14 @@
       "outSha256": "c7597f91afcb47b6c4428ab4cb4948e5fb93bef6e930fcf13260f7c7c81c012c"
     },
     "src/start-gate.ts": {
-      "srcSha256": "3dcc2352b33b35d9069774a3028cf1f69f07b22c357594a2f9acc7a9a696c7d6",
+      "srcSha256": "f5650d2e901888080f236ac28c87cbc199f69cc8c7a6a63159331ccf132bd312",
       "out": "lib/start-gate.js",
-      "outSha256": "a1326cffd9334afe347bcb14e8904dfa2f7b2dcde350be747e731d2c5fabda4f"
+      "outSha256": "40def0de483bc4ad280fea2349e66c7616b010ca3492fe298f85b2870121d5e8"
     },
     "src/summary-db.ts": {
-      "srcSha256": "c0e7d268bc87c34c2715b77beb30868c6ec268bffa286e2c25744a081bc83d8f",
+      "srcSha256": "aaed58a54450248c8008f4f09767d0b92107a97063ae2cde73ac96170c42bbb6",
       "out": "lib/summary-db.js",
-      "outSha256": "f78d993ad24ffe63f7f1b5160892f809a7621b022666c5edb610b25c739b64ea"
+      "outSha256": "91f9a00ce3c8b316174c0c1bb24cd20dbd72876e0986b15f5fbbef6d9536d5d8"
     },
     "src/usage.ts": {
       "srcSha256": "8f08eb3df90d7af3417d88a1158e5cc607da50ab56a4e1f6035593d470ab5cb7",

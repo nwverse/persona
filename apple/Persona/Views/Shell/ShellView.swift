@@ -22,10 +22,6 @@ struct ShellView: View {
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
-    /// The room the strip keeps for the bar, in points (`barRoom`). Held rather than computed so it can be taken and
-    /// given back outside any animation; see `pages`.
-    @State private var room: CGFloat = 0
-
     /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
     /// iPhone Duo keeps the rail it was given, #4231).
     private var tabBar: Bool { railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs }
@@ -36,10 +32,8 @@ struct ShellView: View {
         #endif
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot,
-                              backdrop: Theme.Shell.drawer, pager: shell.pager, edgeOpens: tabBar,
-                              sidebar: { sidebar }, page: pages)
-            // on the window, whose foot is the screen's: the bar keeps its own clearance above the home indicator
-            .overlay(alignment: .bottom) { footBar }
+                              backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
+                              sidebar: { sidebar }, page: content)
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
@@ -89,12 +83,25 @@ struct ShellView: View {
             .background { ShellWindowHooks(notices: shell.notices, pager: shell.pager) }
     }
 
-    /// The two pages on one strip, Assistant on the left (`ShellPager`): at rest only the selected one is on screen.
+    /// The Tab Bar layout's system tabs (#26754), or the Separate layout's strip.
+    @ViewBuilder private var content: some View {
+        if tabBar {
+            ShellSystemTabs(shell: shell)
+                #if DEBUG
+                .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, height: 0) }
+                #endif
+        } else {
+            pages
+        }
+    }
+
+    /// The Separate layout's pages on one strip, Assistant on the left (`ShellPager`): at rest only the selected one is on screen.
     private var pages: some View {
         GeometryReader { g in
             ZStack {
                 if shell.assistantBuilt {
                     AssistantView()
+                        .environment(\.inHorizontalShellPager, true)
                         .modifier(ShellPageSlide(shell: shell, index: 0))
                 }
                 if shell.agentsBuilt {
@@ -108,76 +115,16 @@ struct ShellView: View {
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
-            // The page stands that much shorter to give the bar its room, so the composer and the lists end above it.
-            // The room is the page's own height, and it changes without animation (`room`): nothing else reaches the
-            // composer, which each page hangs in a bottom safe-area inset of its own, inside its stack
-            // (`AssistantView`). An inset here instead left the composer under the bar (measured 12-07: the bar at
-            // 788…840 over a composer at 813…834), and padding around the frame took the whole page down past the
-            // screen's foot. What a page may not do is change this height *while* something moves: animated from
-            // `height - tabBarHeight` to the full height as a chat was pushed, the page's content laid out for the
-            // height it was heading to while its frame was still short, so the composer hung below the screen's foot
-            // behind a bare band for the length of the push (beta 343, #24480).
-            .frame(width: g.size.width, height: max(0, g.size.height - room), alignment: .top)
-            // The Tab Bar layout's last place (#24480) lies over the strip, which keeps its own state and comes back
-            // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
-            // it drew over a later sibling, so the cards took its rows' taps.
+            .frame(width: g.size.width, height: g.size.height, alignment: .top)
+            // More from the drawer, over the strip, which keeps its own state and comes back as it was.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
-            // Nothing stands in for the pages' own bars in the Tab Bar layout: each one slides with its page
-            // (`ShellBarAtRest`). Drawn there, this is the old Assistant | Agents switch over a page that already has
-            // the bar along its foot — two navigations at once, which is what a real phone showed (beta 343).
-            .overlay(alignment: .top) {
-                if !shell.moreShown, !shell.tabBar { ShellMovingBar(pager: shell.pager) }
-            }
-            // The room is taken and given back at once, never over a spring: see the frame above.
-            .onChange(of: barRoom, initial: true) { _, wants in
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { room = wants ? Theme.Shell.tabBarHeight : 0 }
-            }
+            .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
             #if DEBUG
-            .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
+            .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, height: g.size.height) }
             #endif
             .onAppear { shell.pager.width = g.size.width }
             .onChange(of: g.size.width) { _, w in shell.pager.width = w }
         }
-    }
-
-    /// The places along the foot in the Tab Bar layout (#24480): on each place's own root only — More keeps the bar
-    /// through its own stack, whose pages are lists with a Back — and away while the keyboard is up, so the composer
-    /// keeps its room. A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar.
-    /// This is the room the page gives up for it (`room`, out of the page's own height), which the drawer must not
-    /// change: taking the room back as the drawer slides would lay the page out again under it, and the composer
-    /// would move while the owner looked at the chats.
-    private var barRoom: Bool { shell.tabBar && (shell.moreShown || shell.atRoot) && !KeyboardState.shared.isUp }
-
-    /// Whether the bar is drawn. Not while the drawer is out: the drawer is the navigation then, and the bar stood
-    /// over its New Chat and its Settings (12-07). The page keeps the bar's room throughout (`barRoom`).
-    private var barShows: Bool { barRoom && !shell.drawer.isOut }
-
-    @ViewBuilder private var footBar: some View {
-        if barShows {
-            ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: moreWaits) { item in
-                switch item {
-                case .agents: shell.leaveMore(); shell.select(1)
-                case .assistant: shell.leaveMore(); shell.select(0)
-                case .messages: shell.leaveMore(); shell.select(2)
-                case .more: shell.showMore()
-                }
-            }
-            .transition(.opacity)
-        }
-    }
-
-    /// The dot on More: a page under it waits on the owner. Every card that draws a needs-you count is counted here,
-    /// or the dot told the owner about the Inbox and said nothing about the to-dos waiting one tap away (#24865's
-    /// review); `MorePage.card` is where a card's count is marked needs-you.
-    private var moreWaits: Bool { InboxStore.shared.unreadCount > 0 || (model.todoNavigationCount ?? 0) > 0 }
-
-    private var tabBarItems: [ShellTabBar.Item] { ShellTabBar.Item.places(messages: MessagesPreference.shared.shows) }
-
-    private var tabBarChosen: ShellTabBar.Item {
-        if shell.moreShown { return .more }
-        return shell.page == 1 ? .agents : shell.page == 2 ? .messages : .assistant
     }
 
     private var sidebar: some View {
@@ -188,6 +135,10 @@ struct ShellView: View {
                              model.assistantCurrent = key
                              model.assistantReveal += 1
                              closeIfLeftOpen()
+                         },
+                         openDirectionAgent: { key in
+                             shell.select(0, animated: false)
+                             shell.sidebarDirectionAgent = key
                          },
                          newConversation: { go(.newConversation) },
                          openProfile: { go(.profile) },
@@ -253,12 +204,15 @@ struct ShellView: View {
 private struct ShellPagerProbe: View {
     @Environment(AppModel.self) private var model
     let shell: ShellState
+    /// The height the pages are laid out in, so a test can watch it hold through a push (#25538).
+    let height: CGFloat
 
     var body: some View {
         Color.clear
             .frame(width: Theme.Size.line, height: Theme.Size.line)
             .allowsHitTesting(false)
-            .screenProbe("shell", ScreenProbe.enabled ? ShellShown(shell, tab: model.selectedTab) : ShellShown())
+            .screenProbe("shell", ScreenProbe.enabled
+                         ? ShellShown(shell, tab: model.selectedTab, height: height) : ShellShown())
     }
 }
 
@@ -266,6 +220,12 @@ private struct ShellPagerProbe: View {
 nonisolated struct ShellShown: Encodable, Equatable {
     var strip = "", selected = "", tab = ""
     var position = 0.0
+    /// The height the pages are laid out in (`ShellView.pages`).
+    var pageHeight = 0.0
+    /// More is the place in front (the Tab Bar layout's last slot, #25697).
+    var more = false
+    /// The pin in front, by key (#24480's third batch); empty while a page or More is. `pins` lists those on the bar.
+    var pin = "", pins: [String] = []
     var moving = false, lingering = false, drawerOpen = false, chatRoot = true, workRoot = true
     /// The hub's link: `none` or `link` (it floats with the toasts, `ToastWindow`), how many times it came and went.
     var status = "none"
@@ -274,13 +234,19 @@ nonisolated struct ShellShown: Encodable, Equatable {
 
     init() {}
 
-    @MainActor init(_ shell: ShellState, tab t: AppTab) {
+    @MainActor init(_ shell: ShellState, tab t: AppTab, height: CGFloat = 0) {
         let pager = shell.pager, n = shell.notices
+        pageHeight = (height * 100).rounded() / 100
         // The strip is measured in slots, which the Tab Bar layout orders as its bar reads (`ShellState.slot(for:)`);
         // its page is named here, so what a test reads is the same in either layout. `position` stays the slot, which
         // is what decides the direction of a slide.
-        strip = pager.moving ? "moving" : Self.name(shell.page(atSlot: pager.page))
+        strip = pager.moving ? "moving"
+            : (pager.page == shell.moreSlot ? "more"
+                : shell.pin(atSlot: pager.page).map { "pin:" + $0 } ?? Self.name(shell.page(atSlot: pager.page)))
         selected = Self.name(shell.page)
+        more = shell.moreShown
+        pin = shell.pinShown ?? ""
+        pins = shell.pins
         tab = t == .chats ? "agents" : t == .assistant ? "assistant" : t.rawValue
         position = (pager.position * 100).rounded() / 100
         moving = pager.moving

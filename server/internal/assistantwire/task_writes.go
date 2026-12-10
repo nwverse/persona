@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
 	// CapabilityTaskWriteRoutes distinguishes Managers that serve the command routes from read-only peers.
 	CapabilityTaskWriteRoutes = "tasks_write_routes_v1"
+	// CapabilityTaskDecisionLater identifies Managers that serve deferral and receipt-based restore through Core Tasks.
+	CapabilityTaskDecisionLater = "tasks_decision_later_v1"
 
 	RouteTaskCreate              = "POST /api/v1/tasks"
 	RouteTaskEdit                = "PATCH /api/v1/tasks/{id}"
@@ -19,6 +23,8 @@ const (
 	RouteTaskStartAnswer         = "POST /api/v1/tasks/{id}/start/answer"
 	RouteTaskDecisionDismiss     = "POST /api/v1/tasks/{id}/decision-dismiss"
 	RouteTaskDecisionUndoDismiss = "POST /api/v1/tasks/{id}/decision-undo-dismiss"
+	RouteTaskDecisionLater       = "PUT /api/v1/tasks/{id}/decision-later"
+	RouteTaskUndoDecisionLater   = "DELETE /api/v1/tasks/{id}/decision-later"
 	RouteTaskAnswerAsk           = "POST /api/v1/tasks/{id}/asks/{ask}/answer"
 	RouteTaskListDecisions       = "GET /api/v1/tasks/{id}/decisions"
 	RouteTaskRecordDecision      = "POST /api/v1/tasks/{id}/decisions"
@@ -48,6 +54,7 @@ const (
 var TaskWriteRoutes = []string{
 	RouteTaskCreate, RouteTaskEdit, RouteTaskDelete, RouteTaskAccept, RouteTaskDoneCheck,
 	RouteTaskRetry, RouteTaskStartAnswer, RouteTaskDecisionDismiss, RouteTaskDecisionUndoDismiss, RouteTaskAnswerAsk,
+	RouteTaskDecisionLater, RouteTaskUndoDecisionLater,
 	RouteTaskListDecisions, RouteTaskRecordDecision, RouteTaskEditDecision, RouteTaskSeen, RouteTaskUnsee, RouteTaskQuiet,
 	RouteTaskBindAgent, RouteTaskUnbindAgent, RouteTaskListHandoffs, RouteTaskHandoff,
 	RouteTaskListGates, RouteTaskAddGate, RouteTaskSatisfyGate, RouteTaskRemoveGate,
@@ -83,6 +90,8 @@ type TaskWritten struct {
 
 type TaskWriteReply struct {
 	Task TaskWritten `json:"task"`
+	// What the task's Agent still runs when the owner closed it from an app (#25811); absent for nothing.
+	StillRunning *TodoStillRunning `json:"still_running,omitempty"`
 }
 
 type TaskWriteOK struct {
@@ -121,6 +130,16 @@ type TaskGateRecord struct {
 	CreatedAt  time.Time         `json:"created_at"`
 	UpdatedAt  time.Time         `json:"updated_at"`
 	ResolvedAt time.Time         `json:"resolved_at,omitzero"`
+	// For a todo_done gate whose task the reader can see: that task's title and whether it is open, done or cancelled,
+	// so a client says Blocked by <title> and links it, never the raw id (#26743).
+	TargetTitle  string                  `json:"target_title,omitempty"`
+	TargetStatus TodoBlockerTargetStatus `json:"target_status,omitempty"`
+}
+
+// TaskDependent is an open task waiting for another one to be done: the task detail's blocks (#26743).
+type TaskDependent struct {
+	ID    TaskID    `json:"id"`
+	Title TaskTitle `json:"title"`
 }
 
 type TaskGateReply struct {
@@ -149,6 +168,7 @@ type TaskLinkRecord struct {
 	Label           string                `json:"label,omitempty"`
 	URL             string                `json:"url,omitempty"`
 	Meta            TaskLinkMetadata      `json:"meta,omitempty"`
+	InboxItemIDs    []ExternalInboxItemID `json:"inbox_item_ids,omitempty"` // Origins of a grouped code link.
 	CreatedAt       time.Time             `json:"created_at"`
 	UpdatedAt       time.Time             `json:"updated_at"`
 }
@@ -175,4 +195,13 @@ type TaskLinksReply struct {
 type TaskExternalRunReply struct {
 	Task    TaskWritten `json:"task"`
 	Changed bool        `json:"changed"`
+}
+
+// NewTodoStillRunning is what a reply says the task's Agent still runs as the owner closes it (#25811): kinds are the
+// TodoStillRunningKind values comma-joined, in TodoStillRunningKinds' order; nil when there are none.
+func NewTodoStillRunning(machine, session, agent, kinds string, wakeAt time.Time) *TodoStillRunning {
+	if kinds == "" {
+		return nil
+	}
+	return &TodoStillRunning{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), Agent: agent, Kinds: strings.Split(kinds, ","), WakeAt: wakeAt.UTC()}
 }

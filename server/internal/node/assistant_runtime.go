@@ -88,8 +88,11 @@ func (b *runtimeRegistry) discoveredAgyAssistant() *runtimeConn {
 }
 
 // runtimeAssistant: id is an assistant conversation a runtime runs.
-func (n *Node) runtimeAssistant(id string) bool {
-	return runtimeSessionID(id) && n.isAssistantSession(id)
+func (n *Node) runtimeAssistant(id string) bool { return n.runtimeAssistantIn(id, nil) }
+
+// runtimeAssistantIn is runtimeAssistant with the list pass's path resolutions and guest-directory memo (nil for fresh checks).
+func (n *Node) runtimeAssistantIn(id string, pass *codexListPass) bool {
+	return runtimeSessionID(id) && n.isAssistantSessionIn(id, pass)
 }
 
 func (n *Node) strictRuntimeSession(id string, strict bool) bool {
@@ -289,6 +292,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if err := n.validateGuestRuntimePolicy(isRoom, guestKind, guestTools, rawCwd); err != nil {
 			return "", err
 		}
+		guestKind = guestRuntimeKind(guestKind)
 		mode = proto.ModeDefault
 		public = true
 		policy = ""
@@ -774,7 +778,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	compactCommand := command && runtimeCommandWord(text) == "/compact"
 	var beforeSend *proto.Session
-	if h.agent() == "agy" && (!command || compactCommand) {
+	if h.agent() == agyAgent && !command {
 		if row, ok := h.row(id); ok {
 			beforeSend = &row
 		}
@@ -796,8 +800,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.ttft.arm(id, sentAt, "")
 	}
 	requestedSendMode, _ := params["mode"].(string)
+	if ack := n.runtimeModeAckOf(id); requestedSendMode == "" || ack.host != h || ack.mode != requestedSendMode {
+		n.setRuntimeModeAck(id, h, "") // a turn that may change the mode confirms nothing until the runtime answers (#25843)
+	}
 	sendAutoDegraded := false
-	n.runtimeItemsFlights.invalidate(id)
+	n.invalidateRuntimeReadFlights(id)
+	defer n.invalidateRuntimeReadFlights(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := h.peer.Call(cctx, "session.send", params, &said)
 	if err != nil && origin != originInbox && !isGuest && h.agent() == agyAgent && params["mode"] == "auto" && isAgyAutoModeUnavailableErr(err) {
@@ -841,6 +849,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	finishAgy(err, false)
+	if sent, _ := params["mode"].(string); err == nil && !isGuest && sent != "" {
+		n.setRuntimeModeAck(id, h, runtimeSettledMode(said, sent)) // the mode the runtime took this turn in (#25843)
+	}
 	if resumePendingOrigin != nil && (startedNew || !originChanged) {
 		n.runtimes.releaseOriginStartRecForCall(resumePendingOrigin, err == nil && runtimeAnswerFlag(said, "queued"), err)
 		resumePendingOrigin = nil
@@ -849,7 +860,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.runtimes.releaseGuestStartRecForCall(resumePendingGuest, err == nil && runtimeAnswerFlag(said, "queued"), err)
 		resumePendingGuest = nil
 	}
-	n.runtimeItemsFlights.invalidate(id)
 	if err == nil && origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 		if attestedID, attested := n.runtimes.abortOriginStartIfUnattested(resumePendingOrigin); !attested || attestedID != id {
 			n.closeUnattestedRuntimeSession(ctx, h, id)
@@ -894,13 +904,14 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)
 	}
-	if runtimeAnswerFlag(said, "queued") {
+	queued := runtimeAnswerFlag(said, "queued")
+	if queued {
 		if !command {
 			n.ttft.disarm(id, sentAt)
 		}
 		markSendQueued(ctx)
 	}
-	if st.AwaitingFirstMessage || beforeSend != nil {
+	if !compactCommand && !queued && (st.AwaitingFirstMessage || beforeSend != nil) {
 		n.noteRuntimeWorking(h, id, beforeSend)
 	}
 	if supportsPolicy && st.SupervisionInstructions != policy {
@@ -1009,6 +1020,8 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out json.RawMessage
+	n.invalidateRuntimeReadFlights(id)
+	defer n.invalidateRuntimeReadFlights(id)
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.interrupt", id)
 	err := h.peer.Call(cctx, "session.interrupt", map[string]any{"session_id": id}, &out)
 	finishAgy(err, runtimeAnswerFlag(out, "settled"))
@@ -1381,6 +1394,10 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func fileExists(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && !st.IsDir()
+	return transcriptFileExistsIn(p, nil)
+}
+
+func transcriptFileExistsIn(p string, pass *codexListPass) bool {
+	isDir, err := pass.pathPresence(p)
+	return err == nil && !isDir
 }

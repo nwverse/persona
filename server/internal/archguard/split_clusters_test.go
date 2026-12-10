@@ -72,6 +72,58 @@ var movedClusters = []struct {
 	// boundary (the acceptance book's answered cards, the open to-dos, the queued conversations, the window's work
 	// events and the rounds the manager saw) and matches neither of these names.
 	{"assistant", "assistant/availability", []string{"availability.go", "availability_supervision.go"}, nil},
+	// The outbound text checks: the @mention parsing and validation of a message_send, the display sanitizing and the
+	// size limits, a library with no Host. outbound_privacy.go stays in the root with the privacy screen's setting
+	// and model check; only its text rule moved.
+	{"assistant", "assistant/outboundtext", []string{"outbound_mentions"}, nil},
+	// The translation component (#7891): short texts, a mail by reference and a reply block by block.
+	// inboxtranslate_wire.go is the root's side of that boundary (the inbox's background pass and the translations its
+	// items keep) and matches no prefix here.
+	{"assistant", "assistant/inboxtranslate", []string{"inbox_translate"}, nil},
+	// Durable conversation history (#7891): the reads answered from the database, the stores, the sweep, the archived
+	// generation's repair and the routes. durablehistory_wire.go is the root's side (the Host, the forwarders the rest
+	// of the package reads it by, the page meta and the loop that also runs the logical sweeps) and matches no prefix.
+	{"assistant", "assistant/durablehistory", []string{"conversation_history"}, nil},
+	// Urgent calls (#7891): the settings and their routes, the urgent_call tool and its gates, the ring, the phones'
+	// reports and the loop that rings again and reminds. urgent_call_rules.go (the owner's "what counts as urgent"
+	// list in persona_settings, built from the settings tool's types) and urgentcall_wire.go stay in the root and
+	// match none of these names.
+	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
+	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
+	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
+	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
+	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
+	// the component exports, declared again in the root, fails here.
+	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
+		"agent_naming_tool", "desktop_start_naming"}, nil},
+	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
+	// tone adaptation. ownerstyle_wire.go is the root's side (the Host over the inbox's visibility rules and config)
+	// and matches neither prefix; the root's integration tests of both keep their files' names.
+	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
+	// The conversation topics (#7891): the board, its organization after settled turns, its routes and events, the
+	// context section, the recovery entry and the list's summaries. The root keeps the topics' reads of the to-do and
+	// direction state (conversation_topics_todo_*.go) and topics_wire.go, which match none of these prefixes.
+	{"assistant", "assistant/topics", []string{"conversation_topics.go", "conversation_topics_context",
+		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
+		"conversation_topics_worker"}, nil},
+	// Logical history (#7891): a logical conversation's history read across its segments, and the branches a rewind
+	// or an edit leaves. logicalhistory_wire.go is the root's side (the Host and the forwarders the files of #19908's
+	// lane and the conversation topics still read it by) and matches neither of these prefixes.
+	{"assistant", "assistant/logicalhistory", []string{"logical_history", "conversation_branches"}, nil},
+	// The managed rulebooks (#7891): the rulebooks' and factbooks' settings, the extensions' managed calls, the
+	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (a leader's rulebooks in its
+	// context) and rulebooks_wire.go stay in the root and match none of these prefixes.
+	{"assistant", "assistant/rulebooks", []string{"rulebook_", "rulebooks.go", "rulebooks_rpc"}, nil},
+	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
+	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
+	// root's side of that boundary, and the automatic batches that stay in the root (limit_fallback.go,
+	// machine_fallback.go, auto_fresh_segment.go, models_lark_agent_existing.go) match no prefix; the root's
+	// conversations_switch_*_test.go integration tests are tests, which this check does not read.
+	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
+	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
+	// route. The root keeps search_reindex.go (emptying the index from the command line) and
+	// searchindex_wire.go, which match none of these prefixes; the root's integration tests keep their files' names.
+	{"assistant", "assistant/searchindex", []string{"search_deleted", "search_index", "search_routes"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

@@ -23,7 +23,7 @@ func init() {
 // AutonomousAuditID uniquely identifies one persisted autonomous cardless audit entry.
 type AutonomousAuditID string
 
-// AutonomousActionKind classifies an internal action executed without a confirmation card under autonomous mode.
+// AutonomousActionKind classifies an action executed without a confirmation card under autonomous mode.
 type AutonomousActionKind string
 
 const (
@@ -40,6 +40,13 @@ const (
 	AutonomousActionSubscriptionSave     AutonomousActionKind = "subscription_save"
 	AutonomousActionPersonaSettings      AutonomousActionKind = "persona_settings"
 	AutonomousActionPersonaSettingsBatch AutonomousActionKind = "persona_settings_batch"
+	AutonomousActionOutboundMessage      AutonomousActionKind = "outbound_message"
+	AutonomousActionOutboundMail         AutonomousActionKind = "outbound_mail"
+	AutonomousActionExtensionWrite       AutonomousActionKind = "extension_write"
+	AutonomousActionDeviceWrite          AutonomousActionKind = "device_write"
+	// AutonomousActionTodoManage is a non-sensitive to-do management write (todo_delete, todo_reopen, or a
+	// todo_complete with no live Agent or external run) executed without its phone card.
+	AutonomousActionTodoManage AutonomousActionKind = "todo_manage"
 )
 
 // Valid reports whether k is one of the known AutonomousActionKind values.
@@ -57,7 +64,12 @@ func (k AutonomousActionKind) Valid() bool {
 		AutonomousActionExternalSources,
 		AutonomousActionSubscriptionSave,
 		AutonomousActionPersonaSettings,
-		AutonomousActionPersonaSettingsBatch:
+		AutonomousActionPersonaSettingsBatch,
+		AutonomousActionOutboundMessage,
+		AutonomousActionOutboundMail,
+		AutonomousActionExtensionWrite,
+		AutonomousActionDeviceWrite,
+		AutonomousActionTodoManage:
 		return true
 	default:
 		return false
@@ -72,6 +84,12 @@ const (
 	AutonomousCallerDirectionLeader      AutonomousCallerRole = "direction_leader"
 	AutonomousCallerBackgroundSupervisor AutonomousCallerRole = "background_supervisor"
 	AutonomousCallerSupervisedTask       AutonomousCallerRole = "supervised_task"
+	// AutonomousCallerOwnerConversation is an ordinary conversation the owner opened in an app, as the hub noted when
+	// it started it (no extension token, no external origin, no privacy-space boundary).
+	AutonomousCallerOwnerConversation AutonomousCallerRole = "owner_conversation"
+	// AutonomousCallerTrustedSchedule is the dedicated run conversation of a saved owner schedule task (not a page
+	// routine, an external watch, a to-do follow-up, or an internal task).
+	AutonomousCallerTrustedSchedule AutonomousCallerRole = "trusted_schedule"
 )
 
 // Valid reports whether r is one of the known AutonomousCallerRole values.
@@ -80,7 +98,9 @@ func (r AutonomousCallerRole) Valid() bool {
 	case AutonomousCallerMain,
 		AutonomousCallerDirectionLeader,
 		AutonomousCallerBackgroundSupervisor,
-		AutonomousCallerSupervisedTask:
+		AutonomousCallerSupervisedTask,
+		AutonomousCallerOwnerConversation,
+		AutonomousCallerTrustedSchedule:
 		return true
 	default:
 		return false

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,22 +28,10 @@ import (
 
 const conversationSegmentsKey = "assistant.segments"
 
-type logicalSwitchRequest struct {
-	OperationID   string `json:"operation_id"`
-	ExpectedEpoch int64  `json:"expected_epoch"`
-	MachineID     string `json:"machine_id"`
-	// Runtime, Channel, Model and Effort are the spec the target segment runs (docs/assistant/execution-spec.md
-	// "Execution identity"); Launcher is the alias that runs it, filled from the spec, or, from a caller that names
-	// only a launcher, the one the spec is read from (specSwitchRequest).
-	Runtime            string `json:"runtime,omitempty"`
-	Channel            string `json:"channel,omitempty"`
-	Launcher           string `json:"launcher"`
-	Model              string `json:"model,omitempty"`
-	Effort             string `json:"effort,omitempty"`
-	PermissionMode     string `json:"permission_mode,omitempty"`
-	ConfigDir          string `json:"config_dir,omitempty"`
-	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
-}
+// logicalSwitchRequest is what a logical switch of a conversation begins from (convswitch.LogicalSwitchRequest): the
+// root's name for it while the logical switch, the direction clear and their tests use it.
+type logicalSwitchRequest = convswitch.LogicalSwitchRequest
+
 type logicalInput struct {
 	Method    string               `json:"method"`
 	Params    map[string]any       `json:"params"`
@@ -91,6 +80,22 @@ func sessionEngineAgent(row proto.Session) string {
 		return "claude"
 	}
 	return row.Agent
+}
+
+// conversationExecutionNow is what a conversation runs on now: its logical conversation's active segment once it
+// switched, else what its row says (on machine when the row names none).
+func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
+	if c != nil && c.Epoch > 1 {
+		if active, ok := c.Active(); ok {
+			route := c.Route(active.ID)
+			return models.ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
+		}
+	}
+	model := row.Model
+	if row.RequestedModel != nil {
+		model = *row.RequestedModel
+	}
+	return models.ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
 }
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
 	if s.store() == nil {
@@ -175,9 +180,15 @@ func (s *Service) logicalSwitchRoutes() {
 			}
 		}
 		enabled := s.segmentsEnabled(ctx)
-		apierr.WriteJSON(w, map[string]any{"enabled": enabled, "epoch": epoch, "switch": operation,
+		view := map[string]any{"enabled": enabled, "epoch": epoch, "switch": operation,
 			"supervision_required": role, "blocked_input": s.logicalBlockedInput(ctx, st, c),
-			"direction_clear": enabled && s.directionClearEligible(ctx, id) && s.supportsDirectionClear(physicalMachine)})
+			"direction_clear": enabled && s.directionClearEligible(ctx, id) && s.supportsDirectionClear(physicalMachine)}
+		if enabled && c != nil {
+			if ordinal := s.lastAutoFreshSegment(ctx, c); ordinal > 0 {
+				view["last_auto_fresh_segment"] = ordinal
+			}
+		}
+		apierr.WriteJSON(w, view)
 	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/switch", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
@@ -192,6 +203,11 @@ func (s *Service) logicalSwitchRoutes() {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&p); err != nil {
 			apierr.Write(w, 400, err)
+			return
+		}
+		if p.AutoFreshSegment {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-conversation_segments.internal_auto_fresh_segment",
+				i18n.Args{"field": "auto_fresh_segment"}))
 			return
 		}
 		p.AllowOfflineSource = false
@@ -373,14 +389,14 @@ func (s *Service) adoptLogicalSwitchSource(ctx context.Context, st logicalSwitch
 			return nil, logicalRefusal(ctx, "unknown_engine")
 		}
 		var page historyPage
-		if err = s.physicalHistoryCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err != nil {
+		if err = s.logicalHistory().PhysicalCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err != nil {
 			return nil, err
 		}
 		historyGen = page.History
 	} else {
 		// Source machine is offline: read persisted ConversationHistory from Postgres.
 		var page historyPage
-		if err = s.physicalHistoryCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err == nil && page.History != "" {
+		if err = s.logicalHistory().PhysicalCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err == nil && page.History != "" {
 			historyGen = page.History
 		} else if hs, ok := s.store().(conversationHistoryStore); ok {
 			if h, herr := hs.ConversationHistory(ctx, machine, id); herr == nil && h != nil && h.History != "" {
@@ -850,6 +866,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 					return err
 				}
 				h.OpenTodos = s.handoffOpenTodos(ctx, c.SessionID)
+				if s.settings(ctx).workGuideOn() {
+					h.WorkflowProtocols = segmentrotate.FormatWorkflowProtocols([]string{segmentrotate.DefaultWorkGuideProtocolSummary(string(s.lang(ctx)))})
+				}
 				handoff, err = json.Marshal(boundLogicalHandoff(h))
 				if err != nil {
 					return err
@@ -858,8 +877,8 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			if err = st.PutConversationHandoff(ctx, c.MachineID, c.SessionID, op.OperationID, handoff); err != nil {
 				return err
 			}
-			if source, fallback := handoffSummaryMeta(handoff); source != "" || fallback != "" {
-				s.recordConversationSwitchSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
+			if source, fallback := convswitch.SummaryMeta(handoff); source != "" || fallback != "" {
+				s.convswitch().RecordSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
 			}
 		}
 		method := "assistant.segment.receipt"
@@ -1061,7 +1080,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 func (s *Service) logicalSwitchTail(ctx context.Context, c *db.LogicalConversation, source conversationlog.Segment, allowOffline bool) (int, error) {
 	var tail historyPage
 	var tailSeq int
-	err := s.physicalHistoryCall(ctx, source.MachineID, DeviceSessionItems, map[string]any{"session_id": source.SessionID, "limit": 1, "lazy_images": true}, &tail)
+	err := s.logicalHistory().PhysicalCall(ctx, source.MachineID, DeviceSessionItems, map[string]any{"session_id": source.SessionID, "limit": 1, "lazy_images": true}, &tail)
 	if err == nil && tail.ToSeq != nil && !tail.MoreAfter {
 		tailSeq = *tail.ToSeq
 	} else if s.isZeroTurnEmptyTail(ctx, c, source, tail, err, allowOffline) {
@@ -1406,7 +1425,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 	for _, t := range h.Recent {
 		turns = append(turns, prompts.HandoffTurn{Role: t.Role, Text: t.Text})
 	}
-	return segmentrotate.RenderBoundedHandoff(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.Partial, text)
+	return segmentrotate.RenderBoundedHandoffWithProtocols(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.WorkflowProtocols, h.Partial, text)
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
@@ -1474,7 +1493,7 @@ func (s *Service) handoffOpenTodos(ctx context.Context, sid string) string {
 
 func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation) (mainHandoff, error) {
 	var h mainHandoff
-	raw, err := s.logicalHistoryCall(ctx, st, c, DeviceAssistantHandoff, json.RawMessage(`{}`))
+	raw, err := s.logicalHistory().Call(ctx, st, c, DeviceAssistantHandoff, json.RawMessage(`{}`))
 	if err != nil {
 		// When the active source machine is offline and Postgres has no covered page yet,
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
@@ -1501,7 +1520,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 	h.FromLauncher, h.FromModel = logicalHandoffExecution(row, c, nil)
 	previousSummary := sanitizeLogicalHandoffText(h.Summary)
 	if len(previousSummary) > logicalHandoffSummaryMaxBytes {
-		previousSummary = clipUTF8Bytes(previousSummary, logicalHandoffSummaryMaxBytes)
+		previousSummary = segmentrotate.ClipSummaryUTF8Bytes(previousSummary, logicalHandoffSummaryMaxBytes)
 		h.Partial = true
 	}
 	h.Summary = ""
@@ -1525,7 +1544,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 	// bypassing any stale empty database summary cache.
 	if a, ok := c.Active(); ok {
 		var source mainHandoff
-		if err = s.physicalHistoryCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil {
+		if err = s.logicalHistory().PhysicalCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil {
 			if clean := sanitizeLogicalHandoffText(source.Summary); clean != "" {
 				h.Summary = clean
 				h.SummarySource = proto.HandoffSummaryRuntime
@@ -1537,7 +1556,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 		h.SummarySource = proto.HandoffSummaryNone
 		return boundLogicalHandoff(h), nil
 	}
-	page, err := s.logicalHistoryPage(ctx, st, c, historyParams{Limit: 500, LazyImages: true})
+	page, err := s.logicalHistory().Page(ctx, st, c, historyParams{Limit: 500, LazyImages: true})
 	if err != nil {
 		return h, err
 	}
@@ -1598,6 +1617,7 @@ func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	var outRecent []prompts.HandoffTurn
 	h.FromLauncher, h.FromModel, h.Summary, outRecent, h.Partial = segmentrotate.BoundHandoff(h.FromLauncher, h.FromModel, h.Summary, turns, h.Partial)
 	h.OpenTodos = segmentrotate.BoundOpenTodos(h.OpenTodos)
+	h.WorkflowProtocols = segmentrotate.BoundWorkflowProtocols(h.WorkflowProtocols)
 	if len(outRecent) == 0 {
 		h.Recent = nil
 	} else {
@@ -1724,19 +1744,11 @@ func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, la
 // or a channel runs that spec, one that names only a launcher the spec it stands for. A switch to a launcher no
 // declaration stands for (an external adapter, a computer's own) is p as it is.
 func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest) (logicalSwitchRequest, error) {
-	p.Launcher, p.Runtime, p.Channel = strings.TrimSpace(p.Launcher), strings.TrimSpace(p.Runtime), strings.TrimSpace(p.Channel)
-	if (proto.IsExternalLauncher(p.Launcher) && p.Runtime == "" && p.Channel == "") || p.Launcher == "" && p.Runtime == "" && p.Channel == "" {
-		return p, nil
-	}
-	on := ""
-	if p.Runtime != "" || p.Channel != "" {
-		on = p.MachineID
-	}
-	got, err := s.models().ExecDecl(ctx).ProjectSpec(p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, on)
+	launcher, spec, err := s.models().ProjectSwitchSpec(ctx, p.MachineID, p.Launcher, proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort})
 	if err != nil {
 		return p, &rpc.Error{Code: CodeBadRequest, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
-	p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = got.Launcher, got.Spec.Runtime, got.Spec.Channel, got.Spec.Model, got.Spec.Effort
+	p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = launcher, spec.Runtime, spec.Channel, spec.Model, spec.Effort
 	return p, nil
 }
 

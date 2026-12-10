@@ -23,9 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The settings are the assistant's: hub.json's (the hello) are their defaults, a saved machine the hub no longer has
-// is not used, and the hub gets what its features need in every snapshot (the profile, with the conversations its
-// nodes keep listing).
+// Assistant settings: hub defaults, a vanished saved machine is ignored, and every snapshot carries the profile.
 func TestSettingsAndTheProfile(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -56,8 +54,7 @@ func TestSettingsAndTheProfile(t *testing.T) {
 	}
 }
 
-// PUT /api/v1/assistant checks what it is given (a machine the hub has, a time zone, a launcher that runs Claude
-// Code, Codex or an assistant runtime), puts a launcher into Model configuration › Main chat too, and answers the view.
+// PUT validates machine/timezone/launcher, mirrors the main-chat model choice and answers the view.
 func TestPutSettings(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -70,14 +67,14 @@ func TestPutSettings(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
-	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`, `{"approval_plain_explain":"true"}`, `{"memory_entity_non_main":"yes"}`} {
+	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`, `{"approval_plain_explain":"true"}`, `{"memory_entity_non_main":"yes"}`, `{"memory_applicability":"yes"}`, `{"memory_handoff_standing":"yes"}`} {
 		if code, out := put(bad); code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %v", bad, code, out)
 		}
 	}
-	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"approval_mirror_main":false,"memory_entity_non_main":true,"notes":"关于我"}`)
+	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"approval_mirror_main":false,"memory_entity_non_main":true,"memory_applicability":true,"memory_handoff_standing":true,"notes":"关于我"}`)
 	if code != http.StatusOK || out["launcher"] != "codex-l" || out["timezone"] != "Asia/Shanghai" || out["main"] != "m1" ||
-		out["main_tasks_quiet"] != false || out["approval_mirror_main"] != false || out["memory_entity_non_main"] != true || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
+		out["main_tasks_quiet"] != false || out["approval_mirror_main"] != false || out["memory_entity_non_main"] != true || out["memory_applicability"] != true || out["memory_handoff_standing"] != true || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
 		t.Fatalf("PUT: %d %v", code, out)
 	}
 	if r := modelRecordOf(t, s, "assistant"); r.Binding.Provider != "launcher.codex-l" {
@@ -136,9 +133,7 @@ func TestPutApprovalMirrorTools(t *testing.T) {
 	}
 }
 
-// A zone picked by hand stays (#1855): before any pick every write lands, as before; once a zone is picked, a
-// device's own sync (a zone without timezone_picked, as every app sent before) leaves it and the answer still says
-// it, while a new pick or going back to the devices' zone (false) lands; the hub's own reading follows.
+// A hand-picked zone stays against older device syncs; a new pick or returning to the device zone lands (#1855).
 func TestPickedTimezoneStays(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -178,9 +173,7 @@ func TestPickedTimezoneStays(t *testing.T) {
 	}
 }
 
-// Read-only devices (an answer-only watch) may view the assistant but cannot change its settings or write/delete
-// memory: the three mutating routes answer 403 before touching anything. No role (a test's own request) and "full"
-// keep working, and GET stays open.
+// Read-only devices may GET but every settings/memory mutation answers 403; no-role and full requests still work.
 func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -203,8 +196,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
 		{http.MethodDelete, "/api/v1/assistant/memory/note-1", ``},
 	} {
-		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all
-		// requests, so they answer 200 rather than failing somewhere past the gate).
+		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all requests, so they answer 200 rather than failing somewhere past the gate).
 		for _, role := range []string{"answer", roleExtension} {
 			if code := do(tc.method, tc.path, role, tc.body); code != http.StatusForbidden {
 				t.Fatalf("%s %s as %s: %d, want 403", tc.method, tc.path, role, code)
@@ -226,9 +218,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	}
 }
 
-// A transient settings read failure keeps serving the settings read last instead of the defaults: one locked-database
-// round must not silently turn a 365-day recording retention into 14 days and let the next KB prune delete recordings.
-// Only settings never successfully read fall back to the default.
+// A transient read failure keeps the last good settings; only never-read settings use defaults.
 func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -294,10 +284,7 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 }
 
-// A message for one of its conversations: one the machine does not list (and not the main one) keeps what it runs
-// on; the main one runs on the main chat's, a gone launcher is refused without an implicit substitute, a dropped model
-// falls back to the launcher's default; the first message to a new main conversation started empty carries what the
-// old one left, once.
+// Conversation launcher/model resolution: unknown non-main keeps its runtime, main follows main, a gone launcher is refused, a dropped model falls back, and a fresh main carries the old runtime once.
 func TestSendParams(t *testing.T) {
 	fastLauncherRecovery(t)
 	ctx := context.Background()
@@ -372,12 +359,14 @@ func TestRename(t *testing.T) {
 	}
 }
 
-// The legacy persona_settings list includes assistant and hub settings. The assistant changes its own settings after
-// phone approval and forwards the hub's settings to the hub.
+// The filtered list includes assistant and Hub settings. Setting changes still use their owning handler.
 func TestSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
+	f.answerApp(AppSettings, assistantwire.SettingsListFiltered, func(json.RawMessage) (any, error) {
+		return assistantwire.SettingsCatalog{Settings: []Setting{{Key: "notifications.low_distraction"}}}, nil
+	})
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "chosen", Effort: "high"})
@@ -385,9 +374,11 @@ func TestSettingsTool(t *testing.T) {
 		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
 		return r.Content[0].Text
 	}
-	if out := tool(`{}`); !strings.Contains(out, "- assistant.launcher (Persona 的启动器)") || !strings.Contains(out, "- inbox.rules (收件箱分拣规则)") ||
-		strings.Index(out, "assistant.notes") > strings.Index(out, "inbox.rules") {
-		t.Fatalf("list:\n%s", out)
+	if out := tool(`{"action":"list","query":"assistant.launcher"}`); !strings.Contains(out, "- assistant.launcher [assistant]") {
+		t.Fatalf("list assistant setting:\n%s", out)
+	}
+	if out := tool(`{"action":"list","query":"notifications.low_distraction"}`); !strings.Contains(out, "- notifications.low_distraction [notifications]") {
+		t.Fatalf("list Hub setting:\n%s", out)
 	}
 	if out := tool(`{"action":"get","key":"inbox.rules"}`); !strings.HasPrefix(out, "the hub's: ") {
 		t.Fatalf("a hub setting: %s", out)
@@ -442,8 +433,7 @@ func TestSettingsTool(t *testing.T) {
 	}
 }
 
-// persona_settings' on/off settings (setBoolSetting): the same value changes nothing and asks nothing; another
-// asks on the phone with the setting's own card, and only an approval saves it; a value that is not a bool is refused.
+// persona_settings bool switches: same value is a no-op; a change asks on the phone and saves after approval; non-bool is refused.
 func TestBoolSettingsSet(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
@@ -471,7 +461,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}, {"memory_entity_non_main", false}} {
+	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {
@@ -496,8 +486,7 @@ func TestBoolSettingsSet(t *testing.T) {
 			t.Fatalf("%s approved: %s", key, out)
 		}
 	}
-	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default
-	// merged tier, setting false disables the gate to off instead of reporting unchanged.
+	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default merged tier, setting false disables the gate to off instead of reporting unchanged.
 	{
 		const key = "assistant.done_needs_delivery"
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
@@ -536,8 +525,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	}
 }
 
-// The approval card names the new relay preference in the owner's language, rather than falling back to the English
-// description shown to the assistant. Declining each card leaves the setting ready for the next language case.
+// The approval card names the new relay preference in the owner's language, rather than falling back to the English description shown to the assistant. Declining each card leaves the setting ready for the next language case.
 func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -592,9 +580,7 @@ func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	}
 }
 
-// The agents of open todos are kept listed however long they have been quiet (#4510): a busy machine's newest
-// transcripts crowded a finished, exited task agent out of the list and its task showed "Starting Agent" for ever. A
-// done todo's or a released agent is not kept.
+// Open-todo agents stay listed despite quietness; done-todo and released agents do not (#4510).
 func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -630,10 +616,11 @@ func (h labsSeenHub) Broadcast(ctx context.Context, b Broadcast) {
 func readLabsSeen(t *testing.T, w *httptest.ResponseRecorder) []string {
 	t.Helper()
 	var view struct {
-		Seen []string `json:"labs_seen"`
+		Seen       []string `json:"labs_seen"`
+		SettingsV2 bool     `json:"settings_v2"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &view); w.Code != http.StatusOK || err != nil || view.Seen == nil {
-		t.Fatalf("want a successful view with a labs_seen array, got %d %s", w.Code, w.Body)
+	if err := json.Unmarshal(w.Body.Bytes(), &view); w.Code != http.StatusOK || err != nil || view.Seen == nil || !view.SettingsV2 {
+		t.Fatalf("want a successful view with a labs_seen array and settings_v2: true, got %d %s", w.Code, w.Body)
 	}
 	return view.Seen
 }
@@ -659,8 +646,8 @@ func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
 			t.Fatalf("invalid receipt %s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	want := []string{"terminal", "work_guide"}
-	for _, body := range []string{`{"labs_seen":[" work_guide ","terminal","work_guide"]}`, `{"labs_seen":["terminal"]}`, `{"labs_seen":[]}`} {
+	want := []string{"settings_v2", "terminal", "work_guide"}
+	for _, body := range []string{`{"labs_seen":["settings_v2"," work_guide ","terminal","work_guide"]}`, `{"labs_seen":["terminal"]}`, `{"labs_seen":[]}`} {
 		if got := readLabsSeen(t, e.doAs(roleFull, "PUT", path, body)); !slices.Equal(got, want) {
 			t.Fatalf("PUT %s: %v, want %v", body, got, want)
 		}
@@ -677,8 +664,13 @@ func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
 	if len(h.events) != 0 || len(f.pushed()) != 0 || len(f.lastSnapshot().Interactions) != 0 {
 		t.Fatal("duplicate receipts broadcast or marking seen asked for approval")
 	}
-	want = []string{"terminal", "todos_v2", "work_guide"}
-	if got := readLabsSeen(t, e.do("PUT", path, `{"labs_seen":["todos_v2"],"recent_task_chats":true}`)); !slices.Equal(got, want) {
+	want = []string{"settings_v2", "terminal", "todos_v2", "work_guide"}
+	seq := f.lastSnapshot().Seq
+	w, _ = permissionSettingsRequest(t, s, http.MethodPatch, path, s.managerIdentity(), "full", `{"settings_v2":true,"labs_seen":["settings_v2","todos_v2"]}`)
+	if got := readLabsSeen(t, w); !slices.Equal(got, want) || f.lastSnapshot().Seq != seq {
+		t.Fatalf("receipt with compatibility flag: got %v, want %v without publishing a profile change", got, want)
+	}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"labs_seen":["settings_v2"],"recent_task_chats":true}`)); !slices.Equal(got, want) {
 		t.Fatalf("mixed settings update: %v, want %v", got, want)
 	}
 	if got := readLabsSeen(t, e.do("PUT", path, `{"main_tasks_quiet":false}`)); !slices.Equal(got, want) {

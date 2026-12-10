@@ -109,7 +109,8 @@ func TestLarkCLIRuntimeReadScript(t *testing.T) {
 }
 
 func TestLarkCLIRuntimeSendScript(t *testing.T) {
-	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
+	// Default mode: Full access lets the send through without a card (#25228, TestLarkCLIRuntimePolicies).
+	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeDefault, false, false)
 	script := "import subprocess\nsubprocess.run(['lark-cli','im','+messages-send','--as','user','--text','hello $literal'],check=True)\n"
 	command := "python3 - <<'PY'\n" + script + "PY"
 	if d, _, err := n.larkCheck(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd}); d != "" || err != nil || len(hub.interactions()) != 0 {
@@ -140,7 +141,8 @@ func TestLarkCLIRuntimePolicies(t *testing.T) {
 		{name: "search read", mode: proto.ModeDefault, args: []string{"docs", "search"}, run: true},
 		{name: "profile override", mode: proto.ModeBypass, args: []string{"--profile", "other", "docs", "get"}},
 		{name: "bot send", mode: proto.ModeBypass, args: []string{"im", "+messages-send", "--as", "bot"}, run: true},
-		{name: "last actor user", mode: proto.ModeBypass, args: []string{"im", "+messages-send", "--as", "bot", "--as", "user"}, cards: 1},
+		{name: "last actor user", mode: proto.ModeBypass, args: []string{"im", "+messages-send", "--as", "bot", "--as", "user"}, run: true},
+		{name: "default user send", mode: proto.ModeDefault, args: []string{"im", "+messages-send", "--as", "user"}, cards: 1},
 		{name: "ordinary bypass write", mode: proto.ModeBypass, args: []string{"docs", "+update"}, run: true},
 		{name: "default write", mode: proto.ModeDefault, args: []string{"docs", "+update"}, cards: 1},
 		{name: "space write", mode: proto.ModeBypass, args: []string{"docs", "+update"}, space: true, cards: 1},
@@ -150,18 +152,24 @@ func TestLarkCLIRuntimePolicies(t *testing.T) {
 		{name: "configured send", mode: proto.ModeBypass, args: []string{"im", "+messages-send"}, allow: true, run: true},
 		{name: "space configured send", mode: proto.ModeBypass, args: []string{"im", "+messages-send"}, allow: true, space: true, cards: 1},
 		{name: "remote configured send", mode: proto.ModeBypass, args: []string{"im", "+messages-send"}, allow: true, remote: true, cards: 1},
-		{name: "delete", mode: proto.ModeBypass, args: []string{"drive", "files", "delete"}, cards: 1},
-		{name: "high risk", mode: proto.ModeBypass, args: []string{"docs", "dangerous"}, cards: 1},
-		{name: "unknown", mode: proto.ModeBypass, args: []string{"custom", "unknown"}, cards: 1},
+		// Full access means no approval cards (#25228).
+		{name: "delete", mode: proto.ModeBypass, args: []string{"drive", "files", "delete"}, run: true},
+		{name: "high risk", mode: proto.ModeBypass, args: []string{"docs", "dangerous"}, run: true},
+		{name: "unknown", mode: proto.ModeBypass, args: []string{"custom", "unknown"}, run: true},
+		{name: "default delete", mode: proto.ModeDefault, args: []string{"drive", "files", "delete"}, cards: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub, cwd, base, calls := runtimeCLIRig(t, tc.mode, tc.space, tc.remote)
+			// The rig's gate proxy already serves, and its handler reads the config under n.mu (assistantLark): the
+			// rules go in under it too, or go test -race reports this write against that read.
+			n.mu.Lock()
 			if tc.deny {
 				n.larkCfg.Rules = []proto.LarkRule{{Method: "*", Path: "**", Action: "deny"}, {Method: "*", Path: "**", Action: "allow"}}
 			}
 			if tc.allow {
 				n.larkCfg.Rules = []proto.LarkRule{{Method: "CLI", Path: "/im/+messages-send", Action: "allow"}}
 			}
+			n.mu.Unlock()
 			argv, _ := json.Marshal(append([]string{"lark-cli"}, tc.args...))
 			err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run("+string(argv)+",check=True)\n")
 			if (err == nil) != tc.run || len(hub.interactions()) != tc.cards {
@@ -241,13 +249,14 @@ func TestLarkCLIRuntimeCodexBypassWithoutCommandCallback(t *testing.T) {
 	}
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
 	n.procs[testThread].agent = "cx_test"
-	// No app-server requestApproval is emitted: the real child shim is the gate.
+	// No app-server requestApproval is emitted: the real child shim is the gate, and Full access lets the send
+	// through without a card (#25228).
 	err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run(['lark-cli','im','+messages-send','--as','user','--text','hello'],check=True)\n")
-	if err == nil || len(hub.interactions()) != 1 {
-		t.Fatalf("Codex never missed actual send approval: err=%v cards=%d", err, len(hub.interactions()))
+	if err != nil || len(hub.interactions()) != 0 {
+		t.Fatalf("Codex Full access send: err=%v cards=%d, want it to run without a card", err, len(hub.interactions()))
 	}
-	if _, err := os.Stat(calls); !os.IsNotExist(err) {
-		t.Fatal("unapproved Codex send executed")
+	if _, err := os.Stat(calls); err != nil {
+		t.Fatal("Codex Full access send did not execute")
 	}
 }
 

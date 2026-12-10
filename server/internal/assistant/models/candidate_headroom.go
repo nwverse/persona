@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,31 +27,11 @@ import (
 // account-window (0.17 = 17 points). What was not used earlier stays available later, because the elapsed share only
 // grows. A stale reading, or none at all, is unknown, never full and never empty.
 
-// GatewayQuotaPool is an explicit operator assertion about the shared account
-// pool behind the named launchers in a group. Gateway IDs and provider names
-// must agree with usage.gateway_accounts. Nothing is inferred from the engine.
-type GatewayQuotaPool struct {
-	Source   string `json:"source"`
-	Provider string `json:"provider"`
-}
+// GatewayQuotaPool and LauncherGroup are the admission setting's launcher-group wire shapes; they live in the wire
+// contract (assistantwire) and keep their names here for the code that names them as the manager's own.
+type GatewayQuotaPool = assistantwire.GatewayQuotaPool
 
-func (p GatewayQuotaPool) Valid() bool {
-	return len(p.Source) <= 128 && p.Source != "" && strings.TrimSpace(p.Source) == p.Source &&
-		strings.IndexFunc(p.Source, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
-		}) < 0 && (p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
-}
-
-// LauncherGroup is a set of launchers, by name, that share one budget, and the most tasks that may run on them at once
-// across every computer (the admission setting's launcher_groups). Names are matched exactly, because a launcher's
-// agent kind cannot tell a launcher that draws on the pool from a compatible one that does not. A launcher belongs to
-// at most one group.
-type LauncherGroup struct {
-	Name      string            `json:"name"`
-	Launchers []string          `json:"launchers"`
-	Cap       int               `json:"cap"`
-	QuotaPool *GatewayQuotaPool `json:"quota_pool,omitempty"`
-}
+type LauncherGroup = assistantwire.LauncherGroup
 
 // LauncherGroupOf is the group of groups launcher belongs to; false when no group names it.
 func LauncherGroupOf(groups []LauncherGroup, launcher string) (LauncherGroup, bool) {
@@ -240,7 +221,19 @@ type candidateHeadroom struct {
 	Accounts int `json:"accounts,omitempty"`
 	// RecoversAt is, when H ≤ 0, the earliest time one counted account has headroom again; nil otherwise.
 	RecoversAt *time.Time `json:"recovers_at,omitempty"`
+	// limit is, when H ≤ 0 from usage windows, what the account that recovers first observed in its tightest window
+	// (quota_warnings' used_percent and pace deficit). Never set by the inventory or capacity fallbacks.
+	limit windowLimit
 }
+
+// windowLimit is one account's tightest applicable window: its reported use and headroom in percentage points.
+type windowLimit struct {
+	ok       bool
+	used, pp float64
+}
+
+// deficit is how many percentage points the window is past its pace or reserve line.
+func (l windowLimit) deficit() float64 { return max(0, -l.pp) }
 
 // canonicalHeadroomProvider is a provider id as the merged usage accounts name it (devices canonicalUsageProvider):
 // lower case, with the Antigravity launcher's short name folded into the provider's.
@@ -274,6 +267,7 @@ func headroomOfFor(accounts []proto.UsageAccount, provider, model string, now ti
 	matched, stale, exhausted := 0, 0, 0
 	var earliestReset time.Time
 	var recovers *time.Time
+	var limit windowLimit
 	for _, a := range accounts {
 		if canonicalHeadroomProvider(a.Provider) != provider {
 			continue
@@ -289,7 +283,7 @@ func headroomOfFor(accounts []proto.UsageAccount, provider, model string, now ti
 			stale++
 			continue
 		}
-		pp, at, reset, ok := accountHeadroomFor(a, model, now, policy)
+		pp, used, at, reset, ok := accountHeadroomFor(a, model, now, policy)
 		if !reset.IsZero() {
 			exhausted++
 			if earliestReset.IsZero() || reset.Before(earliestReset) {
@@ -305,9 +299,11 @@ func headroomOfFor(accounts []proto.UsageAccount, provider, model string, now ti
 			out.H += pp / 100
 			continue
 		}
-		if recovers == nil || at.Before(*recovers) {
+		// The account that recovers first, as RecoversAt; on a tie, the one least past its line.
+		l := windowLimit{ok: true, used: used, pp: pp}
+		if recovers == nil || at.Before(*recovers) || at.Equal(*recovers) && l.deficit() < limit.deficit() {
 			t := at
-			recovers = &t
+			recovers, limit = &t, l
 		}
 	}
 	out.Stale = matched > 0 && stale == matched
@@ -317,15 +313,16 @@ func headroomOfFor(accounts []proto.UsageAccount, provider, model string, now ti
 	out.Percent = out.H * 100
 	if out.Known && out.H <= 0 {
 		out.RecoversAt = recovers
+		out.limit = limit
 	}
 	return out
 }
 
-// accountHeadroomFor returns the tightest applicable window, pace recovery and the
+// accountHeadroomFor returns the tightest applicable window's headroom and reported use, pace recovery and the
 // last reset of a truly exhausted window. All exhausted windows must reset before a start.
-func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, policy string) (float64, time.Time, time.Time, bool) {
+func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, policy string) (float64, float64, time.Time, time.Time, bool) {
 	var (
-		least                    float64
+		least, leastUsed         float64
 		recovers, exhaustedUntil time.Time
 		found                    bool
 	)
@@ -338,7 +335,7 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 			continue
 		}
 		if !found || pp < least {
-			least = pp
+			least, leastUsed = pp, w.UsedPercent
 		}
 		if pp <= 0 && at.After(recovers) {
 			recovers = at
@@ -348,7 +345,7 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 		}
 		found = true
 	}
-	return least, recovers, exhaustedUntil, found
+	return least, leastUsed, recovers, exhaustedUntil, found
 }
 
 // UsageAccounts is the merged usage accounts; nil without a fleet.

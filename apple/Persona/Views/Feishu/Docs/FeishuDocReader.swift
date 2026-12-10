@@ -206,7 +206,9 @@ struct FeishuDocReader: View {
             NavigationStack { FeishuDocsCommentsView(url: url, title: docTitle, passage: .passage(quote: p.quote, blockID: p.blockID), manager: manager) }
                 .presentationDetents([.large])
         }
-        .fullScreenCover(item: $gallery) { g in ImageViewer(urls: g.urls.map(media), index: g.index) }
+        .background {
+            Color.clear.fullScreenCover(item: $gallery) { g in ImageViewer(urls: g.urls, index: g.index) }
+        }
     }
 
     private var api: APIClient? { app.api?.manager(manager) }
@@ -269,7 +271,7 @@ struct FeishuDocReader: View {
     private var editedLine: String? {
         let when = model.header?.editedAt.flatMap(JSON.parseDate) ?? model.info?.updatedAt.flatMap(JSON.parseDate)
         guard let when else { return nil }
-        let t = FeishuTime.short(when)
+        let t = WhenText.text(of: when)
         let owner = (model.info?.owner ?? treeOwner)?.name
         if let who = model.header?.editorName, !who.isEmpty, who != owner { return String(localized: "Updated by \(who) \(t)") }
         return String(localized: "Updated \(t)")
@@ -292,8 +294,10 @@ struct FeishuDocReader: View {
                     Image(systemName: Theme.Icon.ai).foregroundStyle(LarkColor.hue("purple"))
                     Text("AI Summary").font(Theme.Font.secondaryStrong)
                     Spacer()
-                    Button(summaryExpanded ? String(localized: "Collapse") : String(localized: "Expand")) { withAnimation(Theme.Motion.standard) { summaryExpanded.toggle() } }
-                        .font(Theme.Font.caption).lineLimit(1)
+                    // The summary cut at 96 pt: the shared Full Text fold (3.10.1 `.full`, #23900).
+                    DisclosureButton(kind: .full, open: summaryExpanded, identifier: "feishu.doc.summary.fold") {
+                        withAnimation(Theme.Motion.standard) { summaryExpanded.toggle() }
+                    }
                 }
                 Markdown(SingleTildeEscape.apply(Links.markdown(s.summary)))
                     .markdownTheme(.feishuDocsSmall)
@@ -390,8 +394,9 @@ struct FeishuDocReader: View {
     }
 
     private func openImage(_ src: String, in list: [String]) {
+        guard gallery == nil, !showOutline, !showComments, passage == nil else { return }
         let all = list.isEmpty ? [src] : list
-        gallery = FeishuDocsGallery(urls: all, index: all.firstIndex(of: src) ?? 0)
+        gallery = FeishuDocsGallery(urls: all.map(media), index: all.firstIndex(of: src) ?? 0)
     }
 
     /// Mentions open the profile card, Feishu doc links the native reader, the rest the system.

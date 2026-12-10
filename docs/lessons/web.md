@@ -1,5 +1,42 @@
 # Lessons: web UI and interactions
 
+## Prove a command read-only on the server, not with a page tokenizer (#27351)
+
+The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
+`lib/approval-action.ts`. Any shape it could not read, such as `2>/dev/null`, `2>&1` or `< file`, fell back to
+"unknown" and the second confirmation, even for a pipeline of `find`, `sort` and `head`. Widening the regex would
+only move the edge. The manager now proves the command with a real shell parser (`server/internal/shellread`) and
+sends `read_only_command`. The page follows the flag for what it cannot read, but keeps its own classification
+wherever it recognizes an effect (`rm`, `git push`).
+
+## Keep both assistant owners in conflicting Settings links (#27231)
+
+A Settings action can name its source assistant while its destination names another. Keep both claims in the
+URL and show the conflict before mounting the catalog, its scope bar, or extension discovery for Settings
+search. Rebuilding the unresolved link from the parsed view loses the conflict on reload and opens the current
+assistant's list.
+
+## Wait for the sidebar to finish opening before scrolling to a row (#27217)
+
+An expanding sidebar can clip its full-width layer while the list inside already reports valid row geometry.
+Use the shell's transition state to resume row scrolling after the opening commit, including when reduced
+motion skips the transition. A list's own transition events cannot report that its outer column has finished.
+
+## A box that scrolls itself needs every ancestor to stop growing (#27121)
+
+Personal To-dos put the shared calendar in a page container with `overflow-y-auto` and a child without `min-h-0`, so
+the day's 1,152 px axis stretched the page instead of scrolling inside its own box. Nothing looked broken in a test:
+the calendar's `scrollTop = …` (open at the moment or the first to-do) silently hit a box with nothing to scroll, the
+day opened at 0:00, and its head and All day row scrolled away with the page. A view that scrolls inside itself (an
+axis, a board) needs `min-h-0` on every flex ancestor and no scrolling ancestor; check it in a browser by comparing the
+inner box's `scrollHeight` with its `clientHeight` after the page loads.
+
+## Apply Markdown rendering limits to blocks (#26219)
+
+An oversized card can make a reply exceed the parser's budget even when its prose is short. Split card fences with the Hub's
+scanner before parsing, keep their original ordinals even when a card fails, and exercise prose on both sides of the oversized
+block. Bound highlighting separately so a code block keeps its controls when coloring would cost too much.
+
 ## Keep a scroll position while scrolling, not on the way out (#25359)
 
 A view that saves where it was scrolled in an effect's cleanup reads a detached element: React runs passive cleanups
@@ -387,9 +424,10 @@ and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which gr
   a valid value: the "1" of a day "15" is already the 1st. A field that saves on `onChange` and disables itself while
   saving stores the half-typed day and takes the focus away before the next digit. Save typed changes on blur or Enter
   and a change with no key before it (the browser's picker) at once, and never disable a field mid-edit
-  (`PlanField` in `web/src/views/Todos.tsx`). A half-typed field reads `""` with `validity.badInput`: go back to the
+  (as in the former To-dos page's `PlanField`). A half-typed field reads `""` with `validity.badInput`: go back to the
   saved value, do not clear it. Chrome's first Tab out of the last segment stops on the picker button. Playwright's
-  `fill` sends no keys, so a test needs real `keyboard.type` (`web/e2e/todos-keyboard-layout.mjs`).
+  `fill` sends no keys, so a test needs real `keyboard.type`. See the original
+  keyboard regression (`todos-keyboard-layout.mjs`, removed in #27863).
 - A list hidden with `display: none` under a phone-width detail takes the focused row with it: the focus falls to
   `<body>`. Move it to the detail's Back when a row opens it, and back to that row on the way back (Back, Esc, the
   browser's Back). Chrome keeps a hidden scroller's offset but reads `scrollTop` as 0 while hidden and fires a scroll
@@ -561,9 +599,12 @@ number of entries in each first-screen chunk's `export{…}` between the two bui
 
 #3962's fix (a small module of its own) does not work for a chunk that may load before App, such as the Developing
 Persona recorder's: a module both it and App import becomes a new chunk on the first screen. The To-dos view's shadow
-reads `lib/todo-triage.ts` through App's re-export instead (`view-shadow.test.ts` fails on a value import there); a direct
+reads `lib/todo-triage.ts` through App's re-export instead (`todo-view-shadow.test.ts` fails on a value import there); a direct
 import split the triage out at about 700 B. Under `npm run dev` an edit to the triage then reloads the page rather than
 refreshing it in place.
+
+Moving a lazy entry also moves its path in `web/src/i18n/early-entries.json`. Vitest can resolve the new import even
+while the production build rejects the old catalog entry.
 
 ## A change's first-screen cost depends on the main it is measured on (#6348)
 
@@ -1467,6 +1508,7 @@ Writes without items (titles, modes) also advance `updated_at`, returning empty 
 ## Wrap horizontal rows when they do not fit; do not rely on horizontal scrolling (#3594)
 
 Scrollbars are globally hidden, and mouse wheels scroll vertically only. Overflowing horizontal rows (Settings categories) hide later items from mouse users, who cannot scroll to them. Wrap the row (button text stays single-line) or use a menu.
+A row that has to stay on one line (the sidebar's computer tabs, a filter strip) instead takes `useSidewaysRow` (`ui/use-sideways-row.ts`, #26203), which turns the wheel sideways over it. React's `onWheel` is passive, so a hand-written handler there cannot stop the page from scrolling too, and the two ad-hoc ones (Inbox sections, the team panel) also kept the wheel at the row's end, trapping the sidebar under them. The hook listens without `passive`, gives the turn back at either end, and leaves `deltaX` (a trackpad's swipe), Shift and Ctrl to the browser. A notch that lands mid-glide would count from `scrollLeft`, wherever the glide had reached, and fall short, so quick notches count from the pending target instead. Playwright's `page.mouse.wheel(0, 100)` is a real wheel through Chrome's input path and shows the hand-back (`scrollLeft` stops at the end, then the sidebar's `scrollTop` moves).
 Nothing may float under a page's header assuming its height: the connection-status pill once sat at `--page-header` (Settings wrote its taller header's height there) and still covered fields and titles, so it is now a strip above the page that pushes it down (`App.tsx`, web usability audit item 87).
 
 ## Do not fade answers in again after remounting (2026-11-06, #4107)
@@ -1931,6 +1973,12 @@ and use the existing message outline when the passage cannot be matched in the d
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
 
+- Generic permission cards must render and submit their declared fields, not just Allow/Deny (#21204). Mail-account
+  settings require a secret even though they are not terminal password cards. Keep secrets local, disable Allow
+  until required fields are present, and redact receipts. Missing fields are client validation failures, not 502.
+- A non-resumable prepared card whose caller has stopped must retire before validating an obsolete answer (#21204),
+  so a queued Allow receives Gone and the UI removes it. Keep resumable reconnect grace and clarified operations.
+
 ## Reconcile queue ownership when dispatch metadata arrives (#20181)
 
 A queue push can arrive before a local send learns the queue that preceded its POST. Revisit unmatched server rows
@@ -2034,3 +2082,35 @@ node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rena
 target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
 box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
 `reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.
+
+## The build's typecheck reads the tests; `tsc -p .` does not (2026-12-08, #26233)
+
+`npm run build` starts with `node scripts/typecheck.mjs`, which also checks the `tsconfig.tests-*.json` projects. A bare
+`npx tsc --noEmit -p .` checks no test file. #25950 passed the bare run and broke `main`'s build with two TS2345s in a
+test: the fixture gave a due bucket's `todo_ids` as plain strings, and `TodoBoardDueGroup.todo_ids` is `TodoID[]`, a
+branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run typecheck`; build wire ids in fixtures
+with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
+written.
+
+## A verdict on the session row reaches only the latest turn (#27007)
+
+The hub classifies a failed turn on the session row (`turn_error_kind`, `turn_error_resets_at`), and the chat draws that
+verdict on its last error line only. An earlier turn has just its transcript item. Since #26970 an Antigravity quota
+refusal is such an item (`API Error: Individual quota reached. … Resets in 91h5m36s.`): the latest turn read "Usage limit
+· resets …" while the one before it read the generic "Model request failed". When the hub reads a meaning from an
+error's text, the client reads the item's text with the same rule (`assistantwire.AgyQuotaText` and `agyQuotaLimit` in
+`web/src/lib/api-errors.ts`), and a relative reset counts from the item's own time, not from now.
+
+## Words someone typed are not Markdown; a stylesheet two pages share is one namespace (#27787)
+
+The public share page rendered the owner's messages through its Markdown renderer, and the Share dialog did the same in
+its snippets: `find … -not -path '*/.*'` lost both stars to emphasis, and `1) … 2) …` became a list that swallowed the
+next line, while the chat bubble showed them as typed. The answered-card receipt ran `plainMarkdown()` over a Bash
+approval's ask, which is the command itself. Render the owner's own messages as plain text (`white-space: pre-wrap`)
+wherever they are shown, and take a card's one-line ask from `interactionAskLine` (lib/inbox.ts): a tool approval's or a
+terminal prompt's text stays verbatim, only a question's or a plan's Markdown is stripped. A snippet the hub prepares for
+Markdown must keep its line breaks (devices `shareRecentSnippet`): run onto one line, a table is just pipes.
+
+The public viewer imports `src/ui/share-tokens.css`, so the dialog's `.share-footer` / `.share-footer-note` rules laid out
+the viewer's own footer (a stray dot pushed to the far end). Give an isolated page's elements class names the shared
+stylesheet does not use (`public-share/render.test.ts` checks the footer's against it).

@@ -20,10 +20,6 @@ func TestCoreTaskWritesShareTheTodoLedger(t *testing.T) {
 	e, st := topologyPostgres(t)
 	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
 	const tasks = "/api/v1/tasks"
-	if w := e.do(http.MethodPost, tasks, `{"title":"Disabled task"}`); w.Code != http.StatusConflict {
-		t.Fatalf("disabled create: %d %s", w.Code, w.Body)
-	}
-	enableCoreTaskReads(t, e.s)
 	created := decodeTaskReply[assistantwire.TaskWriteReply](t, e.must(http.MethodPost, tasks, `{"title":"Review the schedule","notes":"Initial draft"}`)).Task
 	if created.ID == "" || created.Manager != assistantwire.AssistantID {
 		t.Fatalf("create receipt: %+v", created)
@@ -69,21 +65,7 @@ func TestCoreTaskWritesShareTheTodoLedger(t *testing.T) {
 	}
 }
 
-func TestCoreTaskWriteRoutesRequireTheKernel(t *testing.T) {
-	e := newTodoEnv(t, nil)
-	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
-	for _, pattern := range assistantwire.TaskWriteRoutes {
-		method, path, _ := strings.Cut(pattern, " ")
-		path = strings.NewReplacer("{id}", "todo_example", "{ask}", "ask", "{did}", "dec_example",
-			"{mid}", "computer", "{sid}", "session", "{gid}", "blk_example").Replace(path)
-		w := e.do(method, path, "")
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), assistantwire.CodeTaskContractsUnavailable) {
-			t.Errorf("%s %s with Tasks Kernel off: %d %s", method, path, w.Code, w.Body)
-		}
-	}
-}
-
-func TestCoreTaskCompletionUsesTheActiveWorkConfirmation(t *testing.T) {
+func TestCoreTaskCompletionClosesAtOnceAndSaysWhatRuns(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	e := newRouteEnv(t, st, false)
 	enableCoreTaskReads(t, e.s)
@@ -91,12 +73,11 @@ func TestCoreTaskCompletionUsesTheActiveWorkConfirmation(t *testing.T) {
 	agent.Loop = closeTestLoop(t, time.Now(), "cron")
 	e.d.setSessions("mac", []proto.Session{agent})
 	todo := todoNow(e.s, e.todo.ID)
-	confirmActiveTaskClose(t, e.s, todo, http.MethodPatch, "/api/v1/todos/"+todo.ID, `{"done":true}`, agent.Title, false)
-	w := confirmActiveTaskClose(t, e.s, todo, http.MethodPatch, "/api/v1/tasks/"+todo.ID, `{"done":true}`, agent.Title, true)
+	w := ownerClosesActiveTask(t, e.s, todo, http.MethodPatch, "/api/v1/tasks/"+todo.ID, `{"done":true}`, agent.Title, assistantwire.TodoStillRunningKindLoop)
 	reply := decodeTaskReply[assistantwire.TaskWriteReply](t, w).Task
 	row, err := st.GetTodo(t.Context(), todo.ID)
 	if err != nil || row.DoneAt == nil || reply.DoneAt.IsZero() || !row.DoneAt.Equal(reply.DoneAt.Truncate(time.Microsecond)) {
-		t.Fatalf("completion was not committed after confirmation: %+v, %+v (%v)", reply, row, err)
+		t.Fatalf("completion was not committed at the press: %+v, %+v (%v)", reply, row, err)
 	}
 }
 
@@ -190,7 +171,7 @@ func TestCoreTaskDecisionsAndExternalRunsShareLegacyState(t *testing.T) {
 func TestCoreTaskGateCommandsUsePersistedBlockers(t *testing.T) {
 	e, st := topologyPostgres(t)
 	enableCoreTaskReads(t, e.s)
-	setBlockersTodosV2Flag(t, e.s, false, true)
+	setTodosV2Enabled(t, e.s, false)
 	upstream, downstream := e.create("Prepare package"), e.create("Publish package")
 	path := "/api/v1/tasks/" + downstream.ID + "/gates"
 	manual := decodeTaskReply[assistantwire.TaskGateReply](t, e.must(http.MethodPost, path, `{"kind":"manual_wait","target":"approval"}`)).Gate
@@ -226,7 +207,6 @@ func TestCoreTaskGateCommandsUsePersistedBlockers(t *testing.T) {
 	if err != nil || !ready.ready() {
 		t.Fatalf("explicit gate removal did not release the Task: %+v (%v)", ready, err)
 	}
-	setBlockersTodosV2Flag(t, e.s, true, false)
 	legacyPath := "/api/v1/todos/" + downstream.ID + "/blockers"
 	legacy := decodeTaskReply[addTodoBlockerResponse](t, e.must(http.MethodPost, legacyPath, `{"kind":"manual_wait","target_ref":"review"}`))
 	e.must(http.MethodPost, path+"/"+string(legacy.Blocker.ID)+"/satisfy", "")

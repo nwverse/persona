@@ -8,7 +8,7 @@ import * as api from "../../lib/api";
 import { openFirstScreenGate } from "../../lib/first-screen-gate";
 import type { Session } from "../../lib/types";
 import type { UsageAccount } from "../../lib/usage-windows";
-import { AgentStatusLine, sessionQuota, workingLocation } from "./AgentStatusLine";
+import { AgentStatusLine, gitPanelCwd, sessionQuota, workingLocation } from "./AgentStatusLine";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -57,6 +57,50 @@ describe("Agent status line", () => {
     expect(renderToStaticMarkup(<AgentStatusLine session={{ ...session, cwd: "" }} />)).toBe("");
   });
 
+  // #26986: after the agent cd's into a linked worktree, the branch line follows current_branch while the repo/folder
+  // identity stays anchored to the start place; older nodes (no current_* fields) keep the start branch.
+  it("shows the current worktree branch but keeps the start repo identity (#26986)", () => {
+    const moved = {
+      ...session,
+      cwd: "/work/project",
+      repo_root: "/work/project",
+      worktree: "/work/project",
+      branch: "main",
+      current_cwd: "/work/project/.worktrees/feat",
+      current_worktree: "/work/project/.worktrees/feat",
+      current_branch: "me/feat",
+    };
+    expect(workingLocation(moved)).toMatchObject({ name: "project", branch: "me/feat" });
+    expect(gitPanelCwd(moved)).toBe("/work/project/.worktrees/feat");
+
+    const html = renderToStaticMarkup(<AgentStatusLine session={moved} />);
+    expect(html).toContain("me/feat");
+    expect(html).not.toContain(">main<");
+
+    // No current fields: exact legacy behavior.
+    const start = { ...session, repo_root: "/work/project", worktree: "/work/project", branch: "main" };
+    expect(workingLocation(start)?.branch).toBe("main");
+    expect(gitPanelCwd(start)).toBe("/work/topic/src");
+
+    // A current branch without a current cwd still drives the label; the panel falls back to the start cwd.
+    const branchOnly = { ...start, current_branch: "hotfix" };
+    expect(workingLocation(branchOnly)?.branch).toBe("hotfix");
+    expect(gitPanelCwd(branchOnly)).toBe("/work/topic/src");
+  });
+
+  it("does not fall back to the start branch for a detached current worktree (#26986)", () => {
+    const detached = {
+      ...session,
+      repo_root: "/work/project",
+      worktree: "/work/project",
+      branch: "main",
+      current_cwd: "/work/project/.worktrees/detached",
+      current_worktree: "/work/project/.worktrees/detached",
+      // current_branch absent: HEAD is detached there.
+    };
+    expect(workingLocation(detached)?.branch).toBe("");
+  });
+
   it("uses a single unambiguous live subscription for the session's engine", () => {
     const claude = { ...quota, id: "claude", provider: "claude" };
     expect(sessionQuota([quota, claude], session, now)?.windows.map((window) => window.label)).toEqual(["5h"]);
@@ -70,7 +114,7 @@ describe("Agent status line", () => {
     const known = renderToStaticMarkup(<AgentStatusLine session={{ ...agy, context_window: 131_072 }} />);
     expect(known).toContain('role="progressbar"');
     expect(known).toContain('aria-valuenow="25"');
-    expect(known).toContain(t("context.label", { percent: 25 }));
+    expect(known).toContain(t("context.meter_share", { tokens: "32.8K", percent: 25 }));
     const unknown = renderToStaticMarkup(<AgentStatusLine session={{ ...agy, model: "custom", context_window: 0 }} />);
     expect(unknown).toContain(t("context.current_tokens", { tokens: "32.8K" }));
     expect(unknown).not.toMatch(/progressbar|%/);

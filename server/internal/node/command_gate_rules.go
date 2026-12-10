@@ -112,6 +112,7 @@ type compiledCommandGateRule struct {
 	rule            proto.CommandGateRule
 	regex           *regexp.Regexp
 	modes           map[string]bool
+	execTargets     []string
 	hasExecOrPrefix bool
 	execWordRe      *regexp.Regexp
 }
@@ -175,9 +176,17 @@ func compileCommandGateRules(rules []proto.CommandGateRule) (*compiledCommandGat
 	}
 	out := make([]compiledCommandGateRule, 0, len(rules))
 	for _, r := range rules {
+		var execTargets []string
+		if r.Executable != "" {
+			execTargets = append(execTargets, r.Executable)
+		}
+		if len(r.Executables) > 0 {
+			execTargets = append(execTargets, r.Executables...)
+		}
 		cr := compiledCommandGateRule{
 			rule:            r.Clone(),
-			hasExecOrPrefix: r.Executable != "" || len(r.Prefix) > 0,
+			execTargets:     execTargets,
+			hasExecOrPrefix: len(execTargets) > 0 || len(r.Prefix) > 0,
 		}
 		if r.Regex != "" {
 			re, err := regexp.Compile(r.Regex)
@@ -192,13 +201,27 @@ func compileCommandGateRules(rules []proto.CommandGateRule) (*compiledCommandGat
 				cr.modes[m] = true
 			}
 		}
-		execToken := r.Executable
-		if execToken == "" && len(r.Prefix) > 0 {
-			execToken = r.Prefix[0]
+		var basePatterns []string
+		seenBase := make(map[string]bool)
+		addBase := func(tok string) {
+			if tok == "" {
+				return
+			}
+			base := filepath.Base(tok)
+			if base == "" || seenBase[base] {
+				return
+			}
+			seenBase[base] = true
+			basePatterns = append(basePatterns, regexp.QuoteMeta(base))
 		}
-		if execToken != "" {
-			base := filepath.Base(execToken)
-			cr.execWordRe = regexp.MustCompile(`(^|[\s;&|(` + "`" + `"'])(?:\S*/)?` + regexp.QuoteMeta(base) + `($|[\s;&|)` + "`" + `"'])`)
+		for _, tok := range execTargets {
+			addBase(tok)
+		}
+		if len(r.Prefix) > 0 {
+			addBase(r.Prefix[0])
+		}
+		if len(basePatterns) > 0 {
+			cr.execWordRe = regexp.MustCompile(`(^|[\s;&|(` + "`" + `"'])(?:\S*/)?(?:` + strings.Join(basePatterns, "|") + `)($|[\s;&|)` + "`" + `"'])`)
 		}
 		out = append(out, cr)
 	}
@@ -241,6 +264,11 @@ type customRuleASTSummary struct {
 	hasDynamicRedir bool
 	hasOpaque       bool
 	hasShellWrapper bool
+	hasExecEnv      bool
+}
+
+func isCustomRuleExecEnvName(name string) bool {
+	return name != "" && (larkExecutableEnv[name] || strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_"))
 }
 
 func extractCustomRuleInvocations(command string) customRuleASTSummary {
@@ -356,6 +384,9 @@ func walkStmtWithVars(stmt *syntax.Stmt, src string, depth int, vars map[string]
 	case *syntax.DeclClause:
 		// Handle `export F=--force` or `local F=--force` at top-level.
 		for _, a := range c.Args {
+			if a.Name != nil && isCustomRuleExecEnvName(a.Name.Value) {
+				out.hasExecEnv = true
+			}
 			if a.Value != nil {
 				walkEmbeddedSubsts(a.Value, src, depth, vars, out)
 			}
@@ -451,8 +482,12 @@ func walkEmbeddedSubsts(word *syntax.Word, src string, depth int, vars map[strin
 }
 
 func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[string]constShellVar, topLevel bool, out *customRuleASTSummary) {
-	// Always walk command/process substitutions inside assignment values and arguments.
+	// Always walk command/process substitutions inside assignment values and arguments,
+	// and flag executable-loading environment overrides (PATH, LD_*, DYLD_*, etc.) for allow fail-closed.
 	for _, a := range call.Assigns {
+		if a.Name != nil && isCustomRuleExecEnvName(a.Name.Value) {
+			out.hasExecEnv = true
+		}
 		if a.Value != nil {
 			walkEmbeddedSubsts(a.Value, src, depth, vars, out)
 		}
@@ -503,6 +538,11 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 	rawCallText := callSourceText(call, src, words)
 	rest, parsed := unwrapCommand(words)
 	offset := len(words) - len(rest)
+	for _, w := range words[:offset] {
+		if k, _, ok := strings.Cut(w, "="); ok && isCustomRuleExecEnvName(k) {
+			out.hasExecEnv = true
+		}
+	}
 
 	tightRest, tightParsed := unwrapCommand(tightWords)
 	tightOffset := len(tightWords) - len(tightRest)
@@ -510,11 +550,11 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 	if !parsed || !tightParsed {
 		out.hasOpaque = true
 		out.hasDynamicExec = true
-		if len(rest) > 0 || len(tightRest) > 0 {
+		if len(words) > 0 || len(tightRest) > 0 {
 			out.calls = append(out.calls, customRuleInvocation{
 				rawText:           rawCallText,
-				words:             rest,
-				dynamic:           dyn[offset:],
+				words:             words,
+				dynamic:           dyn,
 				dynamicExec:       true,
 				tightWords:        tightRest,
 				tightDynamic:      tightDyn[tightOffset:],
@@ -528,15 +568,18 @@ func handleCallExpr(call *syntax.CallExpr, src string, depth int, vars map[strin
 		return
 	}
 
-	execDyn := dyn[offset] || dynamicCommandName(rest[0])
+	execDyn := dyn[0] || dynamicCommandName(words[0]) || dyn[offset] || dynamicCommandName(rest[0])
 	if execDyn {
 		out.hasDynamicExec = true
 	}
 	tightExecDyn := len(tightRest) == 0 || tightDyn[tightOffset] || dynamicCommandName(tightRest[0])
+	// Keep raw (non-unwrapped) words for allow rules so command wrappers like sudo/env/xargs cannot
+	// piggyback on an allow rule for the wrapped binary; keep unwrapped tightWords for tightening rules
+	// so sudo/env/xargs cannot evade deny/confirm rules.
 	out.calls = append(out.calls, customRuleInvocation{
 		rawText:           rawCallText,
-		words:             rest,
-		dynamic:           dyn[offset:],
+		words:             words,
+		dynamic:           dyn,
 		dynamicExec:       execDyn,
 		tightWords:        tightRest,
 		tightDynamic:      tightDyn[tightOffset:],
@@ -840,8 +883,8 @@ func (cr *compiledCommandGateRule) matchesAllow(req commandGateRuleRequest, effe
 		return false
 	}
 	// Every allow rule requires a clean, completely static AST with no dynamic executables,
-	// no opaque shell wrappers, and no unresolved dynamic redirections.
-	if !inv.astOK || inv.hasDynamicExec || inv.hasOpaque || inv.hasShellWrapper || inv.hasDynamicRedir || len(inv.calls) == 0 {
+	// no opaque shell wrappers, no unresolved dynamic redirections, and no executable-env overrides.
+	if !inv.astOK || inv.hasDynamicExec || inv.hasOpaque || inv.hasShellWrapper || inv.hasDynamicRedir || inv.hasExecEnv || len(inv.calls) == 0 {
 		return false
 	}
 	if cr.regex != nil {
@@ -869,7 +912,7 @@ func (cr *compiledCommandGateRule) matchesAllow(req commandGateRuleRequest, effe
 	}
 	if cr.hasExecOrPrefix {
 		for _, call := range inv.calls {
-			if !invocationMatchesAllowExecAndPrefix(call, req.cwd, cr.rule) {
+			if !cr.invocationMatchesAllowExecAndPrefix(call, req.cwd) {
 				return false
 			}
 		}
@@ -882,22 +925,31 @@ func (cr *compiledCommandGateRule) matchesAllow(req commandGateRuleRequest, effe
 	return true
 }
 
-func invocationMatchesAllowExecAndPrefix(call customRuleInvocation, cwd string, rule proto.CommandGateRule) bool {
+func (cr *compiledCommandGateRule) invocationMatchesAllowExecAndPrefix(call customRuleInvocation, cwd string) bool {
 	if len(call.words) == 0 || call.dynamicExec {
 		return false
 	}
-	if rule.Executable != "" && !executableTokenMatches(call.words[0], cwd, rule.Executable) {
-		return false
+	if len(cr.execTargets) > 0 {
+		matchedAny := false
+		for _, want := range cr.execTargets {
+			if executableTokenMatchesAllow(call.words[0], cwd, want) {
+				matchedAny = true
+				break
+			}
+		}
+		if !matchedAny {
+			return false
+		}
 	}
-	if len(rule.Prefix) > 0 {
-		if len(call.words) < len(rule.Prefix) {
+	if len(cr.rule.Prefix) > 0 {
+		if len(call.words) < len(cr.rule.Prefix) {
 			return false
 		}
-		if !executableTokenMatches(call.words[0], cwd, rule.Prefix[0]) {
+		if !executableTokenMatchesAllow(call.words[0], cwd, cr.rule.Prefix[0]) {
 			return false
 		}
-		for i := 1; i < len(rule.Prefix); i++ {
-			if call.dynamic[i] || call.words[i] != rule.Prefix[i] {
+		for i := 1; i < len(cr.rule.Prefix); i++ {
+			if call.dynamic[i] || call.words[i] != cr.rule.Prefix[i] {
 				return false
 			}
 		}
@@ -908,7 +960,7 @@ func invocationMatchesAllowExecAndPrefix(call customRuleInvocation, cwd string, 
 func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateRuleRequest, inv customRuleASTSummary) criterionOutcome {
 	best := criterionNoMatch
 	for _, call := range inv.calls {
-		m := invocationMatchesTighteningExecAndPrefix(call, req.cwd, cr.rule)
+		m := cr.invocationMatchesTighteningExecAndPrefix(call, req.cwd)
 		if m.matched && !m.conservative {
 			return criterionExact
 		}
@@ -919,7 +971,7 @@ func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateR
 	if best.matched {
 		return best
 	}
-	// If AST parsing failed, conservatively match when the raw command text names the restricted executable.
+	// If AST parsing failed, conservatively match when the raw command text names a restricted executable.
 	if !inv.astOK && cr.execWordRe != nil {
 		if cr.execWordRe.MatchString(req.rawCommand) || (req.analysisCommand != "" && cr.execWordRe.MatchString(req.analysisCommand)) {
 			return criterionConservative
@@ -928,7 +980,8 @@ func (cr *compiledCommandGateRule) matchTighteningExecAndPrefix(req commandGateR
 	return criterionNoMatch
 }
 
-func invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd string, rule proto.CommandGateRule) criterionOutcome {
+func (cr *compiledCommandGateRule) invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd string) criterionOutcome {
+	rule := cr.rule
 	words := call.tightWords
 	dyn := call.tightDynamic
 	prefixes := call.tightStaticPrefix
@@ -937,21 +990,23 @@ func invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd str
 	}
 	// Handle dynamic executable word (e.g. `"$GIT" push --force` or `"$CMD"`).
 	if call.tightDynamicExec {
-		wantExec := rule.Executable
-		if wantExec == "" && len(rule.Prefix) > 0 {
-			wantExec = rule.Prefix[0]
+		targets := cr.execTargets
+		if len(targets) == 0 && len(rule.Prefix) > 0 {
+			targets = rule.Prefix[:1]
 		}
 		sp0 := prefixes[0]
-		if sp0 != "" && wantExec != "" {
-			// Only rule out when a non-empty static prefix provably contradicts wantExec.
-			if strings.Contains(sp0, "/") && strings.Contains(wantExec, "/") {
-				if !strings.HasPrefix(filepath.Clean(wantExec), sp0) {
-					return criterionNoMatch
+		if sp0 != "" && len(targets) > 0 && !strings.Contains(sp0, "/") {
+			// Tightening rules match executables by basename, so only rule out a dynamic executable
+			// when a non-slashed static prefix provably contradicts every target basename.
+			possible := false
+			for _, wantExec := range targets {
+				if strings.HasPrefix(filepath.Base(wantExec), sp0) {
+					possible = true
+					break
 				}
-			} else if !strings.Contains(sp0, "/") && !strings.Contains(wantExec, "/") {
-				if !strings.HasPrefix(wantExec, sp0) {
-					return criterionNoMatch
-				}
+			}
+			if !possible {
+				return criterionNoMatch
 			}
 		}
 		if len(rule.Prefix) <= 1 || len(words) == 1 {
@@ -970,13 +1025,22 @@ func invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd str
 		}
 		return criterionConservative
 	}
-	if rule.Executable != "" && !executableTokenMatches(words[0], cwd, rule.Executable) {
-		return criterionNoMatch
+	if len(cr.execTargets) > 0 {
+		matchedAny := false
+		for _, want := range cr.execTargets {
+			if executableTokenMatchesTightening(words[0], cwd, want) {
+				matchedAny = true
+				break
+			}
+		}
+		if !matchedAny {
+			return criterionNoMatch
+		}
 	}
 	if len(rule.Prefix) == 0 {
 		return criterionExact
 	}
-	if !executableTokenMatches(words[0], cwd, rule.Prefix[0]) {
+	if !executableTokenMatchesTightening(words[0], cwd, rule.Prefix[0]) {
 		return criterionNoMatch
 	}
 	// Check prefix words 1..len(prefix)-1; a dynamic word in any prefix position that cannot be ruled out
@@ -1002,20 +1066,65 @@ func invocationMatchesTighteningExecAndPrefix(call customRuleInvocation, cwd str
 	return criterionExact
 }
 
-func executableTokenMatches(argv0, cwd, want string) bool {
+// executableTokenMatchesAllow compares argv0 against an allow rule's executable/prefix[0] strictly:
+//   - A bare-name rule (no '/') matches ONLY a bare argv0 resolved via PATH (never ./mycli or /tmp/x/mycli).
+//   - A path-qualified rule (contains '/') matches ONLY a path-qualified argv0 with an exact cleaned-path match.
+func executableTokenMatchesAllow(argv0, cwd, want string) bool {
 	if argv0 == "" || want == "" {
 		return false
 	}
-	if !strings.Contains(want, "/") {
-		return filepath.Base(argv0) == want
+	wantHasSlash := strings.Contains(want, "/")
+	argvHasSlash := strings.Contains(argv0, "/")
+	if !wantHasSlash {
+		return !argvHasSlash && argv0 == want
+	}
+	if !argvHasSlash {
+		return false
 	}
 	cleanWant := filepath.Clean(want)
 	if filepath.Clean(argv0) == cleanWant {
 		return true
 	}
 	if cwd != "" && !filepath.IsAbs(argv0) && filepath.IsAbs(cleanWant) {
-		if filepath.Clean(filepath.Join(cwd, argv0)) == cleanWant {
+		return filepath.Clean(filepath.Join(cwd, argv0)) == cleanWant
+	}
+	return false
+}
+
+// executableTokenMatchesTightening compares argv0 against a deny/confirm rule's executable/prefix[0]
+// defensively so path-qualified rules (e.g. "/bin/rm") also catch normal PATH invocations ("rm",
+// "/usr/bin/rm", "./rm") and symlink aliases pointing to the restricted executable.
+func executableTokenMatchesTightening(argv0, cwd, want string) bool {
+	if argv0 == "" || want == "" {
+		return false
+	}
+	wantBase := filepath.Base(want)
+	if filepath.Base(argv0) == wantBase {
+		return true
+	}
+	cleanWant := filepath.Clean(want)
+	if strings.Contains(want, "/") && strings.Contains(argv0, "/") {
+		if filepath.Clean(argv0) == cleanWant {
 			return true
+		}
+		if cwd != "" && !filepath.IsAbs(argv0) && filepath.IsAbs(cleanWant) {
+			if filepath.Clean(filepath.Join(cwd, argv0)) == cleanWant {
+				return true
+			}
+		}
+	}
+	if strings.Contains(argv0, "/") {
+		resolvedArgv := resolvePathThroughExistingAncestors(resolveExplicitFilePath(argv0, cwd))
+		if resolvedArgv != "" {
+			if filepath.Base(resolvedArgv) == wantBase {
+				return true
+			}
+			if strings.Contains(want, "/") {
+				resolvedWant := resolvePathThroughExistingAncestors(cleanWant)
+				if resolvedArgv == cleanWant || (resolvedWant != "" && resolvedArgv == resolvedWant) {
+					return true
+				}
+			}
 		}
 	}
 	return false

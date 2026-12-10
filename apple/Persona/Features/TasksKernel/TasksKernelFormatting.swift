@@ -19,6 +19,22 @@ nonisolated enum TasksKernelRouting {
     static func helloLacksContracts(_ features: Set<String>) -> Bool {
         !features.isEmpty && !features.contains("tasks_contracts_v1") && !features.contains("module.personal-todos")
     }
+
+    /// Whether the Core Tasks page offers the List / Board switch for Task Workspace.
+    static func showsWorkspaceBoard(workspaceAccess: TaskModuleAccess, hasWorkspaceStore: Bool) -> Bool {
+        workspaceAccess == .available && hasWorkspaceStore
+    }
+
+    /// Resolves the active Core Tasks view mode, collapsing back to List when Task Workspace is unavailable.
+    static func effectiveCoreViewMode(_ requested: CoreTasksViewMode, workspaceAvailable: Bool) -> CoreTasksViewMode {
+        workspaceAvailable ? requested : .list
+    }
+}
+
+/// View mode for Core Tasks when Task Workspace is available on the active manager.
+nonisolated enum CoreTasksViewMode: String, CaseIterable, Hashable, Sendable {
+    case list
+    case board
 }
 
 /// Top-level surface when both Core Tasks and Personal To-dos are active.
@@ -145,6 +161,49 @@ nonisolated enum TasksKernelFormat {
         phase == .done || phase == .cancelled
     }
 
+    static func isClosedBoardSection(_ key: TodoBoardSectionKey) -> Bool {
+        key == .done || key == .cancelled
+    }
+
+    static func boardSectionTitle(_ key: TodoBoardSectionKey) -> String {
+        switch key {
+        case .needsYou: String(localized: "Needs You [Tasks Kernel]")
+        case .canWait: String(localized: "Can Wait [Tasks Kernel]")
+        case .inProgress: String(localized: "In Progress [Tasks Kernel]")
+        case .pendingReview: String(localized: "Pending Review [Tasks Kernel]")
+        case .waiting: String(localized: "Waiting [Tasks Kernel]")
+        case .todo: String(localized: "To Do [Tasks Kernel]")
+        case .someday: String(localized: "Someday [Tasks Kernel]")
+        case .done: String(localized: "Done [Tasks Kernel]")
+        case .cancelled: String(localized: "Cancelled [Tasks Kernel]")
+        case .unknown: String(localized: "Other [Tasks Kernel]")
+        }
+    }
+
+    static func boardSectionTone(_ key: TodoBoardSectionKey) -> StatusTone {
+        switch key {
+        case .needsYou: StatusPalette.needsYou
+        case .inProgress: StatusPalette.working
+        case .canWait, .waiting: StatusPalette.backgroundWaiting
+        case .pendingReview, .done: StatusPalette.unread
+        case .todo, .someday, .cancelled, .unknown: StatusPalette.idle
+        }
+    }
+
+    static func boardSectionSymbol(_ key: TodoBoardSectionKey) -> String {
+        switch key {
+        case .needsYou: Theme.Icon.needsYou
+        case .inProgress: Theme.Icon.working
+        case .canWait, .waiting: Theme.Icon.time
+        case .pendingReview: Theme.Icon.supervised
+        case .todo: Theme.Icon.todo
+        case .someday: Theme.Icon.someday
+        case .done: Theme.Icon.successFilled
+        case .cancelled: Theme.Icon.end
+        case .unknown: Theme.Icon.dot
+        }
+    }
+
     static func filterTitle(_ filter: CoreTaskFilter) -> String {
         switch filter {
         case .active: String(localized: "Active [Tasks Kernel]")
@@ -154,8 +213,17 @@ nonisolated enum TasksKernelFormat {
         }
     }
 
+    /// What a waiting task waits for, in words (#26743, the web's `taskWaitWords`): the task blocking it when the hub
+    /// names one ("Blocked by Organize the test data", "… and 2 more"), else the hub's own reason, else the words for
+    /// the kind of wait.
     static func waitSummary(_ wait: CoreTaskWait?) -> String? {
         guard let wait else { return nil }
+        let titles = (wait.blockedBy ?? []).map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if let first = titles.first {
+            return titles.count == 1
+                ? String(localized: "Blocked by \(first) [Tasks Kernel]")
+                : String(localized: "Blocked by \(first) and \(titles.count - 1) more [Tasks Kernel]")
+        }
         if let reason = wait.reason?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
             return reason
         }
@@ -166,7 +234,7 @@ nonisolated enum TasksKernelFormat {
         switch kind {
         case .user: String(localized: "Waiting for you [Tasks Kernel]")
         case .external: String(localized: "Waiting on external event [Tasks Kernel]")
-        case .dependency: String(localized: "Waiting on dependency [Tasks Kernel]")
+        case .dependency: String(localized: "Waiting on a prerequisite [Tasks Kernel]")
         case .date: String(localized: "Scheduled [Tasks Kernel]")
         case .agent: String(localized: "Waiting on agent [Tasks Kernel]")
         case .usageLimit: String(localized: "Waiting on usage limit [Tasks Kernel]")
@@ -254,6 +322,57 @@ nonisolated enum TasksKernelFormat {
                 !isPersonalDone(item) && !isPersonalSomeday(item, now: now)
             }
         }
+    }
+
+    /// One of Personal To-dos' due sections (#24893): a bucket of the module's, the rows of it the page shows in the
+    /// module's order, and the number its title shows.
+    struct PersonalDueSection: Identifiable {
+        let key: TodoBoardDueKey
+        let items: [PersonalTodoItem]
+        let count: Int
+        var id: String { key.rawValue }
+    }
+
+    /// The module's due buckets joined to the rows the page shows (`shown`), as the To-dos page joins the board's
+    /// (`TodoDueGroups.sections`): in the module's order, an item not shown or already drawn skipped, a bucket this
+    /// build does not know and one with no rows left out. Its number is the module's count, or the rows shown while a
+    /// search narrows the list. No bucketing or ordering of its own.
+    static func personalDueSections(_ due: TodoBoardDue, shown: [PersonalTodoItem], narrowed: Bool) -> [PersonalDueSection] {
+        let byID = Dictionary(shown.map { ($0.id.rawValue, $0) }, uniquingKeysWith: { first, _ in first })
+        var drawn: Set<String> = []
+        return due.groups.compactMap { group -> PersonalDueSection? in
+            guard TodoBoardDueKey.all.contains(group.key) else { return nil }
+            let items = group.todoIds.compactMap { id -> PersonalTodoItem? in
+                guard let item = byID[id.rawValue], drawn.insert(id.rawValue).inserted else { return nil }
+                return item
+            }
+            guard !items.isEmpty else { return nil }
+            return PersonalDueSection(key: group.key, items: items, count: narrowed ? items.count : group.totalCount)
+        }
+    }
+
+    /// A day as this device keeps a page's calendar position (#24893): "yyyy-MM-dd" in `calendar`, nil for none or
+    /// one it cannot read. Noon, so a daylight-saving midnight never moves it a day.
+    static func storedDay(_ text: String, calendar: Calendar = .current) -> Date? {
+        let parts = text.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3, let day = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)),
+              calendar.component(.day, from: day) == parts[2] else { return nil }
+        return day
+    }
+
+    static func storedDay(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    /// The Tasks page's filter as this device last left it (#24893), Active when none is kept or it cannot be read.
+    static let taskFilterKey = "tasks.filter"
+    static var rememberedTaskFilter: CoreTaskFilter {
+        UserDefaults.standard.string(forKey: taskFilterKey).flatMap(CoreTaskFilter.init(rawValue:)) ?? .active
+    }
+
+    static func rememberTaskFilter(_ filter: CoreTaskFilter) {
+        UserDefaults.standard.set(filter.rawValue, forKey: taskFilterKey)
     }
 
     /// Personal To-dos' search (#24893, the web's `matchesPersonalSearch`): `words` (`TodoSearch.words`, "" for no

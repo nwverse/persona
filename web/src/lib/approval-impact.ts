@@ -158,18 +158,22 @@ export function approvalImpact(ix: Interaction): Impact {
     if (input?.shell || input?.env) return "unknown";
     if (input?.cmd !== undefined && input.command !== undefined) return "unknown";
     const cmd = input?.command ?? input?.cmd;
-    if (typeof cmd === "string") return shellImpact(cmd);
-    if (Array.isArray(cmd) && cmd.length && cmd.every(arg => typeof arg === "string")) {
-      if (["sh", "bash", "/bin/sh", "/bin/bash"].includes(cmd[0]) && /^-l?c$/.test(cmd[1]) && cmd.length === 3) return shellImpact(cmd[2]);
-      return commandImpact(cmd);
+    let impact: Impact = "unknown";
+    if (typeof cmd === "string") impact = shellImpact(cmd);
+    else if (Array.isArray(cmd) && cmd.length && cmd.every(arg => typeof arg === "string")) {
+      const wrapped = ["sh", "bash", "/bin/sh", "/bin/bash"].includes(cmd[0]) && /^-l?c$/.test(cmd[1]) && cmd.length === 3;
+      impact = wrapped ? shellImpact(cmd[2]) : commandImpact(cmd);
     }
-    return "unknown";
+    // The manager parsed it with a full shell grammar and proved every command in it only reads. That settles what
+    // this page cannot read, never an effect it recognizes.
+    return impact === "unknown" && ix.read_only_command === true && SHELL_TOOLS.has(tool) && !ix.gated_command ? null : impact;
   }
   const name = tool.split("__").pop()?.toLowerCase() ?? "";
   if (/(^|_)(push|push_files)($|_)/.test(name)) return "push";
   if (/(^|_)deploy($|_)/.test(name)) return "deploy";
   if (/(^|_)publish($|_)/.test(name)) return "publish";
-  if (/(^|_)(send|reply|forward|comment|post_message)($|_)/.test(name)) return "send";
+  const localTerminalInput = /^(send_command_input|send_input)$/i.test(tool.trim());
+  if (!localTerminalInput && /(^|_)(send|reply|forward|comment|post_message)($|_)/.test(name)) return "send";
   if (ix.gated_command) return "unknown";
   // Trusted server-stamped decision classes classify built-in approvals; node and runtime ingress strips this field.
   return decisionClassImpact(ix);

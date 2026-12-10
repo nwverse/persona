@@ -40,28 +40,26 @@ var (
 
 // cindyBridgeState holds the in-process Cindy bridge lifecycle on RuntimeHost.
 type cindyBridgeState struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	status string
+	// lifecycleMu serializes start/stop transitions across unlocked waits (<-done); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	status      string
 }
 
 // setCindyBridge starts or stops the Cindy runtime bridge on rh.
 func (rh *RuntimeHost) setCindyBridge(on bool) {
-	b := &rh.cindy
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
+	if !on {
+		rh.stopCindyBridge("the engine is not Cindy any more")
 		return
 	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("cindy bridge: stopped (the engine is not Cindy any more)")
+	b := &rh.cindy
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -69,8 +67,29 @@ func (rh *RuntimeHost) setCindyBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done, b.status = cancel, make(chan struct{}), ""
-	go rh.cindyBridgeLoop(ctx, b.done)
+	done := make(chan struct{})
+	b.cancel, b.done, b.status = cancel, done, ""
+	go rh.cindyBridgeLoop(ctx, done)
+}
+
+func (rh *RuntimeHost) stopCindyBridge(reason string) {
+	b := &rh.cindy
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("cindy bridge: stopped (%s)", reason)
+	}
 }
 
 func (rh *RuntimeHost) cindyBridgeStatus() string {

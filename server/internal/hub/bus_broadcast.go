@@ -28,6 +28,7 @@ var managerMessageTypes = map[string]bool{
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
 	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true, "assistant_watches": true,
 	"timeline_highlights": true,
+	"assistant_tray":      true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
 	"live_calls":          true, // the calls going on now changed (assistant live_calls.go, #21320)
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
@@ -51,6 +52,7 @@ var hubMessageTypes = map[string]bool{
 	"delta":                true, "live": true, proto.FeatureMessageSendState: true, proto.FeatureTodoSendState: true,
 	"screen": true, "tool_call": true, "hook_event": true, "fs_changed": true, "desktops": true, "endpoints": true,
 	"terminal": true, "terminal_control": true, "herdr_state": true, "herdr_focus": true, "herdr_end": true, "herdr_data": true,
+	"terminal_output_auth": true, "terminal_replay": true, // same-machine terminal output (terminal_output.go, terminal_replay.go)
 	"fleet": true, "liveactivity": true, "look": true, "personas": true, "managers": true, "hub_update": true,
 	"mutes": true, "pins": true,
 	"hub_restarting":                           true,

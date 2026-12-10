@@ -73,6 +73,9 @@ private class SelectedGroupAssistantSettings(
     override suspend fun warm() = api().warm()
     override suspend fun config() = api().config()
     override suspend fun updateConfig(update: AssistantConfigUpdate) = api().updateConfig(update)
+    override suspend fun modelRoles() = api().modelRoles()
+    override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
+    override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
     override suspend fun tasks() = api().tasks()
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
@@ -83,6 +86,8 @@ private class SelectedGroupAssistantSettings(
     override suspend fun notes() = api().notes()
     override suspend fun setNotes(text: String) = api().setNotes(text)
     override suspend fun memory() = api().memory()
+    override suspend fun memoryDreams() = api().memoryDreams()
+    override suspend fun undoMemoryDream(id: String) = api().undoMemoryDream(id)
     override suspend fun saveMemory(name: String, content: String) = api().saveMemory(name, content)
     override suspend fun deleteMemory(name: String) = api().deleteMemory(name)
 }

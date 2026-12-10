@@ -1,3 +1,4 @@
+import { needsAnswer } from "./format";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./background-work";
 import { cardDismissed, cardFiled, cardSent, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
@@ -5,7 +6,7 @@ import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
 import { isFinishedCleared } from "./finished-cleared";
 import { finishedAt, hubNeedsYou, JUST_DONE_MS, openByView, supersededFailedStarts, triage } from "./todo-triage";
-import { activeSubtaskStatus, awaitsReview, dockAgents, heldDelivery, heldForSupervisor, isAgentTask, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { activeDecisionLater, activeSubtaskStatus, awaitsReview, dockAgents, heldDelivery, heldForSupervisor, isAgentTask, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
 import { sameManager } from "./manager-choice";
@@ -56,10 +57,9 @@ export interface AssistantEntries {
    *  one-click Pass/Accept in a calm secondary tray, without inflating the urgent red Needs you count. */
   verify: Extract<NeedsYouItem, { kind: "task" }>[];
   running: RunningItem[];
-  /** Each running or shelved task's top-level In progress row. */
+  /** Each running or shelved task's top-level In progress row. In progress's number is the manager's
+   *  (lib/conversation-tray.ts, #25810): the web counts no In progress. */
   runningRoots: ReadonlyMap<string, string>;
-  /** Count each group with open work once and each standalone Agent once. Personal to-dos under Not started do not contribute. */
-  runningCount: number;
   /** Open tasks with no progress for 48 hours and nothing running (the To-dos page's shelved, #3331): folded under
    *  In progress, not counted. */
   shelved: RunningItem[];
@@ -178,7 +178,7 @@ export function entryStatus(todo: Todo, lookup: SessionLookup, plans: Record<str
 
 /** An open task whose supervisor escalated to `needs_user` and whose current round has not been dismissed. */
 export function openSupervisorNeedsUser(todo: Todo): boolean {
-  return !todo.done_at && reviewState(todo) === "needs_user" && !decisionDismissed(todo);
+  return !todo.done_at && !activeDecisionLater(todo) && reviewState(todo) === "needs_user" && !decisionDismissed(todo);
 }
 
 /** The task waits for the user's decision: an open task's ask, or its supervisor's `needs_user` on an open task. A
@@ -306,7 +306,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const owns = (owner: string | undefined) => !input.manager || sameManager(owner, input.manager);
   const todos = input.manager ? input.todos.filter((t) => owns(t.manager)) : input.todos;
   const sessions = input.manager ? input.sessions.filter((s) => owns(s.manager)) : input.sessions;
-  const interactions = input.manager ? input.interactions.filter((ix) => owns(ix.manager)) : input.interactions;
+  const interactions = input.interactions.filter((ix) => needsAnswer(ix) && (!input.manager || owns(ix.manager)));
   const plans = input.manager
     ? Object.fromEntries(Object.entries(input.plans).filter(([, plan]) => owns(plan.manager)))
     : input.plans;
@@ -395,8 +395,9 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // Only the review decision is hidden; a live Agent question still has its home.
     // A user_check round follows the same Later/Dismiss rules as a decision. Its parent may still carry live
     // confirmation steps, so hiding the verification must not hide those independently actionable steps.
+    const later = Boolean(activeDecisionLater(todo) || input.deferred?.[decisionLaterKey(todo)]);
     const hiddenDecision = !deliveryApproval && status !== "needs_you" && (decision || userCheck) &&
-      (decisionDismissed(todo) || input.deferred?.[decisionLaterKey(todo)]);
+      (decisionDismissed(todo) || later);
     const parentSteps = carried.get(todo.id);
     if (parentSteps) {
       if (asks.length || (!hiddenDecision && (waits || decision || deliveryApproval || userCheck))) {
@@ -408,7 +409,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     }
     // Completed tasks awaiting optional owner verification (`user_check`) sit in their own calm To verify entry rather
     // than inflating urgent red Needs you or disappearing into In progress.
-    else if (userCheck) verify.push({ item: { kind: "task", key, todo, status, asks, countsOpen }, rank: todoRank(todo, status), at: card.at });
+    else if (userCheck && !later) verify.push({ item: { kind: "task", key, todo, status, asks, countsOpen }, rank: todoRank(todo, status), at: card.at });
     else if (todo.result_report && todo.result_report.state !== "delivered") open.push({ item: { kind: "task", key, card, todo, status, countsOpen }, rank: todoRank(todo, status), at: card.at });
     // its supervisor's review (#8678): Persona's own work, not the owner's and not a wait on the upstream maintainer, so
     // its own group whatever the To-dos page files it under, even with a fresh open PR; once reviewed (accepted, or parked
@@ -536,18 +537,11 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const running = [...open.sort(newest).map((row) => row.item), ...agentsRunning];
   const shelvedItems = shelved.sort(newest).map((row) => row.item);
   const runningRoots = trayTaskRoots([...running, ...shelvedItems], todos);
-  const countedRoots = new Set<string>();
-  for (const item of running) {
-    if (item.kind === "task" && item.countsOpen && !isNotStartedTask(item, byTodo, plans)) {
-      countedRoots.add(runningRoots.get(item.todo.id) ?? item.todo.id);
-    }
-  }
   return {
     needsYou,
     verify: verify.sort(newest).map((row) => row.item),
     running,
     runningRoots,
-    runningCount: countedRoots.size + agentsRunning.length,
     shelved: shelvedItems,
     parked: parked.sort(newest).map((row) => row.item),
     review: review.sort(newest).map((row) => row.item),

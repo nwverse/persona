@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,6 +135,46 @@ func decodeBoundedJSON(r io.Reader, limit int64, out any) error {
 	return json.Unmarshal(raw, out)
 }
 
+// HTTPStatusError records a Feishu HTTP status failure without carrying any response body or credentials: the
+// operation, the status (HTTPStatus) and the decode error behind it, if any (Unwrap).
+type HTTPStatusError struct {
+	op     string
+	status int
+	err    error
+}
+
+// NewHTTPStatusError is op's failure with HTTP status, wrapping err (nil when there is none).
+func NewHTTPStatusError(op string, status int, err error) *HTTPStatusError {
+	return &HTTPStatusError{op: op, status: status, err: err}
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.err != nil {
+		return fmt.Sprintf("feishu %s: HTTP %d: %v", e.op, e.status, e.err)
+	}
+	return fmt.Sprintf("feishu %s: HTTP %d", e.op, e.status)
+}
+
+func (e *HTTPStatusError) Unwrap() error   { return e.err }
+func (e *HTTPStatusError) HTTPStatus() int { return e.status }
+
+// MissingRealtimeEndpointError reports that GET /open-apis/vc/v1/realtime/endpoint succeeded without a
+// recognized WebSocket URL field. ResponseKeys holds only sanitized top-level JSON key names, never field values.
+type MissingRealtimeEndpointError struct {
+	keys []string
+}
+
+// NewMissingRealtimeEndpointError is the failure of a response whose top-level keys were keys (sanitized names only).
+func NewMissingRealtimeEndpointError(keys []string) *MissingRealtimeEndpointError {
+	return &MissingRealtimeEndpointError{keys: keys}
+}
+
+func (e *MissingRealtimeEndpointError) Error() string {
+	return "feishu realtime endpoint: response did not contain websocket_url"
+}
+
+func (e *MissingRealtimeEndpointError) ResponseKeys() []string { return e.keys }
+
 const (
 	codeRateLimited     = 99991400         // the open platform's rate-limit body code
 	codeChatRateLimited = 230020           // 5 messages a second into one chat or to one user; also a message updated too often
@@ -231,13 +272,13 @@ func (c *Client) callBody(ctx context.Context, op, method, path string, payload 
 				after = retryWait(resp.Header, resp.StatusCode, env.Code)
 				switch {
 				case jerr != nil: // a gateway's HTML page on 429/5xx is transient; other non-JSON answers fail at once
-					lastErr = fmt.Errorf("feishu %s: HTTP %d: %w", op, resp.StatusCode, jerr)
+					lastErr = NewHTTPStatusError(op, resp.StatusCode, jerr)
 					retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 				case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 					if env.Code != 0 { // a parseable body on 429/5xx still means the request did not land
 						lastErr = &APIError{Op: op, Code: env.Code, Msg: env.Msg}
 					} else {
-						lastErr = fmt.Errorf("feishu %s: HTTP %d", op, resp.StatusCode)
+						lastErr = NewHTTPStatusError(op, resp.StatusCode, nil)
 					}
 					retry = true
 				case env.Code != 0:
@@ -252,7 +293,7 @@ func (c *Client) callBody(ctx context.Context, op, method, path string, payload 
 				case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
 					// A gateway's JSON may omit code or report zero despite rejecting the request.
 					// Keep its body out of the error and never decode it as a successful receipt.
-					lastErr = fmt.Errorf("feishu %s: HTTP %d", op, resp.StatusCode)
+					lastErr = NewHTTPStatusError(op, resp.StatusCode, nil)
 				case out == nil:
 					return nil
 				case len(env.Data) > 0 && string(env.Data) != "null":
@@ -430,6 +471,19 @@ func (c *Client) Pins(ctx context.Context, chatID string) ([]Pin, error) {
 		token = out.PageToken
 	}
 	return all, nil
+}
+
+// ChatKind is a chat's chat_mode ("group", "topic", "p2p") and group_message_type ("chat", "thread"), read with
+// GET /open-apis/im/v1/chats/:chat_id (needs im:chat:readonly, or the bot being in the chat).
+func (c *Client) ChatKind(ctx context.Context, chatID string) (chatMode, groupMessageType string, err error) {
+	var out struct {
+		ChatMode         string `json:"chat_mode"`
+		GroupMessageType string `json:"group_message_type"`
+	}
+	if err := c.call(ctx, "chat", http.MethodGet, "/open-apis/im/v1/chats/"+url.PathEscape(chatID), nil, &out); err != nil {
+		return "", "", err
+	}
+	return out.ChatMode, out.GroupMessageType, nil
 }
 
 // Recall withdraws a message the bot sent.
@@ -678,6 +732,12 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 	d := out.rawMeetingDetail
 	if out.Meeting != nil {
 		d = *out.Meeting
+		if len(d.Participants) == 0 && len(out.rawMeetingDetail.Participants) > 0 {
+			d.Participants = out.rawMeetingDetail.Participants
+		}
+		if d.ParticipantCount.int64() == 0 && out.rawMeetingDetail.ParticipantCount.int64() > 0 {
+			d.ParticipantCount = out.rawMeetingDetail.ParticipantCount
+		}
 	}
 	participants := make([]larkmeetingwire.MeetingParticipant, 0, len(d.Participants))
 	for _, p := range d.Participants {
@@ -690,18 +750,20 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 			UserName:  name,
 			OpenID:    larkmeetingwire.OpenID(oid),
 			UserType:  int(p.UserType.int64()),
-			JoinTime:  p.JoinTime.int64(),
-			LeaveTime: p.LeaveTime.int64(),
+			Status:    larkmeetingwire.ParticipantStatus(p.Status.int64()),
+			JoinTime:  firstNonZeroInt64(p.JoinTime.int64(), p.FirstJoinTime.int64()),
+			LeaveTime: firstNonZeroInt64(p.LeaveTime.int64(), p.FinalLeaveTime.int64()),
 		})
 	}
 	return larkmeetingwire.MeetingInfo{
-		MeetingID:    larkmeetingwire.MeetingID(firstNonEmptyString(d.ID, d.MeetingID, meetingID)),
-		MeetingNo:    strings.TrimSpace(d.MeetingNo),
-		Topic:        strings.TrimSpace(d.Topic),
-		Status:       larkmeetingwire.MeetingStatus(d.Status.int64()),
-		StartTime:    d.StartTime.int64(),
-		EndTime:      d.EndTime.int64(),
-		Participants: participants,
+		MeetingID:        larkmeetingwire.MeetingID(firstNonEmptyString(d.ID, d.MeetingID, meetingID)),
+		MeetingNo:        strings.TrimSpace(d.MeetingNo),
+		Topic:            strings.TrimSpace(d.Topic),
+		Status:           larkmeetingwire.MeetingStatus(d.Status.int64()),
+		StartTime:        d.StartTime.int64(),
+		EndTime:          d.EndTime.int64(),
+		ParticipantCount: int(d.ParticipantCount.int64()),
+		Participants:     participants,
 	}, nil
 }
 
@@ -713,42 +775,85 @@ func (c *Client) RealtimeEndpoint(ctx context.Context, meetingID string) (larkme
 	if meetingID == "" {
 		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: meeting_id is required")
 	}
+	var rawData json.RawMessage
+	path := "/open-apis/vc/v1/realtime/endpoint?meeting_id=" + url.QueryEscape(meetingID)
+	if err := c.call(ctx, "realtime endpoint", http.MethodGet, path, nil, &rawData); err != nil {
+		return larkmeetingwire.RealtimeEndpoint{}, err
+	}
 	var out struct {
 		WebsocketURL      string `json:"websocket_url"`
 		WebsocketURLCamel string `json:"websocketUrl"`
 		WSURL             string `json:"ws_url"`
 		URL               string `json:"url"`
 	}
-	path := "/open-apis/vc/v1/realtime/endpoint?meeting_id=" + url.QueryEscape(meetingID)
-	if err := c.call(ctx, "realtime endpoint", http.MethodGet, path, nil, &out); err != nil {
-		return larkmeetingwire.RealtimeEndpoint{}, err
+	if len(rawData) > 0 && string(rawData) != "null" {
+		if err := json.Unmarshal(rawData, &out); err != nil {
+			return larkmeetingwire.RealtimeEndpoint{}, err
+		}
 	}
 	wsURL := firstNonEmptyString(out.WebsocketURL, out.WebsocketURLCamel, out.WSURL, out.URL)
 	if wsURL == "" {
-		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: response did not contain websocket_url")
+		return larkmeetingwire.RealtimeEndpoint{}, NewMissingRealtimeEndpointError(safeTopLevelKeys(rawData))
 	}
 	return larkmeetingwire.NewRealtimeEndpoint(wsURL), nil
 }
 
+// safeTopLevelKeys extracts up to 12 sorted top-level JSON object key names (never values), keeping only safe
+// identifier characters so diagnostics cannot leak tokens or URLs even if an upstream puts data in a key.
+func safeTopLevelKeys(raw json.RawMessage) []string {
+	var obj map[string]json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		if isSafeDiagnosticKey(k) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	if len(keys) > 12 {
+		keys = keys[:12]
+	}
+	return keys
+}
+
+func isSafeDiagnosticKey(k string) bool {
+	if k == "" || len(k) > 48 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		ch := k[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 type rawMeetingDetail struct {
-	ID           string                  `json:"id"`
-	MeetingID    string                  `json:"meeting_id"`
-	MeetingNo    string                  `json:"meeting_no"`
-	Topic        string                  `json:"topic"`
-	Status       flexInt64               `json:"status"`
-	StartTime    flexInt64               `json:"start_time"`
-	EndTime      flexInt64               `json:"end_time"`
-	Participants []rawMeetingParticipant `json:"participants"`
+	ID               string                  `json:"id"`
+	MeetingID        string                  `json:"meeting_id"`
+	MeetingNo        string                  `json:"meeting_no"`
+	Topic            string                  `json:"topic"`
+	Status           flexInt64               `json:"status"`
+	StartTime        flexInt64               `json:"start_time"`
+	EndTime          flexInt64               `json:"end_time"`
+	ParticipantCount flexInt64               `json:"participant_count"`
+	Participants     []rawMeetingParticipant `json:"participants"`
 }
 
 type rawMeetingParticipant struct {
-	ID        flexID    `json:"id"`
-	OpenID    string    `json:"open_id"`
-	UserName  string    `json:"user_name"`
-	Name      string    `json:"name"`
-	UserType  flexInt64 `json:"user_type"`
-	JoinTime  flexInt64 `json:"join_time"`
-	LeaveTime flexInt64 `json:"leave_time"`
+	ID             flexID    `json:"id"`
+	OpenID         string    `json:"open_id"`
+	UserName       string    `json:"user_name"`
+	Name           string    `json:"name"`
+	UserType       flexInt64 `json:"user_type"`
+	Status         flexInt64 `json:"status"`
+	JoinTime       flexInt64 `json:"join_time"`
+	FirstJoinTime  flexInt64 `json:"first_join_time"`
+	LeaveTime      flexInt64 `json:"leave_time"`
+	FinalLeaveTime flexInt64 `json:"final_leave_time"`
 }
 
 func (p rawMeetingParticipant) openID() string {
@@ -828,6 +933,13 @@ type rawParticipantActivityItem struct {
 	User        rawMeetingUser `json:"user"`
 	ID          flexID         `json:"id"`
 	UserName    string         `json:"user_name"`
+	EventID     string         `json:"event_id"`
+	ItemID      string         `json:"item_id"`
+	TimeMs      flexInt64      `json:"time_ms"`
+	Time        flexInt64      `json:"time"`
+	CreateTime  flexInt64      `json:"create_time"`
+	JoinTime    flexInt64      `json:"join_time"`
+	LeaveTime   flexInt64      `json:"leave_time"`
 }
 
 func (p rawMeetingEventPayload) hasItems() bool {
@@ -840,8 +952,12 @@ func (p rawMeetingEventPayload) hasItems() bool {
 }
 
 type rawMeetingEvent struct {
+	EventID           string                  `json:"event_id"`
 	EventType         string                  `json:"event_type"`
 	ActivityEventType string                  `json:"activity_event_type"`
+	TimeMs            flexInt64               `json:"time_ms"`
+	CreateTime        flexInt64               `json:"create_time"`
+	Time              flexInt64               `json:"time"`
 	Payload           *rawMeetingEventPayload `json:"payload"`
 	rawMeetingEventPayload
 }
@@ -964,6 +1080,8 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					Action:   larkmeetingwire.ParticipantJoined,
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
+					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.JoinTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
 				})
 			}
 		case "participant_left":
@@ -977,6 +1095,8 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					Action:   larkmeetingwire.ParticipantLeft,
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
+					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.LeaveTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
 				})
 			}
 		case "participant_meeting_ended", "meeting_ended":

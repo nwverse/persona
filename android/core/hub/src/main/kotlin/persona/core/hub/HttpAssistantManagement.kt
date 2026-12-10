@@ -5,6 +5,7 @@ import persona.core.contracts.decodeStandingAuthorizations
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.MemoryDreamStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -44,16 +45,17 @@ class HttpAssistantManagement private constructor(
     private suspend fun request(
         method: String, segments: List<String>, body: JsonElement? = null, client: OkHttpClient = http,
         query: Map<String, String> = emptyMap(),
+        manager: String? = pinnedManager,
     ): JsonObject {
         checkScope()
         val url = base.newBuilder().apply {
             segments.forEach(::addPathSegment)
             query.forEach { (name, value) -> addQueryParameter(name, value) }
-            pinnedManager?.let { setQueryParameter(ManagerQuery, it) }
+            manager?.let { setQueryParameter(ManagerQuery, it) }
         }.build().withRequestManager()
         val payload = body?.toString()?.toRequestBody("application/json".toMediaType())
         val request = Request.Builder().url(url).header("Authorization", "Bearer $token")
-            .apply { pinnedManager?.takeIf(String::isNotBlank)?.let { header(ManagerHeader, it) } }
+            .apply { manager?.takeIf(String::isNotBlank)?.let { header(ManagerHeader, it) } }
             .method(method, payload).build()
         return client.newCall(request).awaitResponse().use { response ->
             checkScope()
@@ -152,6 +154,52 @@ class HttpAssistantManagement private constructor(
     override suspend fun config(): AssistantConfig = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig =
         JsonCodec.decodeFromJsonElement(assistant("PUT", body = JsonCodec.encodeToJsonElement(update)))
+
+    override suspend fun modelRoles(): ModelRolesView = roleRequest("GET")
+
+    override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput): ModelRoleSave {
+        require(id.isNotBlank() && input.revision >= 0)
+        require(input.previousId != SUPERVISE_ROLE || id == SUPERVISE_ROLE)
+        require(id == SUPERVISE_ROLE || !input.inherit)
+        require(id != SUPERVISE_ROLE || input.default != true)
+        return writeModelRole { roleRequest("PUT", id, body = input.toJson()) }
+    }
+
+    override suspend fun deleteModelRole(id: String, revision: Long): ModelRoleSave {
+        require(id.isNotBlank() && id != SUPERVISE_ROLE && revision >= 0)
+        return writeModelRole { roleRequest("DELETE", id, query = mapOf("revision" to revision.toString())) }
+    }
+
+    private suspend fun roleRequest(
+        method: String,
+        id: String? = null,
+        body: JsonObject? = null,
+        query: Map<String, String> = emptyMap(),
+    ): ModelRolesView {
+        // Settings and chat hide the feature from their shared snapshot. Recheck the selected
+        // assistant before sending a request from a sheet or composer that may have been open.
+        val config = config()
+        val owner = config.manager?.takeIf(String::isNotBlank)
+        if (config.collaborationRoles != true ||
+            (pinnedManager?.isNotBlank() == true && owner != null && owner != pinnedManager)
+        ) throw ModelRolesUnavailable()
+        return JsonCodec.decodeFromJsonElement(
+            request(
+                method,
+                listOf("api", "v1", "model-roles") + listOfNotNull(id),
+                body,
+                query = query,
+                manager = owner ?: pinnedManager.orEmpty(),
+            ),
+        )
+    }
+
+    private suspend fun writeModelRole(write: suspend () -> ModelRolesView): ModelRoleSave = try {
+        ModelRoleSave.Saved(write())
+    } catch (failure: HubFailure) {
+        if (failure.status == 409) ModelRoleSave.Conflict else throw failure
+    }
+
     override suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = try {
         JsonCodec.decodeFromJsonElement(assistant("GET", "settings", "model-led-bundle"))
     } catch (failure: HubFailure) {
@@ -408,6 +456,17 @@ class HttpAssistantManagement private constructor(
     override suspend fun memory(): List<MemoryFile> = assistant("GET", "memory").list("files")
     override suspend fun memoryCards(): List<MemoryFile> =
         request("GET", listOf("api", "v1", "assistant", "memory"), query = mapOf("view" to "cards")).list("files")
+    override suspend fun memoryDreams(): MemoryDreamStatus? = try {
+        JsonCodec.decodeFromJsonElement(assistant("GET", "memory", "dreams"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 403 || failure.status == 405) null else throw failure
+    }
+    override suspend fun undoMemoryDream(id: String): MemoryDreamStatus = try {
+        JsonCodec.decodeFromJsonElement(assistant("POST", "memory", "dreams", memoryName(id), "undo", body = buildJsonObject { }))
+    } catch (failure: HubFailure) {
+        // A refusal could carry more history than the bounded error body. Read the authoritative result.
+        if (failure.status == 409) memoryDreams() ?: throw failure else throw failure
+    }
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -243,6 +244,9 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
 				continue
 			}
+			if cid := strings.TrimSpace(row.CreationID()); cid != "" && cid != e.journal.Plan.Source.TodoID {
+				continue
+			}
 			if row.SourceKind != proto.SourceRuntime && !row.StartedByPersona {
 				continue
 			}
@@ -319,7 +323,7 @@ func (e *workspaceExecutor) launchMatchesWorkspace(cwd string) bool {
 		return false
 	}
 	root := e.journal.Plan.RootPath
-	if workspaceSamePath(cwd, root) {
+	if managedworkspace.SamePath(cwd, root) {
 		return true
 	}
 	return within(realPath(filepath.Clean(cwd)), realPath(root))

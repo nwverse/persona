@@ -34,11 +34,12 @@ const gone = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code
 import { hubHas, useStore } from "../../lib/store";
 import { useFsLive } from "../../lib/use-fs-live";
 import { NARROW, useMedia } from "../../lib/viewport";
-import { Button, copyText, cx, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
+import { Button, copyText, cx, EASE, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
+import { returnFocus, useEscapeClose } from "../../ui/overlay";
 import { SearchField } from "../../ui/SearchField";
-import { scrollBehavior } from "../../ui/stream/motion";
+import { prefersReducedMotion, scrollBehavior } from "../../ui/stream/motion";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { HeaderActions, type HeaderAction } from "../../ui/HeaderActions";
@@ -52,6 +53,8 @@ import { Empty, FileGlyph, GitDot, GitBadge, useStoredFlag } from "./files/parts
 
 type Listed = { at: string; listing?: FsListing; error?: string };
 type OpenFile = { path: string; line?: number; to?: number; markdown?: MarkdownAnchor };
+
+const scopeKey = (a: string, b: string) => `${a}\u0000${b}`;
 
 const NON_TEXT_INPUT = new Set(["checkbox", "radio", "button", "submit", "reset", "range", "file", "image", "color"]);
 
@@ -99,10 +102,26 @@ export function FilesPanel({
   const backToPanel = useSidePanelBack();
   // Where it starts: `path` (a folder to open at) or the session's folder; Back / Forward walk what was shown since.
   const startDir = path || cwd;
-  const [history, setHistory] = useState<FilesHistory>({ current: startDir, back: [], forward: [] });
-  useEffect(() => setHistory({ current: startDir, back: [], forward: [] }), [startDir]);
+  const historyScope = scopeKey(mid, startDir);
+  const [historyState, setHistoryState] = useState<{ scope: string; value: FilesHistory }>(() => ({
+    scope: historyScope,
+    value: { current: startDir, back: [], forward: [] },
+  }));
+  const history = useMemo(
+    () => (historyState.scope === historyScope ? historyState.value : { current: startDir, back: [], forward: [] }),
+    [historyState, historyScope, startDir],
+  );
+  const setHistory = useCallback(
+    (next: FilesHistory | ((h: FilesHistory) => FilesHistory)) =>
+      setHistoryState((cur) => {
+        const base = cur.scope === historyScope ? cur.value : { current: startDir, back: [], forward: [] };
+        return { scope: historyScope, value: typeof next === "function" ? next(base) : next };
+      }),
+    [historyScope, startDir],
+  );
+  useEffect(() => setHistoryState({ scope: historyScope, value: { current: startDir, back: [], forward: [] } }), [historyScope, startDir]);
   const dir = history.current;
-  const go = useCallback((p: string) => onBrowse ? onBrowse(p) : setHistory((h) => historyGo(h, p)), [onBrowse]);
+  const go = useCallback((p: string) => onBrowse ? onBrowse(p) : setHistory((h) => historyGo(h, p)), [onBrowse, setHistory]);
   const machine = useStore((s) => s.machines.find((m) => m.id === mid));
   const home = machine?.home;
   const [highlight, setHighlight] = useState(marked);
@@ -129,8 +148,20 @@ export function FilesPanel({
   const [reloads, setReloads] = useState(0);
   const [dirTick, setDirTick] = useState(0); // the folder shown changed on the computer (drill-in view)
   const [gitTick, setGitTick] = useState(0); // the folder's Git status did
-  const [git, setGit] = useState<GitStatus | null>(null);
-  const [open, setOpen] = useState<OpenFile[]>(file ? [{ path: file, line, to, markdown }] : []); // files opened in the workbench, newest last
+  const gitScope = scopeKey(mid, cwd);
+  const [gitState, setGitState] = useState<{ scope: string; status: GitStatus | null }>({ scope: gitScope, status: null });
+  const git = gitState.scope === gitScope ? gitState.status : null;
+  const initialOpen = useMemo<OpenFile[]>(() => (file ? [{ path: file, line, to, markdown }] : []), [file, line, to, markdown]);
+  const [openState, setOpenState] = useState<{ mid: string; files: OpenFile[] }>(() => ({ mid, files: initialOpen })); // files opened in the workbench, newest last
+  const open = openState.mid === mid ? openState.files : initialOpen;
+  const setOpen = useCallback(
+    (next: OpenFile[] | ((o: OpenFile[]) => OpenFile[])) =>
+      setOpenState((cur) => {
+        const base = cur.mid === mid ? cur.files : initialOpen;
+        return { mid, files: typeof next === "function" ? next(base) : next };
+      }),
+    [mid, initialOpen],
+  );
   const [treePref, setTreePref] = useState<boolean | null>(null);
   // whether the tree shows beside a file on a wide panel, as last chosen there (kept in this browser, #25359); a narrow
   // panel's tree covers the file, so it starts hidden there whatever was chosen
@@ -140,6 +171,10 @@ export function FilesPanel({
   });
   // Opening a picture starts with the tree hidden. Expanding it for that picture leaves the regular file preference intact.
   const [imageWithTree, setImageWithTree] = useState<OpenFile | null>(null);
+  const [headerPopoverOpen, setHeaderPopoverOpen] = useState(false);
+  const headerPopoverId = useId();
+  const headerTriggerRef = useRef<HTMLButtonElement>(null);
+  const headerPopoverRef = useRef<HTMLDivElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
   useLayoutEffect(() => {
@@ -179,6 +214,17 @@ export function FilesPanel({
   const [selection, setSelection] = useState<{ scope: object; items: Map<string, OpTarget> } | null>(null);
   const [rowMenu, setRowMenu] = useState<{ scope: object; x: OpTarget; at: MenuAt; open: () => void } | null>(null);
   const [dropDir, setDropDir] = useState<string | null>(null);
+  const prevMid = useRef(mid);
+  useEffect(() => {
+    if (prevMid.current === mid) return;
+    prevMid.current = mid;
+    setOpenState({ mid, files: initialOpen });
+    setHeaderPopoverOpen(false);
+    setNewKind(null);
+    setInfo(null);
+    setPerm(null);
+    setDropDir(null);
+  }, [mid, initialOpen]);
   const endSelect = useCallback(() => setSelection(null), []);
   useEffect(() => endSelect(), [dir, tree, endSelect]); // a selection is of the folder shown
   // Changing files: what changed is listed again (the live watch would too, a moment later), and a selection is done.
@@ -244,29 +290,39 @@ export function FilesPanel({
   const keptStart = kept && path && path !== cwd ? path : undefined;
   const startGone = useCallback(() => {
     if (keptStart) setHistory((h) => (h.current === keptStart ? { current: cwd, back: [], forward: [] } : h));
-  }, [keptStart, cwd]);
+  }, [keptStart, cwd, setHistory]);
   const treeRoot = dir === "~" && home ? home : dir.startsWith("~/") && home ? home + dir.slice(1) : dir;
   const reveal = useMemo(() => revealDirs(treeRoot, viewing?.path), [treeRoot, viewing?.path]);
 
   useEffect(() => {
     if (readOnly || !dir || tree) return;
+    const key = scopeKey(mid, dir);
+    setListed((m) => {
+      if (!m[key]?.error || m[key]?.listing) return m;
+      const next = { ...m };
+      delete next[key];
+      return next;
+    });
     const ac = new AbortController();
     api<FsListing>(`/machines/${enc(mid)}/fs?path=${enc(dir)}&cwd=${enc(cwd)}`, { signal: ac.signal })
-      .then((l) => setListed((m) => ({ ...m, [dir]: { at: dir, listing: l } })))
+      .then((l) => setListed((m) => ({ ...m, [key]: { at: dir, listing: l } })))
       .catch((e) => {
         if (isAbort(e)) return;
         if (gone(e) && dir === keptStart) startGone();
-        else setListed((m) => ({ ...m, [dir]: { at: dir, listing: m[dir]?.listing, error: errorText(e) } }));
+        else setListed((m) => ({ ...m, [key]: { at: dir, listing: m[key]?.listing, error: errorText(e) } }));
       });
     return () => ac.abort();
   }, [mid, cwd, dir, reloads, dirTick, tree, readOnly, keptStart, startGone]);
 
   useEffect(() => {
     if (readOnly || !cwd) return;
+    const scope = scopeKey(mid, cwd);
     const ac = new AbortController();
     api<GitStatus>(`/machines/${enc(mid)}/git/status?cwd=${enc(cwd)}`, { signal: ac.signal })
-      .then(setGit)
-      .catch(() => {}); // marks are extra: without Git the list is the same
+      .then((status) => setGitState({ scope, status }))
+      .catch((e) => {
+        if (!isAbort(e)) setGitState({ scope, status: null });
+      }); // marks are extra: without Git the list is the same
     return () => ac.abort();
   }, [mid, cwd, reloads, gitTick, readOnly]);
 
@@ -276,7 +332,7 @@ export function FilesPanel({
     if (!readOnly && !tree && dir && c.dirs.includes(dir)) setDirTick((n) => n + 1);
   });
 
-  const here = listed[dir];
+  const here = listed[scopeKey(mid, dir)];
   // The folder as the computer names it (absolute) once listed; the home for "~" before that.
   const shown = here?.listing?.path ?? treeRoot;
   const sessionFolder = cwd.startsWith("/") ? cwd.replace(/\/+$/, "") || "/" : null;
@@ -297,42 +353,81 @@ export function FilesPanel({
       toast(t("files-nav.terminal_failed", { error: errorText(e) }), "error");
     }
   };
-  // A broken link says what it says (Info); a folder opens; a file opens in the viewer.
-  const enter = (e: FsEntry) => (e.link_broken ? setInfo({ path: joinPath(shown, e.name), entry: e }) : e.dir ? go(joinPath(shown, e.name)) : setOpen([{ path: joinPath(shown, e.name) }]));
-  // Switching files from the workbench tree updates the viewer in place; on compact panels, collapse the overlay tree.
-  const selectFile = useCallback(
-    (p: string) => {
-      setOpen([{ path: p }]);
-      if (compact && !isImagePath(p)) setTreePref(false);
-    },
-    [compact],
-  );
-
-  // A path the viewer links to: a folder already listed opens in the list, anything else in the viewer.
-  const openPath = (p: string) => {
-    if (listed[p]?.listing) {
-      setOpen([]);
-      go(p);
-    } else setOpen((o) => [...o, { path: p }]);
-  };
-  // The viewer's Show in Files: back to the list, at the file's folder, the file marked.
-  const showInFolder = (p: string) => {
-    setOpen([]);
-    go(dirName(p) || "/");
-    setHighlight(fileName(p));
-  };
-  const goTo = (p: string, isDir: boolean) => (isDir ? go(p) : showInFolder(p));
-
   const entries = (here?.listing?.entries ?? []).filter((e) => showHidden || !e.name.startsWith("."));
   const changes = git?.is_repo ? git.files.length : 0;
   const sync = aheadBehind(git);
   // a file the panel came back with is one opened from the list: Back returns to it
   const canGoBackInViewer = open.length > 1 || ((!file || kept) && open.length > 0);
   const canShowTree = Boolean(dir && !readOnly);
-  const showWorkbenchTree = Boolean(viewing && canShowTree && (workbenchTreePref ?? !compact) && (tree || compact || workbenchTreePref === true));
+  const wantsWorkbenchTree = Boolean(viewing && canShowTree && (workbenchTreePref ?? !compact) && (tree || compact || workbenchTreePref === true));
+  const showHeaderPopover = Boolean(viewing && canShowTree && headerPopoverOpen);
+  const showWorkbenchTree = Boolean(wantsWorkbenchTree && !showHeaderPopover);
   const splitWorkbench = Boolean(showWorkbenchTree && !compact);
   const overlayTree = Boolean(showWorkbenchTree && compact);
   const showBrowserPane = !viewing || showWorkbenchTree;
+
+  // A broken link says what it says (Info); a folder opens; a file opens in the viewer.
+  const enter = (e: FsEntry) => (e.link_broken ? setInfo({ path: joinPath(shown, e.name), entry: e }) : e.dir ? go(joinPath(shown, e.name)) : setOpen([{ path: joinPath(shown, e.name) }]));
+  // Switching files from the workbench tree or header popover updates the viewer in place; transient overlays close without touching WORKBENCH_TREE_KEY.
+  const selectFile = useCallback(
+    (p: string) => {
+      setOpen([{ path: p }]);
+      setHeaderPopoverOpen(false);
+      if (overlayTree && !isImagePath(p)) setTreePref(false);
+    },
+    [overlayTree, setOpen],
+  );
+  const openFindHit = useCallback(
+    (hit: NameHit) => {
+      const full = joinPath(shown, hit.path);
+      if (hit.dir) go(full);
+      else selectFile(full);
+    },
+    [shown, go, selectFile],
+  );
+  const closeHeaderPopover = useCallback(() => {
+    const el = headerPopoverRef.current;
+    setHeaderPopoverOpen(false);
+    if (el) returnFocus(el, headerTriggerRef.current);
+  }, []);
+  const toggleHeaderPopover = () => {
+    if (showHeaderPopover) closeHeaderPopover();
+    else setHeaderPopoverOpen(true);
+  };
+  const pinPopoverToSide = () => {
+    setHeaderPopoverOpen(false);
+    setWorkbenchTree(true);
+  };
+  useEscapeClose(showHeaderPopover, closeHeaderPopover);
+  useEffect(() => {
+    if (!showHeaderPopover) return;
+    const down = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (headerPopoverRef.current?.contains(target) || headerTriggerRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest("[data-menu],[role=menu],[role=dialog],[role=alertdialog]")) return;
+      setHeaderPopoverOpen(false);
+    };
+    addEventListener("pointerdown", down, true);
+    return () => removeEventListener("pointerdown", down, true);
+  }, [showHeaderPopover]);
+
+  // A path the viewer links to: a folder already listed opens in the list, anything else in the viewer.
+  const openPath = (p: string) => {
+    setHeaderPopoverOpen(false);
+    if (listed[scopeKey(mid, p)]?.listing) {
+      setOpen([]);
+      go(p);
+    } else setOpen((o) => [...o, { path: p }]);
+  };
+  // The viewer's Show in Files: back to the list, at the file's folder, the file marked.
+  const showInFolder = (p: string) => {
+    setHeaderPopoverOpen(false);
+    setOpen([]);
+    go(dirName(p) || "/");
+    setHighlight(fileName(p));
+  };
+  const goTo = (p: string, isDir: boolean) => (isDir ? go(p) : showInFolder(p));
   const treePaneId = useId();
   // where an upload goes when no folder row is meant: the folder shown (the tree's root)
   const here_dir = writable ? dir : "";
@@ -379,6 +474,45 @@ export function FilesPanel({
     ...fileActions.map((item, index) => ({ ...item, divider: index === 0 })),
     { key: "select", label: t("files-ops.select"), checked: selecting, divider: fileActions.length === 0, onSelect: () => (selecting ? endSelect() : setSelection({ scope: ops.scope, items: new Map() })) },
   ];
+  const sharedBrowserProps = {
+    mid,
+    sid,
+    cwd,
+    dir,
+    shown,
+    home,
+    sessionFolder,
+    writable,
+    here,
+    entries,
+    highlight,
+    history,
+    treeRoot,
+    reveal,
+    activePath: viewing?.path,
+    showHidden,
+    git,
+    reloads,
+    readOnly,
+    query,
+    finding,
+    hereDir: here_dir,
+    dropDir,
+    canUpload: ops.canUpload,
+    rowOps,
+    onRootGone: keptStart && dir === keptStart ? startGone : undefined,
+    onBack: () => setHistory(historyBack),
+    onForward: () => setHistory(historyForward),
+    onGo: go,
+    onQueryChange: setQuery,
+    onOpenFindHit: openFindHit,
+    onSelectFile: selectFile,
+    onEnterEntry: enter,
+    onShowHidden: () => setShowHidden(true),
+    onReload: () => setReloads((n) => n + 1),
+    onDropDirChange: setDropDir,
+    onUpload: (files: File[], targetDir: string) => ops.upload(files, targetDir),
+  };
 
   return (
     <div
@@ -449,85 +583,7 @@ export function FilesPanel({
           />
         )}
         {selecting && <SelectionBar ops={ops} selected={[...selected.values()]} onClear={endSelect} />}
-        <PathBar
-          shown={shown}
-          home={home}
-          session={sessionFolder}
-          writable={writable || !here?.listing}
-          stacked={showWorkbenchTree}
-          history={history}
-          onBack={() => setHistory(historyBack)}
-          onForward={() => setHistory(historyForward)}
-          go={go}
-        />
-        <FindField folder={fileName(shown) || shown} value={query} onChange={setQuery} />
-        <div
-          className="relative flex min-h-0 flex-1 flex-col"
-          // files from the computer upload into the folder under the pointer (a folder row, else the one shown)
-          onDragOver={(e) => {
-            if (!ops.canUpload || !here_dir || !dragHasFiles(e)) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "copy";
-            const over = (e.target as HTMLElement).closest<HTMLElement>("[data-drop-dir]")?.dataset.dropDir;
-            setDropDir(over ?? here_dir);
-          }}
-          onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropDir(null)}
-          onDrop={(e) => {
-            if (!dropDir) return;
-            e.preventDefault();
-            ops.upload(Array.from(e.dataTransfer.files), dropDir);
-            setDropDir(null);
-          }}
-        >
-        {dropDir && <DropHint dir={dropDir} />}
-        <div className="scrollbar-thin flex min-h-0 flex-1 flex-col overflow-y-auto" key={finding ? "find" : tree || showWorkbenchTree ? `tree:${treeRoot}` : dir}>
-          {finding ? (
-            <FindResults mid={mid} dir={shown} query={query} onOpen={(hit) => (hit.dir ? go(joinPath(shown, hit.path)) : setOpen([{ path: joinPath(shown, hit.path) }]))} />
-          ) : tree || showWorkbenchTree ? (
-            treeRoot ? (
-              <FilesTree
-                mid={mid}
-                sid={sid}
-                cwd={cwd}
-                root={treeRoot}
-                reveal={reveal}
-                activePath={viewing?.path}
-                showHidden={showHidden}
-                git={git}
-                reloads={reloads}
-                onOpenFile={selectFile}
-                onShowHidden={() => setShowHidden(true)}
-                onRootGone={keptStart && dir === keptStart ? startGone : undefined}
-                rowOps={readOnly ? undefined : rowOps}
-              />
-            ) : (
-              <Empty icon="folder" title={t("session-filespanel.no_dir")} />
-            )
-          ) : here?.listing ? (
-            <div className="py-1" style={{ animation: "fade-in 160ms ease-out both" }}>
-              {entries.length === 0 && (
-                <Empty
-                  icon="folder"
-                  title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
-                  action={here.listing.entries.length ? <Button onClick={() => setShowHidden(true)}>{t("session-filespanel.show_hidden")}</Button> : undefined}
-                />
-              )}
-              {entries.map((e) => (
-                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => enter(e)} ops={rowOps} />
-              ))}
-              {here.listing.truncated && <p className="px-4 py-2 text-[11.5px] text-ink-3">{t("session-filespanel.truncated")}</p>}
-            </div>
-          ) : here?.error ? (
-            <Empty icon="folder" title={t("session-filespanel.open_failed")} detail={here.error} action={<Button icon="retry" onClick={() => setReloads((n) => n + 1)}>{t("session-filespanel.retry")}</Button>} />
-          ) : !dir ? (
-            <Empty icon="folder" title={t("session-filespanel.no_dir")} />
-          ) : (
-            <div className="flex h-40 items-center justify-center">
-              <Loading label={t("session-filespanel.reading")} />
-            </div>
-          )}
-        </div>
-        </div>
+        <FilesBrowserContent {...sharedBrowserProps} stacked={showWorkbenchTree} treeMode={tree || showWorkbenchTree} />
       </div>
       )}
       {rowMenu?.scope === ops.scope && (
@@ -587,7 +643,7 @@ export function FilesPanel({
       {viewing && (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FileView
-            key={viewing.path}
+            key={scopeKey(mid, viewing.path)}
             mid={mid}
             sid={sid || undefined}
             path={viewing.path}
@@ -601,12 +657,36 @@ export function FilesPanel({
                 <IconButton
                   icon="sidebar"
                   label={showWorkbenchTree ? t("files-tree.hideTree") : t("files-tree.showTree")}
-                  onClick={() => setWorkbenchTree(!showWorkbenchTree)}
+                  onClick={() => {
+                    if (showHeaderPopover) {
+                      setHeaderPopoverOpen(false);
+                      setWorkbenchTree(true);
+                    } else {
+                      setWorkbenchTree(!showWorkbenchTree);
+                    }
+                  }}
                   pressed={showWorkbenchTree}
                 />
               ) : undefined
             }
-            onBack={canGoBackInViewer ? () => setOpen((o) => o.slice(0, -1)) : undefined}
+            titleTrigger={
+              canShowTree
+                ? {
+                    expanded: showHeaderPopover,
+                    controls: headerPopoverId,
+                    onClick: toggleHeaderPopover,
+                    buttonRef: headerTriggerRef,
+                  }
+                : undefined
+            }
+            onBack={
+              canGoBackInViewer
+                ? () => {
+                    setHeaderPopoverOpen(false);
+                    setOpen((o) => o.slice(0, -1));
+                  }
+                : undefined
+            }
             // the file the panel came back with, gone since: its folder instead of a page saying so
             onMissing={kept && viewing.path === file ? () => setOpen((o) => o.filter((x) => x.path !== file)) : undefined}
             onClose={onClose}
@@ -615,7 +695,196 @@ export function FilesPanel({
           />
         </div>
       )}
+      {showHeaderPopover && (
+        <div
+          ref={headerPopoverRef}
+          id={headerPopoverId}
+          role="dialog"
+          aria-label={t("files-tree.tree")}
+          data-testid="file-header-tree-popover"
+          tabIndex={-1}
+          className="absolute top-14 left-2 z-30 mt-1 flex max-h-[min(60vh,480px,calc(100%-4.5rem))] w-[320px] max-w-[calc(100%-16px)] flex-col overflow-hidden rounded-card border border-line bg-page shadow-overlay outline-none"
+          style={{
+            animation: prefersReducedMotion() ? undefined : `pop-in 160ms ${EASE} both`,
+            transformOrigin: "top left",
+          }}
+        >
+          <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-3">
+            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink">{t("session-filespanel.title")}</span>
+            {!compact && !wantsWorkbenchTree && <IconButton icon="sidebar" label={t("files-tree.pinToSide")} onClick={pinPopoverToSide} />}
+            <IconButton icon="x" label={t("common.close")} onClick={closeHeaderPopover} />
+          </div>
+          <FilesBrowserContent {...sharedBrowserProps} stacked treeMode />
+        </div>
+      )}
     </div>
+  );
+}
+
+/** Shared browser body (PathBar + FindField + FilesTree / FindResults / drill-in list) reused across full view, split pane, narrow drawer, and header popover. */
+function FilesBrowserContent({
+  mid,
+  sid,
+  cwd,
+  dir,
+  shown,
+  home,
+  sessionFolder,
+  writable,
+  here,
+  entries,
+  highlight,
+  history,
+  stacked,
+  treeMode,
+  treeRoot,
+  reveal,
+  activePath,
+  showHidden,
+  git,
+  reloads,
+  readOnly,
+  query,
+  finding,
+  hereDir,
+  dropDir,
+  canUpload,
+  rowOps,
+  onRootGone,
+  onBack,
+  onForward,
+  onGo,
+  onQueryChange,
+  onOpenFindHit,
+  onSelectFile,
+  onEnterEntry,
+  onShowHidden,
+  onReload,
+  onDropDirChange,
+  onUpload,
+}: {
+  mid: string;
+  sid: string;
+  cwd: string;
+  dir: string;
+  shown: string;
+  home?: string;
+  sessionFolder: string | null;
+  writable: boolean;
+  here?: Listed;
+  entries: FsEntry[];
+  highlight?: string;
+  history: FilesHistory;
+  stacked: boolean;
+  treeMode: boolean;
+  treeRoot: string;
+  reveal: string[];
+  activePath?: string;
+  showHidden: boolean;
+  git: GitStatus | null;
+  reloads: number;
+  readOnly?: boolean;
+  query: string;
+  finding: boolean;
+  hereDir: string;
+  dropDir: string | null;
+  canUpload: boolean;
+  rowOps: RowOps;
+  onRootGone?: () => void;
+  onBack: () => void;
+  onForward: () => void;
+  onGo: (p: string) => void;
+  onQueryChange: (v: string) => void;
+  onOpenFindHit: (hit: NameHit) => void;
+  onSelectFile: (p: string) => void;
+  onEnterEntry: (e: FsEntry) => void;
+  onShowHidden: () => void;
+  onReload: () => void;
+  onDropDirChange: (dir: string | null) => void;
+  onUpload: (files: File[], dir: string) => void;
+}) {
+  return (
+    <>
+      <PathBar
+        shown={shown}
+        home={home}
+        session={sessionFolder}
+        writable={writable || !here?.listing}
+        stacked={stacked}
+        history={history}
+        onBack={onBack}
+        onForward={onForward}
+        go={onGo}
+      />
+      <FindField folder={fileName(shown) || shown} value={query} onChange={onQueryChange} />
+      <div
+        className="relative flex min-h-0 flex-1 flex-col"
+        // files from the computer upload into the folder under the pointer (a folder row, else the one shown)
+        onDragOver={(e) => {
+          if (!canUpload || !hereDir || !dragHasFiles(e)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          const over = (e.target as HTMLElement).closest<HTMLElement>("[data-drop-dir]")?.dataset.dropDir;
+          onDropDirChange(over ?? hereDir);
+        }}
+        onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && onDropDirChange(null)}
+        onDrop={(e) => {
+          if (!dropDir) return;
+          e.preventDefault();
+          onUpload(Array.from(e.dataTransfer.files), dropDir);
+          onDropDirChange(null);
+        }}
+      >
+        {dropDir && <DropHint dir={dropDir} />}
+        <div className="scrollbar-thin flex min-h-0 flex-1 flex-col overflow-y-auto" key={finding ? "find" : treeMode ? `tree:${mid}:${sid}:${cwd}:${treeRoot}` : `dir:${mid}:${dir}`}>
+          {finding ? (
+            <FindResults mid={mid} dir={shown} query={query} reloads={reloads} onOpen={onOpenFindHit} />
+          ) : treeMode ? (
+            treeRoot ? (
+              <FilesTree
+                mid={mid}
+                sid={sid}
+                cwd={cwd}
+                root={treeRoot}
+                reveal={reveal}
+                activePath={activePath}
+                showHidden={showHidden}
+                git={git}
+                reloads={reloads}
+                onOpenFile={onSelectFile}
+                onShowHidden={onShowHidden}
+                onRootGone={onRootGone}
+                rowOps={readOnly ? undefined : rowOps}
+              />
+            ) : (
+              <Empty icon="folder" title={t("session-filespanel.no_dir")} />
+            )
+          ) : here?.listing ? (
+            <div className="py-1" style={{ animation: "fade-in 160ms ease-out both" }}>
+              {entries.length === 0 && (
+                <Empty
+                  icon="folder"
+                  title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
+                  action={here.listing.entries.length ? <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button> : undefined}
+                />
+              )}
+              {entries.map((e) => (
+                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />
+              ))}
+              {here.listing.truncated && <p className="px-4 py-2 text-submeta text-ink-3">{t("session-filespanel.truncated")}</p>}
+            </div>
+          ) : here?.error ? (
+            <Empty icon="folder" title={t("session-filespanel.open_failed")} detail={here.error} action={<Button icon="retry" onClick={onReload}>{t("session-filespanel.retry")}</Button>} />
+          ) : !dir ? (
+            <Empty icon="folder" title={t("session-filespanel.no_dir")} />
+          ) : (
+            <div className="flex h-40 items-center justify-center">
+              <Loading label={t("session-filespanel.reading")} />
+            </div>
+          )}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -719,31 +988,60 @@ function FindField({ folder, value, onChange }: { folder: string; value: string;
 }
 
 /** The folder's files are read once a minute at most (fs/find), the folders they are in added, matched as typed. */
-const findLists = new Map<string, { at: number; hits: NameHit[]; truncated: boolean }>();
+const FIND_CACHE_MAX = 64;
+type FindCacheEntry = { at: number; hits: NameHit[]; truncated: boolean };
+const findLists = new Map<string, FindCacheEntry>();
 
-function FindResults({ mid, dir, query, onOpen }: { mid: string; dir: string; query: string; onOpen: (hit: NameHit) => void }) {
-  const key = `${mid}\u0000${dir}`;
-  const [list, setList] = useState(() => findLists.get(key));
-  const [error, setError] = useState("");
+function cacheFindList(key: string, entry: FindCacheEntry) {
+  findLists.delete(key);
+  findLists.set(key, entry);
+  while (findLists.size > FIND_CACHE_MAX) {
+    const oldest = findLists.keys().next().value;
+    if (oldest === undefined) break;
+    findLists.delete(oldest);
+  }
+}
+
+function freshFindList(key: string): FindCacheEntry | undefined {
+  const cached = findLists.get(key);
+  return cached && Date.now() - cached.at < 60_000 ? cached : undefined;
+}
+
+function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: string; query: string; reloads: number; onOpen: (hit: NameHit) => void }) {
+  const key = scopeKey(mid, dir);
+  const [retry, setRetry] = useState(0);
+  const [state, setState] = useState<{ key: string; list?: FindCacheEntry; error: string }>(() => ({
+    key,
+    list: freshFindList(key),
+    error: "",
+  }));
+  const lastReloads = useRef(reloads);
+  const lastRetry = useRef(retry);
   useEffect(() => {
-    const cached = findLists.get(key);
-    if (cached && Date.now() - cached.at < 60_000) {
-      setList(cached);
+    const force = reloads !== lastReloads.current || retry !== lastRetry.current;
+    lastReloads.current = reloads;
+    lastRetry.current = retry;
+    const cached = force ? undefined : freshFindList(key);
+    if (cached) {
+      setState({ key, list: cached, error: "" });
       return;
     }
+    setState({ key, list: undefined, error: "" });
     const ac = new AbortController();
-    setError("");
     api<{ files?: string[]; truncated?: boolean }>(`/machines/${enc(mid)}/fs/find?cwd=${enc(dir)}`, { signal: ac.signal })
       .then((r) => {
         const next = { at: Date.now(), hits: nameEntries(r.files ?? []), truncated: Boolean(r.truncated) };
-        findLists.set(key, next);
-        setList(next);
+        cacheFindList(key, next);
+        setState({ key, list: next, error: "" });
       })
-      .catch((e) => !isAbort(e) && setError(errorText(e)));
+      .catch((e) => !isAbort(e) && setState({ key, list: undefined, error: errorText(e) }));
     return () => ac.abort();
-  }, [mid, dir, key]);
+  }, [mid, dir, key, reloads, retry]);
+  const scoped = state.key === key ? state : undefined;
+  const list = scoped?.list;
+  const error = scoped?.error ?? "";
   const hits = useMemo(() => (list ? searchNames(list.hits, query) : []), [list, query]);
-  if (error) return <Empty icon="search" title={t("files-nav.find_failed")} detail={error} />;
+  if (error) return <Empty icon="search" title={t("files-nav.find_failed")} detail={error} action={<Button icon="retry" onClick={() => setRetry((n) => n + 1)}>{t("session-filespanel.retry")}</Button>} />;
   if (!list) return <div className="flex h-40 items-center justify-center"><Loading label={t("files-nav.finding")} /></div>;
   return (
     <div className="py-1" data-testid="files-find">

@@ -123,7 +123,8 @@ nonisolated enum AssistantEntries {
     static func status(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, plans: [String: TaskPlan], view: TodoSummary? = nil) -> Status {
         let st = todoStatus(todo, lookup: lookup, view: view)
         guard st == .notStarted, todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
-              let error = plan.tasks.first(where: { $0.todoID == todo.id })?.error, !error.isEmpty else { return st }
+              let task = plan.tasks.first(where: { $0.todoID == todo.id }), !task.isCoveredOrSkipped,
+              let error = task.error, !error.isEmpty else { return st }
         return .failed
     }
 
@@ -131,10 +132,11 @@ nonisolated enum AssistantEntries {
     static func startInFlight(_ todo: TodoItem, plans: [String: TaskPlan]) -> Bool {
         if todo.doneAt != nil || todo.failedToStart { return false }
         if todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
-           let error = plan.tasks.first(where: { $0.todoID == todo.id })?.error, !error.isEmpty { return false }
+           let task = plan.tasks.first(where: { $0.todoID == todo.id }),
+           task.isCoveredOrSkipped || !(task.error ?? "").isEmpty { return false }
         if todo.planID != nil { return true }
         return plans.values.contains { plan in
-            plan.state != .dismissed && plan.tasks.contains { $0.todoID == todo.id && ($0.error ?? "").isEmpty }
+            plan.state != .dismissed && plan.tasks.contains { $0.todoID == todo.id && ($0.error ?? "").isEmpty && !$0.isCoveredOrSkipped }
         }
     }
 
@@ -353,23 +355,24 @@ nonisolated enum AssistantEntries {
         var asking: [(row: Row, first: Date?)] = []
         var deciding: [Ranked] = [], verifying: [Ranked] = [], open: [Ranked] = [], shelved: [Ranked] = [], finished: [Finished] = []
         var starting: Set<String> = []
-        // failed starts whose work finished in a related to-do: closed, as the To-dos page has them (#3713)
-        let superseded = TodoTriageLogic.supersededFailedStarts(todos)
+        // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
+        let superseded = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
         for todo in todos {
             guard let when = at[todo.id] else { continue }
-            let active = todo.doneAt != nil ? [] : todo.activeAgents
+            let isSuperseded = superseded.contains(todo.id) || views[todo.id]?.isSuperseded == true
+            let active = (todo.doneAt != nil || isSuperseded) ? [] : todo.activeAgents
             let own = active.filter { home[pair($0.machineID, $0.sessionID)] == todo.id }
-            let all = Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
+            let all = isSuperseded ? .done : Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
             // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
             var mine = todo
             mine.agents = own
-            let liveStatus = own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup, view: views[todo.id])) : all
+            let liveStatus = isSuperseded ? .done : (own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup, view: views[todo.id])) : all)
             var status: Status = liveStatus == .notStarted && placementWaits[todo.id] != nil ? .waiting : liveStatus
-            if status == .notStarted, !todo.isDone, !todo.isCancelled, let rolled = activeSubtasks[todo.id] {
+            if status == .notStarted, !todo.isDone, !todo.isCancelled, !isSuperseded, let rolled = activeSubtasks[todo.id] {
                 status = rolled == .working ? .working : .waiting
             }
-            if status == .notStarted && Self.startInFlight(todo, plans: plans) { starting.insert(todo.id) }
+            if !isSuperseded, status == .notStarted && Self.startInFlight(todo, plans: plans) { starting.insert(todo.id) }
             // a card the task's supervising conversation holds (delegating) is that conversation's until it passes it up
             let routed = own.flatMap { asksOf[pair($0.machineID, $0.sessionID)] ?? [] }
             let asks = routed.filter { $0.delegating != true }
@@ -380,17 +383,17 @@ nonisolated enum AssistantEntries {
             let row = Row.task(id: todo.id, status: status, agents: active.count)
             let listed = { folded.formUnion(active.map { pair($0.machineID, $0.sessionID) }) }
             let triage = TodoTriageLogic.triage(todo, lookup: lookup, now: now, restoredAt: restored[todo.id],
-                                                superseded: superseded.contains(todo.id), view: views[todo.id])
+                                                superseded: isSuperseded, view: views[todo.id])
             let bucket = TodoTriageLogic.bucket(todo, triage)
             // First keep the legacy slot. Direct-user filtering removes rows from Needs You only; it never moves an
             // excluded permission, retry, failed start or supervisor review into In Progress.
             let legacyWaits = status == .failed ? bucket == .open && !supervised
-                : todo.doneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = awaitsDecision(todo, now: now)
-            let legacyDelivery = todo.doneAt == nil && todo.delivery?.waitsForOwner == true
+                : !isSuperseded && todo.doneAt == nil && (status == .needsYou || status == .interrupted) && !held
+            let legacyDecision = !isSuperseded && awaitsDecision(todo, now: now)
+            let legacyDelivery = !isSuperseded && todo.doneAt == nil && todo.delivery?.waitsForOwner == true
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
-            let decision = directAttention ? (status != .failed && directUserDecision(todo)) : legacyDecision
+            let decision = directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
             let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
             if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
             else if legacyWaits || legacyDecision || legacyDelivery {
@@ -412,11 +415,11 @@ nonisolated enum AssistantEntries {
                 listed()
             }
             // its supervisor's review is under way (not the owner's yet): in progress, whatever the To-dos page files it under
-            else if bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
-            else if bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
+            else if !isSuperseded, bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
+            else if !isSuperseded, bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
             // finished work handed out by a conversation, for a day after it finished, seen or not (#10922); a failed start
-            // that a related to-do finished is history, not news
-            else if triage.section == .justDone || triage.section == .done, status != .failed, !(todo.origin ?? "").isEmpty {
+            // that a related to-do covered is history, not news
+            else if !isSuperseded, triage.section == .justDone || triage.section == .done, triage.rule != .superseded, status != .failed, !(todo.origin ?? "").isEmpty {
                 let ended = TodoTriageLogic.finishedAt(todo, triage)
                 if ended > .distantPast, now.timeIntervalSince(ended) < TodoTriageLogic.justDone {
                     finished.append(Finished(row: row, fresh: showsJustFinished(todo, triage, now: now), at: ended))
@@ -502,6 +505,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     var needsYou: [Row] = []
     /// Calm To Verify (`user_check`) rows, separated from urgent Needs You (#23511).
     var verify: [Row] = []
+    var verificationBatch: AcceptAllVerifications.Request?
     var running: [Row] = []
     /// The not-started to-dos whose dispatch is still in flight; computed with the split, not again in each row's body.
     var starting: Set<String> = []
@@ -515,6 +519,8 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     var needsYouGroups: [NeedsYouGroup] = []
     /// The progress summary the hub pins in this conversation (#25535): the Summary entry's card; nil without one.
     var summary: ExtensionAssistantView?
+    /// In Progress rows folded into their parent's row (`foldRunning`): still counted.
+    var runningFolded = 0
 
     init() {}
 
@@ -538,10 +544,16 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         }
     }
 
-    /// The number its entry shows: its rows (shelved ones are not counted). Finished's is finished work, never open work;
+    /// The number its entry shows: its rows (shelved ones are not counted). Finished's is its rows nobody has opened yet
+    /// (fresh: the hub's `seen_at` before it finished), as the web's (#25668): finished work, never open work;
     /// Summary's the hub's `entry_count` (0, no number, from a hub without it).
     func count(_ tray: ActionTray) -> Int {
-        tray == .summary ? SummaryCard.count(summary) : rows(tray).count
+        switch tray {
+        case .summary: SummaryCard.count(summary)
+        case .running: running.count + runningFolded
+        case .finished: finished.filter(\.fresh).count
+        default: rows(tray).count
+        }
     }
 
     /// The entries the bar shows: Needs You and In Progress always; To Verify while there are `user_check` items (or
@@ -561,6 +573,47 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     /// Whether the open tray header offers a one-tap link into the 24-hour Finished list (never the summary's).
     func offersFinishedLink(for tray: ActionTray) -> Bool {
         tray != .finished && tray != .summary && !finished.isEmpty
+    }
+
+    /// In Progress lists one row per group of related tasks (#25668, the web's since #25173): a subtask whose ancestor is
+    /// also an In Progress row folds into that row, which opens onto it (`RowSteps`). Only the rows fold: the entry's
+    /// count stays every In Progress task's (`runningFolded`), until the hub says how many groups there are (the web
+    /// counts them itself; a count is the hub's to give). `parent`: a to-do's `part_of`. Needs You keeps each task's own row.
+    mutating func foldRunning(parent: (String) -> String?) {
+        let roots = Self.taskRoots(running.compactMap { if case .entry(.task(let id, _, _)) = $0 { id } else { nil } }, parent: parent)
+        let before = running.count
+        running = running.filter { row in
+            guard case .entry(.task(let id, _, _)) = row else { return true }
+            return roots[id, default: id] == id
+        }
+        runningFolded = before - running.count
+    }
+
+    /// Each task's highest ancestor among `ids`, through ancestors not among them (the web's `trayTaskRoots`): itself when
+    /// none is. Members of a cycle stay their own; a tail reaching a cycle joins its first listed member.
+    static func taskRoots(_ ids: [String], parent: (String) -> String?) -> [String: String] {
+        var roots = Dictionary(ids.map { ($0, $0) }, uniquingKeysWith: { a, _ in a })
+        guard roots.count > 1 else { return roots }
+        func up(_ id: String) -> String? {
+            let p = parent(id)?.trimmingCharacters(in: .whitespaces) ?? ""
+            return p.isEmpty ? nil : p
+        }
+        for id in roots.keys {
+            var path = [id]
+            var root = id
+            var next = up(id)
+            while let p = next {
+                if let cycle = path.firstIndex(of: p) {
+                    root = cycle == 0 ? id : path[cycle...].first { roots[$0] != nil } ?? root
+                    break
+                }
+                path.append(p)
+                if roots[p] != nil { root = p }
+                next = up(p)
+            }
+            roots[id] = root
+        }
+        return roots
     }
 
     /// Groups Needs You (`grouped`) when `enabled` (the main conversation folding background rounds); otherwise one list.
@@ -630,6 +683,8 @@ struct AssistantActionBar: View {
     /// The open tray's rows, measured: the tray is as tall as they are, up to its cap.
     @State private var listHeight: CGFloat = 0
     @State private var removing: TodoItem?
+    @State private var acceptAllConfirmation: AcceptAllVerifications.Request?
+    @State private var acceptingAll: AcceptAllVerifications.Request?
     /// Needs You's rows opened in place into their answerable card (`Row.id`), and the ones whose card was drawn once:
     /// a card stays in the tree (folded to nothing) after it closes, so a PlanCard's remember choice and a MessageCard's
     /// edit are still there when the row opens again.
@@ -651,7 +706,7 @@ struct AssistantActionBar: View {
 
     var body: some View {
         let _ = minute
-        let content = Self.content(conversation, key: key)
+        let content = Self.content(conversation, key: key, includeVerificationBatch: open == .verify)
         let row = entryRow
         let inMain = conversation == AppModel.shared.assistantMain?.sessionID && AppModel.shared.api != nil
         let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
@@ -706,7 +761,10 @@ struct AssistantActionBar: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // No fade of its own: the chat runs on behind the bar and fades out there (`FooterFog`, #3696).
-        .onChange(of: conversation) { open = nil; wrapUpOpen = false; expanded = []; drawn = []; planChoices = [:] }
+        .onChange(of: conversation) {
+            open = nil; wrapUpOpen = false; expanded = []; drawn = []; planChoices = [:]
+            acceptAllConfirmation = nil
+        }
         // One tray at a time: Needs You's, In Progress' or Finished's opening closes Wrap Up.
         .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false } }
         // The owner opened the summary (its entry, or its line in the transcript): what it shows no longer needs their look,
@@ -749,6 +807,17 @@ struct AssistantActionBar: View {
         }
         #endif
         .confirmTaskRemoval($removing)
+        .accessibleConfirmationDialog(
+            Text("Accept \(acceptAllConfirmation?.items.count ?? 0) tasks?"),
+            isPresented: Binding(get: { acceptAllConfirmation != nil }, set: { if !$0 { acceptAllConfirmation = nil } }),
+            titleVisibility: .visible, hasCancel: true, requiresVisibleCancel: true, presenting: acceptAllConfirmation
+        ) { request in
+            Button("Accept All", role: .destructive) { Task { await acceptAll(request) } }
+                .accessibilityIdentifier("action-tray.accept-all.confirm")
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Questions, decisions, and approvals still need individual attention.")
+        }
         .tabActiveTask {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -759,17 +828,20 @@ struct AssistantActionBar: View {
         .accessibilityIdentifier("action-bar")
     }
 
-    static func content(_ conversation: String, key: SessionKey? = nil) -> ActionTrayContent {
+    static func content(_ conversation: String, key: SessionKey? = nil, includeVerificationBatch: Bool = false) -> ActionTrayContent {
         let store = TasksStore.shared
         let model = AppModel.shared
         let isMain = !(model.assistantMain?.sessionID ?? "").isEmpty && conversation == model.assistantMain?.sessionID
-        let todos = store.todos.values.sorted { ($0.createdAt ?? .distantPast, $0.id) > ($1.createdAt ?? .distantPast, $1.id) }
+        let interactions = model.aggregatePendingInteractions
+        let group = model.hub?.group ?? ""
+        let todosByID = store.todos
+        let todos = todosByID.values.sorted { ($0.createdAt ?? .distantPast, $0.id) > ($1.createdAt ?? .distantPast, $1.id) }
         // Only the tasks' own agents, which is all a task's status reads, and the agents going on as the dock had them: the
         // bar must not follow every agent's push (AllSessionsReadersTests, #3446).
         let entries = AssistantEntries.split(
-            conversation: conversation, main: model.assistantMain?.sessionID, group: model.hub?.group ?? "", todos: todos,
+            conversation: conversation, main: model.assistantMain?.sessionID, group: group, todos: todos,
             sessions: todos.filter { $0.doneAt == nil || $0.failedToStart }.flatMap { store.sessions($0) },
-            interactions: model.aggregatePendingInteractions, plans: store.plans,
+            interactions: interactions, plans: store.plans,
             feed: store.feed(conversation), restored: TodoRestores.load(), going: model.goingAgents,
             views: TodoStore.shared.views,
             // the hub's fields, the inbox's word on the item, and Later
@@ -782,6 +854,10 @@ struct AssistantActionBar: View {
             .filter { !isMain || Supervision.directUserRequest($0) }
             .sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
         var content = ActionTrayContent(entries, asks: asks.map { .init(id: $0.id, title: $0.askLine(includeToolName: false) ?? $0.title) })
+        if includeVerificationBatch, model.api != nil {
+            content.verificationBatch = AcceptAllVerifications.request(conversation: conversation, main: model.assistantMain?.sessionID,
+                group: group, rows: content.verify, todos: todosByID, interactions: interactions)
+        }
         // The main conversation, while it folds background rounds, groups Needs You by supervising conversation.
         content.groupNeedsYou(conversation == model.assistantMain?.sessionID && model.mainBackgroundFolded,
                               conversation: conversation, origin: { store.todos[$0]?.origin },
@@ -791,6 +867,7 @@ struct AssistantActionBar: View {
                                   return title == "Claude Code" ? nil : title
                               })
         content.summary = summary(conversation, key: key)
+        content.foldRunning { store.todos[$0]?.partOf }
         return content
     }
 
@@ -808,29 +885,23 @@ struct AssistantActionBar: View {
     /// dot after its number, nothing breathing; VoiceOver says New.
     private func entry(_ tray: ActionTray, count: Int, new: Bool = false) -> some View {
         let selected = open == tray
-        // Needs You with something in it takes the waiting pill's tint; To Verify keeps a calm plain capsule with a
-        // warm indicator dot (parity with Web, #23511); Summary a purple one, grey without a number (#25535); empty
-        // entries stay quiet.
-        let look: DockCapsule.Look = selected ? .selected : (tray == .needsYou && count > 0 ? .waiting(.needsYou) : .plain)
+        // As the web's entries (#24551; #26826, the owner's 7a): the open one is the segmented control's raised segment,
+        // each leads with its mark (faded while empty), and what waits on the owner or runs is in the ink. Needs You stands
+        // out by its blue mark and its count, on the same fill as the rest (it was the only blue capsule, #16165).
+        let quiet = count == 0
+        let look: DockCapsule.Look = selected ? .selected : (!quiet && (tray == .needsYou || tray == .running) ? .active : .plain)
         return Button {
             Haptics.tap()
             withAnimation(Theme.Motion.state) { open = selected ? nil : tray }
         } label: {
             HStack(spacing: Theme.Space.xs) {
-                if tray == .verify, count > 0, !selected {
-                    Circle()
-                        .fill(Theme.caution)
-                        .scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
-                        .accessibilityHidden(true)
-                }
-                if tray == .summary, !selected {
-                    Circle()
-                        .fill(count > 0 ? Theme.Hue.purple : Theme.Hue.gray)
-                        .scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
-                        .accessibilityHidden(true)
-                }
+                ActionBarEntryMark(kind: Self.mark(tray), quiet: quiet)
                 Text(tray.title)
-                if let text = CountBadge.text(count) { Text(text).monospacedDigit() }
+                if let text = CountBadge.text(count) {
+                    Text(text).monospacedDigit()
+                        .font(tray == .needsYou ? Theme.Font.captionStrong : Theme.Font.captionMedium)
+                        .foregroundStyle(tray == .needsYou ? AnyShapeStyle(AgentState.needsYou.tone.text) : AnyShapeStyle(.secondary))
+                }
                 if new, !selected {
                     Circle()
                         .fill(Theme.accent)
@@ -855,77 +926,169 @@ struct AssistantActionBar: View {
         .accessibilityIdentifier("action-bar.\(tray.rawValue)")
     }
 
+    /// An entry's mark, the web's `TRAY_DOT`: Needs You blue, In Progress the Working mark, To Verify orange, Finished green
+    /// and Summary purple.
+    static func mark(_ tray: ActionTray) -> ActionBarEntryMark.Kind {
+        switch tray {
+        case .needsYou: .dot(StatusPalette.needsYou.dot)
+        case .running: .working
+        case .verify: .dot(Theme.caution)
+        case .finished: .dot(Theme.positive)
+        case .summary: .dot(Theme.Hue.purple)
+        }
+    }
+
+    @ViewBuilder private func trayHeader(_ title: String, tray: ActionTray, content: ActionTrayContent) -> some View {
+        // The count uses the quiet ink that still reads at 4.5:1 (#25573).
+        let heading = (Text(title).foregroundStyle(.primary)
+            + Text(CountBadge.text(content.count(tray)).map { " · \($0)" } ?? "").foregroundStyle(Theme.Reply.secondaryInk))
+            .font(Theme.Font.sectionHeader).monospacedDigit().lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("action-tray.title")
+        let finished = finishedLink(tray, content: content)
+        let board = Button {
+            open = nil
+            store.showBoard = true
+        } label: {
+            HStack(spacing: Theme.Space.xxs) {
+                Text("All Tasks [Action Tray]").lineLimit(1)
+                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.caption)
+            }
+            .font(Theme.Font.captionMedium).foregroundStyle(.secondary).fixedSize()
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("action-tray.board")
+        let close = Button {
+            withAnimation(Theme.Motion.state) { open = nil }
+        } label: {
+            ThemedIcon(Theme.Icon.close).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
+                .contentShape(.rect)
+                .tapTargetOutset(.all)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close")
+        .accessibilityIdentifier("action-tray.close")
+
+        let batch = acceptingAll?.conversation == conversation ? acceptingAll : content.verificationBatch
+        if tray == .verify, let batch {
+            let accept = acceptAllButton(batch)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Space.s) {
+                    heading.fixedSize()
+                    Spacer(minLength: Theme.Space.s)
+                    finished
+                    accept
+                    board
+                    close
+                }
+                VStack(alignment: .trailing, spacing: Theme.Space.flush) {
+                    HStack(spacing: Theme.Space.s) {
+                        heading
+                        Spacer(minLength: Theme.Space.s)
+                        finished
+                        close
+                    }
+                    HStack(spacing: Theme.Space.s) {
+                        accept
+                        board
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: Theme.Space.s) {
+                heading
+                Spacer(minLength: Theme.Space.s)
+                finished
+                if tray != .summary { board }
+                close
+            }
+        }
+    }
+
+    @ViewBuilder private func finishedLink(_ tray: ActionTray, content: ActionTrayContent) -> some View {
+        if content.offersFinishedLink(for: tray) {
+            Button {
+                Haptics.tap()
+                withAnimation(Theme.Motion.state) { open = .finished }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    if content.finished.contains(where: \.fresh) {
+                        StatusDot(state: .unread, size: Theme.Size.dot)
+                    }
+                    Text(ActionTray.finished.title)
+                    if let text = CountBadge.text(content.count(.finished)) { Text(text).monospacedDigit() }
+                }
+                .dockCapsule()
+                .fixedSize()
+                .tapTargetHeight()
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("action-tray.finished-link")
+        }
+    }
+
+    private func acceptAllButton(_ request: AcceptAllVerifications.Request) -> some View {
+        Button {
+            Haptics.tap()
+            acceptAllConfirmation = request
+        } label: {
+            HStack(spacing: Theme.Space.xs) {
+                if acceptingAll != nil {
+                    ProgressView().controlSize(.mini).tint(Theme.onSolid).accessibilityHidden(true)
+                }
+                Text("Accept All \(request.items.count)")
+            }
+            .dockCapsule(.selected)
+            .fixedSize()
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(acceptingAll != nil)
+        .accessibilityValue(acceptingAll == nil ? Text(verbatim: "") : Text("Working"))
+        .accessibilityIdentifier("action-tray.accept-all")
+    }
+
+    private func acceptAll(_ request: AcceptAllVerifications.Request) async {
+        guard acceptingAll == nil else { return }
+        let model = AppModel.shared
+        guard let api = model.api else {
+            model.toast = Toast(String(localized: "Not connected to a hub [Todo Store 04f822]"), style: .error)
+            return
+        }
+        acceptingAll = request
+        defer {
+            acceptingAll = nil
+            store.reloadTodos()
+        }
+        do {
+            let reply = try await api.acceptVerifications(conversation: request.conversation, items: request.items)
+            if reply.remaining == 0 {
+                model.toast = Toast(String(localized: "\(reply.verified) verified"), style: .success)
+            } else {
+                model.toast = Toast(String(localized: "\(reply.verified) verified · \(reply.remaining) still to review"))
+            }
+        } catch let error as APIError where error.status == 404 {
+            model.toast = Toast(String(localized: "Accept All needs a hub update. You can still accept tasks one by one."))
+        } catch {
+            model.toast = Toast(String(localized: "Couldn't accept tasks. Try again or accept them one by one."), style: .error)
+        }
+    }
+
     private func tray(_ tray: ActionTray, _ content: ActionTrayContent) -> some View {
         let rows = content.rows(tray)
         // Summary's tray is named by its card (#25535): "While you were away · 3".
         let title = tray == .summary ? content.summary?.view.title.flatMap { $0.isEmpty ? nil : $0 } ?? tray.title : tray.title
         let empty = tray == .summary ? content.summary == nil : rows.isEmpty && (tray != .running || content.shelved.isEmpty)
         return VStack(alignment: .leading, spacing: 0) {
-            // One header for every tray (the web's since #24591): the title and its entry's count, the tray's own action
-            // (Finished's link), All Tasks › (not Summary's: it is no list of tasks) and ×.
-            HStack(spacing: Theme.Space.s) {
-                // The title in the primary ink and its count in the quiet ink that still reads at 4.5:1 (the web's
-                // `font-semibold` ink and `text-ink-3`, #25573); `.secondary` / `.tertiary` measured about 3:1 and 2:1.
-                (Text(title).foregroundStyle(.primary)
-                    + Text(CountBadge.text(content.count(tray)).map { " · \($0)" } ?? "").foregroundStyle(Theme.Reply.secondaryInk))
-                    .font(Theme.Font.sectionHeader).monospacedDigit().lineLimit(1)
-                    .accessibilityIdentifier("action-tray.title")
-                Spacer(minLength: Theme.Space.s)
-                if content.offersFinishedLink(for: tray) {
-                    Button {
-                        Haptics.tap()
-                        withAnimation(Theme.Motion.state) { open = .finished }
-                    } label: {
-                        HStack(spacing: Theme.Space.xs) {
-                            if content.finished.contains(where: \.fresh) {
-                                StatusDot(state: .unread, size: Theme.Size.dot)
-                            }
-                            Text(ActionTray.finished.title)
-                            if let text = CountBadge.text(content.count(.finished)) { Text(text).monospacedDigit() }
-                        }
-                        .dockCapsule()
-                        .fixedSize()
-                        .tapTargetHeight()
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("action-tray.finished-link")
-                }
-                // The board has everything; of what finished, the trays list only the last 24 hours' (Finished).
-                // A quiet word and its ›, not a capsule: the board, which has every task (#5392's finger height).
-                if tray != .summary {
-                    Button {
-                        open = nil
-                        store.showBoard = true
-                    } label: {
-                        HStack(spacing: Theme.Space.xxs) {
-                            Text("All Tasks [Action Tray]").lineLimit(1)
-                            ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.caption)
-                        }
-                        .font(Theme.Font.captionMedium).foregroundStyle(.secondary).fixedSize()
-                        .tapTargetHeight()
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("action-tray.board")
-                }
-                // × as the fold's circle (the cards' fold), its middle on the rows' › column; a finger's size around it.
-                Button {
-                    withAnimation(Theme.Motion.state) { open = nil }
-                } label: {
-                    ThemedIcon(Theme.Icon.close).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
-                        .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
-                        .contentShape(.rect)
-                        .tapTargetOutset(.all)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("action-tray.close")
-            }
-            // No vertical padding: the 44 pt targets are the row's height, as the capsule and its padding were.
-            .tapTargetHeight()
-            .padding(.leading, Theme.Space.m)
-            .padding(.trailing, Theme.Space.s)
+            trayHeader(title, tray: tray, content: content)
+                .tapTargetHeight()
+                .padding(.leading, Theme.Space.m)
+                .padding(.trailing, Theme.Space.s)
             if empty {
                 Text(tray.empty).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                     .padding(.horizontal, Theme.Space.m)
@@ -1167,47 +1330,63 @@ struct AssistantActionBar: View {
                                 .padding(.horizontal, Theme.Space.m)
                                 .padding(.bottom, Theme.Space.s)
                             }
-                            HStack(spacing: Theme.Space.s) {
-                                Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
-                                Button {
-                                    open = nil
-                                    store.detailTask = id
-                                } label: {
-                                    HStack(spacing: Theme.Space.xxs) {
-                                        Text("Open Task").lineLimit(1)
-                                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.caption)
-                                    }
-                                    .font(Theme.Font.captionMedium).foregroundStyle(.secondary)
-                                    .tapTargetHeight()
-                                    .contentShape(.rect)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("action-tray.open-task")
+                            TrayOpenTaskButton {
+                                open = nil
+                                store.detailTask = id
                             }
-                            .padding(.horizontal, Theme.Space.m)
                         }
                     }
                     .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
                 } else {
+                    // In Progress (#25668, the web's since #24591 / #24769): the line leads with the step count and says
+                    // the step in the owner's language; a row with subtasks, its Agent's checklist or the Agent's own
+                    // words opens in place onto them, else it opens the task.
                     let lead = store.leadSession(todo)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Button {
-                            open = nil
-                            store.detailTask = id
-                        } label: {
-                            line(title: todo.title,
-                                 detail: activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting),
-                                 tint: tint(status), subtitle: placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting),
-                                 subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
-                                 subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
-                                 trail: .open, activity: activity) {
-                                taskMark(status: status, state: state, activity: activity, starting: isStarting)
+                    let steps = RowSteps(todo: todo, lead: lead, children: Array(store.todos.values), state: { store.state($0) },
+                                         usageLimit: status == .usageLimit)
+                    let said = placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting)
+                    // what it is doing: the hub's step in the owner's words; the Agent's own words only on a row that
+                    // does not open (where they would have nowhere else to show)
+                    let doing = (status == .working || status == .waiting) && placementWaits[id] == nil
+                        ? steps.summary ?? (steps.opens ? nil : said) : said
+                    let detailWord = activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting)
+                    if steps.opens {
+                        opening(row.id, title: todo.title, detail: detailWord, tint: tint(status),
+                                subtitle: steps.line(doing),
+                                subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
+                                subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1, keepsSubtitle: true,
+                                mark: { taskMark(status: status, state: state, activity: activity, starting: isStarting) }) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                actions(todo, status: status, lead: lead)
+                                RowStepsView(steps: steps, onOpenTask: {
+                                    open = nil
+                                    store.detailTask = id
+                                }, onOpenSubtask: { sub in
+                                    open = nil
+                                    store.detailTask = sub
+                                })
                             }
+                            .padding(.bottom, Theme.Space.xs)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("action-tray.task")
                         .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
-                        actions(todo, status: status, lead: lead)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button {
+                                open = nil
+                                store.detailTask = id
+                            } label: {
+                                line(title: todo.title, detail: detailWord, tint: tint(status), subtitle: steps.line(doing),
+                                     subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
+                                     subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
+                                     trail: .open, activity: activity) {
+                                    taskMark(status: status, state: state, activity: activity, starting: isStarting)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("action-tray.task")
+                            .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
+                            actions(todo, status: status, lead: lead)
+                        }
                     }
                 }
             }

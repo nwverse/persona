@@ -53,6 +53,8 @@ GET /api/v1/fleet
 GET /api/v1/health
 GET /api/v1/health/deep
 GET /api/v1/ready
+GET /api/v1/hub/changelog # deployed build history and derived release highlights
+GET /api/v1/hub/changelog/settings # Hub upgrade notification preference
 GET /api/v1/hub/errors/summary # hub process diagnostics
 GET /api/v1/hub/recovery # hub installation administration: read-only whole-install inventory
 GET /api/v1/hub/update
@@ -122,6 +124,7 @@ GET /api/v1/sessions/{mid}/{sid}/items/{iid}/image
 GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 GET /api/v1/sessions/{mid}/{sid}/screen
 GET /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
+GET /api/v1/settings/fleet-autonomy # the owner's own switch in the built-in manager's manager.json, owner's signed-in device only (settings_fleet_autonomy.go)
 GET /api/v1/skills
 GET /api/v1/ws
 GET {bus.Path}
@@ -158,6 +161,7 @@ POST /api/v1/admin/setup-code
 POST /api/v1/auth/pair-codes
 POST /api/v1/auth/readonly-sessions
 POST /api/v1/auth/tokens
+POST /api/v1/auth/url-sign
 POST /api/v1/devices
 POST /api/v1/devices/{id}/live-activity
 POST /api/v1/devices/{id}/lock-tests
@@ -271,6 +275,7 @@ PUT /api/v1/pins
 PUT /api/v1/push/ln-mode # push grading switch, legacy alias (push_grading.go)
 PUT /api/v1/push/grading # push grading switch, neutral alias of ln-mode (push_grading.go)
 PUT /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
+PUT /api/v1/settings/fleet-autonomy # the owner's own switch in the built-in manager's manager.json, audited, owner's signed-in device only (settings_fleet_autonomy.go)
 
 # Phone write delivery receipts (full credentials only).
 GET /api/v1/phone/write-queue
@@ -304,6 +309,7 @@ POST /api/v1/admin/password-login/register/start
 POST /api/v1/admin/password-login/register/finish
 PUT /api/v1/admin/password-login
 PUT /api/v1/read-settings # one Hub preference for relaying seen to any manager
+PUT /api/v1/hub/changelog/settings # Hub upgrade notification preference
 
 # Browser sign-in belongs to the hub authentication boundary.
 /api/v1/auth/browser-login/
@@ -312,6 +318,25 @@ POST /api/v1/auth/browser-login/poll
 POST /api/v1/auth/browser-login/confirm
 POST /api/v1/auth/browser-login/approve
 GET /api/v1/auth/extension-loopback/{token} # same-machine loopback OAuth callback boundary, relays to manager
+
+# External static snapshot document review (hub-owned frozen snapshot & public viewer routes, review_shares.go).
+/public-review/
+/r
+/r/
+/review-assets/
+DELETE /api/v1/review-shares/{id}
+DELETE /api/v1/review-shares/{id}/invites/{invite_id}
+GET /api/v1/review-shares
+GET /api/v1/review-shares/{id}
+GET /api/v1/review-shares/{id}/assets/{asset_id}
+GET /api/v1/review-shares/{id}/invites
+PATCH /api/v1/review-shares/{id}
+PATCH /api/v1/review-shares/{id}/comments/{comment_id}/resolution
+POST /api/v1/review-shares
+POST /api/v1/review-shares/{id}/comments
+POST /api/v1/review-shares/{id}/digest
+POST /api/v1/review-shares/{id}/invites
+POST /api/v1/review-shares/{id}/seen
 
 # Web publishing: center Hub owns static site storage, separate-origin serving, human-only management, and admin kill switches.
 GET /api/v1/artifacts/config
@@ -330,7 +355,16 @@ DELETE /api/v1/artifacts/{id}
 POST /api/v1/artifacts/{id}/permanent-delete
 POST /api/v1/artifacts/{id}/republish
 POST /api/v1/artifacts/{id}/preview-token
+POST /api/v1/artifacts/owner-session
+POST /api/v1/artifacts/owner-sessions/revoke-all
+GET /api/v1/artifacts/{id}/state
+DELETE /api/v1/artifacts/{id}/state
+GET /api/v1/artifacts/{id}/state/item
+DELETE /api/v1/artifacts/{id}/state/item
+GET /api/v1/artifacts/{id}/state/export
 GET /api/v1/admin/artifacts
+GET /api/v1/sharing/site # the sharing site the hub routes: its own public ingress, set by a single-owner hub's owner (sharing_site.go)
 PUT /api/v1/admin/artifacts/pause
+PUT /api/v1/sharing/site # the sharing site the hub routes: its own public ingress, set by a single-owner hub's owner (sharing_site.go)
 POST /api/v1/admin/artifacts/{id}/revoke
 POST /api/v1/admin/artifacts/{id}/permanent-delete

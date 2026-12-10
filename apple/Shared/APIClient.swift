@@ -169,6 +169,8 @@ nonisolated struct APIError: LocalizedError, Sendable {
     static func fields(in data: Data) -> [String: String] {
         guard case .object(let obj)? = try? JSON.decoder.decode(JSONValue.self, from: data) else { return [:] }
         var out = obj.compactMapValues { $0.string }
+        // An answer the manager kept though the Agent's computer refused it (#25289): `recorded: true`, as a string here.
+        if case .bool(true)? = obj["recorded"] { out["recorded"] = "true" }
         for key in ["user_message", "machine_name"] {
             if case .string(let raw)? = obj[key] {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -245,6 +247,10 @@ nonisolated struct APIClient: Sendable {
     var personaNaming = false
     /// The hub's hello has `sessions_lookup`: one session's complete row can be asked for by machine and id.
     var sessionLookup = false
+    /// The hub tracks archived Agents and supports opting them into exact reads and ranked search.
+    var agentSessionArchives = false
+    /// The hub offers ranked Agent search independently of its list and exact lookup capabilities.
+    var sessionsSearch = false
     /// The hub's hello has `sessions_list`: session lists come in pages with a revision that `since` follows.
     var sessionList = false
     /// The hub's hello has `sessions_page_counts`: a windowed row answer can carry its own aggregates.
@@ -837,8 +843,21 @@ nonisolated struct APIClient: Sendable {
         var launcher: String
         var model: String?
         var effort: String?
+        var runtime: String? = nil
+        var channel: String? = nil
         var machineID: String
-        enum CodingKeys: String, CodingKey { case launcher, model, effort, machineID = "machine_id" }
+        init(launcher: String, model: String?, effort: String?, machineID: String,
+             runtime: String? = nil, channel: String? = nil) {
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.runtime = runtime
+            self.channel = channel
+            self.machineID = machineID
+        }
+        enum CodingKeys: String, CodingKey {
+            case launcher, model, effort, runtime, channel, machineID = "machine_id"
+        }
     }
 
     /// The optimistic-concurrency token for an explicit logical-conversation switch.
@@ -859,12 +878,28 @@ nonisolated struct APIClient: Sendable {
         var expectedEpoch: Int
         var sourceMachineID: String
         var machineID: String
+        var runtime: String? = nil
+        var channel: String? = nil
         var launcher: String
         var model: String?
         var effort: String?
         var permissionMode: String?
+        init(operationID: String, expectedEpoch: Int, sourceMachineID: String, machineID: String,
+             launcher: String, model: String?, effort: String?, permissionMode: String?,
+             runtime: String? = nil, channel: String? = nil) {
+            self.operationID = operationID
+            self.expectedEpoch = expectedEpoch
+            self.sourceMachineID = sourceMachineID
+            self.machineID = machineID
+            self.runtime = runtime
+            self.channel = channel
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.permissionMode = permissionMode
+        }
         enum CodingKeys: String, CodingKey {
-            case launcher, model, effort
+            case runtime, channel, launcher, model, effort
             case operationID = "operation_id"
             case expectedEpoch = "expected_epoch"
             case sourceMachineID = "source_machine_id"
@@ -1107,6 +1142,20 @@ nonisolated struct APIClient: Sendable {
         let client = purpose == "assistant" ? currentAssistantSettings() : self
         return try await client.get("/api/v1/machines/\(machine)/launchers",
                                     query: purpose.map { ["purpose": $0] } ?? [:], as: LaunchersResponse.self)
+    }
+
+    /// Reads the hub's four-dimension execution catalog (`GET /api/v1/execution/catalog`).
+    /// Returns nil when an older hub responds 404.
+    func executionCatalog(machine: String? = nil, purpose: String? = nil) async throws -> ExecutionCatalog? {
+        var query: [String: String] = [:]
+        if let machine, !machine.isEmpty { query["machine"] = machine }
+        if let purpose, !purpose.isEmpty { query["purpose"] = purpose }
+        let client = purpose == "assistant" ? currentAssistantSettings() : self
+        do {
+            return try await client.get("/api/v1/execution/catalog", query: query, as: ExecutionCatalog.self)
+        } catch let error as APIError where error.status == 404 {
+            return nil
+        }
     }
     /// Built-in catalog prices for the ids a turn used (`POST /api/v1/launchers/catalog`, #5426). An id the catalog
     /// leaves out is absent; a known id with no price is present and nil. Empty in, empty out.
@@ -1845,6 +1894,28 @@ nonisolated struct APIClient: Sendable {
     }
     func sessionInfo(_ k: SessionKey) async throws -> SessionInfo { try await get(sp(k) + "/info") }
 
+    /// Older list endpoints omit archived rows. Some hubs can still serve the archived snapshot through /info.
+    func archivedSessionInfo(_ key: SessionKey) async throws -> Session? {
+        let path = "/api/v1/sessions/\(Self.pathPart(key.machineID))/\(Self.pathPart(key.sessionID))/info"
+        do {
+            var row = try await getDecodedOffMain(path, as: Session.self)
+            guard row.isArchivedAgent, row.sessionID == key.sessionID, row.machineID.isEmpty || row.machineID == key.machineID else { return nil }
+            row.machineID = key.machineID
+            return stamp(row)
+        } catch let error as APIError where [404, 405, 501].contains(error.status) {
+            return nil
+        }
+    }
+
+    func archivedAgents(machine: String? = nil) async throws -> [Session] {
+        let page = try await getDecodedOffMain("/api/v1/sessions/archived", query: ["machine_id": machine ?? ""], as: SessionsResponse.self)
+        return stamp(page.sessions)
+    }
+
+    func unarchiveAgent(_ key: SessionKey) async throws {
+        try await post("/api/v1/sessions/\(Self.pathPart(key.machineID))/\(Self.pathPart(key.sessionID))/unarchive")
+    }
+
     /// A session's permission mode changes the hub recorded, oldest first (#10297, docs/protocol/protocol.md「Session
     /// mode changes」): each change made through /modes, and what became of a queued restart into Allow Everything.
     nonisolated struct ModeChange: Decodable, Hashable, Sendable {
@@ -1925,7 +1996,10 @@ nonisolated struct APIClient: Sendable {
         try await post(sp(k) + "/modes", body: ModesBody(permissionMode: nil, effort: nil, ultracodeDismissLost: true), timeout: 60)
     }
 
-    struct QueueEdit: Encodable { var keep: [Int] }
+    struct QueueEdit: Encodable {
+        var keep: [Int]
+        var expected_queue: [String]? = nil
+    }
     struct QueueResponse: Decodable {
         var queue: [String]
         /// Photos for each returned queue item; a Persona chat includes them so take-back can restore the composer.
@@ -1943,8 +2017,8 @@ nonisolated struct APIClient: Sendable {
         }
     }
     /// Pulls the queued input back out of claude and re-queues the indexes in `keep`; returns what was queued.
-    func editQueue(_ k: SessionKey, keep: [Int]) async throws -> QueueResponse {
-        try await post(sp(k) + "/queue", body: QueueEdit(keep: keep), as: QueueResponse.self)
+    func editQueue(_ k: SessionKey, keep: [Int], expectedQueue: [String]? = nil) async throws -> QueueResponse {
+        try await post(sp(k) + "/queue", body: QueueEdit(keep: keep, expected_queue: expectedQueue), as: QueueResponse.self)
     }
 
     /// Gives the agent what waits in its queue now (#6088, Claude Code's own send-now: a command it runs moves to the
@@ -2002,6 +2076,8 @@ nonisolated struct APIClient: Sendable {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        /// Opt-in: non-forbidden command watches need no reviewer/owner card; nil from an older hub.
+        var parkWatchAutoApprove: Bool?
         /// Suggest the next message after replies in open chats (#4696). Off by default; nil from a hub without the
         /// setting, which hides the switch.
         var nextSuggestions: Bool?
@@ -2032,8 +2108,12 @@ nonisolated struct APIClient: Sendable {
         var taskWorkspacePreference: String?
         /// Every Agent Persona starts gets a quiet, supervised task (#3617). Off by default.
         var agentTasks: Bool?
+        /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
+        var waitUntil: Bool?
         /// Close an Agent's terminal tab when its session ends (#10355). Off by default.
         var closeEndedTerminals: Bool?
+        var herdrTerminalReclaim: Bool?
+        var herdrTerminalGraceMinutes: Int?
         /// Hours an idle Agent Persona started runs before it is stopped, its terminal kept (#4754): 0 is never, at
         /// most 8760; 12 by default.
         var idleCloseHours: Int?
@@ -2067,7 +2147,11 @@ nonisolated struct APIClient: Sendable {
         var autopullIdleDirections: Bool?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
-        /// Settings preview Labs switch (#24134); off by default, nil from an older hub.
+        /// Experimental worktree build cache switch (#26264, #26378); off by default, nil from an older hub.
+        var worktreeBuildCache: Bool?
+        /// Collaboration roles are off by default. An older hub omits the field.
+        var collaborationRoles: Bool?
+        /// Settings layout compatibility field. GA managers send true and older managers may omit it or send false.
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
         var interjectBackground: Bool?
@@ -2086,13 +2170,17 @@ nonisolated struct APIClient: Sendable {
             case mainSupervisesOwnTasks = "main_supervises_own_tasks", backgroundSupervisor = "background_supervisor"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
+            case parkWatchAutoApprove = "park_watch_auto_approve"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case meetingTranscriptionReady = "meeting_transcription_ready"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
+            case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
+            case herdrTerminalReclaim = "herdr_terminal_reclaim"
+            case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
             case agentAutoNaming = "agent_auto_naming", agentAutoNamingMax = "agent_auto_naming_max"
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
@@ -2105,6 +2193,8 @@ nonisolated struct APIClient: Sendable {
             case autoSupervisionMessages = "auto_supervision_messages"
             case autopullIdleDirections = "autopull_idle_directions"
             case agentsHighlights = "agents_highlights"
+            case worktreeBuildCache = "worktree_build_cache"
+            case collaborationRoles = "collaboration_roles"
             case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
@@ -2248,6 +2338,8 @@ nonisolated struct APIClient: Sendable {
         var recentTaskChats: Bool?
         /// The whole conversation order (#23285): `[]` goes back to activity time; nil leaves it as it is.
         var conversationOrder: [String]?
+        /// The whole pinned-direction order (#26887): nil leaves it as it is.
+        var leaderOrder: [String]?
         var meetingAttendanceDefault: String?
         var mainSupervisesOwnTasks: Bool?
         /// Routine supervision digest switch and minute windows (#24025); nil leaves each unchanged.
@@ -2255,6 +2347,7 @@ nonisolated struct APIClient: Sendable {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        var parkWatchAutoApprove: Bool?
         /// Hub transcription's settings (phase 5); `[]` clears the glossary. `meeting_transcription_ready` is read-only.
         var meetingTranscriptionDefault: String?
         var meetingGlossary: [String]?
@@ -2264,7 +2357,11 @@ nonisolated struct APIClient: Sendable {
         var startRequestedTasks: Bool?
         var taskWorkspacePreference: String?
         var agentTasks: Bool?
+        /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
+        var waitUntil: Bool?
         var closeEndedTerminals: Bool?
+        var herdrTerminalReclaim: Bool?
+        var herdrTerminalGraceMinutes: Int?
         var idleCloseHours: Int?
         var archiveClosedDays: Int?
         var agentAutoNaming: Bool?
@@ -2278,12 +2375,18 @@ nonisolated struct APIClient: Sendable {
         var dashboards: Bool?
         /// Consolidate durable preferences into memory (#18472).
         var memoryDreaming: Bool?
-        /// Task orchestration policy (`"guided"` / `"model_led"`, #18766).
+        /// Task orchestration policy (`"guided"` / `"model_led"` / `"autonomous"`, #18766).
         var orchestrationPolicy: String?
+        /// The owner's confirmation for `"autonomous"`: the hub refuses that tier without `true`; nil is never sent.
+        var confirmAutonomous: Bool?
         /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
         var agentsHighlights: Bool?
         var expectedAgentsHighlights: Bool?
-        var settingsV2: Bool?
+        /// Experimental worktree build cache Labs switch with optimistic lock (#26264, #26378).
+        var worktreeBuildCache: Bool?
+        var expectedWorktreeBuildCache: Bool?
+        var collaborationRoles: Bool?
+        var expectedCollaborationRoles: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
         var interjectBackground: Bool?
         /// Visual card presentation density (`"auto"`, `"compact"`, or `"text_only"`).
@@ -2297,23 +2400,30 @@ nonisolated struct APIClient: Sendable {
             case mainBackgroundFolded = "main_background_folded", mainSupervisesOwnTasks = "main_supervises_own_tasks"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
-            case recentTaskChats = "recent_task_chats", conversationOrder = "conversation_order"
+            case parkWatchAutoApprove = "park_watch_auto_approve"
+            case recentTaskChats = "recent_task_chats", conversationOrder = "conversation_order", leaderOrder = "leader_order"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
+            case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
+            case herdrTerminalReclaim = "herdr_terminal_reclaim"
+            case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
             case agentAutoNaming = "agent_auto_naming", agentAutoNamingMax = "agent_auto_naming_max"
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
             case memoryDreaming = "memory_dreaming"
-            case orchestrationPolicy = "orchestration_policy"
+            case orchestrationPolicy = "orchestration_policy", confirmAutonomous = "confirm_autonomous"
             case agentsHighlights = "agents_highlights"
             case expectedAgentsHighlights = "expected_agents_highlights"
-            case settingsV2 = "settings_v2"
+            case worktreeBuildCache = "worktree_build_cache"
+            case expectedWorktreeBuildCache = "expected_worktree_build_cache"
+            case collaborationRoles = "collaboration_roles"
+            case expectedCollaborationRoles = "expected_collaboration_roles"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"

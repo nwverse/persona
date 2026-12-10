@@ -751,6 +751,9 @@ func (d *Devices) Call(ctx context.Context, p devicewire.NodeCall) (json.RawMess
 
 // callNode is Call with its errors as they are: a held message's delivery tells what wrote nothing apart (held.go).
 func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.RawMessage, error) {
+	if strings.HasPrefix(p.Method, "terminal.output.") {
+		return nil, errReservedTerminalOutput
+	}
 	if reservedOwnerControl(p.Method) {
 		return nil, errReservedOwnerControl
 	}
@@ -1041,7 +1044,8 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		Online:                m.online || m.warmLocked(time.Now()),
 		RepoAdapters:          m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
 		WebBundleReviewModels: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.WebBundleReviewModels),
-		TodoCreationID:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID)}
+		TodoCreationID:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
+		GoalSync:              m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1150,6 +1154,7 @@ type Summary struct {
 	RepoAdapters          bool // the online node advertised a local repository adapter
 	WebBundleReviewModels bool
 	TodoCreationID        bool
+	GoalSync              bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1221,6 +1226,9 @@ func (d *Devices) NodeAnnounced(id, capability string) bool {
 // CallNode is a call to a machine's node from the manager itself (the assistant's device.call): errors as the
 // hub's were (apierr.ErrOffline, rpc.ErrClosed, the node's *rpc.Error).
 func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if strings.HasPrefix(method, "terminal.output.") {
+		return nil, errReservedTerminalOutput
+	}
 	if reservedOwnerControl(method) {
 		return nil, errReservedOwnerControl
 	}

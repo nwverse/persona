@@ -272,7 +272,7 @@ func TestAgentSendPrivacyClassification(t *testing.T) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if isErr || private && (!strings.Contains(out, "declined") || len(f.agentSent) != 0) ||
-				!private && (len(f.agentSent) != 1 || f.agentSent[0]["text"] != tc.text) {
+				!private && (len(f.agentSent) != 1 || agentWords(f.agentSent[0]) != tc.text) {
 				t.Fatalf("agent_send = %q (error %v), sends = %v", out, isErr, f.agentSent)
 			}
 			if len(f.infoTagAsked) != 1 || f.infoTagAsked[0].User != tc.text {
@@ -438,5 +438,51 @@ func TestSendParamsAttestsConversationCategories(t *testing.T) {
 	}
 	if cats, ok := p["categories"].([]string); !ok || !slices.Equal(cats, []string{categoryHealth}) || p["categories_unknown"] != nil {
 		t.Fatalf("SendParams health categories: %#v", p)
+	}
+}
+
+// A turn's end starts its tagging at once (infoTagTurnStart): the owner's follow-up within the done delay finds the turn
+// tagged and asks the model nothing on its own path. A turn still shown as working is left waiting for the settle timer,
+// and a conversation that waits for nothing starts no run.
+func TestInfoTagTurnStartTagsBeforeTheFollowUp(t *testing.T) {
+	ctx := context.Background()
+	s, f, _ := infoUseService(t)
+	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Cwd: "/home/me/.persona/assistant", Assistant: true, Agent: "claude"}}
+	f.items, f.infoTag = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "qa: an invoice"}, {Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "qa: noted"}}, `{"categories":["emotion"]}`
+	// join waits for the run the turn's end started, if one is under way; it never starts a second one.
+	join := func(sid string) {
+		t.Helper()
+		s.infoTagWaiting.Resolve(ctx, sid, 10*time.Second, func(context.Context) bool { return false })
+	}
+
+	s.infoTagTurnStart(ctx, "qa-machine", "qa-main")
+	join("qa-main")
+	if len(f.infoTagAsked) != 0 {
+		t.Fatalf("a conversation waiting for nothing was tagged: %d calls", len(f.infoTagAsked))
+	}
+
+	s.infoTagTurnEnded(ctx, "qa-main")
+	s.infoTagTurnStart(ctx, "qa-machine", "qa-main")
+	join("qa-main")
+	if s.infoTagWaiting.Has("qa-main") || len(f.infoTagAsked) != 1 {
+		t.Fatalf("turn end: still waiting %v, %d tag calls", s.infoTagWaiting.Has("qa-main"), len(f.infoTagAsked))
+	}
+	p, err := s.SendParams(ctx, SendParams{MachineID: "qa-machine", SessionID: "qa-main", Params: map[string]any{"text": "follow up"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.infoTagAsked) != 1 {
+		t.Fatalf("the follow-up asked the model again: %d tag calls", len(f.infoTagAsked))
+	}
+	if cats, ok := p["categories"].([]string); !ok || !slices.Equal(cats, []string{categoryEmotion}) || p["categories_unknown"] != nil {
+		t.Fatalf("follow-up categories: %#v", p)
+	}
+
+	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Cwd: "/home/me/.persona/assistant", Assistant: true, Agent: "claude", Status: proto.StatusWorking}}
+	s.infoTagTurnEnded(ctx, "qa-main")
+	s.infoTagTurnStart(ctx, "qa-machine", "qa-main")
+	join("qa-main")
+	if !s.infoTagWaiting.Has("qa-main") {
+		t.Fatal("a turn shown as working was taken as tagged")
 	}
 }

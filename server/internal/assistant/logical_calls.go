@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -247,7 +248,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if method == DeviceSessionItems || method == "session.item" || method == "session.image" || method == DeviceAssistantHandoff || navigation {
 		var out json.RawMessage
 		for attempt := 0; attempt < 3; attempt++ {
-			out, err = s.logicalHistoryCall(ctx, st, c, method, raw)
+			out, err = s.logicalHistory().Call(ctx, st, c, method, raw)
 			if !errors.Is(err, db.ErrConversationHistoryChanged) {
 				break
 			}
@@ -465,7 +466,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return logicalRefusal(ctx, "private_segment")
 				}
@@ -474,7 +475,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		if method == assistantwire.DeviceSessionRewind {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return &rpc.Error{Code: proto.CodeRewindRetiredSegment, Message: "Messages from before switching engines or computers cannot be rewound."}
 				}
@@ -708,7 +709,11 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	if a.Ordinal == 1 {
 		return false, nil
 	}
-	launcher, _ := p["launcher"].(string)
+	inherited, _ := p[larkAgentInheritedModelKey].(bool)
+	askedLauncher, _ := p["launcher"].(string)
+	askedModel, _ := p["model"].(string)
+	askedModel = strings.TrimSpace(askedModel)
+	launcher := askedLauncher
 	if launcher != "" {
 		target, err := s.logicalTarget(ctx, a.MachineID, launcher)
 		if err != nil {
@@ -725,10 +730,10 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	if launcher == "" {
 		return true, logicalRefusal(ctx, "unknown_engine")
 	}
-	if model, _ := p["model"].(string); strings.TrimSpace(model) == "" {
+	if askedModel == "" {
 		if a.Model != "" {
 			p["model"] = a.Model
-		} else if inherited, _ := p[larkAgentInheritedModelKey].(bool); !inherited && !proto.IsExternalLauncher(launcher) {
+		} else if !inherited && !proto.IsExternalLauncher(launcher) {
 			if effort, _ := p["effort"].(string); effort == "" && a.Effort != "" {
 				p["effort"] = a.Effort
 			}
@@ -740,20 +745,28 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 			if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
 				return true, err
 			}
+			if !inherited && askedLauncher != "" {
+				s.models().KeepSendPick(ctx, machine, session, askedLauncher, true, false, p)
+			}
 			return true, nil
 		} else {
 			p["model"] = a.Model
 		}
-	} else if err := models.CheckModelID(model); err != nil {
+	} else if err := models.CheckModelID(askedModel); err != nil {
 		return true, err
+	} else {
+		p["model"] = askedModel
 	}
-	if effort, _ := p["effort"].(string); effort == "" {
+	if effort, _ := p["effort"].(string); effort == "" && (askedLauncher == "" && askedModel == "" || launcher == a.Launcher && askedModel == a.Model) {
 		p["effort"] = a.Effort
 	}
 	if mode, _ := p["permission_mode"].(string); mode == "" {
 		p["permission_mode"] = a.PermissionMode
 	}
 	if err := s.finishLogicalSendModel(ctx, p, a, c.Route(a.ID)); err != nil {
+		return true, err
+	}
+	if err := s.models().FinishLogicalSendPick(ctx, machine, session, a.MachineID, launcher, askedLauncher, askedModel, inherited, p); err != nil {
 		return true, err
 	}
 	return true, nil
@@ -796,19 +809,4 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 		params["model"] = "" // the launcher's own default, sent as before
 	}
 	return err
-}
-
-// Execution controls may only refer to the active physical source. A retired
-// reference must never select an unrelated same-ID item in the new engine.
-func activeLogicalItemID(active conversationlog.Segment, ref string) (string, error) {
-	if id, source, ok := proto.ParseSegmentItemID(ref); ok {
-		if active.Ordinal > 1 && active.ID == id {
-			return source, nil
-		}
-		return "", db.ErrConversationEpoch
-	}
-	if active.Ordinal == 1 {
-		return ref, nil
-	}
-	return "", db.ErrConversationEpoch
 }

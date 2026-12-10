@@ -487,10 +487,20 @@ describe("Settings v2 shell behavior", () => {
     expect(detectModifiedCategories().has("appearance")).toBe(false);
   });
 
-  it.each(["settings_v2", "tasks_kernel"])("marks Labs modified when %s is explicitly turned off", (field) => {
+  it("marks Automation modified when stale-todo supervision differs from its defaults", () => {
+    expect(detectModifiedCategories({ stale_todo_enabled: true }).has("automation")).toBe(false);
+    expect(detectModifiedCategories({ stale_todo_after_minutes: 1440 }).has("automation")).toBe(false);
+    expect(detectModifiedCategories({ stale_todo_enabled: false }).has("automation")).toBe(true);
+    expect(detectModifiedCategories({ stale_todo_brief_after_minutes: 1000 }).has("automation")).toBe(true);
+    expect(detectModifiedCategories({ stale_todo_owner_after_minutes: 20000 }).has("automation")).toBe(true);
+  });
+
+  it("ignores retired settings_v2, todos_v2, and tasks_kernel flags when detecting modified Labs settings", () => {
     expect(detectModifiedCategories({}).has("labs")).toBe(false);
-    expect(detectModifiedCategories({ [field]: true }).has("labs")).toBe(false);
-    expect(detectModifiedCategories({ [field]: false }).has("labs")).toBe(true);
+    expect(detectModifiedCategories({ settings_v2: true }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ settings_v2: false }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ todos_v2: true, tasks_kernel: true }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ todos_v2: false, tasks_kernel: false }).has("labs")).toBe(false);
   });
 
   it("does not steal Cmd+K or Ctrl+K into the search box while recording a shortcut chord", async () => {

@@ -217,6 +217,10 @@ TABLE = (
     (
         (("apple/*",), ("scripts/test/test_apple_l10n.py",)),
     ),
+    # A UI test class that reads two or more hub variables of its own declares each one's mock flags (#26548).
+    (
+        (("apple/PersonaUITests/*",), ("scripts/test/test_apple_ui_hub_flags.py",)),
+    ),
     # Every Apple source and build file, and the xcconfig persona_config.py writes, against CallKit (#9290).
     (
         (("apple/*", "scripts/persona_config.py"), ("scripts/test/test_apple_no_callkit.py",)),
@@ -288,7 +292,10 @@ TABLE = (
          ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
           "server/internal/archguard/wirecount/*"), ("scripts/ci/test_wire_types_ratchet.py",)),
-        (("scripts/ci/merge_assistant_root.py",), ("scripts/ci/test_merge_assistant_root.py",)),
+        # merge_assistant_root.py reads Git through changed_ratchets.py's Repository, and runs the ratchet's
+        # TestAssistantRootMerge, which its tests run with Go and look for in the ratchet's file.
+        (("scripts/ci/merge_assistant_root.py", "scripts/ci/changed_ratchets.py",
+          "server/internal/archguard/assistant_root_test.go"), ("scripts/ci/test_merge_assistant_root.py",)),
         (("scripts/ci/migration_enum_baseline.json", "server/internal/db/migrations/*"),
          ("scripts/ci/test_migration_enum_check.py", "scripts/ci/test_migration_contract_check.py")),
         (("scripts/test/go_trimpath.sh",), ("scripts/ci/test_ci.py", "scripts/test/test_check_fast_inputs.py")),
@@ -341,6 +348,14 @@ TABLE = (
     (
         (("scripts/release/check_swift_conformances.py", "scripts/release/release.sh"),
          ("scripts/release/test_check_swift_conformances.py",)),
+    ),
+    # A release names the push relay (#25892): ci_release_config.py imports the rule, release.sh runs a staged copy of
+    # it, and the release workflow test builds the Apple config through it.
+    (
+        (("scripts/release/check_push_relay.py",),
+         ("scripts/release/test_check_push_relay.py", "scripts/operations/test_ci_release_config.py",
+          "scripts/release/test_release_debug_guard.py", "scripts/ci/test_release_pr_workflow.py")),
+        (("scripts/operations/ci_release_config.py",), ("scripts/ci/test_release_pr_workflow.py",)),
     ),
     # test_docker_entrypoint.py also reads the root Dockerfile.
     (

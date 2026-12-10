@@ -576,3 +576,211 @@ func TestClaudeAssistantOfflineListStateRewindAndResend(t *testing.T) {
 		t.Fatalf("expected --resume-session-at a1, got %q (args=%v)", got, starts[0])
 	}
 }
+
+func TestRuntimeRewindRejectsActiveCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		assistant bool
+		silent    bool
+	}{
+		{name: "assistant silent compaction", assistant: true, silent: true},
+		{name: "assistant explicit compaction", assistant: true, silent: false},
+		{name: "non-assistant explicit compaction", assistant: false, silent: false},
+		{name: "non-assistant silent compaction", assistant: false, silent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, hub := runtimeNode(t)
+			assistantHub(hub)
+
+			hello := assistantRuntimeHello()
+			hello["runtime"], hello["agent"], hello["launcher"] = agyRuntimeID, agyAgent, agyAgent
+			caps := hello["caps"].(map[string]any)
+			caps["rewind"] = true
+			host := dialRuntime(t, n, hello)
+
+			const sid = "agy-11111111-2222-4333-8444-555555555599"
+			cwd := filepath.Join(n.home, "work")
+			if tc.assistant {
+				cwd = identity.AssistantDir(n.home)
+				n.state.put(sid, sessionState{Launcher: agyAgent, Cwd: cwd, RuntimeAssistant: true})
+			} else {
+				n.state.put(sid, sessionState{Launcher: agyAgent, Cwd: cwd})
+			}
+
+			host.mu.Lock()
+			host.answer = func(method string, _ json.RawMessage) (any, error) {
+				if method == "session.rewind" {
+					return map[string]any{"prompt": "hello", "restore": RestoreConversation, "code_restored": false, "input_cleared": true}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			}
+			host.mu.Unlock()
+
+			_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
+				"session_id": sid,
+				"agent":      agyAgent,
+				"launcher":   agyAgent,
+				"cwd":        cwd,
+				"status":     proto.StatusIdle,
+				"capabilities": map[string]any{
+					"send":   true,
+					"rewind": true,
+				},
+			}}})
+			var conn *runtimeConn
+			waitFor(t, "runtime session listed", func() bool {
+				_, c, ok := n.runtimes.rowOf(sid)
+				if ok && c != nil {
+					conn = c
+					return true
+				}
+				return false
+			})
+
+			compaction, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, tc.assistant, tc.silent, false)
+			if err != nil {
+				t.Fatalf("startRuntimeCompactionLocked: %v", err)
+			}
+
+			opts := rewindOpts{Prompt: "hello", Occurrence: 1, Restore: RestoreConversation}
+			if _, err := n.rewind(context.Background(), sid, opts); err == nil {
+				t.Fatalf("expected rewind_busy while compaction is active (silent=%v, assistant=%v), got nil", tc.silent, tc.assistant)
+			} else {
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != rewindBusy {
+					t.Fatalf("rewind err = %v, want rpc code %q", err, rewindBusy)
+				}
+			}
+			if calls := host.got("session.rewind"); len(calls) != 0 {
+				t.Fatalf("session.rewind called %d times during active compaction, want 0", len(calls))
+			}
+
+			// Once compaction settles, rewind is allowed again.
+			n.runtimes.settleCompaction(conn, sid, "")
+			<-compaction.done
+			if _, err := n.rewind(context.Background(), sid, opts); err != nil {
+				t.Fatalf("rewind after compaction settled failed: %v", err)
+			}
+			if calls := host.got("session.rewind"); len(calls) != 1 {
+				t.Fatalf("session.rewind calls after settle = %d, want 1", len(calls))
+			}
+		})
+	}
+}
+
+func TestAssistantRewindCapabilitiesHideNonRewindableInboxAndRuntimeRows(t *testing.T) {
+	t.Run("claude inbox assistant hides rewind and edit_in_place", func(t *testing.T) {
+		n, _, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.322"), false)
+		n.claudeV.set("2.1.322")
+		n.state.put(roundConversation, sessionState{
+			Cwd:    identity.AssistantDir(n.home),
+			Origin: originInbox,
+		})
+
+		s := proto.Session{SessionID: roundConversation, Cwd: identity.AssistantDir(n.home)}
+		n.decorate(&s)
+		if s.Capabilities == nil || s.Capabilities.Rewind == nil || *s.Capabilities.Rewind ||
+			s.Capabilities.RewindCode == nil || *s.Capabilities.RewindCode || s.Capabilities.EditInPlace {
+			t.Fatalf("expected claude inbox assistant rewind=false rewind_code=false edit_in_place=false, got %+v", s.Capabilities)
+		}
+	})
+
+	t.Run("codex inbox assistant hides rewind and edit_in_place", func(t *testing.T) {
+		n := codexTestNode(t)
+		asstDir := identity.AssistantDir(n.home)
+		const codexInboxID = "01999999-aaaa-7bbb-8ccc-dddddddddddd"
+		n.state.put(codexInboxID, sessionState{
+			Cwd:      asstDir,
+			Launcher: "codex",
+			Origin:   originInbox,
+		})
+
+		s := proto.Session{SessionID: codexInboxID, Agent: "codex", Cwd: asstDir}
+		n.decorate(&s)
+		if s.Capabilities == nil || s.Capabilities.Rewind == nil || *s.Capabilities.Rewind ||
+			s.Capabilities.RewindCode == nil || *s.Capabilities.RewindCode || s.Capabilities.EditInPlace {
+			t.Fatalf("expected codex inbox assistant rewind=false rewind_code=false edit_in_place=false, got %+v", s.Capabilities)
+		}
+	})
+
+	t.Run("runtime rows narrow rewind capabilities without mutating shared pointers", func(t *testing.T) {
+		n, hub := runtimeNode(t)
+		assistantHub(hub)
+
+		hello := assistantRuntimeHello()
+		hello["runtime"], hello["agent"], hello["launcher"] = agyRuntimeID, agyAgent, agyAgent
+		caps := hello["caps"].(map[string]any)
+		caps["rewind"] = true
+		host := dialRuntime(t, n, hello)
+
+		asstDir := identity.AssistantDir(n.home)
+		workDir := filepath.Join(n.home, "work")
+		const (
+			normalAsstID   = "agy-11111111-1111-4111-8111-111111111101"
+			inboxAsstID    = "agy-11111111-1111-4111-8111-111111111102"
+			guestAsstID    = "agy-11111111-1111-4111-8111-111111111103"
+			retiredAsstID  = "agy-11111111-1111-4111-8111-111111111104"
+			archivedAsstID = "agy-11111111-1111-4111-8111-111111111105"
+			normalWorkID   = "agy-11111111-1111-4111-8111-111111111106"
+			guestWorkID    = "agy-11111111-1111-4111-8111-111111111107"
+		)
+		n.state.put(normalAsstID, sessionState{Launcher: agyAgent, Cwd: asstDir, RuntimeAssistant: true})
+		n.state.put(inboxAsstID, sessionState{Launcher: agyAgent, Cwd: asstDir, RuntimeAssistant: true, Origin: originInbox})
+		n.state.put(guestAsstID, sessionState{Launcher: agyAgent, Cwd: asstDir, RuntimeAssistant: true, GuestKind: "guest"})
+		n.state.put(retiredAsstID, sessionState{Launcher: agyAgent, Cwd: asstDir, RuntimeAssistant: true, SegmentRetired: true})
+		n.state.put(archivedAsstID, sessionState{Launcher: agyAgent, Cwd: asstDir, RuntimeAssistant: true})
+		n.state.put(normalWorkID, sessionState{Launcher: agyAgent, Cwd: workDir})
+		n.state.put(guestWorkID, sessionState{Launcher: agyAgent, Cwd: workDir, GuestKind: "guest"})
+
+		row := func(id, cwd string, archived bool) map[string]any {
+			return map[string]any{
+				"session_id": id,
+				"agent":      agyAgent,
+				"launcher":   agyAgent,
+				"cwd":        cwd,
+				"status":     proto.StatusIdle,
+				"archived":   archived,
+				"capabilities": map[string]any{
+					"send":        true,
+					"rewind":      true,
+					"rewind_code": true,
+				},
+			}
+		}
+		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+			row(normalAsstID, asstDir, false),
+			row(inboxAsstID, asstDir, false),
+			row(guestAsstID, asstDir, false),
+			row(retiredAsstID, asstDir, false),
+			row(archivedAsstID, asstDir, true),
+			row(normalWorkID, workDir, false),
+			row(guestWorkID, workDir, false),
+		}})
+		waitFor(t, "all runtime sessions listed", func() bool {
+			_, _, ok := n.runtimes.rowOf(guestWorkID)
+			return ok
+		})
+
+		listed := byID(listSessions(t, n))
+		assertCaps := func(id string, wantRewind, wantCode, wantEdit bool) {
+			t.Helper()
+			s, ok := listed[id]
+			if !ok {
+				t.Fatalf("missing session %s in list", id)
+			}
+			c := s.Capabilities
+			if c == nil || c.Rewind == nil || *c.Rewind != wantRewind ||
+				c.RewindCode == nil || *c.RewindCode != wantCode || c.EditInPlace != wantEdit {
+				t.Fatalf("session %s caps = %+v, want rewind=%v rewind_code=%v edit_in_place=%v", id, c, wantRewind, wantCode, wantEdit)
+			}
+		}
+
+		assertCaps(normalAsstID, true, false, true)
+		assertCaps(inboxAsstID, false, false, false)
+		assertCaps(guestAsstID, false, false, false)
+		assertCaps(retiredAsstID, false, false, false)
+		assertCaps(archivedAsstID, false, false, false)
+		assertCaps(normalWorkID, true, true, true)
+		assertCaps(guestWorkID, false, false, false)
+	})
+}

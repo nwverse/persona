@@ -8,6 +8,7 @@ package commandgate
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"sync"
@@ -15,6 +16,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// Validate checks an optional assistant.command_gate policy against fail-closed invariants.
+func Validate(p *proto.CommandGatePolicy) error {
+	if p == nil {
+		return nil
+	}
+	if err := p.Validate(); err != nil {
+		return fmt.Errorf("assistant.command_gate: %w", err)
+	}
+	return nil
+}
 
 const defaultReloadInterval = 5 * time.Second
 
@@ -176,6 +188,9 @@ func (c *policyCache) read(file string, force bool, readPolicy func(string) (pro
 		return c.policy.Clone(), false
 	}
 	policy, err := readPolicy(file)
+	if err == nil {
+		err = policy.Validate()
+	}
 	if err != nil {
 		c.errSeen, c.errInfo, c.errModTime, c.errSize = true, info, info.ModTime(), info.Size()
 		if logf != nil {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -21,6 +22,13 @@ func (s *Service) resolvePreparedAnswer(ctx context.Context, p *pending, r proto
 }
 
 func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation) error {
+	// A dead non-resumable caller cannot execute this card. Retire it before
+	// validating fields so a delayed cleanup never turns its stale Allow into 502.
+	if s.endPreparedIf(p, "cancelled", "The caller stopped waiting; nothing was executed.", func(a *preparedApproval) bool {
+		return expected.matches(p.ix) && !p.ix.Resumable && !a.clarified && a.caller != nil && a.caller.Err() != nil
+	}) {
+		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
 	if authorization != nil || r.Remembered {
 		// Other prepared operations still require a fresh owner decision. A
 		// detachable command is the narrow exception: before release its original
@@ -36,9 +44,15 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	if err := validateSenderSelection(p.ix, r); err != nil {
 		return err
 	}
+	s.fleet.mu.Lock()
+	sourceFacts := preparedSourceFacts(p)
+	s.fleet.mu.Unlock()
+	if err := outboundvoice.ValidateVoiceGateResolution(p.ix, r, sourceFacts); err != nil {
+		return err
+	}
 	for _, f := range p.ix.Fields {
 		if r.Allow != nil && *r.Allow && !f.Optional && strings.TrimSpace(r.Values[f.Key]) == "" {
-			return i18n.Err("hub-hub.fill_in", i18n.Args{"field": f.Label})
+			return fmt.Errorf("%w: %w", errMissingInteractionField, i18n.Err("hub-hub.fill_in", i18n.Args{"field": f.Label}))
 		}
 	}
 	r.Values = declaredValues(p.ix, r.Values)
@@ -193,6 +207,19 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		s.keepAlways(p.ix, r)
 	}
 	return nil
+}
+
+func preparedSourceFacts(p *pending) string {
+	if p == nil || p.prepared == nil {
+		return ""
+	}
+	if p.prepared.durable != nil {
+		return outboundvoice.DurableSourceFacts(p.prepared.durable.Meta())
+	}
+	if p.prepared.op.Durable != nil {
+		return outboundvoice.DurableSourceFacts(p.prepared.op.Durable.Meta())
+	}
+	return ""
 }
 
 // endPreparedByID routes a lifecycle ending through the prepared card's one

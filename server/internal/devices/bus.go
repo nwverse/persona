@@ -27,6 +27,10 @@ func (d *Devices) Request(ctx context.Context, method string, params json.RawMes
 		return nil
 	}
 	switch method {
+	case devicewire.MethodTerminalOutput:
+		return handleDeviceRequest(devicewire.TerminalOutputMethod, decode, func(p devicewire.TerminalOutputCall) (devicewire.TerminalOutputGranted, error) {
+			return d.terminalOutput(ctx, p)
+		})
 	case devicewire.MethodCall:
 		return handleDeviceRequest(devicewire.CallMethod, decode, func(p devicewire.NodeCall) (json.RawMessage, error) {
 			return d.Call(ctx, p)
@@ -343,10 +347,13 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("POST /api/v1/machines/{mid}/cleanup", d.postCleanup)
 	d.usageMapRoutes(route)
 	route("GET /api/v1/machines/{mid}/claude-dirs", d.getClaudeDirs)
+	route("GET /api/v1/machines/{mid}/codex-dirs", d.getCodexDirs)
 	route("GET /api/v1/machines/{mid}/agent-dirs/hidden", d.getHiddenAgentDirs)
 	route("PUT /api/v1/machines/{mid}/agent-dirs/hidden", d.putHiddenAgentDirs)
 	route("GET /api/v1/machines/{mid}/claude-live-replies", d.getLiveReplies)
 	route("PUT /api/v1/machines/{mid}/claude-live-replies", d.putLiveReplies)
+	route("GET /api/v1/machines/{mid}/live-replies", d.getLiveRepliesGeneral)
+	route("PUT /api/v1/machines/{mid}/live-replies", d.putLiveRepliesGeneral)
 	route("GET /api/v1/machines/{mid}/clipboard", d.getClipboard)
 	route("PUT /api/v1/machines/{mid}/clipboard", d.putClipboard)
 	route("GET /api/v1/machines/{mid}/clipboard/settings", d.getClipboardSettings)
@@ -363,8 +370,9 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.usageWindowRoutes(mux)
 	d.adminUsageRoutes(mux)
 	d.shareRoutes(mux)
-	d.personaSessionFilterRoutes(mux)
+	d.personaSessionFilterRoutes(mux, route)
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)
+	route("PUT /api/v1/machines/{mid}/codex-dirs/blocked", d.putCodexDirsBlocked)
 	mux.Handle("/", next)
 	return mux
 }

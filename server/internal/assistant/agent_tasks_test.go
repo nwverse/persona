@@ -170,7 +170,8 @@ func TestAgentStartIsATaskFromAnyConversation(t *testing.T) {
 	}
 	const mainTold = ": session s1, a task of this conversation (its card is in the conversation; " +
 		"you are told here when it is done or waits for the user, nothing else notifies the user)."
-	if !strings.HasPrefix(res, "Started on ") || !strings.HasSuffix(res, mainTold) {
+	if !strings.HasPrefix(res, "Started on ") || !strings.Contains(res, mainTold) ||
+		!strings.Contains(res, "[capability=") {
 		t.Fatalf("main: %q", res)
 	}
 	res, err = s.runTool(ctx, "server", "conv2", "agent_start", args)
@@ -314,22 +315,24 @@ func TestReportFromAnUnsupervisedTodoReachesTheMainConversation(t *testing.T) {
 // conversation's task gets that conversation as supervisor when its agent reports.
 func TestLinkedTodoGetsASupervisor(t *testing.T) {
 	ctx := context.Background()
+	var f *fakeHub
 	link := func(s *Service, origin string) Todo {
 		t.Helper()
 		todo, err := s.createTodo(ctx, "自己记的", "x", origin, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		f.listSession("box", "s1")
 		if w := serve(s, "PUT", "/api/v1/todos/"+todo.ID+"/agents/box/s1", ""); w.Code != 200 {
 			t.Fatalf("link: %d %s", w.Code, w.Body)
 		}
 		return todoNow(s, todo.ID)
 	}
-	s, _ := newQuietService(t)
+	s, f := newQuietService(t)
 	if got := link(s, ""); got.Supervision != nil {
 		t.Fatalf("off: %+v", got.Supervision)
 	}
-	s, _ = newQuietService(t)
+	s, f = newQuietService(t)
 	agentTasksOn(t, s)
 	got := link(s, "")
 	if v := got.Supervision; v == nil || v.Supervisor != "conv1" || len(v.DoneWhen) != 0 || got.Quiet {

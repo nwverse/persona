@@ -26,6 +26,7 @@ import {
   type SourceConversationsStore,
 } from "../../lib/messaging-sources";
 import { isPinned } from "../../lib/pins";
+import { SignedImg } from "../../ui/SignedImg";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { isResumed } from "../../lib/reconnect";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
@@ -57,6 +58,7 @@ import {
 } from "./mixed-feed";
 import { useDisabledMessagingSources, useMessagesCodingMix, useMessagesMix } from "../../lib/messages-prefs";
 import { COLLAB_SOURCE_ID } from "../../lib/collab";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const SETTINGS = "/settings?tab=messaging";
 
@@ -485,7 +487,7 @@ function SourceAvatar({ sourceId, name, row, account, size }: {
       style={{ width: size, height: size }}
       className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-field text-submeta font-semibold text-ink-2"
     >
-      {src ? <img src={src} alt={name} className="size-full object-cover" /> : (name.trim().slice(0, 1).toUpperCase() || "?")}
+      {src ? <SignedImg src={src} alt={name} className="size-full object-cover" /> : (name.trim().slice(0, 1).toUpperCase() || "?")}
     </span>
   );
 }
@@ -697,6 +699,8 @@ function ChatList({
     return () => io.disconnect();
   }, [hasMoreToLoad, feed.pagesLarkMore, feed.pagesMoreSources, query, s.moreProblem, s.loading, s.rows.length, larkChats, sourceStores]);
 
+  const larkAccountRow = useSidewaysRow({ chosen: accounts.selected });
+  const sourceAccountRow = useSidewaysRow({ chosen: activeSourceStore?.state.account });
   useEffect(() => {
     if (!selected) return;
     document.querySelector(`[data-chat="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -720,7 +724,7 @@ function ChatList({
         )}
 
         {showLark && accounts.accounts.length > 1 && (
-          <div role="group" aria-label={t("messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
+          <div ref={larkAccountRow} role="group" aria-label={t("messages.accounts")} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
             {accounts.accounts.map((a) => (
               <Chip key={a.id} on={a.id === accounts.selected} onClick={() => larkAccounts.select(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
@@ -733,7 +737,7 @@ function ChatList({
         )}
 
         {activeSourceStore && activeSourceStore.state.capabilities.hasAccounts && activeSourceStore.state.accounts.length > 1 && (
-          <div role="group" aria-label={activeSourceStore.state.source.name} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
+          <div ref={sourceAccountRow} role="group" aria-label={activeSourceStore.state.source.name} className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5">
             {activeSourceStore.state.accounts.map((a) => (
               <Chip key={a.id} on={a.id === activeSourceStore.state.account} onClick={() => activeSourceStore.selectAccount(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
@@ -865,10 +869,11 @@ function PinnedShelf({ items, selected, account, mutes, machineMap }: {
   mutes: AgentMutes;
   machineMap: ReadonlyMap<string, Machine>;
 }) {
+  const row = useSidewaysRow();
   return (
     <section aria-label={t("messages.pinned_label")} className="mt-3">
       <p className="px-1 pb-1.5 text-label font-medium text-ink-3">{t("messages.pinned")} <span className="text-submeta tabular-nums">{items.length}</span></p>
-      <div className="flex gap-1 overflow-x-auto pb-1">
+      <div ref={row} className="flex gap-1 overflow-x-auto pb-1">
         {items.map((x) => {
           const to = itemRoute(x);
           const name = x.kind === "agent"

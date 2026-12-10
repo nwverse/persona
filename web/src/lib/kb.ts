@@ -194,6 +194,8 @@ export interface RecordingMinutes {
   /** Referenced shared meeting materials listed at the end of the minutes. Read defensively via `minutesReferences`. */
   references?: unknown;
   partial?: boolean;
+  /** Shared material text exceeded the prompt cap and was trimmed. */
+  materials_truncated?: boolean;
   /** The same minutes as Markdown, what Copy sends; it follows the summary card when there is one. */
   markdown: string;
 }
@@ -315,6 +317,8 @@ export interface RecordingLive {
   private?: boolean;
   room?: MeetingRoom;
   followup?: MeetingConversation;
+  /** True only while a live server-hosted meeting bot supports bidirectional voice switching. */
+  can_speak?: boolean;
   revs?: Record<string, number>;
   /** Phase 2 (`meeting_live_view`, "Phase 2: live view"): the live log from `?from=` (no `lines` without it), at most
    *  500, `more` when there are more; the room's topics (always present) and when they last changed. Read through

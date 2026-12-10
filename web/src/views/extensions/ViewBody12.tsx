@@ -10,6 +10,7 @@ import { useCloseOnBack } from "../../lib/back-close";
 import { ownerContext } from "../../lib/extension-owner";
 import { fromGCJ02, toGCJ02 } from "../../lib/gcj02";
 import { EARTH_RADIUS, knownBaseMap, loadBaseMap, placeTiles, type BaseMap } from "../../lib/map-tiles";
+import { useSignedURLs } from "../../lib/url-sign";
 import {
   readMap, type UIAction, type UIItem, type UIMap, type UIMapCoordinate, type UIMapLink,
   type UIMapMarker, type UIMapRoute, type UIMapTravelMode,
@@ -24,6 +25,7 @@ import { useEscapeClose, useModalFocus } from "../../ui/overlay";
 import { ROW_ICON } from "./ViewBody";
 import { glyphOf } from "./ViewBody6";
 import "./ViewBody12.css";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const RAD = Math.PI / 180;
 const METERS_PER_DEG_LAT = EARTH_RADIUS * RAD;
@@ -521,6 +523,7 @@ export function MapCanvas({
   // Sync route/marker selections when store key or items change.
   const activeRouteId = selectedRouteId && routes.some((r) => r.id === selectedRouteId) ? selectedRouteId : initialRoute;
   const activeRoute = routes.find((r) => r.id === activeRouteId);
+  const routeRow = useSidewaysRow({ chosen: activeRouteId });
   const activeMarkerId = selectedMarkerId && markers.some((m) => m.id === selectedMarkerId) ? selectedMarkerId : undefined;
   const activeMarker = activeMarkerId ? markers.find((m) => m.id === activeMarkerId) : undefined;
   const [fitSelectedRoute, setFitSelectedRoute] = useState(() =>
@@ -824,6 +827,13 @@ export function MapCanvas({
     };
   }, [still, full, panBy, zoomAtPoint, resetCamera]);
 
+  // The base map's tiles for this view (#20774); without any, vector graticule lines for orientation.
+  const tiles = frame && parsed && base
+    ? placeTiles({ refLon: frame.refLon, mercRef: frame.mercRef, k: frame.k, cx: camera.cx, cy: camera.cy, scale: camera.scale,
+      width: stageSize.w, height: stageSize.h }, base)
+    : [];
+  const signedTileURLs = useSignedURLs(tiles.map((tile) => tile.url));
+
   if (!frame || !parsed) {
     return (
       <div className="px-4 py-3">
@@ -850,11 +860,6 @@ export function MapCanvas({
     };
   };
 
-  // The base map's tiles for this view (#20774); without any, vector graticule lines for orientation.
-  const tiles = base
-    ? placeTiles({ refLon: frame.refLon, mercRef: frame.mercRef, k: frame.k, cx: camera.cx, cy: camera.cy, scale: camera.scale,
-      width: stageSize.w, height: stageSize.h }, base)
-    : [];
   const worldW = stageSize.w / camera.scale;
   const worldH = stageSize.h / camera.scale;
   const xMin = camera.cx - worldW / 2;
@@ -891,9 +896,11 @@ export function MapCanvas({
           viewBox={`0 0 ${stageSize.w} ${stageSize.h}`}
           preserveAspectRatio="none"
         >
-          {tiles.map((tile) => (
-            <image key={tile.key} href={tile.url} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />
-          ))}
+          {tiles.map((tile, i) =>
+            signedTileURLs[i] ? (
+              <image key={tile.key} href={signedTileURLs[i]} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />
+            ) : null,
+          )}
         </svg>
       )}
       <svg
@@ -1044,6 +1051,7 @@ export function MapCanvas({
   // which route the map draws, picked in a radio group (#24539: not a tab bar)
   const routeSelector = routes.length > 1 ? (
     <div
+      ref={routeRow}
       role="radiogroup"
       aria-label={t("extensions-viewbody.map_routes")}
       className="flex items-center gap-2 overflow-x-auto pb-0.5"

@@ -9,15 +9,15 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/titlelang"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -92,12 +92,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 			RequireLauncher:       params["require_launcher"] == true,
 			LauncherDefaultEffort: params["launcher_default_effort"] == true,
 		}
-		resolved, _, err := s.models().ResolveLaunch(models.WithPersonStart(ctx), req)
+		resolved, err := s.models().ResolveAgentLaunch(ctx, req, own)
 		if err != nil {
-			if code, _ := relayErrCode(err); code == proto.CodeLauncherOutOfScope || code == proto.CodeLauncherOwnService {
-				return nil, err
-			}
-			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+			return nil, err
 		}
 		s.models().ApplyResolvedToParams(ctx, resolved, params)
 		delete(params, "capability")
@@ -129,7 +126,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 				}
 			}
 			models.LeaveLauncherNote(ctx, note) // the app says so (agents_bus.go launcher_note, #4661)
-			inDesktopApp = startsInDesktopApp(agent, params)
+			inDesktopApp = agentnaming.StartsInDesktopApp(agent, params)
 			// AGY returns a session only after startup, including for a launcher resolved from Model settings.
 			if declared, _ := params["agent_type"].(string); declared == "" && agent.Agent == "agy" {
 				params["agent_type"] = agent.Agent
@@ -151,7 +148,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	delete(params, "launcher_default_effort")
 	s.setPlanThen(ctx, p.MachineID, params)
 	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
-	// start has ended, off the start's path (desktop_start_naming.go).
+	// start has ended, off the start's path (agentnaming/desktop_start_naming.go).
 	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {
 		// Start locally; agents.tab_name_started asks the model after the hub has the session identity.
 		params["tab_name"] = localTabName(p.NameFrom)
@@ -216,8 +213,8 @@ func (s *Service) tabName(ctx context.Context, prompt string) string {
 	return s.tabNameWithTimeout(ctx, prompt, tabNameSyncTimeout)
 }
 
-// tabNameWithTimeout asks agent.title for a short herdr tab name using the given model budget. ""
-// when there is no message or the model fails: the node names it agent-<n>.
+// tabNameWithTimeout asks agent.title for a short localized Agent title using the given model budget.
+// "" when there is no message or the model fails: the session keeps its placeholder.
 func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout time.Duration) string {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
@@ -226,13 +223,12 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 	if r := []rune(prompt); len(r) > 1500 {
 		prompt = string(r[:1500])
 	}
+	lang := titlelang.Hint(prompt)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// Reasoning models think first: 20 tokens came back empty. Thinking is off for this short tab name, and a
-	// cut-off chain-of-thought line is rejected before tabSlug turns it into "we-need-answer-title".
 	r, err := s.models().PurposeModel("agent.title").Chat(cctx, ai.Request{
 		System:          prompts.RenderTabName(),
-		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompt}},
+		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderTabNameInput(prompts.TabNameInput{Prompt: prompt, Language: lang})}},
 		MaxTokens:       200,
 		DisableThinking: true,
 	})
@@ -247,7 +243,7 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 		s.logf("tab name: dropped thinking leakage %q", clip(oneLine(r.Text), 80))
 		return ""
 	}
-	name := tabSlug(cleaned)
+	name := agentnaming.FinalizeTitle(r.Text, prompt, lang, true)
 	if name == "" {
 		s.logf("tab name: nothing usable in %q", clip(oneLine(r.Text), 80))
 	}
@@ -255,13 +251,16 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 }
 
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
-// made the requested name unique. A later CLI or Persona rename can replace it.
+// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them.
 func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.Session, requested string) string {
 	if requested == "" || c.SessionID == "" {
 		return requested
 	}
 	title := cmp.Or(c.HerdrTabName(), requested)
-	if err := s.putInitialAgentTitle(ctx, machine, c.SessionID, title); err != nil {
+	if agentnaming.DefaultTabName(title) {
+		return title
+	}
+	if err := s.agentNaming().PutInitialTitle(ctx, machine, c.SessionID, title); err != nil {
 		s.logf("dispatch: save session title for %q/%q: %v", machine, c.SessionID, err)
 	} else {
 		s.publishSessions(machine)
@@ -269,59 +268,9 @@ func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.
 	return title
 }
 
-// localTabWord recognizes a word of at least three ASCII letters. Digits adjoining
-// the letters are part of the same token, as in PR123 or P1.
-var localTabWord = lazyre.New(`(?:^|[^a-zA-Z0-9])[a-zA-Z]{3,}(?:[^a-zA-Z0-9]|$)`)
+func localTabName(prompt string) string { return titlelang.LocalTabName(prompt) }
 
-// localTabName starts an Agent without a model call. If the first line has text
-// outside ASCII or the slug would leave only fragments, use the placeholder so
-// the ordinary background naming pass can still name the tab.
-func localTabName(prompt string) string {
-	line := tabNameFirstLine(prompt)
-	if strings.ContainsFunc(line, func(r rune) bool {
-		return r > unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r))
-	}) {
-		return "persona"
-	}
-	slug := tabSlug(line)
-	// Check the source as well as the result. Stripping punctuation can join
-	// short fragments into a word, and truncation can cut off the useful text.
-	if localTabWord.MatchString(line) && localTabWord.MatchString(slug) {
-		return slug
-	}
-	return "persona"
-}
-
-func tabNameFirstLine(s string) string {
-	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
-	return line
-}
-
-// tabSlug keeps what a tab name may be: lowercase ASCII letters and digits, single hyphens, at most 24 characters.
-func tabSlug(s string) string {
-	s = tabNameFirstLine(s)
-	var b strings.Builder
-	dash := false
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
-			if dash && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			dash = false
-			b.WriteRune(r)
-		case r == '-' || r == '_' || r == ' ' || r == '/':
-			dash = true
-		}
-		if b.Len() >= 24 {
-			break
-		}
-	}
-	return strings.Trim(b.String()[:min(b.Len(), 24)], "-")
-}
-
-// defaultTabName: a name nobody chose — the old fixed "persona", herdr's numbers, the agent-<n> fallback.
-var defaultTabName = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
+func tabSlug(s string) string { return titlelang.TabSlug(s) }
 
 // orcaDefaultTabName is the name Orca gives every tab it opens without one (Orca 1.4.277): a name nobody chose too.
 const orcaDefaultTabName = "Terminal"
@@ -331,7 +280,7 @@ var autonamedHosts = map[string]bool{"herdr": true, "orca": true}
 
 // unchosenTabName: the session's tab has a name nobody chose, as its host names tabs.
 func unchosenTabName(c proto.Session) bool {
-	return defaultTabName.MatchString(c.SlotName) || c.SpaceKind == "orca" && c.SlotName == orcaDefaultTabName
+	return agentnaming.DefaultTabName(c.SlotName) || c.SpaceKind == "orca" && c.SlotName == orcaDefaultTabName
 }
 
 // TabRename is one tab of POST /api/v1/tabs/autoname: renamed, or (dry run) what it would be called.

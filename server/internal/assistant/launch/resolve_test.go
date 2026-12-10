@@ -782,6 +782,99 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 	})
 }
 
+// A named tier preset that selects a runtime unable to enforce the requested read-only capability must fail
+// closed with launch.runtime.readonly_unsupported and the machine's strong-read-only alternatives (G19), exactly
+// like an explicit launcher. The preset's pair is the caller's named selection, so the default-layer reroute
+// with a pair_switched_readonly notice must not apply to it.
+func TestResolvePresetNamedReadonlyIncompatiblePairFailsClosed(t *testing.T) {
+	pAnthropic := mustProtocol(t, "anthropic_messages")
+	pGemini := mustProtocol(t, "gemini_native")
+	efforts3 := []launch.Effort{launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh()}
+
+	rtClaude := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "claude")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pAnthropic}), launch.ManagedYes()).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyClaude()}),
+			launch.FastSpeedSupported(),
+			launch.ReadonlyEnforced(),
+		).Build())
+	rtAgy := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "agy")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pGemini}), launch.ManagedYes()).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGemini()}),
+			launch.FastSpeedUnsupported(),
+			launch.ReadonlyPromptOnly(),
+		).Build())
+
+	chNativeClaude := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:claude"), launch.ChannelKindNative(), launch.ModelPolicyFixed(),
+	).WithRuntime(mustRuntime(t, "claude")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "claude-opus-5-5", efforts3, launch.ModelDefaultYes()),
+		}), opt.Some(mustModelID(t, "claude-opus-5-5")), opt.Some(launch.EffortMedium())).Build())
+	chNativeAgy := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:agy"), launch.ChannelKindNative(), launch.ModelPolicyFixed(),
+	).WithRuntime(mustRuntime(t, "agy")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "gemini-4-neon", efforts3, launch.ModelDefaultYes()),
+		}), opt.Some(mustModelID(t, "gemini-4-neon")), opt.None[launch.Effort]()).Build())
+
+	agyBinding := domaintest.Ok(t, launch.NewLauncherBinding(
+		mustAlias(t, "agy"), mustRuntime(t, "agy"), mustChannel(t, "native:agy"),
+		opt.Some(mustQuery(t, "gemini-4-neon"))))
+
+	mAlpha := domaintest.Ok(t, launch.NewMachineFactBuilder(
+		mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown(),
+	).WithInventory(
+		launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "claude"), mustRuntime(t, "agy")}),
+		launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:claude"), mustChannel(t, "native:agy")}),
+		launch.NewChannelNameList(nil),
+	).Build())
+
+	presetSimple := domaintest.Ok(t, launch.NewPresetDeclBuilder(mustPresetName(t, "simple")).
+		WithLauncher(mustAlias(t, "agy")).Build())
+
+	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
+	caller := domaintest.Ok(t, launch.NewCallerAuthority(
+		launch.CapabilityWorkspace(), opt.None[agentref.Ref](), launch.OutboundAllowed(), launch.PromptReadonlyDenied()))
+	facts := domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+		WithDeclarations(
+			launch.NewRuntimeDeclList([]launch.RuntimeDecl{rtClaude, rtAgy}),
+			launch.NewChannelDeclList([]launch.ChannelDecl{chNativeClaude, chNativeAgy}),
+			launch.NewLauncherBindingList([]launch.LauncherBinding{agyBinding}),
+		).
+		WithMachines(launch.NewMachineFactList([]launch.MachineFact{mAlpha})).
+		WithPresets(launch.NewPresetDeclList([]launch.PresetDecl{presetSimple})).
+		WithDefaults(emptyDefaults, emptyDefaults).
+		WithCaller(caller).
+		Build())
+
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithPreset(mustPresetName(t, "simple")).
+		WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
+		Build())
+
+	res := launch.Resolve(draft, facts)
+	if code := domaintest.Fails(t, res); code != "refused launch.runtime.readonly_unsupported" {
+		t.Fatalf("preset agy readonly = %q, want refused launch.runtime.readonly_unsupported", code)
+	}
+	_, errFail := outcome.Unpack(res)
+	detail := launchtest.ReadFailure(errFail)
+	if detail.Runtime != "agy" || detail.RuntimeReason != "readonly_unsupported" {
+		t.Fatalf("failure detail = %+v, want runtime agy reason readonly_unsupported", detail)
+	}
+	var hasClaudeAlt bool
+	for _, alt := range detail.Alternatives {
+		if alt.Runtime == "claude" {
+			hasClaudeAlt = true
+		}
+	}
+	if !hasClaudeAlt {
+		t.Fatalf("alternatives = %+v, want a strong-readonly claude alternative", detail.Alternatives)
+	}
+}
+
 func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
 	unhealthyClaudeGW := []launch.UnhealthyPair{
@@ -1140,7 +1233,7 @@ func TestResolveUltrafastSpeedAndHostParsing(t *testing.T) {
 	facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(), emptyDefaults, emptyDefaults, nil)
 
 	// Host variants parse cleanly.
-	for _, raw := range []string{"herdr", "orca", "tern", "paseo", "engine", "companion"} {
+	for _, raw := range []string{"herdr", "herdr-core", "orca", "tern", "rex", "paseo", "cindy", "t3code", "engine", "companion", "agy"} {
 		_ = domaintest.Ok(t, launch.ParseHost(raw))
 	}
 
@@ -1283,4 +1376,91 @@ func factsWithDefaults(
 		WithDefaults(spaceDefaults, modelDefaults).
 		WithCaller(caller).
 		Build())
+}
+
+// nativePairFacts is one computer with Claude Code and Codex signed in, both channels passing model IDs on, and Model
+// Settings on the Claude Code pair. Claude Code's catalog lists two Opus models, and opus is its own alias with no
+// model pinned; codexOffers is what Codex's catalog lists (none: nobody read it).
+func nativePairFacts(t *testing.T, codexOffers ...launch.ModelOffer) launch.LaunchFacts {
+	t.Helper()
+	runtimeOf := func(name string, protocol string, family launch.ModelFamily) launch.RuntimeDecl {
+		return domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, name)).
+			WithProtocols(launch.NewProtocolList([]launch.Protocol{mustProtocol(t, protocol)}), launch.ManagedYes()).
+			WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList([]launch.Effort{launch.EffortLow(), launch.EffortHigh()})).
+			WithCapabilities(launch.NewModelFamilyList([]launch.ModelFamily{family}), launch.FastSpeedUnsupported(), launch.ReadonlyEnforced()).
+			Build())
+	}
+	channelOf := func(name, runtime string) launch.ChannelDecl {
+		return domaintest.Ok(t, launch.NewChannelDeclBuilder(mustChannel(t, name), launch.ChannelKindNative(), launch.ModelPolicyPassthrough()).
+			WithRuntime(mustRuntime(t, runtime)).Build())
+	}
+	codexState := launch.CatalogStateUnknown()
+	if len(codexOffers) > 0 {
+		codexState = launch.CatalogStateKnown()
+	}
+	machine := domaintest.Ok(t, launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown()).
+		WithInventory(
+			launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "claude"), mustRuntime(t, "codex")}),
+			launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:claude"), mustChannel(t, "native:codex")}),
+			launch.NewChannelNameList(nil),
+		).
+		WithPairOffers(launch.NewMachinePairOfferList([]launch.MachinePairOffer{
+			domaintest.Ok(t, launch.NewMachinePairOffer(mustRuntime(t, "claude"), mustChannel(t, "native:claude"), launch.CatalogStateKnown(),
+				launch.NewModelOfferList([]launch.ModelOffer{
+					mustOffer(t, "claude-opus-5-5", nil, launch.ModelDefaultNo()),
+					mustOffer(t, "claude-opus-4-8", nil, launch.ModelDefaultNo()),
+				}))).WithRuntimeAliases(launch.NewModelQueryList([]launch.ModelQuery{mustQuery(t, "opus")})),
+			domaintest.Ok(t, launch.NewMachinePairOffer(mustRuntime(t, "codex"), mustChannel(t, "native:codex"), codexState,
+				launch.NewModelOfferList(codexOffers))),
+		})).
+		Build())
+	modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+		WithExecution(opt.Some(mustRuntime(t, "claude")), opt.Some(mustChannel(t, "native:claude")), opt.None[launch.ModelQuery](), opt.Some(launch.EffortHigh())).
+		Build())
+	caller := domaintest.Ok(t, launch.NewCallerAuthority(launch.CapabilityFull(), opt.None[agentref.Ref](), launch.OutboundAllowed(), launch.PromptReadonlyDenied()))
+	return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+		WithDeclarations(
+			launch.NewRuntimeDeclList([]launch.RuntimeDecl{
+				runtimeOf("claude", "anthropic_messages", launch.ModelFamilyClaude()),
+				runtimeOf("codex", "openai_responses", launch.ModelFamilyGPT()),
+			}),
+			launch.NewChannelDeclList([]launch.ChannelDecl{channelOf("native:claude", "claude"), channelOf("native:codex", "codex")}),
+			launch.NewLauncherBindingList(nil),
+		).
+		WithMachines(launch.NewMachineFactList([]launch.MachineFact{machine})).
+		WithDefaults(domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build()), modelDefaults).
+		WithCaller(caller).
+		Build())
+}
+
+// An explicit model the default pair cannot place moves the start only to a pair whose catalog lists it. A pair that
+// would merely pass the name on (a passthrough channel, a catalog nobody read) is no evidence that it serves the
+// model, and does not take it: the default pair answers, with its match or its refusal (#26169).
+func TestResolveExplicitModelLeavesTheDefaultPairOnlyForAPairThatListsIt(t *testing.T) {
+	gpt := mustOffer(t, "gpt-6.2-sol", nil, launch.ModelDefaultYes())
+	resolve := func(model string, codexOffers ...launch.ModelOffer) outcome.Of[launch.ResolvedLaunch, launch.Fail] {
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().WithModel(mustQuery(t, model)).Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).WithExecution(exec).Build())
+		return launch.Resolve(draft, nativePairFacts(t, codexOffers...))
+	}
+
+	// Codex lists the model: the start goes there, with nothing of the default pair's effort.
+	got := launchtest.ReadResolved(domaintest.Ok(t, resolve("gpt-6.2-sol", gpt)))
+	if got.Runtime != "codex" || got.Channel != "native:codex" || got.Model != "gpt-6.2-sol" || got.Effort != "" {
+		t.Fatalf("a model Codex lists resolved as %+v, want codex on native:codex", got)
+	}
+	// Claude Code's own alias stays on Claude Code and goes as it is, whether Codex's catalog was read or not.
+	for _, codexOffers := range [][]launch.ModelOffer{{gpt}, nil} {
+		got := launchtest.ReadResolved(domaintest.Ok(t, resolve("opus", codexOffers...)))
+		if got.Runtime != "claude" || got.Channel != "native:claude" || got.Model != "opus" || got.WireModel != "opus" || got.Effort != "high" {
+			t.Fatalf("Claude Code's alias with Codex offering %d resolved as %+v, want claude on native:claude with opus at high", len(codexOffers), got)
+		}
+	}
+	// A name that fits several of Claude Code's models and that Codex does not list is refused on Claude Code.
+	for _, codexOffers := range [][]launch.ModelOffer{{gpt}, nil} {
+		if code := domaintest.Fails(t, resolve("claude-opus", codexOffers...)); code != "conflict launch.model.ambiguous" {
+			t.Fatalf("an ambiguous name with Codex offering %d = %q, want conflict launch.model.ambiguous", len(codexOffers), code)
+		}
+	}
 }

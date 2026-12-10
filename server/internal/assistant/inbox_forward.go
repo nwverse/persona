@@ -124,8 +124,6 @@ func (s *Service) forwardInboxSoon(ctx context.Context) {
 	}()
 }
 
-func isValidGitHubSegment(s string) bool { return taskapp.IsValidGitHubSegment(s) }
-
 func normalizeGitHubTaskURL(raw string) (string, string, bool) {
 	return taskapp.NormalizeGitHubTaskURL(raw)
 }
@@ -1067,6 +1065,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 		return
 	}
+	s.logf("inbox: legacy external receipt claimed todo=%s item=%s cursor=%s", curTodo.ID, snap.ID, snap.Last)
 
 	envelope := formatInboxTodoForwardEnvelope(&snap, curTodo, m.canonicalURL, m.matchKind)
 	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending)

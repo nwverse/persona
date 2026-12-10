@@ -23,11 +23,13 @@ import {
   SidebarUsageRow,
   SurfaceStyleRow,
   TextSizeRow,
+  TrayHeightRow,
   ThemeColorPicker,
   ToneRow,
   TurnLoadingStyleRows,
 } from "../settings/LookSettings";
-import { Group, Row, Switch } from "../settings/SettingsParts";
+import { ConversationPreview } from "../settings/AppearanceVisualPreviews";
+import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
 import { SidebarPagesGroup } from "../settings/SidebarPages";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
@@ -64,6 +66,7 @@ export function AppearancePage() {
         <ExtensionThemePicker />
         <SurfaceStyleRow />
         <WebShellPicker />
+        <TrayHeightRow />
       </Group>
 
       <Group title={t("ui-look.typography")} anchor="typography">
@@ -80,8 +83,13 @@ export function AppearancePage() {
         <SidebarUsageRow />
         <UsageSettingsRow />
         <PhoneNavRow />
-        <ConversationTopicsBarRow />
-        <NavRailSideRow />
+        <div>
+          <CompactRowHints.Provider value={false}>
+            <ConversationTopicsBarRow />
+            <NavRailSideRow />
+          </CompactRowHints.Provider>
+          <ConversationPreview />
+        </div>
         <Row
           anchor="scroll-mode"
           label={t("settings-v2.scroll_mode_label")}

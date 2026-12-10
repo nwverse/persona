@@ -142,6 +142,30 @@ func TestDraftTranslatorsAndWireResolvedRoundTrip(t *testing.T) {
 	}
 }
 
+// Every engine a computer can enable is a host New Agent may name (Open in, or a workspace of that engine): a start
+// that names one resolves and keeps it, instead of being refused as launch.host.invalid.
+func TestEveryEngineHostStartsAndRoundTrips(t *testing.T) {
+	facts := buildAdapterFacts(t, nil)
+	for _, host := range proto.EngineHostIDs {
+		t.Run(host, func(t *testing.T) {
+			draft := domaintest.Ok(t, launchadapt.DraftFromHTTPSession(assistantwire.LaunchDraftInput{Machine: "alpha", Preset: "core", Host: host}))
+			wire := launchadapt.WireResolved(domaintest.Ok(t, launch.Resolve(draft, facts)))
+			if wire.Host != host {
+				t.Fatalf("host = %q, want %q", wire.Host, host)
+			}
+			// Hub-side starts build a fresh params map, so the host must come from the resolved launch.
+			params := map[string]any{}
+			wire.ApplyToParams(params, true)
+			if params["host"] != host {
+				t.Fatalf("session.start host = %v, want %q", params["host"], host)
+			}
+		})
+	}
+	if code := domaintest.Fails(t, launchadapt.DraftFromHTTPSession(assistantwire.LaunchDraftInput{Machine: "alpha", Host: "no-such-engine"})); code != "invalid launch.host.invalid host" {
+		t.Fatalf("unknown host = %q, want invalid launch.host.invalid host", code)
+	}
+}
+
 func TestUnhealthyPairNoticeInWireResolved(t *testing.T) {
 	facts := buildAdapterFacts(t, [][2]string{{"claude", "gw-alpha"}})
 	draft := domaintest.Ok(t, launchadapt.DraftFromA2ASend(assistantwire.LaunchDraftInput{
@@ -192,6 +216,36 @@ func TestPlaceholderMachineIncludesManagedChannels(t *testing.T) {
 	}))
 	if wire.Runtime != "codex" || wire.Channel != "gw" || wire.WireModel != "custom-model" || wire.LegacyLauncher != "gw-codex" {
 		t.Fatalf("unexpected resolved placeholder launch: %+v", wire)
+	}
+}
+
+// A pair catalog's aliases reach the resolver (#26169): an alias with a listed model resolves to it, and one the
+// runtime resolves itself goes as it is, although both names are prefixes of several listed models.
+func TestPairCatalogAliasesReachTheResolver(t *testing.T) {
+	resolve := func(model string) assistantwire.ResolvedLaunchWire {
+		return domaintest.Ok(t, launchadapt.ResolveDraft(launchadapt.DraftFromHTTPSession, assistantwire.LaunchResolveInput{
+			Draft: assistantwire.LaunchDraftInput{Machine: "alpha", Launcher: "claude", Model: model},
+			Facts: assistantwire.LaunchFactsSnapshot{
+				Runtimes: []proto.RuntimeCapability{{Runtime: "claude", Protocols: []proto.WireProtocol{proto.ProtocolAnthropicMessages}}},
+				Channels: []proto.ChannelSupply{{Name: "native:claude", Kind: proto.ChannelNative, Runtime: "claude"}},
+				Aliases:  []proto.LauncherAlias{{Launcher: "claude", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "native:claude"}}},
+				Machines: []proto.MachineReadiness{{Machine: "alpha", Online: true, Known: true, Runtimes: []string{"claude"}, Channels: []string{"native:claude"}}},
+				PairCatalogs: []assistantwire.LaunchPairCatalogInput{{
+					Machine: "alpha", Runtime: "claude", Channel: "native:claude", Known: true,
+					Supply: proto.ChannelSupply{Name: "native:claude", Kind: proto.ChannelNative, Runtime: "claude", Models: []proto.ChannelModel{
+						{Canonical: "claude-opus-5-5"}, {Canonical: "claude-opus-4-8"}, {Canonical: "claude-fable-5-2"}, {Canonical: "claude-fable-5-1"},
+					}},
+					ModelAliases:   map[string]string{"opus": "claude-opus-5-5"},
+					RuntimeAliases: []string{"fable"},
+				}},
+				Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			},
+		}))
+	}
+	for model, want := range map[string]string{"opus": "claude-opus-5-5", "fable": "fable", "claude-opus-4-8": "claude-opus-4-8"} {
+		if wire := resolve(model); wire.Runtime != "claude" || wire.Channel != "native:claude" || wire.WireModel != want {
+			t.Fatalf("%s resolved as %+v, want claude on native:claude with %s", model, wire, want)
+		}
 	}
 }
 

@@ -4,9 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Another Persona on this computer (#22961): a second stack under the same OS user (a development hub, a test, another
@@ -20,10 +23,12 @@ import (
 // ownPersona is this node's data directory under every spelling it may be written in, and the names Claude Code gives
 // the projects folders of its assistant directories in them. Built once per list (ownPersonaOf): it resolves links.
 type ownPersona struct {
-	dirs     []string        // cleaned, absolute; resolved spellings next to the written ones
-	projects map[string]bool // projects folder names of each spelling's assistant and health directories
-	managers []string        // projects folder prefixes of other managers' assistant/health dirs ("...-assistant-m-", "...-health-m-")
-	meetings []string        // projects folder name prefixes of each spelling's meeting rooms (assistant_guest.go)
+	dirs            []string        // cleaned, absolute; resolved spellings next to the written ones
+	projects        map[string]bool // projects folder names of each spelling's assistant and health directories
+	managers        []string        // projects folder prefixes of other managers' assistant/health dirs ("...-assistant-m-", "...-health-m-")
+	meetings        []string        // case-sensitive projects folder prefixes of each spelling's meeting rooms
+	guestProjects   []string        // guest project names in transcript comparison case
+	meetingProjects []string        // meeting project prefixes in transcript comparison case
 }
 
 // ownPersonaOf is n's: the data directory it runs with (n.dir, identity.DataDir: PERSONA_HOME or ~/.persona) and the
@@ -34,6 +39,29 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
+	return ownPersonaWithHome(home, realHome(home), nil, guestPathCaseFold(), dataDirs...)
+}
+
+// Only the list's home alias outlives a pass. Refresh it so a retargeted home link is picked up.
+const listHomeAliasTTL = time.Minute
+
+type listHomeAlias struct {
+	mu      sync.Mutex
+	home    string
+	real    string
+	expires time.Time
+}
+
+func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.home != home || !now.Before(c.expires) {
+		c.home, c.real, c.expires = home, lookup(home), now.Add(listHomeAliasTTL)
+	}
+	return c.real
+}
+
+func ownPersonaWithHome(home, homeReal string, pass *codexListPass, fold bool, dataDirs ...string) ownPersona {
 	var bases []string
 	add := func(dir string) {
 		if dir == "" || !filepath.IsAbs(dir) {
@@ -53,24 +81,34 @@ func ownPersonaFor(home string, dataDirs ...string) ownPersona {
 	if home != "" {
 		add(filepath.Join(home, ".persona"))
 		add(filepath.Join(home, compat.StateDir))
-		if real := realHome(home); real != "" {
-			add(filepath.Join(real, ".persona"))
-			add(filepath.Join(real, compat.StateDir))
+		if homeReal != "" {
+			add(filepath.Join(homeReal, ".persona"))
+			add(filepath.Join(homeReal, compat.StateDir))
 		}
 	}
 	for _, dir := range append([]string(nil), bases...) {
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
+		if real, err := pass.evalSymlinks(dir); err == nil {
 			add(real)
 		}
 	}
 	o := ownPersona{dirs: bases, projects: map[string]bool{}}
+	o.guestProjects = make([]string, 0, len(bases))
+	o.meetingProjects = make([]string, 0, len(bases))
 	for _, dir := range bases {
 		assistantProj := projectName(filepath.Join(dir, "assistant"))
 		healthProj := projectName(filepath.Join(dir, identity.SpaceHealth))
 		o.projects[assistantProj] = true
 		o.projects[healthProj] = true
 		o.managers = append(o.managers, assistantProj+"-m-", healthProj+"-m-")
-		o.meetings = append(o.meetings, projectName(filepath.Join(dir, "guest-meeting"))+"-")
+		guest := projectName(filepath.Join(dir, "guest"))
+		meeting := projectName(filepath.Join(dir, "guest-meeting")) + "-"
+		o.meetings = append(o.meetings, meeting)
+		if fold {
+			guest = strings.ToLower(guest)
+			meeting = strings.ToLower(meeting)
+		}
+		o.guestProjects = append(o.guestProjects, guest)
+		o.meetingProjects = append(o.meetingProjects, meeting)
 	}
 	return o
 }
@@ -228,4 +266,10 @@ func (n *Node) lazyOwnPersona() func() ownPersona {
 		}
 		return *built
 	}
+}
+
+// Session inventory and its pane-less native question cards share this ownership gate.
+// A rollout can be readable from disk while the session belongs to another manager.
+func (n *Node) sessionSourceVisible(s *proto.Session, own func() ownPersona) bool {
+	return !n.isRoundFork(s.SessionID) && n.sessionScopeAllows(s.Cwd) && !n.foreignAssistantRow(s.SessionID, s.PaneID, s.Cwd, own)
 }

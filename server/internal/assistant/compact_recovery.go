@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -52,8 +53,9 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 			} else if strings.TrimSpace(e.Text) == "" {
 				continue
 			}
+			rawText := e.Text
 			e.Source = html.EscapeString(e.Source)
-			e.Text = html.EscapeString(e.Text)
+			e.Text = html.EscapeString(rawText)
 			before := len(render())
 			*target = append(*target, e)
 			cost := len(render()) - before
@@ -63,17 +65,14 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 			}
 			if state && cost > entryLimit {
 				excess := cost - entryLimit
-				n := len(e.Text) - excess - 4
-				if n > 0 {
-					for n > 0 && !utf8.ValidString(e.Text[:n]) {
-						n--
-					}
-					e.Text = e.Text[:n] + " …"
+				maxEscaped := len(e.Text) - excess - len(" …")
+				if prefix := clipRawForHTMLEscape(rawText, maxEscaped); prefix != "" {
+					e.Text = html.EscapeString(prefix) + " …"
 					(*target)[len(*target)-1] = e
 				}
 			}
 			cost = len(render()) - before
-			if cost > capBytes-used || len(render()) > budget {
+			if cost > entryLimit || len(render()) > budget {
 				*target = (*target)[:len(*target)-1]
 				continue
 			}
@@ -107,6 +106,34 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 	add(data.Decisions, &d.Decisions, decisionsBudget, false)
 	add(data.Pins, &d.Pins, available*18/100, false)
 	return render()
+}
+
+// clipRawForHTMLEscape returns the largest valid UTF-8 prefix of raw whose html.EscapeString
+// representation fits within maxEscaped bytes without splitting a rune or an HTML entity.
+func clipRawForHTMLEscape(raw string, maxEscaped int) string {
+	if maxEscaped <= 0 {
+		return ""
+	}
+	escaped, end := 0, 0
+	for end < len(raw) {
+		r, w := utf8.DecodeRuneInString(raw[end:])
+		if r == utf8.RuneError && w == 1 {
+			break
+		}
+		eLen := w
+		switch r {
+		case '&', '"', '\'':
+			eLen = 5
+		case '<', '>':
+			eLen = 4
+		}
+		if escaped+eLen > maxEscaped {
+			break
+		}
+		escaped += eLen
+		end += w
+	}
+	return raw[:end]
 }
 
 func compactRecoveryNotes(notes string) string {
@@ -180,6 +207,12 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		if d.Project != "" {
 			slugs = append(slugs, d.Project)
 		}
+	}
+	if (main || leader) && cfg.workGuideOn() {
+		out.Rules = append(out.Rules, prompts.RecoveryEntry{
+			Source: "protocol/persona-work",
+			Text:   segmentrotate.DefaultWorkGuideProtocolSummary(answerLanguage(s.hello(ctx).Locale)),
+		})
 	}
 	// Keep the notes whole so a prepared recovery can use the setting in effect when it renders.
 	out.About = s.notes(ctx)
@@ -263,6 +296,9 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	if leader {
 		if _, projectEntries := s.leaderProjectMemoryEntries(ctx, p.MachineID, p.SessionID); len(projectEntries) > 0 {
 			out.State = append(out.State, projectEntries...)
+		}
+		if _, kbEntries := s.leaderKBMemoryEntries(ctx, p.MachineID, p.SessionID); len(kbEntries) > 0 {
+			out.State = append(out.State, kbEntries...)
 		}
 	}
 	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
@@ -393,7 +429,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		data.Pins = pins
 	}
 	if p.RecoveryOnly {
-		if entry, ok := s.conversationTopicsRecoveryEntry(ctx, p); ok {
+		if entry, ok := s.topics().RecoveryEntry(ctx, p); ok {
 			state := make([]prompts.RecoveryEntry, 0, len(data.State)+1)
 			state = append(state, entry)
 			state = append(state, data.State...)

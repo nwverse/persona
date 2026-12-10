@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -201,16 +202,18 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 				assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 				assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve,
-				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
+				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier, assistantwire.CapabilityAssistantStartOpID,
 				assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes}
 			capabilities = append(capabilities, taskCapabilities()...)
+			capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityTaskDecisionLater)
 			if reviewEnabled {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
 			capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail,
-				assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes)
+				assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
+				assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, devicewire.CapabilityTerminalOutput)
 			b.mu.Lock()
 			svc := b.svc
 			b.mu.Unlock()
@@ -750,6 +753,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return nil
 	}
 	switch method {
+	case assistantwire.MethodChangelogSummary:
+		return handleBusRequest(ctx, assistantwire.ChangelogSummaryMethod, decode, s.summarizeChangelog)
 	case assistantwire.MethodSettingsCopyTarget:
 		return handleBusRequest(ctx, assistantwire.SettingsCopyTargetMethod, decode, settings.CopyTargetHandler(settingsHost{s, s}))
 	case assistantwire.MethodOutboundPrivacy:
@@ -758,7 +763,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		})
 	case assistantwire.MethodRulebookWriterCheck:
 		return handleBusRequest(ctx, assistantwire.RulebookWriterCheckMethod, decode, func(ctx context.Context, p assistantwire.RulebookWriterCheckParams) (assistantwire.RulebookWriterCheckResult, error) {
-			return assistantwire.RulebookWriterCheckResult{Allowed: s.rulebookWriterCheck(ctx, p.Rulebook, p.Conversation)}, nil
+			return assistantwire.RulebookWriterCheckResult{Allowed: s.rulebooks().WriterCheck(ctx, p.Rulebook, p.Conversation)}, nil
 		})
 	case assistantwire.MethodHTTP:
 		return handleBusRequest(ctx, assistantwire.HTTPMethod, decode, func(ctx context.Context, p assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
@@ -905,6 +910,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return map[string]any{}, s.larkModule().Guest(ctx, p)
 	case assistantwire.MethodFeishuView:
 		return s.FeishuView(ctx), nil
+	case assistantwire.MethodFeishuMenu:
+		var p FeishuMenu
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		return map[string]any{}, s.FeishuMenu(ctx, p)
 	case assistantwire.MethodFleetAsk:
 		return handleBusRequest(ctx, assistantwire.FleetAskMethod, decode, func(ctx context.Context, p assistantwire.FleetAskParams) (proto.Resolution, error) {
 			return s.askHub(ctx, p.Interaction)
@@ -930,7 +941,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
 		return out, err
 	}
-	if out, ok, err := s.rulebooksRequest(ctx, method, params); ok { // extensions' managed rulebooks (rulebooks_rpc.go)
+	if out, ok, err := s.rulebooks().Request(ctx, method, params); ok { // extensions' managed rulebooks (rulebooks/rulebooks_rpc.go)
 		return out, err
 	}
 	if out, ok, err := s.extensionEventRequest(ctx, method, params); ok { // extensions' assistant.event (extension_event.go)
@@ -1002,12 +1013,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				finish := s.beginPlacementBind(ctx, machine, p.Params)
 				defer func() { raw, _ := reply.(json.RawMessage); finish(raw, requestErr) }()
 			}
-			if p.Method == assistantwire.DeviceSessionRewind && pre.Value(branchRewindInnerKey{}) == nil {
-				out, err := s.handleSessionRewind(pre, machine, p)
+			if p.Method == assistantwire.DeviceSessionRewind && pre.Value(logicalhistory.RewindInnerKey{}) == nil {
+				out, err := s.logicalHistory().Rewind(pre, machine, p)
 				return out, entryDeadline(pre, err)
 			}
 			if logicalSendMethod(p.Method) {
-				s.noteSendEditGroup(machine, p.Params)
+				s.logicalHistory().NoteSendEditGroup(machine, p.Params)
 			}
 			var highlightReq views.HighlightRequestParams
 			var highlightOn bool
@@ -1025,7 +1036,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			}
 			if out, handled, err := s.logicalCall(context.WithValue(pre, logicalTransportKey{}, p), machine, p.Method, p.Params); handled {
 				if err != nil && p.Method == assistantwire.DeviceSessionItem {
-					if archived, ok := s.fallbackArchivedBranchItem(pre, machine, p.Params, err); ok {
+					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
 						return archived, nil
 					}
 				}
@@ -1033,13 +1044,13 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
 				}
 				if err == nil && p.Method == DeviceSessionItems {
-					out = s.overlayConversationBranches(pre, machine, p.Params, out)
+					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
 				}
 				return out, entryDeadline(pre, err)
 			}
 			if out, handled, err := s.historyCall(pre, machine, p.Method, p.Params); handled {
 				if err != nil && p.Method == assistantwire.DeviceSessionItem {
-					if archived, ok := s.fallbackArchivedBranchItem(pre, machine, p.Params, err); ok {
+					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
 						return archived, nil
 					}
 				}
@@ -1047,7 +1058,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
 				}
 				if err == nil && p.Method == DeviceSessionItems {
-					out = s.overlayConversationBranches(pre, machine, p.Params, out)
+					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
 				}
 				return out, entryDeadline(pre, err)
 			}
@@ -1062,7 +1073,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if err != nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
 				var p devicewire.NodeCall
 				if json.Unmarshal(params, &p) == nil && p.Method == assistantwire.DeviceSessionItem {
-					if archived, found := s.fallbackArchivedBranchItem(ctx, d.Canonical(p.MachineID), p.Params, err); found {
+					if archived, found := s.logicalHistory().ArchivedItem(ctx, d.Canonical(p.MachineID), p.Params, err); found {
 						return archived, nil
 					}
 				}
@@ -1083,7 +1094,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 						if hp, ok := views.ParseHighlightRequest(p.Params); ok {
 							raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
 						}
-						out = s.overlayConversationBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
+						out = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 					}
 				}
 			}
@@ -1108,10 +1119,7 @@ func serveHTTP(ctx context.Context, s http.Handler, p assistantwire.HTTPRequest,
 	if err != nil {
 		return assistantwire.HTTPResponse{}, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 	}
-	r.Header = http.Header(p.Header)
-	if r.Header == nil {
-		r.Header = http.Header{}
-	}
+	r.Header = p.CanonicalHeader()
 	r.ContentLength = int64(len(p.Body))
 	if len(p.Body) > 0 { // in memory already: the large routes decode it where it is (decodeLargeBody)
 		r.Body = newRelayedBody(p.Body)

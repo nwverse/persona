@@ -106,10 +106,14 @@ func TestUpstreamServerError(t *testing.T) {
 		"API Error: Connection error.",
 		"request timed out",
 		"501 Not Implemented",
+		"Verification Required",
 	} {
 		if UpstreamServerError(text) {
 			t.Errorf("non-upstream-5xx error misclassified: %s", text)
 		}
+	}
+	if !Permanent("Verification Required") || Temporary("Verification Required") {
+		t.Fatal("Verification Required must be permanent and non-retryable")
 	}
 	const sample = "API Error: 503 no eligible upstream account is currently available"
 	if allocs := testing.AllocsPerRun(100, func() { _ = AccountExhausted(sample) }); allocs != 0 {
@@ -137,5 +141,40 @@ func TestGatewayOrUpstreamFailure(t *testing.T) {
 		if GatewayOrUpstreamFailure(text) {
 			t.Errorf("unrelated failure classified as a gateway failure: %q", text)
 		}
+	}
+}
+
+func TestCapacityUnavailable(t *testing.T) {
+	for _, text := range []string{
+		"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high",
+		"UNAVAILABLE (code 503): No capacity available for model gemini-4-carbon",
+		"Selected model is at capacity. Please try a different model.",
+		"No capacity available right now",
+	} {
+		if !CapacityUnavailable(text) {
+			t.Errorf("capacity shortage not recognized: %s", text)
+		}
+		if !Temporary(text) {
+			t.Errorf("capacity shortage must be Temporary: %s", text)
+		}
+		if !UpstreamServerError(text) {
+			t.Errorf("capacity shortage must be UpstreamServerError: %s", text)
+		}
+	}
+	for _, text := range []string{
+		"API Error: 503 Service Unavailable",
+		"API Error: 429 Too Many Requests: no capacity",
+		"API Error: Request rejected (429) · upstream account capacity is temporarily unavailable",
+		"API Error: 400 Bad Request: no capacity option",
+		"Individual quota reached. quota_exhausted: no capacity",
+		"Verification Required: no capacity",
+	} {
+		if CapacityUnavailable(text) {
+			t.Errorf("non-capacity error misclassified as CapacityUnavailable: %s", text)
+		}
+	}
+	const sample = "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high"
+	if allocs := testing.AllocsPerRun(100, func() { _ = CapacityUnavailable(sample) }); allocs != 0 {
+		t.Fatalf("CapacityUnavailable allocated %v per call, want 0", allocs)
 	}
 }

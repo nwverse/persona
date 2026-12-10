@@ -74,6 +74,37 @@ struct ChatLinesTests {
                 == ["user", "work", "answer"])
     }
 
+    @Test func minimalRepliesShowProgressThenTheAnswerWithOneExpandableSummary() throws {
+        let narration = item(5, .text, text: "Checking the records")
+        let input = [item(1, .text, role: "user", text: "Summarize the sample records"),
+                     item(2, .thinking, text: "Compare the two records"),
+                     item(3, .toolUse, tool: "Read", id: "a"), item(4, .toolResult, role: "user", text: "Found the record", id: "a"),
+                     narration, item(6, .toolUse, tool: "Read", id: "b"), item(7, .toolResult, role: "user", text: "Matches", id: "b")]
+        let answer = item(8, .text, text: "The records match.")
+        var renderer = ChatLines(openWork: [], minimalReplies: true)
+        let live = renderer.build(blocks(input), live: "1#0")
+        #expect(kinds(live) == ["user", "work"])
+        let head = try #require(live.last)
+        let finished = renderer.build(blocks(input + [answer]), live: nil)
+        #expect(kinds(finished) == ["user", "answer", "work"])
+        #expect(finished.last?.id == head.id)
+        #expect(finished[1].holds(answer.id))
+
+        renderer.openWork.insert(head.id)
+        let inspected = renderer.build(blocks(input + [answer]), live: nil)
+        #expect(kinds(inspected) == ["user", "answer", "work", "step", "step", "step", "step", "end"])
+        #expect(inspected.contains { if case .workStep(_, .text(let item), _) = $0.content { item.id == narration.id } else { false } })
+    }
+
+    @Test func minimalRepliesKeepAnAttentionReplyVisibleDuringBlockedWork() {
+        let turn = oneTurn.map { $0(self) }
+        let question = Array(turn.dropLast()) + [item(6, .text, text: "Which date works for you?")]
+        let renderer = ChatLines(openWork: [], latestReplyNeedsAttention: true, minimalReplies: true)
+        let lines = renderer.build(blocks(question), live: "1#0")
+        #expect(kinds(lines) == ["user", "work", "answer"])
+        #expect(lines.last?.holds("6#0") == true)
+    }
+
     /// Running subagents stay inside the summary too, and remain inspectable after completion.
     @Test func aRunningSubagentFoldsWithItsWorkLine() {
         let items = [item(1, .text, role: "user", text: "拆给子 Agent"), item(2, .toolUse, tool: "Agent", id: "a"),
@@ -1222,5 +1253,63 @@ struct ChatLinesTests {
             spacing: 16,
             slack: 1
         ))
+    }
+
+    @Test func misplacedStartAnchorIDPrefersVisibleViewportRowWhenFarFromNewest() {
+        let stack = ["newest", "row-1", "row-2", "row-3", "row-4"]
+
+        // Near the newest end (within max(viewportHeight, 400)), keep newestID so #7382/#1942 recovery is unchanged.
+        #expect(ChatLines.misplacedStartAnchorID(
+            savedGap: 180,
+            viewportHeight: 800,
+            stackRowIDs: stack,
+            visibleLines: ["row-1", "row-2"],
+            drawnLines: ["newest", "row-1", "row-2"],
+            newestID: "newest"
+        ) == "newest")
+        #expect(ChatLines.misplacedStartAnchorID(
+            savedGap: 400,
+            viewportHeight: 300,
+            stackRowIDs: stack,
+            visibleLines: ["row-2"],
+            drawnLines: ["row-2"],
+            newestID: "newest"
+        ) == "newest")
+
+        // Far from the newest end: prefer the middle non-newest visible row in stack order (ignoring callback order).
+        #expect(ChatLines.misplacedStartAnchorID(
+            savedGap: 1200,
+            viewportHeight: 800,
+            stackRowIDs: stack,
+            visibleLines: ["row-3", "newest", "row-1", "row-2"],
+            drawnLines: ["newest", "row-1", "row-2", "row-3", "row-4"],
+            newestID: "newest"
+        ) == "row-2")
+
+        // When no other row reaches the 50% visible threshold (e.g. tall rows), fall back to drawnLines.
+        #expect(ChatLines.misplacedStartAnchorID(
+            savedGap: 1200,
+            viewportHeight: 800,
+            stackRowIDs: stack,
+            visibleLines: ["newest"],
+            drawnLines: ["row-4", "newest", "row-3"],
+            newestID: "newest"
+        ) == "row-4")
+
+        // When only newestID is visible/drawn (e.g. a single very tall newest message), fall back to newestID.
+        #expect(ChatLines.misplacedStartAnchorID(
+            savedGap: 1200,
+            viewportHeight: 800,
+            stackRowIDs: stack,
+            visibleLines: [],
+            drawnLines: ["newest"],
+            newestID: "newest"
+        ) == "newest")
+    }
+
+    @Test func planLineVisibilityMatchesCallIDSuffix() {
+        #expect(ChatLines.isPlanLineVisible(planCallID: "call-42", visibleLines: ["row-1", "work-1/call-42"]))
+        #expect(!ChatLines.isPlanLineVisible(planCallID: "call-42", visibleLines: ["row-1", "work-1/call-99"]))
+        #expect(!ChatLines.isPlanLineVisible(planCallID: nil, visibleLines: ["work-1/call-42"]))
     }
 }

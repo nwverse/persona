@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/prompts"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -47,6 +48,8 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type mcpLanguageKey struct{}
+
 // notification is a JSON-RPC message the server sends unasked (no id): notifications/progress.
 type notification struct {
 	JSONRPC string `json:"jsonrpc"`
@@ -62,6 +65,7 @@ type notification struct {
 func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	ctx = context.WithValue(ctx, mcpLanguageKey{}, new(atomic.Pointer[string]))
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	enc := json.NewEncoder(out)
@@ -353,15 +357,24 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 	case "initialize":
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
 		if p.ProtocolVersion == "" {
 			p.ProtocolVersion = "2025-06-18"
 		}
-		instructions := "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
-			"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
-			"mail_send asks the user to approve on the phone before sending." + assistantInstructions()
-		instructions = foldInstructions(ctx, instructions)
+		var instructions string
+		if mcpScope() == nodeclient.MCPScopeDesktop {
+			instructions = "Persona Desktop tools let this Antigravity Desktop conversation publish web pages (web_publish) " +
+				"through the user's Persona hub. First publishes create a draft that waits for the owner's confirmation before going live."
+		} else {
+			instructions = "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
+				"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
+				"mail_send asks the user to approve on the phone before sending."
+			instructions = initializeInstructions(ctx, instructions, p.ClientInfo.Name)
+		}
 		return map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
@@ -466,6 +479,9 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if set := toolSet(); set != "" {
 			call["tool_set"] = set // the node runs no tool outside the narrower set here (node/hooks.go)
 		}
+		if scope := mcpScope(); scope != "" {
+			call["mcp_scope"] = scope
+		}
 		if mcpWaitFrom(ctx) != nil {
 			call["wait_updates"] = true // an older node ignores this and returns only its final line
 		}
@@ -481,6 +497,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			res = copied.answer(res)
 		}
 		appendFoldParams(&res, foldSchema)
+		guardToolResult(p.Name, &res)
 		return toolResult(res), nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
@@ -537,14 +554,21 @@ func hasCallOpID(req any) bool {
 // op_id deduplication (opIDDedupEnabled) and the request carries an op_id, a transport drop after sending is also
 // retried with the same op_id; older managers without that announcement keep the send-once guard.
 func callNode(ctx context.Context, req any) ([]byte, error) {
-	deadline := time.Now().Add(callRedialFor)
+	var redialUntil time.Time
 	canResend := opIDDedupEnabled(ctx) && hasCallOpID(req)
 	for {
 		line, err := dialNode(ctx, req)
-		if err == nil || ctx.Err() != nil || time.Now().After(deadline) {
+		if err == nil || ctx.Err() != nil {
 			return line, err
 		}
 		if !errors.Is(err, nodeclient.ErrNoNode) && !canResend {
+			return line, err
+		}
+		now := time.Now()
+		if redialUntil.IsZero() {
+			redialUntil = now.Add(callRedialFor)
+		}
+		if !now.Before(redialUntil) {
 			return line, err
 		}
 		select {
@@ -608,6 +632,9 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 	if set := toolSet(); set != "" {
 		req["tool_set"] = set // a supervision round's narrower set (node/assistant_round.go)
 	}
+	if scope := mcpScope(); scope != "" {
+		req["mcp_scope"] = scope
+	}
 	line, err := dialNode(ctx, req)
 	if err != nil {
 		return toolSnapshot{}, fmt.Errorf("Persona node is not reachable: %w", err)
@@ -632,6 +659,12 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 	// in the local fold snapshot (regardless of the manager's folding flag) so
 	// search and persona_tool_call dispatch by the original name still work.
 	aliasMode := foldAliasMode()
+	var languageSuffix string
+	if state, ok := ctx.Value(mcpLanguageKey{}).(*atomic.Pointer[string]); ok {
+		if lang := state.Load(); lang != nil && *lang == res.ToolLanguage {
+			languageSuffix = prompts.MCPLanguageGuidance(*lang)
+		}
+	}
 	for _, t := range res.Tools {
 		if os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(t.Name) {
 			continue
@@ -643,6 +676,7 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			work[t.Name] = true
 		}
 		schema, description := t.InputSchema, t.Description
+		description = strings.TrimSuffix(description, languageSuffix)
 		if len(schema) == 0 {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
@@ -730,6 +764,9 @@ func isGuest() bool { return identity.Getenv("PERSONA_GUEST") == "1" }
 // supervisor's round, node/assistant_round.go); "" for the whole list.
 func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
 
+// mcpScope names a scoped MCP server registration (PERSONA_MCP_SCOPE: "desktop" for Antigravity Desktop).
+func mcpScope() string { return strings.TrimSpace(identity.Getenv("PERSONA_MCP_SCOPE")) }
+
 func sessionID() string {
 	if id := identity.Getenv("PERSONA_SESSION_ID"); id != "" {
 		return id
@@ -737,13 +774,26 @@ func sessionID() string {
 	return os.Getenv("CLAUDE_SESSION_ID")
 }
 
-func assistantInstructions() string {
+func assistantInstructions(tools []map[string]any) string {
 	if !isAssistant() {
 		return ""
 	}
-	return " As the Persona assistant you also have: ask_user (questions shown on the phone; AskUserQuestion does not work here), " +
-		"notify_user (push notification), schedule_followup / list_followups / cancel_followup (wake yourself up later), " +
-		"agents_* (the coding agents on the user's computers) and lark_* (Feishu chats, calendar, docs, search)."
+	var names []string
+	for _, tool := range tools {
+		name := tool["name"].(string)
+		switch name {
+		case "ask_user", "notify_user", "schedule_followup", "list_followups", "cancel_followup":
+			names = append(names, name)
+		default:
+			if strings.HasPrefix(name, "agents_") || strings.HasPrefix(name, "lark_") {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " As the Persona assistant you also have: " + strings.Join(names, ", ") + "."
 }
 
 func toolResult(r proto.ToolResult) map[string]any {

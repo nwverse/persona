@@ -47,15 +47,18 @@ var (
 var agyInstanceSeq atomic.Uint64
 
 type agyBridge struct {
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	done       chan struct{}
-	instance   string
-	pid        int
-	bin        string
-	wakeCh     chan struct{}
-	yieldGrace time.Duration
-	takeover   sync.Mutex
+	// lifecycleMu serializes setAgyBridge start/stop transitions across unlocked waits (<-done,
+	// expectAgyCompanion, companion stop); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	instance    string
+	pid         int
+	bin         string
+	wakeCh      chan struct{}
+	yieldGrace  time.Duration
+	takeover    sync.Mutex
 	// expected is the runner of the companion the generation this node takes over lists (expectAgyCompanion), until
 	// the bridge took it over or the take over ended without it; adopted hands the bridge that companion
 	// (restoreAgyCompanion). Both only while the bridge runs.
@@ -229,6 +232,8 @@ func (rh *RuntimeHost) EnableAutoCompanions() {
 
 func (rh *RuntimeHost) setAgyBridge(on bool) {
 	b := &rh.agy
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if on == (b.cancel != nil) {
@@ -262,13 +267,15 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done = cancel, make(chan struct{})
-	b.wakeCh = make(chan struct{}, 1)
+	done := make(chan struct{})
+	wakeCh := make(chan struct{}, 1)
+	b.cancel, b.done = cancel, done
+	b.wakeCh = wakeCh
 	b.adopted = make(chan *agyCompanion, 1)
 	b.mu.Unlock()
 	rh.expectAgyCompanion()
 	b.mu.Lock()
-	go rh.agyBridgeLoop(ctx, b.done, b.wakeCh)
+	go rh.agyBridgeLoop(ctx, done, wakeCh)
 }
 
 // findAgyExecutable finds an installed `agy` CLI binary without spawning a login shell.
@@ -497,7 +504,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	instance := c.instance
 	dataDir := agyCompanionDataDir(rh)
 	rh.agy.mu.Lock()
-	rh.agy.instance, rh.agy.pid, rh.agy.bin, rh.agy.expected = instance, c.pid(), c.bin.path, ""
+	rh.agy.instance, rh.agy.pid, rh.agy.bin, rh.agy.expected = instance, c.pid(), c.binPath(), ""
 	rh.agy.mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
 	c.supervise(dataDir, rh.dialPath())
@@ -572,6 +579,12 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 							rh.logger.Printf("agy runtime: %s; switched companion live to new binary while active sessions finish", change.describe(bin))
 							bin = now
 							change = agyChange{}
+							c.updateBin(now)
+							rh.agy.mu.Lock()
+							if rh.agy.instance == instance {
+								rh.agy.bin = now.path
+							}
+							rh.agy.mu.Unlock()
 							continue
 						}
 						rh.logger.Printf("agy runtime: live binary cutover failed (%v); restarting once idle", err)

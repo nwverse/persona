@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -140,7 +141,7 @@ func (s *Service) collectBoundReviewRepos(ctx context.Context, t Todo, run AutoR
 	}
 
 	var taskWorkspaces []*taskworkspace.Record
-	if st, ok := s.store().(taskWorkspaceStore); ok {
+	if st, ok := s.store().(managedworkspace.OperationStore); ok {
 		ops := []string{""}
 		if planOpID != "" {
 			ops = append(ops, planOpID)
@@ -348,6 +349,19 @@ func (s *Service) probeReviewRepos(ctx context.Context, machine, parentDir, pare
 	return out
 }
 
+// discoveryExpired is the discovery deadline's error once its time has passed, whether or not the context's own timer
+// has cancelled it yet: a child probe can come back with its own deadline error first, and a partial set of repositories
+// must not be reviewed then (#26699).
+func discoveryExpired(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // resolveAutoReviewRepo resolves the real Git repository root(s) when run.Cwd is not a Git
 // repository: Priority 1 checks bound task repositories/workspaces on run.MachineID; Priority 2
 // safely inspects immediate depth-1 child directories under run.Cwd. Pure non-code tasks with
@@ -398,8 +412,8 @@ func (s *Service) resolveAutoReviewRepo(ctx context.Context, t Todo, run AutoRev
 
 	if len(boundCandidates) > 0 {
 		batch := s.probeReviewRepos(dctx, run.MachineID, run.Cwd, parentReal, boundCandidates, key)
-		if dctx.Err() != nil {
-			return resolvedReviewRepo{}, dctx.Err()
+		if err := discoveryExpired(dctx); err != nil {
+			return resolvedReviewRepo{}, err
 		}
 		if batch.firstErr != nil {
 			return resolvedReviewRepo{}, batch.firstErr
@@ -429,8 +443,8 @@ func (s *Service) resolveAutoReviewRepo(ctx context.Context, t Todo, run AutoRev
 		}
 	}
 
-	if dctx.Err() != nil {
-		return resolvedReviewRepo{}, dctx.Err()
+	if err := discoveryExpired(dctx); err != nil {
+		return resolvedReviewRepo{}, err
 	}
 	if len(allChanged) > 0 {
 		chosenIdx, outScope, otherRepos := codereview.SelectPrimaryRepo(

@@ -45,16 +45,20 @@ type paneDialogs struct {
 // read comes once the pane has rested paneDialogEvery (a turn that just ended is not read at once), then each read
 // older than that starts a new one in the background; a change it finds pushes the list again.
 func (n *Node) dialogOn(id, pane string) string {
-	return n.pollDialog(id, pane, 0, dialogwire.OSC7501Status{}, true)
+	return n.pollDialog(id, pane, 0, dialogwire.OSC7501Status{}, true, false)
+}
+
+func (n *Node) restingDialogOn(id, pane string, codex bool) string {
+	return n.pollDialog(id, pane, 0, dialogwire.OSC7501Status{}, true, codex)
 }
 
 // claudeDialogOn reads promptly when a foreground Claude reports blocked. Resting panes without a usable report
 // keep their normal interval. Resting reporters still get an occasional read for dialogs that emit no status.
 func (n *Node) claudeDialogOn(id string, a host.Agent, resting bool) string {
 	if a.OSC7501 != nil && a.OSC7501.Authoritative {
-		return n.pollDialog(id, a.PaneID, a.ForegroundPID, *a.OSC7501, resting)
+		return n.pollDialog(id, a.PaneID, a.ForegroundPID, *a.OSC7501, resting, false)
 	}
-	return n.pollDialog(id, a.PaneID, 0, dialogwire.OSC7501Status{}, resting)
+	return n.pollDialog(id, a.PaneID, 0, dialogwire.OSC7501Status{}, resting, false)
 }
 
 // codexDialogDue uses the program's state for screen cards, with the legacy host status as fallback.
@@ -66,7 +70,7 @@ func codexDialogDue(a host.Agent) bool {
 	return a.AgentStatus == proto.StatusBlocked
 }
 
-func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Status, resting bool) string {
+func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Status, resting, codex bool) string {
 	d := &n.dialogs
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -97,17 +101,21 @@ func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Sta
 	}
 	if !p.reading && now.Sub(p.at) >= every {
 		p.reading, p.at = true, now
-		go n.readDialog(pane, p)
+		go n.readDialogFor(pane, p, codex)
 	}
 	return p.head
 }
 
-func (n *Node) readDialog(pane string, p *paneDialog) {
+func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	text, err := n.dialogScreen(ctx, pane)
 	cancel()
 	head := ""
-	if err == nil {
+	if err == nil && codex {
+		if screen.CodexHooksReview(text) {
+			head = "Hooks need review"
+		}
+	} else if err == nil {
 		n.seePluginAsk(p.session, pane, text) // "Turn on the plugin …?" for this build's plugin (claudeplugin_ask.go)
 		if p.report.State == dialogwire.OSC7501Blocked &&
 			(p.report.Kind == dialogwire.OSC7501Permission || p.report.Kind == dialogwire.OSC7501Question) {
@@ -119,7 +127,7 @@ func (n *Node) readDialog(pane string, p *paneDialog) {
 			head = screen.DialogHead(text)
 		}
 	}
-	if err == nil && head == "" && p.report.State != dialogwire.OSC7501Blocked {
+	if !codex && err == nil && head == "" && p.report.State != dialogwire.OSC7501Blocked {
 		n.dialogs.mu.Lock()
 		current := n.dialogs.m[pane] == p
 		n.dialogs.mu.Unlock()
@@ -162,10 +170,9 @@ func (n *Node) forgetDialogs(live map[string]bool) {
 	n.dialogs.mu.Unlock()
 }
 
-// waitsOnUser: session id waits for the user the way its row says (sessionListIn): its host calls it blocked, or it is
-// a resting Claude whose terminal shows a dialog herdr does not report (a /permissions picker, #4941). The screen is
-// read now, not taken from the list's last read: a forced close must not act on a dialog already gone. A working Agent
-// is never read and never waits.
+// waitsOnUser rechecks whether the host reports the Agent blocked or its terminal shows a dialog the list can detect.
+// This includes an unaccepted allow, a dialog that kept out the first prompt, a resting Claude's picker (#4941),
+// and a resting herdr Codex's hook review (#27041). A forced close needs a fresh screen read for a screen-only dialog.
 func (n *Node) waitsOnUser(ctx context.Context, id string) bool {
 	a, ok := n.agent(id)
 	if !ok {
@@ -177,23 +184,36 @@ func (n *Node) waitsOnUser(ctx context.Context, id string) bool {
 	n.mu.Lock()
 	onList := n.onAgentsList[id]
 	n.mu.Unlock()
-	driving := n.isDriving(id)
+	if onList || n.isDriving(id) {
+		return false
+	}
 	// A host that still calls an unaccepted allow or a lost first prompt working can leave a dialog
 	// holding the terminal. Those rows are blocked (sessions.go), so close may act only when the
 	// current screen still shows that dialog; a plain working Agent is never read.
-	if !onList && !driving && (n.allowDialog(id) != "" || n.lostFirstPromptDialog(id)) {
+	if n.allowDialog(id) != "" || n.lostFirstPromptDialog(id) {
 		return n.dialogShown(ctx, a.PaneID)
 	}
-	if !restingClaude(a, a.AgentStatus) || onList || driving {
-		return false
+	// Use the list's codexTurnOver correction so a hook review listed as blocked gets the same screen check here.
+	status := a.AgentStatus
+	if a.Agent == "codex" && status == proto.StatusWorking && n.codexTurnOver(id, time.Now()) {
+		status = proto.StatusDone
 	}
-	return n.dialogShown(ctx, a.PaneID)
+	if restingCodexPane(a, status) {
+		return n.codexHooksShown(ctx, a.PaneID)
+	}
+	return restingClaude(a, a.AgentStatus) && n.dialogShown(ctx, a.PaneID)
 }
 
 // dialogShown reads the pane now: a forced close must not act on a dialog already gone.
 func (n *Node) dialogShown(ctx context.Context, pane string) bool {
 	text, err := n.dialogScreen(ctx, pane)
 	return err == nil && screen.DialogHead(text) != ""
+}
+
+// codexHooksShown reads the pane now to confirm the hook review is still on screen before a forced close.
+func (n *Node) codexHooksShown(ctx context.Context, pane string) bool {
+	text, err := n.dialogScreen(ctx, pane)
+	return err == nil && screen.CodexHooksReview(text)
 }
 
 // lostFirstPromptDialog: the first message was kept out by a dialog, even when the host or a transcript in

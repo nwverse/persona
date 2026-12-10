@@ -1043,10 +1043,9 @@ struct BackgroundTasksStrip: View {
                         Text(first.title).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    ThemedIcon(Theme.Icon.collapse)
+                    DisclosureChevron(open: expanded)
                         .font(Theme.Font.labelHeavy)
                         .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(expanded ? 0 : 180))
                 }
                 .contentShape(.rect)
             }
@@ -1245,6 +1244,10 @@ struct LoopStrip: View {
                         }
                     }
                 }
+                // The row folds the loop's task and reason: the shared chevron says so (3.10.1, gray in a session, #23900).
+                DisclosureChevron(open: expanded)
+                    .font(Theme.Font.labelHeavy)
+                    .foregroundStyle(.tertiary)
                 Spacer(minLength: 4)
                 Button { confirming = true } label: {
                     Text("Stop Loop").font(Theme.Font.captionStrong).lineLimit(1)

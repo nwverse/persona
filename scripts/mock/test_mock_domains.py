@@ -134,6 +134,86 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(h.sent[0][0], want)
             self.assertEqual(h.response_headers.get("Allow"), "DELETE" if want == 405 else None)
 
+    def test_screen_held_mock_cards(self):
+        """MOCK_SCREEN_HELD (#25941): the held message's card in each mode, as mock_hub.py served it before the move."""
+        import types
+        import screen_held_mock as held
+        hub = types.SimpleNamespace(REVIEW="review", ago=lambda **_: "then", later=lambda **_: "soon")
+        before = held.card(hub, "before")
+        self.assertNotIn("dialog", before)
+        self.assertEqual(before["session_id"], "review")
+        after = held.card(hub, "after")["dialog"]
+        self.assertEqual(after["held"]["from"], "发布指挥")
+        self.assertEqual([o["label"] for o in after["options"]], ["不送", "送达"])
+        unknown = held.card(hub, "unknown")["dialog"]
+        self.assertNotIn("from", unknown["held"])
+        self.assertIn("deliver", unknown["held"])
+        nokeys = held.card(hub, "nokeys")["dialog"]
+        self.assertEqual(nokeys["options"], [])
+        self.assertNotIn("deliver", nokeys["held"])
+        self.assertEqual(held.HELD["held"]["from"], "发布指挥")  # each card a copy: the template keeps its sender
+
+    def test_link_press_mock_items(self):
+        """MOCK_LINK_PRESS (#26211): the two messages that end the main conversation, as mock_hub.py appended them."""
+        import types
+        import link_press_mock as press
+        hub = types.SimpleNamespace(it=lambda role, kind, ts_min, **kw: dict(role=role, kind=kind, ts_min=ts_min, **kw))
+        user, reply = press.items(hub)
+        self.assertEqual((user["role"], user["kind"], user["ts_min"]), ("user", "text", 2))
+        self.assertEqual(user["text"], "帮我看看 example.com 和 www.example.org/team 这两个")
+        self.assertEqual((reply["role"], reply["kind"], reply["ts_min"]), ("assistant", "text", 1))
+        self.assertIn("[官方文档](https://docs.example.com/guide/install?lang=zh-Hans&from=chat#macos)", reply["text"])
+        self.assertIn("https://data.example.org/exports/2026/12/weekly-report-final-v3.csv", reply["text"])
+        self.assertIn("[example.com/account](https://account-example.example.net/login?next=%2Fsettings)", reply["text"])
+
+    def test_dev_device_mock_chats(self):
+        """MOCK_DEV_DEVICE (D8, G16): the three chats and their items, with the ids, titles and texts mock_hub.py gave them."""
+        import types
+        import dev_device_mock as dev
+        hub = types.SimpleNamespace(SESSIONS=[], ITEMS={},
+                                    sess=lambda mid, sid, title, *rest: dict(machine_id=mid, session_id=sid, title=title, last_text=rest[-1]),
+                                    it=lambda role, kind, ts_min, **kw: dict(role=role, kind=kind, ts_min=ts_min, **kw))
+        dev.add(hub)
+        self.assertEqual([(s["session_id"], s["title"]) for s in hub.SESSIONS], [
+            ("a1f3c2d4-0000-4000-8000-00000000d8d8", "[体验测试] 设备路径渲染"),
+            ("a1f3c2d4-0000-4000-8000-00000000a160", "1208 | 探索 | Markdown 全元素页面渲染测试"),
+            ("a1f3c2d4-0000-4000-8000-00000000a161", "1209 | 探索 | [体验测试] Markdown 全元素页面渲染测试")])
+        self.assertIn("| 根分区设备 | `/dev/vda1` | 挂载点 / |", hub.ITEMS[dev.DEV_DEVICE][1]["text"])
+        self.assertEqual({hub.ITEMS[sid][0]["text"] for sid in (dev.G16_OLD, dev.G16_NEW)}, {"[体验测试] 渲染测试：Markdown 全元素页面"})
+
+    def test_requested_model_mock_agent(self):
+        """MOCK_REQUESTED_MODEL (#27911): two Agents with requested_model and no model or reply yet."""
+        import types
+        import requested_model_mock as requested
+        hub = types.SimpleNamespace(SESSIONS=[], ITEMS={},
+                                    sess=lambda mid, sid, title, *rest, **kw: dict(machine_id=mid, session_id=sid, title=title,
+                                                                                 model="opus", last_text=rest[-1], **kw),
+                                    it=lambda role, kind, ts_min, **kw: dict(role=role, kind=kind, ts_min=ts_min, **kw))
+        requested.add(hub)
+        requested.add(hub)  # a reset that kept them adds nothing
+        self.assertEqual([(s["machine_id"], s["session_id"]) for s in hub.SESSIONS],
+                         [("macbook", requested.AGENT), ("studio", requested.LISTED)])
+        for agent in hub.SESSIONS:
+            self.assertEqual(agent["requested_model"], "claude-fable-5-2")
+            self.assertNotIn("model", agent)
+            self.assertNotIn("last_text", agent)
+            self.assertEqual([i["role"] for i in hub.ITEMS[agent["session_id"]]], ["user"])
+
+    def test_assistant_archived_mock_sessions(self):
+        """MOCK_ASSISTANT_ARCHIVED=<n> (#25970): n archived chats with the ids, titles and ages mock_hub.py gave them."""
+        import types
+        import assistant_archived_mock as archived
+        hub = types.SimpleNamespace(assistant_sess=lambda sid, title, minutes, last: dict(
+            session_id=sid, title=title, minutes=minutes, last_text=last))
+        out = archived.sessions(hub, 2)
+        self.assertEqual([s["session_id"] for s in out],
+                         ["b2e4d6f8-0000-4000-8000-000000000500", "b2e4d6f8-0000-4000-8000-000000000501"])
+        self.assertEqual([s["title"] for s in out], ["旧话题 1", "旧话题 2"])
+        self.assertEqual([s["minutes"] for s in out], [60 * 24 * 10, 60 * 24 * 11])
+        self.assertEqual({s["last_text"] for s in out}, {"已经处理好了。"})
+        self.assertTrue(all(s["archived"] for s in out))
+        self.assertEqual(archived.sessions(hub, 0), [])
+
     def test_extension_map_mock_serves_page_card_downgrade_and_tool_views(self):
         import extension_map_mock
 
@@ -391,6 +471,45 @@ class RegistryTests(unittest.TestCase):
         send(r_absent, "GET", want=404)
         send(r_absent, "PUT", {"revision": 3, "policy": {"mode": "owner_only"}}, want=404)
 
+    def test_dispatch_prerequisites_mock_plan_todos_and_reset(self):
+        """MOCK_DISPATCH_PREREQ (#26928): the newest hand-off is a plan whose second task waits for the first, its plan
+        task and to-do carrying `after` and the hub's `prerequisites`; =done marks the prerequisite done; nothing without
+        MOCK_TASKS; /mock/reset puts the to-dos back."""
+        import dispatch_prerequisites_mock as prereq
+
+        def mount(mode, tasks=True):
+            namespace = {"MOCK_TASKS": tasks, "ASK1": "main", "SESSIONS": [], "ITEMS": {}, "TODOS": [], "TODOS_INIT": [],
+                         "TASK_PLANS": {}, "TASK_FEED": {}, "ago": lambda minutes=0: "t-%s" % minutes,
+                         "sess": lambda mid, sid, title, *rest: {"machine_id": mid, "session_id": sid, "title": title},
+                         "it": lambda role, kind, ts_min, **kw: dict(role=role, kind=kind, **kw)}
+            r, d = registry(namespace)
+            with patch.object(prereq, "MODE", mode):
+                prereq.register(d)
+            return r, namespace
+
+        _, off = mount("1", tasks=False)
+        self.assertEqual((off["TODOS"], off["TASK_PLANS"]), ([], {}))
+        r, hub = mount("1")
+        plan = hub["TASK_PLANS"][prereq.PLAN]
+        prep, report = plan["tasks"]
+        self.assertEqual((prep["todo_id"], report["todo_id"]), (prereq.PREP, prereq.REPORT))
+        self.assertEqual(report["after"], [prereq.PREP])
+        self.assertEqual(report["prerequisites"], [{"todo_id": prereq.PREP, "title": prereq.PREP_TITLE, "done": False}])
+        self.assertEqual(report["queue"]["key"], "todo_blockers")
+        self.assertEqual(hub["TASK_FEED"]["main"][-1]["ref"], prereq.PLAN)
+        todos = {t["id"]: t for t in hub["TODOS"]}
+        self.assertEqual(todos[prereq.REPORT]["agents"], [])
+        self.assertEqual(todos[prereq.REPORT]["prerequisites"], report["prerequisites"])
+        self.assertEqual(todos[prereq.PREP]["agents"][0]["session_id"], prereq.SESSION)
+        hub["TODOS"][:] = []
+        r.reset()
+        self.assertEqual(sorted(t["id"] for t in hub["TODOS"]), sorted([prereq.PREP, prereq.REPORT]))
+
+        _, done = mount("done")
+        report = done["TASK_PLANS"][prereq.PLAN]["tasks"][1]
+        self.assertTrue(report["prerequisites"][0]["done"])
+        self.assertNotIn("queue", report)
+
     def test_sent_and_viewer_shapes_mocks(self):
         import plan_start_mock
         import sent_shapes_mock
@@ -436,6 +555,10 @@ class RegistryTests(unittest.TestCase):
 # goldens): mock_hub.py then has the domain a second time, the module's routes answer first, the old copy's state goes
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
+    "dev_device_mock": ("#26553", ("DEV_DEVICE", "G16_OLD", "G16_NEW")),  # MOCK_DEV_DEVICE
+    "link_press_mock": ("#26211", ()),  # MOCK_LINK_PRESS: its help line stays out of mock_hub.py
+    "assistant_archived_mock": ("#25970", ()),  # MOCK_ASSISTANT_ARCHIVED: its help line stays out of mock_hub.py
+    "screen_held_mock": ("#25941", ("_held_screen", "_held_after", "_held_card")),  # MOCK_SCREEN_HELD
     "quiet_run_mock": ("#21047", ()),  # MOCK_QUIET_RUN: its help line stays out of mock_hub.py
     "health_intake_mock": ("#13176", ("HEALTH_INTAKE_ENABLED", "HEALTH_INTAKE_LOCK", "HEALTH_INTAKE_ENTRIES",
                                       "health_intake_seed", "health_intake_snapshot", "health_intake_route")),

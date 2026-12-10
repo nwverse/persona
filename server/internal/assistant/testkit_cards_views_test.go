@@ -54,6 +54,16 @@ func hasRelayFrom(s *Service, to, from, needle string) bool {
 	return false
 }
 
+// relayRouteDelivered reports whether an interaction's ask route has actually delivered its current rung to `to`.
+// That flag stays set after the relay queue head is retired, so it catches a fast delivery that has already left
+// the queue/Later/interaction scans hasRelayFrom reads (#27846).
+func relayRouteDelivered(s *Service, id, to string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	return p != nil && p.route != nil && p.route.at() == to && p.route.delivered
+}
+
 func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
 	t.Helper()
 	e.f.mu.Lock()
@@ -115,8 +125,7 @@ func unattendedPermissionEnv(t *testing.T, origin string) (*routeEnv, proto.Inte
 		{SessionID: "scheduled-run", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusWorking},
 	}
 	e.f.known["scheduled-run"] = true
-	e.sessions("server", convs...)
-	e.f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	e.f.mu.Lock()
 	e.f.items = []proto.Item{{ID: "scheduled-input", Role: "user", Kind: proto.KindText, Text: "Inspect the daily report",
 		Source: &proto.MessageSource{Kind: proto.SourcePatrol}}}

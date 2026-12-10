@@ -205,8 +205,12 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     val mentionFolders = remember(chrome.files, key.machineId) {
         chrome.files?.let { files -> MentionFolders { dir, cwd -> files.directory(key.machineId, cwd, dir).entries } }
     }
+    val roleApi = chrome.assistantManagement?.takeIf { chrome.collaborationRolesEnabled }
+    val mentionRoles = remember(roleApi) {
+        roleApi?.let { api -> MentionRoles { api.modelRoles().roles } }
+    }
     val mentions = if (readOnly || !canSend) null
-        else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders)
+        else ComposerMentions(mentionFiles, session?.cwd.orEmpty(), sessionList, key, taskMentions, mentionFolders, mentionRoles)
     // An assistant conversation's cards answer through its hub's store (docs/assistant/assistant-views.md); elsewhere they only draw.
     val cardsHost = remember(tasks, key.sessionId, readOnly, canSend, chrome.onOpenMachineFile) {
         tasks?.let {
@@ -221,9 +225,9 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     }
     // A task's notice jumps to the call that started it through the task bar's navigation (ChatTasks).
     val callJumps = remember(key) { ChatCallJumps() }
-    // The Macs a computer tool's `machine` is, by name (the list changes with every report, its names seldom); Glass's
-    // rows also keep some tools' words as the title with the subject under them (#4339 C1).
-    val toolNames = remember(machines.map { it.id to it.name }, key.machineId, glass) { ToolNames(machines, key.machineId, glass = glass) }
+    // The Macs a computer tool's `machine` is, by name (the list changes with every report, its names seldom); every
+    // style keeps structured tool titles and subjects (#4339 C1).
+    val toolNames = remember(machines.map { it.id to it.name }, key.machineId) { ToolNames(machines, key.machineId, glass = true) }
     // Whose the conversation is, for what its links open (docs/assistant/managers.md "Clients"): its session's manager, else
     // for an assistant conversation the one whose page listed it.
     val linkManager = session?.manager ?: if (renderStyle == ChatRenderStyle.Assistant)
@@ -344,12 +348,11 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     openWork: Set<String>, projection: persona.core.domain.lines.ChatSnapshot, feed: List<persona.core.contracts.FeedItem>,
     taskPlans: Map<String, TaskPlan>, taskCardProjection: Map<String, List<AssistantTaskCard>>,
     children: List<Session> = emptyList(), modeChanges: List<persona.core.contracts.ModeChange> = emptyList(),
-    modeChangesUntil: java.time.Instant? = null): ChatPageLines {
+    modeChangesUntil: java.time.Instant? = null, collaborationRoles: Boolean = false): ChatPageLines {
     val jumpItemState = remember { mutableStateOf<String?>(null) }
     var jumpItem by jumpItemState
-    // Glass draws the hub's task records among the lines, as iOS does (#4339 C13), and folds a supervision round into one
-    // line there rather than moving it to the background record; Brief and Board keep both behind the trays.
-    val inlineRecords = PersonaTheme.style == AppStyle.Glass
+    // Every style draws the hub's task records among the lines (#4339 C13) and folds supervision rounds inline.
+    val inlineRecords = true
     val resolvedJumpItem = jumpItem?.let(snapshot.canonicalItemIds::displayItemId)
     // Every Persona conversation folds a routed internal card review (web #22683), whatever the background rounds switch says.
     val backgroundFolding = if (renderStyle.compactToolSummary)
@@ -358,7 +361,7 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
         if (renderStyle.compactToolSummary) {
             val presentation = persona.core.domain.tasks.AssistantConversation.project(projection.lines, snapshot.items, backgroundFolding,
                 inline = inlineRecords, supervisingConversation = supervisingConversation)
-            presentation.copy(background = persona.core.domain.tasks.AssistantLines.lines(presentation.background,
+            presentation.copy(background = persona.core.domain.tasks.AssistantLines.backgroundLines(presentation.background,
                 persona.core.domain.tasks.AssistantTaskCards.backgroundFeed(feed, inlineRecords)))
         } else persona.core.domain.tasks.AssistantConversation(projection.lines, emptyList())
     }
@@ -367,20 +370,20 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
         onDispose { tasks?.releaseConversation(key.sessionId) }
     }
     LaunchedEffect(key, tasks) { tasks?.load(key.sessionId); tasks?.loadTodayIfMain(key.sessionId) }
-    // Glass draws the subagents a subagent launched as task cards of their own among the steps, by when they started
-    // (#5045, DESIGN_SYSTEM.md 4.7 "Task cards"); Brief and Board do not.
-    val subagentCards = PersonaTheme.style == AppStyle.Glass
-    val nestedSubagents = if (subagentCards) session?.subagents.orEmpty() else emptyList()
-    val viewedStrips = PersonaTheme.style == AppStyle.Glass
-    // Where the replies' model changes, a divider (#5055, the web's ModelChangeDivider): Glass's, as its model pill.
-    val modelChanges = PersonaTheme.style == AppStyle.Glass
+    // Every style draws the subagents a subagent launched as task cards of their own among the steps (#5045).
+    val subagentCards = true
+    val nestedSubagents = session?.subagents.orEmpty()
+    val viewedStrips = true
+    // Where the replies' model changes, a divider across every style (#5055, the web's ModelChangeDivider).
+    val modelChanges = true
     val childPlaces = remember(key) { persona.core.domain.lines.ChildSessionPlaces() }
     val places = remember(children) { childPlaces.places(children) }
     val earliest = remember(snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading, snapshot.items) {
         loadedEarliest(snapshot.items, snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading)
     }
     val baseLines = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
-        taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder, earliest, openWork) {
+        taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder,
+        earliest, openWork, collaborationRoles) {
         searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
@@ -394,8 +397,12 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
             .let { persona.core.domain.lines.ChildSessionCards.lines(it, places, !snapshot.hasOlder, openWork) }
             // The strip of what a turn's work looked at is Glass's, as iOS draws it (#4339 C9); Brief and Board keep their lines.
             .let { if (viewedStrips) it else it.filterNot { line -> line is ChatLine.Viewed } }
-            .let { if (modelChanges) persona.core.domain.lines.ModelChanges.mark(it) else it }
-            .let { if (renderStyle == ChatRenderStyle.Agent) persona.core.domain.lines.EngineChanges.mark(it) else it }
+            .let { if (modelChanges) persona.core.domain.lines.ModelChanges.mark(it, collaborationRoles) else it }
+            .let {
+                if (renderStyle == ChatRenderStyle.Agent || collaborationRoles)
+                    persona.core.domain.lines.EngineChanges.mark(it, collaborationRoles, compactOnly = renderStyle != ChatRenderStyle.Agent)
+                else it
+            }
     }
     val applicableModeChanges = remember(renderStyle, modeChanges, earliest, modeChangesUntil) {
         if (renderStyle == ChatRenderStyle.Assistant || modeChanges.isEmpty()) emptyList()
@@ -459,7 +466,7 @@ internal fun rememberChatPageRecap(key: SessionKey, composer: ChatComposerState,
     val recapContext = LocalContext.current
     val closedRecaps = remember(recapContext) { ClosedRecaps(recapContext) }
     var closedRecap by remember(key) { mutableStateOf(closedRecaps.closed(key)) }
-    val recapShown = if (glass && agentChat && !readOnly) openRecapId(lines, closedRecap) else null
+    val recapShown = if (agentChat && !readOnly) openRecapId(lines, closedRecap) else null
     val openRecap = remember(key, recapShown) {
         recapShown?.let { id -> OpenRecap(id) { closedRecaps.close(key, id); closedRecap = id } }
     }
@@ -962,7 +969,7 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
     requests: List<Interaction>, messages: List<OutboxMessage>, statusSheet: Boolean, overlay: Boolean, terminalHelp: Boolean,
     taskPageVisible: Boolean, fullText: String?, linkVisible: Boolean, chatList: ChatListState, search: ChatSearchState,
     foldsHeader: Boolean, headerFold: ChatHeaderFold, lines: List<ChatLine>, lifecycle: Lifecycle.State, lastUserId: String?,
-    personaGlass: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, undeliveredKeys: List<String>,
+    assistantChat: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, undeliveredKeys: List<String>,
     earlierKeys: List<String>): ChatPageListKeys {
     val requestIds = remember(requests) { requests.map { it.id }.toSet() }
     LaunchedEffect(headerFold, requestIds) { if (foldsHeader) headerFold.requests(requestIds) }
@@ -977,9 +984,8 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
         line.holds(lastUserId)
     }?.let { ChatListEntry(it.contentKey, lastLineAtTop = true) } else null
     val placed = remember(lines, messages, writtenAt) { placeFailed(lines.asReversed(), messages, writtenAt) }
-    // Persona's first message, not in the transcript yet: its day stands over it on Glass, as the transcript's will once it
-    // is there (iOS `DayLine`, #1911), so the line does not appear above it later. The day it was written, else today.
-    val pendingDay = if (personaGlass && lines.isEmpty() && placed.rest.isNotEmpty())
+    // Persona's first message, not in the transcript yet: its day stands over it across every style (iOS `DayLine`, #1911).
+    val pendingDay = if (assistantChat && lines.isEmpty() && placed.rest.isNotEmpty())
         placed.rest.mapNotNull { it.createdAt }.minOrNull()?.let { java.time.Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }
             ?: java.time.LocalDate.now()
         else null
@@ -1113,7 +1119,7 @@ internal fun rememberChatPageModelActions(chrome: ChatChromeBindings, session: S
     sessions: SessionsRepository): ChatPageModelActions {
     val fixModel = chrome.onFixModel?.let { open -> { action: persona.core.designsystem.ReadinessActionId -> open(action, session?.launcher, session?.manager) } }
     val ownModelPicker = switches && chrome.assistantManagement != null &&
-        (glass || (assistantChat && !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)))
+        !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)
     val clearModelAction: (() -> Unit)? = session?.takeIf {
         it.modelPick != null && persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current &&
             chrome.assistantManagement != null
@@ -1165,6 +1171,7 @@ internal fun rememberChatPageProjection(
     repository: ChatRepository? = null,
     detached: Boolean = false,
     outgoing: Int = 0,
+    collaborationRoles: Boolean = false,
 ): ChatPageProjection {
     val items = snapshot.items
     val emptyGuards = emptyResponseGuards(
@@ -1184,9 +1191,9 @@ internal fun rememberChatPageProjection(
     val olderBoundaryKnown = snapshot.olderBoundaryKnown
     val loading = snapshot.loading
     val projected by produceState(ProjectedTimeline(),
-        items, hasOlder, olderBoundaryKnown, loading, live, openWork, emptyGuards, projectionVersion) {
+        items, hasOlder, olderBoundaryKnown, loading, live, openWork, emptyGuards, projectionVersion, collaborationRoles) {
         val lines = withContext(Dispatchers.Default) {
-            timeline.lines(items, live, openWork.toSet(), emptyGuards)
+            timeline.lines(items, live, openWork.toSet(), emptyGuards, collaborationRoles)
         }
         value = ProjectedTimeline(lines, items, hasOlder, olderBoundaryKnown, loading)
         projectedFrom.value = items

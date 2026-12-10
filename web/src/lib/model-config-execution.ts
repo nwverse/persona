@@ -6,7 +6,7 @@ import { MANAGER_HEADER } from "./manager-choice";
 import type { CandidateUpdate } from "./model-candidates";
 import type { LocalCLIDefault, OrchestratorConfig } from "./launcher-models";
 import { modelPurpose, modelSummary, providerAgent, providerName, RUNTIMES, runtimeLabel, type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody, type ResolvedBinding } from "./model-config";
-import { effortTitle, listedModeOption, PERMISSION_MODES, type ModeOption } from "./session-actions";
+import { effortTitle, listedModeOption, permissionModes, type ModeOption } from "./session-actions";
 import type { Machine } from "./types";
 import { formatOrchestratorSummary, isOrchestratorModelId, normalizeOrchestratorConfig } from "./orchestrator-models";
 
@@ -188,6 +188,7 @@ function ownFields(p: ModelPurpose): boolean {
  *  an extension's purpose (under Extensions). */
 export function setApartFrom(p: ModelPurpose, purposes: ModelPurpose[]): ModelPurpose | undefined {
   if (!ownFields(p) || p.uses?.length || !p.category_id || p.category_id === p.id || !p.parent) return undefined;
+  if (larkAgentOverride(p)) return undefined; // Lark stays beside the AI twin, with its own Conversation-default words.
   const parent = purposes.find((c) => c.id === p.parent && c.category_id === c.id);
   return parent && groupKey(parent) === groupKey(p) ? parent : undefined;
 }
@@ -252,21 +253,21 @@ export function permissionModesForLauncher(chosen: ModelProvider | undefined, ag
   if (chosen?.permission_modes?.length) {
     if (chosen.permission_modes.length < 2) return [];
     return agent === "agy"
-      ? PERMISSION_MODES.filter((m) => chosen.permission_modes!.includes(m.id))
+      ? permissionModes().filter((m) => chosen.permission_modes!.includes(m.id))
       : chosen.permission_modes.map(listedModeOption);
   }
   if (NO_PERMISSION_MODE_AGENTS.has(agent)) return [];
-  return PERMISSION_MODES;
+  return permissionModes();
 }
 
 /** Permission options for launcher-backed purposes. Inbox TRAE uses the app-server policies. */
 export function permissionModesForProvider(p: ModelPurpose, chosen: ModelProvider | undefined, agent: string): ModeOption[] {
   if (p.kind !== "launcher" || !supportsField(p, "permission_mode")) return [];
   if (p.id === "inbox.agent" && agent === "traex") {
-    return PERMISSION_MODES.filter((mode) => mode.id !== "plan");
+    return permissionModes().filter((mode) => mode.id !== "plan");
   }
   if (agent === "traex" && p.launch === "headless") {
-    if (["assistant", "assistant.main", SUPERVISE_PURPOSE, "schedule"].includes(p.id) || p.id.startsWith("task.")) return PERMISSION_MODES;
+    if (["assistant", "assistant.main", SUPERVISE_PURPOSE, "schedule"].includes(p.id) || p.id.startsWith("task.")) return permissionModes();
   }
   return permissionModesForLauncher(chosen, agent);
 }
@@ -300,7 +301,12 @@ export function supportsField(p: ModelPurpose, field: Exclude<keyof ModelDraft, 
 /** A use of Agents the hub lets the user set apart (Lark /agent, the AI twin): it says so with fields of its own, and
  * follows Agents while they are empty. Other uses of a category have no fields and stay read-only. */
 export function agentsOverride(p: ModelPurpose): boolean {
-  return p.parent === "agent.new" && ownFields(p);
+  return p.id !== "lark.agent" && p.parent === "agent.new" && ownFields(p);
+}
+
+/** Lark /agent keeps its own record and editor, but follows Conversation defaults (#25834). */
+export function larkAgentOverride(p: ModelPurpose): boolean {
+  return p.id === "lark.agent" && ownFields(p);
 }
 
 /** The binding says something of its own: the row says **Separately configured**. */
@@ -315,6 +321,12 @@ export function overridden(b: ModelBinding): boolean {
  *  that category. */
 export function ownRecord(p: ModelPurpose): boolean {
   return ownFields(p) && !!p.category_id && p.category_id !== p.id;
+}
+
+/** The category a writable use inherits, including Lark /agent's Conversation defaults. */
+export function inheritanceCategory(p: ModelPurpose, purposes: ModelPurpose[]): ModelPurpose | undefined {
+  if (agentsOverride(p)) return undefined;
+  return parentCategory(p, purposes);
 }
 
 /** The category such a use follows (`ownRecord`), as the catalog has it: its `parent` when that is a category there.

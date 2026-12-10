@@ -149,6 +149,39 @@ enum TaskPlace {
     var ultra: [Int: Bool] = [:]
 }
 
+/// A covered or skipped task row displayed on a settled plan card.
+nonisolated struct PlanSettledCovered: Equatable, Sendable {
+    var taskTitle: String
+    var todoID: String?
+    var todoTitle: String?
+    var todoURL: URL?
+    var skipped: Bool
+    var text: String
+
+    var hasTarget: Bool { todoID != nil || todoURL != nil }
+}
+
+/// Settled started-plan classification: separates dispatched tasks, genuine uncovered failures, and calm
+/// covered/skipped/superseded tasks (#21809).
+nonisolated struct PlanSettledSummary: Equatable, Sendable {
+    var dispatchedCount: Int
+    var failed: [PlanTask]
+    var covered: [PlanSettledCovered]
+
+    var headerText: String {
+        if dispatchedCount > 0 {
+            return String(localized: "Started \(dispatchedCount) tasks")
+        }
+        if covered.count == 1 {
+            return covered[0].text
+        }
+        if covered.count > 1 {
+            return String(localized: "\(covered.count) covered [Plan Card]")
+        }
+        return String(localized: "Started \(dispatchedCount) tasks")
+    }
+}
+
 struct PlanCard: View {
     var plan: TaskPlan
     /// The tray's, when it pins the buttons (`PlanActions`) under its list: the card then leaves them out.
@@ -158,11 +191,89 @@ struct PlanCard: View {
     private var picked: PlanChoices { choices ?? own }
     private var store: TasksStore { .shared }
 
+    /// Classifies a started plan's tasks into dispatched count, genuine uncovered failures, and calm covered or skipped
+    /// items.
+    nonisolated static func settledSummary(
+        plan: TaskPlan,
+        todos: [TodoItem],
+        views: [String: TodoSummary] = [:],
+        now: Date = .now
+    ) -> PlanSettledSummary {
+        let byID = Dictionary(todos.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let needsSupersede = todos.contains(where: \.failedToStart) || views.values.contains(where: \.isSuperseded)
+        let targets = needsSupersede ? TodoTriageLogic.supersededFailedStartTargets(todos, now: now, views: views) : [:]
+
+        var dispatchedCount = 0
+        var failed: [PlanTask] = []
+        var covered: [PlanSettledCovered] = []
+
+        for task in plan.tasks {
+            if task.isCoveredOrSkipped {
+                let parsed = PlanOverlapNotice.parseTarget(
+                    todoID: task.coveredBy?.todoId.rawValue,
+                    rawURL: task.coveredBy?.todoUrl ?? ""
+                )
+                let rawTitle = task.coveredBy?.todoTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lookupTitle = parsed.todoID.flatMap { byID[$0]?.title.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let todoTitle = (rawTitle?.isEmpty == false ? rawTitle : nil)
+                    ?? (lookupTitle?.isEmpty == false ? lookupTitle : nil)
+                let text: String
+                if let todoTitle {
+                    text = String(localized: "Covered by “\(todoTitle)” [To-dos Line]")
+                } else if parsed.todoID != nil || parsed.url != nil {
+                    text = String(localized: "Covered by another task [To-dos Line]")
+                } else {
+                    text = String(localized: "Skipped")
+                }
+                covered.append(PlanSettledCovered(
+                    taskTitle: task.title,
+                    todoID: parsed.todoID,
+                    todoTitle: todoTitle,
+                    todoURL: parsed.url,
+                    skipped: task.skipped == true,
+                    text: text
+                ))
+                continue
+            }
+
+            dispatchedCount += 1
+
+            let hasError = !(task.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            if let tid = task.todoID,
+               let todo = byID[tid],
+               (hasError || todo.failedToStart || views[tid]?.isSuperseded == true),
+               let info = TodoTriageLogic.supersededSummary(
+                   view: views[tid],
+                   superseded: targets[tid] != nil,
+                   target: targets[tid],
+                   titleOf: { byID[$0]?.title }
+               ) {
+                covered.append(PlanSettledCovered(
+                    taskTitle: task.title,
+                    todoID: info.todoID,
+                    todoTitle: info.todoTitle,
+                    todoURL: nil,
+                    skipped: false,
+                    text: info.text
+                ))
+                continue
+            }
+
+            if hasError {
+                failed.append(task)
+            }
+        }
+        return PlanSettledSummary(dispatchedCount: dispatchedCount, failed: failed, covered: covered)
+    }
+
     var body: some View {
         switch plan.state {
         case .open: open
-        case .started: settled(symbol: Theme.Icon.done, text: String(localized: "Started \(plan.tasks.count) tasks"), failed: plan.tasks.filter { $0.error != nil })
-        case .dismissed, .unknown: settled(symbol: Theme.Icon.close, text: String(localized: "Not started · \(plan.tasks.count) tasks"), failed: [])
+        case .started:
+            let summary = Self.settledSummary(plan: plan, todos: Array(store.todos.values), views: store.views)
+            settled(symbol: Theme.Icon.done, text: summary.headerText, failed: summary.failed, covered: summary.covered)
+        case .dismissed, .unknown:
+            settled(symbol: Theme.Icon.close, text: String(localized: "Not started · \(plan.tasks.count) tasks"), failed: [], covered: [])
         }
     }
 
@@ -264,19 +375,37 @@ struct PlanCard: View {
         return plan.grantableSchedule?.title
     }
 
-    private func settled(symbol: String, text: String, failed: [PlanTask]) -> some View {
+    private func settled(symbol: String, text: String, failed: [PlanTask], covered: [PlanSettledCovered]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             Label(text, systemImage: symbol)
                 .font(Theme.Font.secondary)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            ForEach(failed, id: \.title) { t in
+            ForEach(Array(failed.enumerated()), id: \.offset) { _, t in
                 // No reason from the hub says so, as the task's status line does, rather than ending on the colon (#4138).
                 let reason = t.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 Label("“\(t.title)” didn't start: \(reason.isEmpty ? String(localized: "unknown reason") : reason)", systemImage: Theme.Icon.error)
                     .font(Theme.Font.caption)
                     .foregroundStyle(Theme.danger)
                     .lineLimit(2)
+            }
+            ForEach(Array(covered.enumerated()), id: \.offset) { index, item in
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                    Text(verbatim: "\(item.taskTitle) · \(item.text)")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    if item.hasTarget {
+                        Button(String(localized: "View Task [To-dos Superseded]")) {
+                            store.openCoveringTodo(id: item.todoID, url: item.todoURL)
+                        }
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("plan.covered.open.\(index)")
+                    }
+                }
+                .accessibilityIdentifier("plan.covered.\(index)")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -551,7 +680,10 @@ struct FeedLine: View {
         case .plan, .task:
             if let tasks = DispatchedTasks.entries(for: item, plans: store.plans,
                                                   titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks")) {
-                DispatchHandoffCards(tasks: tasks)
+                let model = AppModel.shared
+                let showsRoles = tasks.contains { $0.role != nil } && model.collaborationRolesEnabled
+                    && model.collaborationRolesEnabled(in: group, manager: model.feedManager(of: item.conversation, group: group))
+                DispatchHandoffCards(tasks: tasks, showsRoles: showsRoles)
             } else if let id = item.ref, let plan = store.plans[id] ?? item.plan {
                 PlanCard(plan: plan)
             }
@@ -711,10 +843,9 @@ struct AnsweredLine: View {
                 Text("· \(displaySummary)").lineLimit(1)
             }
             if expandable {
-                ThemedIcon(Theme.Icon.disclosure)
+                DisclosureChevron(open: open)
                     .font(Theme.Font.labelStrong)
                     .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(open ? 90 : 0))
                     .accessibilityHidden(true)
             }
         }
@@ -946,41 +1077,54 @@ struct MessageCard: View {
 /// The capsule the row above the assistant's composer draws an entry in: the action bar's Needs You / In Progress (#3393)
 /// and its trays' All, the look the dock's All had (#1094), so the bar is exactly as low as the dock was:
 /// caption medium (13 pt at the default text size; it follows Dynamic Type), 12 pt sideways and 6 pt up and down
-/// (`Theme.Space.m` / `.sm`), a capsule, `Theme.Fill.chip` behind secondary words: 28 pt tall at the default text size.
-/// `.selected` (its tray is open) is the filter chip's on look in the same size (`FilterChip`: the accent behind white,
-/// semibold); `.tone` is the dock's waiting pill (`DockPillLabel`: the state's tint behind its words, semibold).
+/// (`Theme.Space.m` / `.sm`), a capsule, `Theme.Fill.chip` behind its words: 28 pt tall at the default text size.
+/// As the web's entries since #24551 (#26826, the owner's 7a, 2026-12-07): `.plain` has secondary words, `.active` (something
+/// in it waits on the owner or runs) the ink, and `.selected` (its tray is open) is the segmented control's selected
+/// segment, the card's raised surface with its hairline and the ink, never the accent behind white. What waits on the
+/// owner stands out by its mark and its count (`ActionBarEntryMark`), on the same fill as the rest.
 struct DockCapsule: ViewModifier {
     enum Look: Equatable {
-        case plain, selected
-        case waiting(AgentState)
+        case plain, active, selected
     }
 
     var look: Look = .plain
 
     func body(content: Content) -> some View {
         content
-            .font(look == .plain ? Theme.Font.captionMedium : Theme.Font.captionStrong)
-            .foregroundStyle(words)
+            .font(Theme.Font.captionMedium)
+            .foregroundStyle(look == .plain ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
             .lineLimit(1)
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Space.sm)
-            .background(fill, in: .capsule)
+            .background(look == .selected ? Theme.card : Theme.Fill.chip, in: .capsule)
+            .overlay {
+                if look == .selected { Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline) }
+            }
     }
+}
 
-    private var words: AnyShapeStyle {
-        switch look {
-        case .plain: AnyShapeStyle(.secondary)
-        case .selected: AnyShapeStyle(Color.white)
-        case .waiting(let state): AnyShapeStyle(state.tone.text)
-        }
-    }
+/// An entry's mark, before its title, as the web's (`TRAY_DOT`, #24551): a dot of the entry's color, In Progress the
+/// Working mark while something runs, To Decide the hand; faded while the entry is empty. Kept on the open entry too.
+struct ActionBarEntryMark: View {
+    enum Kind: Equatable { case dot(Color), working, hand }
 
-    private var fill: AnyShapeStyle {
-        switch look {
-        case .plain: AnyShapeStyle(Theme.Fill.chip)
-        case .selected: AnyShapeStyle(Theme.accent)
-        case .waiting(let state): AnyShapeStyle(state.tone.tint)
+    var kind: Kind
+    var quiet = false
+
+    var body: some View {
+        Group {
+            switch kind {
+            case .working where !quiet:
+                StatusDot(state: .working, size: Theme.Size.dot)
+            case .hand:
+                ThemedIcon(Theme.Icon.askFirst).foregroundStyle(AgentState.needsYou.tone.text)
+            case .dot(let color) where !quiet:
+                Circle().fill(color).scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
+            case .dot, .working:
+                Circle().fill(.quaternary).scaledFrame(width: Theme.Size.dot, height: Theme.Size.dot)
+            }
         }
+        .accessibilityHidden(true)
     }
 }
 

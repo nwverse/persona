@@ -4,7 +4,7 @@ import type { BackgroundStallPresentation } from '../core/HomeTerminal';
 import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -266,9 +266,9 @@ export struct PhoneBackgroundActivity {
   private activityTime(agent: TodoWorkspaceAgent): string {
     const row = this.listed(agent);
     const data = row?.data() || {};
-    const at = Date.parse(Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at'));
+    const at = Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at');
     const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
-    return relativeActivityDate(at, Date.now(), locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday')) || tr('activity_no_motion');
+    return phoneWhenText(at, Date.now(), locale) || tr('activity_no_motion');
   }
 
   private isActiveDispatchStage(item: Record<string, Object>): boolean {
@@ -444,9 +444,25 @@ export struct PhoneBackgroundActivity {
     else if (Wire.text(item, 'kind') === 'answered') { this.answered(item) }
   }
 
+  private recordLabel(round: BackgroundRound): string {
+    const labels: Record<string, string> = {
+      accepted: 'phone_todo_row_accepted', rework: 'phone_todo_review_rework',
+      needs_user: 'phone_todo_review_needs_user', cancelled: 'phone_todo_row_cancelled'
+    };
+    const summary = round.summary;
+    if (!summary) return round.sourceTitle || tr('activity_record');
+    const verdict = summary.verdict === 'rework' && !summary.round ? 'todo_wait_blocker_changes_requested'
+      : summary.verdict ? labels[summary.verdict] : '';
+    const outcome = verdict ? tr(verdict).replace('{round}', String(summary.round || '')) + ' · ' + summary.text : summary.text;
+    const source = round.sourceTitle || (round.sourceKind === 'notice' ? tr('activity_task_notice') : '');
+    const label = round.sourceKind === 'supervision'
+      ? '@' + (source || tr('chat_forward_source_supervision')).replace(/^@/, '') : source;
+    return label ? label + ' · ' + outcome : outcome;
+  }
+
   @Builder activity(binding: BoundRow<BackgroundRound>) {
     Column({ space: 16 }) {
-      this.disclosure(tr('activity_record'), binding.value.id, 'supervision-record')
+      this.disclosure(this.recordLabel(binding.value), binding.value.id, 'supervision-record')
       if (this.opened.includes(binding.value.id)) {
         Column({ space: 6 }) {
           Text(tr('activity_input'))

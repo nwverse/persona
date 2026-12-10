@@ -2,20 +2,29 @@ package autonomy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 // BacklogItem holds minimal read-only metadata for formatting supervisor backlog hints.
 type BacklogItem struct {
-	id       string
-	title    string
-	priority string
+	id             string
+	title          string
+	priority       string
+	ownerRequested bool
 }
 
 // NewBacklogItem constructs a read-only backlog item descriptor.
 func NewBacklogItem(id, title, priority string) BacklogItem {
 	return BacklogItem{id: id, title: title, priority: priority}
+}
+
+// WithOwnerRequested marks whether this backlog item is elevated as a verified owner request.
+func (b BacklogItem) WithOwnerRequested(v bool) BacklogItem {
+	b.ownerRequested = v
+	return b
 }
 
 // TodoPriorityRank orders high (0), normal/empty (1), low (2).
@@ -46,11 +55,14 @@ func FormatSupervisorBacklogHint(ready []BacklogItem, limit, active, capLimit in
 	}
 	for _, todo := range shown {
 		title := clipRunes(oneLine(todo.title), 80)
-		if strings.ToLower(strings.TrimSpace(todo.priority)) == "high" {
-			fmt.Fprintf(&b, "\n- [%s] [high] %q", todo.id, title)
-		} else {
-			fmt.Fprintf(&b, "\n- [%s] %q", todo.id, title)
+		var tags string
+		if todo.ownerRequested {
+			tags += " [owner-requested]"
 		}
+		if strings.ToLower(strings.TrimSpace(todo.priority)) == "high" {
+			tags += " [high]"
+		}
+		fmt.Fprintf(&b, "\n- [%s]%s %q", todo.id, tags, title)
 	}
 	if extra > 0 {
 		fmt.Fprintf(&b, "\n(+%d more ready)", extra)
@@ -86,9 +98,10 @@ type WorkQueueItem struct {
 	title   string
 	machine string
 	path    string
+	at      time.Time
 }
 
-// NewWorkQueueItem builds a WorkQueueItem with clipped single-line title.
+// NewWorkQueueItem builds a WorkQueueItem with clipped single-line title and optional sort timestamp.
 func NewWorkQueueItem(id, title, machine, path string, maxTitleRunes int) WorkQueueItem {
 	return WorkQueueItem{
 		id:      id,
@@ -98,9 +111,76 @@ func NewWorkQueueItem(id, title, machine, path string, maxTitleRunes int) WorkQu
 	}
 }
 
+// WithTimestamp attaches the creation or enqueue timestamp used by SortWorkQueueItems.
+func (w WorkQueueItem) WithTimestamp(at time.Time) WorkQueueItem {
+	w.at = at
+	return w
+}
+
+// SortWorkQueueItems sorts items deterministically by timestamp ascending, breaking ties by ID.
+func SortWorkQueueItems(items []WorkQueueItem) {
+	slices.SortFunc(items, func(a, b WorkQueueItem) int {
+		if !a.at.Equal(b.at) {
+			if a.at.Before(b.at) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.id, b.id)
+	})
+}
+
+// PruneTimestampMap evicts expired entries and oldest entries from m when len(m) >= maxEntries.
+func PruneTimestampMap[V any](m map[string]V, maxEntries int, incomingKey string, now time.Time, cooldown time.Duration, atFn func(V) time.Time) {
+	if _, exists := m[incomingKey]; exists || len(m) < maxEntries {
+		return
+	}
+	for k, v := range m {
+		if now.Sub(atFn(v)) >= cooldown {
+			delete(m, k)
+		}
+	}
+	for len(m) >= maxEntries {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, v := range m {
+			at := atFn(v)
+			if oldestKey == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldestKey) {
+				oldestKey, oldestAt = k, at
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
+// FormatResourceLine renders one resource status line for <persona-work-queue>.
+func FormatResourceLine(id string, capacity, running, slots, waiting int, hasQueue, unknown bool) string {
+	switch {
+	case hasQueue:
+		if slots <= 0 {
+			slots = capacity
+		}
+		return fmt.Sprintf("%s %d/%d running, %d waiting", id, running, slots, waiting)
+	case unknown:
+		return fmt.Sprintf("%s unknown (cap %d)", id, capacity)
+	default:
+		return fmt.Sprintf("%s idle (cap %d)", id, capacity)
+	}
+}
+
 // FormatScheduledWorkQueue formats the bounded <persona-work-queue> block for scheduled rounds.
 func FormatScheduledWorkQueue(active, queued []WorkQueueItem, resLines []string, maxRunes int) string {
+	return FormatScheduledWorkQueueWithPrefix(nil, active, queued, resLines, maxRunes)
+}
+
+// FormatScheduledWorkQueueWithPrefix formats the bounded <persona-work-queue> block with optional leading lines
+// ahead of the active/queued/resource lines. The block is cut from its end, so leading lines survive truncation.
+func FormatScheduledWorkQueueWithPrefix(prefix []string, active, queued []WorkQueueItem, resLines []string, maxRunes int) string {
 	var lines []string
+	lines = append(lines, prefix...)
 	if len(active) == 0 {
 		lines = append(lines, "Active tasks: 0")
 	} else {

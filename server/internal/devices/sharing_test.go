@@ -751,7 +751,7 @@ func TestShareTitleMetadataAndMetaEndpoint(t *testing.T) {
 
 	anon := devicewire.Caller{Kind: "anonymous"}
 	code, pub, _ := call(anon, "GET", "/api/public/agent-shares/"+token, nil)
-	if code != 200 || pub["title"] != "Rate limiter architecture review" || pub["agent"] != "claude" || pub["agent_label"] != "Claude Code" || pub["model"] != "sonnet-4.6" || pub["total_messages"] != float64(2) || pub["created_at"] == "" {
+	if code != 200 || pub["title"] != "Rate limiter architecture review" || pub["agent"] != "claude" || pub["agent_label"] != "Claude Code" || pub["model"] != "Sonnet 4.6" || pub["target_kind"] != "agent" || pub["total_messages"] != float64(2) || pub["created_at"] == "" {
 		t.Fatalf("unexpected public metadata: %d %v", code, pub)
 	}
 	// ?meta=1 returns only the title and never any message content.
@@ -791,6 +791,31 @@ func TestShareTitleMetadataAndMetaEndpoint(t *testing.T) {
 	}
 }
 
+// The dialog's "Latest messages" snippet keeps a message's lines, so a table or a list still reads as one there (#27787).
+func TestShareRecentSnippetKeepsLines(t *testing.T) {
+	table := "Hello, I can help.\r\n\n\n\n| Item | Notes |   \n| --- | --- |\n| Calendar | Meetings\x07 and reminders |\n"
+	if got, want := shareRecentSnippet(table, 240), "Hello, I can help.\n\n| Item | Notes |\n| --- | --- |\n| Calendar | Meetings and reminders |"; got != want {
+		t.Fatalf("table snippet = %q, want %q", got, want)
+	}
+	command := "Run:\n1) find ~/project -not -path '*/.*' | sort\n2) du -sh ~/project/*\tdone"
+	if got := shareRecentSnippet(command, 240); got != command {
+		t.Fatalf("command snippet = %q, want it unchanged", got)
+	}
+	// Cut at the last line break once that keeps half the limit: no table row is cut through.
+	rows := "| A | B |\n| --- | --- |\n| one | two |\n| three | four |"
+	if got, want := shareRecentSnippet(rows, 40), "| A | B |\n| --- | --- |\n| one | two |"; got != want {
+		t.Fatalf("cut snippet = %q, want %q", got, want)
+	}
+	// A first line longer than the limit is cut in it, by characters.
+	if got := shareRecentSnippet("中文标题很长需要按字符截断\n第二行", 4); got != "中文标题" {
+		t.Fatalf("long first line = %q, want %q", got, "中文标题")
+	}
+	// A short first line under half the limit does not leave the snippet that short.
+	if got, want := shareRecentSnippet("Hi\nabcdefghijklmnopqrstuvwxyz", 10), "Hi\nabcdefg"; got != want {
+		t.Fatalf("short first line = %q, want %q", got, want)
+	}
+}
+
 func TestSharePublicMetadataHelpers(t *testing.T) {
 	if got := sanitizeShareText("  Line 1\n\tLine 2  ", 200); got != "Line 1 Line 2" {
 		t.Fatalf("sanitizeShareText = %q, want %q", got, "Line 1 Line 2")
@@ -798,12 +823,23 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 	if got := sanitizeShareText("中文标题很长需要按字符截断", 4); got != "中文标题" {
 		t.Fatalf("sanitizeShareText UTF-8 truncation = %q, want %q", got, "中文标题")
 	}
-	reqModel := "fallback-model"
-	if got := sessionShareModel(proto.Session{Model: "sonnet-4.6", RequestedModel: &reqModel}); got != "sonnet-4.6" {
-		t.Fatalf("sessionShareModel(Model) = %q, want sonnet-4.6", got)
-	}
-	if got := sessionShareModel(proto.Session{RequestedModel: &reqModel}); got != "fallback-model" {
-		t.Fatalf("sessionShareModel(RequestedModel) = %q, want fallback-model", got)
+	// The model the owner picked, as people read it; never a gateway's route (#26534).
+	reqModel, routed, launcherDefault := "seed-ultrafast[1m]", "model_api/seed-serving-dev-test-20261128", ""
+	for _, c := range []struct {
+		name string
+		sess proto.Session
+		want string
+	}{
+		{"the pick first", proto.Session{Model: routed, RequestedModel: &reqModel, ModelPick: &proto.ModelPick{Launcher: "gw", Model: "seed-lite"}}, "Seed Lite"},
+		{"then the model asked for", proto.Session{Model: routed, RequestedModel: &reqModel}, "Seed Ultrafast"},
+		{"a picked route by its model", proto.Session{RequestedModel: new("passthrough/model_api/seed-flash")}, "Seed Flash"},
+		{"a reported route never", proto.Session{Model: routed, RequestedModel: &launcherDefault}, ""},
+		{"a reported plain id by its name", proto.Session{Model: "claude-opus-5-5"}, "Opus 5.5"},
+		{"nothing", proto.Session{}, ""},
+	} {
+		if got := sessionShareModel(c.sess); got != c.want {
+			t.Errorf("%s: sessionShareModel = %q, want %q", c.name, got, c.want)
+		}
 	}
 
 	// Meta.Title takes precedence over ConversationTitle; assistant shares default agentLabel to Persona.
@@ -813,8 +849,15 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 		Model:             "sonnet-4.6",
 		Meta:              shareMetadata{Title: "Custom share title"},
 	})
-	if title != "Custom share title" || agent != "" || label != "Persona" || model != "sonnet-4.6" {
+	if title != "Custom share title" || agent != "" || label != "Persona" || model != "Sonnet 4.6" {
 		t.Fatalf("assistant sharePublicMetadata = (%q,%q,%q,%q)", title, agent, label, model)
+	}
+	// A share stored before names were kept may hold a route: visitors don't read it.
+	if _, _, _, model = sharePublicMetadata(sealedShare{TargetKind: db.ShareTargetAgent, Model: "model_api/seed-serving-dev-test-20261128"}); model != "" {
+		t.Fatalf("a stored route reached visitors: %q", model)
+	}
+	if _, _, _, model = sharePublicMetadata(sealedShare{TargetKind: db.ShareTargetAgent, Model: "Seed Ultrafast"}); model != "Seed Ultrafast" {
+		t.Fatalf("a stored name changed: %q", model)
 	}
 
 	// Older sealed shares with only ConversationTitle still expose a display title.
@@ -826,6 +869,31 @@ func TestSharePublicMetadataHelpers(t *testing.T) {
 	})
 	if title != "Legacy agent title" || agent != "claude" || label != "Claude Code" || model != "" {
 		t.Fatalf("legacy agent sharePublicMetadata = (%q,%q,%q,%q)", title, agent, label, model)
+	}
+}
+
+func TestBuildPublicShareResponseTargetKind(t *testing.T) {
+	// The authoritative kind lets the viewer label the assistant correctly. Every
+	// non-assistant sealed share normalizes to "agent", including Agent shares created
+	// before target_kind/metadata existed (empty TargetKind and no agent fields) and
+	// Agent shares that captured only a display label without the runtime id.
+	cases := []struct {
+		name string
+		s    sealedShare
+		want string
+	}{
+		{"current assistant", sealedShare{TargetKind: db.ShareTargetAssistant, AgentLabel: "Persona"}, db.ShareTargetAssistant},
+		{"current agent", sealedShare{TargetKind: db.ShareTargetAgent, Agent: "claude", AgentLabel: "Claude Code"}, db.ShareTargetAgent},
+		{"legacy agent without kind or metadata", sealedShare{}, db.ShareTargetAgent},
+		{"legacy agent with label but no id", sealedShare{AgentLabel: "Claude Code"}, db.ShareTargetAgent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildPublicShareResponse(tc.s, publicSharePageResult{}, 0)
+			if got["target_kind"] != tc.want {
+				t.Fatalf("target_kind = %v, want %q (full: %v)", got["target_kind"], tc.want, got)
+			}
+		})
 	}
 }
 
@@ -1396,4 +1464,96 @@ func TestShareInspectPreviewUniqueMessageIDsAndAttribute(t *testing.T) {
 	if code != http.StatusOK || cOut["owner_subject"] != subject {
 		t.Fatalf("ownership-claim confirm = %d %+v, want 200", code, cOut)
 	}
+}
+
+// TestPublicShareResultlessToolKeepsPageWhole is the DB-backed end of the
+// unfinished-tool fix: a sealed share whose assistant turn carries a tool call
+// with no result entry must still serve HTTP 200 with an explicit empty results
+// array on that tool. Before the fix the strict public viewer rejected such a
+// payload and replaced the whole page with its error state; the current viewer
+// tolerates the shape and marks the call unfinished.
+func TestPublicShareResultlessToolKeepsPageWhole(t *testing.T) {
+	ctx := context.Background()
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	owner := db.SessionShareOwnership{Machine: "synthetic-resultless-machine", SessionID: "synthetic-resultless-session", Issuer: "synthetic-resultless-authority", Subject: "50000000-0000-4000-8000-000000000001", Incarnation: "synthetic-resultless-incarnation", Generation: "synthetic-resultless-generation"}
+	owner, err = store.AttributeSession(ctx, owner, "synthetic-admin", "Synthetic resultless acceptance", "synthetic-checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := devicewire.ShareAuthority{Issuer: owner.Issuer, Machine: owner.Machine, Generation: owner.Generation}
+	handle := make([]byte, 16)
+	if _, err = rand.Read(handle); err != nil {
+		t.Fatal(err)
+	}
+	d := New(Options{Store: store})
+	d.cfg = devicewire.Config{ShareAuthorities: map[string]devicewire.ShareAuthority{owner.Machine: a}, SharePublicOrigin: "http://share.example.test:18661", ShareRoutingHandle: handle}
+	token, err := d.mintShareToken(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sealedShare{
+		Owner:     owner,
+		Authority: a,
+		Excluded:  map[string]bool{},
+		Meta:      shareMetadata{ID: "synthetic-resultless-share", Title: "Resultless tool", Revision: 1, ContentVersion: 1, Status: "active", Publication: "frozen", Tools: true, OpenAt: shareOpenAtStart, Created: time.Now().UTC(), Updated: time.Now().UTC(), Expires: time.Now().Add(time.Hour)},
+		Messages: []devicewire.ShareProjectionMessage{{
+			Identity: "synthetic-resultless-turn",
+			Message: devicewire.PublicShareMessage{
+				ID:   "synthetic-resultless-msg",
+				Role: devicewire.PublicShareRoleAssistant,
+				Text: "Still running.",
+				Execution: []devicewire.ShareExecution{{
+					Kind:      devicewire.ShareExecutionKindTool,
+					ToolID:    "synthetic-resultless-tool",
+					Name:      "Bash",
+					Arguments: `{"command":"npm test"}`,
+					Results:   nil,
+				}},
+			},
+		}},
+	}
+	row := db.ShareRow{ID: s.Meta.ID, Issuer: owner.Issuer, Subject: owner.Subject, Machine: owner.Machine, Session: owner.SessionID, Hash: shareHash([]byte(token)), Active: true, TargetKind: db.ShareTargetAgent}
+	if err = store.ShareTransaction(ctx, func(tx *db.ShareTx) error { return saveSealed(tx, row, s) }); err != nil {
+		t.Fatal(err)
+	}
+	mux := d.Handler(http.NotFoundHandler())
+	r := httptest.NewRequest(http.MethodGet, "/api/public/agent-shares/"+token, nil)
+	r = r.WithContext(devicewire.WithCaller(r.Context(), devicewire.Caller{Kind: devicewire.CallerKindAnonymous}))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("public read status = %d body=%s", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	msgs, ok := out["messages"].([]any)
+	if !ok || len(msgs) != 1 {
+		t.Fatalf("messages = %#v", out["messages"])
+	}
+	exec, ok := msgs[0].(map[string]any)["execution"].([]any)
+	if !ok || len(exec) != 1 {
+		t.Fatalf("execution = %#v", msgs[0])
+	}
+	tool := exec[0].(map[string]any)
+	if tool["name"] != "Bash" {
+		t.Fatalf("pending tool missing from response: %v", tool)
+	}
+	results, ok := tool["results"].([]any)
+	if !ok {
+		t.Fatalf("public wire must carry a results array for the pending tool: %s", w.Body.String())
+	}
+	if len(results) != 0 {
+		t.Fatalf("pending results = %v, want an empty array", results)
+	}
+	t.Log("result-less tool public read serves 200 with an explicit empty results array PASS")
 }

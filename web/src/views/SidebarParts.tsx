@@ -1,7 +1,7 @@
 // What the sidebar's files share: the row and menu types, a row's key, the section heading and count (SidebarSection,
 // passed on from here), the badge and dot colors, the pages hook and navigation. It imports none of them (Sidebar,
 // SidebarRows, SidebarTree, SidebarRail).
-import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { foldRows } from "../lib/folded-rows";
 import { resolveTab } from "../lib/herdr-tree";
@@ -29,10 +29,14 @@ import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
 import { useStarredCount } from "../lib/starred-summary";
 import { useArtifactsEnabled } from "../lib/artifacts-availability";
+import { useReviewsUnread } from "../sharing/review-unread";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
 import type { Session } from "../lib/types";
-import type { MenuItem } from "../ui/atoms";
-import { agentsFoldAction, setAgentsFolded } from "../lib/sidebar-api";
+import { EASE, type MenuItem } from "../ui/atoms";
+import { agentsFoldAction, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
+import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
+import { keyedRefs } from "../lib/keyed-refs";
+import { revealSidebarRow } from "../lib/sidebar-locate";
 import type { IconName } from "../ui/icons";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
@@ -148,6 +152,8 @@ export function useNavPages() {
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   const artifactsEnabled = useArtifactsEnabled();
   const messagesHome = useMessagesHome();
+  const reviewsUnread = useReviewsUnread();
+  const reviewsBadgeTitle = reviewsUnread ? t("review-sharing.unread_badge_title", { count: reviewsUnread }) : undefined;
   const split = useTodosSplit();
   const tasksBadgeLabel = todosBadge ? t("sidebar.tasks_badge_title", { count: todosBadge }) : undefined;
 
@@ -165,6 +171,17 @@ export function useNavPages() {
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined, title: total ? t("sidebar.computers_online", { online, total, count: total }) : undefined },
+    "review-center": {
+      k: "review-center",
+      to: { name: "review-center" },
+      icon: "read",
+      label: t("review-sharing.nav_title"),
+      short: t("review-sharing.nav_title"),
+      badge: reviewsUnread || undefined,
+      badgeTone: "attention",
+      badgeLabel: reviewsBadgeTitle,
+      title: reviewsBadgeTitle,
+    },
     published: artifactsEnabled === true && { k: "published", to: { name: "published" }, icon: "web", label: t("sidebar.nav_published"), short: t("sidebar.nav_published_short") },
     terminal: false, // History belongs to Agents, not the general Pages grid (#10240).
     settings: { k: "settings", to: { name: "settings" }, icon: "gear", label: t("sidebar.nav_settings") },
@@ -184,7 +201,7 @@ export function useNavPages() {
           return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.nav_icon_url ? { navIconUrl: u.nav_icon_url, manager: shown } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], badgeLabel: u.badge?.text, title: u.badge?.text ? `${extensionTitle} · ${u.badge.text}` : extensionTitle, group: u.group }, colorOf(u.icon_color));
         })
       : []),
-    ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
+    ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "review-center" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
     ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.(), ...(split && m.key === PERSONAL_TODOS_PAGE && { top: true }) }, m.color)),
   ]);
 
@@ -295,11 +312,294 @@ export function useRowMenuSource(s: Session) {
   return read;
 }
 
+type GlideState = { at: GlideBox | null; on: boolean; snap?: boolean };
+
+function glideStore() {
+  let state: GlideState = { at: null, on: false };
+  const subs = new Set<() => void>();
+  return {
+    get: () => state,
+    set(f: (b: GlideState) => GlideState) {
+      const next = f(state);
+      if (next === state) return;
+      state = next;
+      subs.forEach((s) => s());
+    },
+    subscribe(s: () => void) {
+      subs.add(s);
+      return () => void subs.delete(s);
+    },
+  };
+}
+
+function GlideHighlight({ box }: { box: ReturnType<typeof glideStore> }) {
+  const { at, on, snap } = useSyncExternalStore(box.subscribe, box.get, box.get);
+  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-row bg-hover" style={glideStyle(at, on, EASE, snap)} />;
+}
+
+/** Shared gliding highlight + row registration + scroll-to-row coordination for both Sidebar and SidebarDerived.
+ *  Handles both normal navigation follow and explicit "locate current conversation" requests:
+ *  - Leaves scroll untouched when the target row is already fully visible (zero wobble).
+ *  - Avoids sticky headings and retries cleanly while a newly unfolded Collapse animates open.
+ *  - Cancels pending scroll immediately when the user scrolls manually or switches conversations. */
+export function useSidebarGlide(
+  activeKey: string,
+  locate?: { request: SidebarLocateRequest | null; onSettled: (id: number) => void; opening?: boolean },
+) {
+  const nav = useRef<HTMLDivElement>(null);
+  const track = useRef<HTMLDivElement>(null);
+  const rows = useRef(new Map<string, HTMLElement>());
+  const lastKey = useRef<string | null>(null);
+  const following = useRef(false);
+  const hovered = useRef<string | null>(null);
+  const gapClear = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clipFrame = useRef(0);
+  const [box] = useState(glideStore);
+  const locateReq = locate?.request ?? null;
+  const targetKey = locateReq ? locateReq.key : activeKey;
+  const active = useRef(targetKey);
+  active.current = targetKey;
+  const activeLocateRef = useRef<SidebarLocateRequest | null>(locateReq);
+  activeLocateRef.current = locateReq;
+  const onSettledRef = useRef(locate?.onSettled);
+  onSettledRef.current = locate?.onSettled;
+  const seenLocateId = useRef<number>(0);
+  const wasLocating = useRef(false);
+  const sizes = useRef<ResizeObserver | null>(null);
+
+  const clearPendingScroll = useCallback(() => {
+    if (settleTimer.current) {
+      clearTimeout(settleTimer.current);
+      settleTimer.current = null;
+    }
+    if (clipFrame.current) {
+      cancelAnimationFrame(clipFrame.current);
+      clipFrame.current = 0;
+    }
+  }, []);
+
+  const measure = useRef(() => {});
+  measure.current = () => {
+    const host = track.current ?? nav.current;
+    const k = hovered.current;
+    const el = k && k !== active.current ? rows.current.get(k) : undefined;
+    let next: GlideBox | null = null;
+    if (host && el?.isConnected && host.contains(el)) {
+      const clips: Span[] = [];
+      for (let p = el.parentElement; p && p !== host; p = p.parentElement) if (clipsOverflow(getComputedStyle(p).overflowY)) clips.push(p.getBoundingClientRect());
+      next = glideBox(el.getBoundingClientRect(), clips, host.getBoundingClientRect(), host.scrollTop);
+    }
+    // only a real move updates; snap into position when revealing from hidden instead of sliding from a stale row
+    box.set((b) => (next ? (b.on && sameBox(b.at, next) ? b : { at: next, on: true, snap: !b.on }) : b.on ? { at: b.at, on: false } : b));
+  };
+
+  const tryReveal = useRef(() => {});
+  tryReveal.current = () => {
+    // The column clips horizontally while it opens, even if the row already has its full height.
+    if (!following.current || locate?.opening) return;
+    const key = active.current;
+    const reqId = activeLocateRef.current?.id ?? null;
+    const open = rows.current.get(key);
+    if (!open || !open.isConnected || !open.offsetHeight) return;
+    const outcome = revealSidebarRow(open);
+    if (outcome === "visible") {
+      clearPendingScroll();
+      if (reqId !== null) onSettledRef.current?.(reqId);
+      return;
+    }
+    if (outcome === "clipped") {
+      // Newly mounted inside an opening 0fr Collapse: wait for next frame and transition settle.
+      if (!clipFrame.current) {
+        clipFrame.current = requestAnimationFrame(() => {
+          clipFrame.current = 0;
+          if (!following.current || active.current !== key) return;
+          if (reqId !== null && activeLocateRef.current?.id !== reqId) return;
+          tryReveal.current();
+        });
+      }
+      if (!settleTimer.current) {
+        settleTimer.current = setTimeout(() => {
+          settleTimer.current = null;
+          if (!following.current || active.current !== key) return;
+          if (reqId !== null && activeLocateRef.current?.id !== reqId) return;
+          const el = rows.current.get(key);
+          if (el?.isConnected && el.offsetHeight) revealSidebarRow(el);
+          if (reqId !== null) onSettledRef.current?.(reqId);
+        }, 380);
+      }
+      return;
+    }
+    if (outcome === "scrolled") {
+      // A group that opened for it may still be growing; verify once after the fold motion settles.
+      clearPendingScroll();
+      settleTimer.current = setTimeout(() => {
+        settleTimer.current = null;
+        if (!following.current || active.current !== key) return;
+        if (reqId !== null && activeLocateRef.current?.id !== reqId) return;
+        const el = rows.current.get(key);
+        if (el?.isConnected && el.offsetHeight) revealSidebarRow(el);
+        if (reqId !== null) onSettledRef.current?.(reqId);
+      }, 350);
+    }
+  };
+
+  useEffect(() => {
+    const n = nav.current;
+    if (!n) return;
+    const stop = () => {
+      following.current = false;
+      clearPendingScroll();
+      if (activeLocateRef.current) onSettledRef.current?.(activeLocateRef.current.id);
+    };
+    const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    for (const e of events) n.addEventListener(e, stop, { passive: true });
+    let frame = 0;
+    const soon = () => {
+      if (!frame) frame = requestAnimationFrame(() => ((frame = 0), measure.current()));
+    };
+    const onTransitionEnd = () => {
+      soon();
+      if (following.current) tryReveal.current();
+    };
+    const ro = new ResizeObserver(soon);
+    sizes.current = ro;
+    const scroller = track.current;
+    const watch = () => {
+      ro.observe(n);
+      for (const c of n.children) ro.observe(c);
+      if (scroller) for (const c of scroller.children) ro.observe(c);
+      for (const el of rows.current.values()) ro.observe(el);
+    };
+    watch();
+    const mo = new MutationObserver(() => (ro.disconnect(), watch(), soon()));
+    mo.observe(n, { childList: true });
+    if (scroller) mo.observe(scroller, { childList: true });
+    n.addEventListener("transitionend", onTransitionEnd);
+    return () => {
+      events.forEach((e) => n.removeEventListener(e, stop));
+      n.removeEventListener("transitionend", onTransitionEnd);
+      mo.disconnect();
+      ro.disconnect();
+      sizes.current = null;
+      cancelAnimationFrame(frame);
+      clearPendingScroll();
+      if (gapClear.current) clearTimeout(gapClear.current);
+      gapClear.current = null;
+    };
+  }, [clearPendingScroll]);
+
+  useLayoutEffect(() => {
+    if (locate?.opening) clearPendingScroll();
+    if (locateReq) {
+      wasLocating.current = true;
+      if (seenLocateId.current !== locateReq.id) {
+        seenLocateId.current = locateReq.id;
+        clearPendingScroll();
+        following.current = true;
+      }
+    } else {
+      if (wasLocating.current) {
+        wasLocating.current = false;
+        clearPendingScroll();
+      }
+      if (lastKey.current !== activeKey) {
+        lastKey.current = activeKey;
+        clearPendingScroll();
+        // a move from the pinned chip leaves the list's scroll alone (lib/sidebar-api.ts holdSidebarScroll)
+        following.current = !sidebarScrollHeld(activeKey);
+      }
+    }
+    tryReveal.current();
+    // runs after every render (rows fold, lists change)
+    measure.current();
+  });
+
+  const [reg] = useState<RegFn>(() => {
+    const keyed = keyedRefs(rows.current);
+    let later = 0;
+    const revealLater = () => {
+      later = 0;
+      tryReveal.current();
+    };
+    return (k: string) => {
+      const set = keyed(k);
+      let mine: HTMLElement | null = null;
+      return (el: HTMLElement | null) => {
+        if (mine && mine !== el) sizes.current?.unobserve(mine);
+        set(el);
+        mine = el;
+        if (el) sizes.current?.observe(el);
+        if (el && k === active.current && following.current && !later) later = requestAnimationFrame(revealLater);
+      };
+    };
+  });
+
+  const [hover] = useState(() => (k: string | null) => {
+    if (gapClear.current) {
+      clearTimeout(gapClear.current);
+      gapClear.current = null;
+    }
+    hovered.current = k;
+    measure.current();
+  });
+
+  const [hoverOver] = useState(() => (e: React.MouseEvent<HTMLElement>) => {
+    const k = hovered.current;
+    if (!k) return;
+    const el = rows.current.get(k);
+    const own = el ? (el.closest<HTMLElement>(".group\\/row") ?? el) : null;
+    const target = e.target as HTMLElement | null;
+    if (own && target && own.contains(target)) {
+      if (gapClear.current) {
+        clearTimeout(gapClear.current);
+        gapClear.current = null;
+      }
+      return;
+    }
+    if (target) {
+      for (const [rk, r] of rows.current) {
+        if ((r.closest<HTMLElement>(".group\\/row") ?? r).contains(target)) {
+          if (rk !== k) {
+            hover(rk);
+          } else if (gapClear.current) {
+            clearTimeout(gapClear.current);
+            gapClear.current = null;
+          }
+          return;
+        }
+      }
+    }
+    if (own && target && target.classList.contains("gap-px") && target.contains(own)) {
+      if (!gapClear.current) {
+        gapClear.current = setTimeout(() => {
+          gapClear.current = null;
+          hover(null);
+        }, 40);
+      }
+      return;
+    }
+    hover(null);
+  });
+
+  const highlight = <GlideHighlight box={box} />;
+  return { nav, track, reg, hover, hoverOver, highlight };
+}
+
 /** A machine's, a workspace's or a tab's menu (src/lib/node-actions.ts); `toggle`: from its ⋯, which closes it again
  *  (a row's ⋯ anchors it on the box holding the row and the ⋯, as in RowMenuFn). */
 export type NodeMenuFn = (node: MenuNode, at: MenuAt, header?: string, toggle?: boolean) => void;
 
 export const BADGE_CLASS = { attention: "bg-field text-status-needs-ink", neutral: "bg-field text-ink-2", red: "bg-red-tint text-red", orange: "bg-orange-tint text-orange", green: "bg-green-tint text-green", accent: "bg-accent-tint text-accent-ink" } as const;
+
+/** Section title and Agents title typography + touch hit targets shared with lazy agent tabs. */
+export const SECTION_TITLE = "text-base font-semibold text-ink";
+export const AGENTS_TITLE = `min-w-0 flex-1 ${SECTION_TITLE}`;
+export const TITLE_ICON_TOUCH = "size-7 before:absolute before:-inset-0.5 before:content-[''] [@media(pointer:coarse)]:size-11";
+export const TITLE_ROW_TOUCH = "[@media(pointer:coarse)]:pr-0";
+
+/** A group's rows on one rounded fill a step off the sidebar, concentric with row corners. */
+export const GROUP_FILL = "mt-1 flex flex-col gap-px rounded-row-group bg-surface p-1";
 
 /** The badge of a folded page, as a dot on its icon. */
 export const DOT_CLASS = { attention: "bg-status-needs", neutral: "bg-ink-3", red: "bg-red", orange: "bg-orange", green: "bg-green", accent: "bg-accent" } as const;

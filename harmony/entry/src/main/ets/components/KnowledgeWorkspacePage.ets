@@ -1,4 +1,5 @@
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
+import { isMeaningfulTime } from '../core/TimeRule';
 import { MinutesWaitResult, resolveMinutesWait } from '../core/MinutesWait';
 import { isKnownDebateStatus, MinutesDebateItem, MinutesDebatePosition, parseMinutesDebates } from '../core/MinutesDebates';
 import {
@@ -27,6 +28,7 @@ import {
   recordingArtifactDisplayTitle,
   recordingArtifactIconSymbol,
   recordingArtifactSourceKey,
+  resolveMinutesFailureMessage,
   safeArtifactHttpUrl,
   splitMinutesBoldParts
 } from '../core/RecordingArtifacts';
@@ -88,6 +90,11 @@ import { meetingAudioNetwork } from '../platform/MeetingAudioNetwork';
 import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
 import type { ActiveHubRecording } from '../core/SupervisionFleet';
 import { formatElapsedRecordingClock, recordingDeviceLabelKey } from '../core/SupervisionFleet';
+import { matchReviewSnapshotForFile } from '../core/ReviewShares';
+import type { ReviewShareDraft, ReviewSnapshotSummary } from '../core/ReviewShares';
+import { ReviewCenterStore, reviewCenterStore } from '../models/ReviewCenterStore';
+import { ReviewCenterPage } from './ReviewCenterPage';
+import { ReviewShareSheet } from './ReviewShareSheet';
 import type { Binding } from '@kit.ArkUI';
 
 const KB_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events'];
@@ -120,8 +127,8 @@ struct KnowledgeLibraryRow {
   @Computed get entry(): KnowledgeListEntry { return new KnowledgeListEntry(this.row); }
 
   private dateLabel(): string {
-    return relativeActivityDate(Date.parse(this.entry.updated),Date.now(),this.language==='default' ? i18n.System.getSystemLanguage() : this.language,
-      tr('agent_time_just_now'),tr('kb_minutes_ago'),tr('kb_yesterday'));
+    const locale = this.language === 'default' ? i18n.System.getSystemLanguage() : this.language;
+    return phoneWhenText(this.entry.updated, Date.now(), locale);
   }
   private textWidth(label:string,points:number,bold:boolean):number {
     const ctx=this.getUIContext(), scale=Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(points));
@@ -425,6 +432,12 @@ export struct KnowledgeWorkspacePage {
   private queuedRefresh: boolean = false;
   private openSerial: number = 0;
   private pageAvailable: boolean = false;
+  @Local private reviewStore: ReviewCenterStore = reviewCenterStore;
+  @Local private reviewShareOpen: boolean = false;
+  @Local private reviewCenterOpen: boolean = false;
+  @Local private reviewTargetId: string = '';
+  @Local private reviewDraft: ReviewShareDraft = { title: '', markdown: '' };
+  private releaseReviewStore: (() => void) | undefined = undefined;
 
   private menuCurrent():boolean { return this.pageAvailable && this.visible && !this.row && (!this.initialKind || this.initialKind === 'meetings'); }
   @Monitor('workspace.tags','workspace.tag','workspace.query','model.profile','model.connected','visible','row','landingMenu')
@@ -436,6 +449,7 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
+    this.releaseReviewStore = this.reviewStore.attach(this.model);
     this.syncRecordingArtifactObserver();
     if (!this.row || this.initialKind === 'recordings') {
       this.activeRecordings.configure(this.model);
@@ -447,6 +461,10 @@ export struct KnowledgeWorkspacePage {
     }
   }
   aboutToDisappear(): void {
+    if (this.releaseReviewStore) {
+      this.releaseReviewStore();
+      this.releaseReviewStore = undefined;
+    }
     if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
     this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
@@ -472,6 +490,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Monitor('model.profile') profileChanged(): void {
+    this.reviewStore.configure(this.model);
     if (!this.row || this.initialKind === 'recordings') {
       this.activeRecordings.configure(this.model);
     }
@@ -484,6 +503,7 @@ export struct KnowledgeWorkspacePage {
     if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
   }
   @Monitor('model.connected') connectionChanged(): void {
+    this.reviewStore.configure(this.model);
     this.meetingFeaturesChanged();
     this.syncRecordingArtifactObserver();
     if (this.model.connected) {
@@ -751,6 +771,7 @@ export struct KnowledgeWorkspacePage {
     return String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
   }
   private localDate(raw:string): string {
+    if (!isMeaningfulTime(raw, Date.now(), false)) return '';
     const date = new Date(raw);
     return Number.isFinite(date.getTime()) ? date.toLocaleDateString() + ' ' + String(date.getHours()).padStart(2,'0') + ':' + String(date.getMinutes()).padStart(2,'0') : '';
   }
@@ -1918,6 +1939,82 @@ export struct KnowledgeWorkspacePage {
         onDisappear:() => { if (this.phoneRecordingDetail) this.recordingTools=false; this.workspace.editOpen=false; }})
   }
 
+  private kbSourceItemId(): string {
+    const filePath = Wire.text(this.workspace.detail, 'path').trim();
+    if (filePath) return filePath;
+    const kind = this.workspace.selected.path || '';
+    const id = this.workspace.selected.id || '';
+    return id ? kind + ':' + id : '';
+  }
+
+  private matchedKbReview(): ReviewSnapshotSummary | undefined {
+    return matchReviewSnapshotForFile(this.reviewStore.reviews, this.kbSourceItemId());
+  }
+
+  private kbDetailShareMarkdown(): string {
+    const path = this.workspace.selected.path;
+    if (path === 'recordings') {
+      const minutesMd = Wire.text(Wire.object(this.workspace.detail, 'minutes'), 'markdown').trim();
+      if (minutesMd) return minutesMd;
+      const summary = Wire.text(this.workspace.detail, 'summary').trim();
+      if (summary) return summary;
+      return (this.workspace.selected.detail || '').trim();
+    }
+    const md = Wire.text(this.workspace.detail, 'markdown').trim();
+    if (md) return md;
+    const summary = Wire.text(this.workspace.detail, 'summary').trim();
+    if (summary) return summary;
+    const detailText = (this.workspace.selected.detail || '').trim();
+    if (detailText) return detailText;
+    const points = Wire.rows(this.workspace.detail, 'points');
+    if (points.length > 0) {
+      return points.map((pt: Record<string, Object>) => '- ' + Wire.text(pt, 'text')).filter((s: string) => s.length > 2).join('\n');
+    }
+    return '';
+  }
+
+  private openKbShareSheet(): void {
+    const md = this.kbDetailShareMarkdown().trim();
+    if (!md) return;
+    const metaName = Wire.text(Wire.object(this.workspace.detail, 'meta'), 'name').trim();
+    const title = (this.workspace.selected.title || metaName || tr('knowledge_minutes')).trim();
+    const matched = this.matchedKbReview();
+    this.reviewDraft = {
+      title,
+      markdown: md,
+      source_item_id: this.kbSourceItemId() || undefined,
+      supersedes_snapshot_id: matched?.id || undefined
+    };
+    this.reviewShareOpen = true;
+  }
+
+  @Builder kbShareReviewSheetBuilder() {
+    ReviewShareSheet({
+      model: this.model,
+      store: this.reviewStore,
+      draft: this.reviewDraft,
+      existingReviewId: this.matchedKbReview()?.id || '',
+      onClose: () => {
+        this.reviewShareOpen = false;
+      },
+      onOpenReviewCenter: (snapshotId: string) => {
+        this.reviewTargetId = snapshotId;
+        this.reviewCenterOpen = true;
+      }
+    })
+  }
+
+  @Builder kbReviewCenterSheetBuilder() {
+    ReviewCenterPage({
+      model: this.model,
+      store: this.reviewStore,
+      initialSnapshotId: this.reviewTargetId,
+      onClose: () => {
+        this.reviewCenterOpen = false;
+      }
+    })
+  }
+
   @Builder detailContent() {
     Scroll(this.detailScroller) {
       Column({ space: Tokens.section }) {
@@ -1974,10 +2071,56 @@ export struct KnowledgeWorkspacePage {
               const row = this.importedMeeting(); if (row) this.onOpenResource(row);
             }).id('knowledge.recording.imported')
           }
-          Row({ space: Tokens.gap }) {
-            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_ask_persona')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_ask_persona', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('knowledge_ask_persona')).bindTips(tr('knowledge_ask_persona')).onClick(() => this.askPersona()).id('knowledge.ask')
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_ask_persona')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_ask_persona', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('knowledge_ask_persona')).bindTips(tr('knowledge_ask_persona')).margin({ right: Tokens.gap, bottom: Tokens.spaceXs }).onClick(() => this.askPersona()).id('knowledge.ask')
             Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.edit).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_edit_metadata'))
+              .margin({ right: Tokens.gap, bottom: Tokens.spaceXs })
               .onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open')
+            if (this.kbDetailShareMarkdown().length > 0 && !this.model.demo) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceXs }) {
+                  SymbolGlyph($r('sys.symbol.share')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')
+                  Text(tr('review_center_action_share'))
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                    .maxLines(1)
+                }
+              }
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .margin({ right: Tokens.gap, bottom: Tokens.spaceXs })
+              .accessibilityText(tr('review_center_action_share'))
+              .onClick(() => this.openKbShareSheet())
+              .id('knowledge.share_review')
+            }
+            if (this.matchedKbReview()) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceXs }) {
+                  SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')
+                  Text(tr('review_center_manage_reviews'))
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                    .maxLines(1)
+                }
+              }
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .margin({ bottom: Tokens.spaceXs })
+              .accessibilityText(tr('review_center_manage_reviews'))
+              .onClick(() => {
+                this.reviewTargetId = this.matchedKbReview()?.id || '';
+                this.reviewCenterOpen = true;
+              })
+              .id('knowledge.manage_review')
+            }
           }.width('100%')
           if (this.workspace.selected.path === 'projects') Button({ type: ButtonType.Normal }) {
             Row({ space: Tokens.gap }) {
@@ -2394,6 +2537,51 @@ export struct KnowledgeWorkspacePage {
       return tr('knowledge_minutes_writing');
     }
     return '';
+  }
+
+  private hasAnyMinutesContent(detail: Record<string, Object>): boolean {
+    const minutes = Wire.object(detail, 'minutes');
+    const parsed = this.minutesParsed(detail);
+    return !!(Wire.text(minutes, 'markdown') || this.hasStructuredMinutesCards(parsed) || this.minutesDebates(detail).length > 0 || Wire.rows(minutes, 'actions').length > 0);
+  }
+
+  private isRecordingTrimmed(detail: Record<string, Object>): boolean {
+    const meta = Wire.object(detail, 'meta');
+    return !!(Wire.text(meta, 'trimmed_at') || Wire.text(meta, 'trimmedAt') || Wire.text(detail, 'trimmed_at'));
+  }
+
+  private isMinutesFailed(detail: Record<string, Object>): boolean {
+    const meta = Wire.object(detail, 'meta');
+    return !this.isRecordingTrimmed(detail) && Wire.text(meta, 'minutes_state') === 'failed';
+  }
+
+  private minutesFailureText(detail: Record<string, Object>, hasEarlierMinutes: boolean): string {
+    const meta = Wire.object(detail, 'meta');
+    return resolveMinutesFailureMessage(meta['minutes_fail_reason'], hasEarlierMinutes, (key: string): string => tr(key));
+  }
+
+  @Builder private minutesMaterialsTrimmedNote(truncated: boolean) {
+    if (truncated) {
+      Text(tr('recording_minutes_materials_truncated'))
+        .fontSize(Tokens.typeSize('label', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontColor(Colors.secondary)
+        .width('100%')
+        .id('knowledge.minutes.materials_truncated')
+    }
+  }
+
+  @Builder private minutesFailureBanner(detail: Record<string, Object>, hasEarlierMinutes: boolean) {
+    if (this.isMinutesFailed(detail)) {
+      Text(this.minutesFailureText(detail, hasEarlierMinutes))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary)
+        .width('100%')
+        .id('knowledge.minutes.failed')
+    }
   }
 
   private resetRecordingArtifactUiState(): void {
@@ -3155,6 +3343,7 @@ export struct KnowledgeWorkspacePage {
               .fontColor(Colors.secondary)
               .width('100%')
           }
+          this.minutesMaterialsTrimmedNote(parsed.materialsTruncated)
           if (parsed.overview.conclusions.length > 0) {
             Column({ space: Tokens.spaceS }) {
               Row({ space: Tokens.spaceXs }) {
@@ -3712,7 +3901,7 @@ export struct KnowledgeWorkspacePage {
 
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
     Column({ space: Tokens.spaceM }) {
-      if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
+      if (this.hasAnyMinutesContent(detail.value)) {
         Row({ space: Tokens.spaceS }) {
           PersonaSectionLabel({ text: tr('knowledge_minutes') })
             .layoutWeight(1)
@@ -3753,27 +3942,82 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
+        if ((this.kbDetailShareMarkdown().length > 0 && !this.model.demo) || !!this.matchedKbReview()) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+            if (this.kbDetailShareMarkdown().length > 0 && !this.model.demo) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceXs }) {
+                  SymbolGlyph($r('sys.symbol.share')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
+                  Text(tr('review_center_action_share'))
+                    .fontSize(Tokens.typeCaption)
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                    .maxLines(1)
+                }
+              }
+              .constraintSize({ minHeight: Tokens.controlCompact })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+              .accessibilityText(tr('review_center_action_share'))
+              .onClick(() => this.openKbShareSheet())
+              .id('knowledge.recording.share_review')
+            }
+            if (this.matchedKbReview()) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceXs }) {
+                  SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
+                  Text(tr('review_center_manage_reviews'))
+                    .fontSize(Tokens.typeCaption)
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                    .maxLines(1)
+                }
+              }
+              .constraintSize({ minHeight: Tokens.controlCompact })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .margin({ bottom: Tokens.spaceXs })
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+              .accessibilityText(tr('review_center_manage_reviews'))
+              .onClick(() => {
+                this.reviewTargetId = this.matchedKbReview()?.id || '';
+                this.reviewCenterOpen = true;
+              })
+              .id('knowledge.recording.manage_review')
+            }
+          }.width('100%')
+        }
+        this.minutesFailureBanner(detail.value, this.hasAnyMinutesContent(detail.value))
         if (this.minutesParsed(detail.value).overview) {
           this.minutesOverviewCard(this.minutesParsed(detail.value))
           this.minutesDebatesSection(detail.value)
-        } else if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
-          this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
-          this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
-          this.minutesDebatesSection(detail.value)
         } else {
-          if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
-            Column() {
-              MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+          this.minutesMaterialsTrimmedNote(this.minutesParsed(detail.value).materialsTruncated)
+          if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
+            this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
+            this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
+            this.minutesDebatesSection(detail.value)
+          } else {
+            if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
+              Column({ space: Tokens.spaceS }) {
+                MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding(Tokens.spaceL)
+              .backgroundColor(Colors.surface)
+              .borderRadius(PhoneStyle.cardRadius)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+              .shadow(PhoneStyle.cardElevation(this.environment.dark))
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .padding(Tokens.spaceL)
-            .backgroundColor(Colors.surface)
-            .borderRadius(PhoneStyle.cardRadius)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
-            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            this.minutesDebatesSection(detail.value)
           }
-          this.minutesDebatesSection(detail.value)
         }
         if (Wire.rows(Wire.object(detail.value, 'minutes'), 'actions').length > 0) {
           Column({ space: Tokens.spaceS }) {
@@ -3839,6 +4083,9 @@ export struct KnowledgeWorkspacePage {
           this.minutesStructuredItemList(tr('recording_minutes_open'), this.minutesParsed(detail.value).open, this.minutesParsed(detail.value), 'open')
         }
         this.minutesReferencesSection(this.minutesParsed(detail.value).references)
+      } else if (this.isMinutesFailed(detail.value)) {
+        PersonaSectionLabel({ text: tr('knowledge_minutes') })
+        this.minutesFailureBanner(detail.value, false)
       } else if (this.minutesWaitLine(detail.value).line !== 'none') {
         PersonaSectionLabel({ text: tr('knowledge_minutes') })
         Row({ space: Tokens.gap }) {
@@ -3852,30 +4099,32 @@ export struct KnowledgeWorkspacePage {
             .layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Center).id('knowledge.minutes.wait')
       }
-      Button({ type: ButtonType.Capsule }) {
-        Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph(IconActions.symbol('knowledge_minutes_make'))
-            .fontSize('14vp')
-            .fontColor([Colors.link])
-          Text(tr('knowledge_minutes_make'))
-            .fontSize(Tokens.typeSize('caption', this.listCompact()))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.link)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(1)
+      if (!this.isRecordingTrimmed(detail.value)) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: Tokens.spaceXs }) {
+            SymbolGlyph(IconActions.symbol('knowledge_minutes_make'))
+              .fontSize('14vp')
+              .fontColor([Colors.link])
+            Text(tr(this.hasAnyMinutesContent(detail.value) || this.isMinutesFailed(detail.value) ? 'recording_minutes_regenerate' : 'knowledge_minutes_make'))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.link)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
+          }
         }
+        .constraintSize({ minHeight: Tokens.controlCompact })
+        .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(Colors.control)
+        .accessibilityText(tr(this.hasAnyMinutesContent(detail.value) || this.isMinutesFailed(detail.value) ? 'recording_minutes_regenerate' : 'knowledge_minutes_make'))
+        .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown' && this.workspace.minutesState() !== 'pending')
+        .onClick(() => this.workspace.makeMinutes())
+        .id('knowledge.minutes.make')
       }
-      .constraintSize({ minHeight: Tokens.controlCompact })
-      .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
-      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-      .backgroundColor(Colors.control)
-      .accessibilityText(tr('knowledge_minutes_make'))
-      .enabled(!this.workspace.busy && this.workspace.writeState !== 'pending' && this.workspace.writeState !== 'unknown')
-      .onClick(() => this.workspace.makeMinutes())
-      .id('knowledge.minutes.make')
       if (this.phoneRecordingDetail) {
         this.recordingArtifactsSection()
       }
@@ -4109,8 +4358,28 @@ export struct KnowledgeWorkspacePage {
   private async loadMoment(id: string): Promise<void> { this.momentText = await this.workspace.openMoment(id).catch(() => ''); }
 
   build() {
-    if (this.row && this.workspace.selected.id && this.workspace.selected.path==='recordings') this.recordingDetail();
-    else if (this.row && this.workspace.selected.id) this.detailContent();
-    else this.listContent();
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.row && this.workspace.selected.id && this.workspace.selected.path==='recordings') this.recordingDetail();
+      else if (this.row && this.workspace.selected.id) this.detailContent();
+      else this.listContent();
+      Column().width(0).height(0).bindSheet($$this.reviewShareOpen, this.kbShareReviewSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.reviewShareOpen = false;
+        }
+      })
+      Column().width(0).height(0).bindSheet($$this.reviewCenterOpen, this.kbReviewCenterSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.reviewCenterOpen = false;
+        }
+      })
+    }.width('100%').height('100%')
   }
 }

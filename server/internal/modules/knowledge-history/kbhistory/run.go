@@ -123,6 +123,9 @@ func historyKey(m kb.SourceMessage) string {
 // pick is what a backward read hands to WriteHistory of msgs (oldest first, within the chat's days), and which of
 // them are within the personal rules' context of an anchor (nearMine for the owner's messages, nearMention for the
 // ones that mention the owner; the maps feed HistoryWrite's NearMine/NearMention). flush: the read reached its end.
+// mentionPred is the Selection's single mention-anchor predicate for the chat's resolved history view
+// (Selection.MentionOwns over MessageFactsOf): it applies include_all and IgnoreBotSenders exactly as Evaluate does,
+// so a bot/agent @-mention the rule ignores neither becomes a kept anchor nor opens a NearMention window.
 //
 //   - whole: every message. When a personal rule reads context, the filter around that class's anchors runs too, so
 //     the lines around them keep that rule's days: those it brings from newer pages are handed again, and
@@ -136,7 +139,7 @@ func historyKey(m kb.SourceMessage) string {
 // is reported to both and WriteHistory keeps it as long as the longer of both rules, never shorter than either. One
 // kept on its own (a mention outside every window with no mention context) is not near, as daily ingestion would
 // judge it.
-func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, st *kb.HistoryState, msgs []kb.SourceMessage, flush bool) ([]kb.SourceMessage, map[string]bool, map[string]bool) {
+func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, mentionPred func(kb.SourceMessage) bool, st *kb.HistoryState, msgs []kb.SourceMessage, flush bool) ([]kb.SourceMessage, map[string]bool, map[string]bool) {
 	whole := w.need.Whole
 	var out []kb.SourceMessage
 	nearMine := map[string]bool{}
@@ -172,11 +175,11 @@ func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, st *kb.Hi
 	switch {
 	case w.need.Mentions && !whole && mentionSpan == 0:
 		// Mention anchors without a context window: the mentioned message alone, kept by Keep (the filter tells no
-		// near callback for it, so WriteHistory judges it by its own Mentioned fact).
-		f.Keep = historyMention
+		// near callback for it, so WriteHistory judges it by its own facts through the same selection predicate).
+		f.Keep = mentionPred
 	case mentionSpan > 0 && (w.need.Mentions || whole):
 		// Mention anchors with their own ±context window, as first-class window anchors.
-		f.MentionAnchor = historyMention
+		f.MentionAnchor = mentionPred
 		f.MentionSpan = mentionSpan
 	}
 	f.NearMine = func(m kb.SourceMessage) { nearMine[historyKey(m)] = true }
@@ -330,6 +333,7 @@ func (d *historyDriver) write(ctx context.Context, e *kb.Engine, w historyWork, 
 	}
 	facts := chatFacts(d.source, w.chat)
 	opt := kb.HistoryWrite{Mode: historyMode(w.need), Chat: &facts}
+	writeOK := false
 	// Judge the batch with the same per-source history view the plan and the windows used: when the source has an
 	// independent History[source].Messages rule set, WriteHistory must not fall back to the daily selection (which
 	// could store or attribute the window messages differently).
@@ -338,7 +342,22 @@ func (d *historyDriver) write(ctx context.Context, e *kb.Engine, w historyWork, 
 		opt.Selection = &view
 	}
 	if d.info.Media {
-		opt.Download = d.download(ctx, w)
+		// The staging key must use the chat's filing source, the same identity the download closure stores and
+		// loads under (w.chat.FiledAs can differ from the connector's d.source for a chat filed under one of the
+		// connector's ArchiveSources, #26643 ARK P3); fall back to the connector source for hand-built work.
+		filing := w.chat.FiledAs
+		if filing == "" {
+			filing = d.source
+		}
+		page := newMediaStagingPage(d.data, filing, w.chat.ID)
+		opt.Download = d.download(ctx, w, page)
+		// The page's day files are merged only when WriteHistory returns nil; an aborted download returns
+		// ErrDownloadAborted and keeps the staging entries for the resume.
+		defer func() {
+			if writeOK {
+				page.commit()
+			}
+		}()
 	}
 	if len(nearMine) > 0 {
 		opt.NearMine = func(m kb.SourceMessage) bool { return nearMine[historyKey(m)] }
@@ -347,6 +366,7 @@ func (d *historyDriver) write(ctx context.Context, e *kb.Engine, w historyWork, 
 		opt.NearMention = func(m kb.SourceMessage) bool { return nearMention[historyKey(m)] }
 	}
 	added, err := historyWriteKB(e, ctx, d.kbChat(w), msgs, opt)
+	writeOK = err == nil
 	if errors.Is(err, kb.ErrDownloadAborted) {
 		if h := d.takeHalt(); h != nil {
 			return 0, h
@@ -382,7 +402,12 @@ func (d *historyDriver) stepBackwards(ctx context.Context, e *kb.Engine, w histo
 	}
 	sel, _ := Selection(e)
 	hsel := sel.HistoryView(d.source)
-	out, nearMine, nearMention := d.pick(w, hsel.MineContext(w.chat.FiledAs), hsel.MentionContext(w.chat.FiledAs), st, historyFrom(msgs, cut), reached)
+	// The anchor predicate is the Selection's single mention rule for this chat's filing source, so the
+	// backward filter and WriteHistory's Evaluate apply include_all and IgnoreBotSenders identically.
+	mentionPred := func(m kb.SourceMessage) bool {
+		return hsel.MentionOwns(w.chat.FiledAs, kb.MessageFactsOf(m))
+	}
+	out, nearMine, nearMention := d.pick(w, hsel.MineContext(w.chat.FiledAs), hsel.MentionContext(w.chat.FiledAs), mentionPred, st, historyFrom(msgs, cut), reached)
 	added, err := d.write(ctx, e, w, out, nearMine, nearMention)
 	if err != nil {
 		return false, err
@@ -440,8 +465,16 @@ func historyFrom(msgs []kb.SourceMessage, cut time.Time) []kb.SourceMessage {
 // already (the page read again after a stop) is not asked for again. A transient error pauses and asks for the same
 // image again. A stop (a timeout, an unknown error, the gate during the wait, a pause that ran out) aborts the page's
 // write (kb.ErrDownloadAborted): the halt is acted on once WriteHistory returns, and the page is read again later.
-func (d *historyDriver) download(ctx context.Context, w historyWork) kb.DownloadFunc {
+//
+// page records the references this page touches and owns the staging lifecycle: fetched bytes are persisted in the
+// on-disk media-staging cache so an aborted page's images survive into the resume (and a driver/process restart),
+// and the entries are released once the page's day files are written.
+func (d *historyDriver) download(ctx context.Context, w historyWork, page *mediaStagingPage) kb.DownloadFunc {
 	filing := w.chat.FiledAs
+	if filing == "" {
+		filing = d.source
+	}
+	_ = pruneMediaStaging(d.data, d.now())
 	abort := func(err error) error {
 		d.halted = err
 		return kb.ErrDownloadAborted
@@ -451,7 +484,16 @@ func (d *historyDriver) download(ctx context.Context, w historyWork) kb.Download
 			return kb.ErrDownloadAborted
 		}
 		if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			page.add(ref)
 			return nil
+		}
+		// #26616: a previous attempt of this same page (possibly in another process) may already have fetched this
+		// reference and staged its bytes before a later image aborted the page write. Reuse those bytes instead of
+		// asking the source again; they still pass saveHistoryImage's validation and the Engine's content-addressed
+		// placement, which deduplicates the blob in attachments/by-hash.
+		if staged, ok := loadMediaStaging(d.data, filing, w.chat.ID, ref); ok {
+			page.add(ref)
+			return saveHistoryImage(staged, dst)
 		}
 		for {
 			var m connectorwire.Media
@@ -483,6 +525,14 @@ func (d *historyDriver) download(ctx context.Context, w historyWork) kb.Download
 				return c.err
 			}
 			saveErr := saveHistoryImage(m, dst)
+			if saveErr == nil {
+				page.add(ref)
+				// Persist the fetched bytes before the page write can abort on a later image: the resume (or a
+				// restarted driver) reuses them via the staging cache instead of re-reading the source (#26616).
+				if stageErr := storeMediaStaging(d.data, filing, w.chat.ID, ref, m, d.now()); stageErr != nil {
+					d.logf("kbhistory: stage media %s: %v", ref, stageErr)
+				}
+			}
 			if err := d.after(ctx, c); err != nil {
 				d.halted = err // after the image is saved: the next one aborts, or the page is written and the run ends
 			}

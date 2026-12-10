@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -200,12 +201,18 @@ func (s *Service) setWorkspaceDispatching(todoID string, active bool) {
 	s.tasks.mu.Unlock()
 }
 
-// preclaimWorkspaceLocked reserves (machine, cwd) in workspaceClaims for todoID if no other task occupies it.
+// preclaimWorkspace reserves (machine, cwd) in workspaceClaims for todoID if no other task occupies it.
 func (s *Service) preclaimWorkspace(ctx context.Context, machine, cwd, todoID string) bool {
+	owner, _ := s.preclaimWorkspaceWithOwner(ctx, machine, cwd, todoID, false)
+	return owner == nil
+}
+
+// preclaimWorkspaceWithOwner reserves (machine, cwd) for todoID or returns the occupying to-do and path.
+func (s *Service) preclaimWorkspaceWithOwner(ctx context.Context, machine, cwd, todoID string, isolated bool) (*Todo, string) {
 	s.tasks.workspaceMu.Lock()
 	defer s.tasks.workspaceMu.Unlock()
-	if owner := s.taskWorkspaceOwner(ctx, machine, cwd, todoID); owner != nil {
-		return false
+	if owner, ownerPath := s.taskWorkspaceOccupant(ctx, machine, cwd, todoID, isolated); owner != nil {
+		return owner, ownerPath
 	}
 	claim := s.effectiveBoardMachine(machine) + "\x00" + s.taskDirKey(ctx, machine)(cwd)
 	s.tasks.mu.Lock()
@@ -214,7 +221,7 @@ func (s *Service) preclaimWorkspace(ctx context.Context, machine, cwd, todoID st
 	}
 	s.tasks.workspaceClaims[claim] = todoID
 	s.tasks.mu.Unlock()
-	return true
+	return nil, ""
 }
 
 // queueWorkspaceBusy parks task (planID, i) in the durable workspace queue when admission observes occupancy.
@@ -289,7 +296,7 @@ func (s *Service) drainWorkspaceQueue(ctx context.Context, machine, cwd string) 
 				continue
 			}
 			dir := key(q.Workspace.Path)
-			if seen[dir] || !taskDirsOverlap(dir, released, container) {
+			if seen[dir] || !managedworkspace.DirsOverlap(dir, released, container) {
 				continue
 			}
 			seen[dir] = true
@@ -368,21 +375,11 @@ func (s *Service) drainWorkspaceQueueKey(ctx context.Context, machine, cwd strin
 		return
 	}
 
-	sort.Slice(waiters, func(i, j int) bool {
-		a, b := waiters[i], waiters[j]
-		if !a.task.Queue.QueuedAt.Equal(b.task.Queue.QueuedAt) {
-			return a.task.Queue.QueuedAt.Before(b.task.Queue.QueuedAt)
-		}
-		if !a.plan.CreatedAt.Equal(b.plan.CreatedAt) {
-			return a.plan.CreatedAt.Before(b.plan.CreatedAt)
-		}
-		if a.plan.ID != b.plan.ID {
-			return a.plan.ID < b.plan.ID
-		}
-		if a.index != b.index {
-			return a.index < b.index
-		}
-		return a.task.TodoID < b.task.TodoID
+	boostOn := prioritizeOwnerRequestsOf(s.settings(dctx))
+	slices.SortFunc(waiters, func(a, b workspaceQueueCandidate) int {
+		return autonomy.CompareAdmissionQueueEntry(boostOn,
+			a.todo.OwnerRequested, a.todo.OwnerPriorityOverride, a.todo.Priority, a.task.Queue.QueuedAt, a.plan.CreatedAt, a.plan.ID, a.index, a.task.TodoID,
+			b.todo.OwnerRequested, b.todo.OwnerPriorityOverride, b.todo.Priority, b.task.Queue.QueuedAt, b.plan.CreatedAt, b.plan.ID, b.index, b.task.TodoID)
 	})
 
 	for idx, w := range waiters {
@@ -438,6 +435,9 @@ func (s *Service) drainWorkspaceQueueKey(ctx context.Context, machine, cwd strin
 //   - drains the FIFO workspace queue for every workspace it occupied, and
 //   - wakes any workspace-queued task waiting on it as an after prerequisite when maySatisfyAfter is true.
 func (s *Service) onTodoWorkspaceReleased(ctx context.Context, before Todo, maySatisfyAfter bool) {
+	if current, ok := s.todoNow(before.ID); ok && current.DoneAt != nil {
+		s.todos.reclaimWake.Notify()
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 

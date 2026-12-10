@@ -586,6 +586,9 @@ func verifiedSessionRequiredMsg(name string) string {
 	if assistantwire.IsA2ATool(name) {
 		return "A2A requires a verified local session"
 	}
+	if name == assistantwire.ArtifactToolName {
+		return webPublishVerifiedSessionRequiredMsg()
+	}
 	return name + " requires a verified local Persona session"
 }
 
@@ -605,6 +608,36 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if !isAsstCaller && n.guestCaller(c) {
 		return toolVisibilityDenied()
 	}
+	if !isAsstCaller && c != nil {
+		if pid, err := peerPID(c); err == nil {
+			if auth := n.authorizeDesktopCaller(ctx, lineage(pid, parentPID), req, req.SessionID, "cli"); auth.isDesktop {
+				if auth.sessionID == "" {
+					return proto.ErrorResult(proto.ToolErrorUnavailable, auth.refusalMsg, 0)
+				}
+				if n.peer == nil {
+					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
+				}
+				var res proto.ToolResult
+				isGuest, _, _, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
+				if isGuest && (checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+					return toolVisibilityDenied()
+				}
+				mcpSID := auth.sessionID
+				if isGuest {
+					mcpSID = n.guestMCPSessionID(auth.sessionID)
+				}
+				params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
+					"assistant": false, "guest": isGuest}
+				n.putMCPCallerCwd(c, params, auth.sessionID)
+				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
+				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
+					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
+				}
+				n.toolViews.stripResult(auth.sessionID, req.Name, &res)
+				return res
+			}
+		}
+	}
 	if slices.Contains(callerTools, req.Name) {
 		session, assistant := "", false
 		if isAsstCaller {
@@ -612,7 +645,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
 			// callerTools (task_plan, todo_decisions, …) stay unrouted here so they hit the assistant
 			// refusal below (#12096) instead of borrowing a forged pane.
-			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
 				session, assistant = n.a2aCaller(ctx, c, req, "")
 				if session == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, verifiedSessionRequiredMsg(req.Name), 0)
@@ -623,7 +656,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		} else {
 			session = n.cliAgentCaller(req)
-			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
 				claimed := req.SessionID
 				if claimed == "" && req.CodexThreadID != "" {
 					claimed = session
@@ -1078,7 +1111,15 @@ func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (
 			return "", true
 		}
 	}
-	if id == "" || !n.runtimes.owns(h, id) {
+	owned := false
+	if id != "" {
+		if h.isAgyDesktopRuntime() {
+			owned = n.runtimes.ownsLive(h, id)
+		} else {
+			owned = n.runtimes.owns(h, id)
+		}
+	}
+	if !owned {
 		return "", true
 	}
 	if n.isAssistantSession(id) || n.runtimeAssistant(id) {
@@ -1103,6 +1144,13 @@ func (h *runtimeConn) isAgyRuntime() bool {
 func (n *Node) runtimeAgySession(h *runtimeConn, raw string) string {
 	if !uuidRe.MatchString(raw) {
 		return ""
+	}
+	if h.isAgyDesktopRuntime() {
+		desktopID := agyDesktopPrefix + strings.ToLower(raw)
+		if n.runtimes.ownsLive(h, desktopID) {
+			return desktopID
+		}
+		return n.runtimes.uniqueLiveSessionWithSuffix(h, "-"+strings.ToLower(raw))
 	}
 	standard := agyAgent + "-" + raw
 	if n.runtimes.owns(h, standard) {

@@ -55,9 +55,11 @@ var (
 
 // orcaBridgeState is the bridge the runtime host runs (setOrcaBridge).
 type orcaBridgeState struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	// lifecycleMu serializes start/stop transitions across unlocked waits (<-done); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
 	// instance is the runtime.hello instance of the bridge's current connection ("" between connections): the update
 	// inventory tells the built-in bridge from any other runtime by it (orcaBridgeInstance).
 	instance string
@@ -76,20 +78,16 @@ func (rh *RuntimeHost) orcaBridgeInstance() string {
 // setOrcaBridge runs the bridge (on) or stops it (off). Called whenever a hub connection says which engine the
 // machine uses.
 func (rh *RuntimeHost) setOrcaBridge(on bool) {
-	b := &rh.orca
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
+	if !on {
+		rh.stopOrcaBridge("the engine is not Orca any more")
 		return
 	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("orca bridge: stopped (the engine is not Orca any more)")
+	b := &rh.orca
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -97,8 +95,29 @@ func (rh *RuntimeHost) setOrcaBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done = cancel, make(chan struct{})
-	go rh.orcaBridgeLoop(ctx, b.done)
+	done := make(chan struct{})
+	b.cancel, b.done = cancel, done
+	go rh.orcaBridgeLoop(ctx, done)
+}
+
+func (rh *RuntimeHost) stopOrcaBridge(reason string) {
+	b := &rh.orca
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("orca bridge: stopped (%s)", reason)
+	}
 }
 
 // orcaBridgeLoop runs the bridge until ctx ends, again after its connection ends.

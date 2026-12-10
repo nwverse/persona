@@ -23,11 +23,13 @@ import (
 )
 
 func (d ExecDecl) launchFacts() (launch.LaunchFacts, bool) {
-	built, fail := kitoutcome.Unpack(launchadapt.BuildLaunchFacts(d.factsSnapshot()))
+	built, fail := kitoutcome.Unpack(launchadapt.BuildLaunchFacts(d.factsSnapshot("")))
 	return built, fail == nil
 }
 
-func (d ExecDecl) factsSnapshot() assistantwire.LaunchFactsSnapshot {
+// factsSnapshot is the declarations as the launch resolver takes them. asked is the launcher the start names ("" for
+// none, and for a catalog view): on the pair it runs, Claude Code's tier aliases mean what that launcher says.
+func (d ExecDecl) factsSnapshot(asked string) assistantwire.LaunchFactsSnapshot {
 	snap := assistantwire.LaunchFactsSnapshot{ReadonlyUnsupported: d.readonlyUnsupported}
 	for _, name := range slices.Sorted(maps.Keys(d.Runtimes)) {
 		snap.Runtimes = append(snap.Runtimes, d.Runtimes[name])
@@ -81,9 +83,11 @@ func (d ExecDecl) factsSnapshot() assistantwire.LaunchFactsSnapshot {
 				cm.Edges = []proto.ChannelEdge{edge}
 				sup.Models = append(sup.Models, cm)
 			}
+			pinned, own := d.tierAliasesOn(id, p, asked, sup.Models)
 			snap.PairCatalogs = append(snap.PairCatalogs, assistantwire.LaunchPairCatalogInput{
 				Machine: id, Runtime: p.runtime, Channel: p.channel, Supply: sup,
-				Known: len(sup.Models) > 0 || proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed,
+				Known:        len(sup.Models) > 0 || proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed,
+				ModelAliases: pinned, RuntimeAliases: own,
 			})
 		}
 	}
@@ -172,18 +176,27 @@ func (c *Component) PreflightUnplacedTask(ctx context.Context, in assistantwire.
 }
 
 type LaunchResolveReq struct {
-	Draft         assistantwire.LaunchDraftInput
-	DraftFn       func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
-	Space         string
-	SpaceDefaults *assistantwire.LaunchDefaultsInput
-	Caller        assistantwire.LaunchCallerInput
-	Keep          *TierKeep
-	TaskDispatch  bool `json:"-"`
-	Lang          i18n.Lang
-	Target        *assistantwire.Device
-	OutAgent      *StartAgent
+	Draft          assistantwire.LaunchDraftInput
+	DraftFn        func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
+	Space          string
+	SpaceDefaults  *assistantwire.LaunchDefaultsInput
+	Caller         assistantwire.LaunchCallerInput
+	Keep           *TierKeep
+	TaskDispatch   bool `json:"-"`
+	DescribePreset bool
+	Lang           i18n.Lang
+	Target         *assistantwire.Device
+	OutAgent       *StartAgent
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
+	// KeepLegacyDefaults preserves launch defaults for dedicated review, repair, and recovery starts.
+	KeepLegacyDefaults bool
+	// FailClosedReadonly is the unified capability-closure gate for dispatch entries: a readonly intent on a
+	// runtime that cannot enforce it strongly (the prompt-only class, e.g. native/managed Antigravity) is refused
+	// with readonly_unsupported and the machine's enforceable alternatives, instead of being allowed through the
+	// soft prompt-only escape and silently started writable. Strong-enforcing runtimes (Claude plan/sandbox,
+	// Codex sandbox) are unaffected.
+	FailClosedReadonly bool
 }
 
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -468,21 +481,37 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	} else if req.Space != "" {
 		spaceDefs = c.host.SpaceDispatchDefaults(ctx, req.Space)
 	}
-	modelDefs := c.modelStartDefaults(ctx, req.SkipModelDefaults)
+	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
+	var modelDefs assistantwire.LaunchDefaultsInput
+	if !rolesEnabled {
+		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
+	}
 
 	var pick *TierPick
 	var presetInput *assistantwire.LaunchPresetInput
-	if draftIn.Preset != "" {
-		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, TierFacts{
+	requestedPreset := draftIn.Preset
+	useDefaultRole := rolesEnabled && strings.TrimSpace(requestedPreset) == "" &&
+		!hasLaunchSelection(draftIn.Launcher, draftIn.Runtime, draftIn.Channel) &&
+		!hasLaunchSelection(spaceDefs.Launcher, spaceDefs.Runtime, spaceDefs.Channel)
+	if requestedPreset != "" || useDefaultRole {
+		facts := TierFacts{
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
-		})
+			effectiveDefault: useDefaultRole,
+		}
+		if rolesEnabled {
+			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(draftIn.Runtime), strings.TrimSpace(draftIn.Channel)
+		}
+		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
 		if err != nil {
 			return assistantwire.ResolvedLaunchWire{}, nil, err
 		}
-		if picked.Bypass {
+		if picked.Bypass || picked.Name == "" {
 			draftIn.Preset = ""
 		} else {
 			pick, draftIn.Preset = &picked, picked.Name
+			if useDefaultRole {
+				requestedPreset = picked.Name
+			}
 			if draftIn.Model != "" && picked.ResolvedModel != "" {
 				draftIn.Model = picked.ResolvedModel
 			}
@@ -522,6 +551,17 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	aliases := []string{draftIn.Launcher, presetLauncher, spaceDefs.Launcher, modelDefs.Launcher}
 	if strings.TrimSpace(draftIn.Runtime) != "" && selLauncher == "" {
 		aliases = append(aliases, draftIn.Runtime)
+	}
+	if rolesEnabled && selLauncher == "" {
+		aliases = append(aliases, strings.TrimSpace(spaceDefs.Runtime))
+		for _, channel := range []string{draftIn.Channel, spaceDefs.Channel} {
+			channel = strings.TrimSpace(channel)
+			if runtime, ok := proto.NativeChannelRuntime(channel); ok {
+				aliases = append(aliases, runtime)
+			} else if launcher, ok := proto.ShellChannelLauncher(channel); ok {
+				aliases = append(aliases, launcher)
+			}
+		}
 	}
 	list, nodeLaunchers, effHost, hostRuntime, liveKnown := c.hydrateExecDeclTarget(
 		ctx, &d, targetDev, hasTargetDev, targetMachine, strings.TrimSpace(draftIn.Host), wantModel,
@@ -654,14 +694,17 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	caller.Ceiling = cmp.Or(strings.TrimSpace(caller.Ceiling), "full")
 	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
-	if !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
+	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
+	// entries; the resolver then refuses a prompt-only readonly pair with readonly_unsupported and the machine's
+	// alternatives. The hostRuntime engine-bridge allowance above is kept because that bridge enforces readonly.
+	if !req.FailClosedReadonly && !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)
 		caller.PromptReadonly = companionRuns(nodeLaunchers, exp, managed) ||
 			(req.AllowManagedAgyReadonly && (managed || runtimeRuns(nodeLaunchers, exp)) && !shellLauncherShadows(nodeLaunchers, exp))
 	}
 
-	snap := d.factsSnapshot()
+	snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher))
 	snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 	snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
 	wire, rf := kitoutcome.Unpack(launchadapt.ResolveDraft(req.DraftFn, assistantwire.LaunchResolveInput{
@@ -677,9 +720,50 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		}
 	}
 	if req.OutAgent != nil {
-		*req.OutAgent = c.resolvedStartAgent(ctx, targetMachine, list, liveKnown, wire)
+		fit := c.resolvedStartAgent(ctx, targetMachine, list, liveKnown, wire)
+		*req.OutAgent = fit
+		wire.Agent = cmp.Or(fit.Snapshot, fit.Agent)
+	}
+	if rolesEnabled || req.DescribePreset {
+		wire.RequestedPreset = requestedPreset
+		if pick != nil {
+			wire.PresetDisplayName = pick.Tier.DisplayName
+		}
 	}
 	return wire, pick, nil
+}
+
+// FitTaskLaunch rechecks launch compatibility on the destination after placement reroutes a task.
+func (c *Component) FitTaskLaunch(ctx context.Context, req LaunchResolveReq, priorDefault string, explicitLauncher bool, params map[string]any) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
+	req.Draft.Workdir = cmp.Or(req.Draft.Workdir, str("cwd"))
+	req.Draft.Host = cmp.Or(req.Draft.Host, str("host"))
+	req.DraftFn, req.TaskDispatch, req.FailClosedReadonly = launchadapt.DraftFromTaskPlan, true, true
+	req.Caller = assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"}
+	req.RequireLauncher = req.Draft.Pool != "" || params["require_launcher"] == true
+	repick := priorDefault != "" && c.collaborationRolesEnabled(ctx)
+	if repick {
+		// Recheck the role on this computer. Its previous candidate was a resolved choice, so it is
+		// deliberately absent from the per-space defaults passed into the resolver.
+		req.Draft.Preset = priorDefault
+	} else {
+		req.Space = ""
+		if !explicitLauncher && str("launcher") != "" {
+			req.SpaceDefaults = &assistantwire.LaunchDefaultsInput{
+				Launcher: str("launcher"), Model: str("model"), Effort: str("effort"), Speed: str("speed"), Capability: str("permission_mode"),
+			}
+			req.SkipModelDefaults = true
+		}
+	}
+	resolved, pick, err := c.ResolveLaunch(ctx, req)
+	if !repick {
+		pick = nil // existing placement contracts record picks only from the original resolution
+	}
+	return resolved, pick, err
+}
+
+func hasLaunchSelection(launcher, runtime, channel string) bool {
+	return strings.TrimSpace(launcher) != "" || strings.TrimSpace(runtime) != "" || strings.TrimSpace(channel) != ""
 }
 
 func (c *Component) ApplyResolvedToParams(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any) {

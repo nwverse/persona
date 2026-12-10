@@ -35,6 +35,9 @@ struct AssistantView: View {
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
     #if os(iOS)
+    @State private var drawerDirectionChat: SessionKey?
+    #endif
+    #if os(iOS)
     /// The Sidebar layout (#6332): this page is the root of the page beside the sidebar, without a stack of its own; its
     /// pages go on that page's one path (`unifiedPath`), every place a value there, so a pick in the sidebar replaces
     /// what was over the conversation (an Agent, a page) instead of landing under it.
@@ -147,6 +150,23 @@ struct AssistantView: View {
         return shell?.request
     }
 
+    private var sidebarDirectionAgent: SessionKey? {
+        if let shell { return shell.sidebarDirectionAgent }
+        #if os(iOS)
+        return padRouter?.sidebarDirectionAgent
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    private var directionChat: Binding<SessionKey?> {
+        guard let unified else { return $drawerDirectionChat }
+        @Bindable var sidebar = unified
+        return $sidebar.directionAgent
+    }
+    #endif
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantView")
@@ -203,6 +223,7 @@ struct AssistantView: View {
                                     // The conversation, not the page pushed over it (the same one open: no change to see).
                                     if places { leavePlace() }
                                 },
+                                openDirectionAgent: { openSidebarDirectionAgent($0) },
                                 newConversation: { newConversation(); drawer.close(); if places { leavePlace() } },
                                 // The iPad's column: places, each keeping its stack (`show`, docs/design/sidebar-navigation.md).
                                 openProfile: places ? { show(.profile) } : { drawer.close(); navPath.wrappedValue.append(AssistantProfileRootRoute()) },
@@ -283,11 +304,21 @@ struct AssistantView: View {
         #endif
     }
 
+    /// A direction chat is pushed by view, outside the value path.
+    private var agentNavigationDepth: Int {
+        let depth = navPath.wrappedValue.count
+        #if os(iOS)
+        return directionChat.wrappedValue == nil ? depth : depth + 1
+        #else
+        return depth
+        #endif
+    }
+
     /// Nothing pushed on the page: the sidebar's drag only works here (pushed pages have their own back swipe).
     private var atRoot: Bool {
         var pushed = showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
             || openedSpace != nil
-            || !navPath.wrappedValue.isEmpty
+            || agentNavigationDepth != 0
         #if DEBUG
         pushed = pushed || showAvatars
         #endif
@@ -358,6 +389,9 @@ struct AssistantView: View {
     /// The root with its top bar, the lift layer and the pages it pushes: split from `stack` for Xcode 26.0 (#5333).
     private var dressedRoot: some View {
         AnyView(rootPage)
+        #if os(iOS)
+        .pushedAgentChat(directionChat)
+        #endif
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
             RecordingsPage()
@@ -377,6 +411,7 @@ struct AssistantView: View {
             DirectionPage(id: $0.id)
                 .modifier(InboxDestinationEnvironment(chat: inboxChatPush, openFeishu: { navPath.wrappedValue.append($0) }))
         }
+        .navigationDestination(for: HubLinkSheet.self) { $0.destination.environment(\.detailPushed, true) }
         .navigationDestination(isPresented: $showHealth) { healthPage }
         .navigationDestination(item: $openedSpace) { spacePage($0) }
         .modifier(ShellDestinations(path: $path, enabled: placesByValue && !embedded, inboxChat: inboxChatPush))
@@ -482,6 +517,14 @@ struct AssistantView: View {
                 handledRequest = serial
                 show(request?.page)
             }
+            .onChange(of: sidebarDirectionAgent, initial: true) { _, key in
+                guard let key else { return }
+                shell?.sidebarDirectionAgent = nil
+                #if os(iOS)
+                padRouter?.sidebarDirectionAgent = nil
+                #endif
+                openSidebarDirectionAgent(key)
+            }
             // A space's own place (Health's, #24916) handed its first message over: the start, the message coming and
             // a failure all belong here. Each ask once, as the requests above.
             .onChange(of: shell?.spaceStart?.serial) { _, serial in
@@ -553,9 +596,16 @@ struct AssistantView: View {
             .onChange(of: activeFoldPlace) { _, page in
                 if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
             }
-            .onChange(of: navPath.wrappedValue.count) { _, depth in
+            .onChange(of: agentNavigationDepth) { _, depth in
                 if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
             }
+            #if os(iOS)
+            .onChange(of: directionChat.wrappedValue) { old, key in
+                if let old, key == nil, !leaving {
+                    foldNav?.dismissDirectionAgent(old, tree: builtTree, shown: shownTree)
+                }
+            }
+            #endif
             .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
@@ -698,15 +748,25 @@ struct AssistantView: View {
     /// forwarding this environment value to its destination pages.
     private var inboxChatPush: ((InboxChatRoute) -> Void)? {
         guard placesByValue else { return nil }
-        return { route in
-            #if DEBUG
-            ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
-            #endif
+        return { pushAgent($0) }
+    }
+
+    private func pushAgent(_ route: InboxChatRoute, fromDirection: Bool = false) {
+        #if DEBUG
+        ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
+        #endif
+        #if os(iOS)
+        if fromDirection {
+            directionChat.wrappedValue = route.key
+        } else {
             navPath.wrappedValue.append(route)
-            if !leaving {
-                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
-                                              tree: builtTree, shown: shownTree)
-            }
+        }
+        #else
+        navPath.wrappedValue.append(route)
+        #endif
+        if !leaving {
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: agentNavigationDepth,
+                                          fromDirection: fromDirection, tree: builtTree, shown: shownTree)
         }
     }
 
@@ -768,13 +828,36 @@ struct AssistantView: View {
                     show(place)
                 }
                 if let agent = restore.agent {
-                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
-                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
-                                                 depth: navPath.wrappedValue.count,
-                                                 tree: builtTree, shown: shownTree)
+                    pushAgent(InboxChatRoute(key: agent.key, manager: agent.manager), fromDirection: agent.fromDirection)
                 }
             }
         }
+    }
+
+    /// A worker or filed Agent is a drill-down over the selected Assistant conversation.
+    private func openSidebarDirectionAgent(_ key: SessionKey) {
+        // A wide column can be beside another page. Keep its sidebar picks on their existing route.
+        if taskDetailByValue && (!atRoot || unified?.atRoot != true) {
+            openTodoAgentChat(key, in: model)
+            return
+        }
+        let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
+            if atRoot && unified?.atRoot != false {
+                pushAgent(route, fromDirection: true)
+                return
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                leavePlace()
+                backToRoot()
+                pushAgent(route, fromDirection: true)
+            }
+        } : nil
+        underDrawer {
+            openTodoAgentChat(key, in: model, push: conversationAgentPush(chat))
+        }
+        if activeDrawer.isOut { activeDrawer.close() }
     }
 
     /// A page the shell asked for (the drawer, the home page): from the conversation's root, so back comes to it. A place
@@ -1118,6 +1201,7 @@ struct AssistantView: View {
         openedSpace = nil
         showRecordings = false
         #if os(iOS)
+        directionChat.wrappedValue = nil
         // A task pushed beside the sidebar (regular width, `detailPresentation`) is a page of this stack too: going
         // back to the root, or to another conversation, takes it away (else the next chat would push it again). A
         // phone's task sheet stays as it was.
@@ -1697,11 +1781,12 @@ struct WelcomeFold: PreferenceKey {
 
 struct TypingIndicator: View {
     var text: String
+    var compact = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase = 0.0
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
+        if compact { pill } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
     }
 
     /// The BeautifulUI style: its thinking header while it works, the sparkle and the words with the shimmer across them.
@@ -1718,14 +1803,7 @@ struct TypingIndicator: View {
 
     private var dots: some View {
         HStack(spacing: Theme.Space.m) {
-            HStack(spacing: Theme.Space.xs) {
-                ForEach(0..<3) { i in
-                    Circle()
-                        .fill(Theme.accent)
-                        .scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
-                        .opacity(0.35 + 0.65 * max(0, sin(phase + Double(i) * 0.9)))
-                }
-            }
+            dotRow(phase: phase, ink: Theme.accent)
             Text(text).font(Theme.Font.secondary).foregroundStyle(.secondary).contentTransition(.opacity)
         }
         .onAppear {
@@ -1733,11 +1811,39 @@ struct TypingIndicator: View {
             withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) { phase = .pi * 2 }
         }
     }
+
+    private var pill: some View {
+        Group {
+            if reduceMotion {
+                dotRow(phase: nil, ink: .secondary)
+            } else {
+                VisibleTimelineView(interval: Theme.Motion.personaFrameInterval) { now in
+                    dotRow(phase: now.timeIntervalSinceReferenceDate * .pi, ink: .secondary)
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.s)
+        .background(Theme.Fill.well, in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private func dotRow(phase: Double?, ink: Color) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            ForEach(0..<3) { i in
+                Circle()
+                    .fill(ink)
+                    .scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
+                    .opacity(phase.map { 0.35 + 0.65 * max(0, sin($0 + Double(i) * 0.9)) } ?? 1)
+            }
+        }
+    }
 }
 
 /// Composer for a conversation that does not exist yet, sent through `send` (it starts the conversation). In the shell
 /// it is a conversation's composer (#3805): `ShellComposerBar`, the iPhone's attach panel on a tap of + and its menu on
-/// touch and hold (#3225), the iPad's + menu, and the same rows (`AttachMoreSection.common`). What differs is what a
+/// touch and hold (#3225), the iPad's + menu, and the same attachment rows (`AttachMenuSection.common`). What differs is what a
 /// conversation that is not there yet cannot have: it keeps its text, quotes and attachments in `StarterDraft`, picks the
 /// launcher, mode and effort to start with (`StarterModesMenu`), and offers no voice call. Elsewhere (Health, the Mac,
 /// visionOS) the chat's input line (`ComposerRow`).
@@ -1831,6 +1937,7 @@ struct StarterComposer: View {
     private func submit() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if offersClear, MainClearCommand.isCommand(t, attachments: attachedCount) {
+            selection = nil
             text = ""
             return
         }
@@ -1843,6 +1950,7 @@ struct StarterComposer: View {
         focused = false
         if let shell { shell.effort = starterModels.retained(shell.effort, source: effortSource) }
         send(draft.message(t, files: ready), images.map(\.1))
+        selection = nil
         draft.sent()
     }
 
@@ -1862,14 +1970,13 @@ struct StarterComposer: View {
     }
 
     #if os(iOS)
-    /// What + offers besides photos and files, as in a conversation (`AttachMoreSection.common`): an agent's quick
-    /// commands are not Persona's.
-    private var moreSections: [AttachMoreSection] {
-        var sections = AttachMoreSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
+    /// The attachment menu on iPhone (touch and hold) and on iPad (tap).
+    private var attachMenuSections: [AttachMenuSection] {
+        var sections = AttachMenuSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
                                                 modules: Modules.registry.composerActions, open: { moduleSheet = $0 }, mention: { typeMention() },
                                                 context: { contextPick = $0 })
-        if let prompts = AttachMoreSection.prompts(declarations.prompts, fill: { prompt in
+        if let prompts = AttachMenuSection.prompts(declarations.prompts, fill: { prompt in
             text = ExtensionTextContributions.filling(prompt)
             selection = TextSelection(insertionPoint: text.endIndex)
             focused = true
@@ -1890,14 +1997,20 @@ struct StarterComposer: View {
     }
 
     #if os(iOS)
-    private var attachHost: AttachSheetHost<AttachMoreRows> {
+    private var attachHost: AttachSheetHost {
         // past the hub's pictures a pick goes as a file (`add`), so the panel takes as many as the files have room for too
         AttachSheetHost(panel: attachPanel, caption: textBinding,
                         photoRoom: limits.roomLeft(holding: images.count) + max(0, FileAttachments.most - files.items.count),
                         videoRoom: max(0, VideoAttachments.most - videos.items.count),
                         camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
-                        files: { showFiles = true }, allPhotos: { showPhotos = true }, showsMore: true,
-                        more: { AttachMoreRows(panel: attachPanel, sections: moreSections) }) { outcome in
+                        scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
+                        files: { showFiles = true }, allPhotos: { showPhotos = true },
+                        reference: { action in
+                            switch action {
+                            case .mention: typeMention()
+                            case .pick(let kind): contextPick = kind
+                            }
+                        }) { outcome in
             switch outcome {
             case .then(let picks, let action):
                 Task { await draft.held.addPicked(picks, machine: machine, model: model, limits: limits, dest: uploadDest) }
@@ -1914,16 +2027,22 @@ struct StarterComposer: View {
     }
     #endif
 
-    /// The `@word` before the caret, for the @ list (#2319): the shell's composer only, while it has the keyboard.
+    /// The `@word` before the caret, for the @ list (#2319), while the composer has the keyboard.
     private var mentionToken: MentionToken? {
-        guard shell != nil, focused, !disabled else { return nil }
+        guard focused, !disabled, shell != nil || offersRoleMentions else { return nil }
         if TypedText.composingFocused { return nil } // Pinyin still marked: the list waits for the confirmed words
         return MentionToken.at(text, selection: selection)
     }
 
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
     /// absolute or ~ path lists on the assistant's machine. Health and the frozen Mac/visionOS starters keep theirs.
-    private var mentionSource: MentionSource { MentionSource(machine: machine, workspaces: offersWorkspaceMentions) }
+    private var mentionSource: MentionSource {
+        MentionSource(machine: machine, workspaces: offersWorkspaceMentions, roles: offersRoleMentions, rolesOnly: shell == nil)
+    }
+
+    private var offersRoleMentions: Bool {
+        model.collaborationRolesEnabled(in: machine.group, manager: starterManager)
+    }
 
     private var offersWorkspaceMentions: Bool {
         #if os(iOS)
@@ -1937,7 +2056,7 @@ struct StarterComposer: View {
         let caret = focused ? PathInsert.range(selection, in: text)?.lowerBound : nil // an unfocused field's is stale
         let r = MentionToken.typing(in: text, caret: caret ?? text.utf16.count)
         text = r.text
-        selection = .cursor(utf16: r.caret)
+        selection = .cursor(utf16: r.caret, in: text)
         focused = true
     }
 
@@ -1999,7 +2118,7 @@ struct StarterComposer: View {
                             Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
                         }
                     }
-                    AttachMenuItems(sections: moreSections)
+                    AttachMenuItems(sections: attachMenuSections)
                     #else
                     attachments
                     #endif
@@ -2062,7 +2181,7 @@ struct StarterComposer: View {
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }
             try? await Task.sleep(for: .seconds(4))
             text = draft.hasPrefix("@") ? draft : "@"
-            selection = .cursor(utf16: text.utf16.count)
+            selection = .cursor(utf16: text.utf16.count, in: text)
             focused = true
         }
         #endif
@@ -2154,6 +2273,8 @@ struct BeautifulStarterComposer: View {
             PromptComposer(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused,
                            hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty, disabled: disabled,
                            attach: PromptItems.attachments(camera: false),
+                           offersRoles: model.collaborationRolesEnabled(in: machine.group,
+                                manager: defaultManager ? nil : model.api(machine.group)?.currentAssistantSettings().managerID),
                            mentions: { PromptItems.sessions(model.sessionsNow, except: nil) },
                            commands: offersClear ? [PromptCommand("/clear", detail: String(localized: "Clear the chat and start over"))] : [],
                            models: models,
@@ -2187,6 +2308,7 @@ struct BeautifulStarterComposer: View {
                                let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                                let attached = images.count + draft.held.ready.count + videos.items.count + quotes.count
                                if offersClear, MainClearCommand.isCommand(t, attachments: attached) {
+                                   selection = nil
                                    text = ""
                                    return
                                }
@@ -2201,6 +2323,7 @@ struct BeautifulStarterComposer: View {
                                    return
                                }
                                send(draft.message(t, files: draft.held.ready), images.map(\.1))
+                               selection = nil
                                draft.sent()
                            })
         }
@@ -2298,7 +2421,7 @@ struct AssistantToolsRow: View {
                             Text(sources(calls)).foregroundStyle(.tertiary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).rotationEffect(.degrees(open ? 90 : 0))
+                        DisclosureChevron(open: open).font(Theme.Font.labelStrong)
                     }
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)

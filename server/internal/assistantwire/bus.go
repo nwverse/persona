@@ -102,6 +102,8 @@ const (
 	CapabilityAssistantPages = "assistant_pages"
 	// CapabilityTaskInput: the manager validates and saves structured scheduled prompts.
 	CapabilityTaskInput = "task_input"
+	// CapabilityModelRoles advertises the live collaboration roles catalog.
+	CapabilityModelRoles = "model_roles"
 	// CapabilityAssistantSegments promises persistent logical routing and explicit switches.
 	CapabilityAssistantSegments = "assistant_segments"
 	// CapabilityAssistantDirectionClear promises the direction clear action and history boundary.
@@ -114,6 +116,10 @@ const (
 	// which acknowledges it before the first turn (#6240). The hub lists the feature only for the default manager and
 	// refuses an explicit tier sent to a manager that does not name this capability.
 	CapabilityAssistantStartServiceTier = "assistant_start_service_tier"
+	// CapabilityAssistantStartOpID: the manager deduplicates POST /api/v1/assistant/conversations by X-Persona-Op-Id
+	// across the receipt lifetime, so the hub can release assistant_in_doubt for assistant_start and let retries
+	// reconcile to the original started conversation without starting a second one (#23538).
+	CapabilityAssistantStartOpID = "assistant_start_op_id"
 	// CapabilityHTTPBodyStream: the manager takes MethodHTTPStreamed, a forwarded request whose body comes on a relay
 	// stream of its own instead of inside the bus message (#6574). The hub sends a large body that way only to a
 	// manager that names it; any other gets MethodHTTP as before.
@@ -137,6 +143,10 @@ const (
 	CapabilityTodoRevision = "todo_revision"
 	// CapabilityTodoListNotes names support for the full-notes projection of GET /api/v1/todos.
 	CapabilityTodoListNotes = "todo_list_notes"
+	// CapabilityTodoRelatedConversation names support for filtering GET /api/v1/todos by ?related_conversation_id=.
+	CapabilityTodoRelatedConversation = "todo_related_conversation"
+	// CapabilityTodoDecisionLater names durable deferral of a to-do's current owner request.
+	CapabilityTodoDecisionLater = "todo_decision_later"
 	// TodoRevisionHeader carries the manager's or merged hub's lightweight to-do validator on GET /api/v1/todos and
 	// GET /api/v1/todos/revision. It is separate from the full body's ETag.
 	TodoRevisionHeader = "X-Persona-Todos-Revision"
@@ -590,7 +600,7 @@ var Routes = []string{
 	"GET /api/v1/kb/projects/{id}/lessons",
 	"PUT /api/v1/kb/projects/{id}/lessons/{lesson}",
 	"DELETE /api/v1/kb/projects/{id}/lessons/{lesson}",
-	// The assistant's chat search (search_routes.go there, docs/protocol/protocol.md "Assistant chat search", #6282).
+	// The assistant's chat search (searchindex there, docs/protocol/protocol.md "Assistant chat search", #6282).
 	"GET /api/v1/assistant/search",
 	"GET /api/v1/assistant/history",
 	"PUT /api/v1/assistant/history",
@@ -599,7 +609,7 @@ var Routes = []string{
 	"GET /api/v1/assistant/conversations/{id}/segments",
 	"POST /api/v1/assistant/conversations/{id}/switch",
 	"GET /api/v1/assistant/conversations/{id}/switch/{operation}",
-	// A batch of those switches (conversations_switch.go there, docs/assistant/assistant.md, #14222).
+	// A batch of those switches (internal/assistant/convswitch, docs/assistant/assistant.md, #14222).
 	"POST /api/v1/assistant/conversation-switches",
 	"GET /api/v1/assistant/conversation-switches/{batch}",
 	// The selection: what the knowledge base brings in and keeps (kb_selection.go there).

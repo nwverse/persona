@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/voicelint"
 )
 
 // The assistant's skills call HTTP APIs as the user through commands (`<command> METHOD PATH [BODY]`, the
@@ -26,9 +27,9 @@ import (
 //
 //   - only gated calls (and a few output filters): each call goes by its gate's rules (the first match: allow, confirm
 //     on the phone first with method, path and body on the card, or deny; none matching is confirmed); lark-cli's
-//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads, ordinary
-//     writes, and calls allowed by configured or per-chat rules; explicit extension write confirmations,
-//     unconfigured Lark sends as the user, deletion and calls it cannot classify still ask. Non-Lark commands such as
+//     by its own risk level (larkcligate.go). An owner's local, non-Inbox Full access (bypass)
+//     conversation gets no cards at all (#25228): what would ask is let through, while deny rules, secret denials,
+//     Inbox limits and requests the gate cannot bind still refuse. Non-Lark commands such as
 //     rm, git and tee remain outside this gate. Local redirect targets do not change a call's classification.
 //     Opaque execution requires confirmation when the
 //     command text names the CLI (including paths or interpreter code), or an expansion supplies
@@ -150,11 +151,11 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	ownerLocalCustomRules := len(effectivePolicy.Rules) > 0 &&
 		!inSpace && !remote && !guest && origin != originInbox &&
 		!n.assistantLarkInvalid() && n.isAssistantSession(session)
-	// autoApprove: the opt-in full_access_auto_approve policy (#25228). In an owner's local, non-Inbox Full access
-	// Assistant conversation (bypass already excludes spaces, remote runtimes and guests) nothing asks: what would raise
-	// a card is let through, with bypass grants for parsed proxied calls. Refusals stay: deny rules, secret and
-	// credential denials, Inbox limits, and requests the gate cannot bind (proxied writes inside scripts, unknown queries).
-	autoApprove := bypass && origin != originInbox && effectivePolicy.FullAccessAutoApprove
+	// autoApprove (#25228): Full access means no approval cards. In an owner's local, non-Inbox Full access Assistant
+	// conversation (bypass already excludes spaces, remote runtimes and guests) what would raise a card is let through,
+	// with bypass grants for parsed proxied calls. Refusals stay: deny rules, secret and credential denials, Inbox
+	// limits, custom deny/confirm rules, and requests the gate cannot bind (proxied writes inside scripts, unknown queries).
+	autoApprove := bypass && origin != originInbox
 	downloadOpts := larkDownloadOpts{
 		remote:      remote,
 		relaxedPath: effectivePolicy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest,
@@ -172,9 +173,10 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	g, write, knownGateWrite := gateWriteDepth(cfg.Gates, analysisCommand, 0)
 	// Custom allow rules are strictly a static safe allowlist: any dynamic/unknown/unparsed/unsure command,
-	// plan mode, or command touching a gated connector is ineligible (skipped so later deny/confirm rules still run).
+	// untrusted executable-environment override (PATH/LD_*/DYLD_*), plan mode, or command touching a gated
+	// connector is ineligible (skipped so later deny/confirm rules still run).
 	allowEligible := mode != proto.ModePlan &&
-		!v.unknown && !v.dynamic && !v.unparsed && !v.unsure &&
+		!v.unknown && !v.dynamic && !v.unparsed && !v.unsure && !v.executableEnv &&
 		!commandTouchesGatedConnector(cfg, v, command, analysisCommand, write)
 	var (
 		customRuleChecked bool
@@ -351,7 +353,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		}
 	}
 	// Level 2: operator-defined assistant.command_gate.rules (first applicable match wins), evaluated after
-	// Level 0/1 hard security redlines and before full_access_auto_approve and canRelaxNonGatedBypassScript.
+	// Level 0/1 hard security redlines and before Full access auto-approve and canRelaxNonGatedBypassScript.
 	if verdict, ok := evalCustomRule(); ok {
 		lang := i18n.From(ctx)
 		switch verdict.action {
@@ -399,7 +401,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		}
 		if needsCard && autoApprove {
 			n.grantGateCalls(cfg, session, v.calls, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
-			return larkCheckOutcome{decision: "allow", reason: "Full access auto-approve policy allows this command."}, nil
+			return larkCheckOutcome{decision: "allow", reason: "Full access allows this command."}, nil
 		}
 		if needsCard && gatewayTier2 == nil && canRelaxNonGatedBypassScript(effectivePolicy, cfg, v, command, analysisCommand, bypass, origin, write, boundary) {
 			return larkCheckOutcome{}, nil
@@ -444,6 +446,11 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	var ask, covered, bypassed []larkCall
 	for _, c := range v.calls {
 		decision := larkDecision(cfg, c)
+		if c.CLI && classified && !confirmWrites && mode == proto.ModeBypass && origin != originInbox &&
+			decision == "confirm" && canBypass(c) {
+			bypassed = append(bypassed, c)
+			continue
+		}
 		if bypass && decision != "allow" {
 			if canBypass(c) || autoApprove {
 				bypassed = append(bypassed, c)
@@ -459,7 +466,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 			return larkCheckOutcome{decision: "deny", reason: "这个操作按配置不允许（" + c.Method + " " + c.Path + "）。"}, nil
 		case "allow":
 		default:
-			if confirmWrites || c.isCLIResourceDownload() || n.isAssistantSession(session) || !n.larkAlways(session, larkPattern(c)) {
+			if confirmWrites || c.isCLIResourceDownload() || n.isAssistantSession(session) || larkCallHasVoiceHardBlocks(cfg, c) || !n.larkAlways(session, larkPattern(c)) {
 				ask = append(ask, c)
 			} else {
 				covered = append(covered, c)
@@ -493,8 +500,9 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	ix.WriteOperation = slices.ContainsFunc(ask, larkKnownWrite)
 	remember := ask
-	if confirmWrites || bypass || slices.ContainsFunc(ask, larkCall.isCLIResourceDownload) {
-		// The download's destination is a flag, outside the route-based remembered scope.
+	if confirmWrites || bypass || slices.ContainsFunc(ask, larkCall.isCLIResourceDownload) ||
+		slices.ContainsFunc(ask, func(c larkCall) bool { return larkCallHasVoiceHardBlocks(cfg, c) }) {
+		// The download's destination is a flag, outside the route-based remembered scope; hard-blocked drafts never cache Always.
 		remember = nil
 	}
 	// The hub remembers these routes for assistant conversations and checks them again on every call.
@@ -811,8 +819,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 		}
 		return out, nil
 	}
-	// Assistant conversations consult the hub on every call, including after revocation; hard confirm-writes boundaries never remember.
-	if res.Always && !confirmWrites && !n.isAssistantSession(session) {
+	// Assistant conversations consult the hub on every call, including after revocation; hard confirm-writes and voice-lint hard-block boundaries never remember.
+	hasVoiceHardBlocks := ix.HasVoiceLintHardBlocks() || (ix.EditableText != "" && len(voicelint.LintMessage(ix.EditableText, voicelint.WithHardBlocksOnly()).HardBlocks) > 0)
+	if res.Always && !confirmWrites && !hasVoiceHardBlocks && !n.isAssistantSession(session) {
 		for _, c := range ask {
 			n.rememberLarkAlways(session, larkPattern(c))
 		}
@@ -833,6 +842,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 			editedFrom = res.EditedFrom
 			card.EditedFrom = editedFrom
 		}
+		if res.EditReason.Valid() {
+			card.EditReason = res.EditReason
+		}
 	}
 	return larkCheckOutcome{
 		decision:   "allow",
@@ -842,6 +854,20 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 		editedFrom: editedFrom,
 		approvalID: res.ApprovalID,
 	}, nil
+}
+
+func larkCallHasVoiceHardBlocks(cfg proto.AssistantLark, c larkCall) bool {
+	if c.CLI || c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil || c.relFile || c.fileBody || c.dataInQuery || c.queryUnknown {
+		return false
+	}
+	if kind, _, _ := larkMessageTarget(c); kind == "" {
+		return false
+	}
+	_, text, ok := editableTextFields(c.Body)
+	if !ok || strings.TrimSpace(text) == "" {
+		return false
+	}
+	return len(voicelint.LintMessage(text, voicelint.WithHardBlocksOnly()).HardBlocks) > 0
 }
 
 func preToolDecision(decision, reason string) any {

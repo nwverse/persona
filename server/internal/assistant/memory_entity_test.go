@@ -28,12 +28,12 @@ func TestMainEntityMemoryTriggersAndGuards(t *testing.T) {
 		{ID: "qa-gateway", Text: "qa: acme-gateway runs on port 8443", Subjects: []string{"acme-gateway", "org/acme-gateway"}, Rank: 800, Status: "active"},
 		{ID: "qa-short-ascii", Text: "qa: short ascii should not match substrings", Subjects: []string{"ST", "launch"}, Rank: 900, Status: "active"},
 		{ID: "qa-generic", Text: "qa: generic stopword should not trigger", Subjects: []string{"Persona", "任务", "测试", "文档", "workflow"}, Rank: 900, Status: "active"},
-		{ID: "qa-person", Text: "qa: 张伟负责发布评审", Subjects: []string{"张伟"}, Rank: 750, Status: "active"}, // i18n-ignore: test fixture
+		{ID: "qa-person", Text: "qa: 甲某负责发布评审", Subjects: []string{"甲某"}, Rank: 750, Status: "active"}, // i18n-ignore: test fixture
 		{ID: "qa-sensitive", Text: "qa: acme-gateway private billing account", Subjects: []string{"acme-gateway"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 999, Status: "active"},
 	}}
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
-	got := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "帮我看一下 acme-gateway 和张伟最近的安排"}).Text // i18n-ignore: test fixture
-	if !strings.Contains(got, "qa: acme-gateway runs on port 8443") || !strings.Contains(got, "qa: 张伟负责发布评审") {                    // i18n-ignore: test fixture
+	got := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "帮我看一下 acme-gateway 和甲某最近的安排"}).Text // i18n-ignore: test fixture
+	if !strings.Contains(got, "qa: acme-gateway runs on port 8443") || !strings.Contains(got, "qa: 甲某负责发布评审") {                    // i18n-ignore: test fixture
 		t.Fatalf("main context missing entity entries:\n%s", got)
 	}
 	if strings.Count(got, "qa: standing rule for acme-gateway") != 1 || strings.Contains(got, "private billing account") {
@@ -213,9 +213,7 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		t.Fatal("kb_update unexpectedly allowed sensitive communication_style past kbWriteCheckOf")
 	}
 
-	// 2. snapshot_entity_memory surfaces compact KB communication_style even when extension memory is empty,
-	//    and caps KB style entries at memoryMainKBStyleMaxCount (2) within memoryMainEntityMax.
-	// Seed a 3rd entity so 3 match the query, verifying the <= 2 cap.
+	// 2. snapshot_entity_memory surfaces compact KB communication_style even when extension memory is empty, and caps KB style entries at memoryMainKBStyleMaxCount (2) within memoryMainEntityMax. Seed a 3rd entity so 3 match the query, verifying the <= 2 cap.
 	if err := e.Store.PutPerson(&kb.Person{
 		ID:                 kb.PersonID("telegram", "tg_zhou"),
 		Source:             "telegram",
@@ -260,8 +258,7 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		t.Fatalf("payloadBytes = %d, want <= %d", payloadBytes, memoryMainEntityMax)
 	}
 
-	// 3. Privacy & space isolation negative tests.
-	// 3a. Health-tagged person, health-linked project, DM chat linked to health person, and PII/private-profile styles.
+	// 3. Privacy & space isolation negative tests. 3a. Health-tagged person, health-linked project, DM chat linked to health person, and PII/private-profile styles.
 	if err := e.Store.PutProject(&kb.Project{
 		Slug:    "clinic-followup",
 		Name:    "Clinic Followup",
@@ -368,12 +365,7 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		}
 	})
 
-	// 4. Pass 1 adversarial hardening regressions:
-	//    - Pure emoji/punctuation names never trigger entity recall (P2).
-	//    - Sibling Lark Person tagged #health blocks clean lark Person (P1-1).
-	//    - Corrupt linked project/chat meta.json fails closed (P1-2).
-	//    - Empty/unknown-kind linked chat excluded in Visibility.Chats blocks Person (P1-1).
-	//    - DM Chat whose linked external Person contactID is in Visibility.Chats fails closed (P1-1).
+	// 4. Pass 1 adversarial hardening regressions: - Pure emoji/punctuation names never trigger entity recall (P2). - Sibling Lark Person tagged #health blocks clean lark Person (P1-1). - Corrupt linked project/chat meta.json fails closed (P1-2). - Empty/unknown-kind linked chat excluded in Visibility.Chats blocks Person (P1-1). - DM Chat whose linked external Person contactID is in Visibility.Chats fails closed (P1-1).
 	if err := e.Store.PutPerson(&kb.Person{
 		ID:                 kb.PersonID("telegram", "tg_emoji"),
 		Source:             "telegram",
@@ -421,8 +413,7 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Empty-kind chat excluded by Visibility.Chats blocks linked Person, and DM chat whose linked Person
-	// contactID is in Visibility.Chats also fails closed.
+	// Empty-kind chat excluded by Visibility.Chats blocks linked Person, and DM chat whose linked Person contactID is in Visibility.Chats also fails closed.
 	if err := e.Store.PutChat(&kb.Chat{
 		ID:       kb.ChatID("lark", "f_unknown_kind"),
 		Source:   "lark",
@@ -467,5 +458,25 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 	advQuery := "看看 🔥🔥 何远 吴峰 宋哲 韩梅私聊 的状态" // i18n-ignore: test fixture
 	if leaked := s.entityMemorySection(ctx, "qa-machine", "qa-main", advQuery); leaked != "" {
 		t.Fatalf("Pass 1 adversarial guards leaked KB style:\n%s", leaked)
+	}
+}
+
+func TestEntityProvenanceTailAndWholeLineBudget(t *testing.T) {
+	ctx := context.Background()
+	s, _ := memoryExtensionService(t, true)
+	on := true
+	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.MemoryApplicability = &on })
+	where := &wire.MemoryWhere{Mode: "unstated", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "qa-origin", Name: "QA Origin"}}}
+	setEntry := func(text string) {
+		s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true,
+			Entries: []wire.MemoryEntry{{ID: "qa-tail", Text: text, Subjects: []string{"qa-origin"}, Status: "active", Where: where}}}})}
+	}
+	setEntry("qa origin rule")
+	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-main", "qa-origin"); !strings.Contains(sec, "qa origin rule") || !strings.Contains(sec, "QA Origin") {
+		t.Fatalf("entity provenance tail missing: %q", sec)
+	}
+	setEntry(strings.Repeat("x", 1520))
+	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-main", "qa-origin"); strings.Contains(sec, "xxxx") || strings.Contains(sec, "QA Origin") {
+		t.Fatalf("over-budget entity line was clipped or carried: %q", sec)
 	}
 }

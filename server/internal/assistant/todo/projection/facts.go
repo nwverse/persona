@@ -47,30 +47,39 @@ type Facts struct {
 	StartError   string     `json:"start_error,omitempty"`
 	// DoneBy as the list sends it: auto, review (also for a cancellation: the ledger's cancelled state tells them
 	// apart), reported, or "" when the owner closed it.
-	DoneBy          string       `json:"done_by,omitempty"`
-	ReopenedAt      *time.Time   `json:"reopened_at,omitempty"`
-	CancelledAt     *time.Time   `json:"cancelled_at,omitempty"`
-	CancelledReason string       `json:"cancelled_reason,omitempty"`
-	Agents          []Agent      `json:"agents"`
-	Quiet           bool         `json:"quiet"`
-	Supervision     *Supervision `json:"supervision,omitempty"`
-	PRURL           string       `json:"pr_url,omitempty"`
-	PRStatus        *PRStatus    `json:"pr_status,omitempty"`
-	OtherPRs        []PRStatus   `json:"other_prs,omitempty"`
-	Delivery        *Delivery    `json:"delivery,omitempty"`
-	DueAt           *time.Time   `json:"due_at,omitempty"`
-	DueDate         string       `json:"due_date,omitempty"`
-	Priority        string       `json:"priority,omitempty"`
-	Project         string       `json:"project,omitempty"`
-	Kind            string       `json:"kind,omitempty"`
-	SeenAt          *time.Time   `json:"seen_at,omitempty"`
-	PartOf          string       `json:"part_of,omitempty"`
-	After           []string     `json:"after,omitempty"`
+	DoneBy                  string       `json:"done_by,omitempty"`
+	ReopenedAt              *time.Time   `json:"reopened_at,omitempty"`
+	CancelledAt             *time.Time   `json:"cancelled_at,omitempty"`
+	CancelledReason         string       `json:"cancelled_reason,omitempty"`
+	Agents                  []Agent      `json:"agents"`
+	Quiet                   bool         `json:"quiet"`
+	Supervision             *Supervision `json:"supervision,omitempty"`
+	PRURL                   string       `json:"pr_url,omitempty"`
+	PRStatus                *PRStatus    `json:"pr_status,omitempty"`
+	OtherPRs                []PRStatus   `json:"other_prs,omitempty"`
+	Delivery                *Delivery    `json:"delivery,omitempty"`
+	DueAt                   *time.Time   `json:"due_at,omitempty"`
+	DueDate                 string       `json:"due_date,omitempty"`
+	Priority                string       `json:"priority,omitempty"`
+	OwnerRequested          bool         `json:"owner_requested,omitempty"`
+	OwnerPriorityOverride   bool         `json:"owner_priority_override,omitempty"`
+	PrioritizeOwnerRequests bool         `json:"-"`
+	Project                 string       `json:"project,omitempty"`
+	Kind                    string       `json:"kind,omitempty"`
+	SeenAt                  *time.Time   `json:"seen_at,omitempty"`
+	PartOf                  string       `json:"part_of,omitempty"`
+	After                   []string     `json:"after,omitempty"`
+	// WaitingKind and WaitingOn are the wait the owner or the assistant recorded on the to-do itself (todo_create,
+	// todo_update, task_create, task_update, PATCH /api/v1/todos/{id}). An external one places an open to-do that
+	// nothing else holds in Waiting (ledgerWait), so the pages say what the assistant saved.
+	WaitingKind string `json:"waiting_kind,omitempty"`
+	WaitingOn   string `json:"waiting_on,omitempty"`
 	// ExternalRun is the generic workflow run bound to the to-do (#16160); nil unless one is linked.
 	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 	// Ask is the to-do's own open ask, DecisionReview its decision round and whether the owner chose Don't handle on it.
-	Ask            *Ask            `json:"ask,omitempty"`
-	DecisionReview *DecisionReview `json:"decision_review,omitempty"`
+	Ask                *Ask            `json:"ask,omitempty"`
+	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
+	DecisionLaterUntil time.Time       `json:"-"` // the row's decision_later.later_until (the adapter copies it)
 	// RestoredAt: the owner's latest restore from Inactive, which counts as activity; SomedayUntil: until when the owner
 	// put it off (somedayNoDate and later: with no date), which counts as activity once it passed. The list carries both
 	// once the hub keeps them (#10226).
@@ -322,8 +331,12 @@ func outsideDecisionRow(f Facts) bool { return strings.HasPrefix(f.ID, "todo_od_
 
 // relate fills in what a to-do's facts take from the rest of the list: its steps (the to-dos whose part_of names it,
 // oldest first) and whether a failed start is superseded (a Superseded already set stays). It returns a new list; the
-// steps it attaches carry no steps of their own (steps are one level deep).
+// steps it attaches carry no steps of their own (steps are one level deep), except a step with a stored state: it
+// carries its own steps, so a canonical parent rolls up its whole subtree as the task workspace nests it (#27083).
 func relate(list []Facts) []Facts { return relateAt(list, time.Time{}) }
+
+// maxNestedSteps bounds how deep a canonical step carries its own steps.
+const maxNestedSteps = 8
 
 func relateAt(list []Facts, now time.Time) []Facts {
 	out := slices.Clone(list)
@@ -344,12 +357,30 @@ func relateAt(list []Facts, now time.Time) []Facts {
 			steps[f.PartOf] = append(steps[f.PartOf], f)
 		}
 	}
-	for i := range out {
-		applySuperseded(&out[i])
-		out[i].Steps = steps[out[i].ID]
-		slices.SortStableFunc(out[i].Steps, func(a, b Facts) int {
+	// stepsOf is id's steps, oldest first; a canonical one carries its own (path holds the ancestors, so a part_of
+	// cycle ends).
+	var stepsOf func(id string, path map[string]bool, depth int) []Facts
+	stepsOf = func(id string, path map[string]bool, depth int) []Facts {
+		own := steps[id]
+		if len(own) == 0 {
+			return nil
+		}
+		out := slices.Clone(own)
+		slices.SortStableFunc(out, func(a, b Facts) int {
 			return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 		})
+		path[id] = true
+		for i := range out {
+			if s := &out[i]; s.Canonical != nil && depth < maxNestedSteps && !path[s.ID] {
+				s.Steps = stepsOf(s.ID, path, depth+1)
+			}
+		}
+		delete(path, id)
+		return out
+	}
+	for i := range out {
+		applySuperseded(&out[i])
+		out[i].Steps = stepsOf(out[i].ID, map[string]bool{}, 1)
 	}
 	return out
 }

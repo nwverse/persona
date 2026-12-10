@@ -22,7 +22,7 @@ describe("source messages in the actual transcript renderer", () => {
     const host = render([input(1, "Checks passed", kind)]);
     expect(host.querySelector("[data-user-bubble]")).toBeNull();
     expect(host.querySelector("[data-message-source]")?.getAttribute("data-message-source")).toBe(kind);
-    expect(host.textContent).toContain("@Build review");
+    expect(host.querySelector(".chat-source-label")?.textContent).toBe(kind === "supervision" ? "@Build review" : "Build review");
   });
 
   it("shows each scheduled check as a compact, non-user bubble with a reversible preview", async () => {
@@ -52,6 +52,22 @@ describe("source messages in the actual transcript renderer", () => {
     act(() => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(preview?.hasAttribute("data-source-folded")).toBe(true);
+  });
+
+  it("shows a scheduled send typed into a terminal without its source block, a context it quotes as a chip (#26843)", async () => {
+    const block = `<persona-context kind="message-source" title="">\n{"kind":"scheduled_task","title":"Nightly check"}\n</persona-context>`;
+    const quote = `<persona-context kind="doc" title="Build log" url="">Step 4 failed</persona-context>`;
+    // no Item.source: what a script typed into the terminal names its source only by the block it leads with
+    const typed: Item = { id: "1#0", seq: 1, role: "user", kind: "text", text: `${block}\n${quote}\nNightly check: main is red at step 4.` };
+    const host = render([typed]);
+    await act(async () => {});
+    await vi.waitFor(() => expect(host.querySelector('[data-message-source="scheduled_task"]')).not.toBeNull());
+    const card = host.querySelector('[data-message-source="scheduled_task"]')!;
+    expect(host.querySelector("[data-user-bubble]")).toBeNull();
+    expect(card.querySelector("[data-scheduled-body]")?.textContent).toBe("Nightly check: main is red at step 4.");
+    expect(card.textContent).not.toContain("persona-context");
+    expect(card.textContent).not.toContain('"scheduled_task"');
+    expect(card.textContent).toContain("Build log");
   });
 
   it("shows the source once for consecutive messages", () => {

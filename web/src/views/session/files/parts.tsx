@@ -1,8 +1,10 @@
 // Small pieces the files / Git panels and the file viewer share: a sub-view header with a back button, status
 // badges, a two-way switch, empty states, file glyphs, and a windowed list for long code / diffs.
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 import { gitTone } from "../../../lib/files";
+import { useSidePanelHeader } from "../../../lib/panel";
 import { cx, IconButton } from "../../../ui/atoms";
+import { PanelHeaderTitle, type PanelHeaderTitleButton } from "../../../ui/PanelHeader";
 import { t } from "../../../i18n";
 import { onSegmentKey, SegmentedTrack } from "../../../ui/Segmented";
 
@@ -16,6 +18,7 @@ export function BackHeader({
   title,
   subtitle,
   leading,
+  titleButton,
   actions,
   onBack,
   onClose,
@@ -23,19 +26,19 @@ export function BackHeader({
   title: React.ReactNode;
   subtitle?: React.ReactNode;
   leading?: React.ReactNode;
+  titleButton?: PanelHeaderTitleButton;
   actions?: React.ReactNode;
   onBack: () => void;
   onClose: () => void;
 }) {
+  const { expandButton } = useSidePanelHeader();
   return (
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3">
       {leading}
       <IconButton icon="chevronLeft" label={t("session-files-parts.back")} onClick={onBack} iconSize={16} />
-      <div className="min-w-0 flex-1" data-header-title>
-        <div className="truncate text-[13.5px] font-semibold text-ink">{title}</div>
-        {subtitle && <div className="truncate text-[11.5px] text-ink-3">{subtitle}</div>}
-      </div>
+      <PanelHeaderTitle title={title} subtitle={subtitle} titleButton={titleButton} />
       {actions}
+      {expandButton}
       <IconButton icon="x" label={t("session-files-parts.close_panel")} onClick={onClose} />
     </header>
   );
@@ -111,7 +114,7 @@ export function useWindow(scroller: React.RefObject<HTMLElement | null>, count: 
   const [win, setWin] = useState<[number, number]>([0, Math.min(count, 96)]);
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || count === 0) return;
     let raf = 0;
     const STEP = 16,
       OVER = 40;
@@ -139,14 +142,29 @@ export function useWindow(scroller: React.RefObject<HTMLElement | null>, count: 
   return [Math.min(win[0], count), Math.min(win[1], count)];
 }
 
-/** A boolean kept in this browser (like the app's @AppStorage). */
-export function useStoredFlag(key: string, initial: boolean): [boolean, (v: boolean) => void] {
+/** A boolean kept in this browser (like the app's @AppStorage). Falls back safely when storage is unavailable. */
+export function useStoredFlag(key: string, initial: boolean): [boolean, (v: boolean | ((prev: boolean) => boolean)) => void] {
   const [v, setV] = useState(() => {
-    const s = localStorage.getItem(key);
-    return s === null ? initial : s === "1";
+    try {
+      const s = localStorage.getItem(key);
+      return s === null ? initial : s === "1";
+    } catch {
+      return initial;
+    }
   });
-  useEffect(() => {
-    localStorage.setItem(key, v ? "1" : "0");
-  }, [key, v]);
-  return [v, setV];
+  const set = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setV((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        try {
+          localStorage.setItem(key, value ? "1" : "0");
+        } catch {
+          // private browsing / storage disabled / quota exceeded
+        }
+        return value;
+      });
+    },
+    [key],
+  );
+  return [v, set];
 }

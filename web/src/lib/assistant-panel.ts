@@ -18,7 +18,7 @@ import { followedModel, type AssistantSetup } from "./assistant-models";
 import { ALL_EFFORTS, defaultModel, effortOfModel, modelName, typedModelOffered, type AgentModel, type LauncherDefault, type LauncherModels } from "./launcher-models";
 import { launcherSupervisionPolicy } from "./launcher-supervision";
 import { validModelId } from "./model-id";
-import { localizeModelDescription } from "./model-copy";
+import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
 import { providerTitle } from "./provider-names";
 import { currentModelRow, defaultRunsName, modelLabel, type AssistantLaunchers, type ModelList } from "./session-models";
@@ -29,7 +29,8 @@ import type { ModelPick } from "./types";
  *  knows which it has). */
 function panelModel(m: AgentModel, engine: string, starting: boolean): PanelModel {
   const out: PanelModel = { id: m.id, name: modelName(m), efforts: m.efforts ?? (m.custom && engine === "claude" ? ALL_EFFORTS : []) };
-  if (m.description) out.description = localizeModelDescription(m.description);
+  const description = modelRowDescription(m);
+  if (description) out.description = description;
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort) out.defaultEffort = m.default_effort;
@@ -105,7 +106,11 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
     if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
-    else if (o.supervision && !launcherSupervisionPolicy(l)) p.unavailable = t("chat-modelpanel.supervision_unavailable");
+    // A conversation that needs supervision (a direction leader, the supervisor) may only move to a launcher that
+    // attests the policy; the one it runs on is kept whatever the policy now says (a leader started on an older pick, or
+    // on an extension launcher), so its own models and effort stay pickable. Every other launcher without the policy
+    // stays off with the reason — switching to one would be refused by the hub.
+    else if (o.supervision && !launcherSupervisionPolicy(l) && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.supervision_unavailable");
     else if (typed && typedModelOffered(kind, e.list)) p.typable = true;
     return p;
   });

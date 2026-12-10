@@ -19,12 +19,16 @@ import { STATE_LABEL, stateName } from "../lib/state-labels";
 
 export const EASE = "cubic-bezier(0.23, 1, 0.32, 1)";
 
-/** One sidebar group's content and chevron take the same direction-specific timing from the web motion tokens. */
-export function sidebarFoldMotion(open: boolean) {
-  return {
-    transitionDuration: open ? "var(--sidebar-fold-open)" : "var(--sidebar-fold-close)",
-    transitionTimingFunction: open ? "var(--sidebar-fold-open-ease)" : "var(--sidebar-fold-close-ease)",
-  } as const;
+/** Fold content and chevrons share the sidebar's direction-specific motion. */
+export function foldMotion(open: boolean) {
+  return open ? "fold-open" : "fold-close";
+}
+
+export function SidebarFoldChevron({ open, size = 10, stroke = 2.4, className = "transition-transform" }: {
+  open: boolean; size?: number; stroke?: number; className?: string;
+}) {
+  return <Icon name="chevron" size={size} stroke={stroke} className={cx(className, foldMotion(open))}
+    style={{ transform: open ? "none" : "rotate(-90deg)" }} />;
 }
 
 /** Spread on a field holding a secret that is not this site's password (a key, a computer's password): no spell check,
@@ -123,6 +127,7 @@ export function StatePill({ state, awaiting = false, waiting = false, dot = true
 export function IconButton({
   icon,
   label,
+  title = label,
   onClick,
   onKeyDown,
   active,
@@ -132,9 +137,11 @@ export function IconButton({
   iconSize = 15,
   pressed,
   buttonRef,
+  testId,
 }: {
   icon: IconName;
   label: string;
+  title?: string | null;
   onClick?: (e: React.MouseEvent<HTMLElement>) => void;
   onKeyDown?: React.KeyboardEventHandler<HTMLButtonElement>;
   active?: boolean;
@@ -146,19 +153,21 @@ export function IconButton({
   pressed?: boolean;
   /** The button itself (not forwarded through `ref`: these buttons are plain, and a named prop keeps the call sites explicit). */
   buttonRef?: React.Ref<HTMLButtonElement>;
+  testId?: string;
 }) {
   return (
     <button
       type="button"
       ref={buttonRef}
+      data-testid={testId}
       aria-label={label}
       aria-pressed={pressed}
-      title={label}
+      title={title ?? undefined}
       disabled={disabled}
       onClick={onClick}
       onKeyDown={onKeyDown}
       className={cx(
-        "touch-hit flex shrink-0 items-center justify-center rounded-[8px] transition-[background-color,color,transform] duration-150 enabled:active:scale-[0.94] disabled:opacity-40",
+        "button-press touch-hit flex shrink-0 items-center justify-center rounded-[8px] enabled:active:scale-[0.94] disabled:opacity-40",
         active || pressed ? "bg-hover text-ink" : "text-ink-3 enabled:hover:bg-hover enabled:hover:text-ink",
         className,
       )}
@@ -218,7 +227,7 @@ export function Button({
   /** The button, for a page that hands the focus back to it (not the link's: `href` draws an <a>). */
   ref?: React.Ref<HTMLButtonElement>;
 }) {
-  const base = cx("inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control px-3 text-[12.5px] font-medium transition-[background-color,color,transform,opacity,filter] duration-150", size === "sm" ? "h-7" : "h-8");
+  const base = cx("button-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control px-3 text-[12.5px] font-medium", size === "sm" ? "h-7" : "h-8");
   if (href && !disabled && !busy) {
     // an <a> is never :enabled, so the link has its own hover / press
     const links: Record<BtnTone, string> = {
@@ -236,7 +245,8 @@ export function Button({
     );
   }
   const tones: Record<BtnTone, string> = {
-    primary: "bg-ink text-surface enabled:hover:opacity-90",
+    // dark: bg-ink (#f5f5f7) at 45% opacity over a dark surface reads as a bright gray block, so disabled primary drops to a muted dark fill
+    primary: "bg-ink text-surface enabled:hover:opacity-90 dark:disabled:bg-hover-2 dark:disabled:text-ink-3 dark:disabled:shadow-hairline dark:disabled:opacity-70",
     accent: "bg-accent-ink text-surface enabled:hover:brightness-105",
     // dark: at 45% the ring and the light label still read as a button you can press, so a disabled one drops both
     secondary: "bg-surface text-ink shadow-btn enabled:hover:bg-hover dark:disabled:bg-transparent dark:disabled:text-ink-3 dark:disabled:shadow-hairline",
@@ -356,9 +366,8 @@ export function Kbd({ children }: { children: React.ReactNode }) {
  *  (`FoldMissed`, lib/fold-all.ts, #7440). */
 export function Collapse({ open, children, className = "", clipClassName = "", lazy: lazyProp, unclipped = false, sidebarFold = false }: { open: boolean; children: React.ReactNode; className?: string; clipClassName?: string; lazy?: boolean; /** Once open and still, the content isn't clipped: sticky headers inside it stick to the scroller, not to this box. */ unclipped?: boolean; /** Sidebar groups fold by clipping fully visible content, with the shared sidebar timing; lazy by default. */ sidebarFold?: boolean }) {
   const lazy = lazyProp ?? sidebarFold;
-  const [closing, setClosing] = useState(false);
   const [moving, setMoving] = useState(false);
-  const mounted = collapseMounted(lazy, open, closing);
+  const mounted = collapseMounted(lazy, open, moving && !open);
   const missed = useFoldRegion(lazy && sidebarFold, !mounted);
   // A lazy one's new content is laid out at 0fr first and the row opens a frame later: a long trace's first layout
   // would otherwise land inside the transition, which then starts most of the way open.
@@ -368,13 +377,9 @@ export function Collapse({ open, children, className = "", clipClassName = "", l
     // adjusted while rendering: the first frame of the change already has the content (opening) or keeps it (closing)
     setWas(open);
     setMoving(true);
-    setClosing(!open);
-    if (open && lazy && !closing) setLaidOut(false);
+    if (open && lazy && !moving) setLaidOut(false);
   }
-  const settle = () => {
-    setMoving(false);
-    setClosing(false);
-  };
+  const settle = () => setMoving(false);
   useEffect(() => {
     if (!moving) return;
     const t = setTimeout(settle, 450); // transitionend may not come (hidden tab, interrupted, no change in height)
@@ -386,14 +391,14 @@ export function Collapse({ open, children, className = "", clipClassName = "", l
     return () => cancelAnimationFrame(f);
   }, [open, laidOut]);
   const shown = open && laidOut;
-  const unclippedNow = unclipped && shown && !moving;
+  const clip = unclipped && shown && !moving ? "" : "overflow-clip [contain:layout_paint]";
   return (
     <div
-      className={`grid ${sidebarFold && !unclippedNow ? "overflow-clip [contain:layout_paint]" : ""} ${sidebarFold ? "transition-[grid-template-rows]" : "transition-[grid-template-rows,opacity] duration-300"} ${className}`}
+      className={cx("grid", foldMotion(open), sidebarFold && clip, className)}
       style={{
         gridTemplateRows: shown ? "1fr" : "0fr",
         opacity: sidebarFold || shown ? 1 : 0,
-        ...(sidebarFold ? sidebarFoldMotion(open) : { transitionTimingFunction: EASE }),
+        transitionProperty: sidebarFold ? "grid-template-rows" : "grid-template-rows,opacity",
         willChange: moving ? (sidebarFold ? "grid-template-rows" : "opacity") : undefined,
       }}
       onTransitionEnd={(e) => e.target === e.currentTarget && e.propertyName === "grid-template-rows" && settle()}
@@ -402,7 +407,7 @@ export function Collapse({ open, children, className = "", clipClassName = "", l
     >
       {/* overflow-clip rather than overflow-hidden: the collapsing track is still masked, but clip does not create a
           scroll container, so a sticky code head inside a fold sticks to the outer scroller instead of this box (#25169). */}
-      <div className={`min-h-0 min-w-0 ${!sidebarFold && !unclippedNow ? "overflow-clip [contain:layout_paint]" : ""} ${clipClassName}`}>{mounted && (missed ? <FoldMissed.Provider value={missed}>{children}</FoldMissed.Provider> : children)}</div>
+      <div className={`min-h-0 min-w-0 ${sidebarFold ? "" : clip} ${clipClassName}`}>{mounted && (missed ? <FoldMissed.Provider value={missed}>{children}</FoldMissed.Provider> : children)}</div>
     </div>
   );
 }
@@ -975,6 +980,9 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
   const detailId = `${useId()}-detail`;
   const label = rowLabel(it, asking ? it.key : null);
   const detail = asking && it.confirmDetail ? it.confirmDetail : it.detail;
+  // A confirm-gated row is red only once it is actually asking; `danger` stays red at rest (#27077).
+  const dangerNow = it.danger || (asking && Boolean(it.confirmDanger));
+  const accentNow = Boolean(it.accent) && !dangerNow;
   const tag = it.tag && <span className="ml-1.5 inline-block rounded-[5px] bg-ai-tint px-1.5 align-[1px] text-[10.5px] leading-[1.5] font-medium whitespace-nowrap text-ai">{it.tag}</span>;
   return (
     <button
@@ -987,13 +995,14 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       aria-keyshortcuts={it.accel}
       aria-checked={it.radio ? Boolean(it.checked) : undefined}
       aria-current={it.current ? "page" : undefined}
+      aria-expanded={it.expanded}
       aria-describedby={detail ? detailId : undefined}
       onMouseEnter={onHover}
       onClick={onChoose}
       className={cx(
         "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
-        it.danger ? "text-red" : "text-ink",
+        dangerNow ? "text-red" : accentNow ? "text-mode-acts" : "text-ink",
         asking && "bg-red-tint font-medium",
         it.current && !asking && "bg-hover-2 font-medium",
         it.dim && "opacity-55",
@@ -1001,7 +1010,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
     >
       {it.state && <StatusMark state={it.state} />}
       {it.lead}
-      {it.icon && <Icon name={it.icon} size={14} className={it.danger ? "" : "text-ink-3"} />}
+      {it.icon && <Icon name={it.icon} size={14} className={dangerNow || accentNow ? "" : "text-ink-3"} />}
       {detail ? (
         // label over its explanation, both wrapping: the explanation never pushes the label (or the check) off the row
         <span className="min-w-0 flex-1">
@@ -1016,7 +1025,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       {!working && !!it.badge && it.badgeLabel && <span className="sr-only">{it.badgeLabel}</span>}
       {working ? <Spinner size={12} /> : it.hint && <span className="shrink-0 text-[11px] text-ink-3">{it.hint}</span>}
       {it.checked !== undefined && <Icon name="check" size={13} stroke={2.5} className={cx("shrink-0", it.checked ? "text-ink" : "invisible")} />}
-      {accel && !working && <span aria-hidden className={cx("w-3.5 shrink-0 text-center text-[11px]", it.danger ? "" : "text-ink-3")}>{accel}</span>}
+      {accel && !working && <span aria-hidden className={cx("w-3.5 shrink-0 text-center text-[11px]", dangerNow ? "" : "text-ink-3")}>{accel}</span>}
       {(it.submenu || it.children) && <Icon name="chevron" size={12} className="-rotate-90 text-ink-3" />}
     </button>
   );
@@ -1117,10 +1126,14 @@ export function useMenu() {
 /** How long an overlay takes to leave: a little quicker than the enter it undoes (the card's slide-up 220 ms, the
  *  sheet's 300 ms, a toast's 220 ms). `glide`: a toast moving to its new place in the stack, as long as its slide-up. */
 export const EXIT_MS = { card: 160, sheet: 220, toast: 160, glide: 220 } as const;
-/** The card goes back the way it came in (slide-up's first frame, styles.css); the sheet back down. */
-export const CARD_OUT: Keyframe[] = [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(12px) scale(0.985)" }];
+/** Cards and toasts fade as they drop. */
+function fadeDown(distance: number): Keyframe[] {
+  return [{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${distance}px)` }];
+}
+
+export const CARD_OUT = fadeDown(12);
 const SHEET_OUT: Keyframe[] = [{ transform: "none" }, { transform: "translateY(100%)" }];
-const TOAST_OUT: Keyframe[] = [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(6px) scale(0.985)" }];
+const TOAST_OUT = fadeDown(6);
 
 /** Whether an exit plays: the browser has the Web Animations API (jsdom has none) and reduced motion is not asked
  *  for. Otherwise an overlay goes at once, as it always did. */
@@ -1336,7 +1349,8 @@ export function Dialog({
 
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number };
+/** `second`: one more button before it (e.g. View beside Undo, #25811), the same look. */
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void } };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1495,6 +1509,12 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
           {/* On a touch screen the button's target (touch-hit) reaches at least 8 px past its word on either side and
               44 px high, and the close button moves over so their targets meet there instead of the close button's
               covering the gap: a tap just past the word still runs it. */}
+          {item.action?.second && (
+            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
+              onClick={() => { item.action?.second?.run(); dropToast(item.id); }}>
+              {item.action.second.label}
+            </button>
+          )}
           {item.action && (
             <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
               onClick={() => { item.action?.run(); dropToast(item.id); }}>

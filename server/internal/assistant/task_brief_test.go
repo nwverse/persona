@@ -19,7 +19,7 @@ import (
 // task_plan refuses a writable task without criteria and a read-only one without a goal. Missing time is automatic;
 // a negative override is still invalid. Refusals name what is missing and plan nothing.
 func TestTaskPlanRequiresABrief(t *testing.T) {
-	s, f, _ := briefService(t, "please fix the login crash")
+	s, _, _ := briefService(t, "please fix the login crash")
 	for _, c := range []struct {
 		name string
 		over map[string]any
@@ -62,25 +62,21 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 		t.Fatal("the read-only plan made no to-do")
 	}
 	// Both plans answer the same request, so the second one says why it is separate work (#18725). The read-only
-	// look's Agent starts in the background; once it is linked the reason is judged, so wait for it rather than race
-	// it (a busy runner linked it first and the fake judge's default answer kept the work on the original Agent).
+	// Wait for the first Agent to link before planning the separate writable task.
 	waitFor(t, "the read-only look's Agent", func() bool { look, _ := todoByTitle(s, "fix the login crash"); return len(look.Agents) == 1 })
 	const reason = "the read-only look stays apart from the fix"
-	f.mu.Lock()
-	f.dispatchSeparation = `{"separate":true,"evidence":"the read-only look stays apart"}`
-	f.mu.Unlock()
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil,
 		"distinct_from": []TaskDistinctFrom{{TodoID: first.ID, Reason: reason}}})); isErr {
 		t.Fatalf("writable with criteria and a time: %s", got)
 	}
 }
 
-func TestTaskBriefContractAcrossTodoModes(t *testing.T) {
-	t.Run("memory", func(t *testing.T) { testTaskBriefContractAcrossTodoModes(t, nil) })
-	t.Run("postgres", func(t *testing.T) { testTaskBriefContractAcrossTodoModes(t, todoTestDB(t)) })
+func TestTaskBriefContractWithSavedLabsPreferences(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testTaskBriefContractWithSavedLabsPreferences(t, nil) })
+	t.Run("postgres", func(t *testing.T) { testTaskBriefContractWithSavedLabsPreferences(t, todoTestDB(t)) })
 }
 
-func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
+func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	t.Helper()
 	s, _, _ := briefServiceOn(t, store, "prepare the weekly report")
 	ctx := t.Context()
@@ -131,9 +127,6 @@ func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
 	setTodosV2Enabled(t, s, false)
 	for _, on := range []bool{false, true} {
 		setTodosV2Enabled(t, s, on)
-		if s.settings(ctx).todosV2On() != on {
-			t.Fatalf("todos_v2 did not switch to %t", on)
-		}
 		raw, err := s.todoView(ctx, todo.ID)
 		if err != nil {
 			t.Fatal(err)

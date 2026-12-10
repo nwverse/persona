@@ -14,6 +14,9 @@ import (
 // caller read them. The caller must read again before attempting a new transition.
 var ErrTodoStateConflict = errors.New("todo state changed")
 
+// ErrTodoWorkspaceReclaiming is retryable once the Node accounts for its cleanup attempt.
+var ErrTodoWorkspaceReclaiming = fmt.Errorf("%w: workspace cleanup is in progress", ErrTodoStateConflict)
+
 // ErrTodoRunChanged identifies a dispatch that belongs to an obsolete execution attempt.
 var ErrTodoRunChanged = fmt.Errorf("%w: execution run changed", ErrTodoStateConflict)
 
@@ -169,6 +172,18 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 	}
 	if err := lockTodoState(ctx, tx, prior); err != nil {
 		return err
+	}
+	if prior.Legacy.DoneAt != nil && projection.Todo.DoneAt == nil {
+		// Reclaim claims are installed under the same todo row lock. Keep a
+		// task closed until the Node accounts for an in-flight removal.
+		var reclaiming bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_workspace_operations
+			WHERE todo_id=$1 AND record ? 'reclaim_claim')`, prior.id).Scan(&reclaiming); err != nil {
+			return err
+		}
+		if reclaiming {
+			return ErrTodoWorkspaceReclaiming
+		}
 	}
 	if ledger := projection.Supervision; ledger != nil {
 		if ledger.TodoID != prior.id {
@@ -433,4 +448,27 @@ func (d *DB) StartTodoWork(ctx context.Context, id string) error {
 		}
 		return edit.write(ctx, tx, TodoStateRecord{ExecutionState: "running"}, "", TodoStateProjection{Todo: edit.row.Legacy})
 	})
+}
+
+// SettleTodoWork records that the observed attempt stopped while its to-do is still open.
+// A pending decision, review or wait keeps its own execution state.
+func (d *DB) SettleTodoWork(ctx context.Context, id string, expected *TodoRun) (changed bool, err error) {
+	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+		_, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
+		if err != nil {
+			return err
+		}
+		if err := edit.checkRun(expected); err != nil {
+			return err
+		}
+		if edit.completed() || edit.record.ExecutionState != "running" {
+			return nil
+		}
+		if err := edit.write(ctx, tx, TodoStateRecord{ExecutionState: "idle"}, "", TodoStateProjection{Todo: edit.row.Legacy}); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	return changed && err == nil, err
 }

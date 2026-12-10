@@ -68,6 +68,7 @@ import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
 import persona.feature.chat.LargeWindowComposer
 import persona.feature.chat.MentionFolders
+import persona.feature.chat.MentionRoles
 import persona.feature.chat.StarterQuoteCards
 import persona.feature.chat.rememberChatComposerState
 import persona.feature.chat.rememberStarterMentions
@@ -1347,8 +1348,10 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
             MentionFolders { dir, cwd -> files.directory(mentionMachine, cwd, dir).entries }
         }
     }
+    val roleApi = ctx.pageManagement?.takeIf { ctx.snapshot.collaborationRoles == true && !inputs.demo }
+    val roles = remember(roleApi) { roleApi?.let { api -> MentionRoles { api.modelRoles().roles } } }
     val mentions = if (ctx.mentionsHere) inputs.mentionSessions?.collectAsStateWithLifecycle()?.value
-        ?.let { starterMentionSource(it, folders) } else null
+        ?.let { starterMentionSource(it, folders, roles) } else null
     val homeForwards = if (active == null) persona.feature.chat.ForwardPlacements.home else emptyList()
     val homePhotoHandoffs = if (active == null) persona.feature.chat.ForwardPlacements.homePhotoHandoffs() else emptyMap()
     val assistantImageLimits = persona.core.designsystem.LocalHubImageLimits.current.forAgent(null)
@@ -1572,7 +1575,8 @@ private fun AssistantMainBodyContent(
                 composer.value = androidx.compose.ui.text.input.TextFieldValue(it, androidx.compose.ui.text.TextRange(it.length))
                 ctx.submit()
             },
-            needsYou = inputs.needsYou, onNeed = inputs.onOpenNeed.takeUnless { needsOverComposer },
+            needsYou = if (!inputs.needsYou.isEmpty) inputs.needsYou else needsYouFromLines(inputs.shellNeedsYou),
+            onNeed = inputs.onOpenNeed.takeUnless { needsOverComposer },
             onMore = inputs.onOpenInbox ?: { inputs.navigator.navigate(InboxRoute) },
             room = ctx.needsRoom.takeIf { shellLines.isNotEmpty() },
         )
@@ -2064,6 +2068,7 @@ internal fun AssistantDrawer(
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
+    tasksSplit: SidebarTasksSplit? = null,
 ) {
     // iOS UnifiedSidebar.atRoot (UnifiedSidebar.swift:39–41): a place root shades its row, not a conversation.
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
@@ -2157,6 +2162,7 @@ internal fun AssistantDrawer(
             settingsCount = if (narrowDrawer) settingsCount else 0,
             settingsDot = narrowDrawer && (settingsDot || settingsBadge != null),
             onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
+            tasksSplit = tasksSplit,
         )
         val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             if (narrowDrawer) {
@@ -2597,8 +2603,8 @@ internal fun ConversationRow(
     // with anything running under it (the tree's `running`, an Agent at work, #6626) spins.
     val ownStatus = session.conversationStatus()
     val leadActive = working && ownStatus != Status.NeedsYou && ownStatus != Status.Unread && ownStatus != Status.Working
-    // A hub title's day and kind ("1101 | Fix | ") in the quiet ink, so the topic is what the eye finds (iOS `titleText`); Glass.
-    val dated = if (PersonaTheme.style == AppStyle.Glass) ConversationTitle.parse(title) else null
+    // A hub title's day and kind ("1101 | Fix | ") in the quiet ink across every style, so the topic is what the eye finds.
+    val dated = ConversationTitle.parse(title)
     val resources = androidx.compose.ui.platform.LocalResources.current
     val swipe = onArchive?.takeIf { menuEnabled && !leader }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
@@ -2673,7 +2679,7 @@ internal fun ConversationRow(
         title = title, onDismiss = { menu = false },
         actions = conversationActions(androidx.compose.ui.platform.LocalResources.current, leader, session.isLive, onLeader, onCopy, onEnd,
             onArchive, onRename = onRename, onEditTags = onEditTags, onDiagnostics = onDiagnostics, onArrange = onArrange,
-            onDelete = onDelete, glass = PersonaTheme.style == AppStyle.Glass),
+            onDelete = onDelete, glass = true),
         // The long press's preview (iOS's context menu): what it last said (the row shows only the title) and when.
         preview = session.lastText?.let { persona.core.domain.plainMarkdown(it) }?.takeIf { it.isNotBlank() },
         previewCaption = historyTime(session.updated, resources),
@@ -2778,7 +2784,7 @@ private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Bool
         title = title, onDismiss = { menu = false },
         actions = conversationActions(androidx.compose.ui.platform.LocalResources.current, leader = false, live = main.isLive,
             onLeader = null, onCopy = onCopy, onEnd = onEnd, onEditTags = onEditTags, onDiagnostics = onDiagnostics,
-            glass = PersonaTheme.style == AppStyle.Glass),
+            glass = true),
     )
 }
 

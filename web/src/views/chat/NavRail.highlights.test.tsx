@@ -11,7 +11,7 @@ const finePointer = vi.hoisted(() => {
   const state = { matches: true };
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = (query: string) => ({
-    get matches() { return query === "(any-pointer: fine)" ? state.matches : true; },
+    get matches() { return query === "(pointer: coarse)" ? false : query === "(any-pointer: fine)" ? state.matches : true; },
     addEventListener() {},
     removeEventListener() {},
   });
@@ -313,7 +313,6 @@ describe("NavRail timeline highlights", () => {
 
     const css = readFileSync(resolve(import.meta.dirname, "./nav-rail.css"), "utf8");
     for (const selector of [
-      '[data-nav-compact="left"]',
       '[data-nav-side="left"] .nav-hl-active-bar',
       '[data-nav-side="left"] .nav-hl-shape',
       '[data-nav-side="left"] .nav-hl-star-dot',

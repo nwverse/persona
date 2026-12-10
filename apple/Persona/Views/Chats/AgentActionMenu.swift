@@ -149,6 +149,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             out.append(AgentActionItem(id: id, group: group))
         }
         if currentPane != .chat { add(.backToChat) }
+        if canShare { add(.share) }
         for pane in panes where pane == .files || pane == .git { add(pane == .files ? .files : .git) }
         if review { add(.review) }
         if preview { add(.preview) }
@@ -176,7 +177,6 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         // After the to-do's own entries, so Move To… reads apart from Move to Another To-do… (#11516).
         if !moveChoices.isEmpty { add(.moveTo, .session) }
         if session.loop != nil { add(.stopLoop, .session) }
-        if canShare { add(.share, .session) }
         add(.handToPersona, .session)
         if screen { add(.screen, .session) }
         add(.copyDirectory, .utilities)
@@ -265,7 +265,6 @@ nonisolated struct AgentActionLayout: Equatable, Sendable {
         // Keep both rename actions together when there is room, preserving all existing top-level actions.
         let reserved = 1 + (last == nil ? 0 : 1) // More and the destructive action
         if items.filter({ frequent.contains($0.id) }).count + reserved < Self.topLimit { frequent.insert(.autoRename) }
-        if items.filter({ frequent.contains($0.id) }).count + reserved < Self.topLimit { frequent.insert(.share) }
         top = items.filter { frequent.contains($0.id) }
         more = items.filter { !frequent.contains($0.id) && $0.id != last?.id }
         self.last = last
@@ -324,12 +323,14 @@ struct AgentActionMenuReader: View {
     var showsLinkedTodo = true
     var sides: SideSessions?
     var fromWorktreeSubmenu = false
+    /// Visible pinned Agent keys when the row sits inside the reorderable Pinned section (#26887).
+    var pinnedOrder: [SessionKey]? = nil
     let handlers: AgentMenuHandlers
 
     var body: some View {
         AgentActionMenu(facts: AgentActionFacts(session: session, model: model, currentPane: currentPane, hosted: hosted,
                                                 showsSpace: showsSpace, showsLinkedTodo: showsLinkedTodo, sides: sides),
-                        fromWorktreeSubmenu: fromWorktreeSubmenu, handlers: handlers)
+                        fromWorktreeSubmenu: fromWorktreeSubmenu, pinnedOrder: pinnedOrder, handlers: handlers)
             .equatable()
     }
 
@@ -347,10 +348,12 @@ struct AgentActionMenu: View, Equatable {
     nonisolated var facts: AgentActionFacts
     nonisolated var key: SessionKey { facts.key }
     nonisolated var fromWorktreeSubmenu = false
+    nonisolated var pinnedOrder: [SessionKey]? = nil
     nonisolated let handlers: AgentMenuHandlers
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.facts == b.facts && a.handlers === b.handlers && a.fromWorktreeSubmenu == b.fromWorktreeSubmenu
+            && a.pinnedOrder == b.pinnedOrder
     }
 
     var body: some View {
@@ -366,10 +369,22 @@ struct AgentActionMenu: View, Equatable {
                 ForEach(layout.top) { item in AnyView(row(item, now: now)) }
                 AnyView(more(layout.more, now: now))
             })
-            if let last = layout.last {
-                AnyView(Section { AnyView(row(last, now: now)) })
+            if pinnedOrder != nil || layout.last != nil {
+                trailingSections(last: layout.last, now: now)
             }
         }
+    }
+
+    @inline(never)
+    private func trailingSections(last: AgentActionItem?, now: @escaping () -> Session?) -> AnyView {
+        AnyView(Group {
+            if let pinnedOrder {
+                PinnedAgentOrderMenu(key: facts.key, shown: pinnedOrder)
+            }
+            if let last {
+                Section { AnyView(row(last, now: now)) }
+            }
+        })
     }
 
     /// More: the items the top level leaves out, in the inventory's order and sections. A nested menu keeps the items

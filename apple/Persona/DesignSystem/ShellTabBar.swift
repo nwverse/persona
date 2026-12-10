@@ -1,99 +1,16 @@
 import SwiftUI
 
-/// The phone's tab bar in the Tab Bar layout (#24480, `NavigationLayout.tabs`): the places flat along the foot, Agents,
-/// Assistant, Messages when it is on, then More, each its symbol only, the chosen one in the text color and the others in
-/// the quiet one, with no capsule and no box round the chosen one (docs/apple/ios.md "Tab Bar layout"). The chosen
-/// Assistant shows the persona's face, as the iPhone Duo's tab bar does. Counts rest at the symbol's top trailing corner
-/// (`TabBarCount`): the Agents that need the user and Persona's own; More shows a dot while a page under it waits on the
-/// user (`ShellTabBar.moreWaits`).
-///
-/// A bar of fixed items (docs/design/DESIGN_SYSTEM.md 6.2): the default text size at every size, each item's name shown
-/// large on a long press, one container VoiceOver reads as a tab bar with each item's name and whether it is chosen.
-struct ShellTabBar: View {
+/// The phone's places in the Tab Bar layout (#24480, `NavigationLayout.tabs`): Assistant, Agents, Messages when it is
+/// on, the pinned pages, then More. The system draws them (`ShellSystemTabs`, #26754): one list here, because the
+/// drawer shows the same places over its chats and the two must not drift.
+enum ShellTabBar {
     enum Item: Hashable, CaseIterable {
         case agents, assistant, messages, more
 
-        /// The places, in the owner's order (2026-12-06): Agents, Assistant, Messages while it is on, then More.
-        /// One list, because the drawer shows the same places over its chats and the two must not drift (#24480).
+        /// The places, in the owner's order (2026-12-08, #25980): Assistant, Agents, Messages while it is on, then
+        /// More — the Persona conversation on the left and Agents beside it. Pinned pages go between Agents and More.
         static func places(messages: Bool) -> [Item] {
-            messages ? [.agents, .assistant, .messages, .more] : [.agents, .assistant, .more]
-        }
-    }
-
-    let items: [Item]
-    let chosen: Item
-    /// A page under More waits on the user (its count is a needs-you one): a dot on More.
-    var moreWaits = false
-    var select: (Item) -> Void
-
-    var body: some View {
-        HStack(spacing: Theme.Space.flush) {
-            ForEach(items, id: \.self) { item in
-                button(item)
-            }
-        }
-        .padding(.horizontal, Theme.Space.l)
-        // The bar's own height and no more: it is drawn on the shell, whose foot already stands clear of the home
-        // indicator, so asking for that room again left the symbols a whole indicator's height too high (12-07).
-        .frame(height: Theme.Shell.tabBarHeight)
-        .frame(maxWidth: .infinity)
-        .background(alignment: .top) {
-            // The page fades in under the bar, so a row scrolled behind it never meets the symbols (it has no bar of
-            // its own). It keeps to the bar's own room: ignoring the bottom safe area here took the row down into the
-            // home indicator, where the symbols were cut off.
-            LinearGradient(colors: [Color.clear, Theme.pageBackground], startPoint: .top, endPoint: .center)
-                .allowsHitTesting(false)
-        }
-        .dynamicTypeSize(Theme.Shell.switchTypeSize)
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(.isTabBar)
-        .accessibilityIdentifier("shell-tab-bar")
-    }
-
-    private func button(_ item: Item) -> some View {
-        let selected = item == chosen
-        return Button {
-            Haptics.tap()
-            select(item)
-        } label: {
-            glyph(item, selected: selected)
-                .overlay(alignment: .topTrailing) { badge(item) }
-                .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Self.title(item))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityShowsLargeContentViewer { ThemedIcon(Self.symbol(item)); Text(Self.title(item)) }
-        .accessibilityIdentifier("shell-tab-" + Self.id(item))
-    }
-
-    @ViewBuilder private func glyph(_ item: Item, selected: Bool) -> some View {
-        if selected, item == .assistant {
-            TabBarPersonaFace()
-        } else {
-            ThemedIcon(Self.symbol(item))
-                .font(Theme.Font.heading)
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .frame(width: Theme.Size.well, height: Theme.Size.well)
-        }
-    }
-
-    @ViewBuilder private func badge(_ item: Item) -> some View {
-        switch item {
-        case .agents, .assistant:
-            TabBarBadge(tab: item == .agents ? .chats : .assistant)
-        case .more:
-            if moreWaits {
-                Circle()
-                    .fill(Theme.tabBarBadge)
-                    .frame(width: Theme.Size.dot, height: Theme.Size.dot)
-                    .tabBarBadgeSpot()
-                    .accessibilityLabel(String(localized: "shell.tabs.more.waits", defaultValue: "Something here needs you",
-                                               comment: "VoiceOver: a dot on the More tab, a page under it waits on the user"))
-            }
-        case .messages:
-            EmptyView()
+            messages ? [.assistant, .agents, .messages, .more] : [.assistant, .agents, .more]
         }
     }
 
@@ -115,7 +32,7 @@ struct ShellTabBar: View {
         }
     }
 
-    /// A place's stable name for accessibility identifiers (the drawer writes the same ones, #24480).
+    /// A place's stable name for accessibility identifiers (the drawer writes `shell-tab-<id>`, #24480).
     static func id(_ item: Item) -> String {
         switch item {
         case .agents: "agents"
@@ -123,5 +40,91 @@ struct ShellTabBar: View {
         case .messages: "messages"
         case .more: "more"
         }
+    }
+}
+
+/// What the system tab bar has chosen (`ShellSystemTabs`): a page of the shell, a pin by key, or More.
+enum ShellTabChoice: Hashable {
+    case page(Int)
+    case pin(String)
+    case more
+
+    /// What `shell` has in front.
+    @MainActor init(_ shell: ShellState) {
+        if shell.moreShown { self = .more } else if let pin = shell.pinShown { self = .pin(pin) } else { self = .page(shell.page) }
+    }
+
+    /// Puts it in front: the shell stays the one answer to what is in front (`ShellState.page`, docs/apple/shell.md).
+    @MainActor func apply(to shell: ShellState) {
+        switch self {
+        case .page(let p): shell.select(p, animated: false)
+        case .pin(let key): shell.showPin(key)
+        case .more: shell.showMore()
+        }
+    }
+}
+
+/// The Tab Bar layout on an iPhone (#26754, the owner's decision of 2026-12-09): the system `TabView` and its tab bar —
+/// Liquid Glass floating over the content on iOS 26 and later, minimised as a list scrolls down, the overflow the
+/// system's — as the open iPhone Duo keeps it (#10362). The Assistant page is the app's front door, not just a chat, so
+/// it keeps the bar with its floating composer standing over it (#27743, the owner, 2026-12-10): the places stay in
+/// sight where the app opens, the bar shrinks while older messages are read, and the keyboard covers it while typing.
+/// An Agent's chat pushed over Agents takes the bar away with the push (`hidesTabBarWhenShown`), so its composer stands
+/// alone at the foot.
+struct ShellSystemTabs: View {
+    let shell: ShellState
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let pins = TabPins.shown(model: model)
+        TabView(selection: Binding(get: { ShellTabChoice(shell) }, set: { $0.apply(to: shell) })) {
+            Tab(ShellTabBar.title(.assistant), systemImage: ShellTabBar.symbol(.assistant), value: ShellTabChoice.page(0)) {
+                // The front door: the bar stays under its composer (#27743).
+                AssistantView()
+            }
+            .badge(model.badges.assistant ?? 0)
+            Tab(ShellTabBar.title(.agents), systemImage: ShellTabBar.symbol(.agents), value: ShellTabChoice.page(1)) {
+                ChatsView()
+            }
+            .badge(model.agentsWaiting ?? 0)
+            if MessagesPreference.shared.shows {
+                Tab(ShellTabBar.title(.messages), systemImage: ShellTabBar.symbol(.messages), value: ShellTabChoice.page(2)) {
+                    MessagesView()
+                }
+            }
+            ForEach(pins) { card in
+                Tab(card.title, systemImage: card.symbol, value: ShellTabChoice.pin(card.id)) {
+                    PinnedPlace(card: card)
+                }
+                .badge(card.needs ? card.count : 0)
+            }
+            Tab(ShellTabBar.title(.more), systemImage: ShellTabBar.symbol(.more), value: ShellTabChoice.more) {
+                MoreTab()
+            }
+            .badge(moreWaits ? Text("•") : nil)
+        }
+        .modifier(MinimizesOnScroll())
+        // Which pins this phone shows, from the list and More's cards.
+        .onChange(of: pins.map(\.id), initial: true) { _, keys in shell.setPins(keys) }
+    }
+
+    /// The dot on More: a page under it waits on the owner. Every card that draws a needs-you count is counted here,
+    /// or the dot told the owner about the Inbox and said nothing about the to-dos waiting one tap away (#24865's
+    /// review); `MorePage.card` is where a card's count is marked needs-you.
+    private var moreWaits: Bool { InboxStore.shared.unreadCount > 0 || (model.todoNavigationCount ?? 0) > 0 }
+}
+
+/// The bar minimises as a list scrolls down (iOS 26 and later, the system's behaviour); earlier it stays as it is.
+private struct MinimizesOnScroll: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            content.tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }

@@ -1,9 +1,12 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -42,10 +45,11 @@ func TestCompactRecoveryDeliveryRetryAndRestart(t *testing.T) {
 	}
 	n.state = newState()
 	n.state.merge(reloaded)
-	answer := contextAnswer{RecoveryID: loaded.RecoveryPending, Recovery: `<persona-context checkpoint="test">recovery</persona-context>`}
+	// A manager on the previous format still sends an opaque block with the same recovery ID.
+	answer := contextAnswer{RecoveryID: loaded.RecoveryPending, Recovery: `<persona-context kind="context" title="Compaction recovery" checkpoint="` + loaded.RecoveryPending + `">Recovery records</persona-context>`}
 	first, _ := n.turnContext(id, answer) // failed delivery: no commit
 	second, commit := n.turnContext(id, answer)
-	if first != second || !strings.Contains(second, "recovery") {
+	if first != second || !strings.Contains(second, answer.Recovery) {
 		t.Fatal("failed delivery consumed recovery")
 	}
 	commit()
@@ -53,7 +57,7 @@ func TestCompactRecoveryDeliveryRetryAndRestart(t *testing.T) {
 	if st.RecoveryPending != "" {
 		t.Fatal("confirmed delivery did not consume recovery")
 	}
-	if duplicate, _ := n.turnContext(id, answer); strings.Contains(duplicate, "recovery") {
+	if duplicate, _ := n.turnContext(id, answer); strings.Contains(duplicate, answer.Recovery) {
 		t.Fatal("consumed checkpoint was delivered twice")
 	}
 	n.contextCompacted(id)
@@ -84,6 +88,31 @@ func TestCompactRecoverySummaryInstructionsReachRuntimes(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(args[1], "compact_prompt=")), &decoded); err != nil || decoded != instructions {
 		t.Fatalf("Codex compact prompt: %v %q", err, decoded)
+	}
+
+	// External runtimes (e.g. Antigravity) also receive the aligned compact instructions.
+	rn, hub := runtimeNode(t)
+	assistantHub(hub)
+	rtID := agyAgent + "-" + id
+	cwd := filepath.Join(rn.home, ".persona", "assistant")
+	rn.state.put(rtID, sessionState{Launcher: agyAgent, Cwd: cwd, CompactInstructions: instructions})
+	host := dialAgyCompanionForStoppedTest(t, rn, rtID, time.Now().Add(-time.Minute))
+	var gotText string
+	setRuntimeAnswer(host, func(method string, raw json.RawMessage) (any, error) {
+		if method == "session.send" {
+			var p struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			gotText = p.Text
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	if err := rn.assistantCompactRuntime(context.Background(), rtID, false); err != nil {
+		t.Fatalf("assistantCompactRuntime: %v", err)
+	}
+	if gotText != "/compact "+instructions {
+		t.Fatalf("runtime compact text = %q, want %q", gotText, "/compact "+instructions)
 	}
 }
 

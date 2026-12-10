@@ -616,6 +616,7 @@
       "tokens": [
         ".jarvis",
         "jarvis-context",
+        "jarvis-file",
         "jarvisd",
         "options.jarvisdBin"
       ],
@@ -1672,6 +1673,22 @@
       "tokens": [
         "jarvis",
         "mcp_jarvis_kb_get"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/antigravity/test/guest-isolation.test.js": {
+      "reason": "Regression fixture: the legacy MCP server key must be denied and never unwrapped.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/antigravity/test/map.test.js": {
+      "reason": "Regression fixture: the legacy MCP server key must be denied and never unwrapped.",
+      "tokens": [
+        "jarvis"
       ],
       "path_tokens": [],
       "external_refs": []

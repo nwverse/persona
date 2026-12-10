@@ -164,6 +164,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		Removing      bool `json:"removing"`
 		BranchDeleted bool `json:"branchDeleted"`
 	}
+	var removedCommonDir string
 	if folderComposerWorkspace(w) && strings.HasPrefix(id, "folder:") {
 		err = o.c.Call(ctx, 2*time.Minute, "folderWorkspace.delete", map[string]any{
 			"folderWorkspaceId": strings.TrimPrefix(id, "folder:"), "requireUniqueId": true}, &result)
@@ -176,8 +177,20 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 		}
 		result.Removed, result.BranchDeleted = removed.Removed, removed.BranchDeleted
 	} else {
-		err = o.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + id, "hostId": "local",
-			"deleteBranch": in.DeleteBranch, "force": in.Force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
+		n.harvestWorktreeTargetCache(ctx, w.Path)
+		removedCommonDir, _, _ = resolveWorktreeGitInfo(ctx, w.Path)
+		seeded := prepareSeededWorktreeRemoval(w.Path)
+		callRM := func() error {
+			return o.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + id, "hostId": "local",
+				"deleteBranch": in.DeleteBranch, "force": in.Force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
+		}
+		err = callRM()
+		if err != nil {
+			var rpcErr *orcart.Error
+			if errors.As(err, &rpcErr) && rpcErr.Code != "runtime_timeout" && removeSeededPaths(seeded) {
+				err = callRM()
+			}
+		}
 	}
 	if err != nil {
 		// A transport error after dispatch cannot establish whether the runtime mutated anything.
@@ -200,6 +213,9 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 	}
 	// Even a runtime completion acknowledgement must agree with the host-owned catalog and checkout disappearance.
 	completed := n.reconcileComposerDeletion(ctx, prior)
+	if completed.Removed && removedCommonDir != "" {
+		n.pruneOrphanWorktreeCacheByCommon(ctx, removedCommonDir)
+	}
 	completed.BranchDeleted = result.BranchDeleted
 	_ = n.refreshHosts(ctx, o)
 	return completed, nil

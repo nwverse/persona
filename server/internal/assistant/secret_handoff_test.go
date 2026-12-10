@@ -155,7 +155,7 @@ type handoffRig struct {
 	stages int
 }
 
-func newHandoffRig(t *testing.T) *handoffRig {
+func newHandoffRig(t *testing.T, configure ...func(*handoffRig)) *handoffRig {
 	t.Helper()
 	r := &handoffRig{t: t, f: newFakeHub(), secrets: &handoffSecretsFake{}}
 	r.f.sessions["box"], r.f.sessions["server"] = nil, nil
@@ -171,6 +171,11 @@ func newHandoffRig(t *testing.T) *handoffRig {
 		t.Fatal(err)
 	}
 	box.call = r.node
+	for _, setup := range configure {
+		if setup != nil {
+			setup(r)
+		}
+	}
 	mem := newFleetMem()
 	r.s = withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: r.logf, Devices: r.devs}))
 	r.s.refs = r.secrets
@@ -394,9 +399,7 @@ func TestHandoffNotApprovedStartsNothing(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newHandoffRig(t)
 			if c.answer == nil {
-				old := handoffCardWait
-				handoffCardWait = 300 * time.Millisecond
-				t.Cleanup(func() { handoffCardWait = old })
+				shorten(t, &handoffCardWait, 20*time.Millisecond)
 			}
 			done := r.start(handoffArgs)
 			ix := r.card()
@@ -448,9 +451,7 @@ func TestHandoffExpiredExplainsWaitAndPushOutcome(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newHandoffRig(t)
-			old := handoffCardWait
-			handoffCardWait = 300 * time.Millisecond
-			t.Cleanup(func() { handoffCardWait = old })
+			shorten(t, &handoffCardWait, 20*time.Millisecond)
 			r.f.mu.Lock()
 			r.f.notifyResult, r.f.refuseNotify = c.res, c.err
 			r.f.mu.Unlock()
@@ -521,10 +522,7 @@ func TestHandoffRefusedBeforeTheCard(t *testing.T) {
 		{"another agent", `{"machine":"box","cwd":"/code/app","prompt":"x","launcher":"codex","secret_env":{"KEY":"op://Dev/x/y1"}}`, "only to Claude Code", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			r := newHandoffRig(t)
-			if c.setup != nil {
-				c.setup(r)
-			}
+			r := newHandoffRig(t, c.setup)
 			answer, errText := r.answer(r.start(c.args))
 			if !strings.Contains(errText, c.want) || !strings.Contains(errText, "no agent was started") {
 				t.Fatalf("answer %q, error %q, want %q", answer, errText, c.want)

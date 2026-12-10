@@ -69,15 +69,28 @@ func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_us
 // checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.Private || ix.cannotUndo() {
+		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
 }
 
+// HasVoiceLintHardBlocks reports whether the card carries at least one deterministic hard-block lint finding.
+func (ix Interaction) HasVoiceLintHardBlocks() bool {
+	return ix.LintReport != nil && len(ix.LintReport.HardBlocks) > 0
+}
+
 // HasQuestionBody reports whether the card carries a non-blank preview to read before answering.
 func (ix Interaction) HasQuestionBody() bool {
 	return slices.ContainsFunc(ix.Questions, func(q Question) bool { return strings.TrimSpace(q.Body) != "" })
+}
+
+// HasOptionPreview reports whether an option of the card shows what it would look like (QuestionOption.Preview):
+// like a body, something to look at before answering, so a notification's one tap does not answer it.
+func (ix Interaction) HasOptionPreview() bool {
+	return slices.ContainsFunc(ix.Questions, func(q Question) bool {
+		return slices.ContainsFunc(q.Options, func(o QuestionOption) bool { return strings.TrimSpace(o.Preview) != "" })
+	})
 }
 
 // WithoutQuestionBodies removes manager-owned previews at an untrusted interaction ingress.
@@ -103,6 +116,10 @@ type QuestionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Action      string `json:"action,omitempty"` // Optional triage intent; empty means a normal answer.
+	// Preview is what the option would look like (a mockup, a snippet, a config), as the asker drew it: Claude Code's
+	// AskUserQuestion `preview`, which T3 Code passes on too. Plain text the clients show whole, in monospace, under the
+	// option; absent when the asker gave none.
+	Preview string `json:"preview,omitempty"`
 }
 
 type Question struct {
@@ -167,6 +184,10 @@ type GatedCommandSummary struct {
 }
 
 type Interaction struct {
+	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
+	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
+	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
 	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
 	// CanAnswerWorking advertises native question or protocol in-turn delivery.
@@ -222,6 +243,10 @@ type Interaction struct {
 	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
+	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
+	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
+	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.
+	ReadOnlyCommand bool `json:"read_only_command,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
 	PlanThen string `json:"plan_then,omitempty"`
 	// EditableText is the outgoing body text an eligible Lark send/reply approval card (Claude Code Bash PreToolUse,
@@ -234,6 +259,12 @@ type Interaction struct {
 	// untrusted runtimes, nodes, and hub/extension bridges cannot declare them.
 	SenderOptions []SenderOption `json:"sender_options,omitempty"`
 	DefaultSender SenderKey      `json:"default_sender,omitempty"`
+	// LintReport holds the server-computed deterministic voice and fact lint findings for an outbound approval card.
+	// Manager-owned: untrusted runtimes, nodes, and extension bridges cannot declare it.
+	LintReport *VoiceLintReport `json:"lint_report,omitempty"`
+	// DraftSHA256 is the lowercase hex SHA-256 digest of the canonical outgoing text frozen on this card.
+	// Manager-owned: untrusted runtimes, nodes, and extension bridges cannot declare it.
+	DraftSHA256 string `json:"draft_sha256,omitempty"`
 	// OutwardWrite marks a permission card raised by a trusted connector gate for an outward write acting as
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
@@ -454,8 +485,15 @@ type Resolution struct {
 	Mode     string            `json:"mode,omitempty"`
 	Feedback string            `json:"feedback,omitempty"`
 	Allow    *bool             `json:"allow,omitempty"`
-	Always   bool              `json:"always,omitempty"`
-	Message  string            `json:"message,omitempty"`
+	// ReceiptMessage is the complete, localized, actor-attributed receipt for a card outcome. On a plan or
+	// permission denial the node hook feeds it to the child Agent as the tool-error text. On an allow, plan
+	// approval or question answer it records the same attribution that the manager sends to the session as a
+	// steering message, because a native successful response has no free-text model field. The manager renders it
+	// through assistant/cardreceipt; a node uses the denial form verbatim instead of composing its own prefix.
+	// Absent on resolutions from older managers; newer nodes fall back to their legacy composition.
+	ReceiptMessage string `json:"receipt_message,omitempty"`
+	Always         bool   `json:"always,omitempty"`
+	Message        string `json:"message,omitempty"`
 	// EditedText is the replacement body text on a plain Allow of an editable_text card, and nothing else in the
 	// answer: no route, target, recipients, tool or other arguments can be changed from the card.
 	EditedText string `json:"edited_text,omitempty"`
@@ -465,8 +503,14 @@ type Resolution struct {
 	EditedFrom string `json:"edited_from,omitempty"`
 	// SelectedSender names the SenderOption.Key chosen by the owner when allowing a card with SenderOptions.
 	SelectedSender SenderKey `json:"selected_sender,omitempty"`
-	Keys           []string  `json:"keys,omitempty"`
-	Text           string    `json:"text,omitempty"`
+	// AckHardBlocks records that the owner explicitly acknowledged voice-lint hard blocks before allowing an outbound send.
+	AckHardBlocks bool `json:"ack_hard_blocks,omitempty"`
+	// ApprovedTextSHA256 is the lowercase hex SHA-256 digest of the exact approved outgoing text shown to the owner.
+	ApprovedTextSHA256 string `json:"approved_text_sha256,omitempty"`
+	// EditReason optionally classifies why the owner edited or declined an outbound draft.
+	EditReason VoiceLintEditReason `json:"edit_reason,omitempty"`
+	Keys       []string            `json:"keys,omitempty"`
+	Text       string              `json:"text,omitempty"`
 	// AnsweredBy is who answered when it was not the user in the app: AnsweredByAssistant for a question the
 	// assistant answered on their behalf (docs/assistant/assistant.md), AnsweredByTerminal for a terminal-decided
 	// dismissal, and AnsweredByDefault for recommended options taken at a deadline. Absent when the user answered.

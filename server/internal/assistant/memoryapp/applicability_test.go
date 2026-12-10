@@ -9,10 +9,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// H1: the optional where/who/when applicability triple decodes and validates at
-// the entry boundary. Absent blocks decode as nil with ok; a well-formed triple
-// maps to the proto contract; every malformed / unknown-enum / over-bounds block
-// makes Validate reject the entry (the root batch then drops it alone).
+// H1/H2.5-1: the optional where/who/when applicability triple decodes and
+// validates at the entry boundary. Absent blocks decode as nil; a well-formed
+// triple maps to the proto contract. A malformed block ignores that one
+// dimension while the entry and the other dimensions survive; only an
+// entry-base rule violation rejects the whole entry.
 
 // A well-formed triple with every collection and both date and event ends maps
 // through with its values intact.
@@ -76,8 +77,9 @@ func TestDecodeApplicabilityValidTriple(t *testing.T) {
 	}
 }
 
-// Every malformed applicability block makes Validate reject the entry: the root
-// batch drops that one entry while the page and siblings survive.
+// Every malformed applicability block is ignored as that one dimension: the
+// entry stays valid (ok true), the broken block is nil and exactly one
+// aggregate reason is recorded.
 func TestValidateMalformedApplicability(t *testing.T) {
 	tooManyPlaces := make([]wire.MemoryPlaceRef, applicabilityPlacesMost+1)
 	for i := range tooManyPlaces {
@@ -90,7 +92,7 @@ func TestValidateMalformedApplicability(t *testing.T) {
 		"where unknown place kind": {ID: "qa-bad", Text: "qa: bad place kind", Status: "active",
 			Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "continent", ID: "qa-x"}}}},
 		"where bad place id": {ID: "qa-bad", Text: "qa: bad place id", Status: "active",
-			Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "bad id!"}}}},
+			Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "bad\x00id"}}}},
 		"where empty place id": {ID: "qa-bad", Text: "qa: empty place id", Status: "active",
 			Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: ""}}}},
 		"where overlong place name": {ID: "qa-bad", Text: "qa: long name", Status: "active",
@@ -124,8 +126,15 @@ func TestValidateMalformedApplicability(t *testing.T) {
 	}
 	for name, bad := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, _, _, ok := Validate(bad); ok {
-				t.Fatal("malformed applicability block was accepted; the entry must be dropped alone")
+			where, who, when, ok, drops := ValidateReported(bad)
+			if !ok {
+				t.Fatal("a malformed dimension must not drop the whole entry")
+			}
+			if len(drops) != 1 {
+				t.Fatalf("drops = %v, want exactly one dimension/reason", drops)
+			}
+			if where != nil && bad.Where != nil || who != nil && bad.Who != nil || when != nil && bad.When != nil {
+				t.Fatalf("the invalid dimension was not nulled: where=%+v who=%+v when=%+v", where, who, when)
 			}
 		})
 	}
@@ -167,5 +176,34 @@ func TestValidateScalarRules(t *testing.T) {
 		Categories: []string{"finance"}, Facet: "world", Subjects: []string{"budget envelope"}}
 	if _, _, _, ok := Validate(valid); !ok {
 		t.Fatal("a valid entry was rejected")
+	}
+}
+
+// Reincluded is an optional third place set with the same bounds and entry-local
+// validation as places/excluded: absent or empty is compatible, 33 items or one
+// malformed item drops this entry alone.
+func TestDecodeWhereReincluded(t *testing.T) {
+	valid := wire.MemoryWhere{Mode: "unstated",
+		Reincluded: []wire.MemoryPlaceRef{{Kind: "task", ID: "qa-task-y", Name: "QA task Y"}}}
+	where, ok := whereOf(&valid)
+	if !ok || len(where.Reincluded) != 1 || where.Reincluded[0].ID != "qa-task-y" {
+		t.Fatalf("reincluded = %+v, ok %v", where, ok)
+	}
+	empty := wire.MemoryWhere{Mode: "unstated"}
+	if where, ok := whereOf(&empty); !ok || len(where.Reincluded) != 0 {
+		t.Fatalf("empty reincluded: %+v, ok %v", where, ok)
+	}
+	tooMany := wire.MemoryWhere{Mode: "unstated", Reincluded: make([]wire.MemoryPlaceRef, applicabilityPlacesMost+1)}
+	for i := range tooMany.Reincluded {
+		tooMany.Reincluded[i] = wire.MemoryPlaceRef{Kind: "project", ID: "qa-project"}
+	}
+	if _, ok := whereOf(&tooMany); ok {
+		t.Fatal("33 reincluded places were accepted")
+	}
+	badItem := wire.MemoryWhere{Mode: "unstated", Reincluded: []wire.MemoryPlaceRef{
+		{Kind: "task", ID: "qa-task-ok"}, {Kind: "continent", ID: "qa-place"},
+	}}
+	if _, ok := whereOf(&badItem); ok {
+		t.Fatal("an invalid reincluded item was accepted")
 	}
 }

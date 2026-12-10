@@ -22,7 +22,6 @@ const (
 var (
 	inboxBareCmdRe      = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	inboxHelpSubcmdRe   = lazyre.New(`^[A-Za-z0-9+][A-Za-z0-9_+-]{0,63}$`)
-	inboxJqEnvBuiltinRe = lazyre.New(`(^|[^.\w])env\b|\$ENV\b|(^|[^.\w])(import|include)\s+"`)
 	inboxNumericFlagRe  = lazyre.New(`^[-+][0-9]+$`)
 	inboxCountArgRe     = lazyre.New(`^[+-]?[0-9]+[bBkKmMgGtTpPeEzZyY]*$`)
 	inboxGitShortNumRe  = lazyre.New(`^-[0-9]+$`)
@@ -1947,7 +1946,7 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 	if !hasFilter {
 		return false
 	}
-	if inboxJqEnvBuiltinRe.MatchString(filter) {
+	if inboxJqFilterUsesEnvOrImport(filter) {
 		return false
 	}
 	for _, f := range files {
@@ -1956,6 +1955,229 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 		}
 	}
 	return true
+}
+
+// inboxJqFilterUsesEnvOrImport reports whether a jq filter may invoke the env builtin, read $ENV,
+// or load modules via import/include (including inside \(...) string interpolations or {$ENV} shorthand).
+// It distinguishes string literals ("env"), field access (.env), literal object keys/shorthand ({env: expr},
+// {name, env} which reads .env), and lowercase user variables ($env), while failing closed on unclosed strings,
+// unbalanced delimiters, NUL bytes, backslash-newline comment continuations (jq 1.8+), or bare CR.
+func inboxJqFilterUsesEnvOrImport(filter string) bool {
+	if strings.IndexByte(filter, 0) >= 0 {
+		return true
+	}
+	type jqFrame struct {
+		kind      byte
+		expectKey bool
+	}
+	var stack []jqFrame
+	inString := false
+	isIdentStart := func(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+	isIdentCont := func(b byte) bool { return isIdentStart(b) || (b >= '0' && b <= '9') }
+	clearObjKey := func() {
+		if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+			stack[len(stack)-1].expectKey = false
+		}
+	}
+	// skipComment advances past a '#' comment to (not including) '\n', failing closed on bare CR
+	// or a trailing backslash before newline (jq 1.8.0+ Tcl-style multiline comment continuation).
+	skipComment := func(pos int) (int, bool) {
+		for pos < len(filter) && filter[pos] != '\n' {
+			if filter[pos] == '\r' {
+				if pos+1 >= len(filter) || filter[pos+1] != '\n' {
+					return pos, true
+				}
+				if pos > 0 && filter[pos-1] == '\\' {
+					return pos, true
+				}
+				pos++
+				break
+			}
+			pos++
+		}
+		if pos < len(filter) && filter[pos] == '\n' && pos > 0 && filter[pos-1] == '\\' {
+			return pos, true
+		}
+		return pos, false
+	}
+	nextNonTriviaEndsObjKey := func(pos int) (bool, bool) {
+		for pos < len(filter) {
+			switch filter[pos] {
+			case ' ', '\t', '\n':
+				pos++
+			case '\r':
+				if pos+1 >= len(filter) || filter[pos+1] != '\n' {
+					return false, true
+				}
+				pos++
+			case '#':
+				var bad bool
+				pos, bad = skipComment(pos)
+				if bad {
+					return false, true
+				}
+			case ':':
+				return pos+1 >= len(filter) || filter[pos+1] != ':', false
+			case ',', '}':
+				return true, false
+			default:
+				return false, false
+			}
+		}
+		return false, false
+	}
+
+	for i := 0; i < len(filter); {
+		if inString {
+			c := filter[i]
+			switch c {
+			case '\\':
+				if i+1 >= len(filter) || filter[i+1] == '\n' || filter[i+1] == '\r' {
+					return true
+				}
+				if filter[i+1] == '(' {
+					stack = append(stack, jqFrame{kind: 's'})
+					inString = false
+					i += 2
+					continue
+				}
+				i += 2
+			case '"':
+				inString = false
+				i++
+			case '\n', '\r':
+				return true
+			default:
+				i++
+			}
+			continue
+		}
+
+		c := filter[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n':
+			i++
+		case c == '\r':
+			if i+1 >= len(filter) || filter[i+1] != '\n' {
+				return true
+			}
+			i++
+		case c == '#':
+			var bad bool
+			i, bad = skipComment(i)
+			if bad {
+				return true
+			}
+		case c == '"':
+			clearObjKey()
+			inString = true
+			i++
+		case c == '{':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '{', expectKey: true})
+			i++
+		case c == '}':
+			if len(stack) == 0 || stack[len(stack)-1].kind != '{' {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			i++
+		case c == '[':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '['})
+			i++
+		case c == ']':
+			if len(stack) == 0 || stack[len(stack)-1].kind != '[' {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			i++
+		case c == '(':
+			clearObjKey()
+			stack = append(stack, jqFrame{kind: '('})
+			i++
+		case c == ')':
+			if len(stack) == 0 {
+				return true
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.kind == 's' {
+				inString = true
+			} else if top.kind != '(' {
+				return true
+			}
+			i++
+		case c == ',':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				stack[len(stack)-1].expectKey = true
+			}
+			i++
+		case c == ':':
+			clearObjKey()
+			i++
+		case c == '$':
+			clearObjKey()
+			start := i + 1
+			j := start
+			for j < len(filter) && isIdentCont(filter[j]) {
+				j++
+			}
+			if filter[start:j] == "ENV" {
+				return true
+			}
+			i = j
+		case c >= '0' && c <= '9':
+			clearObjKey()
+			for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+				i++
+			}
+			if i < len(filter) && filter[i] == '.' && i+1 < len(filter) && filter[i+1] >= '0' && filter[i+1] <= '9' {
+				i++
+				for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+					i++
+				}
+			}
+			if i < len(filter) && (filter[i] == 'e' || filter[i] == 'E') {
+				exp := i + 1
+				if exp < len(filter) && (filter[exp] == '+' || filter[exp] == '-') {
+					exp++
+				}
+				if exp < len(filter) && filter[exp] >= '0' && filter[exp] <= '9' {
+					i = exp
+					for i < len(filter) && filter[i] >= '0' && filter[i] <= '9' {
+						i++
+					}
+				}
+			}
+		case isIdentStart(c):
+			atObjKey := len(stack) > 0 && stack[len(stack)-1].kind == '{' && stack[len(stack)-1].expectKey
+			clearObjKey()
+			start := i
+			for i < len(filter) && isIdentCont(filter[i]) {
+				i++
+			}
+			ident := filter[start:i]
+			if ident == "env" || ident == "import" || ident == "include" {
+				prevWasFieldDot := start > 0 && filter[start-1] == '.' && (start < 2 || filter[start-2] != '.')
+				if prevWasFieldDot {
+					continue
+				}
+				if atObjKey {
+					endsKey, bad := nextNonTriviaEndsObjKey(i)
+					if bad || !endsKey {
+						return true
+					}
+					continue
+				}
+				return true
+			}
+		default:
+			clearObjKey()
+			i++
+		}
+	}
+	return inString || len(stack) != 0
 }
 
 type inboxPosArg struct {
@@ -2594,6 +2816,12 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return inboxCheckGitTag(subArgs)
 	case "symbolic-ref":
 		return inboxCheckGitSymbolicRef(subArgs)
+	case "stash":
+		return n.inboxCheckGitStash(subArgs, gitCwd)
+	case "worktree":
+		return inboxCheckGitWorktree(subArgs)
+	case "reflog":
+		return n.inboxCheckGitReflog(subArgs, gitCwd)
 	case "grep":
 		return n.inboxCheckGitGrep(subArgs, gitCwd)
 	case "blame", "annotate":
@@ -2604,7 +2832,7 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return n.inboxCheckGitLsTree(subArgs, gitCwd)
 	case "ls-files":
 		return n.inboxCheckGitLsFiles(subArgs, gitCwd)
-	case "rev-parse", "rev-list", "describe", "merge-base", "name-rev", "for-each-ref", "show-ref":
+	case "rev-parse", "rev-list", "describe", "merge-base", "name-rev", "for-each-ref", "show-ref", "cherry":
 		return n.inboxCheckGitReadOnlyPlumbing(sub, subArgs, gitCwd)
 	default:
 		return false
@@ -2861,6 +3089,10 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 				"--all-match", "--no-walk", "--patch-with-stat", "--compact-summary", "--histogram", "--patience",
 				"--unified", "--abbrev", "--pretty", "--submodule", "--color-moved":
 				// Optional-value flags accept inline "=value" only so they cannot swallow a following pathspec.
+			case "--include-untracked", "--only-untracked":
+				if sub != "stash-show" || inline {
+					return false
+				}
 			case "--relative":
 				if inline && val != "" {
 					if !n.inboxGitPathspecAllowed(val, gitCwd, false) {
@@ -2997,9 +3229,15 @@ func inboxCheckGitBranch(args []string) bool {
 				hasList = true
 			case "--all", "--remotes", "--verbose", "--show-current",
 				"--color", "--no-color", "--abbrev", "--no-abbrev",
-				"--column", "--no-column", "--ignore-case", "--omit-empty",
-				"--merged", "--no-merged":
-			case "--contains", "--no-contains", "--points-at", "--sort", "--format":
+				"--column", "--no-column", "--ignore-case", "--omit-empty":
+			case "--merged", "--no-merged":
+				hasList = true
+			case "--contains", "--no-contains", "--points-at":
+				hasList = true
+				if !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+			case "--sort", "--format":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -3036,12 +3274,15 @@ func inboxCheckGitTag(args []string) bool {
 		return true
 	}
 	hasList := false
+	posCount := 0
+	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
-			break
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
 		}
-		if strings.HasPrefix(arg, "--") {
+		if !afterEnd && strings.HasPrefix(arg, "--") {
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--list":
@@ -3049,8 +3290,15 @@ func inboxCheckGitTag(args []string) bool {
 					return false
 				}
 				hasList = true
-			case "--color", "--no-color", "--column", "--no-column", "--ignore-case", "--merged", "--no-merged":
-			case "--sort", "--format", "--contains", "--no-contains", "--points-at":
+			case "--color", "--no-color", "--column", "--no-column", "--ignore-case":
+			case "--merged", "--no-merged":
+				hasList = true
+			case "--contains", "--no-contains", "--points-at":
+				hasList = true
+				if !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+			case "--sort", "--format":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -3063,13 +3311,19 @@ func inboxCheckGitTag(args []string) bool {
 			}
 			continue
 		}
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'l':
 					hasList = true
 				case 'i':
 				case 'n':
+					for k := j + 1; k < len(arg); k++ {
+						if arg[k] < '0' || arg[k] > '9' {
+							return false
+						}
+					}
+					hasList = true
 					j = len(arg) // optional line count -n1
 				default:
 					return false
@@ -3077,8 +3331,54 @@ func inboxCheckGitTag(args []string) bool {
 			}
 			continue
 		}
+		posCount++
 	}
-	return hasList
+	return posCount == 0 || hasList
+}
+
+func (n *Node) inboxCheckGitStash(args []string, gitCwd string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "list":
+		return n.inboxCheckGitLogShowDiff("log", args[1:], gitCwd)
+	case "show":
+		return n.inboxCheckGitLogShowDiff("stash-show", args[1:], gitCwd)
+	default:
+		return false
+	}
+}
+
+func inboxCheckGitWorktree(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for _, arg := range args[1:] {
+		switch arg {
+		case "-v", "--verbose", "--porcelain", "-z":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (n *Node) inboxCheckGitReflog(args []string, gitCwd string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "list":
+		return len(args) == 1
+	case "exists":
+		return len(args) == 2 && !strings.HasPrefix(args[1], "-") && n.inboxGitOperandAllowed(args[1], gitCwd, false)
+	case "expire", "delete", "drop", "write":
+		return false
+	case "show":
+		args = args[1:]
+	}
+	return n.inboxCheckGitLogShowDiff("log", args, gitCwd)
 }
 
 func inboxCheckGitSymbolicRef(args []string) bool {
@@ -3512,6 +3812,11 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 			"--hash": true, "--verify": false, "--abbrev": true, "--quiet": false, "--exists": false,
 		}
 		shortBool = "hdsq"
+	case "cherry":
+		longBool = map[string]bool{
+			"--abbrev": true, "--no-abbrev": false, "--verbose": false,
+		}
+		shortBool = "v"
 	default:
 		return false
 	}

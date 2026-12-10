@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -141,11 +142,11 @@ func (s *Service) homeTerminalTools(ctx context.Context, machine, session string
 	return localizedMCPTools(toolsNamed([]string{hometerm.ToolName}), s.toolLanguage(ctx))
 }
 
-// homeTerminalListed: never a guest's conversation; one the user opened, or one still starting on machine whose origin
-// is not noted yet (its first discovery comes while Start waits on assistant.send, startConversationOn), so the
-// first message's list has it. The discovery cursor follows this (guardDiscoveryCursor).
+// homeTerminalListed: never a guest's conversation or a side chat listing its source's tools (#24424); one the user
+// opened, or one still starting on machine whose origin is not noted yet (its first discovery comes while Start waits
+// on assistant.send, startConversationOn), so the first message's list has it. The discovery cursor follows this.
 func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
-	if session == "" || s.isGuest(ctx, machine, session) {
+	if session == "" || s.isGuest(ctx, machine, session) || ctx.Value(asideCallerKey{}) != nil {
 		return false
 	}
 	_, starting, several := s.startingSpace(machine, "")
@@ -166,9 +167,9 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if err != nil {
 			return nil, err
 		}
-		if aside {
+		if aside { // listed as its source, but as a side chat for home_terminal_read (homeTerminalListed)
+			ctx = context.WithValue(context.WithValue(ctx, toolSetKey{}, ""), asideCallerKey{}, asideCallerRef{session: session, source: parent})
 			session = parent
-			ctx = context.WithValue(ctx, toolSetKey{}, "")
 		}
 	}
 	defer func() {
@@ -211,12 +212,23 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if guestHint {
 			return []proto.Tool{}, nil
 		}
+		if !assistant && toolSetOf(ctx) == assistantwire.ToolSetDesktop {
+			return webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session), nil
+		}
 		if !assistant && session != "" {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
 				return nil, err
 			}
 		}
 		tools := s.mcpTools(ctx, assistant)
+		if !assistant {
+			if s.waitUntilAvailable(ctx, machine, session) {
+				tools = append(tools, toolsNamed([]string{assistantwire.WaitUntilTool})...)
+			}
+			if enabled, err := s.agentCommunicationEnabled(ctx); err == nil && enabled {
+				tools = append(tools, toolsNamed([]string{"agent_communication"})...)
+			}
+		}
 		if _, ok := s.store().(systemEventStore); ok && machine != "" && session != "" {
 			tools = append(tools, toolsNamed([]string{expandEventTool})...)
 		}
@@ -240,10 +252,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 				}
 			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
-			if t, ok := s.moduleToolIfAvailable(ctx, modapi.WebPublishToolName); ok &&
-				webpublishadapt.AgentDiscoveryAllowed(ctx, s.modules.WebPublish(), s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust(ctx, firstNonEmpty(s.canonical(machine), machine)), session) {
-				tools = append(tools, t)
-			}
+			tools = append(tools, webpublishadapt.AgentDiscoveryTools(ctx, s.modules.WebPublish(), s.moduleToolIfAvailable, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
 		_, hasA2A := s.a2aStore()
@@ -317,7 +326,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 
 	if assistant || origin == OriginAside {
 		if parent, aside, err := s.asideAuthority(ctx, machine, session, origin); err != nil {
-			return proto.TextResult(err.Error(), true)
+			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 		} else if aside {
 			return s.mcpCall(asideSourceContext(ctx, session, parent, name, args), machine, parent, name, args, true)
 		}
@@ -327,6 +336,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if res, refused := s.inboxVisibilityToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
+	}
+	if name == "agent_communication" {
+		if assistant {
+			return proto.TextResult("agent_communication is available only to coding Agent sessions", true)
+		}
+		text, err := s.toolAgentCommunication(ctx, machine, session, args)
+		if err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
+		return proto.TextResult(text, false)
 	}
 	if isExternalSourceTool(name) || isExternalWatchTool(name) {
 		if !assistant {
@@ -490,7 +509,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
 			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
 			if !allow {
-				s.recordNotify(ctx, machine, session, missedHeld)
+				s.recordNotify(ctx, machine, session, pushgrade.MissedHeld)
 				s.recordNotification(ctx, notificationEntry{
 					kind:       assistantwire.NotificationKindNotifyUser,
 					source:     "phone_notify",
@@ -525,9 +544,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		var res proto.ToolResult
 		params := map[string]any{"name": name, "args": args}
+		autoPhone, autoPhoneOK := s.tryAutonomousPhoneWrite(ctx, machine, session, name, args)
+		if autoPhoneOK {
+			params["autonomous"] = true
+		}
 		mcpWaitParams(ctx, params)
 		if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
 			return proto.TextResult(err.Error(), true)
+		}
+		if autoPhoneOK {
+			s.recordAutonomousPhoneWrite(ctx, autoPhone, name, res.IsError)
 		}
 		if name == "phone_notify" && !res.IsError {
 			if phoneNotifyDecision.ConsumeQuoteKey != "" {

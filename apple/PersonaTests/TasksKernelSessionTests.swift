@@ -292,6 +292,59 @@ struct TasksKernelSessionTests {
         #expect(!session.discoveryLoaded)
     }
 
+    /// Blockers (#26743): adding one posts its kind and target to the task's gates on its own manager, marking one done
+    /// and removing one go to that gate, each reads the task again; Add Blocker's picker reads the open tasks, and asks
+    /// the hub to search only where the manager searches.
+    @Test func blockerWritesAndPickerReadsTargetTheTasksManager() async throws {
+        let mock = MockHTTP()
+        let searching = Self.fullRosterJSON.replacingOccurrences(of: #""id": "assistant","#, with: #""id": "assistant", "tasks_search_v1": true,"#)
+        await mock.on("GET", "/api/v1/managers", json: searching)
+        await mock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-1"], json: Self.coreListJSON)
+        await mock.on("GET", "/api/v1/tasks/task_1", json: Self.coreDetailJSON)
+        await mock.on("GET", "/api/v1/modules/personal-todos/items", json: Self.personalListJSON)
+        await mock.on("POST", "/api/v1/tasks/task_1/gates", json: #"""
+        {"gate":{"id":"blk_1","kind":"todo_done","target":"task_0","state":"active","edge_epoch":1,
+                 "created_at":"2026-12-05T10:00:00Z","updated_at":"2026-12-05T10:00:00Z","target_title":"Organize the test data","target_status":"open"}}
+        """#)
+        await mock.on("POST", "/api/v1/tasks/task_1/gates/blk_2/satisfy", json: #"{"ok":true}"#)
+        await mock.on("DELETE", "/api/v1/tasks/task_1/gates/blk_1", json: #"{"ok":true}"#)
+
+        let session = TasksKernelSession()
+        session.configure(.init(makeTransport: { _ in TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in
+            try await mock.handle(req)
+        }}, toast: { _ in }))
+        let manager = TaskManagerID("assistant")
+        await session.activate(scopeKey: TasksKernelScopeKey(group: "", hubURL: "https://hub.example", tokenFingerprint: "tok-1",
+                                                             scope: .manager(manager)),
+                               helloFeatures: ["tasks_contracts_v1", "tasks_write_routes_v1", "modules", "module.personal-todos"])
+        let address = TaskAddress(manager: manager, id: TaskID("task_1"))
+
+        try await session.addCoreTaskBlocker(.task(TaskID("task_0")), to: address)
+        try await session.finishCoreTaskBlocker("blk_2", done: true, at: address)
+        try await session.finishCoreTaskBlocker("blk_1", done: false, at: address)
+        let requests = await mock.requests
+        let add = try #require(requests.first { $0.method == "POST" && $0.url.path == "/api/v1/tasks/task_1/gates" })
+        #expect(add.managerHeader == "assistant")
+        let body = try JSONSerialization.jsonObject(with: try #require(add.body)) as? [String: String]
+        #expect(body == ["kind": "todo_done", "target": "task_0"])
+        #expect(requests.contains { $0.method == "POST" && $0.url.path == "/api/v1/tasks/task_1/gates/blk_2/satisfy" && $0.managerHeader == "assistant" })
+        #expect(requests.contains { $0.method == "DELETE" && $0.url.path == "/api/v1/tasks/task_1/gates/blk_1" && $0.managerHeader == "assistant" })
+        // each write reads the task's page again
+        #expect(requests.filter { $0.method == "GET" && $0.url.path == "/api/v1/tasks/task_1" }.count == 3)
+        #expect(CoreTaskGateInput.pullRequest(" https://example.com/o/r/pull/7 ") == .pullRequest("https://example.com/o/r/pull/7"))
+
+        let picked = try #require(try await session.blockerCandidates(on: manager))
+        #expect(picked.tasks.map(\.id) == [TaskID("task_1")])
+        let found = try await session.blockerCandidates(on: manager, search: "release")
+        #expect(found != nil)
+        let reads = await mock.requests.filter { $0.method == "GET" && $0.url.path == "/api/v1/tasks" }.suffix(2)
+        let queries = reads.map { URLComponents(url: $0.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] }
+        #expect(queries.first?.contains(URLQueryItem(name: "filter", value: "active")) == true)
+        #expect(queries.first?.contains(URLQueryItem(name: "limit", value: "200")) == true)
+        #expect(queries.last?.contains(URLQueryItem(name: "q", value: "release")) == true)
+        await session.teardown()
+    }
+
     /// One switch splits To-dos (#24893, K1): turning it on turns Personal To-dos on and restarts the assistant, then
     /// says it is ready once the module runs; one the owner turned off stays off and nothing restarts.
     @Test(arguments: [false, true]) func labModelTurningOnStartsPersonalToDos(ownerTurnedItOff: Bool) async {
@@ -445,5 +498,57 @@ struct TasksKernelSessionTests {
         #expect(matches("paperwork"))
         #expect(matches("appointment"))
         #expect(!matches("groceries"))
+    }
+
+    /// Personal To-dos' due sections (#24893): the module's buckets joined to the rows shown, in its order, an unknown
+    /// bucket, an item not shown and an empty bucket left out; the module's counts, or the rows shown under a search.
+    @Test func personalDueSectionsFollowTheModulesBuckets() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        func item(_ id: String) throws -> PersonalTodoItem {
+            try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+            {"id":"\#(id)","title":"\#(id)","created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z"}
+            """#.utf8))
+        }
+        let shown = try ["a", "b", "c", "d"].map(item)
+        let due = try JSONDecoder().decode(TodoBoardDue.self, from: Data("""
+        {"groups":[{"key":"overdue","total_count":2,"visible_count":2,"todo_ids":["b","gone"]},
+                   {"key":"someday_new","total_count":1,"visible_count":1,"todo_ids":["a"]},
+                   {"key":"due_today","total_count":0,"visible_count":0,"todo_ids":[]},
+                   {"key":"later","total_count":3,"visible_count":3,"todo_ids":["d","a","b"]}]}
+        """.utf8))
+        let whole = TasksKernelFormat.personalDueSections(due, shown: shown, narrowed: false)
+        #expect(whole.map(\.key) == [.overdue, .later])
+        #expect(whole.map { $0.items.map(\.id.rawValue) } == [["b"], ["d", "a"]])
+        #expect(whole.map(\.count) == [2, 3])
+        let searched = TasksKernelFormat.personalDueSections(due, shown: [shown[1], shown[3]], narrowed: true)
+        #expect(searched.map(\.count) == [1, 1])
+    }
+
+    /// The page reopens where this device left it (#24893): the calendar's day kept as a civil date, the Tasks filter
+    /// read back, and what cannot be read falling back to the default.
+    @Test func pagePositionsReadBackAndFallBack() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        let march = calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 23, minute: 30))!
+        let kept = TasksKernelFormat.storedDay(march, calendar: calendar)
+        #expect(kept == "2027-03-14")
+        let back = TasksKernelFormat.storedDay(kept, calendar: calendar)
+        #expect(back.map { calendar.dateComponents([.year, .month, .day], from: $0) } == DateComponents(year: 2027, month: 3, day: 14))
+        #expect(TasksKernelFormat.storedDay("", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("2027-02-30", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("soon", calendar: calendar) == nil)
+
+        let key = TasksKernelFormat.taskFilterKey
+        let before = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
+        TasksKernelFormat.rememberTaskFilter(.closed)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .closed)
+        TasksKernelFormat.rememberTaskFilter(.all)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .all)
+        UserDefaults.standard.set("later_choice", forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
     }
 }

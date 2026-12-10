@@ -69,7 +69,7 @@ describe("gated command permission card", () => {
       gated_command: { risk, references: [command], line_count: 1 },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t(label));
-    expect(host.textContent).not.toContain(command);
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(command);
     expect(host.textContent).not.toContain(claim);
     act(() => details().click());
     expect(shown("[data-gated-command]")?.textContent).toBe(command);
@@ -87,7 +87,21 @@ describe("gated command permission card", () => {
       },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t("lib-inbox.gated_unknown"));
-    expect(host.textContent).not.toContain("set -e");
+    const preview = host.querySelector("[data-approval-command-preview]");
+    const commandToggle = host.querySelector<HTMLButtonElement>("[data-approval-command-toggle]");
+    expect(preview?.textContent).toBe("set -e");
+    expect(preview?.classList.contains("truncate")).toBe(true);
+    expect(commandToggle?.textContent).toBe(t("ui-disclosure.expand"));
+    expect(commandToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(commandToggle?.getAttribute("aria-controls")).toBe(preview?.id);
+    act(() => commandToggle!.click());
+    expect(preview?.textContent).toBe(script);
+    expect(preview?.classList.contains("whitespace-pre-wrap")).toBe(true);
+    expect(commandToggle?.textContent).toBe(t("ui-disclosure.collapse"));
+    expect(commandToggle?.getAttribute("aria-expanded")).toBe("true");
+    act(() => commandToggle!.click());
+    expect(preview?.textContent).toBe("set -e");
+    expect(commandToggle?.getAttribute("aria-expanded")).toBe("false");
     expect(host.textContent).not.toContain(claim);
 
     const toggle = details();
@@ -150,16 +164,19 @@ describe("gated command permission card", () => {
     expect(host.textContent).not.toContain(claim);
   });
 
-  it("preserves exact trailing newlines for short and multi-line commands", () => {
+  it("keeps Details for a complete short command and preserves exact trailing newlines", () => {
     const oneLineWithNewline = "lark-cli auth status\n";
     act(() => root.render(<PermissionBody ix={{
       ...base,
       tool_input: { command: oneLineWithNewline },
       gated_command: { risk: "read", references: ["lark-cli auth status"], line_count: 1 },
     }} />));
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(oneLineWithNewline.trimEnd());
     expect(shown("[data-gated-command]")).toBeNull();
     act(() => details().click());
     expect(shown("[data-gated-command]")?.textContent).toBe(oneLineWithNewline);
+    expect(details().textContent).toBe(t("ui-disclosure.hide"));
+    expect(shown("[data-approval-parameters]")).toBeNull();
 
     const twoLinesWithNewline = "lark-cli docs +update --doc d1\necho done\n";
     act(() => root.render(<PermissionBody ix={{
@@ -168,5 +185,129 @@ describe("gated command permission card", () => {
       gated_command: { risk: "write", references: ["lark-cli docs +update"], line_count: 2 },
     }} />));
     expect(shown("[data-gated-command]")?.textContent).toBe(twoLinesWithNewline);
+  });
+
+  it("preserves argument boundaries for commands supplied as an array", () => {
+    const cmd = ["git", "log", "--grep", "release notes"];
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      tool_input: { cmd, timeout: 60 },
+    }} />));
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(JSON.stringify(cmd));
+    expect(shown("[data-approval-parameters]")).toBeNull();
+    act(() => details().click());
+    expect(shown("[data-approval-command]")?.textContent).toBe(JSON.stringify(cmd));
+    const parameters = shown("[data-approval-parameters]")!;
+    const original = parameters.querySelector<HTMLButtonElement>("[data-testid=approval-parameters-original] button")!;
+    expect(parameters.textContent).not.toContain("timeout");
+    act(() => original.click());
+    expect(parameters.textContent).toContain(JSON.stringify({ cmd, timeout: 60 }, null, 2));
+  });
+});
+
+describe("approval command collapsible row", () => {
+  const preview = () => host.querySelector<HTMLDivElement>("[data-approval-command-preview]");
+  const toggle = () => host.querySelector<HTMLButtonElement>("[data-approval-command-toggle]");
+
+  it.each([
+    ["en", "Expand", "Collapse"],
+    ["zh-Hans", "展开", "收起"],
+    ["ja", "展開", "折りたたむ"],
+  ])("uses concise Expand / Collapse wording in %s", async (language, expandLabel, collapseLabel) => {
+    await initI18n(language);
+    try {
+      const multiline = "echo first\necho second\necho third";
+      act(() => root.render(<PermissionBody ix={{ ...base, tool_input: { command: multiline } }} />));
+      expect(preview()?.textContent).toBe("echo first");
+      expect(toggle()?.textContent).toBe(expandLabel);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+
+      act(() => toggle()!.click());
+      expect(preview()?.textContent).toBe(multiline);
+      expect(toggle()?.textContent).toBe(collapseLabel);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+
+      act(() => toggle()!.click());
+      expect(preview()?.textContent).toBe("echo first");
+      expect(toggle()?.textContent).toBe(expandLabel);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it("omits the toggle for short single-line commands", () => {
+    act(() => root.render(<PermissionBody ix={{ ...base, tool_input: { command: "git status" } }} />));
+    expect(preview()?.textContent).toBe("git status");
+    expect(preview()?.classList.contains("truncate")).toBe(true);
+    expect(toggle()).toBeNull();
+  });
+
+  it("shows the toggle when a single-line command overflows horizontally and expands in place", () => {
+    const longLine = "git log --oneline --decorate --graph --stat --all --grep='release notes' --author='example'";
+    const sw = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(600);
+    const cw = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(240);
+    try {
+      act(() => root.render(<PermissionBody ix={{ ...base, tool_input: { command: longLine } }} />));
+      expect(preview()?.textContent).toBe(longLine);
+      expect(preview()?.classList.contains("truncate")).toBe(true);
+      expect(toggle()?.textContent).toBe(t("ui-disclosure.expand"));
+
+      act(() => preview()!.click());
+      expect(preview()?.classList.contains("whitespace-pre-wrap")).toBe(true);
+      expect(toggle()?.textContent).toBe(t("ui-disclosure.collapse"));
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+
+      act(() => toggle()!.click());
+      expect(preview()?.classList.contains("truncate")).toBe(true);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      sw.mockRestore();
+      cw.mockRestore();
+    }
+  });
+
+  it("resets expanded state when switching to a different interaction id", () => {
+    const first = { ...base, id: "ix_first", tool_input: { command: "echo one\necho two" } };
+    const second = { ...base, id: "ix_second", tool_input: { command: "echo alpha\necho beta" } };
+    act(() => root.render(<PermissionBody ix={first} />));
+    act(() => toggle()!.click());
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+    expect(preview()?.textContent).toBe("echo one\necho two");
+
+    act(() => root.render(<PermissionBody ix={second} />));
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    expect(preview()?.textContent).toBe("echo alpha");
+  });
+
+  it("lets Enter on the focused toggle button expand without triggering card-level Allow", () => {
+    const fetcher = vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const ix: Interaction = {
+        ...base,
+        id: "ix_keys",
+        tool_input: { command: "echo one\necho two" },
+      };
+      act(() => root.render(<PermissionCard ix={ix} />));
+      const button = toggle()!;
+      act(() => button.focus());
+      expect(document.activeElement).toBe(button);
+
+      let defaultPrevented = false;
+      act(() => {
+        const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        button.dispatchEvent(event);
+        defaultPrevented = event.defaultPrevented;
+        if (!event.defaultPrevented) button.click();
+      });
+
+      expect(defaultPrevented).toBe(false);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+      expect(preview()?.textContent).toBe("echo one\necho two");
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

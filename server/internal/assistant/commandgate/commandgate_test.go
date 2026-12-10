@@ -1,6 +1,7 @@
 package commandgate
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -209,5 +210,72 @@ func TestReadCommandGateCustomRulesFailClosedAndReload(t *testing.T) {
 	}
 	if !cache.takePendingBroadcast() {
 		t.Fatal("expected pending broadcast on rule change")
+	}
+}
+
+type fakeGateHost struct {
+	file        string
+	invalidated int
+	logs        []string
+}
+
+func (h *fakeGateHost) ConfigFile() string { return h.file }
+func (h *fakeGateHost) ReadPolicy(file string) (proto.CommandGatePolicy, error) {
+	return readTestPolicy(file)
+}
+func (h *fakeGateHost) InvalidateLark(context.Context) error {
+	h.invalidated++
+	return nil
+}
+func (h *fakeGateHost) Logf(format string, args ...any) { h.logs = append(h.logs, format) }
+
+func TestComponentSyncCustomRulesAndExecutablesFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "manager.json")
+	t0 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+	initial := `{"assistant":{"command_gate":{"rules":[{"name":"deny-destructive","executables":["rm","dd","mkfs"],"action":"deny","reason":"Destructive tool blocked"}]}}}`
+	if err := os.WriteFile(cfgFile, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(cfgFile, t0, t0)
+
+	host := &fakeGateHost{file: cfgFile}
+	comp := New(host)
+	ctx := context.Background()
+
+	got := comp.Policy()
+	if len(got.Rules) != 1 || got.Rules[0].Name != "deny-destructive" || len(got.Rules[0].Executables) != 3 {
+		t.Fatalf("initial policy = %+v", got)
+	}
+
+	// Broken config with empty-matcher allow rule must fail closed, preserve prior valid rule, and not broadcast.
+	t1 := t0.Add(2 * time.Second)
+	invalid := `{"assistant":{"command_gate":{"rules":[{"action":"allow"}]}}}`
+	if err := os.WriteFile(cfgFile, []byte(invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(cfgFile, t1, t1)
+	if comp.Sync(ctx, true) || host.invalidated != 0 {
+		t.Fatalf("invalid rules must not broadcast: invalidated=%d", host.invalidated)
+	}
+	got = comp.Policy()
+	if len(got.Rules) != 1 || got.Rules[0].Name != "deny-destructive" {
+		t.Fatalf("after invalid update: got=%+v, want preserved deny-destructive", got)
+	}
+
+	// Valid update with tool allowlist triggers InvalidateLark broadcast and serves updated rules.
+	t2 := t1.Add(2 * time.Second)
+	updated := `{"assistant":{"command_gate":{"relax_non_gated_bypass_scripts":true,"rules":[{"name":"allow-dev","executables":["git","go","rg"],"action":"allow"},{"name":"confirm-kube","executable":"kubectl","action":"confirm"}]}}}`
+	if err := os.WriteFile(cfgFile, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(cfgFile, t2, t2)
+	if !comp.Sync(ctx, true) || host.invalidated != 1 {
+		t.Fatalf("valid update must trigger 1 invalidation broadcast: invalidated=%d", host.invalidated)
+	}
+	got = comp.Policy()
+	if !got.RelaxNonGatedBypassScripts || len(got.Rules) != 2 || len(got.Rules[0].Executables) != 3 || got.Rules[1].Name != "confirm-kube" {
+		t.Fatalf("after valid update: got=%+v", got)
 	}
 }

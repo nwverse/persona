@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -29,37 +30,40 @@ const (
 // A placement is one logical start. A transport compatibility retry uses the
 // same decision. A later start (including a dequeue or resume) gets a new one.
 type placement struct {
-	ID                   string               `json:"id"`
-	At                   time.Time            `json:"at"`
-	PolicyVersion        int                  `json:"policy_version"`
-	Mode                 string               `json:"mode"`
-	Status               string               `json:"status,omitempty"`
-	Requested            string               `json:"requested"`
-	Target               string               `json:"target,omitempty"`
-	Candidates           []placementCandidate `json:"candidates"`
-	Choice               string               `json:"choice,omitempty"`
-	Recommendation       string               `json:"recommendation,omitempty"`
-	ReasonKey            string               `json:"reason_key"`
-	Reason               string               `json:"reason,omitempty"`
-	Error                string               `json:"error,omitempty"`
-	WaitAt               time.Time            `json:"wait_at,omitzero"`
-	Reroute              *PlanReroute         `json:"reroute,omitempty"`
-	TaskID               string               `json:"task_id,omitempty"`
-	SessionID            string               `json:"session_id,omitempty"`
-	SchedulerAction      string               `json:"scheduler_action,omitempty"`
-	SchedulerLevel       string               `json:"scheduler_level,omitempty"`
-	SchedulerReason      string               `json:"scheduler_reason,omitempty"`
-	SchedulerForceReason string               `json:"scheduler_force_reason,omitempty"`
-	SchedulerAt          time.Time            `json:"scheduler_at,omitzero"`
+	ID                   string                                  `json:"id"`
+	At                   time.Time                               `json:"at"`
+	PolicyVersion        int                                     `json:"policy_version"`
+	Mode                 string                                  `json:"mode"`
+	Status               string                                  `json:"status,omitempty"`
+	Requested            string                                  `json:"requested"`
+	Target               string                                  `json:"target,omitempty"`
+	Candidates           []placementCandidate                    `json:"candidates"`
+	Choice               string                                  `json:"choice,omitempty"`
+	Recommendation       string                                  `json:"recommendation,omitempty"`
+	ReasonKey            string                                  `json:"reason_key"`
+	Reason               string                                  `json:"reason,omitempty"`
+	Headroom             *assistantwire.MachinePlacementHeadroom `json:"headroom,omitempty"`
+	Error                string                                  `json:"error,omitempty"`
+	WaitAt               time.Time                               `json:"wait_at,omitzero"`
+	Reroute              *PlanReroute                            `json:"reroute,omitempty"`
+	TaskID               string                                  `json:"task_id,omitempty"`
+	SessionID            string                                  `json:"session_id,omitempty"`
+	SchedulerAction      string                                  `json:"scheduler_action,omitempty"`
+	SchedulerLevel       string                                  `json:"scheduler_level,omitempty"`
+	SchedulerReason      string                                  `json:"scheduler_reason,omitempty"`
+	SchedulerForceReason string                                  `json:"scheduler_force_reason,omitempty"`
+	SchedulerAt          time.Time                               `json:"scheduler_at,omitzero"`
 }
 
 type placementCandidate struct {
-	Machine     string         `json:"machine"`
-	Hits        []placementHit `json:"filters,omitempty"`
-	LoadPerCore *float64       `json:"load_per_core,omitempty"`
-	FreeBytes   *int64         `json:"free_bytes,omitempty"`
-	SlotRatio   *float64       `json:"slot_ratio,omitempty"`
-	HealthRank  *int           `json:"health_rank,omitempty"`
+	Machine       string         `json:"machine"`
+	Hits          []placementHit `json:"filters,omitempty"`
+	LoadPerCore   *float64       `json:"load_per_core,omitempty"`
+	FreeBytes     *int64         `json:"free_bytes,omitempty"`
+	DiskFreeBytes *int64         `json:"disk_free_bytes,omitempty"`
+	WorkingAgents *int           `json:"working_agents,omitempty"`
+	SlotRatio     *float64       `json:"slot_ratio,omitempty"`
+	HealthRank    *int           `json:"health_rank,omitempty"`
 }
 
 type placementHit struct {
@@ -189,7 +193,6 @@ func (p *placement) isPending() bool {
 	return p != nil && p.effectiveStatus() == placementStatusPending
 }
 func (p *placement) isFailed() bool { return p != nil && p.effectiveStatus() == placementStatusFailed }
-func (p *placement) isChosen() bool { return p != nil && p.effectiveStatus() == placementStatusChosen }
 
 func placementOf(ctx context.Context) *placement {
 	p, _ := ctx.Value(placementKey{}).(*placement)
@@ -468,7 +471,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	cfg := s.admissionSettings(ctx)
 	direction := s.taskDirection(ctx, t)
 	launcher := s.models().StartLauncher(ctx, t.Launcher)
-	lim := s.withPoolLimit(ctx, s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
+	lim := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 	if stage == placementReport {
 		s.placementViolation(ctx, t.Machine, direction, lim)
 		return nil, nil
@@ -494,7 +497,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 				if !s.admissionRerouteCompatible(ctx, *t, from, alt, launcher) {
 					continue
 				}
-				altLimits := s.withPoolLimit(ctx, s.limitsFor(ctx, alt.ID, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
+				altLimits := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), alt.ID, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 				verdict, hasVerdict := s.currentPlacementMachineVerdict(alt.ID, s.placementNow())
 				var refused *i18n.Message
 				if hasVerdict && verdict.Level == placementMachineVerdictBlocked && t.placementForceReason() == "" {

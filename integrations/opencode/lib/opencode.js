@@ -74,6 +74,7 @@ export function createOpencodeHost(deps, options = {}) {
   const assistants = new Map() // session id -> { cwd, mode, memoryDir }
   const closedAssistantSessions = new Set() // native rows may outlive a closed MCP binding
   const mcpWiredDirs = new Map() // directory -> route
+  const mcpWiringDirs = new Map() // directory -> in-flight registration promise
   const locations = new Set() // { ctx, directory, abort? } of every registered location, in registration order
   const roots = new Map() // session id -> { root, directory } (a child session answers for its root)
   const windows = new Map() // "provider\0model", "provider/model", and "model" -> context window
@@ -490,32 +491,38 @@ export function createOpencodeHost(deps, options = {}) {
     const seenIds = new Set()
     let complete = true
     try {
-      const catalog = await rows(
+      const d = await database()
+      if (!d) throw new Error('opencode database unavailable')
+      const catalog = d.all(
         'select id, title, directory, model, time_created, time_updated, time_archived from session_v2 where parent_id is null order by time_updated desc',
       )
-      if (!db) complete = false // the database could not be opened; rows() answered []
       for (const r of catalog) {
         if (!r?.id || seenIds.has(r.id)) continue
         seenIds.add(r.id)
         out.push(historyRowFromRoot(r))
       }
-      // Newly started sessions not yet flushed into opencode.db are history-visible too.
-      for (const [id, c] of createdSessions) {
-        if (seenIds.has(id)) continue
-        seenIds.add(id)
-        out.push(historyRowFromRoot({
-          id, title: c.title || null, directory: c.directory, model: c.model ? JSON.stringify({ id: c.model }) : null,
-          time_created: c.time_updated, time_updated: c.time_updated, time_archived: null,
-        }))
-      }
     } catch (err) {
       log(`persona: opencode list history: ${err.message}`)
+      if (/not an? (database|open)|closed/i.test(String(err?.message))) {
+        db = undefined
+        partsFor = undefined
+        partsPresent = false
+      }
       complete = false
       for (const r of listCache.rows) {
         if (!r?.id || seenIds.has(r.id)) continue
         seenIds.add(r.id)
         out.push(historyRowFromRoot(r))
       }
+    }
+    // Newly started sessions not yet flushed into opencode.db are history-visible too.
+    for (const [id, c] of createdSessions) {
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+      out.push(historyRowFromRoot({
+        id, title: c.title || null, directory: c.directory, model: c.model ? JSON.stringify({ id: c.model }) : null,
+        time_created: c.time_updated, time_updated: c.time_updated, time_archived: null,
+      }))
     }
     return rt.history(out, params, { complete })
   }
@@ -723,25 +730,47 @@ export function createOpencodeHost(deps, options = {}) {
 
   /** Register our loopback HTTP MCP server for an assistant directory when the plugin context supports MCP registration. */
   async function ensureAssistantMcp(ctx, directory, sessionId) {
-    if (!assistantEnabled || !directory) return
+    if (stopped || !assistantEnabled || !directory) return
     if (!sessionId || closedAssistantSessions.has(sessionId)) return
     if (mcpWiredDirs.has(directory)) return
+    const pending = mcpWiringDirs.get(directory)
+    if (pending) {
+      await pending
+      if (stopped || closedAssistantSessions.has(sessionId) || mcpWiredDirs.has(directory)) return
+      return ensureAssistantMcp(ctx, directory, sessionId)
+    }
     const registerFn = typeof deps.registerMcp === 'function'
       ? (config) => deps.registerMcp(ctx, { directory, name: 'persona', config, sessionId })
       : typeof ctx?.mcp?.add === 'function'
         ? (config) => ctx.mcp.add({ name: 'persona', config, directory })
         : null
     if (!registerFn) return
-    try {
-      // OpenCode registers MCP per directory, not per session. Freeze the first
-      // owner and check ambiguity on every execution; never retarget a token.
-      const route = await mcpProxy.allocate({ assistant: true, directory, sessionId })
-      await registerFn(route.remoteConfig)
-      route.ownerSession = sessionId
-      mcpWiredDirs.set(directory, route)
-    } catch (err) {
-      log(`persona: opencode mcp add (${directory}): ${err?.message ?? err}`)
-    }
+    const task = (async () => {
+      let route
+      try {
+        // OpenCode registers MCP per directory, not per session. Freeze the first
+        // owner and check ambiguity on every execution; never retarget a token.
+        route = await mcpProxy.allocate({ assistant: true, directory, sessionId })
+        if (stopped || closedAssistantSessions.has(sessionId)) {
+          route.release?.()
+          return
+        }
+        await registerFn(route.remoteConfig)
+        if (stopped || closedAssistantSessions.has(sessionId) || mcpWiredDirs.has(directory)) {
+          route.release?.()
+          return
+        }
+        route.ownerSession = sessionId
+        mcpWiredDirs.set(directory, route)
+      } catch (err) {
+        route?.release?.()
+        log(`persona: opencode mcp add (${directory}): ${err?.message ?? err}`)
+      } finally {
+        if (mcpWiringDirs.get(directory) === task) mcpWiringDirs.delete(directory)
+      }
+    })()
+    mcpWiringDirs.set(directory, task)
+    await task
   }
 
   function content(params) {
@@ -1427,6 +1456,7 @@ export function createOpencodeHost(deps, options = {}) {
     }
     for (const route of mcpWiredDirs.values()) route.release?.()
     mcpWiredDirs.clear()
+    mcpWiringDirs.clear()
     mcpProxy.stop()
     rt.stop()
     try {

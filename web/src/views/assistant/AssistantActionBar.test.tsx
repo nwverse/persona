@@ -44,6 +44,14 @@ let mainChat: string | undefined;
 /** The assistant's conversations and other fields of GET /assistant, answered once a test sets `mainChat`. */
 let moreConversations: Session[];
 let assistantExtra: Record<string, unknown>;
+/** The conversation's tray in the feed answer (#25810): In progress's number is the manager's; undefined is a hub without trays. */
+let trayRunning: number | undefined;
+let trayRev = 0;
+/** The manager sends the conversation a new tray with In progress at n (#25810): the next feed read carries it, a rev up. */
+async function hubRunning(n: number) {
+  trayRunning = n;
+  await act(async () => loadFeed(conversation));
+}
 const feed: FeedItem[] = [
   { id: "tray-plan-event", conversation, at, kind: "plan", ref: plan.id },
   { id: "tray-task-event", conversation, at, kind: "task", ref: "tray-task" },
@@ -61,11 +69,12 @@ beforeEach(async () => {
   mainChat = undefined;
   moreConversations = [];
   assistantExtra = {};
+  trayRunning = 1;
   todo = { id: "tray-task", title: "Demo task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, pr_url: "https://github.com/example/demo/pull/42", agents: [{ machine_id: "demo", session_id: "worker", linked_at: at }], supervision: { supervisor: conversation, progress: { kind: "progress", step: 2, steps: 5, text: "Run the checks", at } } };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     if (init?.method && init.method !== "GET") writes.push(path);
-    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
+    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }], ...(trayRunning === undefined ? {} : { tray: { epoch: "e1", rev: ++trayRev, as_of: 0, entries: { running: { n: trayRunning } } } }) } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   await act(async () => {
@@ -363,16 +372,9 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(host.querySelector("[data-parked-task-row]")).toBeNull();
     const all = host.querySelector<HTMLButtonElement>('[data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
-    const board = document.querySelector('[data-testid="task-board"]');
-    expect(board).not.toBeNull();
-    const section = [...board!.querySelectorAll("section")].find((row) => row.getAttribute("aria-label") === label.parked);
-    expect(section).toBeDefined();
-    expect(section!.textContent).toContain(held.title);
-    expect(section!.textContent).toContain(merging.title);
-    expect(section!.querySelectorAll('[data-wait-collapsed="true"]')).toHaveLength(2);
-    expect(section!.querySelectorAll("button:not([data-wait-toggle])")).toHaveLength(4); // Each task's open and existing remove actions.
-    expect(section!.querySelectorAll("[data-wait-toggle]")).toHaveLength(2);
-    expect(section!.querySelector(".text-green")).toBeNull();
+    expect(location.pathname).toBe("/todos");
+    expect(new URLSearchParams(location.search).get("conversation")).toBe(conversation);
+    expect(document.querySelector('[data-testid="task-board"]')).toBeNull();
   });
 
   it("counts a parent and its parked child as one visible group", async () => {
@@ -389,6 +391,39 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => host.querySelector<HTMLButtonElement>(`[data-parked-subtasks-toggle="${held.id}"]`)!.click());
     expect(host.querySelector('[data-parked-task-row="child-wait"]')).not.toBeNull();
     expect(entry("parked").textContent).toBe(`${label.parked}1`);
+  });
+
+  it("draws In progress with no number against a hub without trays, and still opens it (#25810 D5)", async () => {
+    getFeedState().trays = {};
+    trayRunning = undefined;
+    await act(async () => loadFeed(conversation));
+    expect(getFeedState().trays[conversation]).toBeUndefined();
+    expect(entry("running").textContent).toBe(label.running);
+    // the number goes, the mark stays: a task at work keeps In progress drawn as working, not quiet grey (B)
+    expect(entry("running").classList).not.toContain("text-ink-3");
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+    act(() => entry("running").click());
+    expect(host.querySelectorAll("[data-task-slot]")).toHaveLength(1);
+    // the manager's next tray brings the number
+    await hubRunning(1);
+    expect(entry("running").textContent).toBe(`${label.running}1`);
+  });
+
+  it("draws In progress quiet against a hub without trays while none of its rows is at work", async () => {
+    getFeedState().trays = {};
+    trayRunning = undefined;
+    mainChat = conversation;
+    moreTodos = [{ id: "owner-todo", title: "Book the dentist", created_at: at, updated_at: at, agents: [] }];
+    todo = { ...todo, done_at: at, supervision: { ...todo.supervision!, state: "accepted" } };
+    await act(async () => {
+      await refresh();
+      await refreshTodos();
+      await loadFeed(conversation);
+      upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    expect(entry("running").textContent).toBe(label.running);
+    expect(entry("running").classList).toContain("text-ink-3");
+    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-ink-3");
   });
 
   it("uses the same root count on the In progress capsule and header and opens a grandchild", async () => {
@@ -436,9 +471,10 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("running").textContent).toBe(`${label.running}1`);
   });
 
-  it("counts and shows a waiting PR in its own tray with its link and blockers", () => {
+  it("counts and shows a waiting PR in its own tray with its link and blockers", async () => {
     const pr = "https://github.com/example/demo/pull/42";
     act(() => putTodo({ ...todo, agents: [], pr_url: pr, delivery: { state: "pr" }, pr_status: { url: pr, state: "open", draft: false, review: "changes_requested", checks: "pending", conflicts: true, checked_at: new Date(now.getTime() - 60_000).toISOString() } }));
+    await hubRunning(0);
     expect(entry("parked").textContent).toContain(label.parked);
     expect(entry("parked").textContent).toContain("1");
     expect(entry("running").textContent).not.toContain("1");
@@ -512,7 +548,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(status().className).toContain("text-ink-2");
   });
 
-  it("presents a mixed usage-limit and foreground-working recheck as active, not Parked", () => {
+  it("presents a mixed usage-limit and foreground-working recheck as active, not Parked", async () => {
     const until = new Date(now.getTime() + 4 * 3_600_000).toISOString();
     const limited: Session = { machine_id: "demo", session_id: "limited-worker", title: "Limited agent", cwd: "/demo", status: "idle", state: "idle", updated_at: at,
       turn_error: "You've hit your usage limit.", turn_error_kind: "usage_limit", turn_error_resets_at: until };
@@ -530,6 +566,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row.textContent).toContain(t("task-wait.recheck", { time: formatDate(until, { dateStyle: "medium", timeStyle: "short" }) }));
     // Once the foreground turn ends, the quiet usage-limited Agent alone does not keep the task active.
     act(() => upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", status: "idle", state: "idle", updated_at: at }));
+    await hubRunning(0);
     expect(entry("running").textContent).toBe(label.running);
     expect(entry("parked").textContent).toBe(`${label.parked}1`);
   });
@@ -847,7 +884,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row.querySelector("[data-task-todo-state]")).toBeNull();
   });
 
-  it("updates the same row while it runs, opens the task, and moves it to Finished once it is accepted", () => {
+  it("updates the same row while it runs, opens the task, and moves it to Finished once it is accepted", async () => {
     act(() => entry("running").click());
     const row = host.querySelector("[data-task-slot]");
     act(() => putTodo({ ...todo, supervision: { ...todo.supervision!, progress: { kind: "blocked", step: 3, steps: 5, text: "Waiting for a decision" } } }));
@@ -866,6 +903,7 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => (host.querySelector("[data-task-slot]") as HTMLButtonElement).click());
     expect(opened()).toBe("/s/demo/worker");
     act(() => putTodo({ ...todo, done_at: at, supervision: { ...todo.supervision!, state: "accepted" } }));
+    await hubRunning(0);
     // finished: counted in neither entry and no longer work going on; the Finished entry lists it, new till it is opened
     // (#8237, #10922)
     expect(entry("running").textContent).toBe(label.running);
@@ -1182,6 +1220,7 @@ describe("Assistant Needs you / In progress trays", () => {
   });
 
   it("draws Later and Don't handle as the hub declares them, Don't handle disabled where it would be refused (#24222)", async () => {
+    Object.assign(getState(), { features: ["todo_decision_later"] });
     const card = { card_class: "answer" as const, actions: [{ key: "later" as const }, { key: "dismiss" as const, disabled: true }] };
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at, card };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1194,6 +1233,7 @@ describe("Assistant Needs you / In progress trays", () => {
   });
 
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
+    Object.assign(getState(), { features: ["todo_decision_later"] });
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
     await act(async () => putTodo(todo));
@@ -1323,6 +1363,7 @@ describe("Assistant Needs you / In progress trays", () => {
     // Keep the mocked hub in the same state: putTodo's lazy push setup may refresh it.
     todo = { ...todo, supervision: { ...todo.supervision!, state: "needs_user" } };
     act(() => putTodo(todo));
+    await hubRunning(0);
     expect(entries().map((button) => button.textContent)).toEqual([`${label.needs}2`, label.running]);
     await act(async () => {
       entry("needs").click();
@@ -1356,6 +1397,7 @@ describe("Assistant Needs you / In progress trays", () => {
       await refresh();
       upsertSession(moreSessions[0]);
     });
+    await hubRunning(0);
     expect(entries().map((button) => button.textContent)).toEqual([`${label.needs}1`, label.running]);
     act(() => entry("needs").click());
     const row = host.querySelector('[data-needs-row="task:tray-task"]')!;
@@ -1389,6 +1431,7 @@ describe("Assistant Needs you / In progress trays", () => {
       await refresh();
       upsertSession({ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "working", status: "working", updated_at: "2026-11-10T08:05:00Z" });
     });
+    await hubRunning(1);
     expect(entries().map((button) => button.textContent)).toEqual([label.needs, `${label.running}1`]);
   });
 
@@ -1470,6 +1513,7 @@ describe("Assistant Needs you / In progress trays", () => {
       await refresh();
       for (const s of moreSessions) upsertSession(s);
     });
+    await hubRunning(2);
     expect(entries().map((button) => button.textContent)).toEqual([`${label.needs}1`, `${label.running}2`]);
     act(() => entry("needs").click());
     expect(host.querySelector('[data-needs-row="agent:demo/by-hand-asks"]')?.textContent).toContain("Keep the old file?");
@@ -1728,6 +1772,7 @@ describe("Assistant Needs you / In progress trays", () => {
       upsertSession({ machine_id: "demo", session_id: "unread-worker", title: "Unread", cwd: "/demo", state: "unread", status: "unread", updated_at: at });
       upsertSession({ machine_id: "demo", session_id: "asking-worker", title: "Asking", cwd: "/demo", state: "needs_you", status: "needs_you", updated_at: at });
     });
+    await hubRunning(3);
     expect(entries().map((button) => button.textContent)).toEqual([`${label.needs}1`, `${label.running}3`]);
     act(() => entry("running").click());
     const rows = [...host.querySelectorAll("[data-task-slot]")];
@@ -2007,6 +2052,7 @@ describe("Assistant Needs you / In progress trays", () => {
       await refresh();
       await refreshTodos();
     });
+    await hubRunning(0);
     expect(entry("needs").textContent).toBe(`${label.needs}1`);
     expect(entry("running").textContent).toBe(label.running);
     act(() => entry("needs").click());
@@ -2144,6 +2190,7 @@ describe("Assistant Needs you / In progress trays", () => {
         for (const s of moreSessions) upsertSession(s);
       });
       act(() => dockRoot.render(<StrictMode><TaskDock conversation={conversation} /></StrictMode>));
+      await hubRunning(2);
       // Only m-second's task and standalone agent count; assistant's task, decision, and solo agent stay out.
       expect(entry("needs").textContent).toBe(label.needs);
       expect(entry("running").textContent).toBe(`${label.running}2`);
@@ -2245,6 +2292,19 @@ describe("Task rows opened by another conversation (#18618)", () => {
     }
   });
 
+  it("shows the supervisor recheck in the folded verification row", async () => {
+    moreTodos = [{ id: "verify-recheck", title: "Inspect report", origin: conversation, created_at: at, updated_at: at,
+      supervision: { state: "user_check", supervisor: conversation, acceptance_recheck: { reason: "links", requested_at: at, queued: true } },
+      ask: { verdict: "Please verify the result", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    }];
+    await act(async () => refresh());
+    await act(async () => entry("needs").click());
+    const row = needsRow("verify-recheck");
+    expect(row.textContent).toContain("已退回主管复核");
+    expect(row.textContent).toContain("交付链接有变化");
+  });
+
   it("labels a verification the main chat opened in the conversation supervising it", async () => {
     mainChat = "main-chat";
     moreTodos = [{
@@ -2305,6 +2365,7 @@ describe("Task rows opened by another conversation (#18618)", () => {
     await act(async () => entry("running").click());
     const all = host.querySelector<HTMLButtonElement>('.assistant-action-tray [data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
-    expect(document.querySelector('[data-testid="task-board"]')?.textContent).toContain(moreTodos[0].title);
+    expect(location.pathname).toBe("/todos");
+    expect(new URLSearchParams(location.search).has("conversation")).toBe(false);
   });
 });

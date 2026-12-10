@@ -16,20 +16,13 @@ import (
 func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	t.Helper()
 	cancel()
-
 	// A retry callback may still be restoring todos before it takes dedupMu. Mark timers stopped, wait for the whole
 	// callback, and disarm anything left; a callback that already fired observes the stop before any I/O.
 	s.stopSuperviseTimers()
 	s.stopQuietTimers()
 
-	names := &s.agentNames
-	names.mu.Lock()
-	if names.timer != nil {
-		names.timer.Stop()
-		names.timer = nil
-		names.timerSeq++
-	}
-	names.mu.Unlock()
+	names := s.agentNaming()
+	names.StopPassTimer()
 
 	tree := &s.dtree
 	tree.mu.Lock()
@@ -68,8 +61,9 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	s.work.mu.Lock()
 	s.work.mu.Unlock()
 
+	waitFleetBackground(t, "fleet loops", &s.fleet.loops) // they end with the run cancel() ended
 	waitFleetBackground(t, "turn completions", &s.fleet.completionRuns)
-	waitFleetBackground(t, "agent naming", &names.runs)
+	waitFleetBackground(t, "agent naming", names.NamingPasses())
 	waitFleetBackground(t, "direction tree", &tree.runs)
 	waitFleetBackground(t, "to-do views", &s.tview.runs)
 	waitFleetBackground(t, "to-do counts", &s.fleet.live.counts.todos.runs)
@@ -306,7 +300,7 @@ func TestFleetDatabaseFixtureDrainsBackgroundWork(t *testing.T) {
 
 	t.Run("agent_naming", func(t *testing.T) {
 		ft := newFleetTestOn(t, newDelayedBackgroundStore(t))
-		ft.s.agentNamesChanged(DeviceSessions{})
+		ft.s.agentNaming().SessionsChanged(DeviceSessions{})
 	})
 
 	t.Run("work_events", func(t *testing.T) {

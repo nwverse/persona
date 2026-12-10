@@ -18,10 +18,12 @@ var Platforms = []string{"linux/amd64", "linux/arm64", "darwin/arm64", "darwin/a
 
 // HubOwn are the hub's own packages: persona-manager links none of them. A contract between the hub and a helper of
 // its own (relayproto with the push relay, shareproof with the sharing ingress, passwordpake with the web app's
-// password WASM) is the hub's too, as is a push to a browser (webpush, the hub's Web Push).
+// password WASM) is the hub's too, as is a push to a browser (webpush, the hub's Web Push) and the script the hub
+// injects into published pages (pageruntime). publicpage renders the visitor-facing public share/unavailable HTML
+// pages, their CSP policies and the embedded favicons for the public share surface (#26551); internal/hub serves it.
 var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "internal/hubedge", "internal/apns",
-	"internal/lookmedia", "internal/mdns", "internal/operations/recovery", "internal/passwordpake", "internal/proxyproto", "internal/pushcrypto", "internal/relay",
-	"internal/relayproto", "internal/shareproof", "internal/webasset", "internal/webpush"}
+	"internal/lookmedia", "internal/mdns", "internal/operations/recovery", "internal/pageruntime", "internal/passwordpake", "internal/proxyproto", "internal/pushcrypto", "internal/relay",
+	"internal/relayproto", "internal/publicpage", "internal/shareproof", "internal/webasset", "internal/webpush"}
 
 // Shared are the packages both programs link (the wire types, the database, the configuration, identity, the update
 // code and its proxy, netproxy): the hub links these and its own, nothing else; a new package the hub needs is put in
@@ -44,6 +46,7 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // assistantwire and modapi use them.
 // The hub's backup quiesce and path validation use the same shared backup infrastructure as the manager; it pulls in
 // no manager business package. Upgrade owns install admission, rollback and candidate checks for both programs.
+// changelogwire is the What's New response contract shared by the hub, update and assistantwire.
 // toolschema is the stdlib-only check of MCP tool input schemas: the hub links internal/extension, which now uses it
 // to hold the manifest's mcp_tools declarations to what the stricter model APIs accept.
 // cronrule is the shared 5-field cron rule (parse, match and owner-facing words): pure functions with no store,
@@ -54,7 +57,7 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // well-formedness checks every store runs): the shared database's NodeGraphStore uses it, and the graph kernel
 // (internal/nodegraph, application) stays out of the hub.
 var Shared = []string{"internal/acceptloop", "internal/agentviewwire", "internal/aiwire", "internal/apierr", "internal/approval", "internal/assistantwire",
-	"internal/bus", "internal/buswire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog", "internal/cronrule", "internal/db",
+	"internal/bus", "internal/buswire", "internal/changelogwire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog", "internal/cronrule", "internal/db",
 	"internal/devicewire", "internal/dialogwire", "internal/errreport", "internal/extwire", "internal/i18n",
 	"internal/identity", "internal/kbwire", "internal/larksyncwire", "internal/lazyre", "internal/link", "internal/linkwire", "internal/mailwire", "internal/managerconf", "internal/memtrim", "internal/modapi", "internal/modelretry", "internal/netaddr",
 	"internal/netproxy", "internal/nodegraphwire", "internal/nodeproto", "internal/operations/backup", "internal/osproc", "internal/pgdocker", "internal/preview", "internal/procinfo", "internal/procs", "internal/prompts",

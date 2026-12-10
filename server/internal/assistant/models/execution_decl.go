@@ -166,7 +166,7 @@ func (c *Component) ExecDeclFor(ctx context.Context, purpose string) ExecDecl {
 
 func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
 	ctx = WithSettingsMemo(ctx)
-	modelCtx := WithLauncherPurpose(ctx, purpose)
+	modelCtx := WithLauncherPurpose(ctx, cmp.Or(purpose, launcherPurpose(ctx)))
 	d := ExecDecl{
 		Runtimes:             MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
 		Channels:             map[string]proto.ChannelSupply{},
@@ -212,7 +212,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		channel := cmp.Or(l.Channel, l.Name)
 		if runtime == "claude" {
 			a := execModelAliases{}
-			for _, alias := range []string{"opus", "sonnet", "haiku", "fable"} {
+			for _, alias := range claudeTierAliases {
 				a.add(alias, apiTierAliases[alias](l))
 			}
 			d.modelAliases[execModelScope{launcher: l.Name}] = a

@@ -3,9 +3,8 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { stateCount } from "../lib/state-labels";
-import { Collapse, cx, sidebarFoldMotion } from "../ui/atoms";
+import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
 import { contextMenuProps } from "../ui/context-menu";
-import { Icon } from "../ui/icons";
 import type { MenuAt } from "../ui/menu-model";
 
 /** `pinned`: a nested group tells its parent that its heading is pinned (1) or no longer (-1). */
@@ -114,7 +113,7 @@ export function Section({ title, children, folded, onToggle, right, onMenu, firs
       <div className={cx("group/sec relative flex select-none items-center gap-1 px-2 pb-1", top && "sidebar-heading")} {...(onMenu ? contextMenuProps(onMenu) : {})}>
         <button type="button" aria-expanded={!folded} onClick={onToggle} className="touch-hit relative z-10 flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap text-left text-[11px] font-semibold text-ink-3 hover:text-ink-2">
           <span className="min-w-0 truncate">{title}</span>
-          <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+          <SidebarFoldChevron open={!folded} className="shrink-0 transition-transform" />
         </button>
         {right}
       </div>
@@ -152,7 +151,7 @@ export function NeedsCount({ n }: { n: number }) {
  *  rows), never a button's pill: the paged list's "Load more" looked like no other row (#6662, the owner). */
 export function ShowMoreRow({ label, onClick }: { label: string; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="relative z-10 w-full whitespace-nowrap rounded-[7px] px-2 py-1 text-left text-label text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
+    <button type="button" onClick={onClick} className="relative z-10 w-full whitespace-nowrap rounded-row px-2 py-1 text-left text-label text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
       {label}
     </button>
   );

@@ -1,7 +1,9 @@
 package extension
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,10 +15,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"golang.org/x/net/html"
-	"golang.org/x/text/encoding/unicode"
 )
 
 // The signals the manager's scanner emits, as staticScanFinding.Kind.
@@ -197,18 +201,11 @@ func scanUnlistedWebFile(root, name string, byName int, scripts bool, probe []by
 	if !info.Mode().IsRegular() {
 		return webPackageError("invalid_path", name)
 	}
-	var kind int
-	for {
-		n, err := io.ReadFull(file, probe)
-		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-			return err
-		}
-		head := webText(string(probe[:n]))
-		kind = sniffWebContent(head)
-		if err != nil || strings.TrimSpace(head) != "" {
-			break
-		}
+	head, err := readWebProbe(file, probe)
+	if err != nil {
+		return err
 	}
+	kind := sniffWebContent(head)
 	switch kind {
 	case webJS:
 		if !scripts {
@@ -257,12 +254,144 @@ func webKindByName(name string) int {
 	}
 }
 
+const (
+	webEncRaw = iota
+	webEncUTF16LE
+	webEncUTF16BE
+)
+
+func utf16Unit(a, b byte, bigEndian bool) uint16 {
+	if bigEndian {
+		return uint16(a)<<8 | uint16(b)
+	}
+	return uint16(b)<<8 | uint16(a)
+}
+
+func decodeUTF16Chunk(data []byte, bigEndian, eof bool) (string, []byte) {
+	n := len(data)
+	rem := 0
+	if !eof {
+		if n%2 == 1 {
+			rem = 1
+			n--
+		}
+		if n >= 2 {
+			last := utf16Unit(data[n-2], data[n-1], bigEndian)
+			if last >= 0xd800 && last <= 0xdbff {
+				rem += 2
+				n -= 2
+			}
+		}
+	}
+	units := make([]uint16, 0, n/2)
+	for i := 0; i+1 < n; i += 2 {
+		units = append(units, utf16Unit(data[i], data[i+1], bigEndian))
+	}
+	var out strings.Builder
+	out.Grow(len(units))
+	for _, r := range utf16.Decode(units) {
+		out.WriteRune(r)
+	}
+	if eof && n%2 == 1 {
+		out.WriteRune(utf8.RuneError)
+	}
+	return out.String(), data[n : n+rem]
+}
+
+func trimLeadingSpaceBytes(b []byte) []byte {
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size == 1 {
+			break
+		}
+		if !unicode.IsSpace(r) {
+			break
+		}
+		b = b[size:]
+	}
+	return b
+}
+
+// readWebProbe detects any initial BOM once, skips leading Unicode whitespace across chunk boundaries
+// (including UTF-16 and split multi-byte UTF-8 sequences), and collects up to webProbeBytes of decoded
+// non-whitespace content for content sniffing.
+func readWebProbe(r io.Reader, probe []byte) (string, error) {
+	if len(probe) < 8 {
+		probe = make([]byte, webProbeBytes)
+	}
+	enc := webEncRaw
+	first := true
+	var carry [4]byte
+	carryN := 0
+	var out strings.Builder
+	for out.Len() < webProbeBytes {
+		n, err := io.ReadFull(r, probe)
+		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			return "", err
+		}
+		eof := err != nil
+		var rawBuf []byte
+		if carryN == 0 {
+			rawBuf = probe[:n]
+		} else {
+			rawBuf = make([]byte, carryN+n)
+			copy(rawBuf, carry[:carryN])
+			copy(rawBuf[carryN:], probe[:n])
+			carryN = 0
+		}
+		if first {
+			first = false
+			if bytes.HasPrefix(rawBuf, []byte("\x00asm")) {
+				return "\x00asm", nil
+			}
+			switch {
+			case bytes.HasPrefix(rawBuf, []byte("\xff\xfe")):
+				enc = webEncUTF16LE
+				rawBuf = rawBuf[2:]
+			case bytes.HasPrefix(rawBuf, []byte("\xfe\xff")):
+				enc = webEncUTF16BE
+				rawBuf = rawBuf[2:]
+			case bytes.HasPrefix(rawBuf, []byte("\xef\xbb\xbf")):
+				rawBuf = rawBuf[3:]
+			}
+		}
+		var text string
+		if enc == webEncRaw {
+			if out.Len() == 0 {
+				rawBuf = trimLeadingSpaceBytes(rawBuf)
+				if !eof && len(rawBuf) > 0 && len(rawBuf) < utf8.UTFMax && !utf8.FullRune(rawBuf) {
+					carryN = copy(carry[:], rawBuf)
+					continue
+				}
+			}
+			text = string(rawBuf)
+		} else {
+			var rem []byte
+			text, rem = decodeUTF16Chunk(rawBuf, enc == webEncUTF16BE, eof)
+			carryN = copy(carry[:], rem)
+			if out.Len() == 0 {
+				text = strings.TrimLeftFunc(text, unicode.IsSpace)
+			}
+		}
+		if text != "" {
+			out.WriteString(text)
+		}
+		if eof {
+			break
+		}
+	}
+	return out.String(), nil
+}
+
 // Decode the BOMs that browsers recognize before tokenizing a text asset.
 func webText(s string) string {
-	if strings.HasPrefix(s, "\xff\xfe") || strings.HasPrefix(s, "\xfe\xff") {
-		if decoded, err := unicode.UTF16(unicode.LittleEndian, unicode.ExpectBOM).NewDecoder().String(s); err == nil {
-			return decoded
-		}
+	if strings.HasPrefix(s, "\xff\xfe") {
+		decoded, _ := decodeUTF16Chunk([]byte(s[2:]), false, true)
+		return decoded
+	}
+	if strings.HasPrefix(s, "\xfe\xff") {
+		decoded, _ := decodeUTF16Chunk([]byte(s[2:]), true, true)
+		return decoded
 	}
 	return strings.TrimPrefix(s, "\ufeff")
 }
@@ -302,6 +431,7 @@ func sniffWebContent(body string) int {
 
 func sniffWebMarkup(head string) int {
 	tokens := html.NewTokenizer(strings.NewReader(head))
+	sawContent := false
 	for {
 		switch tokens.Next() {
 		case html.ErrorToken:
@@ -312,20 +442,65 @@ func sniffWebMarkup(head string) int {
 			}
 		case html.TextToken:
 			if strings.TrimSpace(string(tokens.Text())) != "" {
-				return webOther
+				sawContent = true
 			}
 		case html.StartTagToken, html.SelfClosingTagToken:
-			name, _ := tokens.TagName()
-			switch localWebName(string(name)) {
-			case "svg":
-				return webSVG
-			case "html", "head", "body", "script", "iframe", "style", "link", "meta", "title",
-				"main", "section", "article", "div", "span", "p", "a", "img", "form", "input", "button", "table":
+			token := tokens.Token()
+			tag := localWebName(token.Data)
+			if !sawContent {
+				sawContent = true
+				if tag == "svg" {
+					return webSVG
+				}
+				if isLeadingHTMLTag(tag) {
+					return webHTML
+				}
+			}
+			if isExecutableMarkupTag(tag) || hasExecutableMarkupAttr(token.Attr) {
 				return webHTML
 			}
-			return webOther
 		}
 	}
+}
+
+func isLeadingHTMLTag(tag string) bool {
+	switch tag {
+	case "html", "head", "body", "script", "iframe", "style", "link", "meta", "title", "base",
+		"main", "section", "article", "header", "footer", "nav", "aside", "div", "span", "p", "a",
+		"img", "picture", "figure", "figcaption", "form", "input", "button", "label", "select",
+		"textarea", "fieldset", "table", "thead", "tbody", "tr", "td", "th", "ul", "ol", "li",
+		"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "hr", "br",
+		"b", "i", "u", "em", "strong", "font", "details", "summary", "dialog", "video", "audio",
+		"canvas", "object", "embed", "template", "noscript", "frameset", "frame", "marquee", "math":
+		return true
+	}
+	return false
+}
+
+func isExecutableMarkupTag(tag string) bool {
+	switch tag {
+	case "script", "iframe", "object", "embed", "frameset", "frame", "applet", "base", "meta",
+		"link", "style", "form", "template", "noscript", "svg", "math":
+		return true
+	}
+	return false
+}
+
+func hasExecutableMarkupAttr(attrs []html.Attribute) bool {
+	for _, attr := range attrs {
+		key := localWebName(attr.Key)
+		if strings.HasPrefix(key, "on") && len(key) > 2 || key == "srcdoc" {
+			return true
+		}
+		switch key {
+		case "src", "href", "action", "formaction", "poster", "data", "to", "from":
+			scheme, _, ok := strings.Cut(normalizeWebURL(attr.Val), ":")
+			if ok && (strings.EqualFold(scheme, "javascript") || strings.EqualFold(scheme, "data")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func jsAfterComments(s string) string {
@@ -357,21 +532,31 @@ type webFileScan struct {
 
 func scanWebFile(dir, name, b string) []staticScanFinding {
 	byName := webKindByName(name)
-	head := strings.TrimSpace(strings.TrimPrefix(b, "\ufeff"))
-	byContent := sniffWebContent(webText(head[:min(len(head), webProbeBytes)]))
+	var probe [webProbeBytes]byte
+	head, _ := readWebProbe(strings.NewReader(b), probe[:])
+	byContent := sniffWebContent(head)
 	scan := webFileScan{dir: dir, name: name, found: map[string]bool{}}
+	var text string
+	decoded := false
+	decode := func() string {
+		if !decoded {
+			text = webText(b)
+			decoded = true
+		}
+		return text
+	}
 	if byName == webJS || byContent == webJS {
 		scan.found[StaticScriptFile] = true
-		scan.script(webText(b))
+		scan.script(decode())
 	}
 	if byName == webWASM || byContent == webWASM {
 		scan.found[StaticDynamicCode] = true
 	}
 	if byName == webHTML || byName == webSVG || byContent == webHTML || byContent == webSVG {
-		scan.markup(webText(b))
+		scan.markup(decode())
 	}
 	if byName == webCSS {
-		scan.css(webText(b))
+		scan.css(decode())
 	}
 	var findings []staticScanFinding
 	for _, kind := range slices.Sorted(maps.Keys(scan.found)) {
@@ -380,7 +565,13 @@ func scanWebFile(dir, name, b string) []staticScanFinding {
 	return findings
 }
 
+const maxMarkupDepth = 8
+
 func (s webFileScan) markup(body string) {
+	s.markupDepth(body, 0)
+}
+
+func (s webFileScan) markupDepth(body string, depth int) {
 	if bridgeJS.MatchString(body) {
 		s.found[StaticPrivilegedBridge] = true
 	}
@@ -424,21 +615,25 @@ func (s webFileScan) markup(body string) {
 				case key == "style":
 					s.css(attr.Val)
 				case key == "srcdoc":
-					// srcdoc itself creates an executable document.
+					// srcdoc itself creates an executable HTML document.
 					s.found[StaticScriptElement] = true
-					s.script(attr.Val)
+					if depth < maxMarkupDepth {
+						s.markupDepth(attr.Val, depth+1)
+					} else {
+						s.script(attr.Val)
+					}
 				case key == "srcset":
 					for candidate := range strings.SplitSeq(attr.Val, ",") {
 						if fields := strings.Fields(candidate); len(fields) > 0 {
-							s.reference(fields[0])
+							s.referenceDepth(fields[0], depth, false)
 						}
 					}
 				case key == "values" && (tag == "animate" || tag == "set"):
 					for value := range strings.SplitSeq(attr.Val, ";") {
-						s.reference(value)
+						s.referenceDepth(value, depth, false)
 					}
 				case key == "src" || key == "href" || key == "action" || key == "formaction" || key == "poster" || key == "data" || key == "to" || key == "from":
-					s.reference(attr.Val)
+					s.referenceDepth(attr.Val, depth, tag == "script" && key == "src")
 				case attr.Key != "xmlns" && !strings.HasPrefix(attr.Key, "xmlns:"):
 					s.network(attr.Val)
 				}
@@ -507,28 +702,66 @@ func (s webFileScan) network(text string) {
 	}
 }
 
-func (s webFileScan) reference(raw string) {
-	value := strings.TrimSpace(raw)
-	scheme, code, hasScheme := strings.Cut(value, ":")
-	if hasScheme && strings.EqualFold(strings.Map(func(r rune) rune {
+// normalizeWebURL mirrors WHATWG URL preprocessing: trim leading/trailing C0 controls and space
+// and remove ASCII tab and newline characters anywhere in the URL.
+func normalizeWebURL(raw string) string {
+	trimmed := strings.TrimFunc(raw, func(r rune) bool {
+		return r <= 0x20 || unicode.IsSpace(r)
+	})
+	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
 			return -1
 		}
 		return r
-	}, scheme), "javascript") {
+	}, trimmed)
+}
+
+func (s webFileScan) reference(raw string) {
+	s.referenceDepth(raw, 0, false)
+}
+
+func (s webFileScan) referenceDepth(raw string, depth int, isScriptSrc bool) {
+	value := normalizeWebURL(raw)
+	scheme, code, hasScheme := strings.Cut(value, ":")
+	if hasScheme && strings.EqualFold(scheme, "javascript") {
 		s.found[StaticScriptURL] = true
 		s.script(code)
+		if decoded := decodePercentPermissive(code); decoded != code {
+			s.script(decoded)
+		}
+		return
+	}
+	if hasScheme && strings.EqualFold(scheme, "data") {
+		s.dataURL(code, depth, isScriptSrc)
 		return
 	}
 	s.network(value)
 	if s.dir == "" || s.found[StaticCrossBundle] {
 		return
 	}
-	u, err := url.Parse(strings.ReplaceAll(value, "\\", "/"))
-	if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" {
-		return
+	normalized := strings.ReplaceAll(value, "\\", "/")
+	var p string
+	if u, err := url.Parse(normalized); err == nil {
+		if u.IsAbs() || u.Host != "" || u.Path == "" {
+			return
+		}
+		p = u.Path
+	} else {
+		// Fall back when a relative or rooted URL contains an invalid percent escape
+		// (browsers still resolve ".." segments around malformed escapes).
+		if strings.HasPrefix(normalized, "//") || hasURLSchemePrefix(normalized) {
+			return
+		}
+		pathPart := normalized
+		if i := strings.IndexAny(pathPart, "?#"); i >= 0 {
+			pathPart = pathPart[:i]
+		}
+		p = decodePercentPermissive(pathPart)
+		if p == "" {
+			return
+		}
 	}
-	p := strings.ReplaceAll(u.Path, "\\", "/")
+	p = strings.ReplaceAll(p, "\\", "/")
 	if strings.HasPrefix(p, "/") {
 		full := strings.TrimPrefix(path.Clean(p), "/")
 		if webTierPath(full) && full != s.dir && !strings.HasPrefix(full, s.dir+"/") {
@@ -539,6 +772,137 @@ func (s webFileScan) reference(raw string) {
 	resolved := path.Join(path.Dir(s.name), p)
 	if resolved == ".." || strings.HasPrefix(resolved, "../") {
 		s.found[StaticCrossBundle] = true
+	}
+}
+
+func (s webFileScan) dataURL(rest string, depth int, isScriptSrc bool) {
+	meta, payload, ok := strings.Cut(rest, ",")
+	if !ok {
+		return
+	}
+	if len(payload) > PackageMost {
+		payload = payload[:PackageMost]
+	}
+	parts := strings.Split(meta, ";")
+	mediaType := strings.ToLower(strings.TrimSpace(parts[0]))
+	isBase64 := false
+	for _, part := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(part), "base64") {
+			isBase64 = true
+		}
+	}
+	var decoded string
+	if isBase64 {
+		cleaned := strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f' {
+				return -1
+			}
+			return r
+		}, decodePercentPermissive(payload))
+		if b, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+			decoded = string(b)
+		} else if b, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "=")); err == nil {
+			decoded = string(b)
+		} else {
+			return
+		}
+	} else {
+		decoded = decodePercentPermissive(payload)
+	}
+	decoded = webText(decoded)
+	switch {
+	case isScriptMediaType(mediaType) || (isScriptSrc && (mediaType == "" || mediaType == "text/plain")):
+		s.script(decoded)
+	case mediaType == "application/wasm":
+		s.found[StaticDynamicCode] = true
+	case mediaType == "text/css":
+		s.css(decoded)
+	case isMarkupMediaType(mediaType):
+		if depth < maxMarkupDepth {
+			s.markupDepth(decoded, depth+1)
+		} else {
+			s.script(decoded)
+		}
+	default:
+		switch sniffWebContent(decoded) {
+		case webHTML, webSVG:
+			if depth < maxMarkupDepth {
+				s.markupDepth(decoded, depth+1)
+			} else {
+				s.script(decoded)
+			}
+		case webWASM:
+			s.found[StaticDynamicCode] = true
+		}
+	}
+}
+
+func isScriptMediaType(mediaType string) bool {
+	switch mediaType {
+	case "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript",
+		"application/x-javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+		"text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript":
+		return true
+	}
+	return strings.HasSuffix(mediaType, "+javascript")
+}
+
+func isMarkupMediaType(mediaType string) bool {
+	switch mediaType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml":
+		return true
+	}
+	return false
+}
+
+func hasURLSchemePrefix(s string) bool {
+	scheme, _, ok := strings.Cut(s, ":")
+	if !ok || scheme == "" {
+		return false
+	}
+	for i := range len(scheme) {
+		c := scheme[i]
+		if i == 0 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func decodePercentPermissive(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHex(s[i+1])
+			lo, ok2 := fromHex(s[i+2])
+			if ok1 && ok2 {
+				out.WriteByte(hi<<4 | lo)
+				i += 2
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func fromHex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
 	}
 }
 

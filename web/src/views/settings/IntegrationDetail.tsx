@@ -38,7 +38,7 @@ import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
 import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
-  FieldRow, hasLauncherField, SecretDialog, SecretProviderGroups, useFormLaunchers, type FieldProps,
+  FieldRow, hasLauncherField, hasModelField, SecretDialog, SecretProviderGroups, useFormLaunchers, useFormModelCatalogs, type FieldProps,
 } from "./integrations/ExtensionConfiguration";
 import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
@@ -154,7 +154,7 @@ function SectionFieldGroups({
             <div key={f.name} className="divide-y divide-line">
               <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{fieldLabel(f)}</div>
               {(f.fields ?? []).map((child) => (
-                <FieldRow key={child.name} {...fieldProps} field={child} path={[f.name, child.name]} />
+                <FieldRow key={child.name} {...fieldProps} scopeFields={f.fields} field={child} path={[f.name, child.name]} />
               ))}
               {f.description && <SettingsHint>{f.description}</SettingsHint>}
             </div>
@@ -187,7 +187,7 @@ function SectionFieldGroups({
         run.kind === "object" ? (
           <Group key={run.field.name} title={fieldLabel(run.field)} footer={run.field.description}>
             {(run.field.fields ?? []).map((child) => (
-              <FieldRow key={child.name} {...fieldProps} field={child} path={[run.field.name, child.name]} />
+              <FieldRow key={child.name} {...fieldProps} scopeFields={run.field.fields} field={child} path={[run.field.name, child.name]} />
             ))}
           </Group>
         ) : (
@@ -870,7 +870,7 @@ function ExtensionCapabilityResource({
   const {
     detail, error, loading, draft, typed, fieldErrors, checkFailed, saving, toggling, saveBarLabel, pendingCount, editable,
     canSave, problems, load, reload, authChanged, connectorRefreshKey, mutate, remove: exit, edit, type, revert, save, saveNow,
-  } = useExtensionConfiguration(id, binding, prefill, onUninstalled ?? back);
+  } = useExtensionConfiguration(id, binding, prefill, onUninstalled ?? back, model.editableConfigurationGroups);
   const [secret, setSecret] = useState<ExtensionSecret | null>(null);
   const [removing, setRemoving] = useState(false);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
@@ -919,14 +919,16 @@ function ExtensionCapabilityResource({
   }, [connectorRefreshKey, loadConnectors]);
 
   const allFields = detail?.form?.fields;
-  const { configurationGroups } = model;
+  const { configurationGroups, editableConfigurationGroups } = model;
   const sections = useMemo(() => {
-    const parts = partitionExtensionFields(allFields);
+    const parts = partitionExtensionFields(editable ? allFields : undefined);
     for (const group of Object.keys(parts) as (keyof typeof parts)[]) {
       if (!configurationGroups.includes(group)) parts[group] = [];
     }
     return parts;
-  }, [allFields, configurationGroups]);
+  }, [allFields, configurationGroups, editable]);
+  const editableConfig = editableConfigurationGroups.some((group) => sections[group].length > 0);
+  const canEditListSecret = (name: string) => editableConfigurationGroups.some((group) => sections[group].some((field) => field.name === name));
 
   const v2SaveBarLabel = Object.keys(problems).length
     ? t("settings-extensions.not_a_number")
@@ -935,7 +937,7 @@ function ExtensionCapabilityResource({
       : saveBarLabel;
 
   const saveBar = useRef<HTMLDivElement>(null);
-  const showSaveBar = Boolean(v2SaveBarLabel || fieldErrors[""]);
+  const showSaveBar = editableConfig && Boolean(v2SaveBarLabel || fieldErrors[""]);
   useLayoutEffect(() => {
     const field = document.activeElement;
     const bar = saveBar.current;
@@ -953,9 +955,9 @@ function ExtensionCapabilityResource({
 
   const p = detail;
   const editableLifecycle = editable && model.canEdit("lifecycle", "extension", id);
-  const editableConfig = editable && configurationGroups.length > 0;
-  const canConfigureSecrets = editable && configurationGroups.includes("general");
-  const showAuth = !!p?.auth && (editableLifecycle || (editable && configurationGroups.includes("connection")));
+  // The extension detail supplies top-level secrets. Projection groups also include form placement hints.
+  const canConfigureSecrets = editable && (editableLifecycle || model.canEdit("extension_configuration", "extension", id));
+  const showAuth = !!p?.auth && (editableLifecycle || (editable && model.canEdit("connection", "extension", id)));
 
   useEffect(() => {
     if (startSignIn && !startedSignIn.current && p && p.enabled !== false && showAuth && p.auth) {
@@ -1019,6 +1021,7 @@ function ExtensionCapabilityResource({
   const computers = !!detail?.contributes?.computer;
   const nodes = detail?.node_machines ? { field: detail.node_machines, states: detail.nodes ?? [] } : undefined;
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
+  const modelCatalogs = useFormModelCatalogs(hasModelField(detail?.form?.fields) ? detail?.form?.fields : undefined, draft, edit, manager);
   const memberNames = useInstalledNames(!!detail?.extension_pack?.length, binding.client);
 
   const sharedFieldProps: Omit<FieldProps, "field" | "path"> = {
@@ -1032,12 +1035,25 @@ function ExtensionCapabilityResource({
     computers,
     nodes,
     launchers,
+    modelCatalogs,
+    scopeFields: detail?.form?.fields,
     secrets: detail?.secrets,
     onSecret: setSecret,
   };
+  const renderConfigFields = (group: keyof typeof sections, title?: string, embedded?: boolean) => {
+    const fields = sections[group];
+    if (!fields.length) return null;
+    const readOnly = !editableConfigurationGroups.includes(group);
+    const props = readOnly ? {
+      ...sharedFieldProps, draft: p?.config ?? {}, typed: {}, errors: {}, problems: {}, onSecret: undefined,
+    } : sharedFieldProps;
+    const rows = <SectionFieldGroups fields={fields} title={title} embedded={embedded}
+      footer={readOnly ? undefined : saveFooter(fields)} fieldProps={props} />;
+    return readOnly ? <fieldset disabled className="min-w-0">{rows}</fieldset> : rows;
+  };
 
   const configurationUnavailable = model.configurationUnavailable;
-  const setupTarget = canConfigureSecrets ? setupSecret(p?.needs_setup, p?.secrets) : undefined;
+  const setupTarget = setupSecret(p?.needs_setup, p?.secrets?.filter((s) => s.list ? canEditListSecret(s.list) : canConfigureSecrets));
   const topSecrets = canConfigureSecrets ? (p?.secrets ?? []).filter((s) => !s.list) : [];
   const uiPages = p && model.canShow("lifecycle", "extension") ? shownPages(p.ui, p.auth) : [];
 
@@ -1058,7 +1074,7 @@ function ExtensionCapabilityResource({
     return false;
   });
 
-  const hasChannelSection = !!p && (!!channelId || !!independentChannel || (editable && sections.channel.length > 0));
+  const hasChannelSection = !!p && (!!channelId || !!independentChannel || sections.channel.length > 0);
   const inboxConnectors = connectors.filter((connector) => connectorHasInbox(connector) &&
     model.canEdit("inbox_and_sync", "connector", connector.id));
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.extension === id);
@@ -1078,7 +1094,7 @@ function ExtensionCapabilityResource({
       messages.ai !== undefined ||
       showKnowledgeScope ||
       showSubscriptions ||
-      (editable && sections.inbox.length > 0)
+      sections.inbox.length > 0
     );
 
   const secretSections = useMemo(
@@ -1106,7 +1122,7 @@ function ExtensionCapabilityResource({
       hasBinding(channelCtl.detail) ||
       isGitHub ||
       hasConnectionSecrets ||
-      (editable && sections.connection.length > 0)
+      sections.connection.length > 0
     );
   const hasAnyConfigElsewhere =
     sections.connection.length > 0 || sections.channel.length > 0 || sections.inbox.length > 0 ||
@@ -1301,27 +1317,27 @@ function ExtensionCapabilityResource({
     (showInlineAuth ? 1 : 0) +
     (hasVisibleConnectorConn ? connectors.length : 0) +
     (channelId && hasBinding(channelCtl.detail) ? 1 : 0) +
-    (editable && sections.connection.length > 0 ? 1 : 0) +
+    (sections.connection.length > 0 ? 1 : 0) +
     (hasConnectionSecrets ? 1 : 0) +
     (isGitHub ? 1 : 0);
   const channelBlockCount =
     (channelId || independentChannel ? 1 : 0) +
-    (editable && sections.channel.length > 0 ? 1 : 0) +
+    (sections.channel.length > 0 ? 1 : 0) +
     (hasChannelSecrets ? 1 : 0);
   const inboxBlockCount =
     inboxConnectors.length +
     (showSubscriptions ? 1 : 0) +
     (externalProviders.length > 0 ? 1 : 0) +
-    (editable && sections.inbox.length > 0 ? 1 : 0) +
+    (sections.inbox.length > 0 ? 1 : 0) +
     (hasInboxSecrets ? 1 : 0) +
     (showKnowledgeScope ? 1 : 0);
 
-  const hasAdvanced = Boolean((editable && sections.advanced.length > 0) || hasAdvancedSecrets);
-  const advancedCount = (editable ? sections.advanced.length : 0) + secretSections.advanced.length;
+  const hasAdvanced = sections.advanced.length > 0 || hasAdvancedSecrets;
+  const advancedCount = sections.advanced.length + secretSections.advanced.length;
   const hasExtensionSettings = Boolean(
     p && (
       (uiPages.length > 0 && onPage) ||
-      (editable && sections.general.length > 0) ||
+      sections.general.length > 0 ||
       hasGeneralSecrets ||
       hasAdvanced
     ),
@@ -1497,14 +1513,7 @@ function ExtensionCapabilityResource({
           />
         ))}
         {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} hideUnbind hideHeader={connectionBlockCount === 1} />}
-        {editable && sections.connection.length > 0 && (
-          <SectionFieldGroups
-            fields={sections.connection}
-            title={connectionBlockCount > 1 ? t("settings-integrations.connection_fields_title") : undefined}
-            footer={saveFooter(sections.connection)}
-            fieldProps={sharedFieldProps}
-          />
-        )}
+        {renderConfigFields("connection", connectionBlockCount > 1 ? t("settings-integrations.connection_fields_title") : undefined)}
         {hasConnectionSecrets && (
           <Group
             anchor="extension-connection-secrets"
@@ -1533,14 +1542,7 @@ function ExtensionCapabilityResource({
             onSettings={onSettings && ((url) => onSettings(url, manager))}
           />
         )}
-        {editable && sections.channel.length > 0 && (
-          <SectionFieldGroups
-            fields={sections.channel}
-            title={channelBlockCount > 1 ? t("settings-integrations.channel_fields_title") : undefined}
-            footer={saveFooter(sections.channel)}
-            fieldProps={sharedFieldProps}
-          />
-        )}
+        {renderConfigFields("channel", channelBlockCount > 1 ? t("settings-integrations.channel_fields_title") : undefined)}
         {hasChannelSecrets && (
           <Group
             anchor="extension-channel-secrets"
@@ -1589,14 +1591,7 @@ function ExtensionCapabilityResource({
             }))}
           />
         )}
-        {editable && sections.inbox.length > 0 && (
-          <SectionFieldGroups
-            fields={sections.inbox}
-            title={inboxBlockCount > 1 ? t("settings-integrations.inbox_fields_title") : undefined}
-            footer={saveFooter(sections.inbox)}
-            fieldProps={sharedFieldProps}
-          />
-        )}
+        {renderConfigFields("inbox", inboxBlockCount > 1 ? t("settings-integrations.inbox_fields_title") : undefined)}
         {hasInboxSecrets && (
           <Group
             anchor="extension-inbox-secrets"
@@ -1650,14 +1645,7 @@ function ExtensionCapabilityResource({
             ))}
           </Group>
         )}
-        {editable && sections.general.length > 0 && (
-          <SectionFieldGroups
-            fields={sections.general}
-            title={uiPages.length > 0 ? t("settings-integrations.core_settings_title") : undefined}
-            footer={saveFooter(sections.general)}
-            fieldProps={sharedFieldProps}
-          />
-        )}
+        {renderConfigFields("general", uiPages.length > 0 ? t("settings-integrations.core_settings_title") : undefined)}
         {hasGeneralSecrets && (
           <Group
             anchor="extension-general-secrets"
@@ -1681,14 +1669,7 @@ function ExtensionCapabilityResource({
                 lazy
               >
                 <div className="divide-y divide-line">
-                  {editable && sections.advanced.length > 0 && (
-                    <SectionFieldGroups
-                      fields={sections.advanced}
-                      footer={saveFooter(sections.advanced)}
-                      embedded
-                      fieldProps={sharedFieldProps}
-                    />
-                  )}
+                  {renderConfigFields("advanced", undefined, true)}
                   {hasAdvancedSecrets && (
                     <div className="divide-y divide-line" data-extension-advanced-secrets>
                       <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">
@@ -1987,7 +1968,7 @@ function ExtensionCapabilityResource({
 
   const dialogs = (
     <>
-      {heroSignInOpen && p?.auth && (
+      {heroSignInOpen && p?.auth && showAuth && (
         <SignInDialog
           id={p.id}
           client={binding.client}
@@ -2069,7 +2050,7 @@ function ExtensionCapabilityResource({
           onConfirm={() => void stopImpliedEvents()}
         />
       )}
-      {secret && (
+      {secret && (secret.list ? canEditListSecret(secret.list) : canConfigureSecrets) && (
         <SecretDialog
           extension={id}
           secret={secret.list && secret.entry_title ? { ...secret, title: `${secret.entry_title} · ${secret.title}` } : secret}

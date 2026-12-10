@@ -15,15 +15,42 @@ const WebPublishToolName = assistantwire.ArtifactToolName
 type WebPublishAction string
 
 const (
-	WebPublishActionPublish   WebPublishAction = "publish"
-	WebPublishActionList      WebPublishAction = "list"
-	WebPublishActionWithdraw  WebPublishAction = "withdraw"
-	WebPublishActionUnpublish WebPublishAction = "unpublish"
+	WebPublishActionPublish     WebPublishAction = "publish"
+	WebPublishActionList        WebPublishAction = "list"
+	WebPublishActionWithdraw    WebPublishAction = "withdraw"
+	WebPublishActionUnpublish   WebPublishAction = "unpublish"
+	WebPublishActionStateList   WebPublishAction = "state_list"
+	WebPublishActionStateGet    WebPublishAction = "state_get"
+	WebPublishActionStateSet    WebPublishAction = "state_set"
+	WebPublishActionStateDelete WebPublishAction = "state_delete"
+	// WebPublishActionGuestAppend turns a page's guest-append storage scope on (after the owner confirms) or off.
+	WebPublishActionGuestAppend WebPublishAction = "guest_append"
 )
 
 // Valid reports whether a is a valid web_publish action.
 func (a WebPublishAction) Valid() bool {
-	return a == "" || a == WebPublishActionPublish || a == WebPublishActionList || a == WebPublishActionWithdraw || a == WebPublishActionUnpublish
+	switch a {
+	case "", WebPublishActionPublish, WebPublishActionList, WebPublishActionWithdraw, WebPublishActionUnpublish,
+		WebPublishActionStateList, WebPublishActionStateGet, WebPublishActionStateSet, WebPublishActionStateDelete,
+		WebPublishActionGuestAppend:
+		return true
+	default:
+		return false
+	}
+}
+
+// WebPublishSwitch is the state a web_publish call asks a page switch to take (action guest_append).
+type WebPublishSwitch string
+
+const (
+	WebPublishSwitchUnset WebPublishSwitch = ""
+	WebPublishSwitchOn    WebPublishSwitch = "on"
+	WebPublishSwitchOff   WebPublishSwitch = "off"
+)
+
+// Valid reports whether s is unset, on or off.
+func (s WebPublishSwitch) Valid() bool {
+	return s == WebPublishSwitchUnset || s == WebPublishSwitchOn || s == WebPublishSwitchOff
 }
 
 // WebPublishNetwork selects the network policy requested on a draft.
@@ -45,20 +72,30 @@ func (n WebPublishNetwork) Valid() bool {
 type WebPublishOutcomeStatus string
 
 const (
-	WebPublishOutcomePublished   WebPublishOutcomeStatus = "published"
-	WebPublishOutcomeAutoUpdated WebPublishOutcomeStatus = "auto_updated"
-	WebPublishOutcomeDeclined    WebPublishOutcomeStatus = "declined"
-	WebPublishOutcomeCancelled   WebPublishOutcomeStatus = "cancelled"
-	WebPublishOutcomeWithdrawn   WebPublishOutcomeStatus = "withdrawn"
-	WebPublishOutcomeUnpublished WebPublishOutcomeStatus = "unpublished"
-	WebPublishOutcomeListed      WebPublishOutcomeStatus = "listed"
+	WebPublishOutcomePublished     WebPublishOutcomeStatus = "published"
+	WebPublishOutcomeAutoUpdated   WebPublishOutcomeStatus = "auto_updated"
+	WebPublishOutcomeDeclined      WebPublishOutcomeStatus = "declined"
+	WebPublishOutcomeCancelled     WebPublishOutcomeStatus = "cancelled"
+	WebPublishOutcomeWithdrawn     WebPublishOutcomeStatus = "withdrawn"
+	WebPublishOutcomeUnpublished   WebPublishOutcomeStatus = "unpublished"
+	WebPublishOutcomeListed        WebPublishOutcomeStatus = "listed"
+	WebPublishOutcomeStateListed   WebPublishOutcomeStatus = "state_listed"
+	WebPublishOutcomeStateRead     WebPublishOutcomeStatus = "state_read"
+	WebPublishOutcomeStateNotFound WebPublishOutcomeStatus = "state_not_found"
+	WebPublishOutcomeStateWritten  WebPublishOutcomeStatus = "state_written"
+	WebPublishOutcomeStateDeleted  WebPublishOutcomeStatus = "state_deleted"
+	// WebPublishOutcomeGuestAppendOn and Off report the page's guest-append scope after a guest_append call.
+	WebPublishOutcomeGuestAppendOn  WebPublishOutcomeStatus = "guest_append_on"
+	WebPublishOutcomeGuestAppendOff WebPublishOutcomeStatus = "guest_append_off"
 )
 
 // Valid reports whether s is a valid web_publish outcome status.
 func (s WebPublishOutcomeStatus) Valid() bool {
 	switch s {
 	case WebPublishOutcomePublished, WebPublishOutcomeAutoUpdated, WebPublishOutcomeDeclined,
-		WebPublishOutcomeCancelled, WebPublishOutcomeWithdrawn, WebPublishOutcomeUnpublished, WebPublishOutcomeListed:
+		WebPublishOutcomeCancelled, WebPublishOutcomeWithdrawn, WebPublishOutcomeUnpublished, WebPublishOutcomeListed,
+		WebPublishOutcomeStateListed, WebPublishOutcomeStateRead, WebPublishOutcomeStateNotFound,
+		WebPublishOutcomeStateWritten, WebPublishOutcomeStateDeleted, WebPublishOutcomeGuestAppendOn, WebPublishOutcomeGuestAppendOff:
 		return true
 	default:
 		return false
@@ -95,11 +132,21 @@ type WebPublishRequest struct {
 	DownloadsPolicy     assistantwire.ArtifactDownloadsPolicy `json:"downloads_policy,omitempty"`
 	SuggestedExpiryDays *int                                  `json:"suggested_expiry_days,omitempty"`
 	Note                string                                `json:"note,omitempty"`
+	Scope               assistantwire.ArtifactStateScope      `json:"scope,omitempty"`
+	Key                 string                                `json:"key,omitempty"`
+	Value               assistantwire.ArtifactStateValue      `json:"value,omitempty"`
+	IfMatch             *int64                                `json:"if_match,omitempty"`
+	Prefix              string                                `json:"prefix,omitempty"`
+	Limit               int                                   `json:"limit,omitempty"`
+	Cursor              string                                `json:"cursor,omitempty"`
+	IncludeValues       bool                                  `json:"include_values,omitempty"`
+	GuestAppend         WebPublishSwitch                      `json:"guest_append,omitempty"`
 }
 
 // WebPublishResult is the structured JSON returned to the assistant model.
 type WebPublishResult struct {
 	Status         WebPublishOutcomeStatus                  `json:"status"`
+	DataTrust      string                                   `json:"data_trust,omitempty"`
 	DraftID        assistantwire.ArtifactDraftID            `json:"draft_id,omitempty"`
 	ArtifactID     assistantwire.ArtifactID                 `json:"artifact_id,omitempty"`
 	Version        int                                      `json:"version,omitempty"`
@@ -112,6 +159,11 @@ type WebPublishResult struct {
 	Warnings       []assistantwire.ArtifactWarning          `json:"warnings,omitempty"`
 	Artifacts      []assistantwire.ArtifactSummaryItem      `json:"artifacts,omitempty"`
 	Drafts         []assistantwire.ArtifactDraftSummaryItem `json:"drafts,omitempty"`
+	Scope          assistantwire.ArtifactStateScope         `json:"scope,omitempty"`
+	StateItem      *assistantwire.ArtifactStateItem         `json:"state_item,omitempty"`
+	StateItems     []assistantwire.ArtifactStateItem        `json:"state_items,omitempty"`
+	NextCursor     string                                   `json:"next_cursor,omitempty"`
+	GuestLimits    *assistantwire.ArtifactGuestAppendLimits `json:"guest_append_limits,omitempty"`
 	Message        string                                   `json:"message,omitempty"`
 }
 
@@ -121,4 +173,6 @@ type WebPublishPort interface {
 	CanDraft(ctx context.Context, caller WebPublishCaller) bool
 	Execute(ctx context.Context, caller WebPublishCaller, req WebPublishRequest) (WebPublishResult, error)
 	OnDraftSettled(ev assistantwire.ArtifactDraftSettledEvent)
+	OnStateSettled(ev assistantwire.ArtifactStateSettledEvent)
+	OnHubEvent(event string, params []byte) bool
 }

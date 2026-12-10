@@ -181,7 +181,7 @@ func TestAgyDeferredStartAdoptedAfterLostAnswerStillActivates(t *testing.T) {
 	}
 }
 
-type deferredStartLinkFailStore struct{ *repositorystore.Store }
+type deferredStartLinkFailStore struct{}
 
 func (s *deferredStartLinkFailStore) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
 	return nil, errors.New("injected deferred-start link failure")
@@ -193,7 +193,7 @@ func TestAgyDeferredStartCleansUpDefiniteFailures(t *testing.T) {
 			var s *Service
 			var f *fakeHub
 			if failure == "link" {
-				s, f = newQuietServiceOn(t, &deferredStartLinkFailStore{Store: repositorystore.New(todoTestDB(t))})
+				s, f = newQuietServiceOn(t, overrideRepos(repositorystore.New(todoTestDB(t)), &deferredStartLinkFailStore{}))
 			} else {
 				s, f = newQuietService(t)
 				f.failSend = &rpc.Error{Code: "mcp_start_failed", Message: "the MCP server could not start"}
@@ -293,12 +293,9 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 		mutate func(map[string]any)
 	}{
 		{
-			name: "readonly leader",
+			name: "writable leader keeps role and boundaries",
 			mutate: func(task map[string]any) {
-				task["readonly"] = true
-				delete(task, "permission")
-				delete(task, "done_when")
-				task["goal"] = "Audit the repository structure without modifying files."
+				task["goal"] = "Audit the repository structure and hand the edits to workers."
 			},
 		},
 		{
@@ -358,15 +355,15 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Launcher: "agy", Status: proto.StatusIdle})
 			worker := planWorker(t, s, f, map[string]any{
 				"launcher": "agy",
-				"readonly": true,
-				"goal":     "Inspect the layout without editing files.",
+				"readonly": false,
+				"goal":     "Inspect the layout and implement the agreed edits.",
 			})
 			workerSession := worker.Agents[0].SessionID
 			waitFor(t, "the worker's first prompt", func() bool { return len(deliveredTo(f, workerSession)) == 1 })
 
 			starts = f.started()
 			if len(starts) != 2 || starts[1]["host"] != proto.HostAgy || starts[1]["defer_mcp"] != true {
-				t.Fatalf("read-only agy worker did not use deferred Companion start: %+v", starts)
+				t.Fatalf("writable agy worker did not use deferred Companion start: %+v", starts)
 			}
 			workerTools := leaderToolNames(s.sessionMCPTools(context.Background(), "box", workerSession, false, false))
 			if !slices.Contains(workerTools, "report_to_supervisor") || !slices.Contains(workerTools, "task_spawn") {

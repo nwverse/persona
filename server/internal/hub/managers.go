@@ -113,8 +113,9 @@ type managerInfo struct {
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
 	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
-	TasksWriteRoutesV1 bool `json:"tasks_write_routes_v1,omitempty"`
-	TasksInboxV1       bool `json:"tasks_inbox_v1,omitempty"`
+	TasksWriteRoutesV1   bool `json:"tasks_write_routes_v1,omitempty"`
+	TasksInboxV1         bool `json:"tasks_inbox_v1,omitempty"`
+	TasksDecisionLaterV1 bool `json:"tasks_decision_later_v1,omitempty"`
 	// TasksSearchV1: this manager's Task list takes `q` (assistantwire.CapabilityTaskSearch).
 	TasksSearchV1 bool `json:"tasks_search_v1,omitempty"`
 	// ExtensionInfoAccessScoped signals support for per-Assistant extension trust on the live connection.
@@ -166,6 +167,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 	}
 	def := h.defaultOwner(ctx)
 	hide := h.builtinHide(ctx)
+	builtinNameCustom := h.builtinNameCustom(ctx)
 	live := map[string]busPresence{}
 	for _, p := range h.busRoster() {
 		live[p.ID] = p
@@ -176,7 +178,10 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 		if b.Role != bus.RoleManager {
 			continue
 		}
-		m := managerInfo{ID: b.ID, Name: b.Name, Default: b.ID == def, Builtin: h.builtinManager(b.ID),
+		builtin := h.builtinManager(b.ID)
+		// The built-in assistant's untouched seeded default follows the request language; an owner-chosen name
+		// (including an explicit choice of the seed literal, recorded by the rename marker) is kept.
+		m := managerInfo{ID: b.ID, Name: managerDisplayName(h.contextLang(ctx), builtin, b.Name, builtinNameCustom), Default: b.ID == def, Builtin: builtin,
 			Host: b.Host, MachineUID: b.MachineUID, OS: b.OS, Arch: b.Arch, Deploy: b.Deploy, Version: b.Version, LastSeen: b.LastSeen}
 		if p, ok := live[b.ID]; ok {
 			since := p.Since
@@ -192,6 +197,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksContractsV1 = p.offersTaskContracts()
 			m.TasksWriteRoutesV1 = p.offersTaskWrites()
 			m.TasksInboxV1 = p.offersTaskInbox()
+			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
@@ -266,6 +272,7 @@ func (h *Hub) builtinManager(id string) bool {
 func (h *Hub) managersChanged() {
 	h.ownersChanged() // the default may be another one now (ownership.go)
 	h.tellManagers()
+	h.meshTouch()
 }
 
 // tellManagers is managersChanged's push alone: what the roster says of a manager moved (its inbox's "Needs you"
@@ -637,6 +644,14 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			if _, err := s.RenameBusIdentity(r.Context(), id, name); err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
+			}
+			// Record that the built-in assistant's name was an explicit owner choice, so the roster projection
+			// never re-localizes it — even if the owner chose the same literal as the seeded default.
+			if info.Builtin {
+				if err := s.PutSetting(r.Context(), managerBuiltinNameCustomKey, true); err != nil {
+					writeErr(w, http.StatusInternalServerError, err)
+					return
+				}
 			}
 		}
 		if req.Default != nil {

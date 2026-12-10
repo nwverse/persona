@@ -318,6 +318,12 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
+	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
+	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
+	// typed (#26534). Absent on every other item and from older nodes, which reported a switch as a user message
+	// "/model <id>" followed by that notice.
+	ModelSwitch string `json:"model_switch,omitempty"`
 	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
 	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
 	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
@@ -564,6 +570,14 @@ type MessageSource struct {
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
+	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
+	// carries their direct answer to a card. It is read-only metadata for deciding what reaches the owner; the runtime
+	// role is unchanged. Transcripts and clients written before the field lack it, and an absent key reads as false.
+	OwnerSubscribed bool `json:"owner_subscribed,omitempty"`
+	// OwnerQuoted marks a relay that carries the owner's own words, as the hub verified them against a message in the
+	// sending conversation (conversation_send / conversation_new quote). It says nothing about other sources: absent,
+	// the relay quoted nobody. Read-only, and absent on messages written before the field, which read as false.
+	OwnerQuoted bool `json:"owner_quoted,omitempty"`
 }
 
 const (
@@ -646,13 +660,16 @@ const (
 	CompactionFailed  = "failed"
 )
 
-// Compaction is a compaction the user asked for: State running, done or failed (Error says why).
+// Compaction tracks standalone context maintenance. Compaction within an ordinary turn does not set it.
 type Compaction struct {
 	State      string     `json:"state"`
 	Error      string     `json:"error,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
+
+// Running reports whether the session is performing standalone context maintenance.
+func (c *Compaction) Running() bool { return c != nil && c.State == CompactionRunning }
 
 // TurnDuration preserves a recorded whole-turn duration and its native association.
 type TurnDuration struct {

@@ -11,8 +11,8 @@
 // words as a label, except Codex: its panel explains why. A Persona chat (and the new-chat page) has `AssistantModelPill`
 // (#5033): the same pill over what the assistant's computer can run Persona chats on, its panel saying whether the chat
 // follows the default.
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { t } from "../../i18n";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
 import { onModelPicker, requestModelPicker, sessionLauncher } from "../../lib/model-switch";
 import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-models";
@@ -45,8 +45,14 @@ const SessionModelPanel = lazyOverlay(() => import("./SessionModelPanel").then((
 
 function pillDisplayName({ model, effort, engine }: PillSetup): string | undefined {
   if (!model || !effort) return model;
-  // Before the catalog arrives, Antigravity can report only the variant ID and its effort.
-  return (engine === "agy" && effortVariantBase(model, effort)) || withoutEffortQualifier(model);
+  // Before the catalog arrives, Antigravity can report only the variant ID and its effort: by its id
+  // ("gemini-3-pro-high") or by its name for people ("Gemini 3 Pro High", #26534), the effort is said once.
+  if (engine === "agy") {
+    const named = model.toLowerCase().endsWith(` ${effort.toLowerCase()}`) ? model.slice(0, -effort.length - 1) : undefined;
+    const base = effortVariantBase(model, effort) || named;
+    if (base) return base;
+  }
+  return withoutEffortQualifier(model);
 }
 
 // the composer card's widths (Composer.tsx `@container/composer`): narrow < 600, dense < 520, ultra < 420
@@ -101,6 +107,8 @@ export function ModelPill({
   workflow?: { label?: string; title?: string };
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
+  // Late early/rest catalogs merge without a store revision; redraw read-time labels when they arrive.
+  useSyncExternalStore(subscribeCatalogs, catalogSnapshot, catalogSnapshot);
   const shown = pending ?? current;
   const launcher = shown.launcherName;
   const speedLabel = pillSpeedLabel(shown.speed);
@@ -377,10 +385,9 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
       active = false;
     };
   });
-  // a pick of this page's that the list no longer offers (gone, or it can't run the assistant) goes back to the default,
-  // its model and effort with it: on the new-conversation page they would otherwise go with the start
+  // Older hubs keep existing-chat picks on the page. New drafts retain their explicit pick and check it at send time.
   useEffect(() => {
-    if (!picked || (session && kept) || launcherOffered(info?.launchers ?? null, picked)) return;
+    if (!session || !picked || kept || launcherOffered(info?.launchers ?? null, picked)) return;
     dropPick(key);
     toast(t("chat-modelpill.pick_dropped", { launcher: picked }), "info");
   }, [key, picked, info, session, kept]);

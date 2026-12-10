@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -44,7 +45,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 	}
 	if event == "session.items" {
 		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
-		s.conversationTopicsItems(machine, params)
+		s.topics().ItemsChanged(machine, params)
 	}
 	if !s.fleetOn() {
 		return true
@@ -275,6 +276,17 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case assistantwire.NodeTerminalReclaim:
+		var q assistantwire.TerminalReclaimQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		return assistantwire.TerminalReclaimReply{
+			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
+		}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
 		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
 		return out, true, err
@@ -287,7 +299,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
-		return assistantwire.GoalWaitReply{Waiting: ok && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil}, true, nil
+		waiting, _ := taskGoalWait(t)
+		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
 		if !s.fleetOn() {
 			return nil, false, nil
@@ -371,6 +384,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		var p struct {
 			Interaction proto.Interaction `json:"interaction"`
 			Origin      string            `json:"origin"`
+			CodexParent string            `json:"codex_parent_session_id"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -385,7 +399,20 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if p.Origin != "" {
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
+		var native *nativeCodexCard
+		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
+			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = &nativeCodexCard{parent: p.CodexParent}
+			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
+		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
+		cardreceipt.StampDenyResolution(s.lang(ctx), p.Interaction.Kind, &r, err)
+		if native != nil && native.supervised.Load() {
+			return struct {
+				proto.Resolution
+				SupervisorDecision bool `json:"supervisor_decision"`
+			}{r, true}, true, err
+		}
 		return r, true, err
 	case assistantwire.MethodCloseoutCheck: // a turn that did work ends without a closeout (agents_closeout.go)
 		return models.HandleAssistantRequest(ctx, assistantwire.CloseoutCheckMethod, decode, func(ctx context.Context, p assistantwire.CloseoutCheckRequest) (assistantwire.CloseoutCheckResponse, error) {
@@ -408,7 +435,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}
-		out, err := s.ext.RecordNodeSent(ctx, machine, params)
+		out, err := s.ext.RecordNodeSent(nodeSentCtx(s, ctx, machine, params), machine, params)
 		return out, true, err
 	case proto.MethodGateRelay: // a relayed command gate's call, for the extension's socket here (#12904)
 		r, ok := s.ext.(interface {
@@ -468,7 +495,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			delete(out, "tool_visibility")
 		}
 		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene (Agents too).
-		if tools, ok := out["tools"].([]proto.Tool); ok {
+		if tools, ok := out["tools"].([]proto.Tool); ok && p.ToolSet != assistantwire.ToolSetDesktop {
 			guest := p.Guest || s.isGuest(ctx, machine, session)
 			deferring := p.Assistant && !guest
 			if s.ToolFoldingOn(ctx) {
@@ -524,20 +551,22 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()
-				if res, own := lark.GuestToolCall(ctx, key, p.SessionID(), p.Name(), p.Args()); own {
+				session := s.guestEffectiveSession(ctx, machine, p.SessionID())
+				if res, own := lark.GuestToolCall(ctx, key, session, p.Name(), p.Args()); own {
 					return mcpdedup.ClassifyResult(res)
 				}
 				done := lark.GuestToolStep(ctx, key, p.Name())
-				res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), false, p.Origin())
+				res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), false, p.Origin())
 				done(res.IsError)
 				return mcpdedup.ClassifyResult(res)
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
 				return mcpdedup.ClassifyResult(s.roomToolCall(ctx, rec, p.Name(), p.Args()))
 			}
-			res := s.mcpCallWithOrigin(ctx, machine, p.SessionID(), p.Name(), p.Args(), p.Assistant(), p.Origin())
+			session := s.guestEffectiveSession(ctx, machine, p.SessionID())
+			res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), p.Assistant(), p.Origin())
 			if p.Assistant() {
-				res = s.a2aAttachInTurn(ctx, p.SessionID(), res)
+				res = s.a2aAttachInTurn(ctx, session, res)
 			}
 			return mcpdedup.ClassifyResult(res)
 		})
@@ -658,12 +687,9 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
-	case assistantwire.EventArtifactDraftSettled:
-		var ev assistantwire.ArtifactDraftSettledEvent
-		if json.Unmarshal(params, &ev) == nil {
-			if wp := s.modules.WebPublish(); wp != nil {
-				wp.OnDraftSettled(ev)
-			}
+	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
+		if wp := s.modules.WebPublish(); wp != nil {
+			wp.OnHubEvent(name, params)
 		}
 	default:
 		return false

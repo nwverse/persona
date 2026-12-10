@@ -28,7 +28,7 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 115
+internal/assistant app-exported-record 106
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
@@ -52,12 +52,13 @@ internal/assistant app-exported-record WatchSchedule #13882 #13914 #14029 #14104
 internal/assistant app-exported-record WatchTable #13882 #13914 #14029 #14104 #14362 #14995
 internal/assistant app-exported-record WatchView #13882 #13914 #14029 #14104 #14362 #14995
 internal/assistant app-lifecycle-write 29
-internal/assistant app-named-primitive 23
+internal/assistant app-named-primitive 22
 internal/assistant app-named-primitive ModelPurposeStatusCode #12300 #12307
 internal/assistant app-named-primitive launcherFit #12300 #12307
 internal/assistant app-named-primitive scopeHeadingKind #13820 #13912
 internal/assistant app-named-primitive spawnDecision #13760
 internal/assistant app-named-primitive taskWorkflowKind #12286
+internal/assistant/agentnaming app-exported-record 1
 internal/assistant/archiverecovery app-exported-record 3
 internal/assistant/archiverecovery app-named-primitive 1
 internal/assistant/availability app-exported-record 3
@@ -67,6 +68,9 @@ internal/assistant/chatsearch core-package-var 15
 internal/assistant/chatsearch core-primitive-field 1
 internal/assistant/chatsearch core-primitive-signature 11
 internal/assistant/chatsearch core-test-package 1
+internal/assistant/convswitch app-exported-record 9
+internal/assistant/durablehistory app-exported-record 2
+internal/assistant/inboxtranslate app-exported-record 3
 internal/assistant/kblark app-exported-record Config #13449
 internal/assistant/kblark app-exported-record Doc #13449
 internal/assistant/kblark app-exported-record Minute #13449
@@ -76,6 +80,8 @@ internal/assistant/knowledge app-exported-record 1
 internal/assistant/models app-exported-record 86
 internal/assistant/models app-named-primitive 1
 internal/assistant/navprefs app-exported-record 4
+internal/assistant/outboundtext app-exported-record 4
+internal/assistant/ownerstyle app-exported-record 2
 internal/assistant/repository app-exported-record 10
 internal/assistant/repositorystore app-exported-record 2
 internal/assistant/saved app-exported-record 8
@@ -104,6 +110,8 @@ internal/assistant/todo/timeline core-test-package 1
 internal/assistant/todo/timeline core-type-param 1
 internal/assistant/todo/timeline core-zero-doc 16
 internal/assistant/todo/timeline out-literal 6
+internal/assistant/topics app-exported-record 7
+internal/assistant/urgentcall app-exported-record 3
 internal/assistant/views app-exported-record 6
 internal/assistant/views app-named-primitive 1
 internal/assistantskills app-exported-record 11
@@ -234,7 +242,6 @@ internal/node app-named-primitive 14
 internal/node/diskmap app-exported-record 1
 internal/nodeclient app-exported-record 13
 internal/nodecmd app-exported-record 1
-internal/nodesign app-exported-record 1
 internal/nodeupdate app-exported-record 3
 internal/operations/backup app-exported-record 8
 internal/operations/backup app-exported-record Support #12876
@@ -324,7 +331,7 @@ internal/transcript app-named-primitive 2
 internal/transcript app-named-primitive botmuxSendFlag #10770 #12114 #12161 #12344
 internal/transcript app-named-primitive fileFingerprint #11629
 internal/tunnel app-exported-record 3
-internal/update app-exported-record 17
+internal/update app-exported-record 18
 internal/update app-named-primitive 1
 internal/usagesource app-exported-record 7
 internal/webasset app-exported-record 1
