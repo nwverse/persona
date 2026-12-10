@@ -176,7 +176,11 @@ func addCustomMCPMounts(servers map[string]any, mounts []assistantwire.MCPServer
 			if args == nil {
 				args = []string{}
 			}
-			servers[s.Name] = map[string]any{"command": s.Command, "args": args, "env": s.Env}
+			server := map[string]any{"command": s.Command, "args": args}
+			if len(s.Env) != 0 {
+				server["env"] = s.Env
+			}
+			servers[s.Name] = server
 		}
 		added = true
 	}

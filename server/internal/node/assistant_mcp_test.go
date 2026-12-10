@@ -48,6 +48,7 @@ func TestPreparedCustomMCPUsesPrivateLaunchConfig(t *testing.T) {
 	mounts := assistantwire.AssistantMCPMounts{Revision: "fixture", Servers: []assistantwire.MCPServerMount{
 		{Name: "custom-stdio", Command: "example-mcp", Env: map[string]string{"API_TOKEN": "fixture-value"}},
 		{Name: "custom-http", URL: "https://example.com/mcp?key=fixture-value"},
+		{Name: "custom-plain", Command: "example-mcp"},
 		{Name: "example", Command: "must-not-use-extension-name"},
 	}, ExtensionPins: []assistantwire.ExtensionMCPPin{{ExtensionID: "example", Name: "example", Mode: assistantwire.CapabilityFolded}}}
 	out, err := n.handle(t.Context(), "assistant.prepare", mustJSON(map[string]any{"dir": dir, "mcp_mounts": mounts}))
@@ -79,8 +80,8 @@ func TestPreparedCustomMCPUsesPrivateLaunchConfig(t *testing.T) {
 			URL string
 		} `json:"mcpServers"`
 	}
-	if err := json.Unmarshal(content, &cfg); err != nil || len(cfg.Servers) != 3 || cfg.Servers["custom-stdio"].Env["API_TOKEN"] != "fixture-value" ||
-		cfg.Servers["custom-http"].URL != mounts.Servers[1].URL {
+	if err := json.Unmarshal(content, &cfg); err != nil || len(cfg.Servers) != 4 || cfg.Servers["custom-stdio"].Env["API_TOKEN"] != "fixture-value" ||
+		cfg.Servers["custom-http"].URL != mounts.Servers[1].URL || strings.Contains(string(content), `"env":null`) {
 		t.Fatal("the prepared launch did not combine the built-in and custom registrations or withheld the wrong servers")
 	}
 	cleanup()
