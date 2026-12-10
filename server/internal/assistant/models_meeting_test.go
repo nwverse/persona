@@ -5,16 +5,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"net/http"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
