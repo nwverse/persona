@@ -1739,3 +1739,18 @@ answer it can refuse, not a dead process.
 When a worker launch names execution fields, check the whole candidate list and retain the original candidate index.
 If none match, resolve those fields normally and carry the role's identity and instruction without applying a candidate's
 execution defaults. Dispatch receipts and handoffs read the resolved role even when it ran outside its configured candidates.
+
+## A fail-open media degradation must still be observable (2026-12-10, #28548)
+
+`prepareVisualEvidence` deliberately never blocks a decision card on reading or uploading a screenshot: a path
+outside the agent Cwd/artifact roots, an unreadable/oversized/wrong-type file, or an upload failure is recorded only as
+`Screenshot.UploadError` and the card falls back to a label. That is correct for delivery, but two renderers then made
+the rejection invisible: the sanitized `ToTodoView` still assigned a `FileIndex`/`image_url` to the rejected shot (the
+decision-image endpoint can only 404 it), and the Web component swallowed the blob error in `.catch(() => {})`, so the
+owner saw just the labels behind "Images · N" while the `task_review` tool result was an ordinary success. Fail-open
+is a delivery policy, not a silence policy: keep the card sending, but classify deterministic rejections
+(`invalid_path`/`invalid_format`/`too_large`/`read_failed`, distinct from retryable `timeout`/`upload_failed`), mark the
+sanitized view `unavailable` and withhold the dead URL, render a localized "Image unavailable" marker next to the label,
+and append a per-item warning to the tool result the supervisor actually reads. Never echo the path or machine id into
+the card or result; name the label and the reason class. When adding a wire field, also update every client that renders
+the evidence (Web and Harmony consume `visual_evidence.screenshots`; Apple gets the localized plain-text `question`).
