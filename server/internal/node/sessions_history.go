@@ -170,10 +170,18 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 }
 
 // historyItem is the shared assembly point for the node's own history rows. It restores launch provenance before the
-// row enters a page, so ended and archived sessions say what the live list says instead of defaulting to false.
+// row enters a page, so ended and archived sessions use the live Persona-only filter's ownership decision instead
+// of defaulting to false.
 func (n *Node) historyItem(r sessionhistory.Row) sessionhistory.Item[sessionhistory.Row] {
-	r.Session.StartedByPersona = n.startedByPersona(&r.Session)
+	n.restoreHistoryOrigin(&r.Session)
 	return sessionhistory.Item[sessionhistory.Row]{Key: sessionhistory.KeyOf(r.At(), r.NodeKey()), V: r}
+}
+
+// restoreHistoryOrigin applies the live Persona-only filter's launch-origin decision without recomputing a history
+// row's ordering key. Normalizing a runtime row can fill UpdatedAt with the current time, which must not move a row
+// that only had started_at out of its requested window.
+func (n *Node) restoreHistoryOrigin(s *proto.Session) {
+	s.StartedByPersona = n.startedByPersona(s)
 }
 
 // runtimeHistory asks one runtime for the page: not at all when it does not declare caps.history. A session the live
@@ -237,7 +245,8 @@ func (n *Node) runtimeHistory(ctx context.Context, h *runtimeConn, q sessionhist
 				}
 			}
 			r.Session = s
-			page.Items = append(page.Items, n.historyItem(r))
+			n.restoreHistoryOrigin(&r.Session)
+			page.Items = append(page.Items, sessionhistory.Item[sessionhistory.Row]{Key: key, V: r})
 		}
 		return page, nil
 	}

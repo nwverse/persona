@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -517,9 +518,9 @@ func TestSessionsHistoryBlockedRunDoesNotSkipAnotherSourcesOlderRows(t *testing.
 	}
 }
 
-// Ended history rows use the same launch-origin evidence as the live list. A compacted session keeps its launch id;
-// a continued runtime segment can appear under another transcript id recorded by the start. Sessions that were
-// never Persona's, including a same-id resume of an external session, stay unowned.
+// Ended history rows use the same launch-origin evidence as the live Persona-only filter. A continued runtime
+// segment can appear under another transcript id recorded by the start. Sessions that were never Persona's,
+// including a same-id resume of an external session, stay unowned in history.
 func TestSessionsHistoryRestoresOriginForEndedContinuedAndExternalSessions(t *testing.T) {
 	n, _ := runtimeNode(t)
 	project := filepath.Join(n.home, ".claude", "projects", "-src-app")
@@ -535,7 +536,7 @@ func TestSessionsHistoryRestoresOriginForEndedContinuedAndExternalSessions(t *te
 	for _, id := range []string{ended, continued, external, resumedExternal} {
 		writeHistoryTranscript(t, project, id, "Synthetic English session evidence", now.Add(-time.Minute))
 	}
-	n.state.put(ended, sessionState{Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), Compaction: &proto.Compaction{State: "done"}})
+	n.state.put(ended, sessionState{Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour)})
 	n.state.put(aliasOwner, sessionState{Launcher: "dsh", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), LaunchTranscript: continued})
 	n.state.put(resumedExternal, sessionState{Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour), ExternalResume: true})
 
@@ -593,5 +594,132 @@ func TestRuntimeHistoryRestoresPersonaOriginFromNodeState(t *testing.T) {
 	}
 	if got[external] {
 		t.Errorf("external runtime row was marked as Persona-started: %+v", ans.Rows)
+	}
+}
+
+// A start record older than the retained state window arrives as an older-start id rather than a Sessions entry.
+func TestSessionsHistoryRestoresOriginFromOlderStarts(t *testing.T) {
+	n, _ := runtimeNode(t)
+	project := filepath.Join(n.home, ".claude", "projects", "-src-app")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	const id = "11111111-0000-4000-8000-000000000106"
+	writeHistoryTranscript(t, project, id, "Synthetic older start", now.Add(-time.Minute))
+	n.state.rememberOlderStarts([]string{id})
+
+	ans := historyCall(t, n, map[string]any{
+		"since": now.Add(-2 * time.Hour).Format(time.RFC3339Nano), "source": "claude",
+	})
+	for _, row := range ans.Rows {
+		if row.Session.SessionID == id {
+			if !row.Session.StartedByPersona {
+				t.Error("an older Persona start lost its marker")
+			}
+			return
+		}
+	}
+	t.Fatalf("%s is missing from history", id)
+}
+
+// An unfiltered history request is one-shot, so it waits for the initial launch state just as the filtered request
+// does. The observed context makes the wait deterministic without sleeping.
+func TestSessionsHistoryWaitsForInitialStateBeforeRestoringOrigin(t *testing.T) {
+	n, _ := runtimeNode(t)
+	project := filepath.Join(n.home, ".claude", "projects", "-src-app")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	const id = "11111111-0000-4000-8000-000000000107"
+	writeHistoryTranscript(t, project, id, "Synthetic state-load wait", now.Add(-time.Minute))
+	raw := mustHistoryJSON(t, map[string]any{
+		"since": now.Add(-2 * time.Hour).Format(time.RFC3339Nano), "source": "claude",
+	})
+	base, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx := &taskInventoryWaitContext{Context: base, entered: make(chan struct{})}
+	n.state.beginLoad()
+	type historyResult struct {
+		answer sessionhistory.Answer
+		err    error
+	}
+	resultCh := make(chan historyResult, 1)
+	go func() {
+		ans, err := n.sessionsHistory(ctx, raw)
+		resultCh <- historyResult{answer: ans, err: err}
+	}()
+	select {
+	case <-ctx.entered:
+	case <-base.Done():
+		t.Fatal("history did not wait for the initial launch state")
+	}
+	n.state.merge(map[string]sessionState{id: {Launcher: "claude", Cwd: "/src/app", StartedAt: now.Add(-time.Hour)}})
+	n.state.endLoad()
+
+	var result historyResult
+	select {
+	case result = <-resultCh:
+	case <-base.Done():
+		t.Fatal("history did not resume after the launch state loaded")
+	}
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	for _, row := range result.answer.Rows {
+		if row.Session.SessionID == id {
+			if !row.Session.StartedByPersona {
+				t.Error("the loaded Persona start was not applied")
+			}
+			return
+		}
+	}
+	t.Fatalf("%s is missing from history", id)
+}
+
+// Normalizing a runtime row fills an empty UpdatedAt with the current time. The item must keep the key derived from
+// its original started_at, or Collect drops it as outside the requested window.
+func TestRuntimeHistoryKeepsStartedAtKeyWhenNormalizationFillsUpdatedAt(t *testing.T) {
+	n, _ := runtimeNode(t)
+	now := time.Now().UTC()
+	startedAt := now.Add(-time.Hour).Truncate(time.Millisecond)
+	const id = "runtime-started-at-only"
+	n.state.put(id, sessionState{Launcher: "dsh", Cwd: "/src/app", StartedAt: now.Add(-time.Hour)})
+	hello := dshHello()
+	hello["caps"].(map[string]any)["history"] = true
+	rt := dialRuntime(t, n, hello)
+	rt.mu.Lock()
+	rt.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method != "sessions.history" {
+			return map[string]any{"ok": true}, nil
+		}
+		return map[string]any{
+			"rows": []any{map[string]any{
+				"session_id": id, "status": "done", "cwd": "/src/app", "started_at": startedAt.Format(time.RFC3339Nano),
+			}},
+			"next_cursor": "", "complete": true,
+		}, nil
+	}
+	rt.mu.Unlock()
+	waitFor(t, "runtime history ready", func() bool { return len(n.runtimes.ready()) == 1 })
+
+	q, err := sessionhistory.Parse(now.Add(-2*time.Hour).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano), "", 10, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, source := n.runtimeHistory(context.Background(), n.runtimes.ready()[0], q, nil, func(*proto.Session) bool { return false }, nil)
+	if !source.Honored || !source.Complete {
+		t.Fatalf("runtime history source: %+v", source)
+	}
+	if len(part.Items) != 1 {
+		t.Fatalf("got %d history items, want the started_at row in the window", len(part.Items))
+	}
+	item := part.Items[0]
+	if item.Key.T != startedAt.UnixMilli() {
+		t.Errorf("key time = %d, want started_at %d", item.Key.T, startedAt.UnixMilli())
+	}
+	if !item.V.Session.StartedByPersona {
+		t.Error("the Persona start marker was not restored")
 	}
 }
