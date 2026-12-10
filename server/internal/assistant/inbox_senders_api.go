@@ -654,7 +654,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	}
 	if sel.surface == inboxSurfaceSuggestion {
 		if g := currentSuggestion(live); g != nil {
-			lintReport, draft = outboundvoice.CloneLintReport(g.LintReport), g.Text
+			lintReport, draft = outboundvoice.TelemetryLintReport(g.TelemetryLintReport, g.LintReport), g.Text
 		}
 	}
 	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)
