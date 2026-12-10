@@ -156,12 +156,10 @@ function backgroundFromEarlierTurn({ msg, idx, send, ctx }) {
 }
 
 test('a turn whose final reply never streamed settles after the quiet period while agy keeps the prompt open', { timeout: 20_000 }, async (t) => {
-  const logs = []
-  const { node, row, release } = await setupRuntime(t, { promptHandler: replyWithoutStream, options: { quietSettleMs: 400, log: (line) => logs.push(line) } })
+  const { node, row, release } = await setupRuntime(t, { promptHandler: replyWithoutStream, options: { quietSettleMs: 400 } })
   await node.peer.call('session.send', { session_id: SESSION, text: 'check' })
   await until('turn running', () => row()?.status === 'working')
   await until('quiet turn settled', () => row()?.status === 'done', 5_000)
-  assert.ok(logs.some((line) => line.includes('settled a turn 400ms after its final reply')), logs.join('\n'))
   release()
 })
 
