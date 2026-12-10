@@ -44,7 +44,7 @@ func TestReadinessFullButUnverified(t *testing.T) {
 	f.mu.Lock()
 	asked := 0
 	for _, c := range f.calls {
-		if c.Method == NodeDoctor {
+		if c.Method == deviceNodeDoctor {
 			asked++
 			if string(c.Params) != `{"preflight":false}` {
 				t.Errorf("node.doctor params %s", c.Params)
@@ -275,7 +275,7 @@ func TestReadinessDismiss(t *testing.T) {
 		t.Fatalf("readiness = %+v", r)
 	}
 	var rec Record
-	if ok, err := st.Setting(context.Background(), RecordKey, &rec); !ok || err != nil || !rec.Dismissed || rec.Last == nil ||
+	if ok, err := st.Setting(context.Background(), readinessKey, &rec); !ok || err != nil || !rec.Dismissed || rec.Last == nil ||
 		rec.Last.Mode != ReadinessFull {
 		t.Fatalf("record = %+v (%v %v)", rec, ok, err)
 	}
@@ -350,7 +350,7 @@ func TestReadinessUnreadRecordKept(t *testing.T) {
 	}
 	st.FailSettings(nil)
 	var rec Record
-	if _, err := st.Setting(context.Background(), RecordKey, &rec); err != nil || !rec.Dismissed {
+	if _, err := st.Setting(context.Background(), readinessKey, &rec); err != nil || !rec.Dismissed {
 		t.Fatalf("record = %+v (%v)", rec, err)
 	}
 }
@@ -374,9 +374,9 @@ func TestReadinessSignedOutStatus(t *testing.T) {
 		t.Fatalf("asked %v", asked)
 	}
 	// Signed in to claude.ai since: that is the model's evidence, and the main conversation can go.
-	old := *ClaudeRetryWait()
-	*ClaudeRetryWait() = 0
-	t.Cleanup(func() { *ClaudeRetryWait() = old })
+	old := readinessClaudeRetry
+	readinessClaudeRetry = 0
+	t.Cleanup(func() { readinessClaudeRetry = old })
 	f.mu.Lock()
 	f.auth["server/claude"] = proto.ClaudeAuthStatus{State: proto.ClaudeLoggedIn, AuthMethod: "claude.ai"}
 	f.mu.Unlock()
@@ -509,9 +509,9 @@ func TestReadinessSignedInKeepsTurnFailure(t *testing.T) {
 // A status the node could not read in time is asked again after the short retry; an old node's unknown method waits
 // the long one.
 func TestReadinessAuthStatusRetry(t *testing.T) {
-	old := *ClaudeRetryWait()
-	*ClaudeRetryWait() = 0
-	t.Cleanup(func() { *ClaudeRetryWait() = old })
+	old := readinessClaudeRetry
+	readinessClaudeRetry = 0
+	t.Cleanup(func() { readinessClaudeRetry = old })
 	f, s, _ := readyMachineRD1(t)
 	f.auth = map[string]proto.ClaudeAuthStatus{"server/claude": {State: proto.ClaudeAuthUnknown, Reason: proto.ClaudeAuthTimeout}}
 	getReadinessRD1(t, s, "", "")
@@ -537,9 +537,9 @@ func TestReadinessAuthStatusRetry(t *testing.T) {
 // again without the readiness waiting for it: such a launcher says nothing on every ask, and each ask runs the login
 // shell and Claude Code for seconds. What the new ask says is there for the next readiness.
 func TestReadinessUnknownStatusNotWaitedFor(t *testing.T) {
-	old := *ClaudeRetryWait()
-	*ClaudeRetryWait() = 0
-	t.Cleanup(func() { *ClaudeRetryWait() = old })
+	old := readinessClaudeRetry
+	readinessClaudeRetry = 0
+	t.Cleanup(func() { readinessClaudeRetry = old })
 	f, s, _ := readyMachineRD1(t)
 	f.auth = map[string]proto.ClaudeAuthStatus{"server/claude": {State: proto.ClaudeAuthUnknown, Reason: proto.ClaudeAuthUnreadable}}
 	if m := readinessStepRD1(t, getReadinessRD1(t, s, "", ""), StepModel); m.State != StepUnknown {
@@ -578,7 +578,7 @@ func TestReadinessUnknownStatusNotWaitedFor(t *testing.T) {
 		return len(f.authAsked) == asksBefore+1
 	})
 	release()
-	*ClaudeRetryWait() = time.Hour // the new answer is the one kept
+	readinessClaudeRetry = time.Hour // the new answer is the one kept
 	waitForRD1(t, "the new status", func() bool {
 		return readinessStepRD1(t, getReadinessRD1(t, s, "", ""), StepModel).State == StepOK
 	})

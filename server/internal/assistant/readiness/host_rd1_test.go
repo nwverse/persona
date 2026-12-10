@@ -243,7 +243,7 @@ func (f *hubRD1) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (js
 			st = proto.ClaudeAuthStatus{State: proto.ClaudeAuthUnknown, Reason: proto.ClaudeAuthUnreadable}
 		}
 		return json.Marshal(st)
-	case NodeDoctor:
+	case deviceNodeDoctor:
 		checks := []map[string]string{}
 		if detail, ok := f.doctor[p.Device]; ok {
 			checks = append(checks, map[string]string{"name": "claude-version", "status": "ok", "state": f.doctorState[p.Device], "detail": detail})
