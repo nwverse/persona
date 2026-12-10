@@ -195,7 +195,7 @@ func (h tonecardsHost) AskOwner(ctx context.Context, ask tonecards.Ask) (assista
 	if ask.Outward() {
 		class = proto.DecisionOutward
 	}
-	if n := h.s.pendingToneProposals(ask.By()); n >= toneProposalsEach {
+	if n := h.pendingProposals(ask.By()); n >= toneProposalsEach {
 		return "", &rpc.Error{Code: assistantwire.CodeToneBusy, Message: "tone card proposals from " + ask.By() + " already wait for the owner"}
 	}
 	raw, err := json.Marshal(ask)
@@ -212,11 +212,11 @@ func (h tonecardsHost) AskOwner(ctx context.Context, ask tonecards.Ask) (assista
 // toneProposalsEach is how many tone card proposals of one extension may wait for the owner at once.
 const toneProposalsEach = 2
 
-// pendingToneProposals counts the tone card proposals from by still waiting for the owner.
-func (s *Service) pendingToneProposals(by string) (n int) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
+// pendingProposals counts the tone card proposals from by still waiting for the owner.
+func (h tonecardsHost) pendingProposals(by string) (n int) {
+	h.s.fleet.mu.Lock()
+	defer h.s.fleet.mu.Unlock()
+	for _, p := range h.s.fleet.interactions {
 		var ask tonecards.Ask
 		if strings.HasPrefix(p.ix.ID, toneProposalCardPrefix) && time.Now().Before(p.ix.ExpiresAt) && json.Unmarshal(p.ix.ToolInput, &ask) == nil && ask.By() == by {
 			n++
