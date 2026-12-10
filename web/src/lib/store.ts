@@ -949,7 +949,9 @@ export function connect() {
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
   // flipping at every backoff tick (the app's ConnectionTitle); shownConn decides it when the attempt fails
+  let opened = false; // the handshake went through: a close before the hello is no refusal
   sock.onopen = () => {
+    opened = true;
     socketOpenedAt = Date.now(); // a direction tree read since then serves this hello (lib/direction-tree.ts)
     sendHello(sock);
     retry = 0;
@@ -1014,7 +1016,7 @@ export function connect() {
       probeOwner = sockOwner;
       void probeEdge(
         undefined,
-        () => (probeCurrent() ? probeCredential(probeCurrent, controller.signal) : Promise.resolve()),
+        () => (probeCurrent() ? probeCredential(probeCurrent, controller.signal, !opened) : Promise.resolve()),
         (reason) => {
           if (probeCurrent()) setLinkError(reason);
         },
@@ -1069,11 +1071,14 @@ const setLinkError = (reason: string) => {
 // read asks. A credential it no longer takes (removed in Settings › Devices, or the hub forgot it) answers 401, which
 // api() hands to the sign-in page with "signed out" (App.tsx handleUnauthorized) instead of retrying as if the hub were
 // out of reach. Other HTTP/API rejections surface their error detail in ConnectionDetails; network errors change nothing.
-// A credential that still works (or a 429 asking to wait) means the hub refused the socket itself: socketRefused.
-const probeCredential = (isCurrent: () => boolean, signal: AbortSignal) =>
+// When the handshake itself failed (`refused`), a credential that still works means the hub refused the socket:
+// socketRefused; so does a 429 asking to wait.
+const probeCredential = (isCurrent: () => boolean, signal: AbortSignal, refused: boolean) =>
   api("/machines", { timeout: 15_000, signal, isAuthContextCurrent: isCurrent }).then(
     () => {
-      if (isCurrent()) socketRefused(0, t("lib-connection.socket_refused"));
+      if (!isCurrent()) return;
+      if (refused) socketRefused(0, t("lib-connection.socket_refused"));
+      else if (state.link.lastError) set({ link: { ...state.link, lastError: undefined } });
     },
     (e: unknown) => {
       if (!isCurrent() || !(e instanceof ApiError)) return;

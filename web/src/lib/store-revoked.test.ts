@@ -109,6 +109,20 @@ describe("a socket the hub refused", () => {
     expect(getState().link.lastError).toBe(t("lib-connection.socket_refused"));
   });
 
+  it("takes a socket that opened and closed before its hello for a drop, not a refusal", async () => {
+    answers["/api/v1/health"] = () => Promise.resolve(json({ ok: true }));
+    answers["/api/v1/machines"] = () => Promise.resolve(json({ machines: [] }));
+    connect();
+    const sock = FakeSocket.all.at(-1)!;
+    sock.readyState = 1;
+    sock.onopen?.();
+    sock.refuse();
+    await settle();
+    await vi.advanceTimersByTimeAsync(700);
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(getState().link.lastError).toBeUndefined();
+  });
+
   it("waits the hub's Retry-After when it is limiting the address", async () => {
     answers["/api/v1/health"] = () => Promise.resolve(json({ ok: true }));
     answers["/api/v1/machines"] = () => Promise.resolve(new Response(JSON.stringify({ error: "too many authentication failures", code: "rate_limited" }),
