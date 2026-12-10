@@ -392,6 +392,13 @@ func (n *Node) switchTerminalSession(ctx context.Context, id string, engine bool
 		if paneErr != nil {
 			return a, nil, ref, n.noPaneForModes(id)
 		}
+		if sid := p.SessionID(); sid != "" && sid != id {
+			return a, nil, ref, n.noPaneForModes(id)
+		}
+		proc := n.liveClaudeProcessInfo(ctx, id)
+		if !proc.known() || (proc.pane != "" && proc.pane != pane) {
+			return a, nil, ref, n.noPaneForModes(id)
+		}
 		a = host.Agent{
 			PaneID:      pane,
 			TabID:       p.TabID,

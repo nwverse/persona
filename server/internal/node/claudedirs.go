@@ -505,18 +505,14 @@ func (n *Node) procConfigDirOf(pid int) string {
 
 // claudeSessionFile is sessions/<pid>.json of that claude: in the directory its environment names when known, else
 // the newest one among the config directories (a stale file of a reused pid may sit in another). When pid runs inside
-// a child PID namespace on Linux, Claude writes sessions/<inner-pid>.json using its container-namespace PID, so fall
-// back to that inner PID if sessions/<pid>.json does not exist.
+// a child PID namespace on Linux, Claude writes only sessions/<inner-pid>.json using its container-namespace PID, so
+// look up only that inner PID to avoid reading a stale host-PID file.
 func (n *Node) claudeSessionFile(pid int) string {
-	p, found := n.claudeSessionFileExact(pid, pid)
-	if found {
-		return p
-	}
+	filePID := pid
 	if inner := procInnerNSPID(pid); inner > 0 {
-		if innerPath, ok := n.claudeSessionFileExact(pid, inner); ok {
-			return innerPath
-		}
+		filePID = inner
 	}
+	p, _ := n.claudeSessionFileExact(pid, filePID)
 	return p
 }
 

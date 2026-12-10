@@ -69,9 +69,9 @@ var errRestartProcessUnknown = refusal(
 var listUserProcessArgv = userProcessArgv
 
 // paneForegroundProcesser is an optional host capability (herdr) that returns raw foreground process entries
-// including full argv and any foreign Linux PID namespace identifier.
+// including full argv and how the host's Linux PID namespace relates to this node's.
 type paneForegroundProcesser interface {
-	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, string, error)
+	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error)
 }
 
 // liveClaudeProc identifies a running Claude Code process for a session.
@@ -407,7 +407,8 @@ func argsHasPrintFlag(argv []string) bool {
 }
 
 // argvSessionID extracts the explicit session UUID from --session-id / --resume / -r arguments before "--".
-// Returns "" when none is present or the value is not a valid session ID.
+// Returns "" when none is present, the value is not a valid session ID, or --fork-session is set (a forked
+// process runs a new session rather than the original ID).
 func argvSessionID(argv []string) string {
 	if len(argv) < 2 {
 		return ""
@@ -417,6 +418,9 @@ func argvSessionID(argv []string) string {
 		a := argv[i]
 		if a == "--" {
 			break
+		}
+		if a == "--fork-session" || strings.HasPrefix(a, "--fork-session=") {
+			return ""
 		}
 		switch {
 		case a == "--session-id" && i+1 < len(argv):
@@ -475,14 +479,14 @@ func claudeVersionName(name string) bool {
 	return true
 }
 
-func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, string, error) {
+func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, pidNSState, string, error) {
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return nil, "", err
+		return nil, pidNSUnknown, "", err
 	}
 	fp, ok := h.(paneForegroundProcesser)
 	if !ok {
-		return nil, "", host.ErrUnsupported
+		return nil, pidNSUnknown, "", host.ErrUnsupported
 	}
 	return fp.PaneForegroundProcesses(ctx, ref)
 }
@@ -565,23 +569,24 @@ func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeP
 	if ctx == nil {
 		return liveClaudeProc{}
 	}
-	pane := ""
+	pane, paneLive := "", false
 	if a, ok := n.agent(id); ok && a.PaneID != "" {
-		pane = a.PaneID
+		pane, paneLive = a.PaneID, true
 	} else if p := n.paneFromMetadata(id); p != "" {
 		pane = p
 	} else if p, err := n.paneFor(ctx, id); err == nil {
 		pane = p
 	}
 	transcriptPath := n.transcriptPath(id)
+	nsState := pidNSUnknown
 	var herdrNS string
 	var rawCandidate herdr.Process
 	var rawExact bool
 	if pane != "" {
 		var hostPIDs []int
 		rawByHost := map[int]herdr.Process{}
-		if rawProcs, ns, err := n.paneForegroundProcesses(ctx, pane); err == nil {
-			herdrNS = ns
+		if rawProcs, state, ns, err := n.paneForegroundProcesses(ctx, pane); err == nil {
+			nsState, herdrNS = state, ns
 			for _, rp := range rawProcs {
 				if rp.PID <= 0 {
 					continue
@@ -589,10 +594,10 @@ func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeP
 				if rawHerdrProcessIsClaude(rp) && !argsHasPrintFlag(rp.Argv) {
 					argID := argvSessionID(rp.Argv)
 					if argID == "" || argID == id {
-						// Do not pick a same-namespace process whose sessions/<pid>.json belongs to another session.
+						// Only inspect host sessions/<pid>.json when herdr is confirmed in this node's PID namespace.
 						contradicts := false
-						if ns == "" {
-							if sfID := readClaudeSessionID(n.claudeSessionFile(rp.PID)); sfID != "" && sfID != id {
+						if state == pidNSSame {
+							if c, ok := n.liveClaudeForPID(rp.PID); ok && c.SessionID != id {
 								contradicts = true
 							}
 						}
@@ -605,22 +610,20 @@ func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeP
 						}
 					}
 				}
-				if ns != "" {
+				switch state {
+				case pidNSForeign:
 					if hp := translateNSPID(rp.PID, ns); hp > 0 {
 						hostPIDs = append(hostPIDs, hp)
 						rawByHost[hp] = rp
 					}
-				} else if processAlive(rp.PID, "") {
-					hostPIDs = append(hostPIDs, rp.PID)
-					rawByHost[rp.PID] = rp
-				} else {
-					// Fallback when herdr peer PID/namespace was unavailable (e.g. CLI fallback): try NSpid match.
-					for _, hp := range findHostPIDsByNSPID(rp.PID, "") {
-						if n.claudePIDMatchesSession(hp, id) {
-							hostPIDs = append(hostPIDs, hp)
-							rawByHost[hp] = rp
-						}
+				case pidNSSame:
+					if processAlive(rp.PID, "") {
+						hostPIDs = append(hostPIDs, rp.PID)
+						rawByHost[rp.PID] = rp
 					}
+				case pidNSUnknown:
+					// Unknown PID namespace (for example a sibling container): never look herdr's PID up
+					// in this machine's process table as if it were a host PID.
 				}
 			}
 		} else if pids, err := n.paneProcesses(ctx, pane); err == nil {
@@ -629,13 +632,13 @@ func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeP
 		if desc := n.procDescendants(ctx, hostPIDs); len(desc) > 0 {
 			hostPIDs = append(hostPIDs, desc...)
 		}
-		// Pass 1: exact session match (sessions/<pid>.json, --session-id/--resume argv, or open transcript fd).
+		// Pass 1: exact session match (verified sessions/<pid>.json, --session-id/--resume argv, or open transcript fd).
 		for _, p := range hostPIDs {
 			if p <= 0 || !processAlive(p, "") {
 				continue
 			}
-			if sfID := readClaudeSessionID(n.claudeSessionFile(p)); sfID != "" {
-				if sfID == id {
+			if c, ok := n.liveClaudeForPID(p); ok {
+				if c.SessionID == id {
 					rp := rawByHost[p]
 					return liveClaudeProc{pid: p, start: procStartMark(p), pane: pane, panePID: rp.PID, argv: rp.Argv}
 				}
@@ -662,19 +665,21 @@ func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeP
 			}
 		}
 	}
-	// Pass 3: machine-wide live Claude scan matching session id by sessions/<pid>.json, --session-id/--resume, or open transcript fd.
+	// Pass 3: machine-wide live Claude scan matching session id by verified sessions/<pid>.json, --session-id/--resume, or open transcript fd.
 	if found := n.findLiveClaudeBySessionID(id, pane, herdrNS); found.known() {
 		return found
 	}
 	// Pass 4: host-invisible foreign PID namespace fallback when herdr itself confirmed a live Claude process in the pane.
-	if rawCandidate.PID > 0 && pane != "" {
+	// When the PID namespace is unknown, require herdr's own argv to name id so an unverified process is never adopted.
+	if rawCandidate.PID > 0 && pane != "" && nsState != pidNSSame && (rawExact || (paneLive && nsState == pidNSForeign)) {
 		return liveClaudeProc{pane: pane, panePID: rawCandidate.PID, argv: rawCandidate.Argv}
 	}
 	return liveClaudeProc{}
 }
 
 // findLiveClaudeBySessionID scans this user's live processes for a Claude Code process matching session id
-// via sessions/<pid>.json (including container inner NSpid), --session-id / --resume argv, or an open transcript fd.
+// via start-time-verified sessions/<pid>.json (including container inner NSpid via liveClaudeForPID),
+// --session-id / --resume argv, or an open transcript fd.
 func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaudeProc {
 	if !validID(id) || listUserProcessArgv == nil {
 		return liveClaudeProc{}
@@ -687,18 +692,18 @@ func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaude
 	type candidate struct {
 		pid  int
 		argv []string
-		rank int // lower is stronger: 0 session file, 1 argv flag, 2 open fd
+		rank int // lower is stronger: 0 verified session file, 1 argv flag, 2 open fd
 	}
 	var matches []candidate
 	for pid, argv := range procs {
 		if pid <= 0 || !isClaudeCmd(argv) || argsHasPrintFlag(argv) || !processAlive(pid, "") {
 			continue
 		}
-		if sfID := readClaudeSessionID(n.claudeSessionFile(pid)); sfID != "" {
-			if sfID == id {
+		if c, verified := n.liveClaudeForPID(pid); verified {
+			if c.SessionID == id && c.Kind != "bg" {
 				matches = append(matches, candidate{pid: pid, argv: argv, rank: 0})
 			}
-			continue // sessions/<pid>.json is authoritative (e.g. after /clear)
+			continue // start-time-verified sessions/<pid>.json is authoritative (e.g. after /clear)
 		}
 		if argID := argvSessionID(argv); argID != "" {
 			if argID == id {
@@ -713,9 +718,25 @@ func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaude
 	if len(matches) == 0 {
 		return liveClaudeProc{}
 	}
+	// Label a matched process with the pane its own environment actually names (never blindly wantPane).
+	matchedPane := func(pid int) string {
+		if paneEnvOfPID == nil {
+			return ""
+		}
+		refs := n.enginePaneRefs(paneEnvOfPID(pid))
+		if len(refs) == 0 {
+			return ""
+		}
+		if wantPane != "" && slices.Contains(refs, wantPane) {
+			return wantPane
+		}
+		return refs[0]
+	}
+	build := func(m candidate) liveClaudeProc {
+		return liveClaudeProc{pid: m.pid, start: procStartMark(m.pid), pane: matchedPane(m.pid), argv: m.argv}
+	}
 	if len(matches) == 1 {
-		m := matches[0]
-		return liveClaudeProc{pid: m.pid, start: procStartMark(m.pid), pane: wantPane, argv: m.argv}
+		return build(matches[0])
 	}
 	// Disambiguate multiple matches by strongest signal, target pane env, or target PID namespace.
 	bestRank := matches[0].rank
@@ -731,8 +752,7 @@ func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaude
 		}
 	}
 	if len(filtered) == 1 {
-		m := filtered[0]
-		return liveClaudeProc{pid: m.pid, start: procStartMark(m.pid), pane: wantPane, argv: m.argv}
+		return build(filtered[0])
 	}
 	if wantPane != "" && paneEnvOfPID != nil {
 		var inPane []candidate
@@ -742,8 +762,7 @@ func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaude
 			}
 		}
 		if len(inPane) == 1 {
-			m := inPane[0]
-			return liveClaudeProc{pid: m.pid, start: procStartMark(m.pid), pane: wantPane, argv: m.argv}
+			return build(inPane[0])
 		}
 	}
 	if wantNS != "" {
@@ -754,8 +773,7 @@ func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaude
 			}
 		}
 		if len(inNS) == 1 {
-			m := inNS[0]
-			return liveClaudeProc{pid: m.pid, start: procStartMark(m.pid), pane: wantPane, argv: m.argv}
+			return build(inNS[0])
 		}
 	}
 	return liveClaudeProc{}
@@ -766,8 +784,8 @@ func (n *Node) claudePIDMatchesSession(pid int, id string) bool {
 	if pid <= 0 || !processAlive(pid, "") {
 		return false
 	}
-	if sid := readClaudeSessionID(n.claudeSessionFile(pid)); sid != "" {
-		return sid == id
+	if c, verified := n.liveClaudeForPID(pid); verified {
+		return c.SessionID == id
 	}
 	argv, err := processArgv(pid)
 	if err != nil || !isClaudeCmd(argv) || argsHasPrintFlag(argv) {
@@ -859,7 +877,7 @@ func (n *Node) restartGoneCtx(ctx context.Context, id string) (why, code string)
 	if pid > 0 || pane == "" || panePID <= 0 {
 		return "", ""
 	}
-	procs, _, err := n.paneForegroundProcesses(ctx, pane)
+	procs, _, _, err := n.paneForegroundProcesses(ctx, pane)
 	if err != nil {
 		if herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrNotRunning) || errors.Is(err, errTerminalFinished) {
 			return fmt.Sprintf("claude %d in %s, the process it was picked for, has exited", panePID, pane), proto.ModeRestartReasonProcessExited

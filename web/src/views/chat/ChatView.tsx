@@ -143,6 +143,7 @@ import { dayRowKey, withDayDividers } from "./day-dividers";
 import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
+import { stoppedClaudeModes } from "../../lib/model-switch";
 import { permissionsCommand } from "../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
@@ -3857,7 +3858,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // lists its own modes (#8261) gets the picker with those two, and no Plan mode. "Is this a Persona conversation" is
   // `isAssistantChat`, not the page's `assistant` prop: a direction leader's conversation and an embedded chat
   // (`session.assistant`, the Team/Sides panel) reach here without the prop and are Persona conversations all the same.
-  const modesOn = Boolean(session) && (isAssistantChat || (hasModes(session) && activityOf(session!) !== "offline"));
+  const modesOn = Boolean(session) && (isAssistantChat || (hasModes(session) && (activityOf(session!) !== "offline" || stoppedClaudeModes(session))));
   const autoClassifierFailure = useMemo(() => detectAutoClassifierFailure(session, live.items), [session, live.items]);
   const [dismissedClassifierId, setDismissedClassifierId] = useState<string | null>(null);
   const showAutoClassifierBanner = Boolean(session && autoClassifierFailure && dismissedClassifierId !== autoClassifierFailure.id);

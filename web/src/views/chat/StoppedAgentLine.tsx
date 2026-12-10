@@ -19,7 +19,7 @@ export function StoppedAgentLine({ mid, sid, onTerminal, reason, session }: { mi
       <Icon name="stop" size={13} className="shrink-0 text-ink-3" />
       <span className="min-w-0 flex-1 basis-48 break-words">{reason || t("chat-chatview.stopped_line")}</span>
       {canConfigure && session && (
-        <span className="flex shrink-0 items-center gap-1" data-stopped-modes>
+        <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1" data-stopped-modes>
           <PermissionPicker session={session} />
           <AgentModelPill session={session} />
         </span>

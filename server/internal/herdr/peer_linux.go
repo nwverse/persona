@@ -25,6 +25,7 @@ func (c *Client) recordPeerPID(conn net.Conn) {
 	if err := raw.Control(func(fd uintptr) {
 		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil || serr != nil || cred == nil || cred.Pid <= 0 {
+		c.peerPID.Store(0)
 		return
 	}
 	c.peerPID.Store(int64(cred.Pid))

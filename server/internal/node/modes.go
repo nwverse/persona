@@ -1061,17 +1061,21 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	}
 	storedModel := ""
 	if model != "" {
-		if had && st.Launcher != "" {
-			if mapped := n.claudeModelArg(st.Launcher, model); mapped != "" {
-				model = mapped
-			} else {
-				model = "default"
-			}
-		}
 		if _, err := modelCommand(model); err != nil {
 			return false, false, err
 		}
-		if !strings.EqualFold(model, "default") {
+		if had && st.Launcher != "" {
+			resolved, err := n.resolveClaudeModelArg(ctx, st.Launcher, model)
+			if err != nil {
+				return false, false, err
+			}
+			if resolved != "" {
+				if _, err := modelCommand(resolved); err != nil {
+					return false, false, err
+				}
+				storedModel = resolved
+			}
+		} else if !isDefaultAlias(model) {
 			storedModel = model
 		}
 	}

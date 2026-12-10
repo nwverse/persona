@@ -331,17 +331,18 @@ func (h *herdrHost) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int
 }
 
 // PaneForegroundProcesses returns the raw foreground process entries reported by herdr along with
-// herdr's foreign PID namespace identifier ("" when herdr shares this node's PID namespace).
-func (h *herdrHost) PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, string, error) {
+// how herdr's PID namespace relates to this node's (pidNSSame, pidNSForeign with ns, or pidNSUnknown).
+func (h *herdrHost) PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error) {
 	t, err := h.target(ctx, pane.ID)
 	if err != nil {
-		return nil, "", err
+		return nil, pidNSUnknown, "", err
 	}
 	procs, err := t.c.PaneForeground(ctx, t.id)
 	if err != nil {
-		return nil, "", herdrPaneError(err)
+		return nil, pidNSUnknown, "", herdrPaneError(err)
 	}
-	return procs, foreignPIDNS(t.c.PeerPID()), nil
+	state, ns := classifyPeerPIDNS(t.c.PeerPID())
+	return procs, state, ns, nil
 }
 
 // herdrProcessName names a foreground process by argv0, else argv[0] (herdr 0.9.5+), else its process name.
@@ -421,8 +422,12 @@ func (h *herdrHost) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (boo
 			return false, nil
 		}
 	}
-	shellPID = translateHerdrPID(t.c, shellPID)
 	if shellPID > 1 {
+		translated, ok := translateHerdrPIDChecked(t.c, shellPID)
+		if !ok {
+			return false, nil
+		}
+		shellPID = translated
 		readProcs := h.listProcs
 		if readProcs == nil {
 			readProcs = listProcs

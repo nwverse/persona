@@ -952,14 +952,32 @@ func (n *Node) drivenClaudePane(id string) (string, bool) {
 	n.mu.Lock()
 	last := n.lastPanes[id]
 	current := map[string]bool{}
+	otherSession := map[string]bool{}
 	for _, agents := range n.hostAgents {
 		for _, a := range agents {
-			if a.Agent == "claude" && a.PaneID != "" {
+			if a.PaneID == "" {
+				continue
+			}
+			if sid := a.SessionID(); sid != "" && sid != id {
+				otherSession[a.PaneID] = true
+				continue
+			}
+			if a.Agent == "claude" {
 				current[a.PaneID] = true
 			}
 		}
 	}
 	n.mu.Unlock()
+	filtered := make([]string, 0, len(enabled))
+	for _, ref := range enabled {
+		if !otherSession[ref] {
+			filtered = append(filtered, ref)
+		}
+	}
+	if len(filtered) == 0 {
+		return "", false
+	}
+	enabled = filtered
 	for _, ref := range enabled {
 		if ref == last {
 			return ref, true

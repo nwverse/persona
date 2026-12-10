@@ -13,6 +13,14 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 )
 
+type pidNSState int
+
+const (
+	pidNSSame    pidNSState = iota // peer is confirmed in this node's own PID namespace
+	pidNSForeign                   // peer is confirmed in a different, inspectable PID namespace (ns != "")
+	pidNSUnknown                   // peer's PID namespace could not be determined (e.g. sibling namespace cred.Pid==0 or unreadable /proc/<peer>/ns/pid)
+)
+
 var (
 	selfPIDNSOnce  sync.Once
 	selfPIDNSValue string
@@ -105,18 +113,22 @@ func procInnerNSPID(hostPID int) int {
 	return inner
 }
 
-// foreignPIDNS returns peerHostPID's PID namespace identifier when it differs from this node's own
-// PID namespace, or "" when both share a PID namespace or either cannot be read.
-func foreignPIDNS(peerHostPID int) string {
+// classifyPeerPIDNS reports whether peerHostPID shares this node's PID namespace (pidNSSame),
+// runs in a different inspectable PID namespace (pidNSForeign with ns), or could not be verified
+// (pidNSUnknown, e.g. sibling container where SO_PEERCRED reports pid 0 or /proc/<peer>/ns/pid is unreadable).
+func classifyPeerPIDNS(peerHostPID int) (pidNSState, string) {
 	if peerHostPID <= 0 {
-		return ""
+		return pidNSUnknown, ""
 	}
 	selfNS := readSelfPIDNS()
 	peerNS := readProcPIDNS(peerHostPID)
-	if selfNS == "" || peerNS == "" || peerNS == selfNS {
-		return ""
+	if selfNS == "" || peerNS == "" {
+		return pidNSUnknown, ""
 	}
-	return peerNS
+	if peerNS == selfNS {
+		return pidNSSame, ""
+	}
+	return pidNSForeign, peerNS
 }
 
 type nsPIDKey struct {
@@ -187,89 +199,81 @@ func translateNSPID(nsPID int, targetNS string) int {
 	return 0
 }
 
-// findHostPIDsByNSPID returns host PIDs whose innermost NSpid equals nsPID. When targetNS is non-empty,
-// restricts the match to that PID namespace (at most one match). When targetNS is empty, matches any
-// process in a child PID namespace (len(NSpid) >= 2).
+// findHostPIDsByNSPID returns host PIDs whose innermost NSpid equals nsPID in targetNS.
 func findHostPIDsByNSPID(nsPID int, targetNS string) []int {
-	if nsPID <= 0 {
+	if nsPID <= 0 || targetNS == "" {
 		return nil
 	}
-	if targetNS != "" {
-		if hostPID := translateNSPID(nsPID, targetNS); hostPID > 0 {
-			return []int{hostPID}
-		}
-		return nil
+	if hostPID := translateNSPID(nsPID, targetNS); hostPID > 0 {
+		return []int{hostPID}
 	}
-	selfNS := readSelfPIDNS()
-	pids := runningPIDs()
-	var out []int
-	for hostPID := range pids {
-		if hostPID <= 0 {
-			continue
-		}
-		if selfNS != "" {
-			if pns := readProcPIDNS(hostPID); pns != "" && pns == selfNS {
-				continue
-			}
-		}
-		nspids := readProcNSpids(hostPID)
-		if len(nspids) >= 2 && nspids[len(nspids)-1] == nsPID {
-			out = append(out, hostPID)
-		}
-	}
-	slices.Sort(out)
-	return out
+	return nil
 }
 
 // translatePeerPID translates a PID reported over a unix socket (e.g. a Claude hook's req.AgentPID)
-// when the connected peer runs in a different PID namespace from this node.
+// when the connected peer runs in a different PID namespace from this node. If the peer's PID namespace
+// cannot be determined (pidNSUnknown), returns (0, "") instead of treating the PID as a host PID.
 func translatePeerPID(connPeerHostPID, reportedPID int, reportedStart string) (int, string) {
 	if reportedPID <= 0 {
 		return 0, ""
 	}
-	ns := foreignPIDNS(connPeerHostPID)
-	if ns == "" {
+	state, ns := classifyPeerPIDNS(connPeerHostPID)
+	switch state {
+	case pidNSSame:
 		return reportedPID, reportedStart
-	}
-	hostPID := translateNSPID(reportedPID, ns)
-	if hostPID <= 0 {
+	case pidNSForeign:
+		hostPID := translateNSPID(reportedPID, ns)
+		if hostPID <= 0 {
+			return 0, ""
+		}
+		start := procStartMark(hostPID)
+		if start == "" {
+			start = reportedStart
+		}
+		return hostPID, start
+	default:
 		return 0, ""
 	}
-	start := procStartMark(hostPID)
-	if start == "" {
-		start = reportedStart
-	}
-	return hostPID, start
 }
 
-// translateHerdrPIDs translates container-namespace PIDs returned by a herdr client running in a
-// different PID namespace to host PIDs. Returns pids unchanged when herdr shares this node's PID
-// namespace or when herdr's peer PID is unavailable.
+// translateHerdrPIDs translates container-namespace PIDs returned by a herdr client into host PIDs.
+// When herdr shares this node's PID namespace, pids are returned unchanged. When herdr's PID namespace
+// is unknown (for example a sibling container), returns nil so herdr's PIDs are never looked up as host PIDs.
 func translateHerdrPIDs(c *herdr.Client, pids []int) []int {
 	if c == nil || len(pids) == 0 {
-		return pids
+		return nil
 	}
-	ns := foreignPIDNS(c.PeerPID())
-	if ns == "" {
-		return pids
-	}
-	out := make([]int, 0, len(pids))
-	for _, p := range pids {
-		if hostPID := translateNSPID(p, ns); hostPID > 0 {
-			out = append(out, hostPID)
+	state, ns := classifyPeerPIDNS(c.PeerPID())
+	switch state {
+	case pidNSSame:
+		return slices.Clone(pids)
+	case pidNSForeign:
+		out := make([]int, 0, len(pids))
+		for _, p := range pids {
+			if hostPID := translateNSPID(p, ns); hostPID > 0 {
+				out = append(out, hostPID)
+			}
 		}
+		return out
+	default:
+		return nil
 	}
-	return out
 }
 
-// translateHerdrPID translates a single PID reported by herdr when herdr runs in a foreign PID namespace.
-func translateHerdrPID(c *herdr.Client, pid int) int {
+// translateHerdrPIDChecked translates a single PID reported by herdr into a host PID.
+// ok is false when pid <= 0, when herdr's PID namespace is unknown, or when translation fails.
+func translateHerdrPIDChecked(c *herdr.Client, pid int) (int, bool) {
 	if c == nil || pid <= 0 {
-		return pid
+		return 0, false
 	}
-	ns := foreignPIDNS(c.PeerPID())
-	if ns == "" {
-		return pid
+	state, ns := classifyPeerPIDNS(c.PeerPID())
+	switch state {
+	case pidNSSame:
+		return pid, true
+	case pidNSForeign:
+		hostPID := translateNSPID(pid, ns)
+		return hostPID, hostPID > 0
+	default:
+		return 0, false
 	}
-	return translateNSPID(pid, ns)
 }

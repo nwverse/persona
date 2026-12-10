@@ -257,12 +257,13 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return fmt.Errorf("guest sessions cannot switch models")
 	}
+	rawModel := strings.TrimSpace(model)
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && strings.TrimSpace(model) != "" {
+		if st, ok := n.state.get(id); ok && rawModel != "" {
 			// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
 			// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
 			// reaches the gateway as a model's name.
-			model = cmp.Or(n.claudeModelArg(st.Launcher, strings.TrimSpace(model)), "default")
+			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
 		}
 	}
 	cmd, err := modelCommand(model)
@@ -292,7 +293,7 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	defer n.typing.lock(id)()
 	pane, err := n.paneFor(ctx, id)
 	if err != nil || n.paneProcessStopped(ctx, id, pane) {
-		if saved, _, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, "", ""); saveErr != nil {
+		if saved, _, saveErr := n.saveStoppedClaudeSettings(ctx, id, rawModel, "", ""); saveErr != nil {
 			return saveErr
 		} else if saved {
 			return nil

@@ -222,9 +222,11 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	if pid <= 0 {
 		return claudeProc{}, false
 	}
-	filePIDs := []int{pid}
+	// A process in a child Linux PID namespace writes sessions/<inner-pid>.json using its container PID,
+	// never sessions/<host-pid>.json. Checking only the inner PID avoids reading a stale host-PID file.
+	filePID := pid
 	if inner := procInnerNSPID(pid); inner > 0 {
-		filePIDs = append(filePIDs, inner)
+		filePID = inner
 	}
 	var dirs []string
 	if n.sessionScope != nil {
@@ -239,28 +241,26 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 		}
 	}
 	seen := map[string]bool{}
-	for _, filePID := range filePIDs {
-		name := filepath.Join("sessions", strconv.Itoa(filePID)+".json")
-		for _, dir := range dirs {
-			f := n.claudeSessionFileIn(dir, name)
-			if f == "" || seen[f] {
-				continue
-			}
-			seen[f] = true
-			st, err := os.Stat(f)
-			if err != nil || st.Size() > claudeFileMaxBytes {
-				continue
-			}
-			c, ok := n.cfiles.parse(f, st)
-			if !ok || c.Spare || c.SessionID == "" {
-				continue
-			}
-			c.pid, c.dir = pid, filepath.Dir(f)
-			if !sameProcess(pid, claudeFileStart(c.ProcStart)) {
-				continue
-			}
-			return c, true
+	name := filepath.Join("sessions", strconv.Itoa(filePID)+".json")
+	for _, dir := range dirs {
+		f := n.claudeSessionFileIn(dir, name)
+		if f == "" || seen[f] {
+			continue
 		}
+		seen[f] = true
+		st, err := os.Stat(f)
+		if err != nil || st.Size() > claudeFileMaxBytes {
+			continue
+		}
+		c, ok := n.cfiles.parse(f, st)
+		if !ok || c.Spare || c.SessionID == "" {
+			continue
+		}
+		c.pid, c.dir = pid, filepath.Dir(f)
+		if !sameProcess(pid, claudeFileStart(c.ProcStart)) {
+			continue
+		}
+		return c, true
 	}
 	return claudeProc{}, false
 }

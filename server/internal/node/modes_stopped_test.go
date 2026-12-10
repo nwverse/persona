@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,9 +36,89 @@ func stubProcessTable(t *testing.T, fn func(context.Context) (map[int]proc, erro
 	t.Cleanup(func() { listProcessTable = old })
 }
 
+func stubPaneEnvOfPID(t *testing.T, fn func(int) map[string]string) {
+	t.Helper()
+	old := paneEnvOfPID
+	paneEnvOfPID = fn
+	t.Cleanup(func() { paneEnvOfPID = old })
+}
+
+// Regression test for cross-session pane hijacking:
+// Session A is stopped, session B runs in pane w1:p1 on a live PID that still has a leftover
+// sessions/<pid>.json from A's crashed process (different procStart). Picking Full access for A
+// must save for A's next start, send zero keys to B's pane, and paneFor(A) must not return B's pane.
+func TestStaleSessionFileDoesNotHijackAnotherSessionsPane(t *testing.T) {
+	n, f, home := herdrNode(t)
+	cwd := filepath.Join(home, "proj")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
+		`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
+	n.state.put(sidA, sessionState{
+		Launcher:        "claude",
+		Cwd:             cwd,
+		StartedAt:       time.Now().Add(-time.Hour),
+		AppMode:         "default",
+		AppModeExplicit: true,
+	})
+
+	bPID := os.Getpid()
+	curStart, _ := strings.CutPrefix(procStartMark(bPID), "linux:")
+	staleStart := "1"
+	if curStart == staleStart {
+		staleStart = "2"
+	}
+	// Leftover sessions/<bPID>.json from A's crashed process (different start time than B's live process).
+	dir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleBody := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","procStart":%q}`, bPID, sidA, cwd, staleStart)
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", bPID)), []byte(staleBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session B is live in pane w1:p1 on bPID.
+	seedAgents(t, n, f, claudeAgent(sidB, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""))
+	f.setScreen("w1:p1", "────────────\n❯ \n────────────\n? for shortcuts\n")
+	stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) {
+		return map[int][]string{
+			bPID: {"claude", "--resume", sidB, "--permission-mode", "default"},
+		}, true, true
+	})
+	stubPaneEnvOfPID(t, func(pid int) map[string]string {
+		if pid == bPID {
+			return map[string]string{"HERDR_PANE_ID": "w1:p1"}
+		}
+		return nil
+	})
+
+	if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
+		t.Fatalf("paneFor(stopped sidA) = %q, want error (must not return B's pane w1:p1)", gotPane)
+	}
+	if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.known() {
+		t.Fatalf("findLiveClaudeBySessionID(stopped sidA) = %+v, want none (stale procStart must be ignored)", got)
+	}
+
+	f.reset()
+	ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
+	if err != nil {
+		t.Fatalf("stopped sidA bypass failed: %v", err)
+	}
+	if str(ans["applied"]) != "resume" {
+		t.Fatalf("applied = %q, want resume", str(ans["applied"]))
+	}
+	for _, c := range f.calls() {
+		if c.Method == "pane.send_keys" || c.Method == "pane.send_text" || c.Method == "agent.prompt" {
+			t.Fatalf("input leaked into session B's pane %s: %+v", str(c.Params["pane_id"]), c)
+		}
+	}
+}
+
 // Covers live process recovery when pane.process_info does not directly name Claude:
 // --resume <id> cmdline, --session-id <id> cmdline, open transcript fd, wrapper descendants,
-// and rejection of -p one-shots or /clear-switched processes.
+// --fork-session exclusion, real pane labelling, and rejection of -p one-shots or /clear-switched processes.
 func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 	t.Run("recovers live process via --resume cmdline and rejects -p print process", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
@@ -93,14 +174,21 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 		transcriptPath := writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Minute),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 
-		const (
-			clearedPID = 5201 // started with --resume sidA, then /clear moved sessions/5201.json to sidB
-			openFDPID  = 5202 // bare claude holding sidA's transcript open
-		)
+		// Use this test's real live PID for clearedPID so liveClaudeForPID's sameProcess check passes for sidB.
+		clearedPID := os.Getpid()
+		openFDPID := clearedPID + 100000
 		run := withProcesses(t)
 		run(clearedPID, true)
 		run(openFDPID, true)
-		writeClaudeSession(t, home, clearedPID, sidB, "cli")
+		dir := filepath.Join(home, ".claude", "sessions")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		startMark, _ := strings.CutPrefix(procStartMark(clearedPID), "linux:")
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","procStart":%q}`, clearedPID, sidB, cwd, startMark)
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", clearedPID)), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		oldArgv := processArgv
 		processArgv = func(pid int) ([]string, error) {
@@ -176,6 +264,71 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 		}
 	})
 
+	t.Run("fork-session argv never matches the original session ID", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"claude", "--resume", sidA, "--fork-session"},
+			{"claude", "-r", sidA, "--fork-session"},
+			{"claude", "--fork-session", "--resume=" + sidA},
+			{"claude", "--session-id", sidA, "--fork-session"},
+		} {
+			if got := argvSessionID(argv); got != "" {
+				t.Errorf("argvSessionID(%v) = %q, want empty for --fork-session", argv, got)
+			}
+		}
+		n, _, _ := herdrNode(t)
+		const forkedPID = 5401
+		run := withProcesses(t)
+		run(forkedPID, true)
+		stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) {
+			return map[int][]string{
+				forkedPID: {"claude", "--resume", sidA, "--fork-session"},
+			}, true, true
+		})
+		if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.known() {
+			t.Fatalf("findLiveClaudeBySessionID matched forked process %+v to original session %s", got, sidA)
+		}
+	})
+
+	t.Run("findLiveClaudeBySessionID labels match with its real pane, never blindly wantPane", func(t *testing.T) {
+		n, _, _ := herdrNode(t)
+		const matchPID = 5501
+		run := withProcesses(t)
+		run(matchPID, true)
+		stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) {
+			return map[int][]string{
+				matchPID: {"claude", "--resume", sidA},
+			}, true, true
+		})
+
+		// Process is actually in w2:p9, not requested w1:p1 -> label as w2:p9.
+		stubPaneEnvOfPID(t, func(pid int) map[string]string {
+			if pid == matchPID {
+				return map[string]string{"HERDR_PANE_ID": "w2:p9"}
+			}
+			return nil
+		})
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "w2:p9" {
+			t.Fatalf("other-pane match = %+v, want pid=%d pane=w2:p9", got, matchPID)
+		}
+
+		// Process has no pane env at all -> label as "" (never w1:p1).
+		stubPaneEnvOfPID(t, func(int) map[string]string { return nil })
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "" {
+			t.Fatalf("no-pane match = %+v, want pid=%d pane=\"\"", got, matchPID)
+		}
+
+		// Process is actually in w1:p1 -> label as w1:p1.
+		stubPaneEnvOfPID(t, func(pid int) map[string]string {
+			if pid == matchPID {
+				return map[string]string{"HERDR_PANE_ID": "w1:p1"}
+			}
+			return nil
+		})
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "w1:p1" {
+			t.Fatalf("matching-pane match = %+v, want pid=%d pane=w1:p1", got, matchPID)
+		}
+	})
+
 	t.Run("fallback modes_process_unknown copy never tells user to wait for agent reply", func(t *testing.T) {
 		if strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "answered") ||
 			strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "wait for") {
@@ -195,7 +348,8 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 }
 
 // Covers stopped-session persistence for permission_mode, model, and effort across offline sessions,
-// external transcript-backed sessions, and stale "unknown" herdr panes, plus launch flags on Resume/send.
+// external transcript-backed sessions, stale "unknown" herdr panes, unmapped managed-launcher model refusals,
+// and launch flags on Resume/send.
 func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T) {
 	t.Run("persists mode, model, effort on offline session and launches with saved flags on Resume", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
@@ -270,6 +424,57 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 			if !strings.Contains(launched, flag) {
 				t.Errorf("resume command %q missing %q", launched, flag)
 			}
+		}
+	})
+
+	t.Run("unmapped tier alias on stopped managed gateway launcher is refused instead of saved as default", func(t *testing.T) {
+		n, _, home := herdrNode(t)
+		cwd := filepath.Join(home, "gwproj")
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
+			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
+		n.setManaged([]proto.ManagedLauncher{{
+			Name:        "gw",
+			BaseURL:     "https://gateway.example.com/v1",
+			SonnetModel: "route/sonnet",
+		}})
+		n.state.put(sidA, sessionState{
+			Launcher:  "gw",
+			Cwd:       cwd,
+			Model:     "route/prev",
+			StartedAt: time.Now().Add(-time.Hour),
+		})
+
+		// "opus" is not mapped on gw: refuse with assistant_model_unresolved and preserve st.Model.
+		_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "opus"})
+		if err == nil {
+			t.Fatal("expected refusal for unmapped tier opus on managed gateway launcher")
+		}
+		if code, _ := refusalOf(t, err); code != "assistant_model_unresolved" {
+			t.Fatalf("refusal code = %q (err=%v), want assistant_model_unresolved", code, err)
+		}
+		if st, _ := n.state.get(sidA); st.Model != "route/prev" {
+			t.Fatalf("st.Model = %q after refusal, want unchanged route/prev", st.Model)
+		}
+
+		// Mapped tier "sonnet" saves its concrete gateway model ID.
+		ansMapped, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "sonnet"})
+		if err != nil || str(ansMapped["applied"]) != "resume" {
+			t.Fatalf("mapped sonnet = %+v, %v; want applied=resume", ansMapped, err)
+		}
+		if st, _ := n.state.get(sidA); st.Model != "route/sonnet" {
+			t.Fatalf("st.Model = %q after mapped sonnet, want route/sonnet", st.Model)
+		}
+
+		// Explicit "default" is accepted and clears the saved override to follow launcher default.
+		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "default"})
+		if err != nil || str(ans["applied"]) != "resume" {
+			t.Fatalf("explicit default = %+v, %v; want applied=resume", ans, err)
+		}
+		if st, _ := n.state.get(sidA); st.Model != "" {
+			t.Fatalf("st.Model = %q after explicit default, want empty", st.Model)
 		}
 	})
 

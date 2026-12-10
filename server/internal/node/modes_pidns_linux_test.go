@@ -3,19 +3,26 @@
 package node
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Simulates the real cross-PID-namespace deployment where herdr runs inside a container PID namespace
 // (e.g. pid:[4026532850]) while personad runs in the host PID namespace (pid:[4026531836]).
 // Covers --session-id, --resume, direct bypass switch, queued restart, PID collision safety,
-// sessions/<container-pid>.json lookup via NSpid, and sibling-namespace herdr fallback.
+// unknown PID namespace (sibling container), PaneShellAtRest with untranslatable shell PIDs,
+// container leftover host-PID session file isolation, and sessions/<container-pid>.json lookup via NSpid.
 func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	const (
 		hostNS      = "pid:[4026531836]"
@@ -120,7 +127,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		waitFor(t, "restart settled", func() bool { return !n.switches().inFlight(sidA) })
 	})
 
-	t.Run("resume launch with colliding unrelated host PID translates via container namespace", func(t *testing.T) {
+	t.Run("resume launch with colliding plain host claude translates via container namespace", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 		n.hooks = &hookTurns{}
@@ -131,7 +138,9 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		)
 		run := withProcesses(t)
 		run(hostPID, true)
-		// Colliding host PID belongs to a completely different session in the host PID namespace!
+		// Colliding host PID is a plain `claude --dangerously-skip-permissions` with no session ID on argv:
+		// without herdr namespace classification, the node would mistake this colliding host PID for our
+		// pane's Claude and try shift+tab instead of translating to hostPID and restarting.
 		run(containerPID, true)
 
 		peerPID := os.Getpid()
@@ -142,14 +151,14 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		)
 
 		resumeArgv := []string{"claude", "--resume", sidA, "--permission-mode", "acceptEdits"}
-		unrelatedArgv := []string{"claude", "--resume", sidB, "--dangerously-skip-permissions"}
+		collidingArgv := []string{"claude", "--dangerously-skip-permissions"}
 		oldArgv := processArgv
 		processArgv = func(pid int) ([]string, error) {
 			switch pid {
 			case hostPID:
 				return resumeArgv, nil
 			case containerPID:
-				return unrelatedArgv, nil
+				return collidingArgv, nil
 			default:
 				return nil, errors.New("no such process")
 			}
@@ -176,7 +185,11 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			return strings.Contains(typed, "--permission-mode "+proto.ModeBypass)
 		})
 
-		// Must NOT confuse colliding host PID 1802500 (which has --dangerously-skip-permissions) with our container process!
+		gotProc := n.liveClaudeProcessInfo(context.Background(), sidA)
+		if gotProc.pid != hostPID {
+			t.Fatalf("liveClaudeProcessInfo pid = %d, want translated host pid %d (colliding pid %d)", gotProc.pid, hostPID, containerPID)
+		}
+
 		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
 		if err != nil {
 			t.Fatalf("session.modes bypass failed: %v", err)
@@ -292,6 +305,197 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		}
 		waitFor(t, "restarted via herdr pane identity", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
 		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+	})
+
+	t.Run("unknown herdr PID namespace never looks up herdr PIDs as host PIDs", func(t *testing.T) {
+		useSignedInClaudeProbe(t)
+		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
+		n.hooks = &hookTurns{}
+
+		const collidingPID = 1802700
+		run := withProcesses(t)
+		// An unrelated host process happens to have the exact same numeric PID as herdr's container process.
+		run(collidingPID, true)
+
+		// peerPID has no readable PID namespace (simulating SO_PEERCRED pid=0 across sibling containers).
+		withPIDNS(t,
+			map[int]string{collidingPID: hostNS},
+			map[int][]int{collidingPID: {collidingPID}},
+			map[int]bool{collidingPID: true},
+		)
+		oldArgv := processArgv
+		processArgv = func(pid int) ([]string, error) {
+			if pid == collidingPID {
+				return []string{"claude", "--dangerously-skip-permissions"}, nil
+			}
+			return nil, errors.New("no such process")
+		}
+		t.Cleanup(func() { processArgv = oldArgv })
+		stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) { return nil, true, true })
+
+		// 1. Without argv naming sidA, PaneProcesses returns empty and liveClaudeProcessInfo treats it as unverified.
+		f.reply("pane.process_info", map[string]any{
+			"process_info": map[string]any{
+				"foreground_processes": []any{
+					map[string]any{"pid": collidingPID, "name": "2.1.312"},
+				},
+			},
+		})
+		if pids, err := n.paneProcesses(context.Background(), "w1:p1"); err != nil || len(pids) != 0 {
+			t.Fatalf("paneProcesses in unknown NS = %v, %v; want empty (never colliding host PID)", pids, err)
+		}
+		if proc := n.liveClaudeProcessInfo(context.Background(), sidA); proc.known() {
+			t.Fatalf("liveClaudeProcessInfo in unknown NS without argv = %+v, want unverified", proc)
+		}
+		if p, s := translatePeerPID(0, collidingPID, "linux:1"); p != 0 || s != "" {
+			t.Fatalf("translatePeerPID(0, ...) = (%d, %q), want (0, \"\")", p, s)
+		}
+		_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
+		if status, code := httpStatusForRPC(err); status != http.StatusConflict || code != proto.CodeModesProcessUnknown {
+			t.Fatalf("unknown NS unverified bypass = status %d code %q err %v, want 409 %s", status, code, err, proto.CodeModesProcessUnknown)
+		}
+
+		// 2. When herdr's own argv names sidA, restart proceeds via herdr (pid==0) without touching colliding host PID.
+		claudeArgv := []string{"claude", "--session-id", sidA, "--permission-mode", "acceptEdits"}
+		f.reply("pane.process_info", map[string]any{
+			"process_info": map[string]any{
+				"foreground_processes": []any{
+					map[string]any{"pid": collidingPID, "name": "2.1.312", "argv": claudeArgv},
+				},
+			},
+		})
+		quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA), func() {
+			f.reply("pane.process_info", map[string]any{
+				"process_info": map[string]any{
+					"foreground_processes": []any{map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}},
+				},
+			})
+		})
+		comesUpWhen(f, "w1:p1", func(typed string) bool {
+			return strings.Contains(typed, "--permission-mode "+proto.ModeBypass)
+		})
+		proc := n.liveClaudeProcessInfo(context.Background(), sidA)
+		if proc.pid != 0 || proc.pane != "w1:p1" || proc.panePID != collidingPID {
+			t.Fatalf("unknown NS with matching argv = %+v, want pid=0 pane=w1:p1 panePID=%d", proc, collidingPID)
+		}
+		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
+		if err != nil || str(ans["applied"]) != "restart" {
+			t.Fatalf("unknown NS argv-verified bypass = %+v, %v; want applied=restart", ans, err)
+		}
+		waitFor(t, "restarted via herdr", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
+		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+	})
+
+	t.Run("PaneShellAtRest treats untranslatable or unknown-namespace shell PID as unknown, not at rest", func(t *testing.T) {
+		const (
+			containerShell = 4100
+			hostShell      = 9100
+		)
+		peerPID := os.Getpid()
+		f := newFakeHerdr(t)
+		zshWithShellPID(f, containerShell)
+
+		// Foreign namespace, shell PID cannot be translated -> false, nil (unknown, not at rest).
+		withPIDNS(t,
+			map[int]string{peerPID: containerNS},
+			map[int][]int{},
+			map[int]bool{},
+		)
+		h := &herdrHost{c: &herdr.Client{Socket: f.sock}, listProcs: func(context.Context) (map[int]proc, error) {
+			t.Error("read host process table when container shell PID could not be translated")
+			return map[int]proc{1: {cmd: "init"}}, nil
+		}}
+		if got, err := h.PaneShellAtRest(context.Background(), host.ParsePane("w1:p1")); err != nil || got {
+			t.Fatalf("foreign untranslatable shell PID: PaneShellAtRest = %v, %v; want false, nil", got, err)
+		}
+
+		// Unknown namespace -> false, nil (never looks up containerShell as a host PID).
+		withPIDNS(t,
+			map[int]string{},
+			map[int][]int{},
+			map[int]bool{},
+		)
+		if got, err := h.PaneShellAtRest(context.Background(), host.ParsePane("w1:p1")); err != nil || got {
+			t.Fatalf("unknown NS shell PID: PaneShellAtRest = %v, %v; want false, nil", got, err)
+		}
+
+		// Foreign namespace, shell PID translates to hostShell with a background child -> false, nil;
+		// without background children -> true, nil.
+		withPIDNS(t,
+			map[int]string{peerPID: containerNS, hostShell: containerNS},
+			map[int][]int{hostShell: {hostShell, containerShell}},
+			map[int]bool{hostShell: true},
+		)
+		h.listProcs = func(context.Context) (map[int]proc, error) {
+			return map[int]proc{hostShell: {ppid: 1, cmd: "zsh"}, hostShell + 1: {ppid: hostShell, cmd: "sleep"}}, nil
+		}
+		if got, err := h.PaneShellAtRest(context.Background(), host.ParsePane("w1:p1")); err != nil || got {
+			t.Fatalf("translated shell with bg child: PaneShellAtRest = %v, %v; want false, nil", got, err)
+		}
+		h.listProcs = func(context.Context) (map[int]proc, error) {
+			return map[int]proc{hostShell: {ppid: 1, cmd: "zsh"}}, nil
+		}
+		if got, err := h.PaneShellAtRest(context.Background(), host.ParsePane("w1:p1")); err != nil || !got {
+			t.Fatalf("translated idle shell: PaneShellAtRest = %v, %v; want true, nil", got, err)
+		}
+	})
+
+	t.Run("container Claude ignores leftover host-PID session file and never hijacks another session pane", func(t *testing.T) {
+		n, f, home := herdrNode(t)
+		cwd := filepath.Join(home, "proj")
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
+			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
+		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour)})
+
+		hostPID := os.Getpid()
+		const innerPID = 1802888
+		// Session B runs in pane w1:p1 inside a container (hostPID, innerPID).
+		// Leftover sessions/<hostPID>.json from crashed session A sits on disk without procStart.
+		writeClaudeSession(t, home, hostPID, sidA, "cli")
+		startMark, _ := strings.CutPrefix(procStartMark(hostPID), "linux:")
+		dir := filepath.Join(home, ".claude", "sessions")
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","procStart":%q}`, innerPID, sidB, cwd, startMark)
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", innerPID)), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withPIDNS(t,
+			map[int]string{hostPID: containerNS},
+			map[int][]int{hostPID: {hostPID, innerPID}},
+			map[int]bool{hostPID: true},
+		)
+		seedAgents(t, n, f, claudeAgent(sidB, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""))
+		stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) {
+			return map[int][]string{hostPID: {"claude", "--resume", sidB}}, true, true
+		})
+		oldEnv := paneEnvOfPID
+		paneEnvOfPID = func(pid int) map[string]string {
+			if pid == hostPID {
+				return map[string]string{"HERDR_PANE_ID": "w1:p1"}
+			}
+			return nil
+		}
+		t.Cleanup(func() { paneEnvOfPID = oldEnv })
+
+		if c, ok := n.liveClaudeForPID(hostPID); !ok || c.SessionID != sidB {
+			t.Fatalf("liveClaudeForPID(%d) = %+v, %v; want verified container session %s", hostPID, c, ok, sidB)
+		}
+		if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
+			t.Fatalf("paneFor(stopped sidA) = %q, want error (must not hijack B's pane w1:p1)", gotPane)
+		}
+		f.reset()
+		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
+		if err != nil || str(ans["applied"]) != "resume" {
+			t.Fatalf("stopped sidA bypass = %+v, %v; want applied=resume", ans, err)
+		}
+		for _, c := range f.calls() {
+			if c.Method == "pane.send_keys" || c.Method == "pane.send_text" || c.Method == "agent.prompt" {
+				t.Fatalf("unexpected input sent to B's pane %s: %+v", str(c.Params["pane_id"]), c)
+			}
+		}
 	})
 
 	t.Run("claudeSessionFile resolves container sessions/<inner-pid>.json via NSpid and parseStatusNSpid parses /proc/status", func(t *testing.T) {
