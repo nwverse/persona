@@ -41,7 +41,7 @@ import { useWorkspaceCatalog } from "../lib/workspace-catalog";
 import { buildMachineTree, machineSessionOrder, machineSessionPresentation, type HerdrMachine } from "../lib/herdr-tree";
 import { selectSidebarMachines } from "../lib/sidebar-machines";
 import { machineWithHub } from "../lib/mesh";
-import { backgroundWaiting, baseName, sessionTitle, stateOf, tabLabel } from "../lib/format";
+import { activityOf, backgroundWaiting, baseName, sessionTitle, stateOf, tabLabel } from "../lib/format";
 import { cardState } from "../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../lib/pins";
 import { firstAndCurrent } from "../lib/persona-nav";
@@ -49,7 +49,7 @@ import { isAside, recentConversations } from "../lib/conversation-origins";
 import { availableConversation } from "../lib/conversation-deleted";
 import { conversationGroups, groupConversations, groupOf, groupsSupported, moveGroupTo, usePendingTags, withPendingTags } from "../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
-import { useRecentCount } from "../lib/sidebar-recent";
+import { recentRows, useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
 import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, SidebarMainChatTasks, type SidebarDirectionEntry } from "./SidebarDirections";
@@ -194,6 +194,9 @@ function useReleaseSeenOnScope(machineKey: string, assistantId: string, onChange
 }
 
 const NO_CONVERSATIONS: Session[] = [];
+// Recent's chats that take none of its count's places (#28535): one at work (its row's arc) or holding a reply nobody
+// has read (its row's Unread dot). The rows are the store's, which the seen outbox already holds seen (lib/store.ts).
+const alwaysInRecent = (c: Session) => activityOf(c) === "working" || unreadShown(c);
 type SidebarGrouping = AgentGrouping | typeof CODE_PROJECTS_GROUPING | "pending";
 type ChooseSidebarGrouping = (g: SidebarGrouping) => void;
 const CODE_PROJECTS_GROUPING_ITEM = {
@@ -308,9 +311,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     if (chat) void groupWrites().then((m) => m.moveToGroup(chat, group));
   };
   const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
-  // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
-  // row repeating what that row says. When pinned tag groups are on, pinned-tag chats render in their groups while
-  // ungrouped chats stay capped to recentCount, so header counts only see rows actually drawn in the sidebar.
+  // the newest few (the setting's count), and every chat at work or unread wherever it sits, which takes none of those
+  // places (#28535); the rest are one click away under All chats, with its count: no Show more row repeating what that
+  // row says. When pinned tag groups are on, pinned-tag chats render in their groups while ungrouped chats stay capped
+  // to recentCount, so header counts only see rows actually drawn in the sidebar.
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
     () => groupConversations(shownChats, groupList),
     [shownChats, groupList],
@@ -327,7 +331,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const lensInSidebar = !agentsPageInDrawer;
   const codeProjectsSelected = codeProjectsLabs && codeProjectsView && lensInSidebar;
   const codeProjects = codeProjectsSelected && !chatList;
-  const topRecent = useMemo(() => codeProjects ? NO_CONVERSATIONS : ungroupedChats.slice(0, recentCount), [codeProjects, ungroupedChats, recentCount]);
+  const topRecent = useMemo(() => codeProjects ? NO_CONVERSATIONS : recentRows(ungroupedChats, recentCount, alwaysInRecent), [codeProjects, ungroupedChats, recentCount]);
   const activeChatId = activeKey.startsWith("j:") && activeKey !== "j:new" ? activeKey.slice(2) : undefined;
   const activeInDirections = directions.some((d) => d.id === activeChatId);
   const activeInTags = pinnedTagGroups.some((g) => g.items.some((c) => c.session_id === activeChatId));

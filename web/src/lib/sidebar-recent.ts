@@ -44,6 +44,14 @@ export function recentMore(): number {
   return Number.isInteger(n) && n > 0 ? n : 0;
 }
 
+/** Recent's rows (#28535): the first `n` of `list` that `always` leaves out, and every one it keeps wherever it sits
+ *  (the sidebar's chats that are working or hold an unread reply), in the list's own order. Those take none of the
+ *  `n` places, so with none of them the rows are the first `n`, as before; each row is in `list` once, so it counts once. */
+export function recentRows<T>(list: readonly T[], n: number, always: (x: T) => boolean): T[] {
+  let ordinary = 0;
+  return list.filter((x) => always(x) || ordinary++ < n);
+}
+
 export const setRecentCount = (n: number) => write(COUNT_KEY, n === RECENT_DEFAULT ? null : n);
 export const setRecentMore = (n: number) => write(MORE_KEY, n > 0 ? n : null);
 export const useRecentCount = () => useSyncExternalStore(subscribe, recentCount);

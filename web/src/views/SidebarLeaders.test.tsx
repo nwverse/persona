@@ -17,7 +17,7 @@ import { setToken } from "../lib/api";
 import { resetDirectionNames } from "../lib/direction-names";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { connect, refresh, reset } from "../lib/store";
+import { connect, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
 
@@ -399,6 +399,48 @@ describe("the leader conversations in the sidebar", () => {
       await renderSidebar();
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10)]);
       expect(button(t("sidebar.show_more", { count: 10 }))).toBeUndefined();
+    });
+
+    // #28535: a chat at work or holding an unread reply is listed wherever it sits and takes none of the count's places
+    const unread = { state: "unread", status: "done" } as const;
+    const working = { state: "working", status: "working" } as const;
+    const withStates = (states: Record<string, Partial<Session>>) => {
+      conversations = conversations.map((c) => (states[c.session_id] ? { ...c, ...states[c.session_id] } : c));
+    };
+
+    it("also lists every working or unread chat past the count, in its place, and fills the count with the others (#28535)", async () => {
+      // "mine" is unread within the newest 5, c18 unread and c10 working past them
+      withStates({ mine: unread, c18: unread, c10: working });
+      await renderSidebar();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "twin", "newest", "wx", "mine", "c20", "c19", "c18", "c10"]);
+      expect(host.querySelector('a[href="/history"]')!.textContent).toContain(String(conversations.length));
+    });
+
+    it("lists them all when more chats work or are unread than the count says (#28535)", async () => {
+      withStates(Object.fromEntries(["c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08"].map((id, i) => [id, i % 2 ? working : unread])));
+      await renderSidebar();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5), "c08", "c07", "c06", "c05", "c04", "c03", "c02", "c01"]);
+    });
+
+    it("lists a working or unread chat once, the open one too, and only the count with the setting's number (#28535)", async () => {
+      withStates({ c12: unread, c11: working });
+      setRecentCount(10);
+      await renderSidebar({ name: "persona", sid: "c12" });
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10), "c12", "c11"]);
+      expect(rowIds().filter((id) => id === "c12")).toHaveLength(1);
+    });
+
+    it("drops a chat past the count once it is read or stops working, the others where they were (#28535)", async () => {
+      withStates({ c18: unread, c10: working });
+      await renderSidebar();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5), "c18", "c10"]);
+      const chat = (sid: string) => conversations.find((c) => c.session_id === sid)!;
+      act(() => upsertSession({ ...chat("c18"), state: "idle", status: "idle" }));
+      await flush();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5), "c10"]);
+      act(() => upsertSession({ ...chat("c10"), state: "idle", status: "idle" }));
+      await flush();
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
     });
 
     it("has no Show more when the count covers every Recent chat", async () => {
