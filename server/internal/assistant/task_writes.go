@@ -1,15 +1,12 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,31 +36,8 @@ func (s *Service) taskScoped(next http.HandlerFunc) http.HandlerFunc {
 			writeTaskNotFound(w)
 			return false
 		}
-		verdict, decided, err := s.extensionTodoVerdict(r.Context(), id, nil, nil)
-		return !writeTaskSubjectRefusal(w, verdict, decided, err, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
+		return s.taskShownToExtension(r.Context(), w, id)
 	})
-}
-
-func (s *Service) taskWritten(t Todo) assistantwire.TaskWritten {
-	written := assistantwire.TaskWritten{
-		ID: assistantwire.TaskID(t.ID), Manager: s.taskManagerID(), Title: assistantwire.TaskTitle(t.Title),
-		Notes: t.Notes, CreatedAt: t.CreatedAt.UTC(), UpdatedAt: t.UpdatedAt.UTC(), Quiet: t.Quiet,
-		ExternalRun: taskview.ExternalRun(t.ExternalRun),
-	}
-	if t.DoneAt != nil {
-		written.DoneAt = t.DoneAt.UTC()
-	}
-	if t.ReopenedAt != nil {
-		written.ReopenedAt = t.ReopenedAt.UTC()
-	}
-	if t.SeenAt != nil {
-		written.SeenAt = t.SeenAt.UTC()
-	}
-	return written
-}
-
-func (s *Service) writeTaskReply(w http.ResponseWriter, t Todo) {
-	apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: s.taskWritten(t)})
 }
 
 func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
@@ -84,17 +58,17 @@ func (s *Service) putTaskQuiet(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		apierr.Write(w, http.StatusServiceUnavailable, s.todosUnavailable())
 		return
 	}
-	t, err := s.editTodo(ctx, r.PathValue("id"), db.TodoEdit{Quiet: in.Quiet})
+	written, err := s.editTaskWritten(ctx, r.PathValue("id"), db.TodoEdit{Quiet: in.Quiet})
 	switch {
 	case errors.Is(err, db.ErrTodoNotFound):
 		writeTaskNotFound(w)
 	case err != nil:
 		todoErr(w, err)
 	default:
-		s.writeTaskReply(w, t)
+		apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: written})
 	}
 }
 
@@ -114,9 +88,9 @@ func (s *Service) ownerTaskID(w http.ResponseWriter, r *http.Request) (string, b
 		return "", false
 	}
 	id := r.PathValue("id")
-	_, found, err := s.todo(r.Context(), id)
+	found, err := s.taskFound(r.Context(), id)
 	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		apierr.Write(w, http.StatusServiceUnavailable, s.todosUnavailable())
 		return "", false
 	}
 	if !found {
@@ -124,50 +98,6 @@ func (s *Service) ownerTaskID(w http.ResponseWriter, r *http.Request) (string, b
 		return "", false
 	}
 	return id, true
-}
-
-// CommitInboxTask uses the same request topology lock and book publication as other task creation.
-func (s *Service) CommitInboxTask(ctx context.Context, row db.TodoRow, commit func(context.Context, db.TodoRow) error) (assistantwire.TaskWritten, error) {
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return assistantwire.TaskWritten{}, taskapp.ErrInboxUnavailable
-	}
-	if row.DirectionID != "" {
-		exists, err := s.externalDirectionExists(ctx, assistantwire.ExternalTargetID(row.DirectionID))
-		if err != nil {
-			return assistantwire.TaskWritten{}, taskapp.ErrInboxUnavailable
-		}
-		if !exists {
-			return assistantwire.TaskWritten{}, taskapp.ErrInvalidPlacement
-		}
-	}
-	s.todos.writing.Lock()
-	defer func() {
-		s.todos.writing.Unlock()
-		if _, ok := s.todoNow(row.ID); ok {
-			s.categoryAfterTodoWrite(ctx, row.ID)
-		}
-	}()
-	if row.PartOf != "" {
-		if _, err := s.checkPieces("", pieceEdit{PartOf: &row.PartOf}); err != nil {
-			return assistantwire.TaskWritten{}, errors.Join(taskapp.ErrInvalidPlacement, err)
-		}
-	}
-	s.setCreatedDirection(ctx, &row)
-	if err := commit(ctx, row); err != nil {
-		return assistantwire.TaskWritten{}, err
-	}
-	s.todos.mu.Lock()
-	out := s.addTodoRowLocked(row)
-	s.todos.mu.Unlock()
-	return s.taskWritten(out), nil
-}
-
-// TaskInboxChanged invalidates the Task views and gives the durable delivery worker a turn.
-func (s *Service) TaskInboxChanged(ctx context.Context, forward bool) {
-	s.todosChanged(ctx)
-	if forward {
-		s.wakeExternalInbox()
-	}
 }
 
 func taskCapabilities() []string {
