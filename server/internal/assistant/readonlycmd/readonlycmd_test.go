@@ -522,3 +522,224 @@ func TestReadonlyCmdGitRefAndTextFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestReadonlyCmdGitPlumbingAndInspectionUtils(t *testing.T) {
+	cwd := "/code/app"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git log space date format with colon", `git log -n 5 --date 'format:%Y-%m-%d %H:%M' --oneline`},
+		{"git show space date and since", `git show --date 'format:%Y/%m/%d' --stat HEAD`},
+		{"git log space since and max-count", `git log --since '2 days ago' --max-count 10 --oneline`},
+		{"git shortlog space since", `git shortlog -sn --since '2026-12-01T00:00:00Z' HEAD~5..HEAD`},
+		{"git diff-tree name-only", `git diff-tree --no-commit-id --name-only -r HEAD`},
+		{"git diff-index quiet HEAD", `git diff-index --quiet HEAD -- server/main.go`},
+		{"git diff-files name-status", `git diff-files --name-status`},
+		{"git remote bare", `git remote`},
+		{"git remote verbose short", `git remote -v`},
+		{"git remote verbose long", `git remote --verbose`},
+		{"git remote get-url", `git remote get-url origin`},
+		{"git remote get-url push all", `git remote get-url --push --all origin`},
+		{"git stash list", `git stash list`},
+		{"git stash list format", `git stash list --format='%gd %gs'`},
+		{"git stash show stat", `git stash show --stat`},
+		{"git stash show patch quoted ref", `git stash show -p 'stash@{0}'`},
+		{"nl numbered file", `nl -ba server/main.go`},
+		{"nl piped from git show", `git show origin/main:server/main.go | nl -ba | head -n 40`},
+		{"diff unified files", `diff -u server/a.go server/b.go`},
+		{"diff context attached and stdin", `diff -U3 - server/b.go`},
+		{"diff brief long flags", `diff --brief --ignore-all-space server/a.go server/b.go`},
+		{"cmp silent files", `cmp -s server/a.bin server/b.bin`},
+		{"comm suppress cols", `comm -23 server/a.txt server/b.txt`},
+		{"tac workspace file", `tac server/log.txt`},
+		{"rev piped", `cat server/a.txt | rev`},
+		{"fold width spaces", `fold -sw 80 server/README.md`},
+		{"stat workspace file", `stat server/main.go`},
+		{"stat gnu format", `stat -c '%s %n' server/main.go`},
+		{"stat bsd verbose", `stat -x server/main.go`},
+		{"file brief mime", `file -bi server/main.go`},
+		{"sha256sum file", `sha256sum server/main.go`},
+		{"shasum algorithm 256", `shasum -a 256 server/main.go`},
+		{"md5sum file", `md5sum server/main.go`},
+		{"basename with suffix", `basename -s .go server/main.go`},
+		{"dirname path", `dirname server/internal/main.go`},
+		{"uname all", `uname -a`},
+		{"uname kernel and machine", `uname -sm`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"git log --date missing arg", `git log --date`},
+		{"git log --pretty optional arg still checks path", `git log --pretty .env`},
+		{"diff --unified optional arg still checks path", `diff --unified /etc/passwd server/a.go`},
+		{"git diff-tree --output", `git diff-tree --output=/tmp/out HEAD`},
+		{"git diff-index --ext-diff", `git diff-index --ext-diff HEAD`},
+		{"git diff-files secret path", `git diff-files -- .env`},
+		{"git remote add", `git remote add upstream https://example.com/repo.git`},
+		{"git remote set-url", `git remote set-url origin https://example.com/repo.git`},
+		{"git remote remove", `git remote remove origin`},
+		{"git remote show network", `git remote show origin`},
+		{"git remote get-url missing name", `git remote get-url`},
+		{"git remote get-url two names", `git remote get-url origin upstream`},
+		{"git remote unknown flag", `git remote -x`},
+		{"git stash bare mutates", `git stash`},
+		{"git stash push", `git stash push -m wip`},
+		{"git stash pop", `git stash pop`},
+		{"git stash drop", `git stash drop`},
+		{"git stash apply", `git stash apply`},
+		{"git stash clear", `git stash clear`},
+		{"git stash show --output", `git stash show --output=/tmp/out`},
+		{"git stash show --ext-diff", `git stash show --ext-diff`},
+		{"nl secret file", `nl -ba .env`},
+		{"nl traversal", `nl ../secret.txt`},
+		{"diff recursive", `diff -ru server other`},
+		{"diff --from-file", `diff --from-file=/etc/passwd server/a.go`},
+		{"diff --exclude-from", `diff -X /etc/passwd server/a.go server/b.go`},
+		{"diff secret file", `diff -u server/a.go .env`},
+		{"diff three operands", `diff server/a.go server/b.go server/c.go`},
+		{"cmp secret file", `cmp server/a.bin .env`},
+		{"comm secret file", `comm -23 .env server/b.txt`},
+		{"tac secret file", `tac .env`},
+		{"rev secret file", `rev .env`},
+		{"fold secret file", `fold -w 80 .env`},
+		{"stat dereference -L", `stat -L server/link`},
+		{"stat ambiguous -f", `stat -f '%z' server/main.go`},
+		{"stat ambiguous -t", `stat -t server/main.go`},
+		{"stat secret file", `stat .env`},
+		{"file dereference -L", `file -L server/link`},
+		{"file -f list", `file -f /etc/passwd`},
+		{"file -m magic", `file -m /tmp/magic server/main.go`},
+		{"file secret file", `file .env`},
+		{"sha256sum check mode -c", `sha256sum -c checksums.txt`},
+		{"sha256sum secret file", `sha256sum .env`},
+		{"shasum check mode -c", `shasum -c checksums.txt`},
+		{"shasum secret file", `shasum -a 256 .env`},
+		{"md5sum check mode --check", `md5sum --check checksums.txt`},
+		{"md5sum secret file", `md5sum .env`},
+		{"basename zero args", `basename`},
+		{"dirname zero args", `dirname`},
+		{"uname positional arg", `uname foo`},
+		{"uname unknown flag", `uname -z`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}
+
+func TestReadonlyCmdGitImplicitListsWorktreeReflogAndGH(t *testing.T) {
+	cwd := "/code/app"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git tag sort without -l", `git tag --sort=-creatordate`},
+		{"git tag format space without -l", `git tag --format '%(refname:short)'`},
+		{"git tag format inline without -l", `git tag --format='%(refname:short)'`},
+		{"git tag contains HEAD without -l", `git tag --contains HEAD`},
+		{"git tag no-contains HEAD without -l", `git tag --no-contains HEAD`},
+		{"git tag points-at HEAD without -l", `git tag --points-at HEAD`},
+		{"git tag merged bare without -l", `git tag --merged`},
+		{"git tag merged space ref without -l", `git tag --merged main`},
+		{"git tag no-merged space ref without -l", `git tag --no-merged origin/main`},
+		{"git tag -n bare without -l", `git tag -n`},
+		{"git tag -n5 without -l", `git tag -n5`},
+		{"git tag -n 5 without -l", `git tag -n 5`},
+		{"git tag contains bare", `git tag --contains`},
+		{"git branch merged space ref", `git branch --merged main`},
+		{"git branch no-merged space ref", `git branch -a --no-merged origin/main`},
+		{"git branch contains bare", `git branch --contains`},
+		{"git branch contains with pattern", `git branch --contains HEAD 'fix/*'`},
+		{"git worktree list", `git worktree list`},
+		{"git worktree list porcelain", `git worktree list --porcelain`},
+		{"git worktree list verbose z", `git worktree list -v -z`},
+		{"git reflog bare", `git reflog`},
+		{"git reflog limit", `git reflog -n 10`},
+		{"git reflog show ref", `git reflog show -n 5 HEAD`},
+		{"git reflog list", `git reflog list`},
+		{"git reflog exists HEAD", `git reflog exists HEAD`},
+		{"gh release list", `gh release list -L 10 --json tagName,name`},
+		{"gh release list repo and order", `gh release list -R owner/repo -O asc -q '.[].tagName'`},
+		{"gh release view", `gh release view v1.0.0 -R owner/repo --json tagName,body`},
+		{"gh workflow list", `gh workflow list -a -L 20 --json name,state`},
+		{"gh workflow view yaml ref", `gh workflow view ci.yml -r main -y`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"git tag sort with positional creates tag", `git tag --sort=-creatordate v2.0.0`},
+		{"git tag format with positional creates tag", `git tag --format='%(refname:short)' v2.0.0`},
+		{"git tag -i with positional creates tag", `git tag -i v2.0.0`},
+		{"git tag merged secret ref", `git tag --merged '../.env'`},
+		{"git tag contains delete flag", `git tag --contains -d v1.0.0`},
+		{"git tag -nd non-numeric suffix", `git tag -nd v1.0.0`},
+		{"git branch sort with positional creates branch", `git branch --sort=-committerdate new-branch`},
+		{"git branch format with positional creates branch", `git branch --format='%(refname:short)' new-branch`},
+		{"git branch merged secret ref", `git branch --merged '../.env'`},
+		{"git branch contains delete flag", `git branch --contains -D main`},
+		{"git worktree bare", `git worktree`},
+		{"git worktree add", `git worktree add ../wt main`},
+		{"git worktree remove", `git worktree remove ../wt`},
+		{"git worktree prune", `git worktree prune`},
+		{"git worktree move", `git worktree move a b`},
+		{"git worktree lock", `git worktree lock ../wt`},
+		{"git worktree repair", `git worktree repair`},
+		{"git worktree list positional arg", `git worktree list extra`},
+		{"git worktree list unknown flag", `git worktree list --expire now`},
+		{"git reflog expire", `git reflog expire --all`},
+		{"git reflog delete", `git reflog delete 'HEAD@{0}'`},
+		{"git reflog drop", `git reflog drop main`},
+		{"git reflog write", `git reflog write HEAD 0000 1111 msg`},
+		{"git reflog list extra arg", `git reflog list extra`},
+		{"git reflog exists missing arg", `git reflog exists`},
+		{"git reflog exists secret path", `git reflog exists '../.env'`},
+		{"git reflog show --output", `git reflog show --output=/tmp/out HEAD`},
+		{"gh release create", `gh release create v1.0.0`},
+		{"gh release delete", `gh release delete v1.0.0`},
+		{"gh release download", `gh release download v1.0.0`},
+		{"gh release view --web", `gh release view v1.0.0 --web`},
+		{"gh release view -w", `gh release view v1.0.0 -w`},
+		{"gh release list -O missing value", `gh release list -O`},
+		{"gh workflow run", `gh workflow run ci.yml`},
+		{"gh workflow enable", `gh workflow enable ci.yml`},
+		{"gh workflow disable", `gh workflow disable ci.yml`},
+		{"gh workflow view --web", `gh workflow view ci.yml --web`},
+		{"gh workflow view -w", `gh workflow view ci.yml -w`},
+		{"gh workflow view -yw bundled web", `gh workflow view ci.yml -yw`},
+		{"gh workflow view -y -w", `gh workflow view ci.yml -y -w`},
+		{"gh workflow view -r missing value", `gh workflow view ci.yml -r`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}

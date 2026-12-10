@@ -160,6 +160,24 @@ func (n *Node) sideSend(ctx context.Context, id, text, clientMsgID string) error
 	return err
 }
 
+func firstValidMode(launcher string, candidates ...string) string {
+	for _, mode := range candidates {
+		if mode != "" && validModesFor(launcher, mode, "") == nil {
+			return mode
+		}
+	}
+	return ""
+}
+
+func firstValidEffort(launcher string, candidates ...string) string {
+	for _, effort := range candidates {
+		if effort != "" && validModesFor(launcher, "", effort) == nil {
+			return effort
+		}
+	}
+	return ""
+}
+
 func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string) map[string]any {
 	var st sessionState
 	if n.state != nil {
@@ -178,12 +196,13 @@ func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string)
 	if model != "" {
 		params["model"] = model
 	}
-	if parent.PermissionMode != "" {
-		params["permission_mode"] = parent.PermissionMode
+	modeLauncher := firstNonEmpty(parent.Agent, launcher, "claude")
+	if mode := firstValidMode(modeLauncher, parent.PermissionMode); mode != "" {
+		params["permission_mode"] = mode
 	}
-	stateEffort := firstNonEmpty(st.AppEffort, st.ModelEffort)
-	if parent.Model != "" && st.Model != "" && parent.Model != st.Model {
-		stateEffort = ""
+	modelEffort := st.ModelEffort
+	if parent.Model != "" && st.Model != "" && !agySameModel(parent.Model, st.Model) {
+		modelEffort = ""
 	}
 	n.mu.Lock()
 	m := n.modes[parent.SessionID]
@@ -192,12 +211,10 @@ func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string)
 	if m.Effort != "" && (m.agyEffortModel == "" || model == "" || agySameModel(model, m.agyEffortModel)) {
 		notedEffort = m.Effort
 	}
-	effort := firstNonEmpty(parent.Effort, notedEffort, stateEffort)
-	if proto.IsOrchestratorModelID(model) {
-		effort = ""
-	}
-	if effort != "" && validModesFor(firstNonEmpty(parent.Agent, launcher, "claude"), "", effort) == nil {
-		params["effort"] = effort
+	if !proto.IsOrchestratorModelID(model) {
+		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort, modelEffort); effort != "" {
+			params["effort"] = effort
+		}
 	}
 	if parent.Host != "" && n.checkStartHost(parent.Host) == nil {
 		params["host"] = parent.Host
