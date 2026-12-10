@@ -2,6 +2,7 @@
 """scripts/ci/voice_package_record.py: the merge's record names the merged voice code's digest, and a change to that code
 raises the version (#28665)."""
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -196,6 +197,19 @@ class VoicePackageRecordTest(unittest.TestCase):
         with self.old_git():
             self.assertEqual(vpr.check(self.root, self.base, head), [])
         self.assertEqual(self.git("worktree", "list").count("\n"), 0, "the throwaway worktree was left behind")
+
+    def test_an_unexpected_error_could_not_run(self):
+        """A traceback is exit 2 ("could not run"), which merge-pr.sh never reads as "fix the record"."""
+        def broken(*_):
+            raise RuntimeError("something unforeseen")
+        real, vpr.check = vpr.check, broken
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                code = vpr.main(["--root", str(self.root), "--base", self.fork, "--head", self.fork])
+        finally:
+            vpr.check = real
+        self.assertEqual(code, 2)
+        self.assertIn("could not run: unexpected RuntimeError: something unforeseen", err.getvalue())
 
     def test_no_base_passes(self):
         self.assertEqual(vpr.main(["--root", str(self.root), "--base", ""]), 0)

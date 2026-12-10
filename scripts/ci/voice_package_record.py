@@ -33,6 +33,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 
 INTERNAL = "server/internal/"
 RECORD = INTERNAL + "modules/voice/official_package.json"
@@ -194,6 +195,10 @@ def main(argv=None):
         failures = check(Path(args.root), args.base, args.head)
     except (CannotRun, subprocess.TimeoutExpired) as e:
         print(f"voice package record: could not run: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # a bug, or a state not foreseen: "could not run", never read as "fix the record"
+        traceback.print_exc()
+        print(f"voice package record: could not run: unexpected {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     for line in failures:
         print(line, file=sys.stderr)
