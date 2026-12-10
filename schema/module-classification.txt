@@ -206,6 +206,7 @@ go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
+go server/internal/assistant/integrationcatalog/integration core
 go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
 go server/internal/assistant/localimage core
@@ -219,6 +220,7 @@ go server/internal/assistant/memorydream core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
+go server/internal/assistant/modruntime/integration core
 go server/internal/assistant/navprefs core
 go server/internal/assistant/nodeupdate core
 go server/internal/assistant/northstar core
@@ -339,6 +341,7 @@ go server/internal/assistant/tonecards core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/trackdispatch core
+go server/internal/assistant/trackdispatch/integration core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
