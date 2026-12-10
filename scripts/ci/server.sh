@@ -2,18 +2,31 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-[ "$#" -le 1 ] || { printf 'Usage: scripts/ci/server.sh [all|node|managers|other|build|core-node|core-managers|core-other]\n' >&2; exit 2; }
-case "$lane" in all|node|managers|other|build|core-node|core-managers|core-other) ;; *) printf 'Unknown server lane: %s\n' "$lane" >&2; exit 2 ;; esac
+usage='Usage: scripts/ci/server.sh [all|compile|build|node|managers|other|core-node|core-managers|core-other]'
+[ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
+case "$lane" in all|compile|build|node|managers|other|core-node|core-managers|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
 export GOFLAGS
 
-if [ "$lane" = all ] || [ "$lane" = build ]; then
+# The first-stage compile precheck: formatting, production compilation/vet and the Windows cross-build/vet. The
+# function is shared by compile, build and all so the two lanes cannot drift. `compile` exits before Postgres and the
+# test shards; it is NOT a substitute for `build`'s build-tag, tunnel, core-only, module-omission, schema/SDK and
+# sample-extension steps, or for any test, privacy, guard or ratchet acceptance (docs/operations/testing.md).
+compile_steps() {
   ci_run 'Go formatting' 120 python3 scripts/ci/gofmt.py server sdk/go
   ci_run 'Server vet' 600 bash -c 'cd server && go vet -ldflags= ./...'
   ci_run 'Server build' 600 bash -c 'cd server && go build ./...'
   ci_run 'Windows node build and vet' 600 bash -c 'cd server && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet -ldflags= ./...'
+}
+
+if [ "$lane" = all ] || [ "$lane" = build ] || [ "$lane" = compile ]; then
+  compile_steps
+fi
+if [ "$lane" = compile ]; then exit 0; fi
+
+if [ "$lane" = all ] || [ "$lane" = build ]; then
   # The release's tags (server/build-tags.txt, server/internal/buildtags): the programs build with them on Linux and
   # macOS, and the tunnel works with the tailscale.com subset they leave.
   ci_run 'Server programs with build-tags.txt' 600 bash -c 'cd server && t="$(cat build-tags.txt)" && go build -tags "$t" ./cmd/... && GOOS=darwin GOARCH=arm64 go build -tags "$t" ./cmd/...'
@@ -39,6 +52,11 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   ci_run 'Scheduled job sample' 900 python3 scripts/ci/schedule-sample.py
 fi
 if [ "$lane" = build ]; then exit 0; fi
+# From here, the steps that build internal/assistant's test binary (the five below that test it with a
+# persona_without_* tag) and every shard leave out DWARF debug information: TEST_GOFLAGS is GOFLAGS plus
+# scripts/test/go_trimpath.sh --test's two flags (#26136). go build, go vet and the steps that build programs as a
+# release does keep GOFLAGS. docs/operations/testing.md, "Test binaries without debug information".
+TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 
 # Persona Core without its feature modules, one group of steps per lane so that no hosted job outgrows its 20 minutes
 # (the build lane alone ran them all and was cancelled at the limit; two lanes were still too few: core-node reached
@@ -55,7 +73,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
   # assistant runs a -run subset: its whole package takes about 9 minutes per tag, too long for this lane.
-  ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ || exit 1; done'
+  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ || exit 1; done'
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail (docs/architecture/core-and-modules.md "Provider seams"): the extension manager reaches it through its port, so
@@ -66,7 +84,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # tests of where it meets the module pass (the routes, capabilities and room tools are absent, the module's paths
   # skip); its own tests do not depend on the tags and run in the shards.
   if [ -d server/internal/modules/recording ]; then
-    ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/recordinghost/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/recordinghost/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ || exit 1; done'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then
@@ -74,14 +92,14 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
   # out, the binaries build without their subcommands and the extension host registers no such extension. The modules'
   # own tests do not depend on the tags: they run in the shards.
   if [ -d server/internal/modules/volc ] || [ -d server/internal/modules/voice ]; then
-    ci_run 'Builds without the speech modules' 900 bash -c 'cd server && for t in persona_without_volc persona_without_voice; do go test -tags "$t" -count=1 -timeout=6m ./internal/builtinext/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=6m -run "Volc|Voice|Transcription|Orphan|ModulesOff" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TranscriptionEndToEnd" ./internal/assistant/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the speech modules' 900 bash -c 'cd server && for t in persona_without_volc persona_without_voice; do go test -tags "$t" -count=1 -timeout=6m ./internal/builtinext/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=6m -run "Volc|Voice|Transcription|Orphan|ModulesOff" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TranscriptionEndToEnd" ./internal/assistant/ || exit 1; done'
   fi
   if [ -d server/internal/modules/lark ]; then
     # The Feishu / Lark module (#13404, docs/architecture/core-and-modules.md "Provider seams"): left out, the binaries
     # build, the extension host has no bot client (internal/botport) and no lark-cli adapter or connector
     # (internal/cliport), and their tests skip; the knowledge base's Lark import (internal/assistant/kblark) skips its
     # runs; the rest of the extension host and the assistant's Feishu paths still pass.
-    ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ || exit 1; done'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then
@@ -90,7 +108,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
     # extension manager through their ports (iMessage's node side through the node's), so the core without either builds,
     # the manager registers no such connector (the connector, inbox, sent and golden tests pass; those that need the
     # module skip), the assistant's CI checks still run on githubwire and the node answers as one without Messages.
-    ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/node/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/node/ || exit 1; done'
   fi
 fi
 
@@ -104,6 +122,10 @@ if [ "$lane" = all ] || [ "$lane" = core-other ]; then
   # installs from the same directory unchanged.
   ci_run 'Core-only install from packages' 900 python3 scripts/ci/core-install.py --timeout 840
 fi
+
+# CI_SERVER_TESTS=0 (CI's routine dispatch, .github/workflows/server-test.yml's build job): the lane's checks above, without
+# Postgres or a test shard. Any other value, or none, runs the lane in full.
+if [ "${CI_SERVER_TESTS:-1}" = 0 ]; then exit 0; fi
 
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-db.XXXXXX")"
 container="persona-ci-db-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
@@ -124,6 +146,8 @@ if [ "$lane" = all ] || [ "$lane" = node ] || [ "$lane" = core-node ]; then
   # The real-browser package has its own hosted runner, without build or other-package contention.
   ci_run 'Browser runner resources' 60 bash -e -o pipefail -c 'google-chrome --version; getconf _NPROCESSORS_ONLN; free -m; df -h /dev/shm'
 fi
+# Every step from here is a shard's go test: they take TEST_GOFLAGS (above); core only adds its tag to it.
+GOFLAGS=$TEST_GOFLAGS
 for shard in node managers other; do
   shard_budget=600
   # The managers shard carries the three largest partitioned packages (internal/assistant, internal/hub and

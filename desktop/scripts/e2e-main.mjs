@@ -244,7 +244,11 @@ async function chatAndAgents() {
     await until("light theme", () => page("!matchMedia('(prefers-color-scheme: dark)').matches"));
   });
   // The hub's agents are listed in the page itself (not only the sidebar), each row a link to its session.
-  await screen("Agents list", "/agents", "!!document.querySelector('main [data-tree-branch-row]') && document.querySelectorAll('main a[href*=\"/s/\"], main a[href*=\"/t/\"]').length > 0", "04-agents");
+  // #26611 replaced the /agents in-main tree with the lazy AgentsDirectory: rows are
+  // `li[data-agent-directory-row]` (list `[data-testid="agents-directory-list"]`), not the old
+  // SidebarTree `[data-tree-branch-row]`. Keep the session-link assertion so the row's anchor contract
+  // (`/s/<machine>/<session>` or a `/t/` terminal route) is still exercised (#26692).
+  await screen("Agents list", "/agents", "!!document.querySelector('main [data-agent-directory-row]') && document.querySelectorAll('main a[href*=\"/s/\"], main a[href*=\"/t/\"]').length > 0", "04-agents");
 }
 
 async function rootScenario() {
@@ -270,7 +274,21 @@ async function rootScenario() {
     return { kind: card.kind, path: await path() };
   });
   await screen("Inbox", "/inbox", "document.querySelectorAll('main [data-inbox-list-scroll] [data-item]').length > 0", "06-inbox");
-  await screen("To-dos", "/todos", "document.querySelectorAll('main [data-testid=\"todo-title\"]').length > 0 && !!document.querySelector('main [data-testid=\"todos-detail-column\"]')", "07-todos");
+  await screen("To-dos", "/todos", "document.querySelectorAll('main ul li a[href*=\"id=\"]').length > 0 && /To-dos/.test(document.querySelector('main h1')?.textContent || '')", "07-todos");
+  // #27498 routes a confirmed legacy Manager to the read-only link list
+  // (TodosLinkPages.TodoLinkList), not the old master-detail Todos workbench:
+  // rows are plain anchors and opening one renders the standalone detail.
+  await step("legacy To-dos row opens its read-only detail", async () => {
+    const firstTitle = await page("document.querySelector('main ul li a > span')?.textContent?.trim() ?? ''");
+    if (!firstTitle) throw new Error("first legacy todo row title missing");
+    await page("document.querySelector('main ul li a').click(); true");
+    // `path()` is pathname-only; the detail id lives in the ?id= query.
+    await until("legacy todo detail DOM", async () => page("location.search.includes('id=') && !!document.querySelector('main h2')"));
+    const detailTitle = await page("document.querySelector('main h2')?.textContent?.trim() ?? ''");
+    if (!detailTitle || !detailTitle.includes(firstTitle)) throw new Error(`detail title ${JSON.stringify(detailTitle)} does not match row ${JSON.stringify(firstTitle)}`);
+    await shot("07b-todo-detail");
+    return { firstTitle, detailTitle };
+  });
   await step("signed-in desktop options keep the hub session and Link separate", async () => {
     await go("/settings?tab=appearance");
     await until("appearance choices", () => page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].length === 3"));

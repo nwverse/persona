@@ -79,12 +79,11 @@ type hubRun struct {
 	audioAt time.Time
 
 	// The timeline: meeting.json's union and what the socket said since; role is the meeting's own (before the
-	// timeline's first change). openFrom is a speaking span open now (since openAt), openText the answer being said in
-	// it (its speaking on's text) and openOn the socket that sent its speaking on; held the sentences waiting for it to
-	// close, in order. openAssumed: it was held echoHoldMost without closing, and is assumed open since: sentences are
-	// no longer held for it but judged with it (assumedSpanLocked) until a speaking off or the timeline closes it.
+	// timeline's first change). canSpeak tracks whether an active capture feed negotiated bidirectional speaking
+	// support (protocol 2) and resets to false when the feed detaches.
 	timeline    recordingwire.Timeline
 	role        string
+	canSpeak    bool
 	openFrom    *float64
 	openText    string
 	openAt      time.Time
@@ -105,9 +104,17 @@ type hubRun struct {
 	interimRev int64
 
 	// The reminders while it records (meeting_guard.go): speechTo is the end of the latest speech heard (recording
-	// seconds), guard what was reminded and kept.
-	speechTo float64
-	guard    meetingGuard
+	// seconds), speechAt/speechSeq track wall-clock speech progress when no audio frames arrive, createdAt is when
+	// the live run started, bot marks server-captured bot recordings, and guard holds what was reminded and kept.
+	speechTo          float64
+	speechAt          time.Time
+	speechSeq         int64
+	createdAt         time.Time
+	bot               bool
+	deviceSpeechTo    float64
+	deviceSpeechCount int
+	deviceSpeechChars int
+	guard             meetingGuard
 
 	// Problems: the upstream's (upstream_unavailable, upstream_failed) since upstreamAt, no captions, a job ended by
 	// a fatal error; shown is the problem the phone and meeting.json were told last.
@@ -215,8 +222,10 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.runCtx())
+	now := time.Now()
 	r := &hubRun{s: s, id: id, e: e, quit: make(chan struct{}), ctx: ctx, end: cancel, role: rec.AttendanceRole(),
-		hub: slices.Clone(h.Segments), wake: make(chan struct{}), shown: t.Problem, fallback: t.Fallback}
+		hub: slices.Clone(h.Segments), wake: make(chan struct{}), shown: t.Problem, fallback: t.Fallback,
+		bot: isBotRecording(rec), createdAt: now, speechAt: now}
 	if t.Timeline != nil {
 		r.timeline.Merge(*t.Timeline)
 	}
@@ -246,10 +255,20 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 			if sg.Source == recordingwire.SourceDevice {
 				r.device = append(r.device, sg)
 				r.deviceTo = max(r.deviceTo, sg.End)
+				if !sg.Echo && strings.TrimSpace(sg.Text) != "" {
+					r.deviceSpeechTo = max(r.deviceSpeechTo, sg.End)
+					r.deviceSpeechCount++
+					r.deviceSpeechChars += len(sg.Text)
+				}
 			}
 		}
 	}
 	return r
+}
+
+// isBotRecording reports whether rec is captured server-side by a meeting bot (such as the Feishu/Lark bot).
+func isBotRecording(rec recordingwire.Recording) bool {
+	return rec.Device == recordingwire.DeviceLark || (rec.Conv != nil && rec.Conv.Capture != nil && rec.Conv.Capture.Kind != "")
 }
 
 // loop is the run's clock: spans open too long, the hub's transcript, idle jobs, the fallback.
@@ -369,19 +388,26 @@ func (r *hubRun) begin(p audioPeer, t *recordingwire.Timeline, from float64, gap
 // detach: socket p is over; ended says the phone sent end (else it is down from now).
 func (r *hubRun) detach(p audioPeer, ended bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.phone != p {
+		r.mu.Unlock()
 		return
 	}
 	wasReady := r.phoneReady
-	r.phone, r.phoneReady = nil, false
+	wasSpeak := r.canSpeak
+	r.phone, r.phoneReady, r.canSpeak = nil, false, false
 	r.clearInterimLocked()
 	if ended {
 		r.ended = true
-		return
-	}
-	if wasReady || r.downSince.IsZero() {
+	} else if wasReady || r.downSince.IsZero() {
 		r.downSince = time.Now() // a socket that never started leaves the time it is down from as it was
+	}
+	r.mu.Unlock()
+	if wasSpeak {
+		r.s.event(context.WithoutCancel(r.s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": r.id,
+			"changed":      []string{recordingwire.PartRoom},
+		})
 	}
 }
 
@@ -391,6 +417,31 @@ func (r *hubRun) socketOpen() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.phone != nil && !r.ended || r.finishing
+}
+
+func (r *hubRun) setCanSpeak(p audioPeer, canSpeak bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phone != p || r.stopped || r.ended || r.canSpeak == canSpeak {
+		return false
+	}
+	r.canSpeak = canSpeak
+	return true
+}
+
+func (r *hubRun) isCanSpeak() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.stopped && !r.ended && r.phone != nil && r.canSpeak
+}
+
+func (r *hubRun) notifyAttendance(attendance string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return
+	}
+	r.phone.send(map[string]any{"type": "attendance", "attendance": attendance})
 }
 
 // audio is audio the phone's socket stored, from recording second at: what lies past the live edge goes to the live
@@ -451,6 +502,9 @@ func (r *hubRun) speaking(p audioPeer, on bool, at float64, text string) {
 	}
 	if r.openFrom == nil {
 		return // a span the socket never saw open: the uploads' timeline has it
+	}
+	if t := recordingwire.SpokenText(text); t != "" {
+		r.openText = t
 	}
 	from := *r.openFrom
 	r.closeSpanLocked(from, max(at, from))
@@ -590,6 +644,8 @@ func (r *hubRun) acceptLocked(s hubSentence, echo bool) {
 	r.lastHubEnd = max(r.lastHubEnd, s.End)
 	if !echo {
 		r.speechTo = max(r.speechTo, s.End)
+		r.speechAt = time.Now()
+		r.speechSeq++
 	}
 	if r.upstream != "" || r.fatal {
 		r.upstream, r.fatal = "", false
@@ -627,6 +683,8 @@ func (r *hubRun) interimLocked(start float64, text string) {
 	now := time.Now()
 	if strings.TrimSpace(text) != "" { // a caption is speech heard, up to the live edge
 		r.speechTo = max(r.speechTo, float64(r.edge)/recordingwire.AudioRate)
+		r.speechAt = now
+		r.speechSeq++
 	}
 	r.interim = &liveInterim{Start: start, Text: text, At: now}
 	r.interimRev = max(now.UnixMilli(), r.interimRev+1)

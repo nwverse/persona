@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { apiBlob, enc, errorText, fileDownloadURL, isAbort } from "../../lib/api";
+import { fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
 import { dirName, fileName } from "../../lib/files";
-import { htmlTabSandbox, rewriteHtmlForSandboxedTab } from "../../lib/html-tab-preview";
+import { machineFileViewPath } from "../../lib/machine-route";
+import { rewriteHtmlTabLinks, sandboxForTab } from "../../lib/html-tab-preview";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { Button, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { HtmlPreview } from "../session/files/HtmlPreview";
 
 type Preview = { status: "loading" } | { status: "ready"; html: string; title: string } | { status: "error"; message: string };
 
@@ -27,7 +30,7 @@ export function HtmlFileView({ mid, path, onToggleSidebar }: { mid: string; path
       .then((blob) => blob.text())
       .then((html) => {
         if (signal.aborted) return;
-        const prepared = rewriteHtmlForSandboxedTab(html, mid, path, (target) => fileDownloadURL(mid, target, undefined, { inline: true }));
+        const prepared = rewriteHtmlTabLinks(html, mid, path, (target) => machineFileViewPath(mid, target));
         setPreview({ status: "ready", ...prepared });
       })
       .catch((error: unknown) => {
@@ -58,7 +61,8 @@ export function HtmlFileView({ mid, path, onToggleSidebar }: { mid: string; path
           <span className="hidden sm:inline">{t("sidepanel.files")}</span>
         </a>
         <a
-          href={fileDownloadURL(mid, path)} download={name} className={actionClass}
+          href={fileOpenRoutePath(fileDownloadURL(mid, path), { download: true, name })} download={name}
+          onClick={(e) => onDownloadLinkClick(e, fileDownloadURL(mid, path), name)} className={actionClass}
           aria-label={t("machines-files.download")} title={t("machines-files.download")}
         >
           <Icon name="download" size={14} />
@@ -77,7 +81,15 @@ export function HtmlFileView({ mid, path, onToggleSidebar }: { mid: string; path
         </div>
       )}
       {preview.status === "ready" && (
-        <iframe title={title} srcDoc={preview.html} sandbox={htmlTabSandbox} referrerPolicy="no-referrer" className="min-h-0 w-full flex-1 border-0 bg-white" />
+        <HtmlPreview
+          html={preview.html}
+          title={title}
+          mid={mid}
+          path={path}
+          sandbox={sandboxForTab}
+          referrerPolicy="no-referrer"
+          onReload={() => setAttempt((n) => n + 1)}
+        />
       )}
     </div>
   );

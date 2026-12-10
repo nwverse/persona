@@ -32,6 +32,7 @@ import { MainRotationNotice } from "./assistant/MainRotationNotice";
 import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
 import { UserBubble } from "./chat/SegmentView";
 import { Composer, type Outgoing } from "./chat/Composer";
+import { collaborationRolesEnabled } from "./chat/chat-context";
 import { AssistantModelPill } from "./chat/ModelPill";
 import { PersonaAvatar, usePersona } from "./assistant/Persona";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate } from "./assistant/Readiness";
@@ -60,6 +61,18 @@ export const SLOW_START_MS = 8000;
 const MOVE_MS = 220;
 const NO_SESSIONS: never[] = [];
 const noop = () => {};
+
+/** The /persona/new page starts a standalone one-off conversation, so the top-right line must not report the main
+ *  chat's runtime ("Main chat hasn't started yet", UX review G21): it names the fresh conversation instead. */
+function NewChatStatus() {
+  return (
+    <div className="flex shrink-0 justify-end px-3 pb-1 sm:px-4">
+      <span data-new-chat-status className="rounded-control px-2 py-1 text-xs text-ink-3">
+        {t("personaassistant.new_chat_status")}
+      </span>
+    </div>
+  );
+}
 
 // @ in a new conversation: other sessions as context; no chat yet, so no files it touched (typed / and ~ paths still browse)
 
@@ -283,9 +296,10 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const assistant = useStore((s) => s.assistant);
   const manager = useShownManager();
   const selectedLauncher = usePickedLauncher(NEW_CONVERSATION);
-  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager,
+  const collaborationRoles = collaborationRolesEnabled(assistant, manager);
+  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager, roles: collaborationRoles ? manager || true : undefined,
     skills: { manager, launcher: selectedLauncher, environment: assistant?.launcher ?? "" },
-  }), [manager, selectedLauncher, assistant?.launcher]);
+  }), [manager, selectedLauncher, assistant?.launcher, collaborationRoles]);
   const persona = usePersona();
   const [seed, setSeed] = useState(0);
 
@@ -451,7 +465,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
         </button>
       </header>
       )}
-      <MainRuntimeSlot starting={Boolean(main && sending)} />
+      {main ? <MainRuntimeSlot starting={Boolean(main && sending)} /> : <NewChatStatus />}
       {main && <MainRotationNotice manager={manager} />}
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>

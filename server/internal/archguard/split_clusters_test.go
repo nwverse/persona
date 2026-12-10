@@ -72,6 +72,30 @@ var movedClusters = []struct {
 	// boundary (the acceptance book's answered cards, the open to-dos, the queued conversations, the window's work
 	// events and the rounds the manager saw) and matches neither of these names.
 	{"assistant", "assistant/availability", []string{"availability.go", "availability_supervision.go"}, nil},
+	// The outbound text checks: the @mention parsing and validation of a message_send, the display sanitizing and the
+	// size limits, a library with no Host. outbound_privacy.go stays in the root with the privacy screen's setting
+	// and model check; only its text rule moved.
+	{"assistant", "assistant/outboundtext", []string{"outbound_mentions"}, nil},
+	// The translation component (#7891): short texts, a mail by reference and a reply block by block.
+	// inboxtranslate_wire.go is the root's side of that boundary (the inbox's background pass and the translations its
+	// items keep) and matches no prefix here.
+	{"assistant", "assistant/inboxtranslate", []string{"inbox_translate"}, nil},
+	// Durable conversation history (#7891): the reads answered from the database, the stores, the sweep, the archived
+	// generation's repair and the routes. durablehistory_wire.go is the root's side (the Host, the forwarders the rest
+	// of the package reads it by, the page meta and the loop that also runs the logical sweeps) and matches no prefix.
+	{"assistant", "assistant/durablehistory", []string{"conversation_history"}, nil},
+	// Urgent calls (#7891): the settings and their routes, the urgent_call tool and its gates, the ring, the phones'
+	// reports and the loop that rings again and reminds. urgent_call_rules.go (the owner's "what counts as urgent"
+	// list in persona_settings, built from the settings tool's types) and urgentcall_wire.go stay in the root and
+	// match none of these names.
+	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
+	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
+	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
+	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
+	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
+	// the component exports, declared again in the root, fails here.
+	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
+		"agent_naming_tool", "desktop_start_naming"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

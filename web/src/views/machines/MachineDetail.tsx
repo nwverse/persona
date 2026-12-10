@@ -78,6 +78,7 @@ import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-cat
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
+import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -404,6 +405,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       </div>}
 
       {work && <>
+        <PersonaSessionFilterChip key={`persona-filter-chip-${mid}`} machineID={mid} manager={m.manager} />
         {waiting.length > 0 && <section>
           <Heading title={t("lib-state-labels.needs_you")} count={waiting.length} />
           <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
@@ -669,7 +671,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         {/* the extensions' sections (docs/extensions/extensions.md "UI slots" machine_section), after the machine's own */}
         <MachineExtensionSections mid={mid} heading={(title, right) => <Heading title={title} right={right} />} />
       </>}
-      <MachineToolView machine={m} view={subview} mode={mode} path={address.name === "machine" && address.mid === mid ? address.path : undefined} />
+      <MachineToolView
+        machine={m}
+        view={subview}
+        mode={mode}
+        path={address.name === "machine" && address.mid === mid ? address.path : undefined}
+        file={address.name === "machine" && address.mid === mid ? address.file : undefined}
+      />
     </Page>
   );
 }

@@ -187,8 +187,7 @@ func (n *Node) recordsLoaded() bool {
 // stays a candidate: a hook may name a file outside the directories searched.
 func (n *Node) transcriptPath(id string) string { return n.transcriptPathIn(id, nil) }
 
-// transcriptPathIn is transcriptPath with a Codex rollout's stat taken from a list pass (codexListPass; nil: stat'ed
-// here): the list stats each rollout already, and this ran again for every row every second.
+// transcriptPathIn is transcriptPath with filesystem lookups shared by the list pass (nil: look up here).
 func (n *Node) transcriptPathIn(id string, pass *codexListPass) string {
 	p := n.findTranscriptPath(id, pass)
 	if !n.scopedTranscriptAllows(p) {
@@ -300,7 +299,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 		}
 		return found
 	}
-	matches := n.globProjects("*", id+".jsonl")
+	matches := n.globProjectsInPass(pass, "*", id+".jsonl")
 	if known && !slices.Contains(matches, p) {
 		matches = append(matches, p)
 	}

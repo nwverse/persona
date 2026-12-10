@@ -122,6 +122,11 @@ func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction)
 			continue
 		}
 		if source := prompts.ItemSource(it); source != nil {
+			// A directly answered card can continue an interactive turn. Scheduled
+			// sources can also be subscribed without a person starting this turn.
+			if source.Kind == proto.SourceNotice && source.OwnerSubscribed {
+				return turnInput{owner: true}
+			}
 			switch source.Kind {
 			case proto.SourcePatrol, proto.SourceFollowup, proto.SourceConversation, proto.SourceSupervision, proto.SourceExtension, proto.SourceNotice:
 				background = true
@@ -252,12 +257,19 @@ func (s *Service) internalReviewer(ctx context.Context, ix proto.Interaction) (s
 		s.background.mu.Lock()
 		defer s.background.mu.Unlock()
 		cfg = s.settings(ctx)
-		if cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != ix.SessionID {
+		home = s.canonical(cfg.MachineID)
+		if cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != ix.SessionID &&
+			s.backgroundReviewerAvailable(ctx, cfg, cfg.BackgroundSupervisor) {
 			return cfg.BackgroundSupervisor, machineOf(cfg.BackgroundSupervisor)
 		}
-		if id, err := s.startBackground(ctx); err == nil && id != ix.SessionID {
-			cfg = s.settings(ctx)
+		old := cfg.BackgroundSupervisor
+		if id, err := s.startBackground(ctx); err == nil && id != "" && id != ix.SessionID {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			cfg = s.settings(rctx)
 			return id, machineOf(id)
+		} else if err != nil && old != "" {
+			s.logf("internal reviewer: background supervisor %s is unavailable and starting a replacement failed: %v", short(old), err)
 		}
 		return "", home
 	}

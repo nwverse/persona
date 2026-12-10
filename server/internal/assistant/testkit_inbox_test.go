@@ -22,8 +22,10 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -433,12 +435,12 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 					ResolvedName:      opt.ResolvedName,
 					Disabled:          opt.Disabled,
 					UnavailableReason: opt.UnavailableReason,
-					Hint:              sanitizeOutboundDisplay(opt.Hint, 200),
+					Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
 				})
 			}
 			entries = append(entries, phase1Entry{
 				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
-				replyPreview: sanitizeOutboundDisplay(pr.ReplyPreview, maxOutboundReplyPreviewRunes),
+				replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
 				options:      opts, supported: true,
 			})
 		}
@@ -1041,6 +1043,28 @@ func onlyCall(t *testing.T, calls []capturedCall) capturedCall {
 	return calls[0]
 }
 
+// isTabNamingCall reports whether a captured call is the detached agent.title naming turn rather than the inbox
+// judge. The title call is best-effort and can land after a test swapped in its capture model (#27459), so judge
+// assertions count only the real turn.
+func isTabNamingCall(c capturedCall) bool {
+	return strings.Contains(c.System, "Name the Agent session after what the user is asking it to do")
+}
+
+// onlyJudgeCall is onlyCall excluding best-effort agent.title naming calls.
+func onlyJudgeCall(t *testing.T, calls []capturedCall) capturedCall {
+	t.Helper()
+	var judge []capturedCall
+	for _, c := range calls {
+		if !isTabNamingCall(c) {
+			judge = append(judge, c)
+		}
+	}
+	if len(judge) != 1 {
+		t.Fatalf("%d judge model calls (of %d total), want 1", len(judge), len(calls))
+	}
+	return judge[0]
+}
+
 // sourceOf is a connector as a round names it (what the inbox may ask of it), without its things.
 func sourceOf(c connector.Connector) assistantwire.InboxSource {
 	src := assistantwire.InboxSource{ID: c.ID(), Name: c.Name(), MetaDescription: strings.TrimSpace(c.Manifest().MetaDescription)}
@@ -1601,6 +1625,48 @@ func turnInboxTodoForwardOn(t *testing.T, s *Service) {
 	}
 }
 
+// forwardHub is a service whose main chat is conv1, with a ready inbox (visibility vis), the to-do forward switch on,
+// a one-millisecond gather window and a to-do repository store the test fills in.
+func forwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, *fakeTodoRepoStore) {
+	t.Helper()
+	repoStore := &fakeTodoRepoStore{
+		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+		repos:        map[string][]repository.TaskRepository{},
+	}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, repoStore)
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTimes.gather = time.Millisecond
+	return s, f, forwardInbox(t, s, f, vis), repoStore
+}
+
+// forwardInbox attaches a ready fake inbox (visibility vis) to s and turns the to-do forward switch on.
+func forwardInbox(t *testing.T, s *Service, f *fakeHub, vis *assistantwire.InboxVisibilityConfig) *fakeInbox {
+	t.Helper()
+	in := newFakeInbox()
+	in.cfg.Visibility = vis
+	f.inbox, in.svc = in, s
+	if err := s.inboxReady(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	turnInboxTodoForwardOn(t, s)
+	return in
+}
+
+// prForwardHub is forwardHub with an Agent task (session sec00001 on box) whose PR is example/repo pull 777.
+func prForwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, Todo) {
+	t.Helper()
+	s, f, in, _ := forwardHub(t, vis)
+	todoPR := agentTask(t, s, f)
+	f.setSessions("box",
+		proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "PR Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
+	)
+	setTodoPRURL(s, "https://github.com/example/repo/pull/777", todoPR)
+	return s, f, in, todoPR
+}
+
 func goldenCall(t *testing.T, name string, c capturedCall) {
 	t.Helper()
 	golden(t, name+".system", c.System)
@@ -2156,6 +2222,17 @@ func githubItem(id, kind string, n string) *InboxItem {
 			Tags: []connector.Tag{{Key: "repo", Value: "example/project"}}}}
 }
 
+// setTodoPRURL points each of todos at the pull request prURL.
+func setTodoPRURL(s *Service, prURL string, todos ...Todo) {
+	s.todos.mu.Lock()
+	for _, td := range todos {
+		if cur := s.todos.todos[td.ID]; cur != nil {
+			cur.PRURL = prURL
+		}
+	}
+	s.todos.mu.Unlock()
+}
+
 func setNotes(s *Service, id, notes string) {
 	s.todos.mu.Lock()
 	s.todos.todos[id].Notes = notes
@@ -2299,8 +2376,9 @@ func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTim
 	}
 	s := newServiceOnOpts(t, f, st, opts)
 	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
-	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), and only
-	// then are the timings above put back.
+	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), then the relay
+	// drains all these started, whose retry timers would fire into later tests, and only then are the timings put back.
+	quiesceRelaysBeforeRestore(t, s)
 	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)
 	superviseTimed(t, s, times)
@@ -2377,7 +2455,6 @@ func agentTurn(s *Service, f *fakeHub, status, text string, pending int) {
 }
 
 type failingSupervisionStore struct {
-	*db.DB
 	onWrite func()
 }
 
@@ -2574,19 +2651,19 @@ type callTest struct {
 }
 
 // newCallTest is a manager with urgent calls on (when on) and one phone that takes calls.
-func newCallTest(t *testing.T, on bool, edit func(*urgentCallSettings)) *callTest {
+func newCallTest(t *testing.T, on bool, edit func(*urgentcall.CallSettings)) *callTest {
 	t.Helper()
 	ft := newFleetTest(t)
 	st := &callStore{fleetMem: ft.st, calls: map[string]db.UrgentCall{}}
 	ft.s.setStore(func() Store { return st })
 	h := &ringHub{fakeHub: ft.f, phones: 1}
 	setHub(ft.s, h)
-	set := defaultUrgentCallSettings()
+	set := urgentcall.DefaultCallSettings()
 	set.Enabled = on
 	if edit != nil {
 		edit(&set)
 	}
-	if err := st.PutSetting(context.Background(), urgentCallSettingsKey, set); err != nil {
+	if err := st.PutSetting(context.Background(), urgentcall.SettingsKey, set); err != nil {
 		t.Fatal(err)
 	}
 	return &callTest{fleetTest: ft, st: st, hub: h}
@@ -2595,7 +2672,7 @@ func newCallTest(t *testing.T, on bool, edit func(*urgentCallSettings)) *callTes
 func (ct *callTest) call(args map[string]any) string {
 	ct.t.Helper()
 	b, _ := json.Marshal(args)
-	out, err := ct.s.toolUrgentCall(context.Background(), "mac", "conv", b)
+	out, err := ct.s.urgentcall().Tool(context.Background(), "mac", "conv", b)
 	if err != nil {
 		ct.t.Fatalf("urgent_call: %v", err)
 	}

@@ -52,6 +52,7 @@ import { unlistedConversations } from "./conversation-origins";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
+import { wsAuthProtocols } from "./ws-auth";
 import { currentCountsHub, parseCountsView, readCountsViews, reduceCountsViews, writeCountsViews, type CountsViewEvent, type KeptCountsViews } from "./counts-view";
 import { forgetNodeVersions, noteNodeVersions } from "./thumb-epoch";
 
@@ -449,25 +450,34 @@ export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries"
 }
 
 const taskRowsAsked = new Set<string>();
-/** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded): one
- *  exact lookup for it (`sessions_lookup`), then the list's deltas keep it (#3274). */
+const TASK_LOOKUPS_AT_ONCE = 4;
+/** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded):
+ *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274). */
 async function lookUpTaskAgents() {
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return;
   const listed = new Set(state.sessionSummaries.map(runtimeIdentity));
   const missing = [...openTaskAgents()].filter((id) => !taskRowsAsked.has(id) && !listed.has(id) && !(id in state.taskRows)
-    && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id));
-  for (const id of missing.slice(0, 20)) {
-    taskRowsAsked.add(id);
-    const [mid, sid] = JSON.parse(id) as [string, string];
-    const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
-    try {
-      const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
-      const row = page?.sessions?.[0];
-      if (row && runtimeIdentity(row) === id) keepTaskRows([row]);
-    } catch {
-      taskRowsAsked.delete(id); // asked again with the next todos or connection
+    && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id)).slice(0, 20);
+  if (!missing.length) return;
+  for (const id of missing) taskRowsAsked.add(id);
+  const found: Session[] = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < missing.length) {
+      const id = missing[cursor++];
+      const [mid, sid] = JSON.parse(id) as [string, string];
+      const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
+      try {
+        const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
+        const row = page?.sessions?.[0];
+        if (row && runtimeIdentity(row) === id) found.push(row);
+      } catch {
+        taskRowsAsked.delete(id); // asked again with the next todos or connection
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(TASK_LOOKUPS_AT_ONCE, missing.length) }, worker));
+  if (found.length) keepTaskRows(found);
 }
 
 /** The exact lookups of pending cards' sessions (#8584): the row the hub returned (none: it has no such session) and
@@ -928,7 +938,8 @@ export function connect() {
   if (probeAbort && probeOwner !== sockOwner) cancelLinkProbe();
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
-  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${wsQuery(socketToken, cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)])}`);
+  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
+  const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws${query ? `?${query}` : ""}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
@@ -1964,7 +1975,7 @@ function numbered(path: string) {
 // Memory only, one login's: reset() drops it, and a tag kept under another login is not sent.
 type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[] };
 
-let todoBoardReads: typeof import("../features/todos/board-reads") | undefined;
+let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
 async function readTodos(dedupe = false) {
@@ -1983,7 +1994,7 @@ async function readTodos(dedupe = false) {
   });
   // A failed chunk load leaves the rows usable and lets another read try the board again.
   const boardReady = !(answer?.board || answer?.boards_by_manager)
-    || !!(todoBoardReads ??= await import("../features/todos/board-reads").catch(() => undefined));
+    || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
   return { answer, owner, etag, revision, notModified, boardReady };
 }
 

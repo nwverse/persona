@@ -11,7 +11,7 @@ import type { Session } from "../lib/types";
 import { openConfirm } from "../ui/confirm";
 import { loadMarkdown } from "../ui/MarkdownOnDemand";
 import { SharesClient } from "./client";
-import { missingFor, SharingModel } from "./model";
+import { missingFor, publicBrowserOrigin, SharingModel } from "./model";
 import SharingDialog from "./SharingDialog";
 import type { Catalog, ShareMetadata, SharingSite } from "./types";
 
@@ -36,8 +36,12 @@ const share = (patch: Partial<ShareMetadata> = {}): ShareMetadata => ({
   created_at: new Date().toISOString(), updated_at: new Date().toISOString(), expires_at: futureISO(2 * 86_400_000), status: "active",
   publication_status: "frozen", pause_reason: null, public_url: LINK, ...patch,
 });
-const READY: SharingSite = { origin: "https://share.example.test", source: "settings", ready: true, http: false, can_edit: true };
-const FRESH: SharingSite = { origin: "", source: "", ready: false, http: false, can_edit: true };
+const PRIVATE_IPV4_LAN = [192, 168, 1, 10].join(".");
+const PRIVATE_IPV4_NET10 = [10, 0, 0, 5].join(".");
+const PRIVATE_IPV4_NET172 = [172, 16, 0, 10].join(".");
+const PRIVATE_IPV4_CGNAT = [100, 64, 1, 2].join(".");
+const READY: SharingSite = { origin: "https://hub.example.test", default_origin: "https://hub.example.test", source: "default", ready: true, http: false, can_edit: true };
+const PRIVATE_HUB: SharingSite = { origin: "", source: "", ready: false, http: false, private_network: true, can_edit: true };
 
 type Call = { url: string; method: string; body?: Record<string, unknown> };
 /** A synthetic hub: `site` and `blocked` say what it answers, `shares` what it holds. */
@@ -53,8 +57,8 @@ function hub(opts: { site?: SharingSite | null; blocked?: string; catalog?: Cata
     if (path.endsWith("/sharing/site")) {
       if (!site) return response({ code: "not_found" }, 404);
       if (method === "PUT") {
-        if (!String(body?.origin).includes("share.")) return response({ code: "site_same_as_app", error: "same" }, 400);
-        site = { ...site, origin: `https://${String(body!.origin).replace(/^https?:\/\//, "")}`, source: "settings", ready: true };
+        if (String(body?.origin).includes(PRIVATE_IPV4_LAN) || /localhost|127\.0\.0\.1/.test(String(body?.origin))) return response({ code: "site_private_address", error: "private" }, 400);
+        site = { ...site, origin: `https://${String(body!.origin).replace(/^https?:\/\//, "")}`, source: "settings", ready: true, private_network: false };
       }
       return response(site);
     }
@@ -76,11 +80,11 @@ const model = (kind: "agent" | "assistant" = "agent") => new SharingModel(new Sh
 async function flush() {
   for (let i = 0; i < 12; i++) await act(async () => { await Promise.resolve(); });
 }
-async function render(kind: "agent" | "assistant" = "assistant") {
+async function render(kind: "agent" | "assistant" = "assistant", title?: string) {
   const session = { machine_id: "computer-synthetic", session_id: "session-synthetic", manager: "assistant-synthetic" } as Session;
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
-  await act(async () => root.render(createElement(SharingDialog, { session, targetKind: kind, onClose: () => {} })));
+  await act(async () => root.render(createElement(SharingDialog, { session, targetKind: kind, title, onClose: () => {} })));
   await flush();
   return { cleanup: async () => { await act(async () => root.unmount()); host.remove(); } };
 }
@@ -107,24 +111,49 @@ describe("the Share dialog's model", () => {
     m.dispose();
   });
 
-  it("a fresh single-owner hub misses only the sharing address, which one PUT sets, then the form is ready", async () => {
-    const { calls } = hub({ site: FRESH });
+  it("a private-network hub needs an internet address, rejects private addresses, and unlocks after one PUT", async () => {
+    const { calls } = hub({ site: PRIVATE_HUB });
     const m = model();
     await m.open();
     expect(m.missing()).toEqual([{ code: "site" }]);
     expect(m.canCreate()).toBe(false);
-    await m.saveSite("app.example.test");
-    expect(m.state.siteError).toBe("site_same_as_app");
-    await m.saveSite("share.example.test");
-    expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([{ origin: "app.example.test" }, { origin: "share.example.test" }]);
+    const privateURL = `http://${PRIVATE_IPV4_LAN}:18660`;
+    await m.saveSite(privateURL);
+    expect(m.state.siteError).toBe("site_private_address");
+    await m.saveSite("hub.example.test");
+    expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([{ origin: privateURL }, { origin: "hub.example.test" }]);
     expect(m.state.site?.ready).toBe(true);
     expect(m.missing()).toEqual([]);
     expect(m.canCreate()).toBe(true);
     m.dispose();
   });
 
+  it("classifies public vs private browser origins for the one-click sharing fix", () => {
+    expect(publicBrowserOrigin("https://hub.example.com")).toBe("https://hub.example.com");
+    expect(publicBrowserOrigin("https://hub.example.com:8443")).toBe("https://hub.example.com:8443");
+    expect(publicBrowserOrigin("http://203.0.113.5:18660")).toBe("http://203.0.113.5:18660");
+    expect(publicBrowserOrigin("https://[2001:db8::1]")).toBe("https://[2001:db8::1]");
+    for (const priv of [
+      "http://127.0.0.1:18660",
+      "http://localhost:5173",
+      `http://${PRIVATE_IPV4_LAN}:18660`,
+      `http://${PRIVATE_IPV4_NET10}:18660`,
+      `http://${PRIVATE_IPV4_NET172}:18660`,
+      `http://${PRIVATE_IPV4_CGNAT}:18660`,
+      "http://[::1]:18660",
+      "http://[fd00::1]:18660",
+      "http://[fe80::1]:18660",
+      "http://my-mac:18660",
+      "https://my-mac.local",
+      "https://hub.internal",
+      "https://router.home.arpa",
+    ]) {
+      expect(publicBrowserOrigin(priv)).toBe("");
+    }
+  });
+
   it("on a hub with more people lists the device and the address together, device first, and reads nothing else", async () => {
-    const { calls } = hub({ blocked: "owner_enrollment_required", site: { ...FRESH, can_edit: false, reason: "needs_admin" } });
+    const { calls } = hub({ blocked: "owner_enrollment_required", site: { ...PRIVATE_HUB, can_edit: false, reason: "needs_admin" } });
     const m = model();
     await m.open();
     expect(m.missing().map((x) => x.code)).toEqual(["device", "site"]);
@@ -155,6 +184,7 @@ describe("the Share dialog's model", () => {
     const post = calls.find((c) => c.method === "POST" && /agent-shares$/.test(new URL(c.url, "http://x").pathname))!;
     expect(post.body).toMatchObject({ selection: { mode: "all" }, include_future: false, show_tools: false, expires_in_days: 3 });
     expect(post.body?.acknowledgement).toBeUndefined();
+    expect(post.body).not.toHaveProperty("title"); // no name of its own: the hub titles it
     expect(calls.some((c) => c.url.includes("share-preview"))).toBe(false);
     expect(m.state.createdID).toBe("share-new");
     expect(m.state.shares[0].share_id).toBe("share-new");
@@ -247,21 +277,53 @@ describe("the Share dialog's model", () => {
 });
 
 describe("the Share dialog", () => {
-  it.each(["en", "zh-Hans", "ja"] as const)("lists a fresh hub's missing address with its field, and no form, in %s", async (lang) => {
+  it.each(["en", "zh-Hans", "ja"] as const)("explains why a private-network hub cannot share yet and explains disabled Save in %s", async (lang) => {
     await initI18n(lang);
-    hub({ site: FRESH });
+    hub({ site: PRIVATE_HUB });
     const view = await render();
     try {
       expect(document.querySelector("[data-sharing-missing]")?.getAttribute("data-sharing-missing")).toBe("site");
       expect(dialog().querySelector("input[type=url]")).not.toBeNull();
+      expect(dialog().querySelector<HTMLButtonElement>('[data-testid="sharing-site-save"]')?.disabled).toBe(true);
+      expect(dialog().querySelector("[data-sharing-site-hint]")?.textContent?.trim()).not.toBe("");
       expect(document.querySelector("[data-sharing-form]")).toBeNull();
       expect(dialog().textContent).not.toMatch(/agent-sharing\./);
     } finally { await view.cleanup(); }
   });
 
+  it("offers a one-click fix when a private-network hub is opened through a public address", async () => {
+    await initI18n("en");
+    const prevLocation = window.location;
+    vi.stubGlobal("location", new URL("https://proxy.example.com/persona/c1"));
+    const { calls } = hub({ site: PRIVATE_HUB });
+    const view = await render();
+    try {
+      expect(dialog().querySelector("[data-sharing-site-suggested]")?.textContent).toBe("https://proxy.example.com");
+      const btn = dialog().querySelector<HTMLButtonElement>('[data-testid="sharing-site-use-current"]')!;
+      expect(btn.textContent?.trim()).toBe("Use this address");
+      await act(async () => btn.click());
+      await flush();
+      expect(calls.find((c) => c.method === "PUT" && c.url.endsWith("/sharing/site"))?.body).toEqual({ origin: "https://proxy.example.com" });
+      expect(document.querySelector("[data-sharing-form]")).not.toBeNull();
+    } finally {
+      vi.stubGlobal("location", prevLocation);
+      await view.cleanup();
+    }
+  });
+
+  it("shows the unready viewer message even when can_edit is true", async () => {
+    await initI18n("en");
+    hub({ site: { origin: "https://hub.example.test", default_origin: "https://hub.example.test", source: "default", ready: false, http: false, can_edit: true } });
+    const view = await render();
+    try {
+      expect(dialog().textContent).toContain("Sharing pages aren't installed yet");
+      expect(dialog().querySelector("input[type=url]")).toBeNull();
+    } finally { await view.cleanup(); }
+  });
+
   it("shows the device and the address together on a hub with more people", async () => {
     await initI18n("en");
-    hub({ blocked: "owner_enrollment_required", site: { ...FRESH, can_edit: false, reason: "needs_admin" } });
+    hub({ blocked: "owner_enrollment_required", site: { ...PRIVATE_HUB, can_edit: false, reason: "needs_admin" } });
     const view = await render("agent");
     try {
       const needs = [...document.querySelectorAll("[data-sharing-need]")].map((n) => n.getAttribute("data-sharing-need"));
@@ -270,6 +332,50 @@ describe("the Share dialog", () => {
       expect(dialog().querySelector("input[type=url]")).toBeNull();
       expect(document.querySelector("[data-sharing-form]")).toBeNull();
     } finally { await view.cleanup(); }
+  });
+
+  it("labels the assistant with the Persona name for a conversation but Agent for an Agent session", async () => {
+    await initI18n("en");
+    for (const kind of ["assistant", "agent"] as const) {
+      hub({ kind });
+      const view = await render(kind);
+      try {
+        await vi.waitFor(() => expect(document.querySelector("[data-sharing-recent] .share-snippet-role")).not.toBeNull());
+        const recentRoles = [...document.querySelectorAll<HTMLElement>("[data-sharing-recent] .share-snippet-role")].map((el) => el.textContent);
+        // The catalog's last three messages are the user and the assistant.
+        expect(recentRoles).toContain("You");
+        if (kind === "assistant") {
+          expect(recentRoles).toContain("Persona");
+          expect(recentRoles).not.toContain("Agent");
+        } else {
+          expect(recentRoles).toContain("Agent");
+          expect(recentRoles).not.toContain("Persona");
+        }
+
+        // The "Choose" picker rows carry the same speaker word.
+        await act(async () => button("Choose")!.click());
+        await vi.waitFor(() => expect(document.querySelector("[data-sharing-picker] .share-snippet-role")).not.toBeNull());
+        const pickerRoles = [...document.querySelectorAll<HTMLElement>("[data-sharing-picker] .share-snippet-role")].map((el) => el.textContent);
+        expect(pickerRoles).toContain("You");
+        expect(pickerRoles).toContain(kind === "assistant" ? "Persona" : "Agent");
+      } finally {
+        await view.cleanup();
+      }
+    }
+  });
+
+  it("uses the frozen snapshot assistant name from the catalog instead of a hard-coded brand", async () => {
+    await initI18n("en");
+    hub({ catalog: catalog({ agent_label: "Nova" }) });
+    const view = await render("assistant");
+    try {
+      await vi.waitFor(() => expect(document.querySelector("[data-sharing-recent] .share-snippet-role")).not.toBeNull());
+      const roles = [...document.querySelectorAll<HTMLElement>("[data-sharing-recent] .share-snippet-role")].map((el) => el.textContent);
+      expect(roles).toContain("Nova");
+      expect(roles).not.toContain("Persona");
+    } finally {
+      await view.cleanup();
+    }
   });
 
   it("renders message previews as Markdown without losing a character", async () => {
@@ -283,6 +389,43 @@ describe("the Share dialog", () => {
       expect(text).not.toContain("|---");
       expect(text).not.toContain("###");
       expect(document.querySelector("[data-sharing-recent] h3")?.textContent).toBe("1. Uptime");
+    } finally { await view.cleanup(); }
+  });
+
+  it("titles a new link with the name the app shows, and says that title in the dialog", async () => {
+    const { calls } = hub();
+    const m = new SharingModel(new SharesClient("assistant-synthetic", "computer-synthetic", "session-synthetic", () => true, "agent"), () => {}, () => "Read-only folder check");
+    await m.open();
+    await m.save();
+    expect(calls.find((c) => c.method === "POST" && /agent-shares$/.test(new URL(c.url, "http://x").pathname))?.body?.title).toBe("Read-only folder check");
+    m.dispose();
+
+    await initI18n("en");
+    hub();
+    const view = await render("agent", "Read-only folder check");
+    try {
+      expect(document.querySelector("[data-sharing-summary] [data-sharing-title]")?.textContent).toBe("Read-only folder check");
+    } finally { await view.cleanup(); }
+  });
+
+  it("shows the owner's words as typed and a reply's table as a table in Latest messages", async () => {
+    await initI18n("en");
+    const typed = "Run each verbatim:\n1) find ~/project -not -path '*/.*' | sort\n2) du -sh ~/project/*\nThen summarize **briefly**.";
+    // what the hub sends for the latest messages: each message's lines as written (shareRecentSnippet)
+    const reply = "Here is a summary.\n\n| Item | Notes |\n| --- | --- |\n| Calendar | Meetings and reminders |";
+    hub({ catalog: catalog({ recent_messages: [
+      { message_id: "m1", role: "user", text: typed },
+      { message_id: "m2", role: "assistant", text: reply },
+    ] }) });
+    const view = await render("agent");
+    try {
+      await vi.waitFor(() => expect(document.querySelector("[data-sharing-recent] table")).not.toBeNull());
+      const own = document.querySelector<HTMLElement>("[data-sharing-recent] [data-sharing-plain]")!;
+      expect(own.textContent).toBe(typed);
+      expect(own.querySelector("ol, li, em, strong")).toBeNull();
+      const recent = document.querySelector("[data-sharing-recent]")!.textContent!;
+      expect(recent).not.toContain("| --- |");
+      expect(recent).toContain("Meetings and reminders");
     } finally { await view.cleanup(); }
   });
 

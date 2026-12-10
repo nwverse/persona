@@ -384,7 +384,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (bool, stri
 		return true, ""
 	}
 	// A conversation an agent runtime runs (assistant_runtime.go), listed before this node kept its state.
-	if s, _, ok := n.runtimes.rowOf(id); ok && identity.IsAssistantDir(s.Cwd) {
+	if s, _, ok := n.runtimes.rowOf(id); ok && identity.IsAssistantDir(s.Cwd) && !s.IsAssistantSubagent() {
 		return true, ""
 	}
 	return false, ""
@@ -1717,7 +1717,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var modec chan error
 	if p.agent == "claude" {
 		modec = make(chan error, 1)
-		go func() { modec <- n.syncAssistantModes(ctx, p) }()
+		modesCtx := preparationSpent(ctx, timing.start)
+		go func() { modec <- n.syncAssistantModes(modesCtx, p) }()
 	}
 	var live string
 	var stoppedNote string
@@ -1864,9 +1865,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		var timeout *assistantControlTimeoutError
 		retryControl := errors.As(controlErr, &timeout)
 		werr := controlErr
+		a2aOpt := a2aPriorityFrom(ctx)
 		if werr == nil {
 			sentAt := time.Now()
-			werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
+			if a2aOpt.urgent() && wasBusy {
+				werr = n.writeUrgentInput(ctx, p, in)
+			} else {
+				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
+			}
 			if werr == nil {
 				if !wasBusy {
 					n.ttft.arm(id, sentAt, "")
@@ -1900,6 +1906,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if werr == nil {
 			if interject {
 				n.backgroundForeground(p)
+			} else if a2aOpt.Interrupt && wasBusy {
+				n.interruptSendNowBestEffort(p)
 			}
 			break
 		}
@@ -2596,8 +2604,8 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			Queued: queued}
 		// The proc's agent kind is authoritative for both stream-json Claude processes (cx is nil) and Codex
 		// app-server ones (cx set). Gating this on cx used to leave every warm Claude assistant conversation with
-		// an empty Agent on sessions.list (the observed ~22/208 empty-agent rows: scheduled and direction
-		// supervisor chats whose spare Claude process stays registered).
+		// an empty Agent on sessions.list (scheduled and direction supervisor chats whose spare Claude process stays
+		// registered).
 		if p.agent != "" {
 			s.Agent = p.agent
 		}

@@ -14,6 +14,9 @@ const (
 	CandidatePolicyOrdered = "ordered" // strict declared order until a window reaches its reserve
 )
 
+// CollaborationRoleHandle names a collaboration role. Owners can define new handles.
+type CollaborationRoleHandle string
+
 // ModelProfile is one profile: what it sets, and nothing else (a category or field it leaves out stays as it is).
 type ModelProfile struct {
 	ID          string `json:"id"`
@@ -25,8 +28,10 @@ type ModelProfile struct {
 	// Launchers: model fields of providers added in Persona, by provider name.
 	Launchers map[string]LauncherModels `json:"launchers,omitempty"`
 	// Tiers: what an Agent started on a tier runs on (agent_start's and task_plan's tier).
-	Tiers     map[string]ModelTier `json:"tiers,omitempty"`
-	UpdatedAt time.Time            `json:"updated_at"`
+	Tiers map[string]ModelTier `json:"tiers,omitempty"`
+	// DefaultRole is the optional dispatch fallback when collaboration roles are enabled.
+	DefaultRole CollaborationRoleHandle `json:"default_role,omitempty"`
+	UpdatedAt   time.Time               `json:"updated_at"`
 }
 
 // LauncherMachineKey is one computer's own key for a provider, sealed like the provider's. It is the persisted
@@ -70,6 +75,8 @@ type ModelTier struct {
 	CandidatePolicy string          `json:"candidate_policy,omitempty"`
 	Host            *string         `json:"host,omitempty"` // tier-wide start host. A profile edit can omit it to keep it or send "" to clear it.
 	Description     string          `json:"description,omitempty"`
+	DisplayName     string          `json:"display_name,omitempty"`
+	Prompt          string          `json:"prompt,omitempty"`
 	Candidates      []TierCandidate `json:"candidates,omitempty"`
 	Aliases         []string        `json:"aliases,omitempty"`
 	// Runtime and Channel are candidate 0's runtime and channel (docs/assistant/execution-spec.md): given with no
@@ -112,6 +119,7 @@ func (t ModelTier) List() []TierCandidate {
 // so the code after the pick sees the one-candidate tier it always did.
 func (t ModelTier) On(c TierCandidate) ModelTier {
 	return ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: c.Speed, PermissionMode: c.PermissionMode, Host: t.Host, Description: t.Description,
+		DisplayName: t.DisplayName, Prompt: t.Prompt,
 		Runtime: c.Runtime, Channel: c.Channel, Orchestrator: c.Orchestrator}
 }
 
@@ -163,10 +171,10 @@ func (t *ModelTier) Normalize() {
 	t.Aliases = aliases
 }
 
-// Equal: the same candidates, policy, description and aliases.
+// Equal reports whether two tiers have the same configuration.
 func (t ModelTier) Equal(o ModelTier) bool {
 	return t.First() == o.First() && t.StartHost() == o.StartHost() && t.Description == o.Description && slices.Equal(t.Candidates, o.Candidates) &&
-		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy
+		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy && t.DisplayName == o.DisplayName && t.Prompt == o.Prompt
 }
 
 // CanonicalCandidatePolicy is the stored spelling: "pace" and "" are the default and stored as "". Ordered is the
@@ -237,7 +245,7 @@ func (c TierCandidate) Runs() string {
 
 // LookupTier is tier name of p, by its name, else by one of its aliases; with the tier's own name.
 func (p *ModelProfile) LookupTier(name string) (string, bool) {
-	name = strings.TrimSpace(name)
+	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
 	if _, ok := p.Tiers[name]; ok {
 		return name, true
 	}

@@ -132,6 +132,14 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 			wantKind: assistantwire.AutonomousActionPersonaSettings,
 		},
 		{
+			name: "persona_settings_watch_auto_approve_read_allowed",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"key":"assistant.park_watch_auto_approve","action":"get"}`),
+			},
+			wantKind: assistantwire.AutonomousActionPersonaSettings,
+		},
+		{
 			name: "persona_settings_downgrade_allowed",
 			ix: proto.Interaction{
 				Kind: proto.IxPermission, ToolName: settings.ToolName,
@@ -286,6 +294,20 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 			ix: proto.Interaction{
 				Kind: proto.IxPermission, ToolName: settings.ToolName,
 				ToolInput: json.RawMessage(`{"action":"batch","changes":[{"key":"assistant.task_lessons","action":"set","value":true},{"key":"assistant.orchestration_policy","action":"set","value":"autonomous"}]}`),
+			},
+		},
+		{
+			name: "park_watch_auto_approve_self_escalation_single",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"key":"assistant.park_watch_auto_approve","action":"set","value":true}`),
+			},
+		},
+		{
+			name: "park_watch_auto_approve_self_escalation_batch",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: settings.ToolName,
+				ToolInput: json.RawMessage(`{"action":"batch","changes":[{"key":"assistant.task_lessons","action":"set","value":true},{"key":"assistant.park_watch_auto_approve","action":"set","value":true}]}`),
 			},
 		},
 		{
@@ -964,6 +986,30 @@ func TestDelegatedPhoneCardAsksPrivacyOnce(t *testing.T) {
 		asked := 0
 		if dec := gate(func() bool { asked++; return false }); !dec.Allowed() || asked != 1 {
 			t.Errorf("%s: allowed %v (%s), the question asked %d times, want once", name, dec.Allowed(), dec.Reason(), asked)
+		}
+	}
+}
+
+func TestAutonomyGatesDegradeVoiceLintHardBlocksToOwnerApproval(t *testing.T) {
+	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	ix := proto.Interaction{
+		Kind:         proto.IxPermission,
+		ToolName:     "message_send",
+		EditableText: "I'll go ahead and update your config.",
+		LintReport: &proto.VoiceLintReport{
+			Lang: proto.VoiceLintLangEn,
+			HardBlocks: []proto.VoiceLintHardBlock{
+				{Code: proto.VoiceLintHardBlockCodeUNPROMPTEDCOMMITMENT, Msg: "Unprompted commitment"},
+			},
+		},
+	}
+	for name, dec := range map[string]GateDecision{
+		"prepared": EvaluatePreparedCard(trustedMain, ix, unasked(t), nil),
+		"hub":      EvaluateHubCard(trustedMain, ix, false, unasked(t)),
+		"agent":    EvaluateAgentCard(trustedMain, ix, false, unasked(t)),
+	} {
+		if dec.Allowed() || dec.Reason() != "voice_lint_hard_blocks" {
+			t.Errorf("%s: got allowed=%v reason=%q, want allowed=false reason=voice_lint_hard_blocks", name, dec.Allowed(), dec.Reason())
 		}
 	}
 }

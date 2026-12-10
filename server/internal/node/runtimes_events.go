@@ -122,6 +122,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			last = max(last, *p.ToSeq)
 		}
 		n.runtimes.pushed(p.SessionID, last, p.History, p.FromSeq != nil && *p.FromSeq == 0)
+		n.runtimeUserInputsFlights.invalidate(p.SessionID)
 		if n.peer != nil {
 			raw := n.echoedRaw(p.SessionID, params, "items") // echo.go
 			raw = n.toolViews.attachRaw(p.SessionID, raw, "items", true)
@@ -138,11 +139,23 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			return
 		}
 		n.runtimes.agyWorkDelta(h, p.SessionID)
+		// TTFT is turn telemetry, not live-reply fan-out: record it even when the hub is absent or the delta is suppressed.
+		if p.Text != "" {
+			n.ttft.firstToken(p.SessionID, time.Now(), "")
+		}
 		if n.peer == nil {
 			return
 		}
-		if p.Text != "" {
-			n.ttft.firstToken(p.SessionID, time.Now(), "")
+		// Antigravity's ACP stream is live replies like Claude's (#26900): the machine's switch for the engine settles
+		// whether its text goes out at all, and, as for a Claude session's live text (livereply.go), only a session the
+		// hub watches is told: a chat nobody has open gets no full text. Its turns' presence above is kept either way.
+		// A watched session's empty delta still goes out after the switch turns off: it clears text already sent without
+		// revealing any new content.
+		if h.agent() == agyAgent {
+			watched := n.runtimes.watchedOn(h, p.SessionID)
+			if !watched || n.live.agyOff.Load() && p.Text != "" {
+				return
+			}
 		}
 		n.deltaMu.Lock()
 		_ = n.peer.Notify("session.delta", params)
@@ -158,13 +171,51 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 
 // normalizeRuntimeSessions prepares a live row update, using the preceding snapshot from this connection.
 func normalizeRuntimeSessions(h *runtimeConn, list []proto.Session) []proto.Session {
-	return normalizeRuntimeRows(h, list, h.runtimePreviews())
+	return normalizeRuntimeRowsWithForkDenied(h, list, h.runtimePreviews(), nil)
+}
+
+func normalizeRuntimeSessionsWithForkDenied(h *runtimeConn, list []proto.Session, forkDenied map[string]bool) []proto.Session {
+	return normalizeRuntimeRowsWithForkDenied(h, list, h.runtimePreviews(), forkDenied)
+}
+
+// runtimeForkDenied extracts session IDs whose runtime row explicitly set capabilities.fork=false.
+func runtimeForkDenied(raw json.RawMessage) map[string]bool {
+	var snap struct {
+		Sessions []struct {
+			ID           string `json:"session_id"`
+			Capabilities *struct {
+				Fork *bool `json:"fork"`
+			} `json:"capabilities"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal(raw, &snap) != nil {
+		return nil
+	}
+	var denied map[string]bool
+	seen := make(map[string]bool, len(snap.Sessions))
+	for _, row := range snap.Sessions {
+		if seen[row.ID] {
+			continue
+		}
+		seen[row.ID] = true
+		if row.Capabilities != nil && row.Capabilities.Fork != nil && !*row.Capabilities.Fork {
+			if denied == nil {
+				denied = map[string]bool{}
+			}
+			denied[row.ID] = true
+		}
+	}
+	return denied
 }
 
 // normalizeRuntimeRows keeps the sessions a runtime may list (valid ids, once each) and fills what the apps expect:
 // the agent and its label, the space kind (the runtime's id). It works in place: the rows kept are list's first ones,
 // in list's own array, the rest cleared, so list is the caller's to give up. Rows share read-only capabilities when equal.
 func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id, text string) string) []proto.Session {
+	return normalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
+}
+
+func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) []proto.Session {
 	h.mu.Lock()
 	rt, agent, label, caps, daemon := h.hello.Runtime, h.hello.Agent, h.hello.Name, h.hello.Caps, h.daemon != ""
 	h.mu.Unlock()
@@ -217,6 +268,13 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		// or another user's: never. The node's own record of a start says so too (decorateState).
 		s.StartedByPersona = s.StartedByPersona && !daemon
 		s.Assistant = false
+		// Older companions (for example an un-restarted Antigravity runtime) omit is_subagent on
+		// built-in subagents spawned inside an assistant directory, marking only agent_introduced=true
+		// without started_by_persona. Normalize them as subagents so they leak into neither assistant
+		// conversation lists nor top-level Agents lists, Live Activity, or completion pushes.
+		if !s.IsSubagent && s.AgentIntroduced() && !s.StartedByPersona && identity.IsAssistantDir(s.Cwd) {
+			s.IsSubagent = true
+		}
 		// Of the hierarchy (docs/protocol/protocol.md "Session hierarchy") the runtime says when the session began
 		// (started_at); what it folds under and the rollup are the manager's, the parent a blocked child asks for the
 		// node's (below), from what a daemon's own node named (daemons.go) when the row names no other.
@@ -294,7 +352,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 			A2AWakeOnSend:     canSend && own.A2AWakeOnSend && !sub && !s.Archived,
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
 			Close:             capBool(caps.Close), Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
-			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub,
+			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
 			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
 			Model:           capBool(caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)),
 			PermissionModes: permissionModes}
@@ -437,15 +495,27 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 			if parent, _, ok := splitRuntimeChild(ix.SessionID); ok && n.isAssistantSession(parent) {
 				isAsstSession = true
 				assistantSid = parent
+			} else if hasRow {
+				if parent := cmp.Or(s.ParentSessionID, s.AskingParentSessionID()); parent != "" && n.isAssistantSession(parent) {
+					isAsstSession = true
+					assistantSid = parent
+				}
 			}
 		}
 	} else {
-		if hasRow && identity.IsAssistantDir(s.Cwd) {
+		if hasRow && identity.IsAssistantDir(s.Cwd) && !s.IsAssistantSubagent() {
 			isAsstSession = true
 		} else if parent, _, ok := splitRuntimeChild(ix.SessionID); ok {
-			if ps, ok := h.row(parent); ok && identity.IsAssistantDir(ps.Cwd) {
+			if ps, ok := h.row(parent); ok && identity.IsAssistantDir(ps.Cwd) && !ps.IsAssistantSubagent() {
 				isAsstSession = true
 				assistantSid = parent
+			}
+		} else if hasRow {
+			if parent := cmp.Or(s.ParentSessionID, s.AskingParentSessionID()); parent != "" {
+				if ps, ok := h.row(parent); ok && identity.IsAssistantDir(ps.Cwd) && !ps.IsAssistantSubagent() {
+					isAsstSession = true
+					assistantSid = parent
+				}
 			}
 		}
 	}
@@ -572,7 +642,8 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	}
 	now := time.Now().UTC()
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
-	ix.GatedCommand = nil
+	ix.LintReport, ix.DraftSHA256 = nil, ""
+	ix.GatedCommand, ix.ReadOnlyCommand = nil, false
 	ix.ContextView = nil
 	ix = ix.WithoutQuestionBodies()
 	if isAsstSession {

@@ -246,6 +246,12 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	if st == reviewNeedsUser || st == reviewParked {
 		return // the supervisor knows it waits: for the user, or parked until its time (parked.go)
 	}
+	outageUnjudged := (err != nil || c.Verdict == verdictUnsure) && s.isOutageCausedUnjudged(ctx, t, c, err)
+	if c.Verdict != verdictNeedsUser && !outageUnjudged {
+		if s.settleSupervisedExecution(ctx, t.ID, c.run) {
+			return // this stop belongs to work that is no longer current
+		}
+	}
 	if v := t.Supervision; t.DoneAt == nil && (v.State == reviewAccepted || v.State == reviewCancelled) && c.Verdict != verdictNeedsUser {
 		// Closed by its review, open again only because its agent was sent more (taskWorking, #5892): what it did then
 		// is no task stopped short. Done, it waits for review again (above); an explicit owner action still waits for
@@ -273,7 +279,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 			detail = "判定模型未配置" // i18n-ignore: the supervision message is the assistant's prompt
 		}
 		g := superviseSignal{Todo: t.ID, Kind: sigUnjudged, Key: key, Detail: detail, JudgeDown: true}
-		s.signalOutageAware(ctx, t, g, err, s.isOutageCausedUnjudged(ctx, t, c, err))
+		s.signalOutageAware(ctx, t, g, err, outageUnjudged)
 		return
 	}
 	s.logf("task %s: judged %s (%s)", t.ID, cmp.Or(c.Verdict, "unknown"), clip(oneLine(c.Reason), 200))
@@ -286,7 +292,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 			detail = c.Reason
 		}
 		g := superviseSignal{Todo: t.ID, Kind: sigUnjudged, Key: key, Detail: detail, Unlinked: c.unlinked}
-		s.signalOutageAware(ctx, t, g, nil, s.isOutageCausedUnjudged(ctx, t, c, nil))
+		s.signalOutageAware(ctx, t, g, nil, outageUnjudged)
 		return
 	}
 	if d := c.Delivery; c.Verdict == verdictUndelivered && d.held() { // where it is held, to chase (delivery.go)
@@ -297,6 +303,29 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		detail += "）"
 	}
 	s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail})
+}
+
+// settleSupervisedExecution moves an open todo's canonical execution back to idle once all linked agents stop.
+// It returns true when the stop already belongs to superseded or missing work.
+func (s *Service) settleSupervisedExecution(ctx context.Context, id string, run *db.TodoRun) bool {
+	st, ok := s.store().(interface {
+		SettleTodoWork(context.Context, string, *db.TodoRun) (bool, error)
+	})
+	if !ok {
+		return false
+	}
+	changed, err := st.SettleTodoWork(ctx, id, run)
+	if err != nil {
+		if errors.Is(err, db.ErrTodoRunChanged) || errors.Is(err, db.ErrTodoNotFound) {
+			return true
+		}
+		s.logf("task %s: settle execution after judgment: %v", id, err)
+		return false
+	}
+	if changed {
+		s.todosChanged(ctx)
+	}
+	return false
 }
 
 // closedSince: task id is closed now (accepted, cancelled, closed by hand), or a review accepted or cancelled it after
@@ -388,10 +417,29 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	b := &s.supervise
 	b.mu.Lock()
 	keys := []string{t.ID + "|" + sigReview, t.ID + "|" + sigReviewNudge, t.ID + "|" + sigTimedOut, t.ID + "|" + sigParkedDue, t.ID + "|" + sigEstimateDue, t.ID + "|" + sigOutageRecovery}
+	preserveParkedDue := false
+	if p := t.Supervision.parking(); p != nil && p.AgentWait != nil && p.AgentWait.Outcome == agentWaitOutcomeTimeout && p.DueAt.IsZero() && p.DueDeliveredAt.IsZero() {
+		// The worker's timeout wake must not retract a supervisor reminder that has not even been admitted to the
+		// durable digest. Once admitted, the existing queued/delivered receipt owns its retry.
+		preserveParkedDue = true
+	}
 	for _, key := range keys {
+		if preserveParkedDue && key == t.ID+"|"+sigParkedDue {
+			continue
+		}
 		delete(b.pending, key)
 	}
-	s.forgetSupervisePending(keys...)
+	if !preserveParkedDue {
+		s.forgetSupervisePending(keys...)
+	} else {
+		withoutDue := make([]string, 0, len(keys)-1)
+		for _, key := range keys {
+			if key != t.ID+"|"+sigParkedDue {
+				withoutDue = append(withoutDue, key)
+			}
+		}
+		s.forgetSupervisePending(withoutDue...)
+	}
 	b.mu.Unlock()
 	if t.Supervision != nil && t.Supervision.Investigation != nil {
 		// A new working turn needs its own declaration. Older findings remain in the ledger.
@@ -417,8 +465,16 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	var endedOwnerWaitKey string
 	var endedPendingReview bool
 	if _, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		if p := v.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
-			return false // Agent activity cannot satisfy an external command watch.
+		if p := v.parking(); p != nil {
+			if w := p.AgentWait; w != nil && w.Outcome != "" && w.WakeSentAt.IsZero() {
+				return false // the wait's own wake has not been committed yet
+			}
+			if w := p.AgentWait; w != nil && w.Outcome == agentWaitOutcomeTimeout && p.DueAt.IsZero() && p.DueDeliveredAt.IsZero() {
+				return false // the timeout's parked_due has not entered delivery yet
+			}
+			if p.Evidence != nil && p.Evidence.Kind == "watch" && (p.AgentWait == nil || p.AgentWait.Outcome != agentWaitOutcomeCancelled) {
+				return false // Agent activity cannot satisfy an external command watch.
+			}
 		}
 		if v.State != reviewPending && v.State != reviewParked && v.State != reviewTimedOut && v.State != reviewClosing && v.Waits == nil {
 			return false

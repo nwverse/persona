@@ -1583,9 +1583,15 @@ private struct AgentsList: View {
                 }
 
                 if !pinnedAgents.isEmpty {
+                    let pinnedKeys = pinnedAgents.map(\.key)
+                    let canReorderPinned = pinnedAgents.count > 1
                     listSection {
                         // No state word: the dot and the name's color already say it.
-                        ForEach(pinnedAgents) { s in slotRow(s, context: true, inStateSection: true) }
+                        ForEach(pinnedAgents) { s in
+                            slotRow(s, context: true, inStateSection: true,
+                                    pinnedOrder: canReorderPinned ? pinnedKeys : nil)
+                        }
+                        .onMove { model.movePinnedAgent(in: pinnedKeys, from: $0, to: $1) }
                     } header: {
                         SectionHeader(title: String(localized: "section.pinned", defaultValue: "Pinned"), count: nil, tone: StatusPalette.idle)
                     }
@@ -1835,7 +1841,7 @@ private struct AgentsList: View {
         // What this visit showed as Unread or Just finished: each keeps that place once seen, here or elsewhere (#12514);
         // noted again when rows that are read stay is chosen once more (the list's rows have not changed since).
         let noted: [SessionKey: AgentListOrder.Held] = model.seenRows == .stay ? needsSeen : [:]
-        let queryObserved = AnyView(AnyView(sheets)
+        let queryTasks = AnyView(sheets)
         .task(id: listQuery) {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
@@ -1843,12 +1849,14 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
+        let matchingObserved = queryTasks
         .onChange(of: matching) { _, now in
             // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
             kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
         }
         .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
+        let queryObserved = AnyView(matchingObserved
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -2063,6 +2071,7 @@ private struct AgentsList: View {
                     }
                     if canCap {
                         AgentHighlightsShowMoreRow(expanded: highlightsFocusedExpanded, hiddenCount: preview.hiddenCount,
+                                                   total: preview.items.count + preview.hiddenCount,
                                                    compact: compact, floating: floating) {
                             withAnimation(Theme.Motion.standard) { highlightsFocusedExpanded.toggle() }
                         }
@@ -3612,29 +3621,28 @@ private struct AgentsList: View {
         if let cap = AgentRowCap.capped(items.count, cap: cap), query.isEmpty, quick == .all, !model.sessionLists.paged {
             if expandedIdle.contains(key) {
                 ForEach(items) { row($0) }
-                collapseRow(String(localized: "Collapse"), key: key, depth: depth)
+                showAllRow(items.count, key: key, depth: depth, open: true)
             } else {
                 ForEach(items.prefix(cap)) { row($0) }
-                showAllRow(items.count, key: key, depth: depth)
+                showAllRow(items.count, key: key, depth: depth, open: false)
             }
         } else {
             ForEach(items) { row($0) }
         }
     }
 
-    private func showAllRow(_ count: Int, key: String, depth: Int) -> some View {
+    /// The list's last row: Show All N folded, Show Less open, N the run's whole length (3.10.1 `.all`, #23900).
+    private func showAllRow(_ count: Int, key: String, depth: Int, open: Bool) -> some View {
         Button {
             Haptics.tap()
-            withAnimation(Theme.Motion.standard) { _ = expandedIdle.insert(key) }
+            withAnimation(Theme.Motion.standard) {
+                if open { _ = expandedIdle.remove(key) } else { _ = expandedIdle.insert(key) }
+            }
         } label: {
             HStack(spacing: compact ? CompactList.gap : Theme.Space.s) {
-                ThemedIcon(Theme.Icon.expand)
-                    .font(compact ? CompactList.metaStrong : Theme.Font.secondaryMedium)
-                    .scaledFrame(width: compact ? CompactList.mark : Theme.Size.iconS)
-                Text("Show All \(count)").font(compact ? CompactList.title : Theme.Font.secondaryMedium).lineLimit(1)
+                DisclosureLabel(kind: .all(count), open: open)
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(Theme.accent)
             .contentShape(.rect)
             .padding(.leading, nested(depth))
             .modifier(TreeIndent(level: repoTree ? depth : 0))
@@ -3644,7 +3652,8 @@ private struct AgentsList: View {
         .modifier(ButtonRowInsets(edges: rowInsets(level: depth)))
         .listRowBackground(repoTree ? treeBackground(false) : floating ? AnyView(Color.clear) : nil)
         .listRowSeparator(floating || repoTree ? .hidden : .automatic)
-        .accessibilityIdentifier("agents.showAll")
+        .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
+        .accessibilityIdentifier(open ? "agents.collapse" : "agents.showAll")
     }
 
     /// Quiet rows behind one "N more…" row (always open while searching).
@@ -3896,12 +3905,13 @@ private struct AgentsList: View {
     @ViewBuilder private func slotRow(_ s: Session, context: Bool = false, inStateSection: Bool = false, cardLast: Bool? = nil,
                                       showHost: Bool = false, depth: Int = 0, pane: TabPanes.Role? = nil, branch: Bool = false,
                                       highlightReason: String? = nil, highlightPinned: Bool = false, hideTodoTag: Bool = false,
-                                      forHighlights: Bool = false) -> some View {
+                                      forHighlights: Bool = false, pinnedOrder: [SessionKey]? = nil) -> some View {
         let tasks = forHighlights ? [] : (lookup.projection?.tasks[s.key] ?? [])
         agentRow(s, context: context, inStateSection: inStateSection, cardLast: tasks.isEmpty ? cardLast : cardLast.map { _ in false },
                  showHost: showHost, depth: depth, pane: pane, branch: branch,
                  highlightReason: highlightReason, highlightPinned: highlightPinned, hideTodoTag: hideTodoTag,
-                 forHighlights: forHighlights)
+                 forHighlights: forHighlights, pinnedOrder: pinnedOrder)
+            .moveDisabled(pinnedOrder == nil)
         if !tasks.isEmpty {
             subtaskRows(s, tasks, depth: depth + (branch ? 1 : 0) + 1, cardLast: cardLast)
         }
@@ -3937,9 +3947,11 @@ private struct AgentsList: View {
         .listRowBackground(repoTree ? treeBackground(false) : floating ? AnyView(Color.clear) : nil)
         .listRowSeparator(floating || repoTree ? .hidden : .automatic)
         .accessibilityIdentifier("agents.subtasks")
+        .moveDisabled(true)
         if open {
             ForEach(rows) { task in
                 agentRow(task.session, cardLast: cardLast.map { $0 && task.id == rows.last?.id }, depth: depth + task.depth)
+                    .moveDisabled(true)
             }
         }
     }
@@ -3947,7 +3959,7 @@ private struct AgentsList: View {
     private func agentRow(_ s: Session, context: Bool = false, inStateSection: Bool = false, cardLast: Bool? = nil,
                           showHost: Bool = false, depth: Int = 0, pane: TabPanes.Role? = nil, branch: Bool = false,
                           highlightReason: String? = nil, highlightPinned: Bool = false, hideTodoTag: Bool = false,
-                          forHighlights: Bool = false) -> some View {
+                          forHighlights: Bool = false, pinnedOrder: [SessionKey]? = nil) -> some View {
         // Following the feed, the row's own `FeedRow` draws its last line and time: only the rest is the row's key.
         let shown = feed.following ? AgentsFeed.shape([s], searching: false).sessions[0] : s
         let open = treeSelected(s.key)
@@ -3957,11 +3969,13 @@ private struct AgentsList: View {
                              machine: rowMachine(s, context: context, forHighlights: forHighlights), rowStyle: listRowStyle?.rawValue, dense: !ownsTop,
                              pinned: model.isPinned(s.key),
                              muted: model.isMuted(s), open: open, highlightReason: highlightReason,
-                             highlightPinned: highlightPinned, hideTodoTag: hideTodoTag, forHighlights: forHighlights)
+                             highlightPinned: highlightPinned, hideTodoTag: hideTodoTag, forHighlights: forHighlights,
+                             pinnedOrder: pinnedOrder)
         return KeyedRow(key: key) {
             slotRowBody(s, context: context, inStateSection: inStateSection, cardLast: cardLast, showHost: showHost, depth: depth,
                         pane: pane, branch: branch, open: open, highlightReason: highlightReason,
-                        highlightPinned: highlightPinned, hideTodoTag: hideTodoTag, forHighlights: forHighlights)
+                        highlightPinned: highlightPinned, hideTodoTag: hideTodoTag, forHighlights: forHighlights,
+                        pinnedOrder: pinnedOrder)
         }
         .onAppear { if paginationArmed { Task { await model.sessionLists.appeared(s) } } }
         // Not `.equatable()`: through an `EquatableView` the row's list traits (insets, separator, background) were
@@ -4012,7 +4026,8 @@ private struct AgentsList: View {
     /// `open`: the Mac's agent open beside the list; By Repository's cards on iOS, the one whose row is washed.
     private func slotRowBody(_ s: Session, context: Bool, inStateSection: Bool, cardLast: Bool?, showHost: Bool, depth: Int,
                              pane: TabPanes.Role?, branch: Bool, open: Bool = false, highlightReason: String? = nil,
-                             highlightPinned: Bool = false, hideTodoTag: Bool = false, forHighlights: Bool = false) -> some View {
+                             highlightPinned: Bool = false, hideTodoTag: Bool = false, forHighlights: Bool = false,
+                             pinnedOrder: [SessionKey]? = nil) -> some View {
         let level = depth + (branch ? 1 : 0)
         return Group {
             if searching {
@@ -4061,9 +4076,9 @@ private struct AgentsList: View {
                                       on: searching && compact))
             .contextMenu { () -> AnyView in
                 #if os(iOS)
-                AnyView(AgentActionMenuReader(session: s, handlers: rowActions)) // not the row's to observe (#10231)
+                AnyView(AgentActionMenuReader(session: s, pinnedOrder: pinnedOrder, handlers: rowActions)) // not the row's to observe (#10231)
                 #else
-                AnyView(AgentRowMenu(s, model: model, actions: rowActions).equatable())
+                AnyView(AgentRowMenu(s, model: model, actions: rowActions, pinnedOrder: pinnedOrder).equatable())
                 #endif
             }
     }
@@ -4127,6 +4142,7 @@ nonisolated struct SlotRowKey: Equatable, Sendable {
     var highlightPinned: Bool = false
     var hideTodoTag: Bool = false
     var forHighlights: Bool = false
+    var pinnedOrder: [SessionKey]? = nil
 }
 
 /// A view drawn again only when its `key` changes or what its body watches does (its `==`).
@@ -4463,9 +4479,9 @@ nonisolated struct AgentsListShown: Encodable, Equatable {
         if recent {
             byTime = AgentListOrder.recent(list).map(\.id)
         } else {
-            byTime = list.map { (id: $0.id, at: $0.sortDate) }
-                .sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
-                .map(\.id)
+            let dated: [(id: String, at: Date)] = list.map { (id: $0.id, at: $0.sortDate) }
+            let ordered = dated.sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
+            byTime = ordered.map(\.id)
         }
         return Shape(sessions: list.map { s in
             var x = s
@@ -4477,6 +4493,7 @@ nonisolated struct AgentsListShown: Encodable, Equatable {
             x.permissionMode = nil
             x.effort = nil
             x.model = nil
+            x.requestedModel = nil
             x.seenAt = nil
             if !searching { x.lastText = nil; x.asks = nil } // an Awaiting Reply row's question: only rows show it
             x.updatedAt = nil
@@ -5773,8 +5790,7 @@ struct QuietSpaceCardHead: View {
         } trailing: {
             HStack(spacing: Theme.Space.s) {
                 Text(WhenText.text(of: group.updatedAt(feed))).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(open ? 90 : 0))
+                FoldChevron(folded: !open)
             }
         } detail: {
             EmptyView()
@@ -5955,13 +5971,17 @@ private struct AgentsDestinations: ViewModifier {
 
     private func agents(_ content: Content) -> some View {
         content
-            .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
+            .navigationDestination(for: SessionKey.self) { key in
+                ChatView(key: key).id(key).splitDetailPage(ownsBack: true)
+            }
             .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
             .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
+            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in
+                ArchivedAgentsView(deps: .shared) { path.append($0) }.splitDetailPage()
+            }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
             .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }

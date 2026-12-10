@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -66,10 +65,6 @@ func (s *Service) todoJourneyRoutes() {
 
 func (s *Service) todoTraceRead(w http.ResponseWriter, r *http.Request) (Todo, bool) {
 	ctx := r.Context()
-	if !s.settings(ctx).todosV2On() {
-		apierr.Write(w, http.StatusConflict, errors.New("todo causal trace requires todos_v2 to be enabled"))
-		return Todo{}, false
-	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return Todo{}, false
@@ -162,6 +157,7 @@ func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndG
 		GetTodo(context.Context, string) (*db.TodoRow, error)
 	}); ok {
 		if row, readErr := st.GetTodo(ctx, todo.ID); readErr == nil && row != nil {
+			in.Todo.ContentHash = db.TodoMaterialHash(row)
 			in.Todo.LifecycleState = assistantwire.TodoJourneyLifecycleState(row.LifecycleState)
 			in.Todo.LastReviewedAt = timeOrZero(row.LastReviewedAt)
 			in.Todo.ReviewCount = row.ReviewCount

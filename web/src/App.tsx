@@ -1,7 +1,7 @@
 // The feature modules (docs/web/web.md "Modules"): registered before any route is read. Their descriptors only; each
 // module's code and strings load when its page first opens.
 import "./modules";
-import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
@@ -56,13 +56,13 @@ import { CloseSpaceHost } from "./views/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
 import { selectWorkspace } from "./lib/workspace-selection";
-import { setAgentGrouping } from "./lib/sidebar-api";
+import { locateInSidebar, onSidebarLocate, setAgentGrouping, sidebarLocateTarget } from "./lib/sidebar-api";
 import type { WorkspaceTarget } from "./lib/workspace-target";
 import { ForwardHost } from "./views/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent";
 import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
-import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useMacChromeMode } from "./lib/mac-chrome";
 import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
@@ -136,9 +136,10 @@ const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m)
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const PublishedPages = lazyPage(() => import("./views/artifacts/PublishedPages").then((m) => m.PublishedPages), { routes: ["published"] });
 const ArtifactSignIn = lazyPage(() => import("./views/artifacts/ArtifactSignIn").then((m) => m.ArtifactSignIn));
+const FileOpenPage = lazyPage(() => import("./views/FileOpenPage").then((m) => m.FileOpenPage));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
-const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
+const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false });
 // an address that is no page (lib/router.ts "not-found"): loaded only by one
 const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
 // Keep the shortcut palette warm. The new-agent dialog loads only when opened.
@@ -215,10 +216,8 @@ function openWorkspaceInTree(target: WorkspaceTarget) {
   navigate({ name: "agent-list" });
 }
 
-// Developing Persona's To-dos view shadow (features/todos/model/view-shadow.ts) reads today's triage through this
-// module: its recorder can load before App, so importing lib/todo-triage.ts there would split it out of the first
-// screen's chunk (docs/lessons/web.md #10226). The cost is development only: under `npm run dev` an edit to
-// lib/todo-triage.ts changes App's exports, so the page reloads where it used to refresh in place.
+// The recorder in features/tasks/todo-view-shadow.ts can load before App. It reads triage here to keep
+// lib/todo-triage.ts in the first screen's chunk (docs/lessons/web.md #10226).
 export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
 
 // What the desktop app's tray can start (#21379): its own chunk, loaded only in an app that has the bridge's setLive.
@@ -227,6 +226,7 @@ if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import
 export function App() {
   const route = useRoute();
   const isArtifactSignIn = route.name === "artifact-sign-in";
+  const isFileOpen = route.name === "file-open";
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
@@ -302,12 +302,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!authed || isArtifactSignIn) return;
+    if (!authed || isArtifactSignIn || isFileOpen) return;
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
     return () => disconnect();
-  }, [authed, isArtifactSignIn]);
+  }, [authed, isArtifactSignIn, isFileOpen]);
 
   return (
     <>
@@ -318,6 +318,12 @@ export function App() {
           <PageBoundary page="artifact-sign-in">
             <Suspense fallback={<PageLoading />}>
               <ArtifactSignIn returnTo={route.returnTo} onSignIn={exitReadOnlyView} />
+            </Suspense>
+          </PageBoundary>
+        ) : isFileOpen ? (
+          <PageBoundary page="file-open">
+            <Suspense fallback={<PageLoading />}>
+              <FileOpenPage route={route} />
             </Suspense>
           </PageBoundary>
         ) : (
@@ -610,6 +616,15 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   useEffect(() => {
     if (!narrow) setDrawer(false);
   }, [narrow]);
+  // One-click "locate current conversation in sidebar" opens the collapsed rail, exits maximize, or opens the drawer.
+  useEffect(() => onSidebarLocate(() => {
+    if (narrow) {
+      setDrawer(true);
+    } else {
+      setPeek(false);
+      revealSidebar();
+    }
+  }), [narrow]);
   // dragged out and back with a finger anywhere on the page or the drawer (not on a full-screen side panel)
   useDrawerDrag({
     root: shell,
@@ -669,7 +684,16 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const workPane = useRef<{ mid: string; sid: string } | undefined>(undefined);
   const reportWorkPane = useCallback((available?: { mid: string; sid: string }) => { workPane.current = available; }, []);
   const workPaneAvailable = (at: { mid: string; sid: string }) => workPane.current?.mid === at.mid && workPane.current?.sid === at.sid;
-  useShortcuts({ route, pane, narrow, toggleDrawer: toggle, closeDrawer: close, workPaneAvailable });
+  const offline = useHubUnreachable();
+  const personaMain = useStore((s) => s.assistant?.main ?? "");
+  const locateTarget = offline ? null
+    : route.name === "persona" ? sidebarLocateTarget({ mid: route.mid ?? "", sid: route.sid ?? "", assistant: true, mainId: personaMain })
+    : pane ? sidebarLocateTarget(pane) : null;
+  useShortcuts({ route, pane, narrow, toggleDrawer: toggle, closeDrawer: close, workPaneAvailable, locateTarget });
+  const locateFromMenu = useEffectEvent(() => {
+    if (locateTarget) locateInSidebar(locateTarget);
+  });
+  useEffect(() => window.personaDesktop?.onLocateInSidebar?.(() => locateFromMenu()), []);
 
   // Mod+Shift+M opens or exits Split Stage without colliding with reserved browser shortcuts.
   useEffect(() => {
@@ -704,7 +728,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const chat = route.name === "persona" ? (route.sid ?? "") : undefined;
   // the conversation on the page goes first among the recently opened ones, ⌘K's first group (#2191): an Agent's, or a
   // Persona conversation (the main one when the page names none); any other page shows none
-  const personaMain = useStore((s) => s.assistant?.main ?? "");
   const personaShown = route.name === "persona" ? (route.sid || personaMain) : "";
   const shownChat = pane ? agentChatKey(pane.mid, pane.sid) : personaShown ? personaChatKey(personaShown) : "";
   useEffect(() => noteChatShown(shownChat), [shownChat]);
@@ -731,7 +754,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree
-  const offline = useHubUnreachable();
   // Publish the route before the sidebar's passive effects start their reads.
   useLayoutEffect(() => {
     if (offline) openFirstScreenGate();
@@ -813,14 +835,12 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <WorkspaceBoard onToggleSidebar={toggle} />;
       break;
     case "todos":
-      main = (
-        <TodosSplitGate route={route}>
-          <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />
-        </TodosSplitGate>
-      );
+      main = <TodosSplitGate route={route} onToggleSidebar={toggle} />;
       break;
     case "tasks":
-      main = <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
+      main = route.conversation || route.direction
+        ? <ScopedTasksPage route={route} onToggleSidebar={toggle} />
+        : <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
       break;
     case "agents":
       main = <AgentsView key={route.id ?? ""} id={route.id} onToggleSidebar={toggle} />;
@@ -926,7 +946,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             )}
             style={leavingSidebar === "expanded" || (sidebarAnimating && sidebarMode === "expanded") ? { width: "var(--sidebar-w, 284px)" } : undefined}
           >
-            <Sidebar active={narrow ? drawer : sidebarMode === "expanded" || leavingSidebar === "expanded"} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            <Sidebar active={narrow ? drawer : sidebarMode === "expanded" || leavingSidebar === "expanded"} opening={sidebarMode === "expanded" && sidebarAnimating} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
           </div>
         )}
         {!narrow && (sidebarMode === "rail" || leavingSidebar === "rail") && (

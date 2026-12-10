@@ -16,7 +16,7 @@ import { isOpen, reconnectNow, refreshAssistant } from "../lib/store";
 import { PERSONAL_TODOS_PAGE } from "../lib/todos-split";
 import { Button, IconButton, Spinner } from "../ui/atoms";
 import { Empty } from "../ui/Empty";
-import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnabled, restartManager, restartManagerError, setAssistantModuleState } from "./settings/assistant-modules";
+import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnabled, restartManager, restartManagerError, setAssistantModuleState } from "../lib/settings/manager-modules";
 
 /** How long a restart may take before the page says it did not come up. */
 const START_TIMEOUT_MS = 90_000;
@@ -35,8 +35,9 @@ type Phase =
 const offline = (e: unknown) => e instanceof ApiError && e.status === 503;
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export function PersonalTodosStarting({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
-  const manager = useShownManager();
+export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targetManager?: string; onToggleSidebar?: () => void }) {
+  const shown = useShownManager();
+  const manager = targetManager ?? shown;
   const browserHidden = useSyncExternalStore(
     subscribeModules,
     () => moduleSwitchedOff(PERSONAL_TODOS_PAGE),

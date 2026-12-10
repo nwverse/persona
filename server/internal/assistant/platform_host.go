@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,7 +21,7 @@ import (
 // component reaches the store, the hub and the log without *Service. Nothing here holds logic: a change of behaviour
 // goes in the method it forwards to. A component's Host adapter holds the Service in a field s and as its platform.Base
 // ({s, s}), and adds only what the component takes from elsewhere; embedding *Service would make the compiler write the
-// adapter a wrapper for each of the Service's thousands of methods (#23973; closedTasksHost still does, #19908).
+// adapter a wrapper for each of the Service's thousands of methods (#23973, #24085).
 var (
 	_ platform.Base          = (*Service)(nil)
 	_ platform.Routes        = (*Service)(nil)
@@ -86,15 +87,15 @@ func (v *Settings) copyPreferences() settings.CopyPreferences {
 		assistantwire.CopyIdleAutoCompact:            settings.BindCopyPreference(&v.IdleAutoCompact, idleAutoCompactOf(*v)),
 	}
 }
-func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, bool, error) {
+func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, error) {
 	v, ok := h.s.savedSettings(ctx)
 	if !ok {
-		return nil, false, errAssistantSettingsUnread
+		return nil, errAssistantSettingsUnread
 	}
-	return v.copyPreferences(), v.settingsV2On(), nil
+	return v.copyPreferences(), nil
 }
-func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences, bool) error) error {
-	_, err := h.s.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences(), v.settingsV2On()) })
+func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences) error) error {
+	_, err := h.s.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences()) })
 	return err
 }
 func (h settingsHost) CopySettingsChanged(ctx context.Context) {
@@ -107,7 +108,16 @@ func (h settingsHost) RelayCopyTarget(ctx context.Context, req assistantwire.Set
 	return out, err
 }
 
-func (h settingsHost) SettingsV2Enabled(ctx context.Context) bool { return h.s.SettingsV2Enabled(ctx) }
+func (h settingsHost) FleetAutonomyDevicePref(ctx context.Context, call assistantwire.ToolCall, card proto.Interaction, key, action string, before, after devicewire.DevicePrefValue, target devicewire.DevicePrefTargetID, save func(context.Context) error) (bool, error) {
+	if !h.s.internalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID) {
+		return false, nil
+	}
+	restore := reversibleSettingJSON(map[string]any{
+		"action": "set", "scope": "device", "key": key, "target": target, "value": before,
+	})
+	return true, h.s.auditFleetAutonomy(ctx, call.MachineID, call.SessionID, settings.ToolName, settings.ToolName+"."+action, key, card.Summary,
+		reversibleSettingJSON(before), reversibleSettingJSON(after), settings.ToolName, restore, card.DecisionClass, save)
+}
 
 func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwire.Setting] {
 	return func(yield func(assistantwire.Setting) bool) {
@@ -127,8 +137,6 @@ func (h settingsHost) ListExtensionSettings(ctx context.Context, filter assistan
 	}
 	return assistantwire.SettingsCatalog{}, nil
 }
-
-func (h settingsHost) SkipLegacySetting(key string) bool { return moduleSettingKeys[key] }
 
 func (h settingsHost) RunHubSetting(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
 	return h.s.appTool(ctx, AppSettings, call, call.Arguments)
@@ -162,31 +170,23 @@ func (h settingsHost) BroadcastLabsSeen(ctx context.Context, event assistantwire
 	h.s.broadcastEvent(ctx, event)
 }
 
-func (h settingsHost) ReadTierProfiles(ctx context.Context) (int64, []assistantwire.ModelProfile, error) {
-	h.s.models().LockModels()
-	defer h.s.models().UnlockModels()
-	ps, err := h.s.models().ModelProfilesLocked(ctx)
-	return ps.Revision, ps.Profiles, err
+func (h settingsHost) ReadTierProfiles(ctx context.Context, target string) (int64, []assistantwire.ModelProfile, error) {
+	return h.s.models().ReadTierEditCatalog(ctx, target)
 }
 
 func (h settingsHost) ListTierProfiles(ctx context.Context) (string, []assistantwire.ModelProfile, error) {
-	v, err := h.s.models().ModelProfilesView(ctx)
-	if err != nil {
-		return "", nil, err
-	}
-	profiles := make([]assistantwire.ModelProfile, 0, len(v.Profiles))
-	for _, p := range v.Profiles {
-		profiles = append(profiles, p.ModelProfile)
-	}
-	return v.Active, profiles, nil
+	return h.s.models().ListTierEditCatalog(ctx)
 }
 
-func (h settingsHost) SaveTierProfiles(ctx context.Context, edit func(int64, []assistantwire.ModelProfile, time.Time) ([]string, error)) (string, error) {
+func (h settingsHost) SaveTierProfiles(ctx context.Context, live bool, edit func(int64, []assistantwire.ModelProfile, time.Time) ([]string, error)) (string, error) {
+	if live {
+		return h.s.models().SaveLiveTiers(ctx, edit)
+	}
 	return h.s.models().SaveTierProfiles(ctx, edit)
 }
 
 func (h settingsHost) CheckEditedTiers(ctx context.Context, tiers map[string]assistantwire.ModelTier, edited string, before *assistantwire.ModelTier) error {
-	if err := h.s.models().CheckModelProfileTiers(ctx, tiers); err != nil {
+	if err := h.s.models().CheckSettingsRoleTiers(ctx, tiers, edited, before); err != nil {
 		return err
 	}
 	if tier, ok := tiers[edited]; ok {

@@ -137,6 +137,112 @@ describe("captureSelectionSnapshot (#26108)", () => {
     expect(parseHtml(snap!.expandedHtml!).querySelector("p")?.textContent).toBe("Closing summary note.");
   });
 
+  it("promotes a nested item with a table to a top-level list in exact and expanded selections", () => {
+    const box = makeBox(`
+      <ul>
+        <li><p>Parent notes</p><ul><li>
+          <p>Field checklist</p>
+          <table><thead><tr><th>Stage</th></tr></thead><tbody><tr><td>Packing</td></tr></tbody></table>
+        </li></ul></li>
+        <li>Other notes</li>
+      </ul>
+    `);
+    const start = box.querySelector("ul ul p")!.firstChild!;
+    const end = box.querySelector("td")!.firstChild!;
+    const snap = captureSelectionSnapshot(rangeBetween(start, "Field ".length, end, 3), { boundary: box })!;
+
+    expect(snap.hasPartialEdges).toBe(true);
+    const exact = parseHtml(snap.html);
+    const expanded = parseHtml(snap.expandedHtml!);
+    for (const dom of [exact, expanded]) {
+      expect(dom.querySelectorAll("ul, ol, li")).toHaveLength(2);
+      expect(dom.querySelector(":scope > ul > li > table th")?.textContent).toBe("Stage");
+      expect(dom.querySelector(":scope > ul > li > table td")?.textContent).toBe("Packing");
+      expect(dom.textContent).not.toMatch(/Parent notes|Other notes/);
+    }
+    expect(exact.querySelector("li > p")?.textContent).toBe("…checklist");
+    expect(expanded.querySelector("li > p")?.textContent).toBe("Field checklist");
+  });
+
+  it("drops multiple ancestor list levels while keeping an enclosing blockquote", () => {
+    const box = makeBox(`
+      <ol><li>Outline<blockquote>
+        <ul><li>Supplies<ul><li>Notebook</li><li>Pencil</li></ul></li></ul>
+      </blockquote></li></ol>
+    `);
+    const [first, last] = box.querySelectorAll("ul ul > li");
+    const snap = captureSelectionSnapshot(
+      rangeBetween(first.firstChild!, 0, last.firstChild!, "Pencil".length),
+      { boundary: box },
+    )!;
+
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelectorAll("ul, ol")).toHaveLength(1);
+    expect([...dom.querySelectorAll(":scope > blockquote > ul > li")].map((li) => li.textContent)).toEqual(["Notebook", "Pencil"]);
+  });
+
+  it("preserves the selected ordinal when promoting a nested ordered list", () => {
+    const box = makeBox(`
+      <ul><li>Route<ul><li>Stops
+        <ol start="7"><li>Hill</li><li>Lake</li><li>Forest</li></ol>
+      </li></ul></li></ul>
+    `);
+    const [, first, last] = box.querySelectorAll("ol > li");
+    const snap = captureSelectionSnapshot(
+      rangeBetween(first.firstChild!, 0, last.firstChild!, "Forest".length),
+      { boundary: box },
+    )!;
+
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelectorAll("ul, ol")).toHaveLength(1);
+    const list = dom.querySelector(":scope > ol[start='8']");
+    expect([...list!.children].map((li) => li.textContent)).toEqual(["Lake", "Forest"]);
+  });
+
+  it("keeps a selected sublist at the top level when the range starts before a leading image", () => {
+    const box = makeBox(`
+      <ul><li><ol start="3"><li><img src="/map.png" alt="Map"></li><li>Hiking route</li></ol></li></ul>
+    `);
+    const range = document.createRange();
+    range.selectNode(box.querySelector("ol")!);
+
+    const snap = captureSelectionSnapshot(range, { boundary: box })!;
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelectorAll("ul, ol")).toHaveLength(1);
+    expect(dom.querySelector(":scope > ol[start='3'] > li > img")?.getAttribute("alt")).toBe("Map");
+    expect(dom.querySelector(":scope > ol > li:last-child")?.textContent).toBe("Hiking route");
+  });
+
+  it.each(["ul", "ol"])("keeps cross-level %s indentation and hides only the empty parent marker", (tag) => {
+    const box = makeBox(`
+      <${tag}>
+        <li><p>Parent notes</p><ol start="4"><li>Earlier stop</li><li>Second stop</li></ol></li>
+        <li>Next leg<ul><li>Final stop details</li></ul></li>
+      </${tag}>
+    `);
+    const start = box.querySelector("ol[start] > li:last-child")!.firstChild!;
+    const end = box.querySelector("li > ul > li")!.firstChild!;
+    const snap = captureSelectionSnapshot(
+      rangeBetween(start, "Second ".length, end, "Final stop".length),
+      { boundary: box },
+    )!;
+
+    expect(snap.hasPartialEdges).toBe(true);
+    const exact = parseHtml(snap.html);
+    const expanded = parseHtml(snap.expandedHtml!);
+    for (const dom of [exact, expanded]) {
+      const [shell, sibling] = dom.querySelectorAll(`:scope > ${tag} > li`);
+      expect([...dom.querySelectorAll(".share-list-shell")]).toEqual([shell]);
+      expect(shell.querySelectorAll(":scope > ol[start='5'] > li")).toHaveLength(1);
+      expect(sibling.textContent).toContain("Next leg");
+      expect(sibling.querySelector(":scope > ul > li")).not.toBeNull();
+      expect(dom.textContent).not.toMatch(/Parent notes|Earlier stop/);
+    }
+    expect(exact.querySelector(".share-list-shell > ol > li")?.textContent).toBe("…stop");
+    expect(expanded.querySelector(".share-list-shell > ol > li")?.textContent).toBe("Second stop");
+    expect(expanded.querySelector(`:scope > ${tag} > li:last-child > ul > li`)?.textContent).toBe("Final stop details");
+  });
+
   it("snaps atomic inline nodes (.katex and inline <code>) so partial drags never slice formulas or code tokens", () => {
     const box = makeBox(`
       <p>Compute <span class="katex"><span class="katex-mathml"><math>E=mc^2</math></span><span class="katex-html" aria-hidden="true"><span class="base" style="height: 0.8em; top: -0.1em;">E=mc^2</span></span></span> using <code data-copy-code="" role="button" tabindex="0">backoffMs</code> right away.</p>
@@ -344,5 +450,157 @@ describe("captureSelectionSnapshot (#26108)", () => {
     expect(bubbleSnap.hasPartialEdges).toBe(true);
     expect(parseHtml(bubbleSnap.html).textContent).toBe("…summarize this section…");
     expect(parseHtml(bubbleSnap.expandedHtml!).textContent).toBe("Please summarize this section for the team.");
+  });
+
+  it("preserves Mermaid SVG <style> and local url(#id) markers while excluding CSS from plainText (#27076)", () => {
+    const box = makeBox(`
+      <style>.outside { color: red; }</style>
+      <div data-mermaid="" class="group/code relative my-3">
+        <div data-mermaid-actions="">
+          <button type="button" data-mermaid-share="">Share as image</button>
+          <button type="button">Copy</button>
+        </div>
+        <div data-mermaid-diagram="" class="rounded-[10px] border">
+          <svg id="persona-mermaid-1" viewBox="0 0 300 120">
+            <style>#persona-mermaid-1 .messageLine0{stroke-width:1.5;stroke:#333;} #persona-mermaid-1 .sequenceNumber{fill:white;}</style>
+            <defs>
+              <marker id="arrowhead"><path d="M 0 0 L 10 5 L 0 10 z"></path></marker>
+              <marker id="sequencenumber"><circle r="6" cx="6" cy="6"></circle></marker>
+            </defs>
+            <line x1="20" y1="60" x2="260" y2="60" class="messageLine0" style="marker-start: url(#sequencenumber); marker-end: url('#arrowhead'); stroke-width: 2;"></line>
+            <text x="120" y="50">POST /api/share</text>
+          </svg>
+        </div>
+      </div>
+    `);
+    const mermaid = box.querySelector("[data-mermaid]")!;
+    const range = document.createRange();
+    range.selectNode(mermaid);
+
+    const snap = captureSelectionSnapshot(range, { boundary: box })!;
+    expect(snap).not.toBeNull();
+    expect(snap.hasPartialEdges).toBe(false);
+    expect(snap.expandedHtml).toBeUndefined();
+
+    const dom = parseHtml(snap.html);
+    expect(dom.querySelector("p")).toBeNull();
+    expect(dom.querySelector("[data-mermaid-diagram] svg#persona-mermaid-1")).not.toBeNull();
+    expect(dom.querySelector("[data-mermaid-actions], button")).toBeNull();
+    const svgStyle = dom.querySelector("svg > style");
+    expect(svgStyle?.textContent).toContain(".messageLine0");
+    expect(svgStyle?.textContent).toContain(".sequenceNumber");
+    const lineStyle = dom.querySelector("svg line")?.getAttribute("style") ?? "";
+    expect(lineStyle).toContain("url(#sequencenumber)");
+    expect(lineStyle).toContain("url('#arrowhead')");
+    expect(snap.plainText).toBe("POST /api/share");
+    expect(snap.plainText).not.toContain(".messageLine0");
+  });
+
+  it("blocks @import and external url(...) inside SVG <style> and inline SVG styles (#27076)", () => {
+    const box = makeBox(`
+      <div data-mermaid="">
+        <div data-mermaid-diagram="">
+          <svg id="persona-mermaid-2" viewBox="0 0 100 100">
+            <style>@import url("https://evil.example/a.css"); .x { fill: red; }</style>
+            <style>.leak { background: url(https://evil.example/track.png); }</style>
+            <style>.safe { stroke: #333; marker-end: url("#arrow-1"); }</style>
+            <line style="marker-end: url(https://evil.example/m.svg#a); stroke: red;"></line>
+            <path style="marker-start: url(#ok-1); fill: none;"></path>
+            <text>Safe label</text>
+          </svg>
+        </div>
+      </div>
+    `);
+    const range = document.createRange();
+    range.selectNode(box.querySelector("[data-mermaid]")!);
+    const snap = captureSelectionSnapshot(range, { boundary: box })!;
+    const dom = parseHtml(snap.html);
+    const styles = [...dom.querySelectorAll("svg style")].map((s) => s.textContent ?? "");
+    expect(styles).toHaveLength(1);
+    expect(styles[0]).toContain(".safe");
+    expect(styles[0]).not.toContain("@import");
+    expect(styles[0]).not.toContain("evil.example");
+    expect(dom.querySelector("svg line")?.hasAttribute("style")).toBe(false);
+    expect(dom.querySelector("svg path")?.getAttribute("style")).toContain("url(#ok-1)");
+  });
+
+  it("captures whole Mermaid source, code block, and table via selectNode without chrome or duplicate headers (#27075)", () => {
+    const box = makeBox(`
+      <ul>
+        <li>
+          Preceding bullet text
+          <div data-mermaid="" class="group/code relative my-3">
+            <div data-mermaid-source-head="" class="code-sticky-head h-0">
+              <div data-mermaid-actions=""><button type="button" data-mermaid-share="">Share</button></div>
+            </div>
+            <pre><code>sequenceDiagram\n  autonumber\n  A-&gt;&gt;B: Ping</code></pre>
+          </div>
+          <div class="code-block group/code" data-code-block="">
+            <div data-code-head="">
+              <div data-code-bar="">
+                <span class="font-mono">ts</span>
+                <div>
+                  <button type="button" data-code-copy="">Copy</button>
+                  <button type="button" data-code-wrap="">Wrap</button>
+                  <button type="button" data-code-share="">Share</button>
+                </div>
+              </div>
+            </div>
+            <pre><code class="hljs language-ts">  const ok = true;\n  return ok;</code></pre>
+          </div>
+          <div class="code-block group/code" data-code-block="" data-no-lang="">
+            <div data-code-head="">
+              <div data-code-bar="">
+                <div><button type="button" data-code-share="">Share</button></div>
+              </div>
+            </div>
+            <pre><code>plain snippet</code></pre>
+          </div>
+          <div class="md-table group/table relative">
+            <table>
+              <thead><tr><th>Name</th><th>Status</th></tr></thead>
+              <tbody><tr><td>Sync</td><td>Ready</td></tr></tbody>
+            </table>
+            <span data-table-copy="">
+              <button type="button" data-table-share="">Share</button>
+              <button type="button">Copy table</button>
+            </span>
+          </div>
+        </li>
+      </ul>
+    `);
+
+    const captureNode = (el: Element) => {
+      const range = document.createRange();
+      range.selectNode(el);
+      return captureSelectionSnapshot(range, { boundary: box })!;
+    };
+
+    const mermaidSnap = captureNode(box.querySelector("[data-mermaid]")!);
+    expect(mermaidSnap.hasPartialEdges).toBe(false);
+    const mermaidDom = parseHtml(mermaidSnap.html);
+    expect(mermaidDom.querySelector("ul, li, button, [data-mermaid-source-head], [data-mermaid-actions]")).toBeNull();
+    expect(mermaidDom.querySelector("pre code")?.textContent).toContain("sequenceDiagram");
+
+    const codeSnap = captureNode(box.querySelector("[data-code-block]:not([data-no-lang])")!);
+    expect(codeSnap.hasPartialEdges).toBe(false);
+    const codeDom = parseHtml(codeSnap.html);
+    expect(codeDom.querySelectorAll("[data-code-head]")).toHaveLength(1);
+    expect(codeDom.querySelector("[data-code-bar]")?.textContent?.trim()).toBe("ts");
+    expect(codeDom.querySelector("button, [data-code-share], [data-code-copy], [data-code-wrap]")).toBeNull();
+    expect(codeDom.querySelector("pre code")?.textContent).toBe("  const ok = true;\n  return ok;");
+
+    const noLangSnap = captureNode(box.querySelector("[data-no-lang]")!);
+    expect(noLangSnap.hasPartialEdges).toBe(false);
+    const noLangDom = parseHtml(noLangSnap.html);
+    expect(noLangDom.querySelector("[data-code-head], [data-code-bar], button")).toBeNull();
+    expect(noLangDom.querySelector("pre code")?.textContent).toBe("plain snippet");
+
+    const tableSnap = captureNode(box.querySelector(".md-table")!);
+    expect(tableSnap.hasPartialEdges).toBe(false);
+    const tableDom = parseHtml(tableSnap.html);
+    expect(tableDom.querySelector("ul, li, [data-table-copy], [data-table-share], button")).toBeNull();
+    expect([...tableDom.querySelectorAll("table thead th")].map((th) => th.textContent)).toEqual(["Name", "Status"]);
+    expect([...tableDom.querySelectorAll("table tbody td")].map((td) => td.textContent)).toEqual(["Sync", "Ready"]);
   });
 });

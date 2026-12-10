@@ -41,16 +41,18 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 
 		var resolved proto.Resolution
 		ix := proto.Interaction{ID: "ix_sub_perm", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission, ExpiresAt: time.Now().Add(time.Hour)}
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
+		putPending(ft.s, &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
 			resolved = r
 			return nil
-		}}
+		}})
+		ft.d.mu.Lock()
 		ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.interrupt" {
 				return map[string]any{"settled": true}, nil
 			}
 			return map[string]any{}, nil
 		}
+		ft.d.mu.Unlock()
 
 		res, err := runJSON(t, ft.s, "space-conv", "agent_interrupt", map[string]any{"machine": "mac", "session_id": row.SessionID})
 		if err != nil {
@@ -413,13 +415,13 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
 		s.todos.mu.Unlock()
 
 		// Main is authorized -> suggests agent_send.
-		mainErr := s.overlapErrorForMatch(ctx, "conv1", 0, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		mainErr := s.overlapErrorForMatch(ctx, "conv1", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
 		if !strings.Contains(mainErr.Error(), "Use agent_send to machine=box session_id=worker-main-1") {
 			t.Fatalf("authorized caller overlap missing agent_send suggestion: %v", mainErr)
 		}
 
 		// Unrelated space conversation is NOT authorized -> omits agent_send suggestion.
-		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", 0, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}

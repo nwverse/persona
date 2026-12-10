@@ -94,8 +94,9 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	hello := s.hello(ctx)
 	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
-		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx),
-		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
+		CollaborationRoles: settings.collaborationRolesOn(),
+		PromptRuntimeSlim:  autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
 	for _, tool := range s.phoneTools(ctx) {
 		if strings.HasPrefix(tool.Name, "phone_") && !strings.HasPrefix(tool.Name, "phone_write_queue_") &&
 			!strings.HasPrefix(tool.Name, "phone_calendar_") {
@@ -210,10 +211,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		workGuide := settings.workGuideOn()
 		variants := renderAssistantInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
-		if d.PromptRuntimeSlim {
-			d.NonClaude = true
-			nonClaude = renderAssistantInstructionVariants(d, workGuide)
-		}
+		d.NonClaude = true
+		nonClaude = renderAssistantInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
 	}
@@ -238,7 +237,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	var workGuideFeatures nodeproto.WorkGuideFeatures
 	if onDemand != "" {
-		workGuideFeatures.TasksKernel = settings.tasksKernelOn()
+		workGuideFeatures.TasksKernel = true
 		// Consult the loaded tool catalog so built-out or switched-off modules contribute no guidance.
 		_, workGuideFeatures.PersonalTodos = s.modules.MCPTool("personal_todo_list")
 		_, workGuideFeatures.TaskWorkspace = s.modules.MCPTool("workspace_task_trace")
@@ -257,7 +256,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	node, _ := s.device(ctx, machine)
 	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
-		viewsGuide: viewsGuide != "", settingsV2: settings.settingsV2On(), deny: string(denyKey),
+		viewsGuide: viewsGuide != "", deny: string(denyKey),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
@@ -270,9 +269,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		}
 	}
 	params := map[string]any{"dir": dir, "claude_md": md,
-		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
-	if given.settingsV2 {
-		params["settings_v2"] = true
+		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny,
+		"settings_v2": true, // Older nodes need this flag to install the settings skill.
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
@@ -343,7 +341,7 @@ type preparedState struct {
 	md, skills, deny, nodeVersion string
 	workGuide                     bool
 	workGuideFeatures             nodeproto.WorkGuideFeatures
-	viewsGuide, settingsV2        bool
+	viewsGuide                    bool
 	trackKind                     string
 	categories                    string
 	categoriesKnown               bool
@@ -777,6 +775,9 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	// Keep the manager's authorization and in-flight start space until origin and space are recorded.
 	finishStart := s.beginAssistantStartSpace(machine, p.Space, p.NewSessionID)
 	defer finishStart()
+	if p.Origin == OriginAside { // a runtime side picks its id before originSet can hold it (aside_policy.go)
+		defer s.startingAssistants.BeginAside(s.canonicalMachine(machine), p.OriginRef)()
+	}
 	guestID := ""
 	guestAdopted := false
 	if p.GuestTools != nil {
@@ -891,15 +892,16 @@ type mainHandoff struct {
 	Until     time.Time `json:"until"`
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
-	For             string                     `json:"for,omitempty"`
-	FromLauncher    string                     `json:"from_launcher,omitempty"`
-	FromModel       string                     `json:"from_model,omitempty"`
-	Summary         string                     `json:"summary,omitempty"`
-	SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
-	SummaryFallback string                     `json:"summary_fallback,omitempty"`
-	OpenTodos       string                     `json:"open_todos,omitempty"`
-	Partial         bool                       `json:"partial,omitempty"`
-	Recent          []struct {
+	For               string                     `json:"for,omitempty"`
+	FromLauncher      string                     `json:"from_launcher,omitempty"`
+	FromModel         string                     `json:"from_model,omitempty"`
+	Summary           string                     `json:"summary,omitempty"`
+	SummarySource     proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback   string                     `json:"summary_fallback,omitempty"`
+	OpenTodos         string                     `json:"open_todos,omitempty"`
+	WorkflowProtocols string                     `json:"workflow_protocols,omitempty"`
+	Partial           bool                       `json:"partial,omitempty"`
+	Recent            []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`
@@ -1392,7 +1394,7 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 	return startops.ReconcileNodeStart(ctx, lang, cmp.Or(app.Start.MachineID, s.settings(ctx).MachineID), opID,
 		app.Start.Space, firstNonEmpty(app.Start.Origin, OriginUser), app.Start.OriginRef, app.OpenedBy,
 		func(cctx context.Context, m string, params proto.StartStatusParams, out *proto.StartStatus) error {
-			return s.call(cctx, m, proto.MethodStartStatus, params, out)
+			return startops.UntilConnected(cctx, func() error { return s.call(cctx, m, proto.MethodStartStatus, params, out) })
 		}, s.session, func(cctx context.Context, sess proto.Session) {
 			s.originSet(cctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
 			s.noteConversationSpaces(cctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: app.Start.Space}})
@@ -2115,7 +2117,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 		return nil, badRequest(errRenameMain, s.lang(ctx)) // the apps show the persona there (#1313)
 	}
 	if c, found := s.session(ctx, p.MachineID, p.SessionID); found && !c.Assistant {
-		return s.renameAgent(ctx, p, c)
+		return s.agentNaming().Rename(ctx, p, c)
 	}
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
 		p.MachineID == s.settings(ctx).MachineID && s.isLeader(ctx, p.SessionID)

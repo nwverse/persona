@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -233,8 +234,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		oscBlocked := a.Agent == "claude" && a.OSC7501 != nil && a.OSC7501.Authoritative &&
 			a.OSC7501.State == dialogwire.OSC7501Blocked
-		kind := host.ParsePane(a.PaneID).Kind
-		restingCodex := a.Agent == "codex" && (kind == host.Herdr || kind == host.HerdrCore) && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone || s.Status == proto.StatusUnknown)
+		restingCodex := restingCodexPane(a, s.Status)
 		if (resting || oscBlocked || restingCodex) && !onList[id] && !n.isDriving(id) {
 			livePanes[a.PaneID] = true
 			head := ""
@@ -294,6 +294,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.setSessionContext(&s, m)
 				s.ModelFallback = m.modelFallback
 				s.WokeByTask = m.wake
+				s.SetGoalTurn(m.goalTurn)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					s.Queued = m.queue // an idle agent has taken everything; stale entries are from outside the tail
 				}
@@ -450,12 +451,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				conversation := agyConversations[id]
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
+					// A turn that ended with nothing after its input: the error agy showed only on its screen
+					// (agyscreenerror.go), read once for that input.
+					n.agyReadScreenError(id, a.PaneID, conversation, s.Status, u.turn, u.completeRead, now)
+					var screenErrs int64
+					u.turn, screenErrs = n.agyTurnScreenError(conversation, u.turn)
 					// Rev changes whenever the transcript does (its size), as on every transcript-backed row: the apps
 					// pull a session's new items from the light revs event, which carries only rows whose Rev changed
 					// (proto.Session.Rev, revsChanged). A pane the companion lists before its transcript is on this
-					// computer keeps Rev 0 until the file appears, so the pane's Rev only ever moves up from there.
+					// computer keeps Rev 0 until the file appears, so the pane's Rev only ever moves up from there. An
+					// error read off the screen is new history too: it adds one.
 					if s.Rev == 0 && u.size > 0 {
-						s.Rev = u.size
+						s.Rev = u.size + screenErrs
 					}
 					transcriptAt := u.turn.lastTextAt
 					if transcriptAt.IsZero() {
@@ -545,7 +552,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if seen[s.SessionID] {
 			continue
 		}
-		n.decorateState(s, false)
+		st, _ := n.decorateState(s, false)
 		isAssistant := n.runtimeAssistant(s.SessionID)
 		if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
 			if m := n.assistantModeOf(s.SessionID); m != "" {
@@ -591,9 +598,16 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
+					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
+					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
+					// companion itself. With no step to show, that companion activity stays as it was.
+					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
+						n.applyAgyActivity(s, u.turn)
+					}
 				}
 			}
 		}
+		n.runtimeRewindCaps(s, st, isAssistant, pass)
 		seen[s.SessionID] = true
 		if j != i {
 			out[j] = *s
@@ -695,17 +709,23 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
 			s.ToolLoop = n.toolLoopOf(s.SessionID)
 		}
-		if s.Agent == "codex" && s.Goal != nil && s.PaneID != "" && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
-			n.guardCodexGoal(s.SessionID, s.PaneID, s.Goal, pass) // codex_goal_guard.go
-		}
 		// The row leaves with a title it can show (#16343): whatever source named it (a Codex thread name, a runtime's
 		// own title, a terminal's) may hold a whole opening prompt, which the list would otherwise carry everywhere.
 		// Every lookup by title above has read the whole one already.
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+			// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
+			// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
+			// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
+			if a, live := agents[s.SessionID]; live {
+				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+			}
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
+			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
+				clearForkCap(s)
+			}
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -771,6 +791,7 @@ func settleDownstreamArchived(s *proto.Session) {
 	s.Archived = true
 	s.Asks, s.AsksRead = "", true
 	s.CanFork = false
+	clearForkCap(s)
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts
@@ -865,7 +886,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			classifyTaskTurnFailure(s)
 		}
 		if managesModel {
-			model := st.Model
+			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
+			// else the start's, never what a gateway's replies report (the apps' model pill names this one, #26534)
+			model := cmp.Or(n.pickedModel(s.SessionID), st.Model)
 			s.RequestedModel = &model
 		}
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
@@ -1073,12 +1096,12 @@ func (n *Node) pollAgents(ctx context.Context) {
 			}
 		}
 		gen := n.outsideListGen.Load()
-		pass := newCodexListPass()
+		pass := n.newPollListPass()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
 		if n.outsideListGen.Load() != gen {
 			gen = n.outsideListGen.Load()
-			pass = newCodexListPass()
+			pass = n.newPollListPass()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
@@ -1220,8 +1243,18 @@ func (n *Node) sessionConfigReceived() {
 
 // visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.
 func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
-	if !n.personaStartedSessionsOnly.Load() {
-		return list
+	visible, _ := n.visibleSessionsWithCounts(list)
+	return visible
+}
+
+// visibleSessionsWithCounts is visibleSessions together with the Persona-only filter accounting: the full inventory
+// size, the rows kept and the rows hidden. The counts ride the sessions.list reply so the hub can show how many
+// sessions the filter hides on the computer's Work page.
+func (n *Node) visibleSessionsWithCounts(list []proto.Session) ([]proto.Session, devicewire.PersonaFilterCounts) {
+	counts := devicewire.PersonaFilterCounts{On: n.personaStartedSessionsOnly.Load(), Total: len(list)}
+	if !counts.On {
+		counts.Shown = len(list)
+		return list, counts
 	}
 	visible := []proto.Session{}
 	for i := range list {
@@ -1230,7 +1263,9 @@ func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
 			visible[len(visible)-1].StartedByPersona = true
 		}
 	}
-	return visible
+	counts.Shown = len(visible)
+	counts.Hidden = counts.Total - counts.Shown
+	return visible, counts
 }
 
 func (n *Node) startedByPersona(row *proto.Session) bool {

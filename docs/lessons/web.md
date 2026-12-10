@@ -1,5 +1,36 @@
 # Lessons: web UI and interactions
 
+## Prove a command read-only on the server, not with a page tokenizer (#27351)
+
+The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
+`lib/approval-action.ts`. Any shape it could not read, such as `2>/dev/null`, `2>&1` or `< file`, fell back to
+"unknown" and the second confirmation, even for a pipeline of `find`, `sort` and `head`. Widening the regex would
+only move the edge. The manager now proves the command with a real shell parser (`server/internal/shellread`) and
+sends `read_only_command`. The page follows the flag for what it cannot read, but keeps its own classification
+wherever it recognizes an effect (`rm`, `git push`).
+
+## Keep both assistant owners in conflicting Settings links (#27231)
+
+A Settings action can name its source assistant while its destination names another. Keep both claims in the
+URL and show the conflict before mounting the catalog, its scope bar, or extension discovery for Settings
+search. Rebuilding the unresolved link from the parsed view loses the conflict on reload and opens the current
+assistant's list.
+
+## Wait for the sidebar to finish opening before scrolling to a row (#27217)
+
+An expanding sidebar can clip its full-width layer while the list inside already reports valid row geometry.
+Use the shell's transition state to resume row scrolling after the opening commit, including when reduced
+motion skips the transition. A list's own transition events cannot report that its outer column has finished.
+
+## A box that scrolls itself needs every ancestor to stop growing (#27121)
+
+Personal To-dos put the shared calendar in a page container with `overflow-y-auto` and a child without `min-h-0`, so
+the day's 1,152 px axis stretched the page instead of scrolling inside its own box. Nothing looked broken in a test:
+the calendar's `scrollTop = …` (open at the moment or the first to-do) silently hit a box with nothing to scroll, the
+day opened at 0:00, and its head and All day row scrolled away with the page. A view that scrolls inside itself (an
+axis, a board) needs `min-h-0` on every flex ancestor and no scrolling ancestor; check it in a browser by comparing the
+inner box's `scrollHeight` with its `clientHeight` after the page loads.
+
 ## Apply Markdown rendering limits to blocks (#26219)
 
 An oversized card can make a reply exceed the parser's budget even when its prose is short. Split card fences with the Hub's
@@ -393,9 +424,10 @@ and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which gr
   a valid value: the "1" of a day "15" is already the 1st. A field that saves on `onChange` and disables itself while
   saving stores the half-typed day and takes the focus away before the next digit. Save typed changes on blur or Enter
   and a change with no key before it (the browser's picker) at once, and never disable a field mid-edit
-  (`PlanField` in `web/src/views/Todos.tsx`). A half-typed field reads `""` with `validity.badInput`: go back to the
+  (as in the former To-dos page's `PlanField`). A half-typed field reads `""` with `validity.badInput`: go back to the
   saved value, do not clear it. Chrome's first Tab out of the last segment stops on the picker button. Playwright's
-  `fill` sends no keys, so a test needs real `keyboard.type` (`web/e2e/todos-keyboard-layout.mjs`).
+  `fill` sends no keys, so a test needs real `keyboard.type`. See the original
+  [keyboard regression](https://github.com/nwverse/persona/blob/c9671191c614c4a066e1164854332e772fe02de0/web/e2e/todos-keyboard-layout.mjs).
 - A list hidden with `display: none` under a phone-width detail takes the focused row with it: the focus falls to
   `<body>`. Move it to the detail's Back when a row opens it, and back to that row on the way back (Back, Esc, the
   browser's Back). Chrome keeps a hidden scroller's offset but reads `scrollTop` as 0 while hidden and fires a scroll
@@ -567,9 +599,12 @@ number of entries in each first-screen chunk's `export{…}` between the two bui
 
 #3962's fix (a small module of its own) does not work for a chunk that may load before App, such as the Developing
 Persona recorder's: a module both it and App import becomes a new chunk on the first screen. The To-dos view's shadow
-reads `lib/todo-triage.ts` through App's re-export instead (`view-shadow.test.ts` fails on a value import there); a direct
+reads `lib/todo-triage.ts` through App's re-export instead (`todo-view-shadow.test.ts` fails on a value import there); a direct
 import split the triage out at about 700 B. Under `npm run dev` an edit to the triage then reloads the page rather than
 refreshing it in place.
+
+Moving a lazy entry also moves its path in `web/src/i18n/early-entries.json`. Vitest can resolve the new import even
+while the production build rejects the old catalog entry.
 
 ## A change's first-screen cost depends on the main it is measured on (#6348)
 
@@ -2056,3 +2091,26 @@ test: the fixture gave a due bucket's `todo_ids` as plain strings, and `TodoBoar
 branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run typecheck`; build wire ids in fixtures
 with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
 written.
+
+## A verdict on the session row reaches only the latest turn (#27007)
+
+The hub classifies a failed turn on the session row (`turn_error_kind`, `turn_error_resets_at`), and the chat draws that
+verdict on its last error line only. An earlier turn has just its transcript item. Since #26970 an Antigravity quota
+refusal is such an item (`API Error: Individual quota reached. … Resets in 91h5m36s.`): the latest turn read "Usage limit
+· resets …" while the one before it read the generic "Model request failed". When the hub reads a meaning from an
+error's text, the client reads the item's text with the same rule (`assistantwire.AgyQuotaText` and `agyQuotaLimit` in
+`web/src/lib/api-errors.ts`), and a relative reset counts from the item's own time, not from now.
+
+## Words someone typed are not Markdown; a stylesheet two pages share is one namespace (#27787)
+
+The public share page rendered the owner's messages through its Markdown renderer, and the Share dialog did the same in
+its snippets: `find … -not -path '*/.*'` lost both stars to emphasis, and `1) … 2) …` became a list that swallowed the
+next line, while the chat bubble showed them as typed. The answered-card receipt ran `plainMarkdown()` over a Bash
+approval's ask, which is the command itself. Render the owner's own messages as plain text (`white-space: pre-wrap`)
+wherever they are shown, and take a card's one-line ask from `interactionAskLine` (lib/inbox.ts): a tool approval's or a
+terminal prompt's text stays verbatim, only a question's or a plan's Markdown is stripped. A snippet the hub prepares for
+Markdown must keep its line breaks (devices `shareRecentSnippet`): run onto one line, a table is just pipes.
+
+The public viewer imports `src/ui/share-tokens.css`, so the dialog's `.share-footer` / `.share-footer-note` rules laid out
+the viewer's own footer (a stray dot pushed to the far end). Give an isolated page's elements class names the shared
+stylesheet does not use (`public-share/render.test.ts` checks the footer's against it).

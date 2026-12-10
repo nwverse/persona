@@ -115,8 +115,11 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	loc := zoneOf(cfg.Timezone)
 	web := s.webBase(ctx)
 	open, total := s.snapshotOpenTodos(ctx, web)
-	snapshot := prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String(), NoPhone: true, TasksKernel: cfg.tasksKernelOn(),
+	snapshot := prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String(), NoPhone: true,
 		Tasks: s.snapshotTasksIncludingRecent(ctx, web, false), OpenTodos: open, OpenTodosTotal: total, OpenTodosLoaded: open != nil}
+	if cfg.collaborationRolesOn() {
+		s.addSnapshotRoles(ctx, &snapshot)
+	}
 	if s.isMain(ctx, session) {
 		s.addSourceSyncToSnapshot(ctx, &snapshot)
 	}
@@ -216,14 +219,17 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	cfg := s.settings(ctx)
 	out := *snap
 	out.Now = time.Now().In(zoneOf(cfg.Timezone))
-	out.TasksKernel = cfg.tasksKernelOn()
 	if main && !background {
 		s.addSourceSyncToSnapshot(ctx, &out)
 	}
-	if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
-		out.ModelProfile.Lookup = lookup()
+	if cfg.collaborationRolesOn() {
+		s.addSnapshotRoles(ctx, &out)
+	} else {
+		if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
+			out.ModelProfile.Lookup = lookup()
+		}
+		out.DefaultCodingAgent = s.models().DefaultCodingAgentSummary(ctx)
 	}
-	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
 	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
 	// (never waiting for its lock), and numbered with the read: overlapping sends to one conversation may arrive out of
 	// order, and the node drops the older answer (node/assistant_context.go).
@@ -245,40 +251,13 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	return fitSnapshotWithin(out, autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev
 }
 
-// defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
-// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
-func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
-	b, err := s.models().ResolveModel(ctx, "agent.new")
-	if err != nil || b.Provider == "" {
-		return ""
+func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
+	profile, err := s.models().RoleSnapshot(ctx)
+	if err != nil || profile == nil {
+		return
 	}
-	name, ok := strings.CutPrefix(b.Provider, "launcher.")
-	if !ok || name == "" {
-		return ""
-	}
-	label := name
-	if managed, ok := s.models().ManagedNamed(ctx, name); ok {
-		display := cmp.Or(managed.DisplayName, name)
-		if agent := models.AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
-			label = display + " (" + agent + ")"
-		} else {
-			label = display
-		}
-	} else if agent := models.AgentDisplayName(models.InferAgentFromLauncherName(name)); agent != "" {
-		if strings.EqualFold(name, agent) {
-			label = agent
-		} else {
-			label = agent + " (" + name + ")"
-		}
-	}
-	parts := []string{label}
-	if b.Model != "" {
-		parts = append(parts, b.Model)
-	}
-	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
-		parts = append(parts, b.Effort)
-	}
-	return strings.Join(parts, " · ")
+	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.SetRoleCatalog(*profile, models.EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole)))
 }
 
 // backgroundSnapshot is snap for the background supervisor (#7315): without what only the main conversation acts on,

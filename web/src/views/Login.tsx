@@ -19,9 +19,10 @@ const PasswordLogin = lazy(() => import("./PasswordLogin").then((m) => ({ defaul
 // what went wrong, under the button of the form it came from (the link's, or the master key's)
 const formError = "text-center text-[12.5px] leading-snug text-red";
 
-// The platform paths the Help panel and the QR hint share, so the two never drift (UX review D1). Each path uses the
-// menu names of that platform's current Settings (web and Android nest Devices under Advanced; Apple is
-// Advanced › Devices & Pairing › Devices).
+// The platform paths the Help panel lists for the copy-a-sign-in-link flow (step 1): each uses the menu names of
+// that platform's current Settings (web and Android nest Devices under Advanced; Apple's link flow is
+// Advanced › Devices & Pairing › Devices › Connect a new device › Browser). The QR scan hint instead uses the
+// separate login.path_apple_scan_signin key for Apple's one-tap Settings-root scanner row (#26595).
 const PLATFORM_PATHS: readonly (readonly [string, string])[] = [
   ["login.platform_web", "login.path_web_devices"],
   ["login.platform_apple", "login.path_apple_devices"],
@@ -185,9 +186,11 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
                     {busy === "link" ? <Spinner /> : <Icon name="arrowRight" size={20} />}
                   </Button>
                 </div>
-                {/* Reserved error region: a fixed two-line slot so an error never pushes the method row down
-                    (round-2 finding 10). The copy is kept short enough for two lines at 390 px. */}
-                <p id="login-link-error" className={`mt-2 min-h-[2.25rem] ${formError}`} role="alert">
+                {/* The error takes its natural height only when there is one: a permanent two-line slot left a visible
+                    ~40 px hole under the field at rest (#27390). The paragraph stays mounted for aria and the
+                    tests, but an empty one has no height or top margin. The column is top-anchored (see the shell
+                    below), so the brand header and title never move when the line appears; editing clears it. */}
+                <p id="login-link-error" className={cx(formError, error && "mt-2")} role="alert">
                   {error}
                 </p>
               </form>

@@ -236,7 +236,12 @@ ci_run() {
         self.assertLess(smoke, pairing_flag)
         self.assertLess(pairing_flag, pairing_call)
         uploads = [step['with'] for step in steps if step.get('uses') == 'actions/upload-artifact@v4']
-        for suffix in ('/vision-demo.png', '/pairing/'):
+        selector = workflow.get('on', workflow.get(True))['workflow_dispatch']['inputs']['vision_journey']
+        self.assertEqual(selector['default'], 'pairing')
+        self.assertIn('navigation', selector['options'])
+        self.assertEqual(workflow['jobs']['vision']['env']['PERSONA_VISION_JOURNEY'],
+                         "${{ inputs.vision_journey || 'pairing' }}")
+        for suffix in ('/vision-demo.png', '/${{ env.PERSONA_VISION_JOURNEY }}/'):
             self.assertTrue(any(upload['path'].endswith(suffix) and upload['if-no-files-found'] == 'error'
                                 for upload in uploads))
 
@@ -250,8 +255,8 @@ ci_run() {
                 (source / (phase + '.png')).write_bytes(b'fixture frame')
             (source / 'hub.log').write_text('fixture log')
             dest = root / 'artifact'
-            command = ['bash', '-c', 'source "$1"; publish_pairing_frames "$2" "$3"', '--',
-                       str(ROOT / 'scripts/ci/vision_pairing.sh'), str(source), str(dest)]
+            command = ['bash', '-c', 'source "$1"; shift; publish_vision_frames "$@"', '--',
+                       str(ROOT / 'scripts/ci/vision_pairing.sh'), str(source), str(dest), *phases]
             subprocess.run(command, check=True)
             self.assertEqual(sorted(path.stem for path in dest.iterdir()), sorted(phases))
             for phase in phases:
@@ -386,7 +391,11 @@ ci_run() {
                              script.index('  IOS_COMMON=(xcodebuild')]
         self.assertIn('IOS_BUILD_SPEED=(GCC_GENERATE_DEBUGGING_SYMBOLS=NO COMPILER_INDEX_STORE_ENABLE=NO', build_speed)
         for lane in ('ios', 'ios-focused', 'ios-regressions'):
-            current = script.replace('ci_run "Download matching $platform 26.0 simulator runtime" 1200 python3 "$CI_ROOT/scripts/ci/apple_runtime.py" --platform "$platform" --download',
+            # The terminal VT package added native setup to every lane and a standalone package test.
+            current, terminal_vt_steps = re.subn(r"^  ci_run '[^'\n]*PersonaTerminalVT[^'\n]*' [^\n]+\n",
+                                                '', script, flags=re.M)
+            self.assertEqual(terminal_vt_steps, 4)
+            current = current.replace('ci_run "Download matching $platform 26.0 simulator runtime" 1200 python3 "$CI_ROOT/scripts/ci/apple_runtime.py" --platform "$platform" --download',
                                      'ci_run "Download matching $platform 26.0 simulator runtime" 1200 xcodebuild -downloadPlatform "$platform" -architectureVariant universal')
             current = current.replace('|vision', '')
             current = current.replace(device_split, '').replace(' && [ "$LANE" != ios ]; then', '; then')
@@ -1343,6 +1352,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
     PACKAGE_STEPS = (
         "PersonaSSH native tunnel integration tests",
         "PersonaCore strict-concurrency tests and C-binding fixture replay",
+        "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
         "PersonaWire unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
@@ -1900,8 +1910,10 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         expected_in_order = [
             "No CallKit in Apple sources and build settings",
             "Build PersonaCore XCFramework before package resolution",
+            "Build PersonaTerminalVT XCFramework before package resolution",
             "Generate Apple project",
             "PersonaSSH native tunnel integration tests",
+            "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",

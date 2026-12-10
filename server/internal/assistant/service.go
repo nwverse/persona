@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
@@ -35,9 +36,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
+	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -47,6 +52,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -129,11 +135,16 @@ type Options struct {
 // Service is the assistant. It implements Handler.
 type Service struct {
 	parkWatchSweep        sync.Mutex
+	agentWaitSweep        sync.Mutex
+	agentWaitWg           sync.WaitGroup
+	agentWaitWakeLocks    sync.Map   // todoID + NUL + review time: one delivery attempt per wait round
 	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 
-	toolVisibility   toolVisibilityBook
-	blockerReconcile todoBlockerReconciler
+	toolVisibility        toolVisibilityBook
+	goalSync              goalSyncBook
+	goalSyncReportFailure func(Todo, SessionRef, string) // tests observe the one supervisor notice
+	blockerReconcile      todoBlockerReconciler
 	// modules are the feature modules loaded (modules.go); nil, none.
 	modules *kernel.Kernel
 	// moduleSwitch is the same list as the provider seams read it (moduleswitch): recording's and Lark's layers.
@@ -152,7 +163,7 @@ type Service struct {
 	a2aLogicalWrites   chan struct{}
 	a2aWakes           a2aWakeBook
 	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
-	history            conversationHistoryBook
+	history            durableHistoryRef       // durable conversation history, made on first use (durablehistory_wire.go)
 	notifs             notificationBook
 	branches           branchBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
@@ -163,8 +174,6 @@ type Service struct {
 	herdrSessions HerdrSessions
 	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
 	orcaChats OrcaChats
-	// replyTranslations are the replies being translated block by block, and those just done (inbox_translate_stream.go).
-	replyTranslations replyTranslations
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,
@@ -339,8 +348,9 @@ type Service struct {
 	// (backgroundSignedOut).
 	born  time.Time
 	pubMu sync.Mutex
-	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
-	urgentWake chan struct{}
+	// urgentcallComponent is the urgent calls' component (urgentcall_wire.go: urgentcall() reads it, and makes it for
+	// a Service a test builds as a literal).
+	urgentcallComponent atomic.Pointer[urgentcall.Component]
 	// calls are the calls going on now on the owner's devices (live_calls.go).
 	calls liveCalls
 	seq   uint64
@@ -362,14 +372,14 @@ type Service struct {
 	titles           titleBook              // titles.go
 	extEvents        extEventBook           // extension_event.go
 	phoneKept        keptPhoneTools         // fleet_tools.go: the phone's tools as the hub last listed them
-	agentNames       agentNamingBook        // agent_naming.go
+	agentNames       agentNamingRef         // agentnaming_wire.go: the naming component, made at its first use
 	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
 	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
 	spawnedDone      spawnedDoneBook        // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
 	prefs            settingsBook           // profile.go
 	guard            dispatchGuardBook      // dispatch_guard.go
 	main             mainBook               // start.go
-	mainAutoCompact  mainAutoCompactBook    // main_auto_compact.go
+	mainAutoCompact  maincompact.Book       // main_auto_compact.go
 	archived         archiveBook            // conversations.go
 	tags             conversationTagsBook   // conversation_tags.go
 	directionFilings directionSessionsBook  // direction_sessions.go
@@ -590,7 +600,7 @@ func New(o Options) *Service {
 	// Off has added it already, a caller that names ids itself has not.
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
-		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
+		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
@@ -636,7 +646,7 @@ func New(o Options) *Service {
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
-	s.agentNamingRoutes()  // agent_naming_request.go
+	s.agentNaming().Routes()
 	s.questionReadRoutes() // question_reads.go
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
@@ -651,9 +661,9 @@ func New(o Options) *Service {
 	s.ruleSuggestionRoutes()
 	s.northStarRoutes()
 	s.selfCheckRoutes()
-	s.urgentCallRoutes() // urgent_call.go
-	s.liveCallRoutes()   // live_calls.go
-	s.attentionRoutes()  // attention.go
+	s.urgentcall().Routes() // urgentcall/urgent_call.go
+	s.liveCallRoutes()      // live_calls.go
+	s.attentionRoutes()     // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
 	s.directionOutsideRoutes()
@@ -696,9 +706,10 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
-	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
-	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
-	reg.Register(turnchanges.NewModule(s))                 // the Changed files card's switch (#23287)
+	reg.Register(source.NewModule(ownerWordsHost{s, s}))                                   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
+	reg.Register(hometerm.NewModule(ownerWordsHost{s, s}))                                 // home_terminal_read (#24424; listed: homeTerminalTools)
+	reg.Register(turnchanges.NewModule(s))                                                 // the Changed files card's switch (#23287)
+	reg.Register(promisecheck.NewModule(s, promiseCheckHost{s, s}, promisecheckadapt.IDs)) // untracked follow-up promises
 	registerAiSearch(reg, s)
 	s.resourceRoutes()
 	s.repositoryRoutes()
@@ -1126,9 +1137,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			}
 		}
 	}
-	if err == nil && startsSession(method) {
-		if started, ok := desktopStartCalled(params, res); ok {
-			s.nameDesktopStart(device, started) // a session it made in Claude's desktop app (desktop_start_naming.go)
+	if err == nil && agentnaming.StartsSession(method) {
+		if started, ok := agentnaming.DesktopStartCalled(params, res); ok {
+			s.agentNaming().NameDesktopStart(device, started) // a session it made in Claude's desktop app (agentnaming)
 		}
 	}
 	laterTaken(err == nil)
@@ -1296,7 +1307,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 		s.logf("assistant: push: %v", err)
 	} else {
 		s.noteCardResult(ctx, "", n, res) // its source is on ctx (withCard; card_layers.go)
-		if res.Held && isDecisionGateHeldReason(res.Reason) && !n.Asked && !callerRecordsNotification(src) {
+		if res.Held && pushgrade.IsDecisionGateHeldReason(res.Reason) && !n.Asked && !callerRecordsNotification(src) {
 			s.recordNotification(ctx, notificationEntry{
 				id:         n.ID,
 				kind:       assistantwire.NotificationKindNotifyUser,
@@ -1435,7 +1446,7 @@ func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[str
 func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
-	snap := Snapshot{Partial: partial, TasksKernel: cfg.tasksKernelOn()}
+	snap := Snapshot{Partial: partial, TasksKernel: true}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, d := range directions {
@@ -1518,6 +1529,7 @@ func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) 
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
 // carries too.
 func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string) {
+	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
 	s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
@@ -1567,6 +1579,7 @@ func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
 
 // turnStartedObserved: session r started a turn; row is the list's row that showed it (zero: the hub's own word).
 func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn bool, row startRow) {
+	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.quietTurnOver(r.MachineID, r.SessionID) // a turn with no output before this one is over (silent_turns.go)
 	s.taskWorking(ctx, r.MachineID, r.SessionID, row)
 	s.workStartedObserved(ctx, r.MachineID, r.SessionID, time.Now(), newTurn)
@@ -1628,7 +1641,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.afterSettle(context.WithoutCancel(ctx), s.limitFallbackTurnSettled, r.MachineID, r.SessionID)
 		// Main conversation idle automatic compaction (main_auto_compact.go).
 		s.noteMainAutoCompactTurnEnded(ctx, r.MachineID, r.SessionID)
-		s.afterSettle(context.WithoutCancel(ctx), s.mainAutoCompactTurnSettled, r.MachineID, r.SessionID)
+		s.scheduleMainAutoCompact(context.WithoutCancel(ctx), s.mainAutoCompactTurnSettled, r.MachineID, r.SessionID)
 	}
 	if !meeting {
 		s.spawnPinAfterTurn(ctx, r.MachineID, r.SessionID)
@@ -1681,6 +1694,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.noteNodeOnline(d.MachineID, time.Now())
 	s.toolLoopsChanged(d)
 	s.progressSessions(d, time.Now()) // what the working agents do, for no_progress (supervise_progress.go)
+	s.mainAutoCompactSessions(ctx, d.MachineID, d.Sessions)
 	if s.retractConfirmedStartUnknowns(ctx, d.Sessions) {
 		s.drainRelays(d.MachineID, d.Sessions)
 	}
@@ -1700,8 +1714,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.wakeConversationSwitches()        // queued Assistant conversation batch items (conversations_switch.go)
 	s.models().FollowStarts(ctx, d)     // the app's starts, for launcher health (launcher_health_starts.go)
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
-	s.agentNamesChanged(d)
-	s.mainAutoCompactSessions(ctx, d.MachineID, d.Sessions)
+	s.agentNaming().SessionsChanged(d)
 }
 
 func randomHex(n int) string {

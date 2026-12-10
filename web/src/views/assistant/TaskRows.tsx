@@ -1,3 +1,4 @@
+import { acceptanceRecheckText } from "./acceptance-recheck";
 import { TaskGoal, GoalReturn } from "./TaskGoal";
 // The Assistant's task rows and actions that only lazy parts draw: the trays' rows (In progress, Needs you, To verify,
 // Finished), a row's Retry / Continue / Remove, the side panel's task state, and the dock and questions strips the
@@ -53,8 +54,6 @@ const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) =>
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 const TaskSourceLabel = lazyPage(() => import("./TaskSourceLabel").then((m) => m.TaskSourceLabel));
 const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
-// The board, as the dock's "All" opens it (#4656): its code and its lib/task-board load then.
-const TaskBoard = lazyPage(() => import("./TaskBoard").then((m) => m.TaskBoard));
 export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
 // the Finished tray's rows, seeing one and its empty line come with its first opening, in the Parked rows' chunk (#10922)
 export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
@@ -359,6 +358,7 @@ function TaskProgressMeter({ meter: { value, total, source }, blocked, title, la
 /** The task's line in Needs you when no card of its agent stands for it: what it waits for (a waiting one's, `wait`,
  *  #11090). */
 export function waitsLabel(todo: Todo, status: TodoStatus, wait?: WaitReason): string {
+  if (todo.view?.reason === "stopped_unfinished") return t("assistant-tasks.stopped_unfinished_status");
   if (todo.wait != null) return waitSummary(todo.wait);
   if (todo.supervision?.state === "pending_review") return t("assistant-tasks.review_pending");
   if (todo.supervision?.state === "needs_user") return t("assistant-tasks.review_needs_user");
@@ -397,10 +397,11 @@ export function OpenEntry({ title, onOpen }: { title: string; onOpen: () => void
 /** One-click Pass row for a `user_check` task whose ask payload is absent (e.g. recovered or legacy ledger). */
 export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerContent }: { todo: Todo; rowKey?: string; countsOpenAttr?: { "data-counts-open"?: string }; verifyDrawerContent?: ReactNode }) {
   const [busy, setBusy] = useState(false);
+  const recheck = todo.supervision?.acceptance_recheck;
   const submitting = useRef(false);
   const note = todo.supervision?.reviews?.at(-1)?.note;
   const pass = () => {
-    if (submitting.current) return;
+    if (submitting.current || recheck) return;
     submitting.current = true;
     setBusy(true);
     const manager = verifyDrawerContent != null ? todo.manager : undefined;
@@ -429,12 +430,16 @@ export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerConten
   );
   return (
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
+      {recheck && <div role="status" data-acceptance-recheck className="w-full rounded-control border border-line bg-surface p-3 text-sm leading-relaxed">
+        <div className="font-medium text-ink">{acceptanceRecheckText(todo.supervision)}</div>
+        <div className="mt-1 text-label text-ink-2">{t(recheck.queued ? "assistant-brief.recheck_queued" : "assistant-brief.recheck_retrying")}</div>
+      </div>}
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
       <div className="w-full"><TaskGoal todo={todo} /><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
       <div data-verify-pass-actions className="flex w-full flex-wrap items-center gap-2 py-2">
         <GoalReturn todo={todo} disabled={busy} />
         <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
-        <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
+        <Button tone="primary" busy={busy} disabled={busy || !!recheck} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
       </div>
     </div>
   );
@@ -603,7 +608,7 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
   const manager = useShownManager();
   const plans = useFeed((s) => s.plans);
   const [menuFor, setMenuFor] = useState<{ todo: Todo; el: HTMLElement } | null>(null);
-  const [board, setBoard] = useState(false);
+  const main = useStore((s) => s.assistant?.main);
   const pillsRow = useSidewaysRow();
   // rows of strings and the store's own objects: a push about an agent or a card none of them shows draws nothing
   const agents = useStoreRows<DockAgent>((s) => dockAgents(
@@ -624,15 +629,14 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
   return (
     // Top-aligned, so a scrollbar an engine still draws under the pills cannot push "All" down from them (#1381).
     <div className="flex min-w-0 items-start gap-2" data-testid="task-dock">
-      <button
+      {mine > 0 && <button
         type="button"
         data-testid="task-dock-board"
-        aria-haspopup="dialog"
-        onClick={() => setBoard(true)}
+        onClick={() => navigate({ name: "todos", view: "list", ...(main !== conversation && { conversation, manager }) })}
         className={cx(capsule, "bg-field font-medium text-ink-2 hover:bg-hover")}
       >
-        {t("assistant-tasks.dock_all", { count: mine + agents.length })}
-      </button>
+        {t("assistant-tasks.all_tasks")}
+      </button>}
       {(going.length > 0 || agents.length > 0) && (
         // The scroller pads by the focus ring's width and takes it back, so the ring is not clipped and the row
         // stays a pill high.
@@ -687,7 +691,6 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
           items={[{ key: "remove", label: t("assistant-tasks.remove_ellipsis"), icon: "trash", danger: true, onSelect: () => removeTaskNow(menuFor.todo) }]}
         />
       )}
-      {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
     </div>
   );
 });

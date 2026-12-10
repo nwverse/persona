@@ -460,6 +460,15 @@ A CLI exit can leave a finished reply and running task entries in the export. A 
 arrive only after a user resumes the conversation. Check the live owner before counting those entries as work.
 Use the completed transcript for history and keep task outcomes tied to the native records.
 
+## Antigravity keeps an error that ends a turn out of its export (#26936)
+
+On a quota error (HTTP 429, `Individual quota reached` or `Third-party quota reached`) agy ends the turn about a second
+after the input. The CLI shows `⚠ <message>` and `Error ID: <conversation>-<step index>` on its screen and logs
+`agent executor error: …`. `transcript.jsonl` and `transcript_full.jsonl` skip that step index (agy 1.5.25–1.5.27), while
+503 capacity retries are exported as `API error (attempt N)` steps. A turn with nothing after its input is therefore not
+proof that the model returned nothing: read the screen's `Error ID` block before calling it empty, and accept it only for
+the pane's own conversation and an index after the input.
+
 ## Fold range reads carry the source history generation (#22899)
 
 - Logical conversations read folded steps from the runtime when durable history is stale. Return `history`, `from_seq`,
@@ -474,3 +483,14 @@ reachable machine, an empty page before sequence one identifies the source gener
 serve the requested item or page from the runtime and refill durable history from sequence zero.
 Check the generation on each source page before recording coverage. Frozen segments keep their
 pinned history. Text that quotes a truncation marker is valid message content.
+
+## Incremental re-reads must replace a synthetic tail, not merge beside it (#26915)
+
+A live synthetic projection can push `covered` past persisted history while the page reports `committed_to_seq`.
+When the line is persisted it may keep its `seq` but get a new item id, so merging by id leaves both copies: the user
+sees their message twice, and the first copy looks like a turn with no reply. An incremental read that starts at or
+below the watermark (or continues such a read page by page) is complete for its range: drop uncommitted items in
+`(max(watermark, from_seq), to_seq]` before merging, and let it settle the watermark once it reaches the tip. A live
+push above the watermark and an empty answer change nothing. Never cache the synthetic tail as committed history: an
+Android cache stores only the prefix up to the watermark, and a cache from an older build that holds two copies of one
+user message is cut before that line so catch-up reads it again.

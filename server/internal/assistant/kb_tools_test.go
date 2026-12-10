@@ -199,23 +199,18 @@ func TestKBGetCutsAResultPastTheCeiling(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	full := oldKBGet(t, e, kb.KindChat, "lark-big")
 	out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-big"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := e.Store.Path(kb.KindChat, "lark-big")
-	kept, cut, ok := strings.Cut(out, "[kb_get cut here")
-	if !ok || !strings.HasSuffix(kept, "\n") || !strings.HasPrefix(full, kept) {
-		t.Fatalf("not cut at a line's end:\n%s", out)
+	if len(out) > knowledge.DefaultKBGetMaxBytes || !utf8.ValidString(out) ||
+		!strings.Contains(out, "Path: "+path) || !strings.Contains(out, "[kb_get omitted ") ||
+		!strings.Contains(out, "pass offset=") || !strings.Contains(out, `"name": "Big group"`) {
+		t.Fatalf("bounded head+tail kb_get mismatch (len=%d):\n%s", len(out), out)
 	}
-	rest := full[len(kept):]
-	line := prompts.RenderKBGetCut(prompts.KBGetCut{Chars: utf8.RuneCountInString(rest), Tokens: knowledge.EstTokens(rest), Path: path})
-	if "[kb_get cut here"+cut != line+"\n" {
-		t.Errorf("cut line %q, want %q", "[kb_get cut here"+cut, line)
-	}
-	if n := knowledge.EstTokens(out); n > knowledge.GetMaxTokens || n < knowledge.GetMaxTokens-knowledge.GetCutReserve-knowledge.EstTokens(path)-50 {
-		t.Errorf("%d tokens after the cut", n)
+	if page, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-big", "offset": 200, "max_bytes": 2048}); err != nil || len(page) > 2048 || !strings.Contains(page, "[kb_get page offset=") {
+		t.Fatalf("paginated kb_get: len=%d err=%v\n%s", len(page), err, page)
 	}
 	if out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "chats", "id": "lark-small"}); err != nil || out != oldKBGet(t, e, kb.KindChat, "lark-small") {
 		t.Errorf("a small chat:\n%s (%v)", out, err)
@@ -323,7 +318,7 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	setTestExtensionTrust(t, ctx, store, "plain-reader", assistantwire.ExtensionTrustThirdParty, nil)
 	e := kbEng(t, s)
 	for _, d := range []kb.DocWrite{
-		{ID: "whoop-weekly-2026-w48", Title: "WHOOP Weekly 2026-W48", Summary: "Recovery 81%", Body: "HealthTokenSecret HRV 72ms", Category: "health"},
+		{ID: "wearable-weekly-2000-w01", Title: "Wearable Weekly 2000-W01", Summary: "Recovery 50%", Body: "HealthTokenSecret HRV 50ms", Category: "health"},
 		{ID: "finance-2026-11", Title: "Monthly Bills 2026-11", Body: "FinanceTokenSecret total 1200", Category: "finance"},
 		{ID: "private-note", Title: "Private Reflection", Body: "PrivateTokenSecret personal reflection", Sensitive: true},
 		{ID: "public-notes", Title: "Team Notes", Body: "PublicTokenOpen sprint retro", Category: "notes"},
@@ -343,9 +338,9 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 	// private-note is sensitive with no category (kbDocInfoUse: the information is not known): only an owner-trusted
 	// extension reads it, a granted third party no more than a plain one.
 	for ext, want := range map[string]map[string]bool{
-		"plain-reader":  {"whoop-weekly-2026-w48": false, "finance-2026-11": false, "private-note": false, "public-notes": true},
-		"health-reader": {"whoop-weekly-2026-w48": true, "finance-2026-11": false, "private-note": false, "public-notes": true},
-		"enkeep-memory": {"whoop-weekly-2026-w48": true, "finance-2026-11": true, "private-note": true, "public-notes": true},
+		"plain-reader":  {"wearable-weekly-2000-w01": false, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"health-reader": {"wearable-weekly-2000-w01": true, "finance-2026-11": false, "private-note": false, "public-notes": true},
+		"enkeep-memory": {"wearable-weekly-2000-w01": true, "finance-2026-11": true, "private-note": true, "public-notes": true},
 	} {
 		for id, read := range want {
 			if got := reads(ext, id); got != read {
@@ -354,20 +349,20 @@ func TestKBSensitiveDocsThroughTheRoot(t *testing.T) {
 		}
 	}
 
-	if out, err := s.toolKB(ctx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","kind":"docs","messages":false}`)); err != nil || !strings.Contains(out, "whoop-weekly-2026-w48") {
+	if out, err := s.toolKB(ctx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","kind":"docs","messages":false}`)); err != nil || !strings.Contains(out, "wearable-weekly-2000-w01") {
 		t.Fatalf("user assistant kb_search health: %q %v", out, err)
 	}
-	if out, err := s.toolKB(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"whoop-weekly-2026-w48"}`)); err != nil || !strings.Contains(out, "HealthTokenSecret") || !strings.Contains(out, "Recovery 81%") {
+	if out, err := s.toolKB(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"wearable-weekly-2000-w01"}`)); err != nil || !strings.Contains(out, "HealthTokenSecret") || !strings.Contains(out, "Recovery 50%") {
 		t.Fatalf("user assistant kb_get health: %q %v", out, err)
 	}
 	outwardCtx := withOutwardReader(ctx)
-	if out, err := s.toolKB(outwardCtx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","messages":false}`)); err != nil || strings.Contains(out, "whoop-weekly-2026-w48") {
+	if out, err := s.toolKB(outwardCtx, "kb_search", json.RawMessage(`{"query":"HealthTokenSecret","messages":false}`)); err != nil || strings.Contains(out, "wearable-weekly-2000-w01") {
 		t.Fatalf("outward kb_search leaked health doc: %q %v", out, err)
 	}
-	if out, err := s.toolKB(outwardCtx, "kb_list", json.RawMessage(`{"kind":"docs"}`)); err != nil || strings.Contains(out, "whoop-weekly-2026-w48") || !strings.Contains(out, "public-notes") {
+	if out, err := s.toolKB(outwardCtx, "kb_list", json.RawMessage(`{"kind":"docs"}`)); err != nil || strings.Contains(out, "wearable-weekly-2000-w01") || !strings.Contains(out, "public-notes") {
 		t.Fatalf("outward kb_list leaked sensitive doc: %q %v", out, err)
 	}
-	if _, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"whoop-weekly-2026-w48"}`)); !errors.Is(err, kb.ErrNotFound) {
+	if _, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"wearable-weekly-2000-w01"}`)); !errors.Is(err, kb.ErrNotFound) {
 		t.Fatalf("outward kb_get health doc = %v, want ErrNotFound", err)
 	}
 	if out, err := s.toolKB(outwardCtx, "kb_get", json.RawMessage(`{"kind":"docs","id":"public-notes"}`)); err != nil || !strings.Contains(out, "PublicTokenOpen") {

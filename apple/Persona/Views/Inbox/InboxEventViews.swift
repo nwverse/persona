@@ -804,13 +804,10 @@ struct InboxChainSection: View {
                     InboxBlockTitle(title: String(localized: "Timeline [Inbox Event Views 49991a]"))
                     Spacer(minLength: 0)
                     if count > 3 {
-                        Button(all ? String(localized: "Collapse") : String(localized: "Show all (\(count))")) {
+                        // Show All N / Show Less, N the timeline's whole length (3.10.1 `.all`, #23900).
+                        DisclosureButton(kind: .all(count), open: all, identifier: "inbox.chain.all") {
                             withAnimation(Theme.Motion.layout) { all.toggle() }
                         }
-                        .font(Theme.Font.captionMedium)
-                        .lineLimit(1)
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("inbox.chain.all")
                     }
                 }
                 ForEach(InboxEventText.chainRows(chain, expanded: all)) { e in
@@ -846,7 +843,8 @@ struct InboxChainSection: View {
                 // An entry that goes somewhere and has messages too: they open here with the chevron.
                 if target.navigates && unfolds(e) {
                     Button { toggle(e) } label: {
-                        ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand)
+                        // The entry's › opens where it goes: its fold is the in-place ⌄ / ⌃ (3.10.1).
+                        DisclosureChevron(open: open, style: .besideNavigation)
                             .font(Theme.Font.labelHeavy).foregroundStyle(.secondary)
                             .scaledFrame(width: Theme.Size.tapTarget, alignment: .trailing)
                             .contentShape(.rect)
@@ -885,7 +883,7 @@ struct InboxChainSection: View {
             }
             switch target {
             case .inline:
-                ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand).font(Theme.Font.labelHeavy).foregroundStyle(.tertiary)
+                DisclosureChevron(open: open).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
             case .nothing:
                 EmptyView()
             default:
@@ -1115,10 +1113,10 @@ struct InboxSourcePage: View {
     @Environment(AppModel.self) private var model
     @State private var slot: InboxItemSlotModel
 
-    init(route: InboxSourceRoute, accounts: [MailAccount]) {
+    init(route: InboxSourceRoute, accounts: [MailAccount], app: AppModel) {
         self.route = route
         self.accounts = accounts
-        _slot = State(initialValue: InboxItemSlotModel(item: route.item))
+        _slot = State(initialValue: InboxItemSlotModel(item: route.item, app: app))
     }
 
     private var item: InboxItem { route.item }

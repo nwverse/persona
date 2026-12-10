@@ -1,0 +1,162 @@
+import { PERSONA_SERVERS, stripLeadingContextBlocks } from "./compatibility";
+import { parseAPIError } from "./api-errors";
+import { injectedOf } from "./injected";
+import { hasOwnerRequestContext, sourceMetadataKind } from "./message-source";
+import type { Item, MessageSource } from "./types";
+
+// Full-caliber background folding in the main conversation (#7711's push grading): which rounds the owner need not see,
+// and which must stay visible. Pure functions shared by lib/turns.ts and the inline background grouping, so both read
+// one classification (docs/assistant/assistant.md "Background rounds"). `pushGrading` off keeps the older rules exactly.
+
+/** What a folded background round is. */
+export type BackgroundFoldCategory = "supervision" | "conversation" | "patrol" | "scheduled_task" | "extension" | "notice";
+
+export interface MainChatFoldSwitches {
+  isMain?: boolean;
+  /** `AssistantInfo.main_background_folded` is not off (lib/background-fold.ts). */
+  foldBackground?: boolean;
+  /** The hub's push grading switch (`hello.push_grading` / `push_grading`). */
+  pushGrading?: boolean;
+}
+
+/** Full-caliber folding runs only in the main conversation with both switches on; anything else keeps the old rules. */
+export function foldsMainChatBackground(s: MainChatFoldSwitches): boolean {
+  return s.isMain === true && s.foldBackground === true && s.pushGrading === true;
+}
+
+// Antigravity's single-underscore names for Persona's MCP servers (mcp_<server>_<tool>, mcp_<server>_<hex>_<tool>).
+const AGY_PERSONA_MCP_RE = new RegExp(`^mcp_(${[...PERSONA_SERVERS].join("|")})(?:_[0-9a-fA-F]{8,16})?_([a-z][a-z0-9_]*)$`);
+
+/** A tool's bare name when it is one of Persona's own (mcp__persona__x, Antigravity's mcp_persona_x, or a bare x). */
+function personaBareTool(rawName?: string): string | undefined {
+  const agy = rawName && AGY_PERSONA_MCP_RE.exec(rawName);
+  const name = agy ? `mcp__${agy[1]}__${agy[2]}` : rawName;
+  if (!name?.startsWith("mcp__")) return name;
+  const rest = name.slice(5), i = rest.lastIndexOf("__");
+  return i > 0 && PERSONA_SERVERS.has(rest.slice(0, i).replace(/^plugin_/, "")) ? rest.slice(i + 2) : undefined;
+}
+
+/** A receipt as JSON, tolerating a runtime's leading timestamp headers (`{` … `}` taken as written). */
+export function receiptOf(result: Item | undefined): Record<string, unknown> | undefined {
+  const text = result?.text ?? "", start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    const value: unknown = JSON.parse(text.slice(start, end + 1));
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch { return undefined; }
+}
+
+const INTERRUPT_MARKERS = new Set(["已中断", "Interrupted", "中断しました"]); // i18n-ignore: transcript markers
+const RETRY_SUFFIX = "（正在重试）"; // i18n-ignore: transcript.APIRetrying
+
+/** A terminal (not retrying) API error, an interruption or a refusal: the round must stay visible. */
+function terminalNotice(it: Item): boolean {
+  if (it.model_refusal) return true;
+  const text = it.kind === "notice" && !it.task && !it.wake ? it.text?.trimEnd() ?? "" : "";
+  return !!text && (INTERRUPT_MARKERS.has(text) || !text.endsWith(RETRY_SUFFIX) && parseAPIError(text) !== null);
+}
+
+/** A round holding a successful `schedule_run_quiet` (`{"quiet":true}`): the run ended with nothing to report. */
+function quietScheduledRun(items: readonly Item[], results?: ReadonlyMap<string, Item>): boolean {
+  return items.some((it) => it.kind === "tool_use" && personaBareTool(it.tool_name) === "schedule_run_quiet" && it.tool_use_id
+    && !results?.get(it.tool_use_id)?.is_error && receiptOf(results?.get(it.tool_use_id))?.quiet === true);
+}
+
+/** An explicit P1 notify_user without the owner's own words: background news either classifier may fold. */
+export const backgroundNewsNotice = (use: Item): boolean => use.tool_input?.push_level === "P1" && !use.tool_input?.owner_quote;
+
+/** Any signal the round is the owner's (asked, escalated, really notified, an error): never folded. */
+function ownerSignal(items: readonly Item[], results?: ReadonlyMap<string, Item>): boolean {
+  for (const it of items) {
+    if (it.supervisionUser || it.supervision_user || it.fold?.supervision_user || terminalNotice(it)) return true;
+    if (it.kind !== "tool_use") continue;
+    const name = personaBareTool(it.tool_name);
+    const result = it.tool_use_id ? results?.get(it.tool_use_id) : undefined;
+    if (name === "ask_user" || name === "urgent_call") return true;
+    if (result?.is_error) continue;
+    // An explicit P1 notice without the owner's own words is background news; anything else rings the owner.
+    if (name === "notify_user") { if (backgroundNewsNotice(it)) continue; return true; }
+    if (name === "supervision_finish") {
+      if (it.tool_input?.visibility === "user" || receiptOf(result ?? it)?.visibility === "user") return true;
+    } else if (name === "task_review") {
+      if (it.tool_input?.verdict === "needs_user") return true;
+      if (it.tool_input?.verdict === "accepted" && (it.tool_input?.user_check === true || receiptOf(result ?? it)?.background !== true)) return true;
+    } else if (name === "ask_escalate" && receiptOf(result ?? it)?.background !== true) {
+      // The internal custody-chain climb reports {"background":true}: nobody above is the owner.
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface BackgroundRound {
+  /** The round's items in arrival order, its opening input first; its display provenance (lib/message-source.ts). */
+  items: readonly Item[];
+  source?: MessageSource;
+  results?: ReadonlyMap<string, Item>;
+}
+
+// The original ask_later receipt is the same in every locale. Only card_wake_retry's outer prelude is localized.
+const CARD_ANSWER_HEADER = /^🔔 你 \d{2}-\d{2} \d{2}:\d{2} 用 ask_user 问过用户（wait: false，当时没有等回答）：$/u; // i18n-ignore: transcript marker
+const CARD_ANSWER_MARKER = "用户在卡片上回答了："; // i18n-ignore: transcript marker
+const CARD_ANSWER_NEXT = "照用户的回答接着做，做了什么、还要用户做什么，简短告诉用户。"; // i18n-ignore: transcript marker
+const CARD_ANSWER_PARTIAL = "当时问了几个问题，上面没列出的用户没有答，需要的话再问（ask_user）。"; // i18n-ignore: transcript marker
+const CARD_ANSWER_FOOTER = "（这是 Persona 的通知，不是用户在这里发的消息。）"; // i18n-ignore: transcript marker
+const CARD_ANSWER_RETRY = new Set([
+  "The previous turn left this card unhandled. Take action in this turn. Check whether the user's choice was already carried out before proceeding, and tell the user the result.",
+  "上一个回合没有处理这张卡片。请在本回合处理。先核对用户选定的操作是否已执行，再继续处理并告诉用户结果。", // i18n-ignore: transcript marker
+  "前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。", // i18n-ignore: transcript marker
+]);
+const CARD_ANSWER_RELAY_ID = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
+
+function cardAnswerBullets(text: string): string[] {
+  if (!text.startsWith("- ")) return [];
+  const bullets = text.slice(2).split("\n- ");
+  return bullets.every((entry) => !/\n(?! {6})/.test(entry)) ? bullets : [];
+}
+
+/** The complete manager-authored receipt can recover owner provenance from old Persona notices. */
+function hasHistoricalCardAnswer(input: Item): boolean {
+  const raw = input.text ?? "";
+  const clientId = input.client_msg_id;
+  if (input.from || clientId && !CARD_ANSWER_RELAY_ID.test(clientId)) return false;
+  const metadata = sourceMetadataKind(raw);
+  if (metadata.found && metadata.kind !== "notice" || clientId && metadata.relayId && clientId !== `segment-once:${metadata.relayId}`) return false;
+  const sections = stripLeadingContextBlocks(raw).trim().split("\n\n");
+  if (CARD_ANSWER_RETRY.has(sections[0])) sections.shift();
+  if (sections.length !== 4) return false;
+  const [questions, answers, next, footer] = sections;
+  const headerEnd = questions.indexOf("\n");
+  if (headerEnd < 0 || !CARD_ANSWER_HEADER.test(questions.slice(0, headerEnd))
+      || !cardAnswerBullets(questions.slice(headerEnd + 1)).length || footer !== CARD_ANSWER_FOOTER
+      || next !== CARD_ANSWER_NEXT && next !== CARD_ANSWER_NEXT + CARD_ANSWER_PARTIAL
+      || !answers.startsWith(CARD_ANSWER_MARKER + "\n")) return false;
+  const choices = cardAnswerBullets(answers.slice(CARD_ANSWER_MARKER.length + 1));
+  return choices.length > 0 && choices.every((choice) => choice.includes(" → "));
+}
+
+/** Owner provenance keeps the entire round inline, including while the assistant is still replying. */
+export function ownerVisibleBackgroundRound({ items, source }: BackgroundRound): boolean {
+  if (!source) return false;
+  if (source.owner_subscribed === true || source.owner_quoted === true) return true;
+  if (source.kind !== "notice" || source.title !== "Persona") return false;
+  const input = items.find((it) => it.role === "user" && it.kind === "text");
+  return !!input && hasHistoricalCardAnswer(input);
+}
+
+/** The category this round folds under; undefined (fail-visible) keeps it: an unknown source, an owner signal, an
+ *  unmarked legacy reminder, or a notice that is not done. */
+export function backgroundFoldCategory(round: BackgroundRound): BackgroundFoldCategory | undefined {
+  const { items, source, results } = round;
+  if (!items.length || ownerVisibleBackgroundRound(round) || ownerSignal(items, results)) return undefined;
+  const input = items.find((it) => it.role === "user" && it.kind === "text"), injected = input ? injectedOf(input) : null;
+  if (source?.kind === "supervision" || !source && injected?.state === "supervise") return "supervision";
+  // A relay carrying the owner's own quoted request is a directed request, not progress news.
+  if (source?.kind === "conversation") return input && hasOwnerRequestContext(input.text ?? "") ? undefined : "conversation";
+  // Only a run delivered as "asked" (or one that ended quietly) is safe: unmarked may be the owner's reminder.
+  if (source?.kind === "patrol" || source?.kind === "followup") return source.push === "asked" || quietScheduledRun(items, results) ? "patrol" : undefined;
+  if (source?.kind === "scheduled_task") return "scheduled_task";
+  if (injected?.kind === "extension_event") return injected.state === "info" ? "extension" : undefined;
+  if (injected?.kind === "task_notice") return injected.state === "done" ? "notice" : undefined;
+  return source?.kind === "notice" ? "notice" : undefined;
+}

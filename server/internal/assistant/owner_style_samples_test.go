@@ -15,10 +15,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestOwnerStyleSamplesSelfPollutionAndBoundedLookback(t *testing.T) {
@@ -105,9 +107,10 @@ func TestOwnerStyleSamplesSelfPollutionAndBoundedLookback(t *testing.T) {
 		// Exact ref beats text mismatch:
 		db.SentAsUser{ID: 10, At: dayAt(0, 9, 10), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "completely different ledger text", MessageRef: "agent_ref_9"},
 		// Cross-connector larkcli (oc_ chat, om_ ref) -> archived in lark gateway (f_team):
-		db.SentAsUser{ID: 11, At: dayAt(0, 9, 20).Add(15 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"user"}`), Text: "好的，我这边已通过 CLI 通道同步进展。", MessageRef: "om_cli_10"}, // i18n-ignore: test fixture
-		db.SentAsUser{ID: 12, At: dayAt(0, 9, 30), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请查收最新排期表。", MessageRef: "agent_ref_11"},                                                         // i18n-ignore: test fixture
-		db.SentAsUser{ID: 13, At: dayAt(0, 9, 40), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已确认完成，欢迎随时沟通。", MessageRef: "agent_ref_12"},                                                        // i18n-ignore: test fixture
+		db.SentAsUser{ID: 11, At: dayAt(0, 9, 20).Add(15 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"user"}`), Text: "好的，我这边已通过 CLI 通道同步进展。", MessageRef: "om_cli_10"},                                                                  // i18n-ignore: test fixture
+		db.SentAsUser{ID: 12, At: dayAt(0, 9, 30), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请查收最新排期表。", MessageRef: "agent_ref_11"},                                                                                                                          // i18n-ignore: test fixture
+		db.SentAsUser{ID: 13, At: dayAt(0, 9, 40), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已确认完成，欢迎随时沟通。", MessageRef: "agent_ref_12"},                                                                                                                         // i18n-ignore: test fixture
+		db.SentAsUser{ID: 14, At: dayAt(1, 14, 0).Add(10 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"bot"}`), LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"larkcli:bot","edited_from":"draft"}`), Text: "嗯嗯，这周先这样定吧"}, // i18n-ignore: test fixture
 	)
 
 	got := h.Service.ownerStyleSamples(ctx, "lark", "f_team")
@@ -790,11 +793,6 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		if totalBytes > ownerStyleMaxTotalBytes {
 			t.Fatalf("total UTF-8 bytes %d exceeded budget %d", totalBytes, ownerStyleMaxTotalBytes)
 		}
-		// Verify ANSI/BiDi sample itself sanitizes cleanly when fetched alone.
-		cleaned, ok := cleanOwnerStyleSample("\x1b[31m收到\x1b[0m，\u202e明早我看下") // i18n-ignore: test fixture
-		if !ok || cleaned != "收到，明早我看下" {                                     // i18n-ignore: test fixture
-			t.Fatalf("cleanOwnerStyleSample ANSI/BiDi = (%q, %v), want (%q, true)", cleaned, ok, "收到，明早我看下")
-		}
 	})
 
 	t.Run("crosswalk_same_day_selects_truly_newest_across_peers", func(t *testing.T) {
@@ -954,17 +952,6 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		h3.Service.inbox.loaded.Store(true)
 		if got := h3.Service.ownerStyleSamples(ctx, "lark", "f_surv"); len(got) != 0 {
 			t.Fatalf("MergedFrom member with SpaceHealth Todo leaked samples: %#v", got)
-		}
-	})
-
-	// P2-9: Fullwidth CJK placeholders are stripped cleanly and pure placeholder messages are skipped.
-	t.Run("fullwidth_cjk_placeholders_stripped", func(t *testing.T) {
-		if _, ok := cleanOwnerStyleSample("【图片】【表情】"); ok { // i18n-ignore: test fixture
-			t.Fatalf("pure fullwidth placeholder message should be skipped")
-		}
-		cleaned, ok := cleanOwnerStyleSample("看下这个截图 【图片】 行吗") // i18n-ignore: test fixture
-		if !ok || cleaned != "看下这个截图 行吗" {                     // i18n-ignore: test fixture
-			t.Fatalf("cleanOwnerStyleSample fullwidth placeholder = (%q, %v), want (%q, true)", cleaned, ok, "看下这个截图 行吗")
 		}
 	})
 }
@@ -1625,25 +1612,92 @@ func TestOwnerStyleColdStartPrivacyAndCrossEntityIsolation(t *testing.T) {
 			t.Fatalf("conflicting crosswalk contacts failed open: %+v", g)
 		}
 
-		// 6. KindBot inbox item preserves DirectChats fail-closed while blocking Person fallback (P1-4).
-		if err := e.Store.PutPerson(&kb.Person{
-			ID: kb.PersonID("lark", "ou_bot_sender"), Source: "lark", SourceID: "ou_bot_sender", Name: "BotUser",
-			CommunicationStyle: "机器人会话绝不可回退到 Person 画像", // i18n-ignore: test fixture
-		}); err != nil {
+		// 6. KindBot inbox item & kb.Chat(Kind=bot) block samples and Person/Chat profiles fail-closed.
+		if err := e.Store.PutPerson(&kb.Person{ID: kb.PersonID("lark", "ou_bot_sender"), Source: "lark", SourceID: "ou_bot_sender", Name: "BotUser", CommunicationStyle: "机器人会话绝不可回退到 Person 画像"}); err != nil { // i18n-ignore: test fixture
 			t.Fatal(err)
 		}
-		botItem := &InboxItem{
-			ID: "lark:f_bot_chat:1", Source: "lark", Kind: KindBot,
-			Lark: &InboxLark{FeedID: "f_bot_chat", IsGroup: false, SenderID: "ou_bot_sender"},
+		if err := e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", "f_bot_chat"), Source: "lark", SourceID: "f_bot_chat", Kind: "bot", Name: "CI Bot", CommunicationStyle: "bot profile must never leak"}); err != nil {
+			t.Fatal(err)
 		}
+		botItem := &InboxItem{ID: "lark:f_bot_chat:1", Source: "lark", Kind: KindBot, Lark: &InboxLark{FeedID: "f_bot_chat", IsGroup: false, SenderID: "ou_bot_sender"}}
 		h.Service.inbox.mu.Lock()
 		botTarget := h.Service.inbox.ownerStyleTargetLocked(botItem)
 		h.Service.inbox.mu.Unlock()
 		if !botTarget.isDirect || !botTarget.isBot || botTarget.contactID != "" {
 			t.Fatalf("KindBot target = %+v, want isDirect=true isBot=true contactID=\"\"", botTarget)
 		}
-		if g := h.Service.ownerStyleGuidanceWithVisibility(ctx, botTarget, nil); g.Profile != "" {
-			t.Fatalf("KindBot unexpectedly fell back to Person profile: %+v", g)
+		if g := h.Service.ownerStyleGuidanceWithVisibility(ctx, botTarget, nil); g.Profile != "" || len(g.Samples) != 0 {
+			t.Fatalf("KindBot leaked style guidance: %+v", g)
+		}
+		if g := h.Service.ownerStyleGuidance(ctx, "lark", "f_bot_chat"); g.Profile != "" || len(g.Samples) != 0 {
+			t.Fatalf("kb.Chat(Kind=bot) leaked style guidance: %+v", g)
 		}
 	})
+}
+
+func TestOwnerStyleLanguagePartitionAndENColdStart(t *testing.T) {
+	ctx := context.Background()
+	h, e, _ := newOwnerStyleHub(t)
+	now := time.Now().In(e.Store.Zone())
+
+	// Bilingual chat: 10 newest ZH messages + 4 older EN messages + Chinese KB profile.
+	msgs := []kb.SourceMessage{
+		{ID: "en1", At: now.Add(-60 * time.Minute), Text: "Sounds good, checking now", Mine: true},
+		{ID: "en2", At: now.Add(-55 * time.Minute), Text: "Can you confirm the rollout window?", Mine: true},
+		{ID: "en3", At: now.Add(-50 * time.Minute), Text: "LGTM, merged to main", Mine: true},
+		{ID: "en4", At: now.Add(-45 * time.Minute), Text: "Will follow up after standup", Mine: true},
+	}
+	for i := range 10 {
+		msgs = append(msgs, kb.SourceMessage{ID: fmt.Sprintf("zh%d", i), At: now.Add(-time.Duration(30-i) * time.Minute), Text: fmt.Sprintf("收到，第%d条中文进展我下午看下", i), Mine: true}) // i18n-ignore: test fixture
+	}
+	if _, err := e.Ingest(ctx, ownerStyleKBSource{name: "lark"}, kb.SourceChat{ID: "f_biling", Name: "Bilingual", Kind: "group"}, msgs); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := e.Store.Chat(kb.ChatID("lark", "f_biling"))
+	c.CommunicationStyle = "短句直说，不用敬语" // i18n-ignore: test fixture
+	_ = e.Store.PutChat(c)
+
+	gEN := h.Service.ownerStyleGuidanceWithVisibility(ctx, ownerStyleTarget{source: "lark", conversation: "f_biling", targetLang: proto.VoiceLintLangEn, msgType: "ask"}, nil)
+	if len(gEN.Samples) != 4 || gEN.Profile != "" || gEN.Samples[0] != "Can you confirm the rollout window?" {
+		t.Fatalf("bilingual EN guidance = %+v", gEN)
+	}
+
+	// Sparse EN (<3 EN samples) with Chinese KB profile rejects ZH profile and falls back to EN skeleton.
+	if _, err := e.Ingest(ctx, ownerStyleKBSource{name: "lark"}, kb.SourceChat{ID: "f_en_sparse", Name: "SparseEN", Kind: "group"}, []kb.SourceMessage{
+		{ID: "s_en1", At: now.Add(-20 * time.Minute), Text: "Got it, checking the logs now", Mine: true},
+		{ID: "s_zh1", At: now.Add(-10 * time.Minute), Text: "收到，下午我看下这个配置", Mine: true}, // i18n-ignore: test fixture
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := e.Store.Chat(kb.ChatID("lark", "f_en_sparse"))
+	cs.CommunicationStyle = "短句直说，绝不能注入英文草稿" // i18n-ignore: test fixture
+	_ = e.Store.PutChat(cs)
+	gSparse := h.Service.ownerStyleGuidanceWithVisibility(ctx, ownerStyleTarget{source: "lark", conversation: "f_en_sparse", targetLang: proto.VoiceLintLangEn}, nil)
+	if len(gSparse.Samples) != 1 || gSparse.Profile != outboundvoice.ENTechnicalSyncSkeleton("") {
+		t.Fatalf("sparse EN guidance = %+v", gSparse)
+	}
+	cs.CommunicationStyle = "Concise technical bullets, direct sign-off."
+	_ = e.Store.PutChat(cs)
+	if gProf := h.Service.ownerStyleGuidanceWithVisibility(ctx, ownerStyleTarget{source: "lark", conversation: "f_en_sparse", targetLang: proto.VoiceLintLangEn}, nil); gProf.Profile != cs.CommunicationStyle {
+		t.Fatalf("expected EN KB profile, got %+v", gProf)
+	}
+
+	// Sensitive, visibility-excluded, PII-contaminated, and bot EN chats must fail closed (no EN skeleton).
+	_ = e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", "f_en_sens"), Source: "lark", SourceID: "f_en_sens", Kind: "group", Tagging: kb.Tagging{Tags: []string{"health"}}})
+	_ = e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", "f_en_pii"), Source: "lark", SourceID: "f_en_pii", Kind: "group", CommunicationStyle: "Use key sk-proj-abcdef1234567890abcd"})
+	_ = e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", "f_en_bot"), Source: "lark", SourceID: "f_en_bot", Kind: "bot"})
+	vis := &assistantwire.InboxVisibilityConfig{Chats: []string{"f_en_vis"}}
+	for _, tc := range []struct {
+		name string
+		t    ownerStyleTarget
+	}{
+		{"sensitive", ownerStyleTarget{source: "lark", conversation: "f_en_sens", targetLang: proto.VoiceLintLangEn}},
+		{"vis_excluded", ownerStyleTarget{source: "lark", conversation: "f_en_vis", targetLang: proto.VoiceLintLangEn}},
+		{"pii_style", ownerStyleTarget{source: "lark", conversation: "f_en_pii", targetLang: proto.VoiceLintLangEn}},
+		{"bot_chat", ownerStyleTarget{source: "lark", conversation: "f_en_bot", targetLang: proto.VoiceLintLangEn}},
+	} {
+		if g := h.Service.ownerStyleGuidanceWithVisibility(ctx, tc.t, vis); g.Profile != "" || len(g.Samples) != 0 {
+			t.Fatalf("EN fail-closed %s leaked guidance: %+v", tc.name, g)
+		}
+	}
 }

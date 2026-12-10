@@ -306,10 +306,11 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 			Machine: m.ID, Workdir: cwd, Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
 			Capability: "readonly", ReadonlyWork: true,
 		},
-		DraftFn:           launchadapt.DraftFromSessionReview,
-		Caller:            assistantwire.LaunchCallerInput{Ceiling: "readonly", ParentMachine: m.ID, ParentSession: c.SessionID, Outbound: "denied"},
-		SkipModelDefaults: true,
-		OutAgent:          &startAgent,
+		DraftFn:            launchadapt.DraftFromSessionReview,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "readonly", ParentMachine: m.ID, ParentSession: c.SessionID, Outbound: "denied"},
+		SkipModelDefaults:  true,
+		KeepLegacyDefaults: true,
+		OutAgent:           &startAgent,
 	})
 	rcancel()
 	if err == nil {
@@ -419,7 +420,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	resolved.Workdir = snap.Path
 	prompt := prompts.RenderAgentReview(prompts.AgentReview{
 		Language: answerLanguage(string(lang)), Title: c.Title,
-		Ask: ask, Scope: scope, Diff: diff, Omitted: omitted,
+		Ask: ask, Scope: scope, Diff: diff, Omitted: omitted, DiffHealth: codereview.PromptDiffHealth(*rev, omitted),
 	})
 	params := map[string]any{
 		"cwd": snap.Path, "permission_mode": "plan", "prompt": prompt,

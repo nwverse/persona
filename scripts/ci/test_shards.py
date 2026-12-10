@@ -606,12 +606,12 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(run_grouped.call_args.kwargs["timeout"], 9.0)
 
     def test_diagnostic_tail_keeps_last_lines_and_redacts_paths_and_secrets(self):
-        text = "\n".join([f"compile progress line {i} /home/ci-runner/checkout/server/pkg{i}" for i in range(100)])
+        text = "\n".join([f"compile progress line {i} /home/runner/checkout/server/pkg{i}" for i in range(100)])
         tail = server.diagnostic_tail(text, max_lines=10, max_chars=4000)
         self.assertIn("compile progress line 99", tail)
         self.assertIn("compile progress line 90", tail)
         self.assertNotIn("compile progress line 0", tail)
-        self.assertNotIn("/home/ci-runner", tail)
+        self.assertNotIn("/home/runner", tail)
         self.assertIn("/home/<user>", tail)
         secret = server.diagnostic_tail("token=abc123secret-value\npassword: hunter2\nnormal line", max_lines=10)
         self.assertNotIn("abc123secret-value", secret)
@@ -658,6 +658,19 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(build_save["if"],
                          "${{ !cancelled() && " + main_dispatch + " && steps.go-build-cache.outputs.cache-hit != 'true' && "
                          "(steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}")
+
+        build_steps = workflow["jobs"]["build"]["steps"]
+        for job_steps in (steps, build_steps):
+            setup_go = next(step for step in job_steps if step.get("uses") == "actions/setup-go@v5")
+            self.assertIs(setup_go["with"]["cache"], False)
+        build_caches = [step for step in build_steps if step.get("uses", "").startswith("actions/cache")]
+        self.assertEqual([step["uses"] for step in build_caches], ["actions/cache/restore@v4"] * 2)
+        build_module, build_objects = build_caches
+        self.assertEqual(build_module["with"], module_restore["with"])
+        self.assertEqual(build_objects["with"]["path"], build_restore["with"]["path"])
+        self.assertEqual(build_objects["with"]["key"], build_restore["with"]["key"])
+        self.assertEqual(build_objects["with"]["restore-keys"].splitlines(),
+                         build_restore["with"]["restore-keys"].splitlines()[:2])
 
 
 # Synthetic go -> compile process tree for the group-reaping tests. The driver stands in for the `go test` wrapper
@@ -716,7 +729,7 @@ except BaseException:
 WARM_TAIL_DRIVER_SOURCE = """\
 import sys, time
 for i in range(6):
-    print(f"warm compile marker {i} /home/ci-runner/build/pkg{i}.go", flush=True)
+    print(f"warm compile marker {i} /home/runner/build/pkg{i}.go", flush=True)
 print("warm stderr marker", file=sys.stderr, flush=True)
 time.sleep(30)
 """
@@ -912,7 +925,7 @@ class ServerProcessGroupReapTests(unittest.TestCase):
             self.assertIn("warm compile marker 5", text)
             self.assertIn("warm stderr marker", text)
             self.assertIn("redacted, bounded", text)
-            self.assertNotIn("/home/ci-runner", text)
+            self.assertNotIn("/home/runner", text)
             self.assertIn("/home/<user>", text)
 
     def test_run_commands_reaps_a_worker_group_when_result_handling_raises(self):

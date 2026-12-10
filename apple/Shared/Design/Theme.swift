@@ -339,6 +339,60 @@ nonisolated enum Theme {
         static let immersive = Color.black
     }
 
+    #if os(iOS)
+    /// Conversation image export (`ChatExportRenderer`, `ChatExportSheet`, #26837): floating card canvas, hairline
+    /// border, elevation shadow, irreversible solid/mosaic redaction tones and subtle diagonal watermark ink.
+    enum Export {
+        static let canvasLight = UIColor(red: 0.949, green: 0.957, blue: 0.973, alpha: 1)
+        static let canvasDark = UIColor(red: 0.055, green: 0.059, blue: 0.075, alpha: 1)
+        static let cardLight = UIColor.white
+        static let cardDark = UIColor(red: 0.102, green: 0.106, blue: 0.125, alpha: 1)
+        static let cardBorderLight = UIColor(white: 0, alpha: 0.06)
+        static let cardBorderDark = UIColor(white: 1, alpha: 0.09)
+        static let shadowLight = UIColor(white: 0, alpha: 0.08)
+        static let shadowDark = UIColor(white: 0, alpha: 0.42)
+        static let shadowBlurLight: CGFloat = 14
+        static let shadowBlurDark: CGFloat = 18
+        static let shadowOffsetYLight: CGFloat = 4
+        static let shadowOffsetYDark: CGFloat = 6
+
+        /// Irreversible solid redaction bar ink on standard card surfaces.
+        static let solidMaskLight = UIColor(red: 0.173, green: 0.176, blue: 0.196, alpha: 0.88)
+        static let solidMaskDark = UIColor(red: 0.722, green: 0.733, blue: 0.769, alpha: 0.80)
+        static let solidMaskBubbleAlpha: CGFloat = 0.82
+
+        /// Deterministic neutral tones for irreversible mosaic cells on light and dark cards.
+        static let mosaicLightPalette: [UIColor] = [
+            UIColor(red: 0.820, green: 0.831, blue: 0.855, alpha: 1),
+            UIColor(red: 0.690, green: 0.706, blue: 0.741, alpha: 1),
+            UIColor(red: 0.557, green: 0.573, blue: 0.612, alpha: 1),
+            UIColor(red: 0.420, green: 0.435, blue: 0.478, alpha: 1),
+        ]
+        static let mosaicDarkPalette: [UIColor] = [
+            UIColor(red: 0.255, green: 0.267, blue: 0.302, alpha: 1),
+            UIColor(red: 0.337, green: 0.353, blue: 0.396, alpha: 1),
+            UIColor(red: 0.439, green: 0.455, blue: 0.506, alpha: 1),
+            UIColor(red: 0.549, green: 0.569, blue: 0.620, alpha: 1),
+        ]
+        static let mosaicBubbleAlphas: [CGFloat] = [0.22, 0.38, 0.54, 0.70]
+        static let mosaicBorderLight = UIColor(white: 0, alpha: 0.12)
+        static let mosaicBorderDark = UIColor(white: 1, alpha: 0.14)
+        static let mosaicCellPoints: CGFloat = 3.5
+
+        /// Diagonal tiled watermark ink, angle and brick-grid spacing.
+        static let watermarkLight = UIColor(red: 0.11, green: 0.13, blue: 0.18, alpha: 0.075)
+        static let watermarkDark = UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 0.085)
+        static let watermarkAngle: CGFloat = -28 * .pi / 180
+        static let watermarkStepX: CGFloat = 176
+        static let watermarkStepY: CGFloat = 108
+        static let watermarkFontSize: CGFloat = 13
+        static let watermarkTracking: CGFloat = 0.6
+
+        /// Export sheet control dock constraints for accessibility text sizes.
+        static let controlsMaxHeight: CGFloat = 340
+    }
+    #endif
+
     /// The type scale: every text in the app is one of these levels, all Dynamic Type text styles, so they follow the
     /// system's text size and the app's own Small / Standard / Large (`TextSize`, which moves the Dynamic Type size a step).
     /// As in BeautifulUI, levels differ more by weight and color than by size: a row's title is the body's size in
@@ -775,12 +829,31 @@ nonisolated enum Theme {
     /// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): its time axis, its columns and how a to-do's
     /// block is drawn on it.
     enum CalendarGrid {
-        /// An hour on the time axis at the default text size and zoom: a to-do's line takes half of one. It grows with
-        /// the text (#18857), so a line keeps a whole line of it, and is pinched in or out between `hourLeast` (which
-        /// grows with the text too) and `hourMost`.
-        static let hour: CGFloat = 52
-        static let hourLeast: CGFloat = 40
+        /// The least an hour of the time axis takes at the default text size and zoom (#27122, the web's 40 px), and
+        /// the height of each hour of an opened band. It grows with the text (#18857) and is pinched taller, up to
+        /// `hourMost`.
+        static let hour: CGFloat = 40
         static let hourMost: CGFloat = 150
+        /// A to-do's line on the axis (#27122): this far from its top to the next line's top, `Space.xxs` of it between
+        /// them; `linePad` above an hour's first line and below its last. They grow with the text, so a line keeps a
+        /// whole line of it.
+        static let lineStep: CGFloat = 26
+        static let linePad: CGFloat = 3
+        /// A run of empty hours folded into one band (#27122), its hatch's lines this far apart; held over it this long,
+        /// a dragged to-do or a new one's place opens it.
+        static let band: CGFloat = 20
+        static let bandHatch: CGFloat = 7
+        static let bandOpensAfter: Duration = .milliseconds(500)
+        /// The moment's hour has this much more room, its line in the middle of it, between the line before it and the
+        /// line after it.
+        static let nowRoom: CGFloat = 10
+        /// How near the moment's line, or a dragged to-do's time, an hour's label gives way to its time.
+        static let labelRoom: CGFloat = 13
+        /// At most this many to-dos an hour of a day shows, and a day's All Day row (a week's day: `allDayWeekLines`):
+        /// past it, one fewer and the pill that says how many more (#27122).
+        static let hourLines = 6
+        static let allDayLines = 6
+        static let allDayWeekLines = 3
         /// The column of hours at the left of a day: "09:00", "11:00 AM" and the now line's "2:20 PM" fit.
         static let gutter: CGFloat = 60
         /// The same on a phone's week, whose seven columns need the room: the hours alone, and the moment's "14:20".
@@ -809,13 +882,11 @@ nonisolated enum Theme {
         /// Where a new to-do's time snaps to under a finger held on the empty axis, in minutes (#18857), a haptic tick
         /// at each.
         static let snapMinutes = 15
-        /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
-        /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
-        /// (`tapTargetOutset`), not drawn as one.
+        /// The least time one of the phone's events takes on the axis (#18857): shorter ones are as long, so events
+        /// that start this close sit side by side.
         static let rowMinutes: Double = 30
-        /// The All Day row of a day: its entries in this many columns, at most `allDayRows` rows before "N more".
+        /// The All Day row of a day where the calendar is wide: its entries in this many columns (a phone's, one).
         static let allDayColumns = 2
-        static let allDayRows = 2
         /// The moment's line across a week's other days: faint, the full line on today's.
         static let nowElsewhere: Double = 0.3
         /// How far a finger moves sideways before the pages follow it (an up-and-down move is the axis's scroll).
@@ -978,7 +1049,6 @@ nonisolated enum Theme {
         static let composerAccessoryOut = Animation.easeInOut(duration: 0.2)
         /// Holding the mic: the circle under the finger springs up from a small one; the strip and the lock come with it.
         static let holdAppear = Animation.spring(duration: 0.5, bounce: 0.3)
-        static let holdAppearScale: CGFloat = 0.2
         static let holdLeave = Animation.easeOut(duration: 0.18)
         /// The 「+」 panel (`AttachSheet`, a system sheet): switching tabs, the old page fades out over the new.
         static let attachTabFade = Animation.easeInOut(duration: 0.23)
@@ -1019,15 +1089,12 @@ nonisolated enum Theme {
         static let badgeInset: CGFloat = 3
         static let badgeRing: CGFloat = 1.5
         static let badgeTarget: CGFloat = 45
-        /// The tab bar: a pill at the sheet's foot, a tab's cell, its icon. A pill for five or more tabs is the screen
-        /// less `barInset` each side.
+        /// The two-tab pill at the sheet's foot leaves `barInset` on both sides.
         static let barInset: CGFloat = 22
         static let barHeight: CGFloat = 62
-        static let barTab: CGFloat = 72
         static let barIcon: CGFloat = 30
         static let barLensInset: CGFloat = 3
-        /// The pill's width for two, three and four tabs.
-        static let barWidths: [CGFloat] = [160, 240, 300]
+        static let barWidth: CGFloat = 240
         static let thumbnailScale: CGFloat = 3
         /// How many photos a page of the grid asks the library for at a time.
         static let fetchLimit = 600
@@ -1126,10 +1193,9 @@ nonisolated enum Theme {
         static let labelDeadZone: CGFloat = 8
         static let labelFollow: CGFloat = 0.5
         static let labelFade: CGFloat = 10
-        /// The circle under the finger, and how small it gets as the finger slides toward cancel.
-        static let circle: CGFloat = 96
-        static let circleSlide: CGFloat = 300
-        static let circleSmallest: CGFloat = 0.4
+        /// What is heard wraps above the status row up to this height (about four lines of body text at the default
+        /// size, scaled with it), then scrolls, the newest line in view.
+        static let transcriptMaxHeight: CGFloat = 92
     }
 
     /// Categories with no meaning beyond telling them apart (memory types).
@@ -1232,9 +1298,6 @@ nonisolated enum Theme {
         /// more, so the names fit in every language (「メッセージ」 at the least scale).
         static let tabBarItemWidth: CGFloat = 56
         static let tabBarItemHeight: CGFloat = 56
-        /// The phone's tab bar along the foot (#24480, `ShellTabBar`): the row of symbols, with the home indicator's
-        /// room under it. A tap target tall and a little more, so a symbol is never against the screen's edge.
-        static let tabBarHeight: CGFloat = 52
         /// iPhone Duo's side column, where the system puts its bars down the side (both displays: an 84 pt safe-area
         /// inset): the strip at the screen's edge the system's bars keep clear of. The status bar is centred on the rest of
         /// the column (its clock 49 pt from the edge on both displays), and so is the side tab bar.

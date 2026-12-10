@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -236,7 +238,7 @@ func (s *Service) outboundToneRoutes() {
 			return
 		}
 		if !utf8.ValidString(req.Text) || strings.TrimSpace(req.Text) == "" ||
-			len(req.Text) > maxOutboundMessageBytes || utf8.RuneCountInString(req.Text) > maxOutboundToneRunes {
+			len(req.Text) > outboundtext.MaxMessageBytes || utf8.RuneCountInString(req.Text) > maxOutboundToneRunes {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeToneAdaptInvalidRequest, errOutboundToneInvalidRequest)
 			return
 		}
@@ -281,14 +283,20 @@ func (s *Service) outboundToneRoutes() {
 		}
 
 		// Owner display name is strictly derived on the server (never from client input).
-		ownerName := sanitizeOutboundDisplay(strings.TrimSpace(hello.Owner), maxOutboundToneOwnerRunes)
+		ownerName := outboundtext.SanitizeDisplay(strings.TrimSpace(hello.Owner), maxOutboundToneOwnerRunes)
 		direction := "user_to_bot"
 		if fromID == connectorwire.OutboundIdentityBot && toID == connectorwire.OutboundIdentityUser {
 			direction = "bot_to_user"
 		}
+		if cleaned, ok := outboundvoice.TryShortCleanNoOp(req.Text, direction, ownerName); ok {
+			apierr.WriteJSON(w, assistantwire.OutboundToneAdaptResponse{Text: cleaned})
+			return
+		}
 		var styleGuidance ownerStyleGuidance
 		if direction == "bot_to_user" && convSource != "" && convID != "" {
-			styleGuidance = s.ownerStyleGuidance(ctx, convSource, convID)
+			target := normalizeOwnerStyleTarget(convSource, convID)
+			target.targetLang = outboundvoice.InferTargetLang(req.Text)
+			styleGuidance = s.ownerStyleGuidanceForTarget(ctx, target, nil, false)
 		}
 		draftTag := newOutboundToneDraftTag(req.Text, styleGuidance.Samples, styleGuidance.Profile)
 		var styleSamplesTag string
@@ -394,73 +402,8 @@ func stringCountsEqual(a, b map[string]int) bool {
 	return true
 }
 
-func normalizeToneNewlines(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return strings.ReplaceAll(s, "\r", "\n")
-}
-
-// stripUnsafeToneControls removes ANSI/CSI/OSC escape sequences, C0/C1 control
-// characters (while preserving \n and \t), Unicode BiDi/line/paragraph controls,
-// BOM, and invalid UTF-8 bytes without altering emoji ZWJ sequences or normal
-// formatting.
-func stripUnsafeToneControls(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b {
-			i++
-			if i >= len(s) {
-				break
-			}
-			switch s[i] {
-			case '[': // CSI
-				i++
-				for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3f {
-					i++
-				}
-				for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
-					i++
-				}
-				if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
-					i++
-				}
-			case ']': // OSC
-				i++
-				for i < len(s) {
-					if s[i] == 0x07 {
-						i++
-						break
-					}
-					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
-						i += 2
-						break
-					}
-					i++
-				}
-			default:
-				if s[i] >= 0x40 && s[i] <= 0x5f {
-					i++
-				}
-			}
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		i += size
-		if r == utf8.RuneError && size == 1 {
-			continue
-		}
-		if r == '\n' || r == '\t' {
-			b.WriteRune(r)
-			continue
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
-			r == 0x2028 || r == 0x2029 || r == 0xFEFF || isUnsafeOutboundBidiRune(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
+func normalizeToneNewlines(s string) string   { return outboundvoice.NormalizeToneNewlines(s) }
+func stripUnsafeToneControls(s string) string { return outboundvoice.StripUnsafeToneControls(s) }
 
 func matchToneFenceOpen(line string) (fence string, ok bool) {
 	if m := toneBacktickFenceRe.FindStringSubmatch(line); m != nil {
@@ -553,7 +496,7 @@ func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleS
 	}
 	origRunes := utf8.RuneCountInString(strings.TrimSpace(normOrig))
 	cleanRunes := utf8.RuneCountInString(cleaned)
-	if len(cleaned) > maxOutboundMessageBytes || cleanRunes > maxOutboundToneRunes {
+	if len(cleaned) > outboundtext.MaxMessageBytes || cleanRunes > maxOutboundToneRunes {
 		return "", false
 	}
 	maxExpanded := max(origRunes*2+120, 160)
@@ -571,20 +514,20 @@ func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleS
 // splitToneFencedBlocks extracts closed fenced code blocks (``` or ~~~) and
 // returns the remaining non-fenced chunks.
 func splitToneFencedBlocks(text string) (blocks []string, nonFenced []string) {
-	lines := splitOutboundLines(text)
+	lines := outboundtext.SplitLines(text)
 	chunkStart := 0
 	for i := 0; i < len(lines); {
-		if fence, ok := matchToneFenceOpen(lines[i].body); ok {
+		if fence, ok := matchToneFenceOpen(lines[i].Body); ok {
 			j := i + 1
-			for j < len(lines) && !isMatchingToneFenceClose(lines[j].body, fence[0], len(fence)) {
+			for j < len(lines) && !isMatchingToneFenceClose(lines[j].Body, fence[0], len(fence)) {
 				j++
 			}
 			if j < len(lines) {
-				if lines[i].start > chunkStart {
-					nonFenced = append(nonFenced, text[chunkStart:lines[i].start])
+				if lines[i].Start > chunkStart {
+					nonFenced = append(nonFenced, text[chunkStart:lines[i].Start])
 				}
-				blocks = append(blocks, strings.TrimRight(text[lines[i].start:lines[j].end], "\n"))
-				chunkStart = lines[j].end
+				blocks = append(blocks, strings.TrimRight(text[lines[i].Start:lines[j].End], "\n"))
+				chunkStart = lines[j].End
 				i = j + 1
 				continue
 			}
@@ -851,17 +794,17 @@ func extractToneProseInvariants(prose, ownerNorm string, ownerMaskEnabled bool, 
 	rem := string(masked)
 
 	// Extract @mentions and mask them out. ASCII/Latin mentions stop immediately at CJK
-	// boundaries (e.g. "请@Alice帮Owner看下进度" -> "@Alice"), aligning with outbound_mentions.go.
+	// boundaries (e.g. "请@Alice帮Owner看下进度" -> "@Alice"), aligning with outboundtext.
 	masked2 := []byte(rem)
 	for i := 0; i < len(rem); {
-		if rem[i] == '@' && (i == 0 || !isEmailLocalChar(rem[i-1])) {
+		if rem[i] == '@' && (i == 0 || !outboundtext.IsEmailLocalChar(rem[i-1])) {
 			j := i + 1
 			if j < len(rem) {
 				firstRune, _ := utf8.DecodeRuneInString(rem[j:])
-				stopOnCJK := !isOutboundCJK(firstRune)
+				stopOnCJK := !outboundtext.IsCJK(firstRune)
 				for j < len(rem) {
 					r, size := utf8.DecodeRuneInString(rem[j:])
-					if isMentionStopRune(r) || (stopOnCJK && isOutboundCJK(r)) {
+					if isMentionStopRune(r) || (stopOnCJK && outboundtext.IsCJK(r)) {
 						break
 					}
 					j += size

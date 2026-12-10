@@ -29,7 +29,9 @@ vi.hoisted(() => {
 
 import { PendingCards } from "./Interactions";
 import { cutBelow } from "./card-cut";
+import { resetChatTapGuardForTest } from "./card-tap-guard";
 import { getState, reset, upsertSession } from "../../lib/store";
+import { setTapGuardClockForTest } from "../../lib/tap-guard";
 import * as ops from "../../lib/ops";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
@@ -45,11 +47,12 @@ const permission = { id: "p_1", machine_id: "m", session_id: "s", kind: "permiss
 let host: HTMLDivElement;
 let root: Root;
 const card = (id: string) => host.querySelector(`[data-card="${id}"]`)!;
-const watcher = (id: string) => io.watchers.find((w) => w.els.length > 0 && card(id).contains(w.els[0]))!;
+// The clipping observer adjusts its root for the sticky footer. The tap guard also watches elements inside the card.
+const watcher = (id: string) => io.watchers.find((w) => w.options?.rootMargin !== undefined && w.els.length > 0 && card(id).contains(w.els[0]))!;
 /** The card's end out of view below its answer row (`below`) or not; its title wholly in view (`title`, the default) or not. */
 const say = (id: string, below: boolean, title = true) => act(() => {
-  const [end, head] = watcher(id).els;
-  watcher(id).call([
+  const { els: [end, head], call } = watcher(id);
+  call([
     { target: end, isIntersecting: !below, intersectionRatio: below ? 0 : 1, boundingClientRect: { top: below ? 900 : 300 }, rootBounds: { bottom: 700 } },
     { target: head, isIntersecting: title, intersectionRatio: title ? 1 : 0, boundingClientRect: { top: 200 }, rootBounds: { bottom: 700 } },
   ]);
@@ -114,13 +117,24 @@ describe("a waiting card cut off below the dock's box", () => {
 
   it("only previews the current question when scrolling hides its title", () => {
     const second = "Where should the reports go?";
-    draw([{ ...question, questions: [...question.questions!, { question: second }] }], true);
-    const next = card(question.id).querySelector<HTMLButtonElement>(`[role="group"] button[aria-label="${t("chat-interactions.next_question")}"]`)!;
-    act(() => next.click());
-    say(question.id, true);
-    expect(card(question.id).querySelector("[data-card-answers]")).toBeNull();
-    say(question.id, true, false);
-    expect(card(question.id).querySelector("[data-card-answers]")?.textContent).toBe(second);
+    let now = 0;
+    resetChatTapGuardForTest();
+    setTapGuardClockForTest(() => now);
+    try {
+      // A question arriving after the chat's opening grace also has a tap-guard observer on its answers.
+      draw([], true);
+      now = 1100;
+      draw([{ ...question, questions: [...question.questions!, { question: second }] }], true);
+      const next = card(question.id).querySelector<HTMLButtonElement>(`[role="group"] button[aria-label="${t("chat-interactions.next_question")}"]`)!;
+      act(() => next.click());
+      say(question.id, true);
+      expect(card(question.id).querySelector("[data-card-answers]")).toBeNull();
+      say(question.id, true, false);
+      expect(card(question.id).querySelector("[data-card-answers]")?.textContent).toBe(second);
+    } finally {
+      resetChatTapGuardForTest();
+      setTapGuardClockForTest(null);
+    }
   });
 
   it("keeps the permission action group in the trailing flex item across clipping and confirmation", () => {
@@ -210,6 +224,40 @@ describe("a waiting card cut off below the dock's box", () => {
     expect(archiveCard.textContent).toContain(t("approval-impact.irreversible"));
     expect(archiveButton(t("approval-impact.confirm"))).toBeUndefined();
     expect(archiveButton(t("chat-interactions.allow"))).toBeDefined();
+  });
+
+  it("classifies the stderr-discarded compound inspection as read-only and allows it in one click", async () => {
+    const apiOpSpy = vi.spyOn(ops, "apiOp").mockResolvedValue({});
+    // The re-test's inspection with its errors discarded: the benign 2>/dev/null redirect is now read as
+    // transparent, so the page classifies the read-only compound itself instead of falling back to unknown (#27785).
+    const command = `find ~/persona-test-hub -maxdepth 3 -not -path '*/.*' 2>/dev/null | sort | head -100; echo "---"; du -sh ~/persona-test-hub/* 2>/dev/null`;
+    const ix: Interaction = { ...permission, tool_input: { command, description: "List the files" } };
+    draw([ix]);
+    const el = card("p_1");
+    const button = (label: string) => [...el.querySelectorAll<HTMLButtonElement>("[data-card-actions] button")].find((b) => b.textContent === label);
+    expect(el.textContent).toContain(t("approval-action.action_read_files"));
+    expect(el.textContent).toContain(t("approval-action.action_display_text"));
+    expect(el.textContent).not.toContain(t("approval-action.action_unknown"));
+    expect(button(t("approval-impact.confirm"))).toBeUndefined();
+
+    draw([{ ...ix, read_only_command: true }]);
+    expect(el.textContent).toContain(t("approval-action.action_read_files"));
+    expect(el.textContent).toContain(t("approval-action.local_read"));
+    expect(el.textContent).not.toContain(t("approval-action.action_unknown"));
+    expect(el.textContent).not.toContain(t("approval-impact.unknown"));
+    await act(async () => { button(t("chat-interactions.allow"))!.click(); });
+    expect(button(t("approval-impact.confirm"))).toBeUndefined();
+    expect(apiOpSpy).toHaveBeenCalledTimes(1);
+    expect(apiOpSpy).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ json: { allow: true } }));
+  });
+
+  it("keeps the second confirmation for a destructive command", () => {
+    draw([{ ...permission, tool_input: { command: "du -sh build; rm -rf build" } }]);
+    const el = card("p_1");
+    const button = (label: string) => [...el.querySelectorAll<HTMLButtonElement>("[data-card-actions] button")].find((b) => b.textContent === label);
+    act(() => button(t("chat-interactions.allow"))!.click());
+    expect(button(t("approval-impact.confirm"))).toBeDefined();
+    expect(el.textContent).toContain(t("approval-impact.irreversible"));
   });
 
   it("uses the gated risk and tool reference in the sticky footer", () => {

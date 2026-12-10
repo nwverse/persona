@@ -84,6 +84,7 @@ struct ChatLines {
     var chipRuns = false
     /// Whether a call can join a run: a call that went to the background stays on its own line.
     var foldsIntoRun: (ToolCall) -> Bool = { _ in true }
+    var collaborationRoles = false
 
     /// Folded children placed into the exchanges that were going on when they started. Empty for every other chat.
     var childPlaces: [ChildSessions.Place] = []
@@ -241,7 +242,7 @@ struct ChatLines {
     /// titles those): Persona continuing the user's own work after a usage limit reset (`limit_continue`) or waking the
     /// chat for what it waits on (`wake`) carries the same source, and folding it would hide the answer to the user.
     static func backgroundSource(_ item: Item) -> MessageSource? {
-        guard let source = MessageSource.of(item), backgroundKinds.contains(source.kind) else { return nil }
+        guard let source = MessageSource.of(item), !source.ownerVisible, backgroundKinds.contains(source.kind) else { return nil }
         if source.kind == "followup" {
             let state = Injected.of(item)?.state
             if state == "limit_continue" || state == "wake" { return nil }
@@ -301,7 +302,9 @@ struct ChatLines {
             }, replyFallback: !(main && source == nil)) {
                 out += trace
             } else {
-                out.append(.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source))
+                var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
+                if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
+                out.append(line)
             }
         }
         for (index, block) in blocks.enumerated() {
@@ -349,6 +352,48 @@ struct ChatLines {
         return Self.foldRecaps(Self.foldAPIErrors(out))
     }
 
+    /// A short outcome for a closed round, generated once with the projection instead of by the row view.
+    static func backgroundSummary(_ items: [Item], results: [String: Item], source: MessageSource?) -> String? {
+        func prose(_ raw: String?) -> String? {
+            guard let raw, !raw.isEmpty else { return nil }
+            let words = Fmt.plain(MarkdownTableText.plain(HubNaming.stripContextBlocks(raw, replacement: " ")))
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !words.isEmpty else { return nil }
+            return words.count > 96 ? String(words.prefix(95)) + "…" : words
+        }
+
+        var review: String?
+        for use in items.reversed() where use.kind == .toolUse {
+            let result = use.toolUseID.flatMap { results[$0] }
+            guard result?.isError != true else { continue }
+            let receipt = Supervision.receipt(result)
+            switch Supervision.tool(use.toolName) {
+            case "supervision_finish":
+                if let summary = prose(receipt?["summary"]?.string) ?? prose(use.toolInput?["summary"]?.string) {
+                    return summary
+                }
+            case "task_review":
+                if review == nil, result != nil, let verdict = use.toolInput?["verdict"]?.string,
+                   let title = prose(receipt?["task_title"]?.string ?? receipt?["title"]?.string ?? use.toolInput?["task_title"]?.string) {
+                    let round = receipt?["round"]?.int ?? use.toolInput?["round"]?.int
+                    let label = verdict == "rework" && (round ?? 0) < 1
+                        ? String(localized: "Changes requested")
+                        : ReviewText.verdict(verdict, round: round)
+                    review = label + " · " + title
+                }
+            default: break
+            }
+        }
+        if let review { return review }
+        for item in items.reversed() {
+            guard let injected = Injected.of(item), !injected.isSupervision else { continue }
+            for candidate in [injected.line, injected.title] {
+                if let summary = prose(candidate), summary != source?.name { return summary }
+            }
+        }
+        return prose(Supervision.backgroundReply(items)?.text)
+    }
+
     /// Where a line starts an input: its transcript entry, and the input itself when the line is its text. A message's
     /// photos come before its text; only the text tells a background input.
     static func inputStart(_ line: ChatLine) -> (entry: String?, item: Item?)? {
@@ -365,6 +410,7 @@ struct ChatLines {
         case .row(let row): return transcriptItems(row)
         case .userImages(_, let items), .recaps(_, let items): return items
         case .apiError(let item, _, _): return [item]
+        case .collaboration(let activity): return transcriptItems(.tools([.call(activity.call)]))
         case .work(_, let items, _, _, _):
             return items.flatMap { work -> [Item] in
                 switch work {
@@ -457,7 +503,7 @@ struct ChatLines {
                     // Opening a live or interrupted exchange puts its preview back between the surrounding steps.
                     if let index = last, openAll || !openWork.isEmpty, isOpen("w-" + anchor, live: live) {
                         let later = seg.rows.dropFirst(index + 1)
-                        if later.contains(where: Self.isWorkAfterNarration),
+                        if later.contains(where: isWorkAfterNarration),
                            live || (k == segments.count - 1 && Self.interrupted(
                                seg.rows, trailing: t.trailing, following: blocks.dropFirst(blockIndex + 1).first ?? following)) {
                             tail = nil
@@ -476,22 +522,27 @@ struct ChatLines {
                         return i.compact != nil
                     })
                     let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
-                    let items = Self.workItems(work)
+                    let allItems = Self.workItems(work)
+                    let activity = activityLines(allItems)
+                    let items = activity.work
+                    let workIndex = out.count + (activity.workOffset ?? 0)
+                    out += activity.collaboration
                     if !live, !items.isEmpty, items.allSatisfy(Self.isCompaction) {
                         // Only compactions (/compact): dividers across the chat, no work line to open.
-                        out += work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { .row($0) }
-                    } else if !items.isEmpty || live {
+                        let dividers = work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { ChatLine.row($0) }
+                        out.insert(contentsOf: dividers, at: workIndex)
+                    } else if !items.isEmpty || live || (!activity.collaboration.isEmpty && !childPlaces.isEmpty) {
                         // The answer and an interrupt end the exchange too; an idle compaction after it does not.
                         let ending = seg.rows.indices.filter { !after.contains($0) }.map { seg.rows[$0] }
                             + (k == segments.count - 1 ? t.trailing : [])
-                        out.append(.work(id: "w-" + anchor, items: items, live: live,
+                        out.insert(.work(id: "w-" + anchor, items: items, live: live,
                                          start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
-                                         end: Self.workEnd(ending) ?? seg.rows.last?.lastTS))
+                                         end: Self.workEnd(ending) ?? seg.rows.last?.lastTS), at: workIndex)
                     }
                     // Between the work and the answer: what the work looked at and out-of-band tool UI views. Its id
                     // stays as items arrive so the row updates in place while the turn runs.
-                    out += Self.viewed("vi-" + anchor, items)
-                    out += Self.toolViews("tv-" + anchor, items)
+                    out += Self.viewed("vi-" + anchor, allItems)
+                    out += Self.toolViews("tv-" + anchor, allItems)
                     if let tail {
                         out.append(.row(seg.rows[tail]))
                         #if os(iOS)
@@ -628,6 +679,8 @@ struct ChatLines {
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count)
         for line in lines {
+            // A role-only exchange can still anchor a child session. If no child was placed, it has no work row.
+            if collaborationRoles, case .work(_, let items, false, _, _) = line.content, items.isEmpty { continue }
             out.append(line)
             if case .supervision(let id, let trace, _, let source) = line.content {
                 if openSupervision.contains(id) != openAllSupervision {
@@ -808,13 +861,34 @@ struct ChatLines {
         return false
     }
 
-    private static func isWorkAfterNarration(_ row: ChatRow) -> Bool {
+    private func isWorkAfterNarration(_ row: ChatRow) -> Bool {
         switch row {
-        case .tools(let steps): return !steps.isEmpty
+        case .tools(let steps):
+            return steps.contains { step in
+                guard collaborationRoles, case .call(let call) = step else { return true }
+                return CollaborationCall.handle(call) == nil
+            }
         case .thinking(let item): return !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .notice(let item): return item.compact == nil && !SubagentDelivery.isWake(row) && !Self.isEnglishInterrupt(row)
         default: return false
         }
+    }
+
+    /// Preserve one work disclosure per exchange and the order of the role rows around its first ordinary step.
+    private func activityLines(_ items: [WorkItem]) -> (work: [WorkItem], collaboration: [ChatLine], workOffset: Int?) {
+        guard collaborationRoles else { return (items, [], nil) }
+        var work: [WorkItem] = []
+        var collaboration: [ChatLine] = []
+        var workOffset: Int?
+        for item in items {
+            if case .step(.call(let call)) = item, let handle = CollaborationCall.handle(call) {
+                collaboration.append(.collaboration(call, handle: handle))
+            } else {
+                if workOffset == nil { workOffset = collaboration.count }
+                work.append(item)
+            }
+        }
+        return (work, collaboration, workOffset)
     }
 
     /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows.
@@ -1388,7 +1462,7 @@ enum ChatStackRow: Identifiable {
                 return true
             case .row(.image(let item)):
                 return item.image != nil
-            case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun,
+            case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun, .collaboration,
                  .day, .modeChange, .apiError, .recaps, .quick, .placeMap,
                  .supervision, .supervisionInput, .viewed, .turnChanges, .toolViews:
                 return true

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -66,10 +67,9 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 	if views.err != nil || views.taskListErr != nil {
 		return inboxview.TaskBatch{}, errors.Join(views.err, views.taskListErr)
 	}
-	tasks := make(map[string]assistantwire.TaskSummary)
-	personal := make(map[string]assistantwire.InboxLinkedPersonalTodo)
-	hints := make(map[string]inboxview.TaskOwnerHints)
-	var listedIDs []string
+	tasks, personal, hints := make(map[string]assistantwire.TaskSummary), make(map[string]assistantwire.InboxLinkedPersonalTodo), make(map[string]inboxview.TaskOwnerHints)
+	// Without the personal checklist, Tasks lists every owner to-do (#26743): each linked one is a task, shown once.
+	checklist, listedIDs := s.modules.Loaded(modapi.PersonalTodosModule), []string(nil)
 	for i, row := range rows {
 		view := views.tasks[i]
 		if view.listed {
@@ -82,7 +82,7 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 			agentMID, agentSID := activeTaskAgent(row.Agents)
 			hints[row.ID] = inboxview.NewTaskOwnerHints(row.DirectionID, sup, row.Origin, agentMID, agentSID)
 		}
-		if captured, ok := backlinks[row.ID]; ok && !isAskTodo(row.ID) && !row.isConcern() && personalTodoMember(row.Todo, view.listed, captured) {
+		if captured, ok := backlinks[row.ID]; ok && checklist && !isAskTodo(row.ID) && !row.isConcern() && personalTodoMember(row.Todo, view.listed, captured) {
 			personal[row.ID] = assistantwire.InboxLinkedPersonalTodo{ID: wireids.TodoID(row.ID), Title: row.Title, Done: row.DoneAt != nil}
 		}
 	}
@@ -389,7 +389,8 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 	}
 	b.mu.Unlock()
-	if admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC()); len(admitted) > 0 {
+	admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC())
+	if len(admitted) > 0 {
 		b.mu.Lock()
 		for _, c := range admitted {
 			it := candItems[c.ItemID()]
@@ -418,6 +419,13 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		if !failed[it.ID] {
 			kept = append(kept, it)
 		}
+	}
+	// handPass runs the forward pass before this exact-link pass, so a link newly
+	// admitted here (an event arrived before its task/PR binding existed) would wait
+	// for the next collection round. Re-trigger the single-flight forward now; the
+	// forward ledger makes the extra pass idempotent (#26188).
+	if len(admitted) > 0 && s.inboxTodoForwardOn(ctx) {
+		s.forwardInboxSoon(ctx)
 	}
 	s.superviseInbox(ctx, kept, linked)
 	s.fileTaskDone(ctx, kept)

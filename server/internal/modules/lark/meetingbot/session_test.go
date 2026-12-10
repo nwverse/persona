@@ -38,9 +38,13 @@ type fakeFeishuServer struct {
 	leaveCode          int
 	meetingStatus      int
 	meetingTopic       string
+	meetingErrCode     int
+	meetingErrMsg      string
 	participants       []map[string]any
-	eventPages         []map[string]any // served sequentially; last page repeats or returns empty once drained
+	eventPages         []map[string]any // served sequentially; repeats last page when repeatLastPage is true
 	eventCursor        int
+	repeatLastPage     bool
+	eventPageFn        func(call int, token string) map[string]any
 	eventErrCode       int
 	eventErrMsg        string
 	eventsTokens       []string
@@ -133,21 +137,29 @@ func (f *fakeFeishuServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 	case r.Method == http.MethodGet && r.URL.Path == "/open-apis/vc/v1/bots/events":
-		f.eventsHits.Add(1)
+		call := int(f.eventsHits.Add(1))
 		tok := r.URL.Query().Get("page_token")
 		f.mu.Lock()
 		f.eventsTokens = append(f.eventsTokens, tok)
 		errCode, errMsg := f.eventErrCode, f.eventErrMsg
+		pageFn := f.eventPageFn
 		var resp map[string]any
-		if errCode == 0 && f.eventCursor < len(f.eventPages) {
-			resp = f.eventPages[f.eventCursor]
-			f.eventCursor++
+		if errCode == 0 && pageFn == nil {
+			if f.eventCursor < len(f.eventPages) {
+				resp = f.eventPages[f.eventCursor]
+				f.eventCursor++
+			} else if f.repeatLastPage && len(f.eventPages) > 0 {
+				resp = f.eventPages[len(f.eventPages)-1]
+			}
 		}
 		f.mu.Unlock()
 		if errCode != 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": errCode, "msg": errMsg})
 			return
+		}
+		if pageFn != nil {
+			resp = pageFn(call, tok)
 		}
 		if resp == nil {
 			resp = map[string]any{"code": 0, "data": map[string]any{"events": []any{}, "has_more": false}}
@@ -159,8 +171,14 @@ func (f *fakeFeishuServer) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		status := f.meetingStatus
 		topic := f.meetingTopic
+		mErrCode, mErrMsg := f.meetingErrCode, f.meetingErrMsg
 		parts := slices.Clone(f.participants)
 		f.mu.Unlock()
+		if mErrCode != 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": mErrCode, "msg": mErrMsg})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
 			"data": map[string]any{
@@ -288,6 +306,25 @@ func (f *fakeFeishuServer) setEventError(code int, msg string) {
 	f.mu.Unlock()
 }
 
+func (f *fakeFeishuServer) setMeetingError(code int, msg string) {
+	f.mu.Lock()
+	f.meetingErrCode = code
+	f.meetingErrMsg = msg
+	f.mu.Unlock()
+}
+
+func (f *fakeFeishuServer) setParticipants(parts []map[string]any) {
+	f.mu.Lock()
+	f.participants = parts
+	f.mu.Unlock()
+}
+
+func (f *fakeFeishuServer) appendEventPage(page map[string]any) {
+	f.mu.Lock()
+	f.eventPages = append(f.eventPages, page)
+	f.mu.Unlock()
+}
+
 func (f *fakeFeishuServer) joinCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -302,16 +339,30 @@ func (f *fakeFeishuServer) leaveCount() int {
 
 // ---- fake in-memory recordingwire.Capture + CaptureFeed ----
 
+type fakeRoleEvent struct {
+	at         float64
+	attendance string
+}
+
+type fakeSpeakingEvent struct {
+	on   bool
+	at   float64
+	text string
+}
+
 type fakeCaptureFeed struct {
-	mu      sync.Mutex
-	cb      recordingwire.CaptureCallbacks
-	started bool
-	ended   bool
-	closed  bool
-	endAt   float64
-	audio   [][]byte
-	seeks   []float64
-	done    chan struct{}
+	mu       sync.Mutex
+	cb       recordingwire.CaptureCallbacks
+	started  bool
+	ended    bool
+	closed   bool
+	endAt    float64
+	audio    [][]byte
+	seeks    []float64
+	roles    []fakeRoleEvent
+	speaking []fakeSpeakingEvent
+	canSpeak bool
+	done     chan struct{}
 }
 
 func newFakeCaptureFeed(cb recordingwire.CaptureCallbacks) *fakeCaptureFeed {
@@ -336,8 +387,23 @@ func (f *fakeCaptureFeed) Seek(pos float64) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeCaptureFeed) Role(float64, string) error           { return nil }
-func (f *fakeCaptureFeed) Speaking(bool, float64, string) error { return nil }
+func (f *fakeCaptureFeed) Role(at float64, attendance string) error {
+	f.mu.Lock()
+	f.roles = append(f.roles, fakeRoleEvent{at: at, attendance: attendance})
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeCaptureFeed) Speaking(on bool, at float64, text string) error {
+	f.mu.Lock()
+	f.speaking = append(f.speaking, fakeSpeakingEvent{on: on, at: at, text: text})
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeCaptureFeed) SetCanSpeak(canSpeak bool) {
+	f.mu.Lock()
+	f.canSpeak = canSpeak
+	f.mu.Unlock()
+}
 func (f *fakeCaptureFeed) End(at float64) error {
 	f.mu.Lock()
 	already := f.closed
@@ -386,6 +452,8 @@ type fakeCapturePort struct {
 	liveTopics     map[string][]recordingwire.LiveTopic
 	liveHighlights map[string][]recordingwire.LiveHighlight
 	liveTitle      map[string]string
+	liveRooms      map[string]*recordingwire.RoomView
+	attendanceSet  map[string]string
 }
 
 func newFakeCapturePort(hubReady bool) *fakeCapturePort {
@@ -404,6 +472,8 @@ func newFakeCapturePort(hubReady bool) *fakeCapturePort {
 		liveTopics:     map[string][]recordingwire.LiveTopic{},
 		liveHighlights: map[string][]recordingwire.LiveHighlight{},
 		liveTitle:      map[string]string{},
+		liveRooms:      map[string]*recordingwire.RoomView{},
+		attendanceSet:  map[string]string{},
 	}
 }
 
@@ -512,6 +582,17 @@ func (c *fakeCapturePort) Stop(_ context.Context, id string) (recordingwire.Capt
 	return recordingwire.CaptureStopEnded, nil
 }
 
+func (c *fakeCapturePort) SetAttendance(_ context.Context, id, attendance string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attendanceSet[id] = attendance
+	if ac, ok := c.actives[id]; ok {
+		ac.Attendance = attendance
+		c.actives[id] = ac
+	}
+	return nil
+}
+
 func (c *fakeCapturePort) UpdateCapturePageToken(_ context.Context, id, pageToken string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -570,6 +651,10 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 		CardChatID:     c.cardChatIDs[id],
 		Complete:       c.completed[id],
 		Stopped:        c.stopped[id],
+	}
+	if rm := c.liveRooms[id]; rm != nil {
+		cp := *rm
+		snap.Room = &cp
 	}
 	if ac, ok := c.actives[id]; ok {
 		if snap.Title == "" {
@@ -710,6 +795,7 @@ type fakeHost struct {
 	prefAtt        string
 	noMeetingAudio bool
 	dialAudio      func(ctx context.Context, kind string) (meetingAudioConn, error)
+	dialVoice      func(ctx context.Context) (meetingVoiceConn, error)
 	lang           i18n.Lang
 	loc            *time.Location
 	webBase        string
@@ -737,6 +823,12 @@ func (h *fakeHost) DialMeetingAudio(ctx context.Context, kind string) (meetingAu
 		return nil, errors.New("no meeting audio provider")
 	}
 	return newIdleMeetingAudioConn(), nil
+}
+func (h *fakeHost) DialVoice(ctx context.Context) (meetingVoiceConn, error) {
+	if h.dialVoice != nil {
+		return h.dialVoice(ctx)
+	}
+	return nil, errors.New("no voice extension")
 }
 func (h *fakeHost) MeetingPreferences(context.Context) (string, string) { return h.prefTr, h.prefAtt }
 func (h *fakeHost) RunContext() context.Context                         { return h.runCtx }
@@ -794,6 +886,8 @@ func (c *idleMeetingAudioConn) WriteText(_ context.Context, data []byte) error {
 	}
 	return nil
 }
+
+func (c *idleMeetingAudioConn) WriteBinary(context.Context, []byte) error { return nil }
 
 func (c *idleMeetingAudioConn) Close() error {
 	c.once.Do(func() { close(c.closed) })
@@ -1254,6 +1348,7 @@ func TestSessionRestartRecoveryLiveAndEnded(t *testing.T) {
 			t: t, runCtx: runCtx, client: feishu.client(),
 			ownerOpenID: "ou_owner", botOpenID: "ou_bot_self", enabled: true, cap: capPort,
 		})
+		svc.SetClock(func() time.Time { return started.Add(2 * time.Minute) })
 		svc.SetIntervals(20*time.Millisecond, 50*time.Millisecond)
 		svc.Start(runCtx)
 

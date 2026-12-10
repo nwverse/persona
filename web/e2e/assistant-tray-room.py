@@ -100,12 +100,19 @@ def run(args):
                             data = {"items": FEED, "plans": {PLAN_A["id"]: PLAN_A, PLAN_B["id"]: PLAN_B}, "task_cards": []}
                         elif path == "/todos":
                             data = {"todos": []}
+                        elif path == "/tasks":
+                            data = {"tasks": [], "counts": {"open": 0, "closed": 0, "needs_you": 0}}
                         elif path.endswith("/items"):
                             data = {"items": ITEMS, "has_more": False}
                         elif re.fullmatch(r"/sessions/demo/[^/]+", path):
                             data = {"session": next(s for s in SESSIONS if s["session_id"] == path.rsplit("/", 1)[-1])}
-                        elif path in ("/extensions", "/managers"):
-                            data = {"extensions": [], "managers": []}
+                        elif path == "/extensions":
+                            data = {"extensions": []}
+                        elif path == "/managers":
+                            data = {"default": "assistant", "managers": [
+                                {"id": "assistant", "name": "Assistant", "online": True,
+                                 "tasks_contracts_v1": True, "module_features": ["modules"]},
+                            ]}
                         route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
 
                     def socket(ws):
@@ -208,14 +215,12 @@ def run(args):
                     page.evaluate(FRAME)
                     assert_room()
                     capture("running")
-                    # All: the task board, now a chunk loaded when it opens
-                    tray.get_by_role("button", name="All", exact=True).click()
-                    dialog = page.get_by_role("dialog")
-                    expect(dialog).to_be_visible()
-                    expect(dialog.locator('[data-testid="task-board"]')).to_be_visible()
-                    capture("board")
-                    page.keyboard.press("Escape")
-                    expect(dialog).to_have_count(0)
+                    # All tasks resolves its saved address to the Core Tasks list.
+                    tray.locator('[data-testid="tray-all-tasks"]').click()
+                    expect(page.locator('[data-testid="tasks-basic-page"]')).to_be_visible()
+                    expect(page).to_have_url(re.compile(r"/tasks(?:\?|$)"))
+                    capture("tasks")
+                    page.go_back()
                     assert not writes, f"nothing was sent while inspecting the trays: {writes}"
                     if running.get_attribute("aria-expanded") == "false":
                         running.click()

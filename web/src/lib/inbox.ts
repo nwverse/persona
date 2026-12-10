@@ -26,6 +26,7 @@ import { supervisorHeld } from "./supervisor-held";
 import { inFolderFilter } from "./inbox-folders";
 import type { ChainEntry, InboxHandling, InboxRelated, InboxStatus, InboxSuggestion, InboxSuggestionAttempt, SuggestionAction } from "./inbox-events";
 import { actedText, actOnSuggestion, statusOf } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
+import { plainMarkdown } from "./plain-markdown";
 import type { MailAccount } from "./agent-settings";
 import type { ExternalRef } from "../features/external-sources/api";
 import type { CoreTaskPhase, TaskID, TaskTitle } from "./task-core-wire";
@@ -550,6 +551,10 @@ export function interactionAsk(ix: Interaction): string {
   const str = (v: unknown) => (typeof v === "string" ? v : "");
   switch (ix.kind) {
     case "question":
+      if (ix.tool_name === "web_publish") {
+        const ti = ix.tool_input as { title?: unknown } | undefined;
+        return ix.summary || str(ti?.title) || ix.questions?.[0]?.question || "";
+      }
       return ix.questions?.[0]?.question || ix.summary || "";
     case "permission":
       if (ix.gated_command) {
@@ -565,6 +570,18 @@ export function interactionAsk(ix: Interaction): string {
     default:
       return ix.summary || "";
   }
+}
+
+/** Cards whose ask is not Markdown: a tool approval asks with its command (or the agent's plain description of it), a
+ *  terminal prompt with the screen's own text. */
+const LITERAL_ASKS = new Set<Interaction["kind"]>(["permission", "screen"]);
+
+/** What it asks as one line of plain text, for a row, a notification or an answered card's receipt: a question's or a
+ *  form's words without their Markdown; a tool approval's and a terminal prompt's exactly as the card shows them, whitespace
+ *  folded (a command's glob keeps its stars, `__init__.py` its underscores). */
+export function interactionAskLine(ix: Interaction): string {
+  const ask = interactionAsk(ix);
+  return (LITERAL_ASKS.has(ix.kind) ? ask : plainMarkdown(ask)).replace(/\s+/g, " ").trim();
 }
 
 export function waitingAgents(interactions: Interaction[], sessions: Record<string, Session[]>, mutes: AgentMutes, f: InboxFilter): Interaction[] {

@@ -1436,6 +1436,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 					return errors.New("Codex did not report the plan's model")
 				}
 			}
+			if levels := c.efforts(model); len(levels) == 0 || (effort != "" && !slices.Contains(levels, effort)) {
+				effort = ""
+			}
 			settings := map[string]string{"model": model}
 			if effort != "" {
 				settings["reasoning_effort"] = effort
@@ -1682,7 +1685,8 @@ func (c *codexRemote) message(m codexMessage) {
 	delta := ""
 	emit := false
 	refresh := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
+	refreshQueue := false
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
 	}
@@ -1727,7 +1731,7 @@ func (c *codexRemote) message(m codexMessage) {
 		refresh = true
 	case "thread/queue/changed":
 		refresh = true
-		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+		refreshQueue = true // project the queue for Web rows (#21867)
 	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
@@ -1833,6 +1837,9 @@ func (c *codexRemote) message(m codexMessage) {
 	t.revision++
 	c.threads[ev.ThreadID] = t
 	c.mu.Unlock()
+	if refreshQueue {
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID)
+	}
 	if refresh {
 		c.refreshWG.Add(1)
 		go func() {

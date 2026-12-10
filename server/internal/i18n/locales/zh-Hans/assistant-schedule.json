@@ -92,6 +92,8 @@
   "todo_wait_cost": "可能再过一个定时窗口，任务仍没有推进。",
   "todo_change_result": "请督办在现有授权范围内提出另一种做法。",
   "todo_wait_result": "保留已经确认的做法，等下一次定时检查。",
+  "owner_notice_title": "有待办长期没有下一步",
+  "owner_notice_body": "{title}：已到长期停滞阈值，仍没有 Agent、等待、未来提醒或已关联的定时跟进。请打开待办安排下一步；系统没有自动派发或关闭它。",
   "selected_file_unavailable": "所选文件不可用或执行上下文已更改，请移除后重新选择。",
   "file_runtime_unsupported": "该 agent 暂不支持文件选择，请使用文本或选择其他 agent。",
   "input_context_unavailable": "任务或其原始对话不可用，请重新打开任务后重试。",

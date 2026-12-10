@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -43,18 +44,6 @@ type notifyGateDecision struct {
 	HeldReason      string
 	ConsumeQuoteKey string
 	Hush            bool
-}
-
-// isDecisionGateHeldReason reports whether reason came from the default decision-rights gate (push grading off).
-func isDecisionGateHeldReason(reason string) bool {
-	switch reason {
-	case assistantwire.PushHeldDecisionGate,
-		assistantwire.PushHeldDecisionGateQuoteUnverified,
-		assistantwire.PushHeldDecisionGateQuoteUsed:
-		return true
-	default:
-		return false
-	}
 }
 
 // isInternalScheduleCaller reports whether session is an internal non-owner conversation (Inbox AI twin or
@@ -225,7 +214,7 @@ func (s *Service) consumeOwnerNotifyQuote(ctx context.Context, token string, now
 // each owner request authorizes at most one notification.
 func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, quote string, now time.Time) (token, heldReason string) {
 	quote = strings.Join(strings.Fields(quote), " ")
-	if utf8.RuneCountInString(quote) < urgentQuoteMin {
+	if utf8.RuneCountInString(quote) < urgentcall.QuoteMin {
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
 	if machine == "" || session == "" {
@@ -234,7 +223,7 @@ func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, 
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
-	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": urgentQuoteTurns}, &res); err != nil {
+	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": urgentcall.QuoteTurns}, &res); err != nil {
 		s.logf("assistant: verify notify owner_quote (%s/%s): %v", machine, short(session), err)
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
@@ -260,7 +249,7 @@ func (s *Service) verifyOwnerNotifyQuote(ctx context.Context, machine, session, 
 		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil {
 			continue
 		}
-		if !it.TS.IsZero() && now.Sub(it.TS) > urgentQuoteWindow {
+		if !it.TS.IsZero() && now.Sub(it.TS) > urgentcall.QuoteWindow {
 			continue
 		}
 		norm := strings.Join(strings.Fields(it.Text), " ")
@@ -363,17 +352,6 @@ func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session,
 	})
 	decision.CappedLevel, decision.Hush = result.Level, result.Hush
 	return result.Allow, result.HeldReason, decision
-}
-
-func decisionGateAnswerText(l i18n.Lang, reason string) string {
-	switch reason {
-	case assistantwire.PushHeldDecisionGateQuoteUnverified:
-		return i18n.T(l, "assistant-notify.decision_gate_quote_unverified")
-	case assistantwire.PushHeldDecisionGateQuoteUsed:
-		return i18n.T(l, "assistant-notify.decision_gate_quote_used")
-	default:
-		return i18n.T(l, "assistant-notify.decision_gate_notice")
-	}
 }
 
 func phoneNotifyHeldText(l i18n.Lang, reason string) string {

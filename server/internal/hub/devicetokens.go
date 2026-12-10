@@ -405,6 +405,7 @@ func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
 }
 
 func (h *Hub) tokenRoutes(api *http.ServeMux) {
+	api.HandleFunc("POST /api/v1/auth/url-sign", h.handleURLSign)
 	// Trade the caller's credential for a device token. kind "watch" gets an answer-only one; kind "link" a
 	// persona-link credential for the link machine named in "machine" (link.go). A browser signing in again names its
 	// earlier credential in "replaces", and that one is revoked once the new one is made, when it is a web one: a
@@ -716,6 +717,7 @@ func (h *Hub) revoked(id string) {
 	}
 	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
 	t.mu.Unlock()
+	h.invalidateSignedDevice(id)
 	h.forgetPeerAuthDevice(id)
 	h.previewDeviceRevoked(id)
 	go func() {
@@ -740,6 +742,7 @@ func (h *Hub) revoked(id string) {
 	h.mu.Unlock()
 	h.wakePhoneWrites() // writes queued for a primary device that was this one may go to another now (phone_primary.go)
 	for _, c := range gone {
+		h.stopClientTerminalOutputs(c)
 		c.conn.CloseNow()
 	}
 	links := h.closeLinks(id) + h.closePeerLinksOf(id)

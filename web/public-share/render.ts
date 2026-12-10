@@ -35,11 +35,46 @@ export function parseMessageHash(hash: string): string | null {
   return id || null;
 }
 
+/** The source name without the model suffix — the name part of the header badge. */
+export function formatAgentName(page: Pick<PublicSharePage, "agent" | "agent_label">): string {
+  return page.agent_label?.trim()
+    || (page.agent ? AGENT_LABELS[page.agent.trim().toLowerCase()] ?? page.agent.trim() : "");
+}
+
 export function formatAgentDisplay(page: Pick<PublicSharePage, "agent" | "agent_label" | "model">): string | null {
-  const label = page.agent_label?.trim() || (page.agent ? AGENT_LABELS[page.agent.trim().toLowerCase()] ?? page.agent.trim() : "");
+  const label = formatAgentName(page);
   const model = page.model?.trim() || "";
   if (label && model) return `${label} · ${model}`;
   return label || model || null;
+}
+
+/**
+ * The visible speaker name for one message.
+ *
+ * The server sends the authoritative `target_kind`. An assistant-conversation share
+ * is named with the same header name (`agent_label`, mapped runtime, then the brand
+ * "Persona"). An Agent-session share keeps the generic role word ("Agent" and its
+ * translations), even when the header names the runtime ("Claude Code · …").
+ *
+ * Older hubs omit `target_kind`. Absence of the runtime `agent` id is not evidence of
+ * an assistant share: Agent shares created before metadata existed, or whose session
+ * metadata was unavailable, also lack it — and an Agent share may carry `agent_label`
+ * without `agent`. So with no explicit assistant kind we fail safe to the generic word.
+ * The owner's messages are always "You".
+ */
+export function speakerLabel(
+  page: Pick<PublicSharePage, "agent" | "agent_label" | "target_kind"> | null | undefined,
+  role: PublicShareMessage["role"],
+  t: Translator,
+): string {
+  if (role === "user") return t("public-share.user");
+  if (page?.target_kind === "assistant") return formatAgentName(page) || t("public-share.brand");
+  return t("public-share.assistant");
+}
+
+/** The per-message speaker labels for a whole page, resolved once for the thread. */
+export function speakerLabels(page: PublicSharePage, t: Translator): { user: string; assistant: string } {
+  return { user: t("public-share.user"), assistant: speakerLabel(page, "assistant", t) };
 }
 
 function formatDate(iso: string, lang: PublicLang): string {
@@ -48,6 +83,21 @@ function formatDate(iso: string, lang: PublicLang): string {
   } catch {
     return iso;
   }
+}
+
+/**
+ * Items in a row with a "·" between each two (style.css `.share-dots`). Each item after the first draws its own dot, so
+ * only items that are there get one, and the box the row sits in clips the dot of whichever item starts a line: a
+ * wrapped line neither ends nor starts with a dot. Each item is wrapped, so a pill's dot is drawn outside the pill.
+ */
+export function dottedRow(items: HTMLElement[], className = ""): HTMLElement {
+  const row = element("div", undefined, className ? `share-dots ${className}` : "share-dots");
+  for (const item of items) {
+    const cell = element("span", undefined, "share-dot-item");
+    cell.append(item);
+    row.append(cell);
+  }
+  return row;
 }
 
 export function headerView(page: PublicSharePage | null, lang: PublicLang, t: Translator): HTMLElement {
@@ -72,14 +122,7 @@ export function headerView(page: PublicSharePage | null, lang: PublicLang, t: Tr
     const count = page.total_messages ?? page.messages.length;
     items.push(element("span", t("public-share.messages", { count }), "share-meta-item"));
 
-    items.forEach((item, index) => {
-      if (index > 0) {
-        const sep = element("span", "·", "share-meta-sep");
-        sep.setAttribute("aria-hidden", "true");
-        meta.append(sep);
-      }
-      meta.append(item);
-    });
+    meta.append(dottedRow(items));
     inner.append(meta);
   }
 
@@ -146,29 +189,23 @@ export function jumpControlsView(
   return { nav, startBtn, latestBtn };
 }
 
+/**
+ * The page's footer: the brand, "Read-only snapshot" and the expiry when the link has one, in a dotted row. Its class
+ * names are its own (`share-page-footer…`): the Share dialog's `.share-footer` rules come in with share-tokens.css and
+ * must not lay it out.
+ */
 export function footerView(page: PublicSharePage | null, lang: PublicLang, t: Translator): HTMLElement {
-  const footer = element("footer", undefined, page ? "share-footer" : "share-footer share-footer-minimal");
-
-  const brand = element("span", undefined, "share-footer-brand");
+  const footer = element("footer", undefined, page ? "share-page-footer" : "share-page-footer share-page-footer-minimal");
+  const brand = element("span", undefined, "share-page-footer-brand");
   brand.append(brandMarkIcon(), element("span", t("public-share.brand")));
-
   const items: HTMLElement[] = [brand];
   if (page) {
-    items.push(element("span", t("public-share.readonly_snapshot"), "share-footer-note"));
+    items.push(element("span", t("public-share.readonly_snapshot")));
     if (page.expires_at) {
-      items.push(element("span", t("public-share.expires", { date: formatDate(page.expires_at, lang) }), "share-footer-expiry"));
+      items.push(element("span", t("public-share.expires", { date: formatDate(page.expires_at, lang) }), "share-page-footer-expiry"));
     }
   }
-
-  items.forEach((item, index) => {
-    if (index > 0) {
-      const sep = element("span", "·", "share-meta-sep");
-      sep.setAttribute("aria-hidden", "true");
-      footer.append(sep);
-    }
-    footer.append(item);
-  });
-
+  footer.append(dottedRow(items, "share-page-footer-items"));
   return footer;
 }
 
@@ -245,10 +282,19 @@ function executionDisclosure(
   for (const item of execution) {
     if (item.kind === "tool") {
       const summaryInfo = formatToolSummary(item, t);
-      const entry = element("section", undefined, summaryInfo.failed ? "share-work-entry share-work-tool is-error" : "share-work-entry share-work-tool");
+      const entryClasses = ["share-work-entry", "share-work-tool"];
+      if (summaryInfo.failed) entryClasses.push("is-error");
+      if (summaryInfo.unfinished) entryClasses.push("is-unfinished");
+      const entry = element("section", undefined, entryClasses.join(" "));
 
       const head = element("div", undefined, "share-tool-row-head");
-      const dot = element("span", undefined, summaryInfo.failed ? "share-tool-dot is-error" : "share-tool-dot");
+      const dotClasses = ["share-tool-dot"];
+      if (summaryInfo.failed) {
+        dotClasses.push("is-error");
+      } else if (summaryInfo.unfinished) {
+        dotClasses.push("is-pending");
+      }
+      const dot = element("span", undefined, dotClasses.join(" "));
       dot.setAttribute("aria-hidden", "true");
       head.append(dot);
 
@@ -261,6 +307,9 @@ function executionDisclosure(
       }
       if (summaryInfo.failed) {
         head.append(element("span", t("public-share.tool_failed"), "share-tool-error-badge"));
+      }
+      if (summaryInfo.unfinished) {
+        head.append(element("span", t("public-share.tool_unfinished"), "share-tool-unfinished-badge"));
       }
       entry.append(head);
 
@@ -369,9 +418,11 @@ export interface MessageViewOptions {
   open?: boolean;
   onToggleWork?: (isOpen: boolean) => void;
   highlight?: boolean;
+  /** Resolved speaker names for this share. Defaults to the generic role words. */
+  labels?: { user: string; assistant: string };
 }
 
-/** Renders one shared message: right-aligned soft bubble for user turns, full-width prose + collapsed tools for assistant turns. */
+/** Renders one shared message: the owner's plain words in a right-aligned soft bubble, full-width Markdown prose + collapsed tools for assistant turns. */
 export function messageView(m: PublicShareMessage, t: Translator, optionsOrOpen: boolean | MessageViewOptions = false): HTMLElement {
   const opts: MessageViewOptions = typeof optionsOrOpen === "boolean" ? { open: optionsOrOpen } : optionsOrOpen;
   const anchorId = messageAnchorId(m.message_id);
@@ -379,17 +430,19 @@ export function messageView(m: PublicShareMessage, t: Translator, optionsOrOpen:
   article.id = anchorId;
   article.dataset.messageId = m.message_id;
 
-  const srRole = element("h2", t(m.role === "user" ? "public-share.user" : "public-share.assistant"), "sr-only");
-  article.append(srRole);
+  const roleText = m.role === "user"
+    ? opts.labels?.user ?? t("public-share.user")
+    : opts.labels?.assistant ?? t("public-share.assistant");
+  article.append(element("h2", roleText, `share-speaker share-speaker-${m.role}`));
 
   if (m.role === "user") {
     const row = element("div", undefined, "share-user-row");
     const anchor = messageAnchor(anchorId, t);
 
+    // The owner's words as they typed them, as the app's chat bubble shows them: plain text with its line breaks, never
+    // read as Markdown (a command's `'*/.*'` keeps its stars, "1) … 2) …" stays two lines of text).
     const bubble = element("div", undefined, "share-user-bubble");
-    const body = element("div", undefined, "share-prose share-prose-user");
-    body.append(renderMarkdown(m.text, t, { highlight: opts.highlight }));
-    bubble.append(body);
+    bubble.append(element("div", m.text, "share-prose share-prose-user share-plain-text"));
 
     row.append(anchor, bubble);
     article.append(row);

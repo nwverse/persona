@@ -204,8 +204,12 @@ func init() {
 			}
 			h.broadcastInteractionResolved(ix, event)
 		}
-		if h.isMember() && exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
-			h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
+		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
+			if h.isMember() {
+				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
+			} else {
+				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
+			}
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetInteractions, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -1315,10 +1319,15 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 				h.push.settleKeylessNotify(reservation, delivered)
 			}()
 		}
-		if !h.push.claimTodoPushCard(n.RelatedKey, n.CardID) {
+		todoReservation, ok := h.push.reserveTodoPushCard(n.RelatedKey, n.CardID)
+		if !ok {
 			// The same to-do's or concern's push about the same reason/state rang and still waits on the owner.
 			return &pushOutcome{held: interceptReasonDedup}, nil
 		}
+		defer func() {
+			allowed := err == nil && out != nil && out.held == "" && out.dropped == ""
+			h.push.settleTodoPush(todoReservation, allowed)
+		}()
 		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
 			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass}
 		if assistantwire.PushLinkOK(n.Link) {

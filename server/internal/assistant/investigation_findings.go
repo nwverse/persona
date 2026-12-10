@@ -91,8 +91,6 @@ func cleanInvestigationFindings(in []investigationFinding) ([]investigationFindi
 	return out, nil
 }
 
-func validInvestigationFindingID(id string) bool { return taskapp.ValidInvestigationFindingID(id) }
-
 func findingDropID(question string) (string, bool) { return taskapp.FindingDropID(question) }
 
 func (d findingDisposition) followUpIDs() []string {
@@ -757,7 +755,7 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 	}
 	_, deleted, delErr := s.deletedConversation(ctx, machine, sup)
 	inbox, inboxKnown := s.inboxOrigin(ctx, machine, sup)
-	_, aside, asideKnown := s.asideParent(ctx, machine, sup)
+	_, aside, asideKnown, _ := s.asideParent(ctx, machine, sup)
 	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(false, false, false, delErr == nil && deleted, inboxKnown && inbox, asideKnown && aside); decided {
 		return origSup, allowed
 	}

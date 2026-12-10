@@ -97,6 +97,7 @@ type (
 	ChannelNoted         = assistantwire.ChannelNoted
 	FeishuMessage        = assistantwire.FeishuMessage
 	FeishuAction         = assistantwire.FeishuAction
+	FeishuMenu           = assistantwire.FeishuMenu
 	FeishuView           = assistantwire.FeishuView
 	FeishuAgent          = assistantwire.FeishuAgent
 	FeishuOwner          = assistantwire.FeishuOwner
@@ -193,7 +194,6 @@ const (
 	PluginsSkillsNeed        = assistantwire.PluginsSkillsNeed
 	PluginsProjectContext    = assistantwire.PluginsProjectContext
 	PluginsInboxContext      = assistantwire.PluginsInboxContext
-	SettingsList             = assistantwire.SettingsList
 	AppConnectors            = assistantwire.AppConnectors
 	ConnectorsSnapshots      = assistantwire.ConnectorsSnapshots
 	AppInbox                 = assistantwire.AppInbox

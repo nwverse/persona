@@ -439,22 +439,24 @@ var ErrUnknownMachine = errors.New("unknown machine")
 // shown on that candidate (the first one it has, in the tier's order; Candidate is its position, 0 the first).
 type PickerTier struct {
 	ModelTier
-	Name      string `json:"name"`
-	Candidate int    `json:"candidate,omitempty"`
+	Name           string   `json:"name"`
+	Candidate      int      `json:"candidate,omitempty"`
+	ResolvedModel  string   `json:"resolved_model,omitempty"`
+	ResolvedEffort string   `json:"resolved_effort,omitempty"`
+	FallbackModels []string `json:"fallback_models,omitempty"`
 }
 
-// PickerTiers are the presets the New Agent form offers on a machine with these launchers: the tiers of the profile
-// in use, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
+// PickerTiers are the live roles the New Agent form offers on a machine with these launchers, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
 // machine has; under the default pace policy multi-candidate tiers align with pickTierCandidate's default priority
 // (agy > Claude family > other non-Codex > Codex fallback). Tiers with no candidate the machine has (a direct API
-// provider is in no machine's list) or whose latest check failed are omitted. None when no profile is in use or it
-// cannot be read: the form then has no preset row.
+// provider is in no machine's list) or whose latest check failed are omitted.
 func (s *Component) PickerTiers(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher) (*ModelProfile, []PickerTier) {
-	p, _, err := s.ActiveModelProfile(ctx)
+	p, err := s.ActiveTiers(ctx)
 	if err != nil || p == nil {
 		return nil, nil
 	}
 	hidden := s.HiddenLaunchers(ctx)
+	stored := s.StoredLaunchers(ctx)
 	agentByLauncher := make(map[string]string, len(launchers))
 	for _, l := range launchers {
 		if l.Name != "" && agentByLauncher[l.Name] == "" {
@@ -502,7 +504,25 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			}, IsRunbookOpsTier(name, t.Description))
 			chosen = ordered[0]
 		}
-		out = append(out, PickerTier{ModelTier: t.On(chosen.cand), Name: name, Candidate: chosen.index})
+		resolvedModel, resolvedEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(chosen.cand), true, stored)
+		var fallbacks []string
+		for i, c := range list {
+			if i == chosen.index {
+				continue
+			}
+			fbModel, fbEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(c), true, stored)
+			if label := formatResolvedCandidateSummary(c, fbModel, fbEffort); label != "" {
+				fallbacks = append(fallbacks, label)
+			}
+		}
+		out = append(out, PickerTier{
+			ModelTier:      t.On(chosen.cand),
+			Name:           name,
+			Candidate:      chosen.index,
+			ResolvedModel:  cmp.Or(resolvedModel, chosen.cand.Model),
+			ResolvedEffort: cmp.Or(resolvedEffort, chosen.cand.Effort),
+			FallbackModels: fallbacks,
+		})
 	}
 	return p, out
 }

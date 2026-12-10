@@ -20,15 +20,20 @@ type MCPTool struct {
 }
 
 // mcp/<scene>/<tool>.md: the description (one paragraph), an empty line, then the input schema in a ```json block.
-// Rendered with the caller's Lang; the empty language preserves the historical bytes.
+// Rendered with the caller's Lang. An empty language uses the zh-Hans catalog.
 var mcpTools = sync.OnceValue(func() map[string]MCPTool { return loadMCP("") })
 var mcpEnglish = sync.OnceValue(func() map[string]MCPTool { return loadMCP("en") })
 var mcpJapanese = sync.OnceValue(func() map[string]MCPTool { return loadMCP("ja") })
 
 // MCPData carries the owner language, never request text or source content.
 type MCPData struct {
-	Lang       string
-	SettingsV2 bool
+	Lang                 string
+	InheritSpawnDefaults bool
+}
+
+// MCPLanguageGuidance is the shared suffix used by localized tool descriptions.
+func MCPLanguageGuidance(lang string) string {
+	return render("shared/mcp_language", MCPData{Lang: lang})
 }
 
 func mcpForLanguage(lang string) map[string]MCPTool {
@@ -81,9 +86,9 @@ func renderMCPTool(name, p string, data MCPData) (MCPTool, error) {
 	return MCPTool{Name: name, Description: desc, InputSchema: b.Bytes()}, nil
 }
 
-// SettingsV2Tool renders the Settings v2 definition with its optional list filters.
-func SettingsV2Tool(lang string) MCPTool {
-	tool, err := renderMCPTool("persona_settings", "mcp/assistant/persona_settings", MCPData{Lang: lang, SettingsV2: true})
+// InheritedTaskSpawnTool describes a scoped child start with the parent's execution defaults.
+func InheritedTaskSpawnTool(lang string) MCPTool {
+	tool, err := renderMCPTool("task_spawn", "mcp/agents/task_spawn", MCPData{Lang: lang, InheritSpawnDefaults: true})
 	if err != nil {
 		panic(err)
 	}

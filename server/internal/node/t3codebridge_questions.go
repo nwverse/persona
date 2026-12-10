@@ -77,6 +77,11 @@ func (b *t3codeBridge) actOnThread(ctx context.Context, threadID, what, tool str
 	b.mu.Lock()
 	mode := b.threads[threadID].RuntimeMode
 	b.mu.Unlock()
+	return b.actInMode(ctx, mode, what, tool, args, out)
+}
+
+// actInMode is actOnThread for a thread whose runtime mode is known to be mode ("": not known, as above the ceiling).
+func (b *t3codeBridge) actInMode(ctx context.Context, mode, what, tool string, args map[string]any, out any) error {
 	if t3codeWithinCeiling(mode) {
 		if err := b.mcp.call(ctx, tool, args, out); !t3codeEscalationDenied(err) {
 			return err
@@ -314,7 +319,8 @@ func t3codeInteraction(sessionID string, questions []t3codeQuestion) *proto.Inte
 		}
 		for _, o := range q.Options {
 			if l := strings.TrimSpace(o.Label); l != "" {
-				pq.Options = append(pq.Options, proto.QuestionOption{Label: l, Description: strings.TrimSpace(o.Description)})
+				// The preview as given, as the hook's card carries it: its lines and indentation are a mockup's columns.
+				pq.Options = append(pq.Options, proto.QuestionOption{Label: l, Description: strings.TrimSpace(o.Description), Preview: o.Preview})
 			}
 		}
 		ix.Questions = append(ix.Questions, pq)

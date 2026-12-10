@@ -16,7 +16,7 @@ struct AssistantSidebarDirection<Head: View>: View {
     /// The direction's name as its row says it, for VoiceOver.
     var name: String
     var isShell: Bool
-    var openAgent: (SessionKey) -> Void
+    var onOpenAgent: (SessionKey) -> Void
     /// Whether the head is the open conversation, and the fill the sidebar marks that with.
     var selected: Bool
     var selectedFill: Color
@@ -25,21 +25,24 @@ struct AssistantSidebarDirection<Head: View>: View {
     var head: (Bool) -> Head
     /// The leader conversation: All › opens the page over it (#11516).
     var lead: SessionKey?
+    /// Whether the direction header row may be dragged to reorder within Directions (#26887).
+    var canMove = false
     @StoredValue private var open: Bool
     @State private var openTasks: Set<String> = []
     @State private var openAgents: Set<String> = []
     @State private var shownTodo: TodoDetailRoute?
 
     init(direction: DirectionTree.Direction?, id: String, name: String, isShell: Bool, openAgent: @escaping (SessionKey) -> Void,
-         selected: Bool = false, selectedFill: Color = .clear, lead: SessionKey? = nil,
+         selected: Bool = false, selectedFill: Color = .clear, lead: SessionKey? = nil, canMove: Bool = false,
          @ViewBuilder head: @escaping (_ drawsShade: Bool) -> Head) {
         self.direction = direction
         self.name = name
         self.isShell = isShell
-        self.openAgent = openAgent
+        self.onOpenAgent = openAgent
         self.selected = selected
         self.selectedFill = selectedFill
         self.lead = lead
+        self.canMove = canMove
         self.head = head
         _open = StoredValue(wrappedValue: false, Self.foldKey(id))
     }
@@ -52,6 +55,7 @@ struct AssistantSidebarDirection<Head: View>: View {
         // to-dos (one accepted or closed leaves it) or the direction folds, so an open card is not torn down under
         // the owner.
         headRow
+            .moveDisabled(!canMove)
             .sheet(item: $shownTodo) { r in
                 NavigationStack {
                     TodoDetailView(todoID: r.id).sheetDone { shownTodo = nil }
@@ -60,7 +64,7 @@ struct AssistantSidebarDirection<Head: View>: View {
         if let direction, open {
             // Whether the filed rows and All › are drawn, and so whether "No open to-dos" still shows, is read by
             // `DirectionFiledRows` alone (P5): the tree's `sessions` and the moves out redraw only it.
-            DirectionFiledRows(direction: direction, name: name, inset: taskInset, lead: lead, openAgent: openAgent) {
+            DirectionFiledRows(direction: direction, name: name, inset: taskInset, lead: lead, openAgent: onOpenAgent) {
                 Text("No open to-dos")
                     .font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
                     .padding(.leading, taskInset)
@@ -75,11 +79,12 @@ struct AssistantSidebarDirection<Head: View>: View {
                     if openTasks.contains(task.id) {
                         ForEach(task.agentLines(opened: openAgents)) { line in
                             DirectionAgentRow(line: line, inset: taskInset, unfolded: openAgents.contains(line.id),
-                                              toggle: { openAgents.formSymmetricDifference([line.id]) }, open: openAgent)
+                                              toggle: { openAgents.formSymmetricDifference([line.id]) }, open: onOpenAgent)
                         }
                     }
                 }
             }
+            .moveDisabled(true)
         }
     }
 
@@ -104,7 +109,8 @@ struct AssistantSidebarDirection<Head: View>: View {
         Button {
             withAnimation(Theme.Motion.state) { open.toggle() }
         } label: {
-            ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand)
+            // The head opens the direction's conversation: its fold is the in-place ⌄ / ⌃ (3.10.1).
+            DisclosureChevron(open: open, style: .besideNavigation)
                 .font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
                 .padding(.trailing, Theme.Space.s)
                 .padding(.vertical, Theme.Sidebar.rowPadding)
@@ -238,7 +244,7 @@ struct DirectionFoldButton: View {
         Button {
             withAnimation(Theme.Motion.state) { toggle() }
         } label: {
-            ThemedIcon(unfolded ? Theme.Icon.collapse : Theme.Icon.expand)
+            DisclosureChevron(open: unfolded, style: .besideNavigation)
                 .font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
                 .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Sidebar.row)
                 .contentShape(.rect)
@@ -263,7 +269,7 @@ struct DirectionFiledRows<Empty: View, Tasks: View>: View {
     var name: String
     var inset: CGFloat
     var lead: SessionKey?
-    var openAgent: (SessionKey) -> Void
+    var onOpenAgent: (SessionKey) -> Void
     let empty: Empty
     let tasks: Tasks
 
@@ -274,7 +280,7 @@ struct DirectionFiledRows<Empty: View, Tasks: View>: View {
         self.name = name
         self.inset = inset
         self.lead = lead
-        self.openAgent = openAgent
+        self.onOpenAgent = openAgent
         self.empty = empty()
         self.tasks = tasks()
     }
@@ -289,7 +295,7 @@ struct DirectionFiledRows<Empty: View, Tasks: View>: View {
         tasks
         if shows {
             ForEach(rows) { row in
-                DirectionFiledRow(row: row, inset: inset, open: openAgent)
+                DirectionFiledRow(row: row, inset: inset, open: onOpenAgent)
             }
             allRow
         }

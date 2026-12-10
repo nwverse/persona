@@ -166,8 +166,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
     var backdrop: Color = Color(.secondarySystemBackground)
     /// The shell's Assistant | Agents strip: a drag sideways may page between them instead (`DrawerPan`).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only, because the middle of the page
-    /// pages between the places (`DrawerPan.edgeOpens`).
+    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only (`DrawerPan.edgeOpens`).
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): what the sidebar opens is the page stack's first page, with no back, and a
     /// drag on it opens the drawer as on the root (`DrawerPan.firstPages`).
@@ -464,11 +463,8 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// In the shell: the Assistant | Agents strip. On Assistant a drag to the left pages to Agents (to the right is still the
     /// drawer); on Agents a drag to the right pages back to Assistant (the drawer opens from ☰ there).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the places lie side by side in the bar's order, so the page under the finger has
-    /// somewhere to go on both sides and a drag to the right across it can no longer be the drawer's. The drawer opens
-    /// from the screen's left edge there (`band`), and nothing else does; the leftmost place, which has no page to its
-    /// left, simply stays put on a drag to the right across its middle (the owner's call, 2026-12-07). A page pushed
-    /// over a place keeps the system's own back edge, which is refused before this.
+    /// The Tab Bar layout opens the closed drawer with a rightward drag from the screen's left edge (`band`).
+    /// A page pushed over a place keeps the system's back swipe.
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): a stack's first page is the sidebar's pick, not a page to go back from, so
     /// only a second page under the finger keeps the drag for its back swipe.
@@ -479,9 +475,12 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// do not swipe (#1244).
     static let edge: CGFloat = Theme.Space.xxl
 
-    /// How far in from the screen's left edge a drag still opens the drawer where only the edge does (`edgeOpens`):
-    /// the band the system's own back gesture reads, so the two are told apart the same way everywhere.
-    static let band: CGFloat = Theme.Space.xxl
+    /// How far in from the screen's left edge a drag still opens the drawer in Tab Bar layout (#26355).
+    static let band: CGFloat = Theme.Size.tapTarget
+
+    static func opensFromEdge(x: CGFloat, dx: CGFloat) -> Bool {
+        dx > 0 && x < band
+    }
 
     /// What a drag moves, decided when it starts.
     enum Mode { case drawer, pager }
@@ -524,9 +523,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 #endif
                 return refused("pushed")
             }
-            // The edge is asked before the strip: on a middle place the strip has a page on either side, so a drag
-            // from the edge would page instead of opening the drawer.
-            if edgeOpens, dx > 0, start.x < DrawerPan.band {
+            if edgeOpens, DrawerPan.opensFromEdge(x: start.x, dx: dx) {
                 mode = .drawer
                 return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
             }
@@ -542,9 +539,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 mode = .pager
                 return true
             }
-            // Where only the edge opens the drawer, a drag across the middle is the strip's or it is nothing: on the
-            // leftmost place, which has no page to its left, a drag to the right stays put rather than opening the
-            // drawer, so one sentence says where the drawer comes from (the owner's call, 2026-12-07).
+            // In Tab Bar layout, the middle keeps its own gestures.
             guard !edgeOpens else { return refused("the drawer is the screen's edge here") }
             // The drawer: only to the right while closed, and not where the strip has a page to the left.
             guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return refused("direction") }
@@ -854,6 +849,13 @@ struct AssistantSidebar: View {
     /// chats, and the drawer itself only the assistant's chats — every page is a card under More, so the drawer no
     /// longer lists the places to go. Only the whole drawer, never a column of the Sidebar layout.
     private var tabDrawer: Bool { shell?.tabBar == true && part == .whole && drawer != nil }
+    private var usesDrawerFooter: Bool {
+        #if os(iOS)
+        part.usesDrawerFooter(onPhone: UIDevice.current.userInterfaceIdiom == .phone, hasDrawer: drawer != nil)
+        #else
+        false
+        #endif
+    }
     /// Which part this draws (#6332): the whole sidebar, or one piece of the Sidebar layout's column, which lays the
     /// rows inside the Agents list and puts the head, the main conversation and the foot around it
     /// (`UnifiedSidebarColumn`).
@@ -888,7 +890,7 @@ struct AssistantSidebar: View {
         case .header: unifiedHeader
         case .main: unifiedMain
         case .rows: unifiedRows
-        case .footer: shellFooter
+        case .footer: if usesDrawerFooter { phoneDrawerFooter } else { shellFooter }
         #else
         case .header, .main, .rows, .footer: whole // the Sidebar layout is the iPhone's and the iPad's (#6332)
         #endif
@@ -936,6 +938,9 @@ struct AssistantSidebar: View {
                         spacesSection
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         conversations(all, archived: archived)
+                        if usesDrawerFooter, !isShell {
+                            AssistantProfileFooter(machineID: machineID, openProfile: openProfile, openSettings: nil)
+                        }
                     } else {
                         results(searchRows(all))
                     }
@@ -949,7 +954,11 @@ struct AssistantSidebar: View {
             .environment(\.defaultMinListRowHeight, 0)
             .contentMargins(.bottom, Theme.Space.l, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
-            footer
+            if usesDrawerFooter {
+                phoneDrawerFooter
+            } else {
+                footer
+            }
         }
         #if os(iOS)
         // A column (the iPad's split, the open iPhone Duo) keeps out of the keyboard only while its own search field is
@@ -967,8 +976,7 @@ struct AssistantSidebar: View {
         .background {
             if let drawer {
                 SidebarClosed(drawer: drawer) {
-                    ui.query = ""
-                    ui.searchOpen = false
+                    ui.resetSearch()
                     searching = false
                 }
             }
@@ -1069,8 +1077,7 @@ struct AssistantSidebar: View {
             } label: {
                 HStack(spacing: Theme.Space.xs) {
                     Text(text).font(Theme.Font.captionStrong).foregroundStyle(.secondary).lineLimit(1)
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.label).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(folded.wrappedValue ? 0 : 90))
+                    DisclosureChevron(open: !folded.wrappedValue).font(Theme.Font.label).foregroundStyle(Theme.accent)
                     Spacer(minLength: 0)
                 }
                 .modifier(SidebarHeadingBox())
@@ -1113,6 +1120,10 @@ enum AssistantSidebarPart {
     /// The Sidebar layout's pieces (`UnifiedSidebarColumn`): its head, the main conversation held over the list, the
     /// rows inside the Agents list, and the foot (New Chat, Settings).
     case header, main, rows, footer
+
+    func usesDrawerFooter(onPhone: Bool, hasDrawer: Bool) -> Bool {
+        onPhone && hasDrawer && (self == .whole || self == .footer)
+    }
 }
 
 /// What an `AssistantSidebar`'s parts share: the search's words, and what its rows opened (End…, Rename…, Pin, All Chats,
@@ -1122,6 +1133,11 @@ enum AssistantSidebarPart {
 @MainActor @Observable final class AssistantSidebarUI {
     var query = ""
     var searchOpen = false
+
+    func resetSearch() {
+        query = ""
+        searchOpen = false
+    }
     #if os(iOS)
     /// The search over the whole window: the Sidebar layout's one search from its foot (#4206).
     var fullSearch = false
@@ -1290,13 +1306,12 @@ extension AssistantSidebar {
     // MARK: Top: the name, search
 
     @ViewBuilder private var topBar: some View {
-        if ui.searchOpen {
+        if !usesDrawerFooter, ui.searchOpen {
             HStack(spacing: Theme.Space.m) {
                 searchField
                 Button("Cancel") {
                     withAnimation(Theme.Motion.state) {
-                        ui.query = ""
-                        ui.searchOpen = false
+                        ui.resetSearch()
                         searching = false
                     }
                 }
@@ -1334,7 +1349,7 @@ extension AssistantSidebar {
                     // The same button as the top bar's beside it (2026-11-04: on iPhone Duo open, this one stood lower
                     // and larger than Chat History / New Chat in the next column).
                     AssistantTopBar.circle(Theme.Icon.search, label: String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), id: "assistant-sidebar-search", action: openSearch)
-                } else {
+                } else if !usesDrawerFooter {
                     Button(action: openSearch) {
                         ThemedIcon(Theme.Icon.search)
                             .font(Theme.Font.heading)
@@ -1382,10 +1397,7 @@ extension AssistantSidebar {
         } else {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(Theme.Icon.search).font(Theme.Font.secondaryMedium).foregroundStyle(.secondary)
-                TextField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query)
-                    .focused($searching)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
+                searchInput
                 if !ui.query.isEmpty {
                     Button { ui.query = "" } label: { ThemedIcon(Theme.Icon.clear).foregroundStyle(.tertiary) }
                         .buttonStyle(.plain)
@@ -1396,6 +1408,13 @@ extension AssistantSidebar {
             .scaledFrame(height: Theme.Size.avatar)
             .background(Theme.Fill.chip, in: .capsule)
         }
+    }
+
+    private var searchInput: some View {
+        TextField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query)
+            .focused($searching)
+            .submitLabel(.search)
+            .autocorrectionDisabled()
     }
 
     // MARK: Spaces (#13500)
@@ -1497,7 +1516,7 @@ extension AssistantSidebar {
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
-        let extensionPlaces = (onOpenExtension != nil && ExtensionSlots.shared.available) ? ExtensionSlots.shared.pages : []
+        let extensionPlaces = onOpenExtension == nil ? [] : ExtensionSlots.shared.pages
         let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
@@ -1573,8 +1592,8 @@ extension AssistantSidebar {
         case SidebarNavigationCatalog.machines:
             action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
         default:
-            if let onOpenExtension, let place = extensionByID[id] {
-                extensionRow(place) { onOpenExtension(ExtensionNavRoute(place)) }
+            if let onOpenExtension, let place = extensionByID[id], let route = ExtensionSlots.shared.route(for: place) {
+                extensionRow(place, route: route) { onOpenExtension(route) }
             }
         }
     }
@@ -1582,7 +1601,9 @@ extension AssistantSidebar {
 
     private var phoneActions: some View {
         VStack(alignment: .leading, spacing: 0) {
-            action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
+            if !usesDrawerFooter {
+                action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
+            }
             meetingRow
             publishedPagesRow
             starredRow
@@ -1632,21 +1653,22 @@ extension AssistantSidebar {
     /// The extensions' pages on the main navigation (nav_page, docs/extensions/extensions.md「UI slots」): one row each, its icon,
     /// title and badge, in the hub's order. Nothing with a hub without slots.
     @ViewBuilder private var extensionRows: some View {
-        if let onOpenExtension, ExtensionSlots.shared.available {
+        if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
             ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
-                extensionRow(p) { onOpenExtension(ExtensionNavRoute(p)) }
+                let route = ExtensionNavRoute(p, scope: scope)
+                extensionRow(p, route: route) { onOpenExtension(route) }
             }
         }
     }
 
-    nonisolated static func isExtensionSelected(_ place: ExtensionUIPlace, shown: ShellPage?) -> Bool {
+    nonisolated static func isExtensionSelected(_ candidate: ExtensionNavRoute, shown: ShellPage?) -> Bool {
         guard case .extensionPage(let route) = shown else { return false }
-        return route.id == place.scopedID
+        return route.id == candidate.id
     }
 
-    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, run: @escaping () -> Void) -> some View {
+    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, route: ExtensionNavRoute, run: @escaping () -> Void) -> some View {
         let symbol = ExtensionSlots.icon(p.icon)
-        let selected = Self.isExtensionSelected(p, shown: shownPlace)
+        let selected = Self.isExtensionSelected(route, shown: shownPlace)
         Group {
             if AppStyle.current.usesBeautifulUI {
                 BUISidebarRow(p.title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
@@ -1972,6 +1994,8 @@ extension AssistantSidebar {
         let directions = AssistantSidebarGroups.directions(
             all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
         if !directions.isEmpty {
+            let directionIDs = directions.map(\.id)
+            let canReorderDirections = directions.count > 1
             heading(String(localized: "Directions")) { EmptyView() }
             // Each tappable direction folds open to its to-dos (#4352). A targetless outside direction is deliberately
             // plain content: no button, disclosure, conversation menu or swipe (#8236). The secretary group has no row.
@@ -1982,14 +2006,17 @@ extension AssistantSidebar {
                 AssistantSidebarDirection(
                     direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
                     id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
-                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key) { shades in
+                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key,
+                    canMove: canReorderDirections) { shades in
                     if let session = entry.session {
-                        row(session, named: model.directionNames[entry.id], drawsShade: shades)
+                        row(session, named: model.directionNames[entry.id], drawsShade: shades,
+                            leaderOrder: canReorderDirections ? directionIDs : nil)
                     } else {
                         outsideRow(entry, named: name, selected: selected, drawsShade: shades)
                     }
                 }
             }
+            .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
         let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
                                                    background: model.assistantConfig?.backgroundSupervisor,
@@ -2163,11 +2190,9 @@ extension AssistantSidebar {
                 // The Tab Bar layout's drawer keeps the fold's chevron by the name, as the web's Recent does (#24480);
                 // the heading still folds from anywhere across the row.
                 if !tabDrawer { Spacer(minLength: 0) }
-                ThemedIcon(Theme.Icon.disclosure)
+                DisclosureChevron(open: open)
                     .font(Theme.Font.captionStrong)
-                    .foregroundStyle(Color.secondary)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .animation(Theme.Motion.state, value: open)
+                    .foregroundStyle(Theme.accent)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
@@ -2206,8 +2231,9 @@ extension AssistantSidebar {
     /// `drawsShade` false: a direction's row with its fold chevron beside it, which draws the shade across both (#4352).
     /// `said`: the message a search found it by (#6284), shown under its title and opened at.
     /// `among`: the ids of the list the user can arrange it in (Recent, #23285): its menu moves it up and down there.
+    /// `leaderOrder`: the visible pinned direction ids (#26887): its menu moves it up and down among Directions.
     private func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil,
-                     among: [String]? = nil) -> some View {
+                     among: [String]? = nil, leaderOrder: [String]? = nil) -> some View {
         let selected = s.key == current
         let isMain = s.key == model.assistantMain
         // The main conversation and the hub's built-in background supervisor (#5083) stay: no Archive, Pin or End.
@@ -2282,7 +2308,7 @@ extension AssistantSidebar {
         }
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
-        .modifier(SidebarRowMenu(arranges: among != nil, menu: {
+        .modifier(SidebarRowMenu(arranges: among != nil || leaderOrder != nil, menu: {
             if model.manualRead(in: s.key.group), s.state == .unread {
                 Button { model.markSeen(s.key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
             }
@@ -2307,6 +2333,7 @@ extension AssistantSidebar {
                 }
             }
             if !kept, let among { ConversationOrderMenu(id: s.sessionID, shown: among) }
+            if !kept, let leaderOrder { LeaderOrderMenu(id: s.sessionID, shown: leaderOrder) }
             Button {
                 UIPasteboard.general.string = s.sessionID
                 model.toast = Toast(String(localized: "Session ID Copied"), style: .success)
@@ -2406,6 +2433,71 @@ extension AssistantSidebar {
 
     private var machineID: String { model.assistantConfig?.machineID ?? model.hubMachineID }
 
+    /// Fixed outside the list so the drawer's keyboard inset lifts the field and leaves the results above it.
+    private var phoneDrawerFooter: some View {
+        HStack(spacing: Theme.Space.xs) {
+            if let openSettings {
+                footButton(Theme.Icon.settings, label: String(localized: "Settings"), id: "sidebar-settings") {
+                    searching = false
+                    openSettings()
+                }
+                .overlay(alignment: .topTrailing) { if onOpenExtension == nil { ExtensionSettingsBadge() } }
+            }
+            drawerSearch
+            footButton(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"),
+                       id: "sidebar-new", ink: Theme.accent, action: newConversation)
+        }
+        .padding(Theme.Space.xs)
+        .surface(in: .capsule)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("assistant-sidebar-footer")
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.s)
+    }
+
+    private var drawerSearch: some View {
+        Group {
+            if part == .footer {
+                // The unified sidebar searches both Chats and Agents in the existing full-window field.
+                Button(action: openFullSearch) {
+                    HStack(spacing: Theme.Space.xs) {
+                        ThemedIcon(Theme.Icon.search).accessibilityHidden(true)
+                        Text("Search").lineLimit(1)
+                        Spacer(minLength: Theme.Space.xs)
+                    }
+                    .tapTargetHeight()
+                    .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("sidebar-search")
+            } else {
+                HStack(spacing: Theme.Space.xs) {
+                    ThemedIcon(Theme.Icon.search)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    searchInput
+                        .tapTargetHeight()
+                        .onSubmit { searching = false }
+                        .accessibilityIdentifier("assistant-sidebar-search")
+                    if !ui.query.isEmpty {
+                        Button { ui.query = "" } label: {
+                            ThemedIcon(Theme.Icon.clear)
+                                .foregroundStyle(.secondary)
+                                .tapTargetFrame()
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Search")
+                    }
+                }
+            }
+        }
+        .font(Theme.Font.secondary)
+        .padding(.leading, Theme.Space.s)
+        .background(Theme.Fill.well, in: .capsule)
+    }
+
     /// Persona's face and name with where it runs (a tap: its profile), Settings on the right (the tab bar is hidden while
     /// the drawer is out).
     @ViewBuilder private var footer: some View {
@@ -2435,12 +2527,13 @@ extension AssistantSidebar {
     }
 
     /// A round button of the Sidebar layout's foot, in the capsule they share.
-    private func footButton(_ symbol: String, label: String, id: String, action: @escaping () -> Void) -> some View {
+    private func footButton(_ symbol: String, label: String, id: String, ink: Color = .primary, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ThemedIcon(symbol)
                 .font(Theme.Font.heading)
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(ink)
                 .scaledFrame(width: Theme.Size.avatarL, height: Theme.Size.avatarL)
+                .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -2779,8 +2872,8 @@ private struct AssistantSidebarSpace<Conversation: View>: View {
                         .scaledFrame(width: Theme.Sidebar.glyphColumn)
                     Text(track.name).font(Theme.Font.labelStrong).lineLimit(1)
                     Spacer(minLength: Theme.Space.xs)
-                    ThemedIcon(Theme.Icon.disclosure)
-                        .rotationEffect(.degrees(folded ? 0 : 90))
+                    DisclosureChevron(open: !folded)
+                        .foregroundStyle(Theme.accent)
                 }
                 .padding(Theme.Space.m)
                 .tapTargetHeight()

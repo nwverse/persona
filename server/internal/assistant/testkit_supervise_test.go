@@ -936,9 +936,7 @@ var (
 
 func newLogicalHistoryMemStore(conversations ...db.LogicalConversation) *logicalHistoryMemStore {
 	return &logicalHistoryMemStore{
-		memHistoryStore: newMemHistoryStore(),
-		logical:         conversations,
-		dispatched:      map[string]bool{},
+		memHistoryStore: newMemHistoryStore(), logical: conversations, dispatched: map[string]bool{},
 	}
 }
 
@@ -1381,7 +1379,9 @@ func newConversationPlanServiceOn(t *testing.T, st Store, conversation string, a
 	if !strings.Contains(res, "You supervise them") {
 		t.Fatalf("the leader conversation is not told who supervises: %s", res)
 	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
+	tokenSendDone(t, s, "box") // tests swap the hub next: the link's detached to-do token sync and the tab naming call it
+	waitAgentTabNaming(t, s)
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || v.Supervisor != conversation || len(v.DoneWhen) != 1 {
 		t.Fatalf("supervision = %+v", todo.Supervision)
@@ -1590,11 +1590,7 @@ func (e *todoEventEnv) seedParkUntil(id string, until time.Time) {
 	if _, _, err := e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, TaskReview{
-			At:        time.Now().UTC(),
-			Verdict:   reviewParked,
-			Until:     until,
-			WaitingOn: parkSomeoneElse,
-			Parks:     1,
+			At: time.Now().UTC(), Verdict: reviewParked, Until: until, WaitingOn: parkSomeoneElse, Parks: 1,
 		})
 		return true
 	}); err != nil {
@@ -1682,11 +1678,7 @@ func drainQueuedDigest(t *testing.T, s *Service, f *fakeHub) {
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "drain completed", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		return !s.relays.draining["conv1"]
-	})
+	waitFor(t, "drain completed", func() bool { return !drainingNow(s, "conv1") })
 }
 
 // deliveryReviewService is a supervised task with a GitHub PR, the hub running oldHub and the forge as given, with
@@ -2103,7 +2095,8 @@ func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options)
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
+	waitAgentTabNaming(t, s) // the start's detached tab naming asks agent.title: callers count model and node calls
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)

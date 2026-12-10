@@ -11,6 +11,7 @@ import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
+import { preserveSafeUi } from "../../lib/settings/safe-ui";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { integrationHref } from "../../lib/settings-href";
 import { refreshAssistant, useStore } from "../../lib/store";
@@ -20,8 +21,11 @@ import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
 import type { AutoCompactProfile } from "../settings/AutoCompactSettings";
+import { AutoFreshSegmentControl } from "../settings/AutoFreshSegmentControl";
+import type { AutoFreshSegmentSettings, TodosV2AttentionPrefs } from "../../lib/types";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
 import {
@@ -34,14 +38,22 @@ import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib
 import { ModelLedBundleEntryRow } from "../settings/ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
+import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
+import {
+  SupervisionDigestRows,
+  supportsSupervisionDigest,
+  type SupervisionDigestPatch,
+  type SupervisionDigestState,
+} from "../settings/SupervisionDigestRows";
 
 const ModelLedBundleDialog = lazyPage(() => import("../settings/ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
 const InboxTwinSettings = lazyPage(() => import("../settings/InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
+interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState {
   manager?: string;
+  todos_v2?: boolean;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
   interject_background?: boolean;
@@ -53,6 +65,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   idle_auto_rotate_minutes?: number;
   idle_auto_rotate_turns?: number;
   idle_auto_rotate_days?: number;
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
@@ -70,9 +83,14 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile {
   auto_supervision_messages?: boolean;
   auto_supervision_mode?: string;
   supervision_triage?: boolean;
+  stale_todo_enabled?: boolean;
+  stale_todo_after_minutes?: number;
+  stale_todo_brief_after_minutes?: number;
+  stale_todo_owner_after_minutes?: number;
   delivery_gate?: string;
   orchestration_policy?: string;
   task_lessons?: boolean;
+  wait_until?: boolean;
   autopull_idle_directions?: boolean;
   supervision_batch_minutes?: number;
   claude_interactive?: boolean;
@@ -133,9 +151,11 @@ export interface AutomationPageProps {
   manager?: string;
   onTriageModel: () => void;
   onOpenTaskWorkspace: () => void;
+  onOpenModules?: () => void;
+  onOpenAdmission?: () => void;
 }
 
-export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace }: AutomationPageProps) {
+export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace, onOpenModules, onOpenAdmission }: AutomationPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
@@ -146,6 +166,8 @@ export function AutomationPage({ manager, onTriageModel, onOpenTaskWorkspace }: 
           owner={owner}
           onTriageModel={onTriageModel}
           onOpenTaskWorkspace={onOpenTaskWorkspace}
+          onOpenModules={onOpenModules}
+          onOpenAdmission={onOpenAdmission}
         />
       )}
     </ConfigurationManager>
@@ -157,17 +179,22 @@ function AutomationPageInner({
   owner,
   onTriageModel,
   onOpenTaskWorkspace,
+  onOpenModules,
+  onOpenAdmission,
 }: {
   manager: string;
   owner: string;
   onTriageModel: () => void;
   onOpenTaskWorkspace: () => void;
+  onOpenModules?: () => void;
+  onOpenAdmission?: () => void;
 }) {
   useModuleStates();
   const defaultId = useKnownDefault();
   const hasInboxSources = useInboxSourcesShown() === true;
   const pagesAnnounced = useStore((s) => s.features.includes(ASSISTANT_PAGES_FEATURE));
   const machines = useStore((s) => s.machines);
+  const readOnlySession = useStore((s) => s.readOnlySession);
 
   const [info, setInfo] = useState<AutomationProfile | null>(null);
   const [error, setError] = useState("");
@@ -285,6 +312,27 @@ function AutomationPageInner({
     } catch (e) {
       if (!mountedRef.current) return;
       setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: previous } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setBusyField(null);
+    }
+  };
+
+  const saveDigest = async (patch: SupervisionDigestPatch) => {
+    if (readOnly || busyField || !info) return;
+    const previous = info;
+    setBusyField("supervision_digest");
+    setInfo((cur) => (cur ? { ...cur, ...patch } : cur));
+    try {
+      const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AutomationProfile] !== value)) {
+        throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, ...r } : r));
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo(previous);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       if (mountedRef.current) setBusyField(null);
@@ -415,6 +463,8 @@ function AutomationPageInner({
       typeof info.main_supervises_own_tasks === "boolean"
       || supervisionMode !== undefined
       || typeof info.supervision_triage === "boolean"
+      || supportsSupervisionDigest(info)
+      || typeof info.stale_todo_enabled === "boolean"
       || typeof info.delivery_gate === "string"
       || typeof info.orchestration_policy === "string"
       || typeof info.claude_interactive === "boolean"
@@ -470,6 +520,8 @@ function AutomationPageInner({
           </Suspense>
         </PageBoundary>
       </Group>
+
+      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
       {!info && !error ? (
@@ -634,6 +686,10 @@ function AutomationPageInner({
               })}
             </>
           )}
+          {info.auto_fresh_segment && (
+            <AutoFreshSegmentControl key={manager} manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
+              onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
+          )}
         </Group>
       )}
 
@@ -685,14 +741,36 @@ function AutomationPageInner({
             onChange={(val) => void saveWorkspaceCleanupRetention(val)}
           />
           <TaskTrust manager={manager} machineName={(id) => machines.find((m) => m.id === id)?.name || id} />
-          {info.tasks_kernel === true && moduleOn("task-workspace") && (
+          {onOpenAdmission && (
             <Row
-              anchor="task-workspace-moved"
-              label={t("settings-assistantsettings.task_workspace_moved_label")}
-              hint={t("settings-assistantsettings.task_workspace_moved_hint")}
+              icon="shield"
+              anchor="admission-gate"
+              label={t("settings-admission.title")}
+              hint={t("settings-admission.entry_hint")}
               wrapHint
-              onClick={onOpenTaskWorkspace}
+              onClick={onOpenAdmission}
             />
+          )}
+          {moduleOn("task-workspace") && (
+            info.tasks_kernel === true ? (
+              <Row
+                anchor="task-workspace-moved"
+                label={t("settings-assistantsettings.task_workspace_moved_label")}
+                hint={t("settings-assistantsettings.task_workspace_moved_hint")}
+                wrapHint
+                onClick={onOpenTaskWorkspace}
+              />
+            ) : info.tasks_kernel === false && !readOnly ? (
+              <Row
+                anchor="task-workspace-enable"
+                label={t("settings-assistantsettings.task_workspace_enable_label")}
+                hint={t("settings-assistantsettings.task_workspace_enable_hint")}
+                wrapHint
+                onClick={
+                  onOpenModules ?? (() => navigate(preserveSafeUi("/settings?tab=modules#manager-modules", location)))
+                }
+              />
+            ) : null
           )}
         </Group>
       )}
@@ -717,6 +795,14 @@ function AutomationPageInner({
         </PageBoundary>
       )}
 
+      {info && (
+        <TaskAttentionSettingsCard
+          manager={manager}
+          initialSettings={info}
+          onPrefsSaved={(patch) => setInfo((cur) => (cur ? { ...cur, ...patch } : cur))}
+        />
+      )}
+
       {/* 4. Agent follow-up & lifecycle */}
       {hasAgentFollowUp && info && (
         <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
@@ -739,6 +825,21 @@ function AutomationPageInner({
                 disabled={busyField === "agent_tasks"}
                 onChange={(on) => void patchOptimistic("agent_tasks", { agent_tasks: on })}
                 label={t("settings-assistantsettings.agent_tasks")}
+              />
+            </Row>
+          )}
+          {typeof info.wait_until === "boolean" && (
+            <Row
+              anchor="wait-until"
+              label={t("settings-assistantsettings.wait_until")}
+              hint={t("settings-assistantsettings.wait_until_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.wait_until}
+                disabled={readOnly || busyField === "wait_until"}
+                onChange={(on) => void patchOptimistic("wait_until", { wait_until: on }, { confirmKey: "wait_until" })}
+                label={t("settings-assistantsettings.wait_until")}
               />
             </Row>
           )}
@@ -944,6 +1045,66 @@ function AutomationPageInner({
               />
             </Row>
           )}
+          <SupervisionDigestRows
+            info={info}
+            disabled={readOnly || busyField === "supervision_digest"}
+            onSave={(patch) => void saveDigest(patch)}
+          />
+          {typeof info.stale_todo_enabled === "boolean" && (
+            <Row
+              anchor="stale-todo-enabled"
+              label={t("settings-assistantsettings.stale_todo_enabled")}
+              hint={t("settings-assistantsettings.stale_todo_enabled_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <Switch
+                on={info.stale_todo_enabled === true}
+                disabled={readOnly || busyField === "stale_todo_enabled"}
+                onChange={(on) => void patchConfirmed(
+                  "stale_todo_enabled",
+                  { stale_todo_enabled: on },
+                  (r) => r.stale_todo_enabled === on,
+                  "settings-assistantsettings.stale_todo_unconfirmed",
+                )}
+                label={t("settings-assistantsettings.stale_todo_enabled")}
+              />
+            </Row>
+          )}
+          {typeof info.stale_todo_enabled === "boolean" && info.stale_todo_enabled && ([
+            { field: "stale_todo_after_minutes", labelKey: "stale_todo_supervisor", fallback: 1440 },
+            { field: "stale_todo_brief_after_minutes", labelKey: "stale_todo_brief", fallback: 4320 },
+            { field: "stale_todo_owner_after_minutes", labelKey: "stale_todo_owner", fallback: 10080 },
+          ] as const).map(({ field, labelKey, fallback }) => {
+            if (typeof info[field] !== "number") return null;
+            const label = t(`settings-assistantsettings.${labelKey}`);
+            return (
+              <Row
+                key={field}
+                anchor={field.replaceAll("_", "-")}
+                label={label}
+                hint={t(`settings-assistantsettings.${labelKey}_hint`)}
+                wrapHint
+                stackOnNarrow
+              >
+                <IntegerField
+                  value={info[field] ?? fallback}
+                  min={1}
+                  max={10080}
+                  label={label}
+                  largeTarget
+                  disabled={readOnly || busyField === field}
+                  onCommit={(minutes) => void patchConfirmed(
+                    field,
+                    { [field]: minutes },
+                    (r) => r[field] === minutes,
+                    "settings-assistantsettings.stale_todo_unconfirmed",
+                  )}
+                />
+                <span className="whitespace-nowrap">{t("settings-assistantsettings.supervision_digest_minutes")}</span>
+              </Row>
+            );
+          })}
           {typeof info.delivery_gate === "string" && (
             <Row
               anchor="delivery-gate"

@@ -147,6 +147,9 @@ type SessionHierarchy struct {
 	// terminal input, #12604). Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class;
 	// encoded as the top-level "external_turn" key only when true. Use Session.ExternalTurn / SetExternalTurn.
 	ExternalTurn bool `json:"external_turn,omitempty"`
+	// GoalTurn: the latest Codex turn was the thread goal's own continuation, not a user or supervisor wake.
+	// Encoded as the top-level "goal_turn" key; kept here to preserve Session's allocation size class.
+	GoalTurn bool `json:"goal_turn,omitempty"`
 	// ArchiveSource records who or what archived the session (docs/protocol/protocol.md "Agent session archives").
 	// Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class; encoded as the top-level
 	// "archive_source" key only when set. Use Session.ArchiveSource / SetArchiveSource.
@@ -173,6 +176,16 @@ type SessionHierarchy struct {
 	// none and the manager takes the line's. Use Session.ActivitySummary / ActivityOriginal / SetActivityParts.
 	ActivitySummary  string `json:"activity_summary,omitempty"`
 	ActivityOriginal string `json:"activity_original,omitempty"`
+	// CurrentCwd is the directory the agent is working in now, when it differs from the row's start Cwd (an agent ran
+	// `cd` into a linked worktree). Cwd/WorkspaceCwd/RepoRoot/Worktree/Branch keep the start placement and the
+	// #2368 grouping anchor; these current_* fields drive the composer's branch line and the Git panel's scope
+	// (#26986). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as the
+	// top-level "current_cwd" key. Empty when the current place equals the start place or is unknown.
+	CurrentCwd string `json:"current_cwd,omitempty"`
+	// CurrentWorktree is the top of the git working tree CurrentCwd is in, physical like Worktree.
+	CurrentWorktree string `json:"current_worktree,omitempty"`
+	// CurrentBranch is the branch checked out at CurrentCwd ("" when detached or unknown).
+	CurrentBranch string `json:"current_branch,omitempty"`
 }
 
 // ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
@@ -318,8 +331,9 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
-		h.ActivitySummary == "" && h.ActivityOriginal == ""
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
+		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -465,6 +479,27 @@ func (s *Session) SetActivityParts(summary, original string) {
 	}
 	h := s.hierarchy()
 	h.ActivitySummary, h.ActivityOriginal = summary, original
+	s.setHierarchy(h)
+}
+
+// CurrentGitPlace is the agent's present working-tree place (#26986): the physical cwd it runs in now, its git
+// working-tree top and the branch checked out there. Empty strings mean "unknown / same as start". The start
+// placement fields (Cwd/Worktree/Branch) stay untouched so #2368 grouping keeps anchoring the conversation where it
+// began. Copy-on-write like the other sparse fields.
+func (s *Session) CurrentGitPlace() (cwd, worktree, branch string) {
+	if s.Hierarchy == nil {
+		return "", "", ""
+	}
+	return s.Hierarchy.CurrentCwd, s.Hierarchy.CurrentWorktree, s.Hierarchy.CurrentBranch
+}
+
+func (s *Session) SetCurrentGitPlace(cwd, worktree, branch string) {
+	if s.Hierarchy != nil && s.Hierarchy.CurrentCwd == cwd &&
+		s.Hierarchy.CurrentWorktree == worktree && s.Hierarchy.CurrentBranch == branch {
+		return
+	}
+	h := s.hierarchy()
+	h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch = cwd, worktree, branch
 	s.setHierarchy(h)
 }
 
@@ -814,6 +849,17 @@ func (s *Session) IsAgentIntroduced() bool {
 	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
 		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
 		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
+}
+
+// IsAssistantSubagent reports whether s is a subagent/child session or an unowned
+// agent-introduced session (for example an Antigravity built-in subagent spawned inside
+// the assistant directory, which older companions report with agent_introduced=true and
+// started_by_persona=false without setting is_subagent or parent_session_id). Such rows
+// must not be classified as top-level assistant conversations.
+func (s Session) IsAssistantSubagent() bool {
+	return s.IsSubagent || s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
+		(s.RootSessionID != "" && s.RootSessionID != s.SessionID) ||
+		(s.AgentIntroduced() && !s.StartedByPersona)
 }
 
 // TopicSummary returns the lightweight Conversation Topics rollup for an assistant conversation row, or nil when no

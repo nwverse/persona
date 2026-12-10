@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/shellread"
 )
 
 // Asks go to the supervisor first (docs/assistant/unified-entry.md "Asks go to the supervisor first"). A card a
@@ -84,6 +85,7 @@ type askRoute struct {
 	maybeTold       bool
 	delivered       bool      // this rung has actually received the card, rather than merely queued its signal
 	inTurn          time.Time // held when this rung was shown the card in its turn (cardShownInTurn): heldAsks leaves it out
+	wakeInFlight    bool      // true while an A2A assistant wake carrying this card in-turn is in flight
 	standaloneUntil time.Time // when a permission with no open to-do becomes answerable in the app
 	// A card that runs past its last rung goes back to its task's supervisor (reminded) and stays there (parked) until
 	// someone answers or escalates it, reminding the supervisor each askHoldFor, reminders times so far, at most
@@ -307,11 +309,10 @@ func terminalQuestion(ix proto.Interaction) bool {
 	return userScreen(ix) == ""
 }
 
-// The owner's own cards by what they say: the risk words and tool actions (ownercard).
-func userApproval(ix proto.Interaction) string { return ownercard.Approval(ix) }
-func permissionDecisionClass(ix proto.Interaction) proto.DecisionClass {
-	return ownercard.PermissionClass(ix)
-}
+// The owner's own cards by what they say (ownercard), and a node's shell card whose command only reads (shellread).
+func userApproval(ix proto.Interaction) string                     { return ownercard.Approval(ix) }
+func permissionClass(ix proto.Interaction) proto.DecisionClass     { return ownercard.PermissionClass(ix) }
+func readOnlyCommand(ix proto.Interaction) bool                    { return shellread.PermissionCard(ix) }
 func userScreen(ix proto.Interaction) string                       { return ownercard.Screen(ix) }
 func screenDecisionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.ScreenClass(ix) }
 func supervisedScreen(ix proto.Interaction) bool                   { return ownercard.SupervisedScreen(ix) }
@@ -814,6 +815,19 @@ func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
 	return out
 }
 
+// hasInFlightWakeAsk reports whether task todo has a pending card at rung to currently carried by an in-flight A2A
+// assistant wake, so supervision digest rechecks defer instead of dropping sigAsk as moot before the wake resolves.
+func (s *Service) hasInFlightWakeAsk(todo, to string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if r := p.route; r != nil && !p.claimed && !p.told && r.todo == todo && r.at() == to && r.wakeInFlight {
+			return true
+		}
+	}
+	return false
+}
+
 // routedSessions are the agents with a card on its way up: their needs_you is the card's entry already.
 func (s *Service) routedSessions() map[[2]string]bool {
 	out := map[[2]string]bool{}
@@ -951,7 +965,7 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		r.step++
-		r.since, r.held, r.delivered = now, now, false
+		r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
 		if to := r.at(); to != "" {
 			reason := fmt.Sprintf("not handled in %v", askHoldFor)
 			if release {
@@ -1382,39 +1396,61 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 	}
 }
 
-// answeredApproval allows (or denies) permission or plan card ix of task todo for its supervisor, conversation self,
-// and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
-// marked as the assistant's answer (AnsweredBy), with reason.
-func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) error {
+// sendCardAttribution steers an allow/approve/answer attribution into the session; true means sent, not model-read.
+func (s *Service) sendCardAttribution(ctx context.Context, ix proto.Interaction, msg string) bool {
+	if strings.TrimSpace(msg) == "" {
+		return false
+	}
+	params := sendParams(ix.SessionID, msg, false)
+	params["steer"] = true
+	if err := s.call(context.WithoutCancel(ctx), ix.MachineID, DeviceSessionSend, params, nil); err != nil {
+		s.logf("card %s: attribution session send failed: %v", ix.ID, err)
+		return false
+	}
+	return true
+}
+
+// answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
+func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) (bool, error) {
+	actor := s.cardAnswerActor(ctx, ix, self)
 	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: autonomy.SanitizeSupervisorApprovalReason(reason)}
+	kind := cardreceipt.KindPermission
 	if ix.Kind == proto.IxPlan {
+		kind = cardreceipt.KindPlan
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
 		} else {
 			r.Feedback = reason
-			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	} else {
 		r.Allow = &allow
 		if !allow {
 			r.Message = reason
-			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, s.cardAnswerActor(ctx, ix, self), reason)
 		}
+	}
+	if allow {
+		cardreceipt.StampAttribution(s.lang(ctx), kind, actor, &r)
+	} else {
+		r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), kind, actor, reason)
 	}
 	expected := &interactionExpectation{occurrence: &ix, supervisorDecision: true}
 	if err := s.resolveAnswerAt(context.Background(), ix.ID, r, false, nil, nil, expected); err != nil {
-		return err
+		return false, err
+	}
+	sent := !allow && r.ReceiptMessage != "" // denials already carry it as the native tool-error message
+	if allow {
+		sent = s.sendCardAttribution(ctx, ix, r.ReceiptMessage)
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "todo": todo, "card": ix.ID, "kind": ix.Kind, "allow": allow})
 	st := s.todoDB()
 	if st == nil || todo == "" {
-		return nil
+		return sent, nil
 	}
 	l := s.lang(ctx)
 	q, c := decisionText(interactionQuestion(l, ix)), decisionText(resolutionText(l, ix, r))
 	if q == "" || c == "" {
-		return nil
+		return sent, nil
 	}
 	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
@@ -1422,12 +1458,12 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
-		return nil
+		return sent, nil
 	}
 	if wrote {
 		s.decisionsChanged(ctx, todo, at)
 	}
-	return nil
+	return sent, nil
 }
 
 // answeredScreen picks option o of terminal dialog ix of task todo for its supervisor, conversation self, as
