@@ -21,6 +21,23 @@ machine: a voice extension's streamed `/speak` was cut off this way behind the m
 - An answer kept in a buffer until the proxy is done (`extmgr`'s `bufferedAnswer`, the hub's `bufferedWriter`) needs no
   full duplex: nothing reaches the connection while the proxy still reads the body.
 
+## Count an MCP execution after operation deduplication (2026-12-10, #28440)
+
+The local fold router already marked validated dispatches with `via: "fold"`, but the node rebuilt `mcp.call`
+without that field. The Manager counts the inner tool inside the operation's execution callback, where a replayed
+receipt adds no call. The in-process `Service.Tool` entry shares that timing scope when the same MCP call delegates
+to it. The optional marker supplies attribution without affecting the operation digest or permission checks.
+
+## "One at a time" held by one loop does not hold for the other paths that start the same thing (2026-12-10, #28256)
+
+The fleet update after the hub's own updated computers one by one: it started an update and waited while that machine
+was updating. Two other paths started node updates too, each at once: a computer back on another build
+(`updateOnConnect`) and a pending update continued on the next connection. After a hub restart every computer reconnects
+together, so they were all restarted at the same time, and a test of the loop failed whenever a connect handler ran
+beside it. A limit on how many run at once goes where every path that starts one passes (`devices/fleet_updates.go`:
+one queue, one worker, each update looking again at its turn whether it is still due). A path that lets the others go
+on meanwhile (an update waiting for its busy node) takes its turn again before it goes on.
+
 ## Content from another service reaches jsonb with U+0000 in it (2026-12-09, #27789)
 
 A Lark message or document can carry U+0000. encoding/json writes it as `\u0000`, which jsonb refuses with `22P05`;
@@ -1261,6 +1278,10 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
 Revocation ended pairing codes with `expires_at = now()` (Postgres's clock) while the hub judged them by its own `time.Now()`: with Postgres in a VM whose clock runs ahead (a macOS hub with Docker Desktop or colima), a revoked code kept working for the difference. When a time is written on one side and compared on the other, make it past by both (`LEAST(expires_at, now(), $hub_now)`, `endedNow`). A time the hub hands out has the same problem even when every check is in SQL: a voided manager install code still showed a future expiry in the roster (#6553). Tests that compare a database-written time with `time.Now()` fail on such a machine, while Linux CI, with Postgres on the same kernel clock, never shows it.
+
+## Compare approved settings under the row lock (#28451)
+
+A single-item edit can commit between rebuilding an approval and saving its full replacement. Compare the card's expected value in the same row-locked update that writes the replacement. Keep the edit callback free of I/O, then publish the committed value in the Manager's write order after the transaction returns. A repeated write can leave the saved row alone and still retry publication.
 
 ## Failed settings loads must remain retryable (#5827)
 
@@ -3738,3 +3759,10 @@ replace the codesign runs, stayed unchanged.
   `Do` flattens to text stays in the default language. Pin "word for word" with a test that compares
   `i18n.Localize(err, "")` and zh-Hans against the old literal, and run it once against the old file: only the en
   and ja cases may fail.
+
+## Live manager status belongs to its connection (#28451)
+
+Check that the connection still owns the manager ID while holding the roster lock, since another handshake can
+replace it after event dispatch checks it. Release the lock before invalidating the apps' roster. Feature reads
+can reacquire that lock through `busRoster()`. Clients reread the affected manager's entry, and client hello and
+initial Node configuration take their module flags from the default manager.
