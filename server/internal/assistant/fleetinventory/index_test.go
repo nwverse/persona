@@ -124,6 +124,13 @@ func TestLogicalIndexOutage(t *testing.T) {
 	})
 }
 
+func revisionSegment(id, session, state string, revision int64) conversationlog.Segment {
+	var segment conversationlog.Segment
+	segment.ID, segment.MachineID, segment.SessionID = id, "mac", session
+	segment.State, segment.SourceRevision = state, revision
+	return segment
+}
+
 func TestLogicalIndexCoalescesOnlySoftInvalidations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var book fleetinventory.Index
@@ -183,12 +190,12 @@ func TestLogicalIndexApplyRevisionsKeepsStructureAndOldSnapshot(t *testing.T) {
 			MachineID: "mac", SessionID: "logical", Epoch: 4, History: "logical:h", Revision: 1, UpdatedAt: activity,
 			Routes: map[string]db.SegmentRoute{"active": {Runtime: "runtime"}}, Switch: switchState,
 			Segments: []conversationlog.Segment{
-				{ID: "active", MachineID: "mac", SessionID: "active-sid", State: "active", SourceRevision: 3},
-				{ID: "retired", MachineID: "mac", SessionID: "old-sid", State: "retired", SourceRevision: 7},
+				revisionSegment("active", "active-sid", "active", 3),
+				revisionSegment("retired", "old-sid", "retired", 7),
 			},
 		},
 		{MachineID: "mac", SessionID: "other", Revision: 2, Segments: []conversationlog.Segment{
-			{ID: "other-active", MachineID: "mac", SessionID: "other-sid", State: "active", SourceRevision: 4},
+			revisionSegment("other-active", "other-sid", "active", 4),
 		}},
 	}
 	load := func(context.Context) ([]db.LogicalConversation, error) { return rows, nil }
@@ -232,7 +239,7 @@ func TestLogicalIndexApplyRevisionsKeepsStructureAndOldSnapshot(t *testing.T) {
 	rows = []db.LogicalConversation{{
 		MachineID: "mac", SessionID: "logical", Epoch: 5, History: "logical:h2", Revision: 10, Deleted: false,
 		Segments: []conversationlog.Segment{
-			{ID: "new-active", MachineID: "mac", SessionID: "new-sid", State: "active", SourceRevision: 1},
+			revisionSegment("new-active", "new-sid", "active", 1),
 		},
 	}}
 	book.Invalidate()
