@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -545,5 +548,145 @@ func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
 	}
 	if !strings.Contains(supervisionPolicy(supervisionrole.RoleLeader()), "- `leader_stuck`:") {
 		t.Fatalf("leader_stuck goes to %q (a leader), whose policy has no leader_stuck rule", to)
+	}
+}
+
+// toneTestHost is a tone cards Host over one fixed set, for the conversation-kind table below.
+type toneTestHost struct{ set assistantwire.ToneSet }
+
+func (h toneTestHost) Store() tonecards.Sets                               { return h }
+func (h toneTestHost) Now() time.Time                                      { return time.Now() }
+func (h toneTestHost) Owner(context.Context) string                        { return "" }
+func (h toneTestHost) AssistantName(context.Context) string                { return "" }
+func (h toneTestHost) Lang(context.Context) assistantwire.ToneLang         { return assistantwire.ToneLangEN }
+func (h toneTestHost) Changed(context.Context, assistantwire.ToneRevision) {}
+func (h toneTestHost) AskOwner(context.Context, tonecards.Ask) (assistantwire.ToneApprovalID, error) {
+	return "", errors.New("not here")
+}
+func (h toneTestHost) Proposal(context.Context, assistantwire.ToneApprovalID) (assistantwire.ToneProposalStatus, error) {
+	return assistantwire.ToneProposalStatus{}, errors.New("not here")
+}
+func (h toneTestHost) Current(context.Context) (assistantwire.ToneSet, error) { return h.set, nil }
+func (h toneTestHost) At(context.Context, assistantwire.ToneRevision) (assistantwire.ToneSet, error) {
+	return h.set, nil
+}
+func (h toneTestHost) Save(context.Context, assistantwire.ToneRevision, assistantwire.ToneSet, string, string) (assistantwire.ToneSet, error) {
+	return assistantwire.ToneSet{}, errors.New("read only")
+}
+
+// styleNodes are nodes that take style_instructions unless old.
+type styleNodes struct {
+	*fleetDevs
+	old bool
+}
+
+func (d styleNodes) NodeAnnounced(_, capability string) bool {
+	return !d.old && capability == nodeproto.AssistantStyleInstructions
+}
+
+// A tone card rides style_instructions only into conversations whose words the owner reads or that write as the owner;
+// supervision, Agents, guests and every unknown conversation never get the key, and nothing else in a send, the
+// supervision policy, the shared CLAUDE.md or a task's start changes.
+func TestStyleInstructionsNeverInjected(t *testing.T) {
+	const ownerSentinel, outwardSentinel = "TONE-SENTINEL-owner-7f3a", "TONE-SENTINEL-outward-7f3a"
+	s, f, _ := newSupervisedService(t)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) {
+		v.Leaders = []string{"lead1"}
+		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server"
+	})
+	rows := map[string]string{"conv1": "owner", "lead1": "owner", "side": "owner", "aside": "owner", "routine": "owner",
+		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "", "taskworker": "", "guest": "",
+		"spawned": "", "worker": "", "gone": "", "noorigin": ""}
+	origins := map[string][3]string{"side": {OriginUser}, "aside": {OriginAside, "conv1"}, "routine": {OriginTask, "t1"},
+		"twin": {OriginInbox, "item1"}, "larkagent": {OriginLarkAgent, "", "example-lark"}, "ext": {OriginExtension, "", "notes"},
+		"background": {OriginTask}, "taskworker": {OriginTask}, "guest": {OriginChannel, "feishu"}, "spawned": {OriginSpawned}}
+	fd := newFleetDevs() // with devices the manager reads its nodes' lists, an assistant conversation by its directory
+	fd.add("server", "server")
+	s.devs = styleNodes{fleetDevs: fd}
+	m, _ := s.fleetMachine("server")
+	var list []proto.Session
+	for id := range rows {
+		if o, cwd := origins[id], m.assistantCwd(); id != "gone" {
+			if id == "worker" {
+				cwd = "/code/app"
+			}
+			list = append(list, proto.Session{SessionID: id, Cwd: cwd, Assistant: id != "worker", Origin: o[0], OriginRef: o[1], OpenedBy: o[2]})
+		}
+	}
+	fd.setSessions("server", list)
+	addScheduledTask(t, s, schedule.Task{ID: "t1", Title: "Briefing", Prompt: "brief", Repeat: schedule.RepeatInterval,
+		EveryMinutes: 30, Enabled: true, RunMachineID: "server", RunSessionID: "routine"})
+	if err := s.guestSet(ctx, "server", "guest", []string{"lark_agent_reply"}); err != nil {
+		t.Fatal(err)
+	}
+	send := func(id string) map[string]any {
+		p := map[string]any{"session_id": id, "text": "hello", "style_instructions": "caller text"}
+		if err := s.call(ctx, "server", DeviceAssistantSend, p, nil); err != nil {
+			t.Fatal(err)
+		}
+		return p // as it left: the manager fills it in place
+	}
+	listed := func(id string) bool { _, ok := s.session(ctx, "server", id); return ok }
+	here := "/home/me/.persona/assistant"
+	plainMD := s.claudeMD(ctx, here, false)
+	before := map[string]any{}
+	for id := range rows {
+		got := send(id)
+		if _, ok := got["style_instructions"]; ok {
+			t.Fatalf("%s: style_instructions sent with no card stored", id)
+		}
+		before[id] = got["supervision_instructions"]
+	}
+	card := func(id, rules string) assistantwire.ToneCard {
+		return assistantwire.ToneCard{ID: assistantwire.ToneCardID(id), Version: 1, Name: id, Rules: rules, Source: assistantwire.ToneCardSourceHandWritten}
+	}
+	s.rulebooksComponent.tone.Store(tonecards.New(toneTestHost{assistantwire.ToneSet{Revision: 1,
+		Cards: []assistantwire.ToneCard{card("tc_00000000000000b1", ownerSentinel), card("tc_00000000000000b2", outwardSentinel)},
+		Bindings: []assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000b1"},
+			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000b2"}}}}))
+	for id, want := range rows {
+		got := send(id)
+		style, ok := got["style_instructions"].(string)
+		switch {
+		case want == "" && ok:
+			t.Errorf("%s: never-injected conversation got style_instructions", id)
+		case want == "owner" && (!strings.Contains(style, ownerSentinel) || strings.Contains(style, outwardSentinel)):
+			t.Errorf("%s: owner-facing conversation got %q (listed: %v)", id, style, listed(id))
+		case want == "cleared" && (!ok || style != ""): // the AI twin with no override: its first message's chain decides
+			t.Errorf("%s: want an empty style_instructions, got %q (%v)", id, style, ok)
+		case want == "outward" && (!strings.Contains(style, outwardSentinel) || strings.Contains(style, ownerSentinel)):
+			t.Errorf("%s: outward conversation got %q (listed: %v)", id, style, listed(id))
+		}
+		if got["supervision_instructions"] != before[id] {
+			t.Errorf("%s: supervision_instructions changed with a card bound", id)
+		}
+		if text, _ := got["text"].(string); strings.Contains(text, "TONE-SENTINEL") {
+			t.Errorf("%s: the card leaked into the message text", id)
+		}
+	}
+	if s.claudeMD(ctx, here, false) != plainMD {
+		t.Fatal("the shared CLAUDE.md changed with a card stored")
+	}
+	if text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv1"}).Text; !strings.Contains(text, ownerSentinel) {
+		t.Fatal("the main chat's live context lacks its card (H4 bridge)")
+	}
+	for _, id := range []string{"background", "twin"} {
+		if text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: id}).Text; strings.Contains(text, "TONE-SENTINEL") {
+			t.Fatalf("%s: a card reached a context the owner does not read", id)
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{"title": "Fix the build", "prompt": "fix it", "machine": "box",
+		"cwd": "/code/app", "readonly": true, "why": "repo", "done_when": []string{"CI green"}, "expect_minutes": 30}}})
+	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the second start", func() bool { return len(startsOf(f)) >= 2 })
+	if b, _ := json.Marshal(startsOf(f)); strings.Contains(string(b), "TONE-SENTINEL") {
+		t.Fatal("a task's start carried the card")
+	}
+	s.devs = styleNodes{fleetDevs: fd, old: true}
+	if _, ok := send("conv1")["style_instructions"]; ok {
+		t.Fatal("a node that cannot take style_instructions got it")
 	}
 }

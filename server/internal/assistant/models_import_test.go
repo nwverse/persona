@@ -694,16 +694,6 @@ func agentUses(t *testing.T, s *Service, alias string) []string {
 	return uses
 }
 
-func addScheduledTask(t *testing.T, s *Service, task schedule.Task) {
-	t.Helper()
-	sc := s.schedule().LoadSchedule(context.Background())
-	sc.Mu.Lock()
-	defer sc.Mu.Unlock()
-	if err := s.schedule().SaveLocked(sc, append(sc.Tasks, task)); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func putMachineKeys(t *testing.T, s *Service, keys ...models.MachineKey) {
 	t.Helper()
 	if err := s.models().PutSetting(context.Background(), models.LaunchersMachineKeysKey, keys); err != nil {

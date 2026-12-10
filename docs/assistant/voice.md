@@ -801,6 +801,11 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
   Language from caller `X-Persona-Lang`, fallback hub WS hello `locale`, then Chinese. Since #3502, `instructions.md` has three languages too (`instructions.<variant>.<language>.golden`); `report.md` adds `To` (bound Agent name, empty for main chat).
 - Every audible template marks "still working / done", asserted by golden tests.
 - Prompt-changing PRs (including #3501) update `docs/assistant/prompts.md` and show the golden diff in the PR.
+- **The assistant's name and tone cards.** `instructions.md`, `meeting.md` and `read_aloud.md` take the name the owner gave
+  the assistant as `Assistant` (empty keeps "Persona" and every golden); a meeting call's "calls you by name" line uses it
+  too. The `voice` tone-card surface and the name are both answered by `GET /api/v1/style/resolve` (its `assistant_name`),
+  which the extension's hub token may read; in v0.1 the program does not call it and the templates have no card slot, so a
+  call speaks without a card (`docs/assistant/tone-cards.md`, "Limits in v0.1").
 
 ### 4.12 The `channel` package
 

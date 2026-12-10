@@ -671,6 +671,9 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			}
 		}
 		h.managersChanged()
+		if req.Name != nil || req.Default != nil {
+			h.managerUpdated(id) // its prompts name the assistant (Hello.AssistantName)
+		}
 		info, _ = h.managerByID(r.Context(), id)
 		writeJSON(w, map[string]any{"manager": info})
 	})

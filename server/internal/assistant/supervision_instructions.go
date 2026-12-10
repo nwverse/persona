@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -155,5 +158,50 @@ func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id st
 	} else {
 		delete(p, "supervision_role")
 	}
+	// A tone card rides style_instructions (docs/assistant/tone-cards.md), never the caller's: left out (the node keeps what
+	// it has) on a node that cannot take it and wherever toneSessionBlock says no card is ever carried; "" clears one.
+	delete(p, "style_instructions")
+	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && nodes.NodeAnnounced(machine, nodeproto.AssistantStyleInstructions) {
+		if block, _, carries := s.toneSessionBlock(ctx, machine, id, p); carries {
+			p["style_instructions"] = block
+		}
+	}
 	return nil
+}
+
+// toneSessionBlock is conversation id's tone card block for its system layer and, when the owner reads it, for its live
+// context (context.go); carries is false while no card is stored and where none is ever carried (tonecards.Session).
+// p is the send's (nil for the context): a start's origin and role, a public mention's turn. Unknown counts as never.
+func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any) (block, owner string, carries bool) {
+	tc := s.tonecards()
+	if !tc.HasCards(ctx) {
+		return "", "", false
+	}
+	v := tonecards.NewSession(id).Public(p["public"] == true)
+	if id == "" { // a start or a warm spare: what its params and the manager's start context say
+		startup, _ := ctx.Value(supervisionStartup{}).(supervisionrole.Role)
+		origin, _ := p["origin"].(string)
+		v = v.Known(true).Origin(origin, "", "").Main(startup == supervisionrole.RoleMain()).Guest(p["guest"] != nil).
+			Background(startup == supervisionrole.RoleBackground()).Scheduled(origin == OriginTask && p["task_execution"] == true)
+	} else {
+		c, known := s.session(ctx, machine, id)
+		cfg := s.settings(ctx)
+		origin, ref, ext, _, found, _ := s.conversationOriginOf(ctx, machine, id)
+		if !found { // unread or not noted: as the node lists it ("" never carries a card unless main or a direction)
+			origin, ref, ext = c.Origin, c.OriginRef, c.OpenedBy
+		}
+		_, guest, gerr := s.guestOf(ctx, machine, id)
+		v = v.Known(known && c.Assistant).Origin(origin, ref, ext).Guest(guest || gerr != nil).
+			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || machine == cfg.MachineID && s.isLeader(ctx, id)).
+			Background(s.isBackgroundSession(ctx, id) || s.isBackgroundCallerOn(ctx, machine, id)).
+			Scheduled(origin == OriginTask && s.runsScheduledTask(ctx, id))
+		// The AI twin's item place; TryLock: a send made under the Inbox lock goes on without it (the next one has it).
+		if origin == OriginInbox && s.inbox.mu.TryLock() {
+			if it := s.inbox.itemOfAgent(id); it != nil {
+				v = v.Item(ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(it)))
+			}
+			s.inbox.mu.Unlock()
+		}
+	}
+	return tc.SessionBlock(ctx, v)
 }

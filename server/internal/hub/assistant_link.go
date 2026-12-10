@@ -691,7 +691,22 @@ func busCodedError(err error) error {
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
 	hello.QuietPush, hello.PushGradingCards, hello.PushGrading = h.pushGradingForHello(ctx, id)
+	hello.AssistantName = h.assistantNameFor(ctx, id)
 	return hello
+}
+
+// assistantNameFor is what manager id's prompts call the assistant (Hello.AssistantName): the default manager's is
+// the sign-in identity's (the owner's custom name, else the chosen look's in the owner's language), another manager's
+// its own custom name. "" while that is Persona, so a hub with the default branding sends the hello it always did.
+func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
+	name := h.customManagerName(ctx, id)
+	if id == h.defaultOwner(ctx) {
+		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
+	}
+	if name = strings.TrimSpace(name); name == defaultBrandName {
+		return ""
+	}
+	return name
 }
 
 // assistantHelloFor is manager.hello's answer for manager id, kept as what it last got.

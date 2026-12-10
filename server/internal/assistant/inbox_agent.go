@@ -579,7 +579,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 							promptAgent.OwnerStyleProfileTag = ownerstyle.NewProfileTag(promptAgent.OwnerStyleTag, style.Samples, style.Profile)
 						}
 					}
-					promptAgent.KB = kbc
+					promptAgent.KB, promptAgent.ToneCard = kbc, style.Card
 					promptAgent.HandoffTargets = targets
 					promptAgent.SuggestedTasks = suggested
 					return inboxProcessingPrompt(turn, prompts.RenderInboxAgent(promptAgent))
