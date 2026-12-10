@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type todoRecoveryStore interface {
@@ -24,31 +22,15 @@ func (s *Service) todoRecoveryStore() todoRecoveryStore {
 	return st
 }
 
-// runtimeBootEpoch is stable for the lifetime of this manager, including in-place restarts.
-func (s *Service) runtimeBootEpoch() string {
-	if p := s.recoveryBootEpoch.Load(); p != nil {
-		return *p
-	}
-	epoch := "boot_" + randomHex(8)
-	s.recoveryBootEpoch.CompareAndSwap(nil, &epoch)
-	return *s.recoveryBootEpoch.Load()
-}
-
-// supervisedTaskRecoveryEnabled serves the review and completion callers during graduation.
-func (*Service) supervisedTaskRecoveryEnabled(context.Context) bool { return true }
-
 // RecordSupervisedTaskActive checkpoints a linked, supervised Agent that is observed working.
 func (s *Service) RecordSupervisedTaskActive(ctx context.Context, todoID, machineID, sessionID, boot string) error {
 	st := s.todoRecoveryStore()
 	if st == nil {
 		return nil
 	}
-	t, ok, err := s.todo(ctx, todoID)
-	if err != nil || !ok {
+	active, err := s.recoveryAgentActive(ctx, todoID, machineID, sessionID)
+	if err != nil || !active {
 		return err
-	}
-	if !activeRecoveryAgent(t, machineID, sessionID) {
-		return nil
 	}
 	return st.RecordTodoActiveCheckpoint(ctx, db.TodoRecoveryState{
 		TodoID: todoID, MachineID: machineID, SessionID: sessionID, LastActiveBootEpoch: boot,
@@ -62,31 +44,33 @@ func (s *Service) ResetSupervisedTaskRecovery(ctx context.Context, todoID string
 	return nil
 }
 
-func (s *Service) runRestartRecovery(ctx context.Context, cfg Settings, now time.Time, lists machineSessions) error {
+// sweepRestartRecovery runs one restart recovery sweep: autoResume is the owner's setting, and sessions reads a
+// machine's session list (each machine once for the whole supervision sweep).
+func (s *Service) sweepRestartRecovery(ctx context.Context, autoResume bool, now time.Time, sessions func(context.Context, string) ([]proto.Session, error)) error {
 	ctx = db.Background(ctx) // the manager's own work: the background pool (#18578)
 	st := s.todoRecoveryStore()
 	if st == nil {
 		return nil
 	}
 	policy := todoruntime.ReportToSupervisor()
-	if cfg.restartAutoResumeOn() {
+	if autoResume {
 		policy = todoruntime.AutoResume()
 	}
 	return todoruntime.SweepRecovery(ctx, st, recoveryDelivery{
-		s: s, lists: lists, devices: s.devices(ctx), asks: s.todoAsks(ctx),
+		s: s, sessions: sessions, devices: s.devices(ctx), asked: s.openAskIDs(ctx),
 	}, policy, s.runtimeBootEpoch(), now)
 }
 
 type recoveryDelivery struct {
-	s       *Service
-	lists   machineSessions
-	devices []Device
-	asks    map[string]todoAsk
+	s        *Service
+	sessions func(context.Context, string) ([]proto.Session, error)
+	devices  []Device
+	asked    map[string]bool
 }
 
 func (d recoveryDelivery) RecoveryTarget(ctx context.Context, rec db.TodoRecoveryState) (proto.Session, bool, error) {
-	t, ok, err := d.s.todo(ctx, rec.TodoID)
-	if err != nil || !ok || !d.taskReady(t, rec) {
+	_, ready, err := d.s.recoveryTask(ctx, rec)
+	if err != nil || !d.taskReady(rec, ready) {
 		return proto.Session{}, false, err
 	}
 	if !slices.ContainsFunc(d.devices, func(m Device) bool {
@@ -94,15 +78,11 @@ func (d recoveryDelivery) RecoveryTarget(ctx context.Context, rec db.TodoRecover
 	}) {
 		return proto.Session{}, false, nil
 	}
-	list, read := d.lists[rec.MachineID]
-	if !read {
-		list.list, list.err = d.s.sessions(ctx, rec.MachineID)
-		d.lists[rec.MachineID] = list
-	}
-	if list.err != nil {
+	list, err := d.sessions(ctx, rec.MachineID)
+	if err != nil {
 		return proto.Session{}, false, nil // this computer has not provided its inventory yet
 	}
-	for _, c := range list.list {
+	for _, c := range list {
 		if c.SessionID == rec.SessionID && (c.MachineID == "" || c.MachineID == rec.MachineID) {
 			c.MachineID = rec.MachineID
 			return c, d.sessionReady(c), nil
@@ -111,14 +91,13 @@ func (d recoveryDelivery) RecoveryTarget(ctx context.Context, rec db.TodoRecover
 	return proto.Session{}, !d.s.sessionUnresolvedApproval(proto.Session{MachineID: rec.MachineID, SessionID: rec.SessionID}), nil
 }
 
-func (d recoveryDelivery) taskReady(t Todo, rec db.TodoRecoveryState) bool {
-	if !activeRecoveryAgent(t, rec.MachineID, rec.SessionID) || d.s.taskStartOnWay(t.ID) {
+// taskReady: ready is the to-do book's answer for rec (its Agent is still the task's active supervised Agent, and its
+// supervision waits on nothing); no start of the task's agent may be on its way, and no ask of the owner open.
+func (d recoveryDelivery) taskReady(rec db.TodoRecoveryState, ready bool) bool {
+	if !ready || d.s.taskStartOnWay(rec.TodoID) {
 		return false
 	}
-	_, asked := d.asks[t.ID]
-	return t.Supervision.state(t) == "" && t.Supervision.Waits == nil && !t.planPending && !asked &&
-		(t.Check == nil || t.Check.Verdict != verdictNeedsUser && t.Check.Verdict != verdictDone) &&
-		(t.Supervision.Progress == nil || t.Supervision.Progress.Kind != "done")
+	return !d.asked[rec.TodoID]
 }
 
 func (d recoveryDelivery) sessionReady(c proto.Session) bool {
@@ -130,10 +109,7 @@ func (d recoveryDelivery) RecoveryReceipt(ctx context.Context, rec db.TodoRecove
 }
 
 func (d recoveryDelivery) ReportRecovery(ctx context.Context, rec db.TodoRecoveryState) error {
-	if err := d.s.enqueueTodoWake(ctx, superviseSignal{
-		Todo: rec.TodoID, Kind: sigRecovered, Key: rec.OperationID,
-		Machine: rec.MachineID, Session: rec.SessionID, Detail: rec.ReportReason,
-	}); err != nil {
+	if err := d.s.reportRecovery(ctx, rec); err != nil {
 		return err
 	}
 	d.s.logf("restart recovery: todo=%s machine=%s session=%s action=reported attempts=%d",
@@ -142,65 +118,39 @@ func (d recoveryDelivery) ReportRecovery(ctx context.Context, rec db.TodoRecover
 }
 
 func (d recoveryDelivery) ResumeRecovery(ctx context.Context, rec db.TodoRecoveryState, session proto.Session, attempt, limit int) (bool, error) {
-	t, ok := d.s.todoNow(rec.TodoID)
-	d.asks = d.s.todoAsks(ctx)
-	if !ok || !d.taskReady(t, rec) || !d.sessionReady(session) {
+	origin, ready := d.s.recoveryTaskNow(rec)
+	d.asked = d.s.openAskIDs(ctx)
+	if !d.taskReady(rec, ready) || !d.sessionReady(session) {
 		return false, nil
 	}
 	prompt := formatRestartAutoResumePrompt(attempt, limit)
-	err := d.send(ctx, t, rec, session, prompt)
+	err := d.send(ctx, origin, rec, session, prompt)
 	if err == nil {
 		d.s.logf("restart recovery: todo=%s machine=%s session=%s action=resumed attempt=%d",
 			rec.TodoID, rec.MachineID, rec.SessionID, attempt)
 	}
-	return err == nil || sendUnknown(err), err
+	return err == nil || d.s.recoverySendUnknown(err), err
 }
 
-func (d recoveryDelivery) send(ctx context.Context, t Todo, rec db.TodoRecoveryState, session proto.Session, prompt string) error {
+// send delivers prompt to rec's session for the task in conversation origin: a stopped Agent is resumed with it
+// (resumeStoppedRecovery), a live one is sent it, and the task's feed shows it as routed.
+func (d recoveryDelivery) send(ctx context.Context, origin string, rec db.TodoRecoveryState, session proto.Session, prompt string) error {
 	params := sendParams(rec.SessionID, prompt, false)
 	params["client_msg_id"] = rec.OperationID
-	if stoppedAgent(session) {
-		device, ok := d.s.device(ctx, rec.MachineID)
-		if !ok || !device.Reachable {
-			return rpc.NotSent(machineOffline(device.Name))
-		}
-		const why = "a Persona manager or computer restart interrupted this supervised task"
-		if err := d.s.resumeAllowed(ctx, t.Origin, device, session, why, nil, resumeReview{}); err != nil {
-			return rpc.NotSent(err)
-		}
-		_, err := d.s.resumeAndSend(ctx, t.Origin, device, session, params, why, prompt, "", nil)
+	if stopped, err := d.s.resumeStoppedRecovery(ctx, origin, rec.MachineID, session, params, prompt); stopped {
 		return err
 	}
-	send, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveSendWait)
+	send, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.s.recoverySendWait())
 	defer cancel()
 	if err := d.s.call(send, rec.MachineID, DeviceSessionSend, params, nil); err != nil {
 		return err
 	}
-	if _, err := d.s.appendFeedOnce(send, rec.OperationID, t.Origin, feedRouted, t.ID, map[string]string{
+	if _, err := d.s.appendFeedOnce(send, rec.OperationID, origin, feedRouted, rec.TodoID, map[string]string{
 		"text": prompt, "from": routedFromAssistant, "machine_id": rec.MachineID, "session_id": rec.SessionID,
 	}); err != nil {
-		d.s.logf("task %s: restart recovery feed: %v", t.ID, err)
+		d.s.logf("task %s: restart recovery feed: %v", rec.TodoID, err)
 	}
 	return nil
-}
-
-func activeRecoveryAgent(t Todo, machine, session string) bool {
-	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.State == reviewAccepted ||
-		t.Supervision.State == reviewParked || strings.TrimSpace(t.Origin) == "" {
-		return false
-	}
-	a, linked := findActiveLinkedAgent(t, machine, session)
-	return linked && !strings.EqualFold(strings.TrimSpace(a.Source), "manual") &&
-		slices.ContainsFunc(t.Supervision.DoneWhen, func(criterion string) bool { return strings.TrimSpace(criterion) != "" })
-}
-
-func findActiveLinkedAgent(t Todo, machine, session string) (TodoAgent, bool) {
-	for _, a := range t.Agents {
-		if a.active() && a.MachineID == machine && a.SessionID == session {
-			return a, true
-		}
-	}
-	return TodoAgent{}, false
 }
 
 func formatRestartAutoResumePrompt(attempt, maxAttempts int) string {
