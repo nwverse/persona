@@ -134,10 +134,9 @@ func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 		t.Fatalf("the oversized result consumed the second relay: content=%+v queued=%d", out.Content, s.queuedFor("conv1"))
 	}
 	s.drainRelays("server", []proto.Session{done})
-	waitFor(t, "skipped relay delivered at turn end", func() bool { return f.sentTo("conv1") == 1 })
-	if n := s.queuedFor("conv1"); n != 0 {
-		t.Fatalf("drained relay left queued: %d", n)
-	}
+	waitFor(t, "skipped relay delivered at turn end", func() bool {
+		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
+	})
 	s.drainRelays("server", []proto.Session{done})
 	if got := f.sentTo("conv1"); got != 1 {
 		t.Fatalf("turn-end relay delivered more than once: %d sends", got)
