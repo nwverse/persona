@@ -137,7 +137,8 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 // assistant/models, which starts the launcher repair Agent on a node itself, #23574), the schedule (internal/
 // assistant/schedule, whose task runs open their conversations through its Host, #23799) and the session review
 // (internal/assistant/sessionreview, whose reviewer starts through its Host and whose Send resumes a stopped source
-// session on its node, #7891), and the start entries among them. A start entry of a component must have a name the root has not, so each list names one function.
+// session on its node, #7891), and the start entries among them. A start entry of a component must have a name the
+// root has not, so each list names one function.
 func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
 	t.Helper()
 	funcs := parsePackageFuncs(t, filepath.Join("..", "assistant"))
