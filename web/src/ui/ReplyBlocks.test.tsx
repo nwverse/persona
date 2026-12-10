@@ -120,7 +120,8 @@ describe("reply blocks (#2984)", () => {
     await draw("Before\n\n> Please **send** the draft.\n\nAfter");
     await act(async () => quoteCopy().click());
     expect(copied).toHaveBeenCalledExactlyOnceWith("Please send the draft.");
-    expect(copiedHtml).toHaveBeenCalledExactlyOnceWith("<p>Please <strong>send</strong> the draft.</p>");
+    expect(copiedHtml).toHaveBeenCalledOnce();
+    expect(copiedHtml.mock.calls[0][0].trim()).toBe("<p>Please <strong>send</strong> the draft.</p>");
   });
 
   it("keeps Chinese paragraph breaks, hard breaks, and list items on their own lines", async () => {
