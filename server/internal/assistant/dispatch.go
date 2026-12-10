@@ -215,7 +215,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		var rerr error
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
 			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
-			DraftFn: launchadapt.DraftFromDispatchStart, Target: &am,
+			DraftFn: launchadapt.DraftFromDispatchStart, EntryPoint: "dispatch_start", Target: &am,
 			Caller:                 assistantwire.LaunchCallerInput{Ceiling: "full", ParentMachine: machine, ParentSession: session, Outbound: "allowed"},
 			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 		})
@@ -294,7 +294,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	if rn := models.FormatLaunchNotices(resolved, s.lang(sctx)); rn != "" {
 		note += " " + rn
 	}
-	s.setPlanThen(ctx, am.ID, params)
+	s.setPlanThen(ctx, am.ID, params, resolved.Capability)
 	decision := newPlacement(am.ID, "report")
 	if tracker != nil {
 		decision.TaskID = tracker.task.ID

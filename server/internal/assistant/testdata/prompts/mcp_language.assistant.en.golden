@@ -3728,7 +3728,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Review criteria/findings/uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [

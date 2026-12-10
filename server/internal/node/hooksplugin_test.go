@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -31,7 +33,6 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 	if err := n.writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
-	versions := map[string]bool{}
 	for _, kind := range []string{"claude", "assistant"} {
 		plugin := filepath.Join(n.dir, kind+"-hooks")
 		var manifest map[string]any
@@ -39,19 +40,22 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 		if err != nil || json.Unmarshal(b, &manifest) != nil || manifest["name"] != hooksPluginName {
 			t.Fatalf("%s: manifest %s (%v)", kind, b, err)
 		}
-		if v, _ := manifest["version"].(string); !strings.HasPrefix(v, "1.0.0-") || versions[v] {
-			t.Errorf("%s: version %q: the hooks' hash, not another set's", kind, v)
-		} else {
-			versions[v] = true
-		}
+		v, _ := manifest["version"].(string)
 		inPlugin, _ := readSettings(t, filepath.Join(plugin, "hooks", "hooks.json"))["hooks"].(map[string]any)
 		inSettings := readSettings(t, filepath.Join(n.dir, kind+"-settings.json"))["hooks"]
 		if inPlugin == nil || !reflect.DeepEqual(inPlugin, inSettings) {
 			t.Errorf("%s: the plugin's hooks %v, the settings' %v", kind, inPlugin, inSettings)
 		}
+		raw, err := json.Marshal(inPlugin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		want := "1.0.0-" + hex.EncodeToString(sum[:6])
+		if v != want {
+			t.Errorf("%s: version %q, want the hooks' hash %q", kind, v, want)
+		}
 	}
-	// The assistant's have the Feishu gate on Bash, every command. The agents' have a Bash hook only on a Mac, and only
-	// for commands mentioning one of the gate's words: cua-driver (cua_gate.go, #4349) or op (op_gate.go, #17679).
 	bash := func(kind string) (all, gated bool) {
 		pre := readSettings(t, filepath.Join(n.dir, kind+"-hooks", "hooks", "hooks.json"))["hooks"].(map[string]any)["PreToolUse"].([]any)
 		for _, m := range pre {
@@ -67,9 +71,11 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 		}
 		return all, gated
 	}
+	// Both sets send every Bash command for the dispatch readonly pre-execution guard. Agents may additionally have
+	// the Mac Cua/op gate; the assistant has no gated-words-only second hook.
 	agentsAll, agentsGated := bash("claude")
 	assistantAll, assistantGated := bash("assistant")
-	if agentsAll || agentsGated != (runtime.GOOS == "darwin") || !assistantAll || assistantGated {
+	if !agentsAll || agentsGated != (runtime.GOOS == "darwin") || !assistantAll || assistantGated {
 		t.Errorf("the Bash gates: agents every command %v / gated words only %v, assistant %v / %v", agentsAll, agentsGated, assistantAll, assistantGated)
 	}
 }

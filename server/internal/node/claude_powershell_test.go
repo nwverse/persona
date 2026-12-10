@@ -54,6 +54,7 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 		if assistant {
 			want = append(want, "Bash") // The pre-existing assistant gate is unchanged.
 		}
+		want = append(want, dispatchReadonlyToolMatcher)
 		if len(pre) != len(want) {
 			t.Fatalf("assistant=%v: wrong PreToolUse lifecycle: %v", assistant, pre)
 		}
