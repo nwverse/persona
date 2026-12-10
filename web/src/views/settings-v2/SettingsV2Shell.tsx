@@ -389,11 +389,13 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       );
       if (parsed) {
         const scoped = categoryMeta(parsed.category).assistantScoped;
-        navigateCategory(parsed.category, {
+        const options = {
           sub: parsed.integrationSub ?? target.sub,
           anchor: parsed.anchor,
           manager: scoped && owner !== targetManager ? owner : undefined,
-        });
+        };
+        if (parsed.integrationSub) return openIntegrationAddress(buildV2Href(parsed.category, options));
+        navigateCategory(parsed.category, options);
       }
     }
   };

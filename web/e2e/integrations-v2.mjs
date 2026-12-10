@@ -173,9 +173,16 @@ async function unifiedModuleNavigation(page, context, requests, tag, phone) {
   await expect(nav).toHaveCount(17);
   const system = page.locator(phone ? '[data-settings-group="nav-system"]' : '[data-settings-nav-group="system"]');
   await expect(system.getByRole("button")).toHaveCount(3);
-  for (const label of ["Devices", "Hub", "Labs"]) await expect(system.getByText(label, { exact: true })).toBeVisible();
+  for (const label of ["Devices", "Persona server", "Labs"]) await expect(system.getByText(label, { exact: true })).toBeVisible();
   await noOverflow(page);
-  if (shots) await page.screenshot({ path: join(shots, `settings-nav-${tag}.png`) });
+  const settings = page.locator("[data-settings-v2]");
+  if (shots) {
+    await settings.screenshot({ path: join(shots, `settings-nav-${tag}.png`) });
+    if (phone) {
+      await system.scrollIntoViewIfNeeded();
+      await settings.screenshot({ path: join(shots, `settings-system-${tag}.png`) });
+    }
+  }
 
   const search = page.locator("[data-settings-search-input]");
   const pick = async (label, id) => {
@@ -198,7 +205,7 @@ async function unifiedModuleNavigation(page, context, requests, tag, phone) {
   assert.equal((await recordingReceipt.json()).meeting_attendance_default, nextRole);
   await expect(recording.locator('[data-settings-group="recordings"]')).toBeVisible();
   assert.equal(await recording.locator('[data-settings-group="voice-dictation"]').count(), 0);
-  if (shots) await page.screenshot({ path: join(shots, `settings-search-detail-${tag}.png`) });
+  if (shots) await settings.screenshot({ path: join(shots, `settings-search-detail-${tag}.png`) });
   if (phone) {
     await page.getByRole("button", { name: "Back to Settings", exact: true }).click();
     await page.waitForURL(url => url.searchParams.get("tab") === "integrations" && !url.searchParams.has("integration"));
@@ -241,7 +248,9 @@ async function unifiedModuleNavigation(page, context, requests, tag, phone) {
   await expect(weekly.locator("[data-module-off-notice]")).toBeVisible();
   await expect(weekly.getByRole("button", { name: "Review my week" })).toHaveCount(0);
   const { reviews: [kept] } = await (await context.request.get("/api/v1/weekly-reviews")).json();
-  await expect(weekly.getByRole("button", { name: new RegExp(kept.title) })).toBeVisible();
+  await weekly.getByRole("button").filter({ has: page.getByText(kept.title, { exact: true }) }).click();
+  await page.waitForURL(url => url.pathname === `/reviews/${kept.id}` && url.searchParams.get("manager") === "assistant");
+  await expect(page.locator('[data-testid="weekly-review-presenter"]')).toBeVisible();
   await page.goto(`/reviews/${encodeURIComponent(kept.id)}`);
   await expect(page.getByRole("heading", { name: kept.title })).toBeVisible();
   await expect(page.locator('[data-testid="weekly-review-presenter"]')).toBeVisible();
@@ -270,10 +279,12 @@ async function scenario(browser, width, theme) {
       if (route.request().method() === "GET") {
         if (url.pathname === "/api/v1/assistant") {
           const response = await route.fetch();
-          return route.fulfill({ response, json: { ...await response.json(), inbox_todo_forward: false } });
+          return route.fulfill({ response, json: { ...await response.json(), inbox_todo_forward: false, tasks_kernel: true } });
         }
         if (url.pathname === "/api/v1/settings/web-fonts") return route.fulfill({ json: { sans: { preset: "default" }, mono: { preset: "default" } } });
         if (url.pathname === "/api/v1/settings/inbox-twin") return route.fulfill({ json: { enabled: false, writable: true } });
+        if (url.pathname === "/api/v1/assistant/memory/dreams") return route.fulfill({ json: { current: { state: "idle" }, history: [] } });
+        if (url.pathname === "/api/v1/assistant/memory/dreams/proposals") return route.fulfill({ json: { proposals: [], regression_count: 0 } });
         if (url.pathname === "/api/v1/bots/feishu/sync") return route.fulfill({ json: { available: false } });
         if (url.pathname === "/api/v1/workspace-board/settings") return route.fulfill({ json: { enabled: false } });
         if (url.pathname === "/api/v1/assistant/external-source-bindings/summary") return route.fulfill({ json: { bindings: [] } });
@@ -388,7 +399,7 @@ async function scenario(browser, width, theme) {
       && u.searchParams.get("manager") === "assistant" && u.searchParams.get("flow") === "rules" && u.hash === "#inbox-todo-forward");
     await expect(page.locator('[data-flow-panel="rules"] [data-settings-group="inbox-todo-forward"]')).toBeVisible();
     await page.goto("/assistant");
-    await page.getByRole("tab", { name: "Settings", exact: true }).click();
+    await page.getByRole("tab", { name: "Assistant Settings", exact: true }).click();
     await forwarding.scrollIntoViewIfNeeded();
     if (shots) await page.screenshot({ path: join(shots, `assistant-profile-${width}-${theme}.png`) });
     await page.goto("/subscriptions");

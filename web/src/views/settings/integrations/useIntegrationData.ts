@@ -57,7 +57,9 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
   const v1Catalog = useIntegrationCatalogProjection(manager, projectV1Catalog);
   const markets = useProjectedMarkets(manager, projectCatalog && hasExtensions && !crossAssistant);
 
-  const capResource = capabilities ? capabilityResource(view, capCatalog.value?.items) : null;
+  // A failed list read still allows a direct detail request on this assistant.
+  const capItems = capCatalog.value?.items ?? (capCatalog.error ? [] : undefined);
+  const capResource = capabilities ? capabilityResource(view, capItems) : null;
   const v1Resource = projected ? projectedResource(view, v1Catalog.value?.items) : null;
   const useCapabilityDetail = capabilities && showDetail && Boolean(capResource);
   const useV1Detail = projected && showDetail && Boolean(v1Resource);

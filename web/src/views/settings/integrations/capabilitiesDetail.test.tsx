@@ -110,7 +110,7 @@ afterEach(() => {
 });
 
 describe("Unified capability detail lifecycle, migrated configs, contributions & browser display", () => {
-  it("re-enables a switched-off hot built-in module in place without restart prompt and renders declared contributions", async () => {
+  it.each([200, 503])("re-enables a hot built-in module and renders declared contributions when the catalog returns %s", async (catalogStatus) => {
     const roster = makeRoster([
       { id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true, integrations_projection_v1: true, module_features: [MODULES_FEATURE] },
     ]);
@@ -126,7 +126,8 @@ describe("Unified capability detail lifecycle, migrated configs, contributions &
       const manager = new Headers(init?.headers).get(MANAGER_HEADER);
       if (url.pathname === "/api/v1/managers") return Response.json(roster);
       if (url.pathname === "/api/v1/assistant/capabilities") {
-        return Response.json({ categories: [], items: [], total: 0 });
+        return catalogStatus === 200 ? Response.json({ categories: [], items: [], total: 0 })
+          : Response.json({ error: "Unavailable", code: "unavailable" }, { status: catalogStatus });
       }
       if (url.pathname === "/api/v1/assistant/capabilities/builtin_module/second-opinion") {
         capDetailCalls.push(url.pathname + url.search);

@@ -60,7 +60,7 @@ try {
 
       await page.goto(`${base}/health/new`);
       if (on) await page.getByText("Health").first().waitFor();
-      else await page.getByText(/no page|not found|doesn.t exist/i).first().waitFor();
+      else await page.getByTestId("health-readonly-note").waitFor();
       await page.waitForTimeout(800);
       await page.screenshot({ path: join(shots, `${tag}-health.png`) });
 

@@ -33,7 +33,7 @@
   "hint_agents": "Agent preferences, list display, CLI engines, hidden folders, and named sessions",
   "hint_repositories": "Global repository URLs and aliases for @repository mentions and Agents",
   "hint_skills": "Persona tools, external MCP servers, shared skills, saved / prompts, and CLI capabilities",
-  "hint_integrations": "Channels, connectors, inbox sources, and extensions",
+  "hint_integrations": "Built-in features, channels, connectors, inbox sources, and extensions",
   "hint_devices": "Paired devices, token revocation, desktop options, and local preferences",
   "hint_hub": "Persona server updates, saved servers, recovery bundles, workflow board, and about Persona",
   "hint_labs": "Reversible experimental trials with instant rollback",

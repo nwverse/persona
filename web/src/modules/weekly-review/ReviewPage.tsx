@@ -1,5 +1,5 @@
 // The presenter's address, /reviews/<id> (docs/assistant/weekly-review.md): the review while the hub prepares it, why it
-// failed with Try again, or its pages. /reviews alone opens the integration detail with past reviews.
+// failed with Try again, or its pages. Back opens the integration detail with past reviews.
 // /reviews/<id>/call/<call id> is the review meeting's call answered here (call.ts): Persona walks the review there; a
 // call this page does not hold (a reload) shows the review as it is.
 import { useEffect, useRef, useState } from "react";
@@ -16,9 +16,6 @@ import { ReviewCall } from "./ReviewCall";
 
 export function ReviewPage({ path, manager, onToggleSidebar }: ModulePageProps) {
   const id = path[0];
-  useEffect(() => {
-    if (!id) navigate(reviewSettingsHref(manager), true);
-  }, [id, manager]);
   if (!id) return null;
   const callId = path[1] === "call" ? path[2] : undefined;
   return <ReviewView key={JSON.stringify([manager, id, callId])} id={id} callId={callId} manager={manager} onToggleSidebar={onToggleSidebar} />;
