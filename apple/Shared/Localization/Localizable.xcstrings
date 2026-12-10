@@ -159539,19 +159539,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Off on the Persona server"
+            "value": "Off"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona サーバーでオフ"
+            "value": "オフ"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Persona 服务器上已关闭"
+            "value": "已关闭"
           }
         }
       }
