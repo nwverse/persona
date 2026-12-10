@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
@@ -125,12 +126,12 @@ func (p briefTaskPort) TodayFailures(ctx context.Context, since time.Time, loc *
 }
 
 func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.Location, lang string) modapi.BriefNorthStar {
-	ns := p.s.briefNorthStarAt(ctx, now, loc)
-	lines := ns.lines(i18n.Lang(lang))
-	b := ns.body(lines)
-	_, hasStore := p.s.store().(northStarStore)
+	ns := p.s.northStar().BriefAt(ctx, now, loc)
+	lines := ns.Lines(i18n.Lang(lang))
+	b := ns.Body(lines)
+	_, hasStore := p.s.store().(northstar.ReadoutStore)
 	today := ns.Today
-	attention := ns.Unknown || !ns.yesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
+	attention := ns.Unknown || !ns.YesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
 		today.Interruptions.RepeatedItems != 0 || today.Interruptions.PendingAuthorization.Count != 0 ||
 		len(today.Availability.Failures) != 0 || today.ProactiveSync != nil && today.ProactiveSync.Directions > 0
 	return modapi.BriefNorthStar{
@@ -326,9 +327,6 @@ func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
 
 type briefLaterPort struct{ s *Service }
 
-func (p briefLaterPort) Handle(ctx context.Context, id string) (bool, error) {
-	return p.s.laterHandled(ctx, id, time.Now())
-}
 func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Time, limit int) ([]modapi.BriefBoardRow, int) {
 	rows, total := p.s.laterRows(ctx, i18n.Lang(lang), web, now, limit)
 	return toBriefBoardRows(rows), total
@@ -483,7 +481,7 @@ func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assist
 	return in
 }
 func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action modapi.SecondOpinionAction) {
-	if port, ok := s.modules.SecondOpinion().(*secondopinionadapt.Port); ok && p != nil {
+	if port, ok := s.moduleKernel(ctx).SecondOpinion().(*secondopinionadapt.Port); ok && p != nil {
 		port.RecordPlanOutcome(ctx, assistantwire.PlanID(p.ID), action, secondopinionadapt.PlanContentHash(s.secondOpinionPlanInput(p)))
 	}
 }
@@ -495,7 +493,7 @@ func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID stri
 	return "", ""
 }
 func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID string, action modapi.SecondOpinionAction, preHash string) {
-	if port, ok := s.modules.SecondOpinion().(*secondopinionadapt.Port); ok && todoID != "" {
+	if port, ok := s.moduleKernel(ctx).SecondOpinion().(*secondopinionadapt.Port); ok && todoID != "" {
 		port.RecordDecisionOutcome(ctx, wireids.TodoID(todoID), action, preHash)
 	}
 }
@@ -539,7 +537,7 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		// Feishu failure can retry, but a newer answer still makes this old occurrence too late to post.
 		_, answer, turn, _ := s.channelLastTurnOf(ctx, req.Device.ID, req.Run.SessionID)
 		to := s.larkMirror(req.Device.ID, req.Run.SessionID, req.Label, false, answer, turn, delivery)
-		if r, ok := s.briefingRunner(); ok {
+		if r := s.retainedBriefingRunner(); r != nil {
 			r.PostMirror(ctx, to, string(l), cards, "f"+req.ID, func() { s.briefAsked(req.Facts, shown) })
 		}
 	}

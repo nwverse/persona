@@ -1,12 +1,13 @@
 package assistant
 
 import (
-	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/modruntime"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -24,12 +25,12 @@ func (s *Service) getModulesHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.settingsTarget(w, r, false) {
 		return
 	}
-	sw, err := s.storedModuleSwitch(r.Context())
+	sw, err := settings.ReadModuleSwitch(r.Context(), s.store())
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.writeModuleSwitchView(w, sw, s.optInModules())
+	writeModuleSwitchView(w, sw, s.moduleRuntime.For(r.Context()))
 }
 
 func (s *Service) putModuleHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,58 +49,33 @@ func (s *Service) putModuleHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.module_switch_request"))
 		return
 	}
-	optIn := s.optInModules()
-	if err := s.validateSwitchModule(in.Module, optIn); err != nil {
+	modules := s.moduleKernel(r.Context())
+	optIn := settings.ModuleOptIns(modules.OptIn())
+	if err := settings.ValidateModuleSwitchID(modules, in.Module, optIn); err != nil {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.module_switch_unknown", i18n.Args{"id": in.Module}))
 		return
 	}
-	st, ok := s.store().(interface {
-		UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
-	})
-	if !ok {
+	sw, err := s.moduleChanges.Patch(r.Context(), s.store(), in, slices.Contains(optIn, in.Module))
+	if errors.Is(err, settings.ErrModuleSwitchUnavailable) {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-profile.module_switch_unavailable"))
 		return
 	}
-	var sw ModuleSwitch
-	_, err := st.UpdateSetting(r.Context(), modulesKey, func(raw json.RawMessage) (json.RawMessage, error) {
-		if len(raw) != 0 {
-			if err := json.Unmarshal(raw, &sw); err != nil {
-				return nil, err
-			}
-		}
-		before := canonicalModuleSwitch(sw)
-		matches := func(id string) bool { return id == in.Module }
-		sw.Enabled = slices.DeleteFunc(sw.Enabled, matches)
-		sw.Disabled = slices.DeleteFunc(sw.Disabled, matches)
-		switch in.State {
-		case assistantwire.ModuleSwitchStateDisabled:
-			sw.Disabled = append(sw.Disabled, in.Module)
-		case assistantwire.ModuleSwitchStateEnabled:
-			if slices.Contains(optIn, in.Module) {
-				sw.Enabled = append(sw.Enabled, in.Module)
-			}
-		}
-		sw = canonicalModuleSwitch(sw)
-		if before.equal(sw) {
-			return nil, nil
-		}
-		return json.Marshal(sw)
-	})
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.writeModuleSwitchView(w, sw, optIn)
+	writeModuleSwitchView(w, sw, s.moduleRuntime.Current())
 }
 
-func (s *Service) writeModuleSwitchView(w http.ResponseWriter, sw ModuleSwitch, optIn []string) {
+func writeModuleSwitchView(w http.ResponseWriter, sw ModuleSwitch, snapshot *modruntime.Snapshot) {
+	modules := snapshot.Kernel()
 	loaded := []string{}
-	for _, mod := range s.modules.Modules() {
+	for _, mod := range modules.Modules() {
 		loaded = append(loaded, mod.ID)
 	}
 	slices.Sort(loaded)
 	apierr.WriteJSON(w, assistantwire.ModuleSwitchView{
-		Enabled: append([]string{}, sw.Enabled...), Disabled: sw.Disabled, OptIn: optIn, Loaded: loaded,
-		RestartRequired: !s.modules.MatchesSwitch(sw.off(optIn)),
+		Enabled: append([]string{}, sw.Enabled...), Disabled: sw.Disabled, OptIn: settings.ModuleOptIns(modules.OptIn()), Loaded: loaded,
+		RestartRequired: snapshot.RestartRequired(sw),
 	})
 }

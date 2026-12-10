@@ -382,3 +382,106 @@ func TestSendersThroughAWrapperScript(t *testing.T) {
 		}
 	}
 }
+
+// A lane that writes its message with one call and passes the file to its wrapper script in another is the sender of
+// that message (#28461). The owner's own line is never taken for it: words that match no file the call sends stay the
+// owner's, and a file passed to a script that sends nothing sends nothing.
+func TestSendersReadAMessageFilePassedToAWrapper(t *testing.T) {
+	home := t.TempDir()
+	projects := filepath.Join(home, "projects")
+	roots := senderRoots{claude: []string{projects}}
+	lane := filepath.Join(home, "lane")
+	sendersWrite(t, filepath.Join(lane, ".lane", "tmp", "send-main.sh"), "#!/bin/bash\npane=$(herdr agent list | pick)\nherdr agent prompt \"$pane\" \"$(cat \"$1\")\"\n")
+	sendersWrite(t, filepath.Join(lane, "notify.sh"), "#!/bin/bash\ncat \"$1\" >> notes.log\n")
+	sent := "Lane cards: the second batch is done, screenshots on the draft PR, waiting for your answer before merging."
+	kept := "Lane cards: a note kept for myself only, appended to a log and never sent to anyone."
+	owner := "Please hold the merge until tomorrow morning, I want to look at the screenshots on my phone first."
+	sendersWrite(t, filepath.Join(projects, "-lane", "lane-a.jsonl"),
+		claudeToolLine(t, sendersT0.Add(-50*time.Second), lane, "Write", map[string]any{"file_path": filepath.Join(lane, ".lane", "tmp", "msg.md"), "content": sent}),
+		claudeToolLine(t, sendersT0.Add(-40*time.Second), lane, "Bash", map[string]any{"command": "cd " + lane + " && .lane/tmp/send-main.sh .lane/tmp/msg.md"}),
+		claudeToolLine(t, sendersT0.Add(-30*time.Second), lane, "Write", map[string]any{"file_path": filepath.Join(lane, "note.md"), "content": kept}),
+		claudeToolLine(t, sendersT0.Add(-20*time.Second), lane, "Bash", map[string]any{"command": "./notify.sh note.md"}),
+	)
+	q := func(key, words string) proto.SenderQuery {
+		return proto.SenderQuery{Key: key, At: sendersT0, Session: "main", Windows: []string{sendersWindow(words)}, Lookback: 1800}
+	}
+	var x senderIndex
+	res := sendersQuery(t, &x, roots, q("sent", sent), q("kept", kept), q("owner", owner))
+	if got, ok := senderOf(res, "sent"); !ok || got.Session != "lane-a" || got.Tool != "Bash" {
+		t.Errorf("a message file passed to a wrapper: got %+v (found %v), want lane-a's Bash call", got, ok)
+	}
+	if got, ok := senderOf(res, "owner"); ok {
+		t.Errorf("the owner's own words matched a file the lane sent: %+v", got)
+	}
+	if got, ok := senderOf(res, "kept"); ok {
+		t.Errorf("a file passed to a script that sends nothing is a sender: %+v", got)
+	}
+}
+
+// A line under six runes, an owner's "ok" or one-character approval (#28730), is asked about whole and delivered only:
+// a call carrying its words counts when it may have gone to the line's session (aimed at its pane, an agent_send
+// naming it, a target the matcher cannot read), never when it went elsewhere (another herdr pane, an agent_send naming
+// another session) or ran before the short lookback. Words inside a longer message to another pane are no sender.
+func TestSendersShortLineOnlyFromACallThatMayHaveGoneToIt(t *testing.T) {
+	home := t.TempDir()
+	projects := filepath.Join(home, "projects")
+	roots := senderRoots{claude: []string{projects}}
+	const receiver = "bbbbbbbb-0000-4000-8000-000000000002"
+	const other = "dddddddd-0000-4000-8000-000000000004"
+	herdr := func(at time.Time, pane, words string) string {
+		return claudeToolLine(t, at, "/home/u/lane", "Bash", map[string]any{"command": "herdr agent prompt " + pane + " '" + words + "'"})
+	}
+	agentSend := func(at time.Time, session, words string) string {
+		return claudeToolLine(t, at, "/home/u/assistant", "mcp__persona__agent_send", map[string]any{"session_id": session, "text": words})
+	}
+	// the receiver runs in w6:p1; each line arrives at its own minute, its candidate calls just before it
+	t0 := sendersT0
+	sendersWrite(t, filepath.Join(projects, "-lane", "lane-a.jsonl"),
+		herdr(t0.Add(-5*time.Second), "w6:p2", "合"), // "合": to another pane
+		herdr(t0, "w6:p1", "开始"),                    // "开始": to this pane, 3 minutes before its line
+		herdr(t0.Add(time.Minute-4*time.Second), "w6:p2", "the export is ok now, merge 合 when green"),                                             // "ok": inside a longer message elsewhere
+		herdr(t0.Add(2*time.Minute-3*time.Second), "w6:p1", "继续"),                                                                                 // "继续": to this pane
+		claudeToolLine(t, t0.Add(4*time.Minute-2*time.Second), "/home/u/lane", "Bash", map[string]any{"command": `herdr agent prompt "$P" 'go'`}), // "go": a pane in a variable
+	)
+	sendersWrite(t, filepath.Join(projects, "-assistant", "main.jsonl"),
+		agentSend(t0.Add(5*time.Minute-time.Second), receiver[:8], "行"), // "行": an agent_send naming the receiver by its first characters
+		agentSend(t0.Add(6*time.Minute-time.Second), other, "好"),        // "好": an agent_send naming another session
+	)
+	q := func(key string, at time.Time, words string) proto.SenderQuery {
+		l, ok := proto.ShortSenderQueryFor(key, at, receiver, "w6:p1", words)
+		if !ok {
+			t.Fatalf("no short query for %q", words)
+		}
+		return l
+	}
+	var x senderIndex
+	res := sendersQuery(t, &x, roots,
+		q("to another pane", t0, "合"),
+		q("inside a longer message", t0.Add(time.Minute), "ok"),
+		q("to this pane", t0.Add(2*time.Minute), "继续"),
+		q("before the lookback", t0.Add(3*time.Minute), "开始"),
+		q("unknown target", t0.Add(4*time.Minute), "go"),
+		q("agent_send to it", t0.Add(5*time.Minute), "行"),
+		q("agent_send elsewhere", t0.Add(6*time.Minute), "好"),
+	)
+	for id, want := range map[string]proto.SenderMatch{
+		"to this pane":     {Key: "to this pane", Session: "lane-a", Tool: "Bash", Pane: "w6:p1", DelayMS: 3000},
+		"unknown target":   {Key: "unknown target", Session: "lane-a", Tool: "Bash", DelayMS: 2000},
+		"agent_send to it": {Key: "agent_send to it", Session: "main", Tool: "mcp__persona__agent_send", DelayMS: 1000},
+	} {
+		if got, ok := senderOf(res, id); !ok || got != want {
+			t.Errorf("%s: got %+v (found %v), want %+v", id, got, ok, want)
+		}
+	}
+	for _, id := range []string{"to another pane", "inside a longer message", "before the lookback", "agent_send elsewhere"} {
+		if got, ok := senderOf(res, id); ok {
+			t.Errorf("%s: the owner's short line was taken for %+v", id, got)
+		}
+	}
+	// The same calls under the long-line rule (no Delivered): a call to another pane still counts, as before.
+	plain := q("to another pane", t0, "合")
+	plain.Delivered = false
+	if got, ok := senderOf(sendersQuery(t, &x, roots, plain), "to another pane"); !ok || got.Pane != "w6:p2" {
+		t.Errorf("without Delivered: got %+v (found %v), want the call to w6:p2", got, ok)
+	}
+}

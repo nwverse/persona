@@ -23,6 +23,9 @@ type Hello struct {
 	Owner string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
+	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts
+	// use where they name the assistant itself; "" while it is the default, Persona (and from an older hub).
+	AssistantName string `json:"assistant_name,omitempty"`
 	// Assistant is where the hub would run the assistant's conversations by default.
 	Assistant Placement `json:"assistant"`
 	// DoneDelayMS is how long a finished turn stays still before it counts as the end (hub.json notify): a task's
@@ -166,8 +169,9 @@ type Placement struct {
 	// WorkMachines is retired; kept only for wire compatibility with older hubs and ignored.
 	WorkMachines []string `json:"work_machines,omitempty"`
 	// Standby: this hub is a member of a mesh group, whose center runs the scheduled tasks (docs/server/mesh.md).
-	Standby        bool `json:"standby,omitempty"`
-	MemoryDreaming bool `json:"memory_dreaming,omitempty"`
+	Standby           bool                        `json:"standby,omitempty"`
+	MemoryDreaming    bool                        `json:"memory_dreaming,omitempty"`
+	OutboundVoiceGate proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
 	// CompleteAgentlessTodos lets a supervising conversation complete its own agentless memo without another card.
 	CompleteAgentlessTodos bool `json:"complete_agentless_todos,omitempty"`
 	// AutoApproveReversibleSettings skips confirmation cards only for the exact, restorable Assistant settings allowlist.

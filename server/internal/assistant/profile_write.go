@@ -57,6 +57,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		WorkspaceCleanupRetention    taskworkspace.Retention `json:"workspace_cleanup_retention"`
 		Permission                   json.RawMessage         `json:"default_permission_mode"`
 		Readonly                     json.RawMessage         `json:"readonly_mode"`
+		ExtensionInstructionsMode    *string                 `json:"extension_instructions_mode"`
 		OrchestrationPolicyRaw       json.RawMessage         `json:"orchestration_policy"`
 		ConfirmAutonomous            *bool                   `json:"confirm_autonomous"`
 		OwnerWordsTriagePatch        json.RawMessage         `json:"owner_words_triage_enabled"`
@@ -81,7 +82,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.OwnerWordsTriagePatch != nil {
-		setting, ok := s.modules.Setting(modapi.OwnerWordsTriageEnabledKey)
+		setting, ok := s.moduleKernel(r.Context()).Setting(modapi.OwnerWordsTriageEnabledKey)
 		if !ok {
 			apierr.Write(w, http.StatusBadRequest, unavailableModuleSetting(modapi.OwnerWordsTriageEnabledKey))
 			return
@@ -116,7 +117,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil ||
-		in.MemoryDreaming != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.OutboundVoiceGate != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	// The graduated fields are compatibility inputs. Keep the saved Labs values for binary rollback.
@@ -163,6 +164,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.Readonly != nil {
 		if err := json.Unmarshal(in.Readonly, &in.ReadonlyMode); err != nil || !validReadonlyMode(in.ReadonlyMode) {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_readonly_mode"))
+			return
+		}
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+	}
+	var extInstrMode string
+	if in.ExtensionInstructionsMode != nil {
+		if err := settings.ValidateExtensionInstructionsModeHTTP(in.ExtensionInstructionsMode, &extInstrMode); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
 		if !s.explicitSettingsTarget(w, r) {
@@ -400,6 +411,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := checkMeetingGuard(in.Settings); err != nil {
 		apierr.WriteCode(w, http.StatusBadRequest, codeBadMeetingGuard, err)
+		return
+	}
+	if in.OutboundVoiceGate != nil && !in.OutboundVoiceGate.Valid() {
+		apierr.Write(w, http.StatusBadRequest, errors.New("outbound_voice_gate must be off, advisory or strict"))
 		return
 	}
 	if err := settings.ValidateOptions(
@@ -653,6 +668,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.Readonly != nil {
 			v.ReadonlyMode = in.ReadonlyMode
 		}
+		if in.ExtensionInstructionsMode != nil {
+			v.ExtensionInstructionsMode = extInstrMode
+		}
 		if in.OrchestrationPolicyRaw != nil {
 			v.OrchestrationPolicy = in.OrchestrationPolicy
 		}
@@ -849,6 +867,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
 		}
+		if in.OutboundVoiceGate != nil {
+			v.OutboundVoiceGate = in.OutboundVoiceGate
+		}
 		if in.MemoryEntityNonMain != nil {
 			v.MemoryEntityNonMain = in.MemoryEntityNonMain
 		}
@@ -1007,6 +1028,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.logf("assistant: worktree_build_cache changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.WorktreeBuildCache), settings.BoolOn(saved.WorktreeBuildCache), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
+	if in.OutboundVoiceGate != nil {
+		_, _ = s.invalidateAssistantLark(ctx)
+	}
 	if leadersReordered {
 		s.directionTreeSoon()
 	}

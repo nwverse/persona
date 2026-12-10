@@ -182,6 +182,10 @@ export class ApiError extends Error {
   }
 }
 
+/** The reasons of a computer's history not_found that the hub words in a plain sentence of its own, in the reader's
+ *  language (server apierr notFoundKeys: proto.NotFoundNoTranscript, NotFoundUnknownSession, NotFoundSessionUnreadable). */
+const HUB_WORDED_HISTORY_REASONS = new Set(["no_transcript", "unknown_session", "session_unreadable"]);
+
 /** A computer's 404 not_found about a session's history (#11450): it carries the computer's `reason`, or its words in
  * `detail`. The hub's own 404 (an unknown computer, a missing route) carries neither, and may answer otherwise later. */
 export function sessionHistoryNotFound(e: unknown): e is ApiError {
@@ -204,7 +208,7 @@ export function notifyUnauthorized(): void {
 
 /**
  * The pong timeout (seconds) this page asks the hub for in client_hello. The hub's default of 15 s is tight on a
- * high-latency link whose outbound path can change: a ping or its pong lost across a switch can close the socket
+ * high-latency link: a ping or its pong lost during a brief interruption can close the socket
  * (pong_timeout). 45 s rides through a switch yet stays under the page's own 70 s quiet
  * limit, so a dead link is still dropped. Only the timeout is asked for: the 20 s interval stays the hub's.
  */
@@ -725,6 +729,10 @@ export function errorText(e: unknown): string {
     const status = `HTTP ${e.status}`;
     const detail = e.code === "internal" && e.status >= 500 ? status
       : e.message && e.message !== status ? `${status}: ${e.message}` : status;
+    // A computer that can't find a session's history says why, worded by the hub in the reader's language (#11388): that
+    // sentence, not "it may be missing or unsupported here, refresh or update" (#28383). Only for the reasons the hub
+    // has its own plain sentence for (apierr notFoundKeys); any other reason keeps the line below.
+    if (sessionHistoryNotFound(e) && HUB_WORDED_HISTORY_REASONS.has(String(e.body.reason)) && e.message.trim()) return e.message.trim();
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }

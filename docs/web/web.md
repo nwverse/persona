@@ -896,7 +896,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   - **Reply bar** (#5314, `views/chat/ReplyBar.tsx`): the owner's requested alignment with cindy's `MessageActionBar` (2026-11-12), in place of the hover bar every reply used to have. Only a finished turn's last reply has it, in Persona conversations and Agent sessions alike; narration inside an opened work summary and a reply still streaming have none, and their right-click / long-press menu keeps every action. While the chat is still at work (working, or a message of yours on its way or being answered), its last exchange's words get no bar either, even when a send draws that exchange finished for a moment (`busy` on `SegmentView`). In order: **Copy message** (a ✓ once copied instead of a toast, the copy icon again on the next hover), **Start a new session** where the session can branch (**Start a new chat** in a Persona conversation, the glossary's everyday word; the same branch as before, `forkAt` in `ChatView.tsx`), ⋯ **More message actions** (Quote, Forward, Use as context), then when the reply was written in cindy's words ("just now", "5 minutes ago", "3 days ago", from a week on the date and time as `clock()` writes them, "Nov 5, 14:30"; `lib/relative-time.ts`) with the exact time to the second as its tooltip, and after it what the exchange cost (**What it cost** below).
     24 × 24 round buttons 2 px apart with 14 px icons, and 12 px time text. The latest finished reply shows the whole row left-aligned below its text (#15428), with `--ink-3` at rest and `--ink-2` when the reply is hovered or the bar has keyboard focus. A button under the pointer uses `--ink` on `--hover-2`. Earlier bars appear on reply hover or keyboard focus (`:focus-visible`). They stay 250 ms after the pointer leaves and fade over 250 ms (`REPLY_BAR_LINGER_MS`, `REPLY_BAR_FADE_MS` in `ui/motion.ts`, with a reduced-motion fade). An open ⋯ or usage card keeps the row visible. The latest time updates every 30 s, and earlier times update on hover entry and every 30 s during hover. On touch screens the copy + ⋯ row carries the latest reply's time. Copy uses the clipboard quietly when available and shows a toast when using the fallback. `MessageActions` loads the bar in a separate chunk and reserves its 24 px row while loading.
     A turn that ended in a model API error or an interruption after its last words (`Segment.cut` in `lib/turns.ts`) says "This reply did not complete. Its content is for reference only." above them (13 px `--ink-2`, cindy's line for a failed attempt). Mock: `MOCK_REPLY_CUT=1|error` (the review chat's last turn interrupted, or ended by a model API error); `MOCK_WORK_TIMELINE=1` has narration in a work summary and a live turn, neither with a bar.
-    **What it cost** (#5426, `web/src/views/chat/TurnUsage.tsx`, `web/src/lib/turn-usage.ts`, `web/src/lib/turn-cost.ts`; cindy's usage cell and `UsageCostPopover`, the owner's requested alignment, 2026-11-12): after the time, 6 px on, in the time's color at 12 px and half a pixel lower, an Agent session's finished exchange says **Worth $0.12** (cindy's words for an estimate, and Persona's cost always is one). Usage follows the same visibility as the rest of the bar. It is a button: its card opens 250 ms into a hover and stays while the pointer is on the card (gone 220 ms after it leaves), opens at keyboard focus, and a click pins it; Esc or a press anywhere else closes it, and the bar stays while it is open. The card is 320 px wide (12 px inside the screen's edges), under the text from its start and above it when the chat has no room below it (the last reply sits on the composer, which the card does not cover), at most 70% of the screen or 520 px high and scrolling inside: `--surface`, a `--line` border, 12 px radius, `shadow-overlay`, 16 px padding, 12 px `--ink-2` lines. A priced Agent exchange's card is drawn to be read at a glance (`TurnUsageDetails.tsx`, the owner, 2026-12-02): **Request details** small, the value large (**$0.12** token value this turn); with two or more models each one's name and cost over a bar as long as its share; **Tokens · 1.2M total** with the cache hits as a small ring (**99.3% cache hits**), one stacked bar of cache reads, cache writes, input and output (`--green`, `--orange`, `--accent`, `--ai`; a kind with any token keeps a sliver) and its legend with the counts; then the time, the first token's wait and the model with their marks; and cindy's low-cache suggestion with the info mark. The plain lines below stay for the tooltip and the card's screen-reader copy. In cindy's order: **Request details**; **Token value this turn: $0.12**; with two or more models **By model:** and **· Opus 5.5 $0.10** for each; **Tokens: 1.2M total · input 2 · output 3.4k**; **Cache breakdown: read 1.2M · write 9.0k · hit rate 99.3%** (without the rate when there was no input); **Time 1m 5s**; **Model: Opus 5.5** (or **2 models**) when there is no breakdown; cindy's **Suggestion: Cache hit rate is low; more context was billed again this turn**; and, without a cost, **Cost unavailable for this turn; showing usage only**. Without a cost the bar says the tokens (**23.4K tokens**), their lines in cindy's dark tooltip (`--tooltip-bg`, 13 px, at most 420 px wide, above the text's middle or below it without room), shown 500 ms into a hover or at keyboard focus and gone when the pointer leaves or on a click, never pinned by a pointer (a tap holds it on touch screens, below). An exchange whose items carry no usage (an older node) shows nothing.
+    **What it cost** (#5426, `web/src/views/chat/TurnUsage.tsx`, `web/src/lib/turn-usage.ts`, `web/src/lib/turn-cost.ts`; cindy's usage cell and `UsageCostPopover`, the owner's requested alignment, 2026-11-12): after the time, 6 px on, in the time's color at 12 px and half a pixel lower, an Agent session's finished exchange says **Worth $0.12** (cindy's words for an estimate, and Persona's cost always is one). Usage follows the same visibility as the rest of the bar. It is a button: its card opens 250 ms into a hover and stays while the pointer is on the card (gone 220 ms after it leaves), opens at keyboard focus, and a click pins it; Esc or a press anywhere else closes it, and the bar stays while it is open. The card is 320 px wide (12 px inside the screen's edges), under the text from its start and above it when the chat has no room below it (the last reply sits on the composer, which the card does not cover), at most 70% of the screen or 520 px high and scrolling inside: `--surface`, a `--line` border, 12 px radius, `shadow-overlay`, 16 px padding, 12 px `--ink-2` lines. A priced Agent exchange's card is drawn to be read at a glance (`TurnUsageDetails.tsx`, the owner, 2026-12-02): **Request details** small, the value large (**$0.12** token value this turn); with two or more models each one's name and cost over a bar as long as its share; **Tokens · 1.2M total** with the cache hits as a small ring (**99.3% cache hits**), one stacked bar of cache reads, cache writes, input and output (`--green`, `--orange`, `--accent`, `--ai`; a kind with any token keeps a sliver) and its legend with the counts; then the time, the first token's wait and the model with their marks (the model that wrote the reply, when known, on a row of its own with its id exactly as reported in small monospace and a copy button, #28697); and cindy's low-cache suggestion with the info mark. The plain lines below stay for the tooltip and the card's screen-reader copy. In cindy's order: **Request details**; **Token value this turn: $0.12**; with two or more models **By model:** and **· Opus 5.5 $0.10** for each; **Tokens: 1.2M total · input 2 · output 3.4k**; **Cache breakdown: read 1.2M · write 9.0k · hit rate 99.3%** (without the rate when there was no input); **Time 1m 5s**; **Model: Opus 5.5** (or **2 models**) when there is no breakdown; cindy's **Suggestion: Cache hit rate is low; more context was billed again this turn**; and, without a cost, **Cost unavailable for this turn; showing usage only**. Without a cost the bar says the tokens (**23.4K tokens**), their lines in cindy's dark tooltip (`--tooltip-bg`, 13 px, at most 420 px wide, above the text's middle or below it without room), shown 500 ms into a hover or at keyboard focus and gone when the pointer leaves or on a click, never pinned by a pointer (a tap holds it on touch screens, below). An exchange whose items carry no usage (an older node) shows nothing.
       What each number is: *the usage* is every item of the exchange: its `usage` and a fold's `fold.usage`, tool results, Codex's `turn_duration` and a stopped turn's interruption notice (a line of its own after the exchange) included. A subagent's usage counts once, in the exchange that launched it, the work it did after being resumed later included: each report (an entry with an `id`) counts once across the loaded chat per id, model and speed, at the largest count of each kind any of its reports gives (a nested subagent reported under its parent's and on its own is one), in the earliest exchange that launched an item carrying it (the item's call, its task's call, or the call its task id was launched by); when none is on the page, where its first report is. Entries without an `id` count where they are (`lineUsage` in `web/src/lib/turns.ts`). *Input* is input not read from the cache. *Total* is input + output + cache reads + cache writes. *Hit rate* is cache reads ÷ (input + cache reads + cache writes). *Time* is the work summary's "Worked for", only when the exchange has exactly one summary (Persona has no generation-only timer, so no TPS). *Cost* is each model's tokens at the hub's reference price per million: the built-in catalog's, else, for a model the catalog has no price for (Gemini, GPT and Codex models), the price from OpenRouter's public model list the hub reads daily, an id ending in a thinking level (Antigravity's `gemini-4-neon-high`) priced as its base (#25200, `docs/integrations/launchers.md`, "Reference prices") (`POST /api/v1/launchers/catalog` with the ids without their wrappers, `bareModel`; asked once per id for the page, a model without a price remembered as such, a failed question asked again after a minute), a 1-hour cache write at its own price or else the cache write's. *The suggestion* needs at least 50,000 tokens of input with a hit rate under 20%, and never comes for the page's first exchange with usage (it may be the chat's first round, with nothing cached yet; this errs toward saying nothing).
       All or nothing: an exchange has a cost only when every model that used tokens has a price for every kind it used. A model without an id, the fast speed, a model neither the catalog nor OpenRouter's list prices (or no list read yet: offline, a closed network), a cache kind without its price or a catalog out of reach all mean tokens instead, since a partial sum would read as the whole. The cost is an estimate at list prices, never a bill: a subscription or a gateway charges its own way.
       A Persona conversation's bar says the cost in plain words: **≈ $0.12** (约 $0.12, 約 $0.12), and without a cost nothing at all. Its card is the Agent's (#22903, the owner, 2026-12-05: one component, the same look in both chats), its value marked **Estimated at list prices** where an Agent's says the turn's token value (its text line **About $0.12 for this reply, estimated at list prices**). The token detail is the card's, opened on demand, so the bar itself stays plain (super rules 0 and 4). A row the exchange did not report is not drawn: with no tokens, no token bar or cache line. On a touch screen the text ends the reply's copy + ⋯ row (with a 44 px target): a tap opens the card pinned, the tokens' lines too (which have no hover there), and a second tap on the text or a press elsewhere closes it.
@@ -1263,13 +1263,14 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
 
 - **Settings** (`/settings`, opened from the sidebar or top-left menu, `src/views/Settings.tsx`) loads its home
   on demand and opens before the assistant profile arrives. On a desktop it opens General with a category sidebar.
-  On a phone it opens the grouped category list. The four groups are **Preferences**, **Intelligence**,
-  **Capabilities**, and **System**. Advanced options sit in their owning categories, and experimental features
-  continue to live in Labs.
+  On a phone it opens the grouped category list. Seventeen categories sit under **Preferences**, **Intelligence**,
+  **Capabilities**, and **System**. System contains **Devices**, **Hub**, and **Labs**. Advanced options sit in their
+  owning categories, and experimental features live in Labs.
   The search box finds category names and individual controls in English, Simplified Chinese and Japanese. A result
   opens its category and briefly highlights the matching group or row. General owns **About Persona**, including
-  the source link and the Desktop app's local options. **Optional features** lives under **Modules**, and browser
-  and linked-device controls live under **Devices**. Appearance includes the browser's colors, fonts and UI presets.
+  the source link and the Desktop app's local options. **Integrations** holds the assistant's built-in features and
+  each feature's browser visibility preference. Browser and linked-device controls live under **Devices**. Appearance
+  includes the browser's colors, fonts and UI presets.
   Desktop users can also turn on continuous scrolling in Settings. Detail pages keep their own addresses and Back
   behavior.
   Shared Settings links keep their meaning across upgrades. The route map in
@@ -1278,8 +1279,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   when the address claims conflicting owners. Older hubs can decline settings copy without closing the page.
   A link with `?safe_ui=1` keeps Safe UI active while navigating within Settings and preserves saved customization.
   **Repositories** (#5330, Web only, `settings/Repositories.tsx`) manages the current assistant's saved references
-  under **Capabilities › Repositories**. Bookmarks to `settings/persona#repositories` and the former Task Workspace
-  repositories section open this same category. Task Workspace reads the Core catalog for board and history filters
+  under **Capabilities › Repositories**. The older assistant settings address `settings/persona#repositories` also
+  opens this category. Task Workspace reads the Core catalog for board and history filters
   and task detail labels.
   Local preview immediately parses HTTP(S)/SSH links and repository subpages into a canonical web root, explicitly
   unconfirmed until **Check existence and save** obtains matching provider metadata. Name, comma-separated aliases and purpose are optional. Descriptive edits
@@ -1801,11 +1802,19 @@ inspection pages in an existing browser. All transcript content is synthetic; th
 The web's side of iPhone's Forward (#3807; [the protocol](../protocol/protocol.md), "Forwarded messages"):
 **Forward** in a message's actions opens **Forward to** (`views/chat/ForwardDialog.tsx`, a dialog on a wide screen and a
 sheet from the bottom on a phone): the message, then **Persona** (the main chat, unless the message is from it) and
-**New agent…**, then **Recent** (`lib/forward-memory.ts`: at most 8 targets kept and 5 shown, ids only, in this browser
-for this hub, forgotten on sign-out) and each computer's live Agents, latest first, by the order of the computers
-(`lib/forward-targets.ts`, as iOS `ForwardTargets`: a chat that takes messages, its computer online, never this chat,
-Health's or an archived one). Search matches titles, Agents, projects and computers, and also finds ended Agents and
-Persona's other conversations. The lists are the sessions the page holds as the dialog opens; nothing is fetched. No
+**New agent…**, then the chats in the sidebar's order and under its headings (#28723, `lib/forward-targets.ts`; a chat
+that takes messages, its computer online, never this chat, Health's or an archived one). **Persona chats** as the
+sidebar's block lists them (`views/sidebar-persona-order.ts`, the one function the sidebar draws its block from:
+Pinned, the tag groups, Waiting for you, Recent), then **Agents** as the sidebar's Agents block draws them now, whatever
+the grouping, sort or filter (`lib/sidebar-order.ts`: the block's rows note themselves through the `reg` they already
+call, and each top-level group puts a hidden mark where it starts with its heading and every Agent in it,
+`views/SidebarOrderMark.tsx`). A folded group's chats are listed in its place. What the sidebar does not show follows:
+Agents it does not draw (another computer's tab, a filter, a group not read yet) after its own, by computer, in the
+sidebar's row order (`lib/agent-row-order.ts`), which is also the whole Agents list while the sidebar has drawn none
+since the page opened (a phone's drawer keeps the last order it drew); Persona's chats past Recent's count last, under
+**Other Persona chats**. Search only leaves out what does not match (titles, Agents, projects, computers) and also finds
+ended Agents. Forward to no longer lists the chats forwards went to lately first; sign-out still removes what an older
+page kept (`lib/forward-memory.ts`). The lists are the sessions the page holds as the dialog opens; nothing is fetched. No
 confirmation: picking a target reads the whole message when the page holds it cut (`GET …/items/{id}/full`) and the
 photos of your own message, then opens that chat with the forward over its composer (`addContext`, a `ContextRef` of
 kind `forward`, drawn by `views/chat/ForwardBar.tsx` with the line "From MacBook · to Codex on Mac Studio"), its photos
@@ -2175,13 +2184,13 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
   Text pagination compares every available page revision (#1297). A known mismatch stops the preview and offers **Reload file**, starting at the beginning; previously accepted pages are never combined with the changed page. Failed pages retain the loaded prefix and offer **Retry** at the same offset. Complete-text reads reject failures, retired requests and read caps, so legacy Blob downloads cannot save an incomplete read as a whole file. Bounded CSV/TSV previews keep the existing 64 MB cap through an explicitly incomplete result and a partial-read notice; a failed or changed read still rejects. Complete zero-byte text responses remain readable when the node omits the empty text field. Older nodes without revisions still page, but the combined text has no verified revision if any accepted page lacks one. Matching metadata only checks between responses; it does not provide a server-side snapshot.
   Paths from Read / Edit / Write / MultiEdit / NotebookEdit in chats are clickable and open the viewer (Read with offset opens that line).
 - **File paths in messages** (#1669, `lib/path-refs.ts`, `lib/path-presence.ts`, `ui/PathLinks.tsx`): paths in user messages and reply bodies become links **only after their existence on the Agent's computer is confirmed**. Image links and image file cards open the full-screen viewer (#23169). **Open in Files** takes the viewer to the same file with the directory tree folded by default. The tree button can expand it for that image. Other paths open in Files at the specified line, with Markdown rendering and code coloring. ⌘ / Ctrl-click opens the original file in a new browser tab.
-  - **Recognized paths** (same as iOS `FilePaths`): `~/…`, absolute paths with at least two segments (`/tmp` alone does not count), relative paths with a folder and an extension starting with a letter (`src/a.ts`; not `deepseek/v4.1`), relative to the session cwd.
+  - **Recognized paths** (following iOS `FilePaths`, plus Windows drives): `~/…`, absolute paths with at least two segments (`/tmp` alone does not count), Windows drive paths (`C:\workspace\src\example.cs` or `C:/workspace/src/example.cs`), relative paths with a folder and an extension starting with a letter (`src/a.ts`; not `deepseek/v4.1`), relative to the session cwd.
     Line suffixes: `:12`, `:12:5`, `:12-20` (start line used), `#L12`. Names may be in any script (`/home/me/报告/第四季度.docx`, `~/ドキュメント/メモ.txt`; #8386). Outside backticks, a path ends at whitespace, at punctuation other than `_ . @ + -` (full-width `，。、；：！？（）「」` too), and before a non-ASCII word right after an extension (`/tmp/a.md里`, where 里 means "in"; `/tmp/a.md和/tmp/b.md` is two paths, 和 meaning "and"); a name without an extension takes the Chinese right after it, so write a space or a punctuation mark there. A relative path starts with an ASCII folder (`notes/报告.md`), so the words before it stay out. A sentence-ending period is excluded. Inside backticks, the whole span counts as one path (may contain Chinese and spaces).
     If the whole span does not exist, try paths within it (`` `/a.md 和 /b.md` ``, with 和 meaning "and"). URLs, version numbers, and `and/or` do not count. In replies, a backtick-wrapped path links the whole code span; code blocks, existing links, and formulas are untouched.
   - **Check before linking**: message candidates (at most 24) go to `path-presence`; candidates arriving within 60ms are combined by machine + cwd into one `GET /machines/{mid}/stat`. Link file / dir / denied (denied explains permissions on opening); cache presence for 30 minutes, absence for 2 minutes, unanswered requests for 1 minute before retrying.
     Before an answer, with old nodes lacking `stat`, or offline, paths remain plain text. Media / document cards below replies share this cache and do not repeat requests.
   - **The assistant writes paths for this rule** (#5453): its instructions (`server/internal/prompts/assistant/claude_md.md`, and the health space's `health_claude_md.md`) put every path it shows the user in backticks, one path per span with an optional `:line`, a readable name before a file it wants opened, and never in a fenced block, so a path with spaces or Chinese still links.
-- **Local-path Markdown images and file links in chat** (#12288, aligned with iOS #12102; `lib/files.ts`, `ui/Markdown.tsx`, `ui/ReplyImages.tsx`, `ui/reply-images-plugin.ts`): in Agent and Assistant chats with a session machine (`mid`), Markdown images (`![alt](path)`) and file links (`[label](path)`) naming absolute paths (`/…`, `~/…`, Windows drive `C:\…` / `C:/…`) or session `cwd`-relative paths resolve against `cwd`. Local images load inline through authenticated `fileDownloadURL(mid, resolvedPath, cwd, { inline: true })` without triggering the third-party web consent gate, open in the full-screen `ImageViewer` on click for zoom/download, and on load error display a clear failure reason with a manual Retry button (no automatic retry loop, failure state preserved across remounts). Local Markdown file links use the same destinations as discovered paths, including full-screen preview for images and Files with `#L<line>` for code. `http://`, `https://`, `//…`, `file:`, `data:`, `blob:`, `mailto:`, custom URI schemes, and hub internal routes (`/api/v1/…`) are strictly excluded so third-party `ExternalImageGate` privacy rules and hub attachment images remain unchanged. `lib/turn-images.ts` also recognizes `Path` tool arguments (such as Antigravity `read_file`).
+- **Local-path Markdown images and file links in chat** (#12288, aligned with iOS #12102; `lib/files.ts`, `ui/Markdown.tsx`, `ui/ReplyImages.tsx`, `ui/reply-images-plugin.ts`): in Agent and Assistant chats with a session machine (`mid`), Markdown images (`![alt](path)`) and file links (`[label](path)`) naming absolute paths (`/…`, `~/…`, Windows drive `C:\…` / `C:/…`) or session `cwd`-relative paths resolve against `cwd`. Local images load inline through authenticated `fileDownloadURL(mid, resolvedPath, cwd, { inline: true })` without triggering the third-party web consent gate, open in the full-screen `ImageViewer` on click for zoom/download, and on load error display a clear failure reason with a manual Retry button (no automatic retry loop, failure state preserved across remounts). Local Markdown file links use the same destinations as discovered paths, including full-screen preview for images and Files with `#L<line>` or `:line[:column]` for code; the suffix is removed before file reads, and the viewer navigates to the line (not the column). Windows file URIs (`file:///C:/workspace/images/example%20image.png`, including encoded backslashes and `localhost`) resolve on the session's node, never the browser's computer. File URIs with a remote authority, a non-drive path, or malformed escaping remain excluded. Unscoped, outward and share-preview Markdown do not enable file URIs. There is no configured local-editor handoff in Web: Cmd/Ctrl-click keeps the tokenless browser file route, including for remote nodes. `http://`, `https://`, `//…`, unsupported `file:` URIs, `data:`, `blob:`, `mailto:`, custom URI schemes, and hub internal routes (`/api/v1/…`) are strictly excluded so third-party `ExternalImageGate` privacy rules and hub attachment images remain unchanged. `lib/turn-images.ts` also recognizes `Path` tool arguments (such as Antigravity `read_file`).
 - **Sheets** (#1310, `session/files/SheetView.tsx`, `lib/sheets.ts`, `lib/sheets.worker.ts`; iOS / Mac #1294): CSV, TSV, xlsx / xlsm / xlsb / xls, ods, numbers open as spreadsheets.
   Column letters and row numbers stay fixed; first row frozen (can disable, stored in browser). Column width estimated from the first 300 rows (uses the file's width if wider), resize by dragging the header's right edge, double-click resets. Render only visible cells, smooth even with hundreds of thousands of rows; the grid redraws when the rows or columns on screen change (every 8 rows or 256 px of scrolling), not on every scrolled pixel, and a drag selection only when it reaches another cell.
   Merged cells, cell-specific number / date formats (SheetJS formatted text); click, drag, Shift-extend, select whole column / row by its letter / number, ⌘A; partial selection of a merged block expands to the whole block.
@@ -2204,9 +2213,9 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
   - **Why not pptx-preview**: the npm package is ISC, but source is not public, its README adds source-use restrictions, and it writes `innerHTML` directly into the page, preventing review. Our renderer only emits escaped text, validated colors and numbers, and self-generated data URLs.
 - **Code blocks, inline code and quotes** (#2984, as Telegram draws them; `ui/ReplyBlocks.tsx`, iOS the same): a fenced block has a title bar on top (`CodeBar`) with its language on the left (none when the fence names none) and Copy on the right, which copies the whole block and says "Copied"; it is always shown (the corner button that appeared on hover is gone). The bar, with Put in terminal's notice under it, is the block's head (`data-code-head`): while a block taller than the window scrolls, the head stays at the top of the area that scrolls, filled with the block's own color, and leaves with the block's bottom edge, so Copy is in reach wherever the block is read (#25133). CSS only (`position: sticky` at `top: var(--sticky-top, 0px)`; the block clips rather than hides its overflow, which would make it the head's scroll box). A scroll area with a sticky header of its own inside it sets `--sticky-top` to that header's height. Inline code has no background, border or padding (#9477): the system's monospaced face, then the body's CJK families before the generic `monospace` (which would draw Chinese in NSimSun on Windows) at 0.94 em in `--ink` and `--ink-2` mixed 55:45, a step quieter than `--ink`. A side that meets a CJK letter directly gets 0.12 em of margin (`rehypeLinkedCode` marks it `data-gap`), none beside a space or CJK punctuation. A click copies it (Enter or Space when focused; not at the end of a drag that selected words), and a pale wash shows under the pointer; inside a link (a path that opens, a written link) it is the link's and stays blue (`rehypeLinkedCode` marks it). A quote is the accent bar on a faint accent card with a quote mark at its top right; one taller than about four lines folds, fading out: a click opens it, its chevron folds it again. A reply still being written never folds its quotes (`ReplyStreaming`).
 - **Mermaid** (#1376, `ui/Mermaid.tsx`, `lib/mermaid.ts`; iOS / Mac #1295): ```mermaid blocks in chat and file-viewer Markdown render as diagrams, supporting all Mermaid diagram types (flow, sequence, class, state, Gantt, pie, ER, mind map, and so on).
-  The block's component (`ui/Mermaid.tsx` with `lib/mermaid.ts`, and the `ui-mermaid` / `lib-mermaid` words) is not on the first screen either: Markdown loads it with the first block it draws (`lazyPage`), showing the source dimmed until then, and later blocks draw at once.
-  Mermaid (MIT) loads on the first diagram (about 670 KB), with `securityLevel: "strict"` (built-in DOMPurify sanitization, no click callbacks, no HTML execution in labels). Render one at a time (global state during rendering); cache 60 per theme, no redraw on scrolling back.
-  Follows light / dark (redraw on theme change); pie charts use App chart colors (Mermaid's dark pie is nearly black, light is pastel). At most 460px high, with Enlarge for full-screen viewing. During streaming, wait 350ms after code pauses before rendering, show source until ready; syntax errors show source and an error with line N, with Mermaid's English message in expandable details. Hover offers Source / Diagram, Enlarge, Copy.
+  The Markdown block releases the deferred translation catalog when it mounts and loads its component (`ui/Mermaid.tsx`) on demand. The renderer waits until a block is near the viewport and gives visible diagrams first choice. Matching source and theme share one render.
+  Mermaid (MIT) loads in a layout-capable frame with `securityLevel: "strict"`. The scheduler draws one diagram at a time and discards the frame after a 15-second timeout so Mermaid's internal queue cannot trap later diagrams. The browser keeps 60 recent results in memory and up to 80 in IndexedDB, scoped to source, theme, and renderer version. Stored SVG is revalidated before display and a cache hit skips the renderer.
+  Follows light and dark appearance. Pie charts use the app chart colors. While drawing, dimmed source and a status line stay visible. A timeout or temporary failure offers an immediate retry. Syntax errors show the source and a localized summary with the original parser message in expandable details. Streaming source settles for 350ms before rendering. Hover offers Source / Diagram, Enlarge, and Copy.
 - **Jupyter** (#1407, `session/files/NotebookView.tsx`, `lib/notebook.ts`; iOS / Mac #1296): .ipynb renders as a notebook (nbformat 4, compatible with v3 worksheets), with Notebook / Source file switch.
   Markdown cells use the same Markdown renderer (math, Mermaid); cell-attachment images are replaced after rendering (react-markdown rejects data: URLs, so initially write `#nb-attachment=` then replace). Code cells highlight by kernel language with `[n]:`.
   Show one format per output: image (PNG / JPEG / GIF / WebP / SVG) > HTML > Markdown > LaTeX (converted to `$$`) > JSON > plain text. Adjacent stdout / stderr with the same name merge, stderr has red background. Errors show the full traceback stripped of ANSI colors (horizontal scrolling, no wrap or truncation); other individual text outputs truncate after 2000 lines and say how many remain.
@@ -2630,9 +2639,9 @@ The server contract, legacy preservation, egress/consent and fixed-slot migratio
 
 ## Integrations & Extensions
 
-People managing their assistant use **Settings › Integrations & Extensions** (#22476) for channels, connectors,
-Inbox Sources and extensions. The catalog groups built-in services and extensions, filters them by capability and
-opens **Data flow** when Inbox Sources is available. Assistant settings links to the same assistant's
+People managing their assistant use **Settings › Integrations** (#22476, #28451) for built-in features, channels,
+connectors, Inbox Sources and extensions. The catalog groups capabilities by what they do and opens **Data flow**
+when Inbox Sources is available. Automation links to the same assistant's
 **Data flow › Rules** for Inbox forwarding, with the inline switch available on hubs without Inbox Sources.
 
 Historical Settings links, bookmarks and app links open this catalog or the matching detail through
@@ -2646,11 +2655,15 @@ return saved values while still delivering to the default conversation. Web show
 when support is absent or unconfirmed. The default destination and the rest of the channel settings stay usable.
 **Records sent as you** uses one assistant for the display name, list, pagination, recall and chat approval rules.
 
-An assistant that advertises `integrations_projection_v1` in the hub roster supplies the rows, filter counts and
-detail sections through its read-only Integrations projection (#17762). The Web view loads these reads only inside
-Settings and keeps them scoped to the named assistant and hub credential. A failed read can be retried on that
-assistant while readable sections remain usable. Older hubs or assistants that lack the announcement use the legacy
-catalog, and existing settings endpoints still handle edits.
+An assistant that advertises `capabilities_catalog_v1` supplies the catalog's categories, availability, and built-in
+lifecycle state. A module search result can open its hosting service, extension or connector. The target assistant's
+catalog identifies that host. The detail shows the saved switch and whether the change applies immediately or needs a
+restart. Disabled built-ins remain reachable in Settings and keep saved data readable.
+
+Older assistants use the `integrations_projection_v1` directory or legacy domain reads, plus `GET /api/v1/assistant/modules`
+for built-in switches. The Web view loads these reads inside Settings and keeps them scoped to the named assistant and
+hub credential. A failed read can be retried on that assistant while readable sections remain usable. Existing settings
+endpoints still handle edits.
 
 Resources opened from Settings use their owning assistant for reads, writes and links derived from the detail. A
 hub with a roster receives the assistant header even for its default assistant. A declarative workbench can ask to open
@@ -2663,7 +2676,7 @@ same assistant as the package. A member without a name shows its ID. Switching a
 previous lookup's names, even if its response arrives later. The market catalog, item and management routes load
 market pages on demand. They share package controls in `web/src/views/settings/integrations/ExtensionPack.tsx`.
 
-Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
+Built-in modules and services, standalone channels and connectors, installed or built-in extensions, and standalone push or
 subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
 mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.
 Sections appear in canonical capability order (`connection`, `conversation_and_push`, `inbox_and_sync`, `external_sources`,
@@ -2754,9 +2767,9 @@ Keep selectors disjoint. Overlapping matches or missing confirmation text block 
 selector disables its field. The writer still enforces authorization and revision checks for every client. Guidance
 belongs to the Web module registration and adds nothing to the portable configuration document or update.
 
-**New To-dos & Tasks** (#14538, #14584) graduated, and #27813 removed its switch from Labs (#27236). Personal To-dos
-and Task Workspace are turned on per Manager in Settings › Modules (`web/src/views/settings/ManagerModulesPanel.tsx`),
-and the task attention preferences the trial carried are in Automation › Task attention
+**New To-dos & Tasks** (#14538, #14584) graduated, and #27813 removed its switch from Labs (#27236). Turn on Personal
+To-dos or Task Workspace from its detail in **Settings › Integrations**. Task attention preferences are in
+**Automation › Task attention**
 (`web/src/lib/settings/task-attention.ts`).
 
 **Chat timeline highlights** (#18813, #18863, `web/src/lib/labs-timeline-highlights.ts`). This assistant-scoped switch
@@ -2844,7 +2857,7 @@ code. Its fields use the names of the module contract in #13430 section 4, in ca
 | `wants` | `wants` (modules it uses when they are there) | declared, not yet served |
 | `shell_places` | `routes` (a page: a base segment, its aliases, its title), `extensionPages` (reserved `/extension/-<id>/…` pages the module draws, such as the health module's water and protein pages, #13176), `navItems` (a sidebar entry and the page it follows; `shown`, an optional condition read with each look at the sidebar, with its own `subscribe`), `kbKinds` (knowledge entry kinds whose page it adds parts to: the `kb.detail` slot) and `standalonePages` (pages it draws on their own, without the app shell: see **Pages of their own** below) | yes |
 | `i18n_namespaces` | `i18nNamespaces` and `locales` (its catalog loaders) | yes |
-| `settings` | `settingsTabs` (a Settings category in one of its groups) and `settingsRows` (rows in a section of a core Settings page, one of `SETTINGS_ROW_PLACES`: `connectors.lark`, drawn by `web/src/core/SettingsRows.tsx`) | yes (#13846, #13404) |
+| `settings` | `settingsTabs` (a module's settings panel) and `settingsRows` (rows in a section of a core Settings page, one of `SETTINGS_ROW_PLACES`: `connectors.lark`, drawn by `web/src/core/SettingsRows.tsx`) | yes (#13846, #13404) |
 | `chat_card_kinds` | `cardRenderers` (pending-card kinds the core has no card for) | yes (#13846) |
 | `composer_actions`, `chat_accessories` | `chatSlots`: `composer.trailingAction`, `chat.tail`, `chat.bar`, `interaction.asked` | yes (#13846) |
 | `shell_places` (what stays live) | `shellSlots`: `shell.live` (what a module keeps going away from the page that started it) | yes (#20622) |
@@ -2863,7 +2876,7 @@ alias that another module's base or alias starts, or that starts one of theirs. 
 `mcp_tools`, `prompt_sections`, `background_jobs`, …) belongs to the server.
 
 **File previews.** A module claims file kinds in `filePreviews` and supplies a lazy `FilePreview` component.
-The Office module previews documents and binary workbooks when opened. Turning it off in General or at the hub
+The Office module previews documents and binary workbooks when opened. Hiding its interface or turning it off for the assistant
 leaves each file in its folder and opens the usual download card. CSV and TSV keep their text table viewer.
 
 **The module list** (`web/src/modules/index.ts`) imports each module's descriptor (`modules/<id>/module.ts`) and
@@ -2935,19 +2948,17 @@ cannot load: the call goes on as the shell's own (the conversation with a voice 
 one module's (a second is refused at registration). The weekly-review module takes `review` (its meeting walks the
 review), as the iPhone's core hands a review call to the module's `ReviewMeetingCall`.
 
-A module's Settings category is listed after its group's own (`views/settings/nav.ts` `navGroups`), opens by
-`?tab=<key>`, is found by the search box, and draws the module's page, loaded on its first render. A pending card whose
+An integration detail can embed its module's Settings panel and loads it on first use. Settings search can open
+the details of installed Web modules, including when their browser interfaces are hidden. A pending card whose
 kind a module renders is drawn by that module (`InteractionCard`), before the generic fallback. A slot loads its
 module's code when a page first reaches it and draws nothing until it is in, and nothing at all while the module is
 off, so with no module filling a slot every screen is as it was; a module's part that throws is left out, not the page.
-Settings search opens the Optional features group in General or jumps to an individual module's switch.
 
-**The switch.** Settings › Modules › Optional features uses `ConfigurationForm` with the registry-backed source in
-`web/src/core/module-features.ts`. It lists every registered module, including modules switched off, and is omitted
-from a core-only build. These are lasting browser preferences for shipped features. Each defaults to on. The browser
-stores the ids switched off as a JSON array in `localStorage` under `persona.modules.off`
-(`web/src/core/module-switch.ts`). Changes take effect in every tab of this browser. Hub availability still applies,
-and a module the hub does not serve has a read-only switch with the reason.
+**The switch.** Open a capability under **Settings › Integrations** to turn it on or off for that assistant.
+The **Management** section offers **Hide interface in this browser** for modules registered in this Web build.
+The browser stores hidden module IDs as a JSON array in `localStorage` under `persona.modules.off`
+(`web/src/core/module-switch.ts`). Changes apply across tabs. The capability's settings detail stays reachable and
+restoring visibility puts sidebar entries back. A core-only Web build has no browser visibility controls for modules.
 
 **The guard.** `npm run lint` runs a second pass over all of `src` with `web/eslint.modules.config.mjs`:
 `no-restricted-imports` and `no-restricted-syntax` (for `import()`) catch the spelled paths, and the config's own
@@ -3035,12 +3046,12 @@ quiet neutral note that minutes and transcription are paused while stored conten
 pause values without showing module-off wording (#15214). A photo list that is
 unavailable (including a 404 from a hub before the list read moved into Core) hides only the photo section. Its hub
 flag is `module.recording`: off on a hub that publishes module flags without it, or where a browser switches it off.
-The recording settings (how long recordings and minutes are kept, Settings › Persona) stay in core for now.
+Set how long recordings and minutes are kept in **Settings › Integrations › Meeting recordings**.
 
 **Mail** (#13434, #15995). Inbox readers can open, reply to and compose mail, and manage their connected accounts in
 Settings. The `mailbox` contribution in `web/src/modules/mail/` provides the live client and UI. The host loads its
 code and the current language's `mail.json` catalog on demand. The live reader, composer and account settings each
-load when opened. Settings › General › Optional features controls this browser's switch. Hubs that publish module
+load when opened. Open the Mail detail in **Settings › Integrations** to manage browser visibility. Hubs that publish module
 flags must also advertise `module.mail`. Older hubs retain the default live reader.
 
 With mail off on the hub or in the browser, or omitted from the build, Inbox keeps its historical items and account
@@ -3215,7 +3226,10 @@ upstream name one step away. The shared rules and the server side are in `docs/a
 - **The reply's model** (`views/chat/ReplyModel.tsx`, `lib/model-change.ts` `markReplyModels`): under every finished
   reply's words a quiet label names the model that wrote it; a click or tap opens the detail (`ReplyModelDetail.tsx`,
   loaded then): the name, the id exactly as reported with a copy button, the model picked where known, and why the two
-  differ when a warning is shown. The first reply after an ordinary switch says "Switched to …". An ordinary mismatch says
+  differ when a warning is shown. A reply whose bar has a cost card is named there once (#28697): the card's model row
+  has the name and the id with its copy button, and the quiet label is not drawn, nor while the bar is still asking
+  for prices (`views/chat/reply-card.ts`, which `MessageActions` hands to the words), so it never shows and then goes;
+  the switch and the warning below stay, as the card does not say them. The first reply after an ordinary switch says "Switched to …". An ordinary mismatch says
   "Answered by X (you picked Y)" in the warning colour, with **Details**. The pick comes from the switch before
   it, or for the replies since the model last changed from `requested_model` (when the latest exchange has a reply and
   the view is following the live transcript). A switch's notice (`Item.model_switch`) closes the exchange before it
@@ -3994,13 +4008,12 @@ Talking to the conversation you are in, as on iOS ([voice.md](../assistant/voice
 the hub's voice extension (`kind: voice`, protocol 2) runs the fast realtime model, the conversation (an agent's chat or a Persona conversation, the main one included) does the work. Code: the voice module, `src/modules/voice/` (#13431; its pure parts unit-tested, its page parts in `chat/`), which
 reaches the chat only through the chat slots ("Modules"): the composer's button (`composer.trailingAction`), the captions
 (`chat.tail`), the bar and the ended row (`chat.bar`) and the card's mark (`interaction.asked`), in `chat/slots.tsx`. Its
-hub flag is `module.voice`; switched off (Settings › General › Optional features, or a hub that publishes module flags without it)
-there is no button, no bar and no mark, and nothing of it loads. Browser dictation runs independently of the voice module, so nothing of the
-composer moved with it.
+hub flag is `module.voice`. Hiding the interface in the voice detail or turning voice off for this assistant removes
+the voice chat button, bar, and mark. Browser dictation runs independently of the voice chat module.
 
 Desktop dictation is separate from voice chat. A secure browser with microphone access and a ready hub transcription
 service, a browser with speech recognition, or a Mac shell with its native helper offers a microphone beside Send.
-In Settings › Assistant › Voice dictation, Automatic prefers the ready hub service and falls back to the device if the
+Under **Settings › Integrations**, open the voice detail to edit **Voice dictation**. Automatic prefers the ready hub service and falls back to the device if the
 service cannot start before any words are recognized. The person can instead choose the hub or this device and select
 an installed speech service; the default follows the meeting service. An older hub leaves the settings hidden.
 Its single-line bar streams recognized words into the selected draft position;
@@ -4122,7 +4135,7 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   the meeting has run long; docs/assistant/meeting-minutes.md "Reminders while a meeting records") shows on the live
   card and in the sidebar's live panel: the minutes it is about, **End** (asked first) and **Keep Recording** (`POST
   …/keep`, which silences that reminder for an hour; the prompt goes at once). The owner's push opens the Meetings page.
-  Settings › Meetings & Recordings › **Reminders while recording** (`views/settings/AssistantSettings.tsx`, only from a
+  **Settings › Integrations › Meeting recordings › Reminders while recording** (only from a
   hub that has them): No one speaking (Off, 10, 20, 30, 60 minutes), Long meeting (Off, 1–6 hours) and End by itself
   when quiet (off by default; disabled while the quiet reminder is off), each saved as the hub echoes it.
 - **New builds wait** (#22594): while it records, a new web build or a language picked in another tab does not reload
@@ -4388,6 +4401,7 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
   - Explicit choices precede the theme's fallback stack. Default restores it for that family. Terminals read the code stack when opened and preserve their separate font size and CJK width correction. A retained Full UI feed also reads the stack when another terminal surface attaches.
 - **Recent chats in the sidebar** (`persona.sidebar-recent`, #5146): 5 / 10 / 15 / 25, default 5 (#6228), how many of the latest chats the sidebar's Persona chats › 最近 lists before **Show N more**. iOS and Android list 5 and have no such setting yet. The fold of the 最近 group itself is `fold:recent-chats` (#6228).
 - **Sidebar icons** (`persona.sidebar-icons`, #10822): Monochrome (stores nothing, the default) or Colored (`colored`), a color for each page's icon in the sidebar ("The sidebar's pages", **Icon colors**). Other tabs follow through the `storage` event.
+- **Show in sidebar & More** (`persona.sidebar-hidden-pages`, #27527; in Settings since #28729, `views/settings/SidebarNavVisibility.tsx`): right after **Sidebar pages**, a check for each page; unchecked, the page leaves the sidebar and **More** in this browser (all checked stores nothing). **Settings** is checked and marked **Required**, extension pages come under **Extensions**, and **Reset to defaults** checks them all again, with Undo. A hidden page stays in ⌘K **Go to** and opens from its link. The sidebar itself has no button for this. Other tabs follow through the `storage` event.
 - **Window style** (`persona.surface-style`, #16607, #16776, #17012, #17112, #18377): Default (stores nothing, preserving crisp opaque surfaces, while elevating sidebar `--ink-2` locally for clearer navigation hierarchy) or **Frosted Glass** (`liquid-glass`), an opt-in translucent frosted surface style under Settings › Advanced › Appearance that clears opaque root backgrounds on macOS desktop (`setSurfaceStyle` + `data-desktop-glass`), syncs `persona.theme` via `setThemeSource` so native vibrancy matches light/dark mode, disables document-wide CSS `backdrop-filter` utilities across `<main>`, the split panel `<aside>`, and overlays when `data-desktop-glass` is active, maps the **Glass translucency** slider (`persona.glass-translucency`, `0%–100%`, `step 5%`, default `75%`) smoothly from `0%` fully opaque to `100%` smoked vibrancy (keeping a `38%` `--canvas` contrast backing floor) over a subtly translucent flat inset `<main>` workspace aligned with Default's flat card, button, and border tokens, uses pure-alpha sidebar inks (`--ink`/`--ink-2`/`--ink-3`) and balanced monochrome navigation/bay icons over flat alpha-modulated controls (no bevels), and restores solid tokens under `prefers-reduced-transparency`. Other tabs follow through the `storage` event.
   In browsers and installed PWAs (#24677), the shell and its panes use translucent tone colors over a static, soft
   gradient. The translucency slider changes the tint, including on narrow screens. Blur stays local to surfaces such as

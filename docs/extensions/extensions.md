@@ -286,6 +286,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `description`, `publisher`, `homepage` | No | `homepage` must be https |
 | `clients` | No | Client platforms where the extension's UI is available. Use a non-empty list of distinct values from `web`, `ios`, `mac` and `android`. Omit to support all four. See "Client support and fallback pages" |
 | `tags` | No | Tags shown and searched in the marketplace (#2424, previously in the extension repository's `market.json`): at most 16, each 1–24 characters. Written only in the source manifest: the manifests inside packages and marketplace indexes drop it (both SDKs also drop it when answering `manifest`, since the program embeds the source manifest), and the tags go in the index entry's `tags` (see "Extension marketplace"), because hubs from before this field read manifests strictly and refuse to install when they see `tags` |
+| `categories` | No | Capability catalog category IDs in primary-first order. Each uses 2–32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter. The host keeps the first occurrence of each ID. If the list is omitted or empty, the host derives categories from the declared contribution points |
 | `icon` | No | Source-only bundled logo metadata (#5461): `assets/icon.png`. Strip it from packaged, catalog `manifest`, and runtime manifest responses; the catalog entry carries `icon` beside `manifest`. PNG only, square 256–4096 pixels, at most 2 MiB; 512×512 recommended. A repository using `market.json` may put this source metadata there. See "Bundled catalog artwork" below. |
 | `engines.persona` | No | A range of hub build numbers, only `>=N`, `<N` and combinations; if not satisfied it can't be installed, and installed ones are marked `incompatible`. Development builds (build number 0) are not checked; a warning is given |
 | `engines.extension_protocol` | Yes when there is `runtime` or `node` | `1` |
@@ -306,6 +307,11 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `upgrade` | No | `{backup?, prepare?, health_check?}`: what the extension asks of the hub around an automatic upgrade (#15238). `backup`: `auto` (default) / `required`; `prepare`: the hub calls the installed program's `upgrade.prepare` before backing up its data; `health_check`: the hub calls the new program's `upgrade.health` once it is up. `prepare` and `health_check` require a runtime that speaks the protocol. Every marketplace extension is backed up before an automatic upgrade whether or not it has this; see "Backup before an upgrade". Hubs from before this field read manifests strictly, so extensions using it ask for a newer hub in `engines` |
 
 Manifests are at most 256 KB and are read strictly: an unknown field at any level means it can't be installed (a misspelled `permission` is not silently ignored).
+
+Publish hub support before shipping a manifest with `categories`. Use the same manifest in the package and its
+marketplace release so both sources preserve explicit categories. For pre-category hubs, keep a compatible release
+made with `personad extension pack --legacy-manifest` and use its stripped manifest in the marketplace index.
+Newer hubs infer categories from that release's contributions.
 
 When the hub build is below the lower bound in `engines.persona`, the extension list and details in Settings, marketplace, upgrade notices and installation errors
 first say “This extension needs a newer hub. Update the hub first,” followed by the required range and current build in parentheses for troubleshooting (#3598).
@@ -689,6 +695,8 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `spaces` (#14574) | Manage domain-space metadata and SPACE.md, and list a space's chats (title and latest message) | List and create tracks, change a track and its `SPACE.md`, list a space's open conversations (`GET /api/v1/assistant/tracks/{slug}/conversations`, #15991: 404 for a space hidden from extensions, and each conversation the extension's information policy hides left out), read or change a visible conversation's categories, and read the latest words of one such open conversation or send the owner's message to it (`GET`/`POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages`, the same 404s); no custom-kind writes. Explicit by name only, never included in the legacy every-scope grant. Other conversation reads and starts still require `assistant.ask`; sensitive tracks remain hidden by their existing policy. |
 | `assistant.entries.read` | Read unified ledger entries and the calling memory extension's delivery ids | `assistant.entries.list` and `assistant.memory_deliveries.list` RPCs, and `GET /api/v1/assistant/entries`; see "Unified entries ledger" and "Memory delivery journal" |
 | `assistant.entries.write` | Add, replace and withdraw rules of the managed rulebooks the owner set up | `assistant.entries.write` and `assistant.entries.withdraw` RPCs only, no route; granted by name, never by the legacy full-hub grant; see "Managed rulebooks" |
+| `style.read` | Read your tone cards and which one applies where (read-only) | The `style.resolve` and `style.current` RPCs, and `GET /api/v1/style/resolve`; the legacy full-hub grant covers `style.resolve` and the route (they read less than `assistant.read`), while `style.current` needs the scope granted by name; see "Tone cards (style.*)" |
+| `style.write` | Propose changes to your tone cards and where they apply; each change waits for you to allow it | The `style.propose` and `style.proposal` RPCs only, no route; granted by name only. A proposal changes nothing until the owner allows it on the phone; see "Tone cards (style.*)" |
 | `assistant.memory.read` | Read what Persona remembers about you (read-only; another track's memory only as the user lets this extension read it) | No HTTP route: the `assistant.memory` RPC (see "Assistant memory"). Writing and deleting memory stay with full credentials; `assistant.read` does not include it |
 | `assistant.events` | Tell your Persona main chat what it observes (events it can pass on to you; it cannot start or change chats) | No HTTP route: the `assistant.event` RPC (see "Assistant events"). Neither `assistant.ask` nor `assistant.read` includes it |
 | `conversations.quiet_write` | Leave quiet bookkeeping notes in your Persona chats without waking them (never starts or reads chats, never private spaces) | `POST /api/v1/assistant/conversations/{id}/quiet-messages`. Granted by name only (excluded from legacy full-hub tokens). Respects protected-space isolation: targeting a protected space or a conversation whose space cannot be verified returns 404 |
@@ -765,7 +773,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
 - **Compatibility**: old extensions with `hub_api: true` still get the hub's full token (only in env vars), with an extra warning on install and upgrade, "hub_api is the legacy form"; extensions in manager.json still get the full token. On a manager other than the built-in one, both get a token of every scope instead (none of the routes open to full credentials only): that manager has no token of the hub's to hand on. Every other extension's token there opens the scopes it asked for and no more.
   An attached package ("Attaching an installed package") granted `hub_api` gets a token of every scope too, on any manager, in `initialize` only: its program is not the manager's child, so it never gets the hub's own token.
   One installed from `remote:` and granted `hub_api` gets no hub token (one granted scopes gets a token of those).
-  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `kb.put_speaker_turns`, `kb.read_recording_audio`, `kb.regenerate_recap`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
+  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `kb.put_speaker_turns`, `kb.read_recording_audio`, `kb.regenerate_recap`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `style.write`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
   The `hub_api` grant covers every scope but those named-only scopes: upgrading from `hub_api` to a new version that asks for only a few scopes needs no new consent, unless one of them is one of those named-only scopes (which `added_permissions` then lists); the reverse does.
 - The permission summary includes the scopes (normalized: sorted, deduplicated); for extensions without `hub` the summary is the same as before. An upgrade that adds scopes needs consent again, and `added_permissions` shows "Use more of the hub's features".
 
@@ -1012,7 +1020,7 @@ sends, renames, archives or changes a conversation. The manager, which owns the 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
 | `assistant.conversations` | `{since, until?, include_archived?, limit?, offset?}` | `{items: [{id, title, main?, archived?, space?, project?, origin, started?, updated}], total, next_offset?}` | `assistant.read` |
-| `assistant.messages` | `{id, since?, until?, after_seq?, limit?}` | `{messages: [{seq, at, role, text, truncated?}], next_seq?}` | `assistant.read` |
+| `assistant.messages` | `{id, since?, until?, after_seq?, limit?}` | `{messages: [{seq, at, role, text, truncated?, via?, spoken?, pasted?, own_text?}], next_seq?}` | `assistant.read` |
 | `assistant.session_places` | `{ids}` | `{items: [{id, logical_id, found, main?, space?, project?}]}` | `assistant.read` |
 
 The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `ext.Hub.AssistantConversations`, `AssistantMessages` and `AssistantSessionPlaces`.
@@ -1045,11 +1053,28 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   runtime (Antigravity CLI/Desktop, dsh-files, pi, …; no runtime whitelist) — and merges them with the live rows by
   machine and id, with the decorated live row winning. The same `since`/`until`/`limit`/`offset` contract applies; a
   machine whose history cannot be read is skipped for that call and the live list still answers.
+- **Reach**: Claude Code deletes a transcript left unchanged for `cleanupPeriodDays` (30 days by default). These reads
+  reach what is still on the assistant's computers plus the manager's durable copy (docs/assistant/assistant.md
+  "Durable assistant history"): everything stored since that copy began on 2026-11-20, and every assistant
+  conversation still on a computer's disk when its sweep reaches it (#28304). A conversation the manager started, in
+  no space, whose transcript is gone is still listed (with a `since` past the live window) and read from the copy; one
+  deleted from disk before the copy reached it cannot be read.
 - **Only words**: `assistant.messages` gives the user's messages (`role: user`) and the assistant's replies (`role: assistant`) in time
   order. Tool calls and results, thinking, notices and images are left out; so are the messages Persona typed into the conversation for
   the model (task notices, scheduled runs, wake-ups, follow-ups: `prompts.ParseInjected`), messages from other sessions and messages that
   are only a slash command. The user's text comes without context blocks and system reminders (`transcript.StripInjected`), the
   assistant's view cards as their text. `truncated` marks a message cut for pages.
+- **Words the owner did not write as they stand** (#28296): a user message is marked so a reader of the owner's own words (a style
+  or persona extension) can leave it out, by fixed rules and no model (`conversationhistory.Message`, `ownerwords/pasted`).
+  `via: "voice"`: a voice call passed it on (`voice/delegated`, `voice/agent_message`, known by their templates in every language),
+  so `text` is the voice assistant's wording; `spoken` holds the owner's own lines the call heard just before, as its transcription
+  has them (a call's later messages repeat its earlier lines). `pasted` names the parts that look pasted rather than written:
+  `code` (a fenced block), `quote` (lines starting with `>`), `log` (two or more log, stack-trace or panic lines in a run),
+  and `forward` (a forwarded message's header and what follows); `own_text` is the message without them, absent when nothing else is
+  left. Hand-written code in a fence counts as `code` too, and a paste is known by its shape only: the node's transcript reader drops
+  Claude Code's paste wrapper before the manager reads a line, so plain prose pasted at a computer's terminal stays in `text`. The
+  quotes, forwards and contexts the apps send as context blocks were never part of `text`. The assistant's `owner_messages` tool
+  marks its rows the same way.
 - **Paging**: by `seq`. `limit` is 200 by default, at most 500. One call reads at most 8 of the node's pages (4,000 transcript items):
   a stretch of tool work can end a call with no messages and `next_seq` set. Pass `next_seq` as `after_seq` until it is absent.
   `since` / `until` (RFC 3339) bound the messages' times.
@@ -1088,6 +1113,72 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has it as `ex
 
 ```json
 {"permissions":{"hub":["assistant.memory.read"]}}
+```
+
+### Tone cards (style.*)
+
+Tone cards are named cards that change only the wording of what Persona writes: tone, length, how it addresses people,
+phrasing, emoji. They never change facts, commitments, honesty, safety rules, confirmations or what a tool does, and
+they never change who speaks: Persona speaking to the owner (`main_chat`, `briefing`, `voice`, `push`) or the owner in
+first person (`inbox_draft`, `tone_adapt`, `channel_reply`) is fixed by the surface. Supervision traffic, briefs for
+Agents and Agent-to-Agent messages are no surface, so no card reaches them. Bindings put cards at places; the manager
+stores every save as an immutable revision and resolves the most specific binding for a place. With no card stored,
+every prompt is what it was before (with the default assistant name and look; `docs/assistant/tone-cards.md`, "The
+assistant's name").
+
+| Method | Parameters | Returns | Scope |
+| --- | --- | --- | --- |
+| `style.resolve` | a place `{surface, audience?, channel?, setting?, signals?: {chat?, members?, owner_days?, reach?}, conversation?, contact?, lang?}` | `{revision, surface, speaker, audience?, setting?, level, card?, block?, assistant_name?}` | `style.read` |
+| `style.current` | `{revision?}` (absent: the current one) | `{revision, at?, cards: [{id, version, name, rules, examples?, voice?, source, default_use?}], bindings: [...]}` | `style.read`, granted by name |
+| `style.propose` | `{base, cards?: [{id?, name, rules, examples?, voice?, source, default_use?}], retire?, bindings?: {bindings}, rollback_to?, conversation?, reason?}` | `{approval_id, status: "pending"}` | `style.write` |
+| `style.proposal` | `{approval_id}` | `{approval_id, status, revision?, reason?}`: `pending`, `applied`, `declined`, `expired` or `failed` | `style.write` |
+
+The schema is `schema/extension/style.schema.json` (Go SDK `wire.Style*`). The hub lists `style_cards` in
+`hub.capabilities` when it answers these calls; an older hub answers `unknown_method` and refuses a manifest naming
+the scopes. A full-token program, such as the voice program, reads the same resolution with
+`GET /api/v1/style/resolve` (query parameters `surface`, `audience`, `channel`, `setting`, `conversation`, `contact`,
+`lang`, `chat`, `members`, `owner_days`, `reach`), which also needs `style.read`.
+
+- **Resolution, most specific first**: a binding naming a conversation, then one naming a contact, a setting, a
+  channel, a surface (with or without an audience), and last one naming only an audience. The first level with a
+  matching binding decides; a binding without a card is an explicit "no card" that stops the levels below it. `level`
+  says which decided, `none` when nothing did. A per-conversation binding always beats a setting.
+- **Setting**: outward messages (the `contact` and `group` audiences) have a setting, derived without a model call
+  unless the place names one. In order: an `announcement` or `broadcast` chat, an `external` or unknown reach, or an
+  unknown chat is `public_professional`; a group or topic of unknown size or more than 10 members (the owner included)
+  is `large_group`; otherwise (a direct chat, internal mail or a small group) it is `familiar` when the owner wrote in
+  it on at least 3 of the last 30 days and `large_group` when not or when that is unknown. Dropping or not knowing a
+  signal never makes the setting more casual than any known value of it would: only `reach: internal` opens `familiar`
+  and `large_group`. `setting` in the answer is the one used, so an extension that learns a register from history can
+  group the history the same way, and a channel that knows the chat type, member count, the owner's days and the reach
+  passes them in `signals` (`{"chat": "direct", "owner_days": 3, "reach": "internal"}` is `familiar`; over the route,
+  `chat=direct&owner_days=3&reach=internal`).
+- **Defaults**: the first save into a set without bindings, when the proposal brings none, binds each card by its
+  `default_use`: `owner` to the owner, `outward_casual` to `familiar`, `outward_formal` to `large_group` and
+  `public_professional`, `outward` to all three; and always no card for Agents. Two cards (casual and formal) rather
+  than one card with sections keep each card plain text and let the owner rebind either.
+- **Proposals**: `base` must be the current revision, or the answer is `tone_conflict`. A proposal answers at once with
+  a pending `approval_id`: the owner's phone shows a confirmation card with everything the change saves, nothing cut:
+  first the server's outline of the change (cards added, changed and removed, bindings changed), then the conversation
+  when the proposal is about one, the extension's reason as its own statement, each card added or changed with all its
+  rules, every example with its language and its voice, the cards retired and every binding change in plain words.
+  A change whose card would pass 30,000 characters is `tone_too_large`: propose it in parts. Only the owner answers it,
+  on a device of their own: no extension token, standing authorization or automatic approval does. Allowed, it saves
+  the next revision (a changed card gets its next version; a rollback makes a new revision equal to an earlier one);
+  declined or after 24 hours unanswered, nothing changes; `failed` means the cards changed in between. Poll
+  `style.proposal`; `applied` is read by the approval, never by content. One extension has at most 2 proposals waiting,
+  and after the owner declines one its next proposal within an hour is refused (`tone_busy`).
+- **Errors**: `permission_denied` (`{scope: "style.read"}` or `{scope: "style.write"}`), `invalid_params` (params are
+  strict), `tone_conflict` (two bindings at one level could match one place, or a stale `base`), `tone_invalid` (an
+  unknown value, a binding naming a card that does not exist, a name used twice, text over its limit, a control or
+  invisible character such as a bidirectional control, a zero-width space or a tag character, a line or paragraph
+  separator, or a character that draws as blank), `tone_too_large` (the
+  confirmation card could not show the whole change), `tone_busy` (2 proposals of the extension already wait, all
+  proposals together reached 8, or the owner declined one of its proposals within the last hour), `not_found`,
+  `assistant_offline`.
+
+```json
+{"permissions":{"hub":["style.read","style.write"]}}
 ```
 
 ### Disk offload
@@ -2311,6 +2402,36 @@ Clients use the existing settings routes for writes and for reading the settings
 The wire contract is generated from `schema/wire/integrations-projection.schema.json`. The reads require no new
 setting or migration, and `integrations_v2` continues to control the client entry.
 
+### Capability catalog
+
+The catalog serves people who manage an assistant's connections and built-in capabilities. Select one assistant
+from `GET /api/v1/managers`. When its entry advertises `capabilities_catalog_v1: true`, use
+`GET /api/v1/assistant/capabilities` and `GET /api/v1/assistant/capabilities/{kind}/{id}` with full access.
+Both routes accept `manager` and `lang`. The language query takes precedence over `Accept-Language`.
+An older assistant uses the Integrations and Modules reads for that same assistant. The hub preserves the selected
+assistant's refusals and unavailable responses.
+
+- `items` contains canonical roots. Registered child addresses, such as the Feishu channel or the Messages
+  connector, resolve to their root in detail. Unrelated extensions keep their registrations and settings. The
+  catalog gives no domain settings edit access when it cannot establish a resource's owner.
+- `total` counts each root once. Each category counts its members once independently. A row's first category is
+  primary. A fused root starts with the compiled manifest's categories and then appends the root's extension
+  categories in declaration or inference order, skipping duplicates. The nine standard labels follow the request
+  language. Custom slugs follow in lexical order and display with spaces in place of separators and an uppercase
+  first letter.
+- `module_lifecycle` reports the saved module choice, the running admission state, build inclusion, and whether a
+  cold switch is pending. A compiled module that is off keeps its canonical address and can be enabled through
+  the existing Modules settings API. An approved package retains the extension's identity and domain settings
+  permissions. A dormant address shows its module switch while its extension settings are held.
+- `contributions` describes declarations and reports names only in detail. The detail's section references
+  identify the settings that own connection, routing and configuration. All writes go through those settings.
+- A collection read that cannot produce complete catalog counts answers 503. A detail can still open when an
+  unrelated source fails. A missing detail whose source failed answers 503, and a known absent detail answers 404.
+
+The extension guest-conversation probe still answers at the catalog path for scoped callers that already had
+access. The schemas for the full-access catalog and detail are in
+[`schema/wire/capabilities-catalog.schema.json`](../../schema/wire/capabilities-catalog.schema.json).
+
 ### Host CLI integrations
 
 `tools` installs a program for an extension. `host_integrations` instead names a command-line integration that the owner has already configured on the manager. It is not an alternative way to write an executable or a shell command: the closed integration ID is resolved by the manager, and the extension gets no binary path, profile, configuration or credential.
@@ -2906,7 +3027,7 @@ An extension installed from a package (a marketplace, `file:`, `dir:`, …) can 
   `data_dir` in the details (`personad extension show <id>`) says where that data directory is, so a program run on its own on the same machine can keep using it in place.
 - **What is checked**: the sockets must be the ones the package's runtime uses (`rpc` for one that speaks the protocol, `http` when it serves HTTP), and the program on them must answer `manifest` (`GET /manifest` for an HTTP-only one) with the package's id and version, so attaching grants nothing the package did not have. Each connection asks again before `initialize` ("Refused" above), so a program swapped for another one or version later gets nothing either.
   A package with no program, or a source runtime one, cannot be attached; one installed from `remote:` has no package and is attached already.
-- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `kb.put_speaker_turns`, `kb.read_recording_audio`, `kb.regenerate_recap`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
+- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `kb.put_speaker_turns`, `kb.read_recording_audio`, `kb.regenerate_recap`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `style.write`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
 - **No upgrade or rollback while attached**: both are refused, and it never upgrades itself. Detach it, upgrade the package, and attach the new version's program.
 - **Audit**: `attach` (version and sockets) and `detach` (version) go to the extension's audit log, and the manager switches the extension's connection at once.
 
@@ -3615,6 +3736,10 @@ one more MCP server when it starts the **Claude assistant**, with tool names `mc
 - If the command cannot be found, is turned off by `env`, or `requires` is not met, nothing is added and the assistant simply lacks this set of tools. After the extension is disabled or uninstalled, they are gone the next time the assistant process starts.
 - Older hubs do not recognize this extension point; it just has no effect (see the end of "Extension points" above), so there is no need to raise `engines` for it.
 - Example: the Lark extension uses it to attach the upstream personal Agent control tool; the exact tool names and switches are in the extension's own docs.
+
+The full-access Settings API at `/api/v1/assistant/capabilities/mcp-servers` lists eligible extension contributions alongside the selected Manager's custom servers. A `PUT` updates one entry by `source` and `name`. For a custom entry, `transport` is `stdio` or `http`. Set `enabled` to the string `"enabled"` or `"disabled"` to change its state. New entries start enabled by default, and omitted fields preserve saved values. The public reply reports `enabled` as a boolean. A string in the `env` map sets a stdio variable, a `null` value removes it, and `delete: true` removes the custom entry. The public reply shows the executable name or URL hostname, environment key names, and whether environment values are configured. The Manager encrypts the connection configuration before saving it, and the Node supplies it to Claude through a private launch config.
+
+For an extension entry, the same `PUT` accepts `extension_id` and `pin_mode`. `folded` skips automatic mounting on the next Assistant process start. `default` restores the contribution's usual behavior, and `pinned` explicitly keeps it mounted. Disabled custom servers and folded entries are left out of automatic mounting. `/api/v1/assistant/cli-capabilities` reads the selected computer's CLI configuration without running the launcher or contacting a server and reports configuration status alongside the redacted entries.
 
 ## Usage quota
 
@@ -5592,7 +5717,7 @@ events `{"event","params"}`. Hub-started extensions use stdin / stdout, remote o
 switching one of an extension's connectors on or off restarts that extension, so `active` is never older than the toggles.
 `hub.timezone` is the user's time zone (IANA, as reported by devices), used for displayed times ("today", message timestamps); empty when only the hub's own clock is known, read at each start.
 `hub.locale` is the user's language (`zh-Hans` / `en` / `ja`, `docs/protocol/i18n.md` ("Protocol")); extensions use it for human-facing text (status, sign-in prompts, bot replies), read at each start, defaulting to `zh-Hans` if absent.
-`hub.capabilities` (#1680) lists what this hub can do so extensions can adapt: `inbox_group` (associate batches of new connector messages with Inbox events, `docs/assistant/inbox.md` ("Event grouping")); `inbox_group_state` (a grouping connector may report the events the user read or replied to in the source, and its fallback plan may assign messages to an already handled event, which the hub accepts and reopens; `docs/assistant/inbox.md` ("Following up")); `tool_images` (a connector's `tools.call` answer may carry pictures for the model, `docs/protocol/connector-protocol.md` ("Pictures in a tool's answer"), #8484); `tool_views` (a connector's `tools.call` answer may carry out-of-band declarative views rendered inline alongside the turn without entering model context, `docs/protocol/connector-protocol.md` ("Tool views in a tool's answer"), #14730); `memory_applicability` (the hub accepts and independently validates the optional `where` / `who` / `when` memory-entry dimensions and ignores only an invalid dimension); `memory_applicability_reincluded` (the hub also accepts `where.reincluded` and its deepest-cover precedence; advertised together with the first marker because it extends that contract); `assistant_session_places` (`assistant.session_places` resolves a bounded batch of known session ids to logical roots and authoritative `main` / `space` / `project` coordinates, `assistant.read`).
+`hub.capabilities` (#1680) lists what this hub can do so extensions can adapt: `inbox_group` (associate batches of new connector messages with Inbox events, `docs/assistant/inbox.md` ("Event grouping")); `inbox_group_state` (a grouping connector may report the events the user read or replied to in the source, and its fallback plan may assign messages to an already handled event, which the hub accepts and reopens; `docs/assistant/inbox.md` ("Following up")); `tool_images` (a connector's `tools.call` answer may carry pictures for the model, `docs/protocol/connector-protocol.md` ("Pictures in a tool's answer"), #8484); `tool_views` (a connector's `tools.call` answer may carry out-of-band declarative views rendered inline alongside the turn without entering model context, `docs/protocol/connector-protocol.md` ("Tool views in a tool's answer"), #14730); `memory_applicability` (the hub accepts and independently validates the optional `where` / `who` / `when` memory-entry dimensions and ignores only an invalid dimension); `memory_applicability_reincluded` (the hub also accepts `where.reincluded` and its deepest-cover precedence; advertised together with the first marker because it extends that contract); `assistant_session_places` (`assistant.session_places` resolves a bounded batch of known session ids to logical roots and authoritative `main` / `space` / `project` coordinates, `assistant.read`); `style_cards` (the tone-card calls `style.resolve`, `style.current`, `style.propose` and `style.proposal`, "Tone cards (style.*)").
 Missing field or entry means the hub does not do it.
 `hub.manager` is the id of the manager running the extension when it is not the built-in one (also `PERSONA_MANAGER` for a program it starts; `docs/assistant/managers.md`, "Extensions and the hub's API"); absent for the built-in manager.
 The program returns `{"protocol": 1, "id", "version", "contributes"?}`: protocol mismatch returns `wrong_protocol`
@@ -5786,7 +5911,7 @@ a `ui.action` response with `push` draws that page; `pop` draws this page's init
 | --- | --- |
 | `new <id> [--template go\|ts] [--name <name>] [--dir <dir>]` | Creates an extension from a template (templates/SDK embedded in personad: `sdk.Go`, `sdk.Bundle` in `sdk/go`), copying SDK into `<dir>/sdk/go` or `sdk/ts`, with Go `go.mod` replacing to it; refuses a nonempty directory. No hub needed |
 | `test [<dir>]` | Builds for this machine, checks manifest/package as at install (program existence, config schema, Inbox triage rules), then starts the program for hub conformance checks (`extension/conformance`, same as hub View validation). No hub needed |
-| `pack [<dir>] [--platforms …] [--out <dir>] [--split]` | Builds every manifest platform (Go: `CGO_ENABLED=0 go build -buildvcs=false -trimpath`; TS: `bun build --compile`), creates `<id>-<version>.tar.gz` (`--split` one per platform) containing only manifest (without `tags`, written both as `persona-extension.json` and `persona-plugin.json` for pre-rename hubs), platform programs, `skills/`, `assistant/`, `assets/`, README, LICENSE, no source/SDK; prints sha256 and marketplace-index `packages` ready to paste. `--platforms` is comma-separated, defaults to platforms with programs in the manifest (this machine if absent); output to `--out`, default extension `dist` directory |
+| `pack [<dir>] [--platforms …] [--out <dir>] [--split] [--legacy-manifest]` | Builds every manifest platform (Go: `CGO_ENABLED=0 go build -buildvcs=false -trimpath`; TS: `bun build --compile`), creates `<id>-<version>.tar.gz` (`--split` one per platform) containing the manifest (without source-only `tags` or `icon`, written under both manifest names), platform programs, `skills/`, `assistant/`, `assets/`, README and LICENSE. Prints the sha256 and marketplace-index `packages`. `--platforms` is comma-separated and defaults to the platforms in the manifest or this machine. Output goes to `--out` or the extension's `dist` directory. `--legacy-manifest` also strips `categories` |
 | `dev [<dir>]` | Builds and attaches to this machine's hub (below), checks files every second, rebuilds and asks the hub to restart on changes (reattaches for manifest changes); prints extension stderr and each hub call (method, duration, error) in the terminal; Ctrl-C removes it |
 
 **dev**: hub machine only, master token over loopback (like install). The hub treats it as a `dev`-source extension: runs directly from that directory (no copy/database, gone after hub restart), enabled,

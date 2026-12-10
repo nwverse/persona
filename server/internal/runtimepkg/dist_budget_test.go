@@ -456,7 +456,25 @@ func TestDistBudget(t *testing.T) {
 	// Retaining both model name and baseModelId in gatewayModelNames and trimming
 	// whitespace-only fallback env vars in proxyUrlFor adds 32 B packed
 	// (497,618 B -> 497,650 B).
-	const budget = 497_650
+	// Keeping a transient node/hub or runtime-update failure distinct from a dismissed permission ask, and answering
+	// ACP with an error instead of a cancellation (`integrations/runtime-sdk/lib/runtime.js`,
+	// `integrations/antigravity/lib/runtime.js`, #28359) adds 375 B packed (497,650 B -> 498,025 B).
+	// Settling an Antigravity /compact turn's compaction at its exported checkpoint, and steering queued and new
+	// messages into a /compact turn agy keeps working in afterwards (`integrations/antigravity/lib/runtime.js`,
+	// #28400), adds 705 B packed (498,025 B -> 498,730 B, measured at 2f23e692a9).
+	// Writing that code in the file's compact style, with its explanation moved to docs/integrations/runtimes.md, and
+	// removing two functions nothing calls (`extractPermissionPaths` in `lib/inbox-policy.js`, `stepsPrefixMatches` in
+	// `lib/map.js`) take 391 B back (498,730 B -> 498,339 B, measured at 7428bff835).
+	// Guarding concurrent refreshWaiting asks/clearWaiting races in `integrations/antigravity/lib/desktop.js` and
+	// `createCompatProbe` observe/reset generation races in `integrations/antigravity/lib/probe.js` (#28498)
+	// adds 254 B packed (498,339 B -> 498,593 B).
+	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
+	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
+	// Aborting in-flight refreshWaiting queries on offline and removed Desktop sessions in
+	// `integrations/antigravity/lib/desktop.js` (#28698) adds 34 B packed (498,819 B -> 498,853 B).
+	// Looping readSync across short reads in `integrations/antigravity/lib/media-guard.js` (#28767)
+	// adds 50 B packed (498,853 B -> 498,903 B).
+	const budget = 498_903
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

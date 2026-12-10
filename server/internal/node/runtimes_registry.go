@@ -244,13 +244,11 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 				// Carry the connected local companion's verified supervision channel capability;
 				// BuiltinCompanion stays false so discovered wrappers keep their shell-channel / opt-in class.
 				out[i].SupervisionPolicy = agyRuntime.SupervisionPolicy
-				if l.Name == agyAgent {
-					if out[i].Model == "" && agyRuntime.Model != "" {
-						out[i].Model = agyRuntime.Model
-					}
-					if out[i].PermissionModes == 0 && agyRuntime.PermissionModes != 0 {
-						out[i].PermissionModes = agyRuntime.PermissionModes
-					}
+				if out[i].PermissionModes == 0 && agyRuntime.PermissionModes != 0 {
+					out[i].PermissionModes = agyRuntime.PermissionModes
+				}
+				if l.Name == agyAgent && out[i].Model == "" && agyRuntime.Model != "" {
+					out[i].Model = agyRuntime.Model
 				}
 			}
 		}
@@ -2395,6 +2393,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	h.agyPaneBackground = agy.background
 	h.agyNative = agy.native
 	h.agyACPActive = agy.acpActive
+	h.agyACPPIDs = agy.acpPIDs
 	h.inputWaits = b.reconcileInputs(h, list, waits)
 	if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
 		h.agyPreviews = nextAgyPreviews(h.agyPreviews, list)

@@ -129,6 +129,50 @@ var movedClusters = []struct {
 	// forwarders profile.go and spawned.go call) is the root's side and matches none of these prefixes; the root's
 	// integration tests keep their files' names.
 	{"assistant", "assistant/readiness", []string{"readiness.go", "readiness_probe_target", "readiness_success"}, nil},
+	// The external sources (#7891): the bindings, their policies, routes and tools, the write's durable approval, and
+	// the watch rules with their tool and routes. externalsources_wire.go is the root's side, and the Inbox's delivery
+	// of a watch's matches (inbox_external_watch.go) stays in the root; neither matches these prefixes.
+	{"assistant", "assistant/externalsources", []string{"external_sources.go", "external_sources_durable",
+		"external_sources_tools", "external_watch_tools", "external_watches_routes"}, nil},
+	// The north star (#7891): what the manager records for it, the readout, its route, the briefing's opening lines
+	// and the north-star command. The weekly readout (north_star_weekly.go), which counts the to-do, task and
+	// supervise records in their own types, and northstar_wire.go are the root's side and match neither prefix.
+	{"assistant", "assistant/northstar", []string{"north_star.go", "north_star_cli"}, nil},
+	// The kept owner messages (#7891): an owner's message the hub could not hand a conversation, saved, sent once the
+	// conversation can start, looked for when its first attempt's outcome is unknown, and its retry and drop routes.
+	// undelivered_wire.go is the root's side (the Host, the shared lock and the forwarders) and matches no prefix.
+	{"assistant", "assistant/undelivered", []string{"undelivered.go"}, nil},
+	// The notifications log (#7891): the durable log of notify_user's and the scheduled tasks' pushes, the scheduled
+	// runs merged into it, the owner's handled state, the hub's late delivery failures and the two routes.
+	// notifylog_wire.go (the book's lock and records, the entry the root's writers fill, the Host) and the delivery
+	// follow-ups, owner quotes and snapshot read that share the book match no prefix; the root's integration tests
+	// keep their files' names.
+	{"assistant", "assistant/notifylog", []string{"notifications_log"}, nil},
+	// A conversation feed's pages and what an extension's token is shown of it (#7891): the window, the cursor and the
+	// open cards of a read, and the scope of the conversations, a feed, its items, plans, digests and task cards.
+	// feed_wire.go (the Host, the clear window and the feed as the apps read it, and the forwarders tasks.go and
+	// profile.go call) is the root's side and matches neither prefix; the root's integration tests keep their files'
+	// names.
+	{"assistant", "assistant/feed", []string{"feed_scope", "feed_pagination"}, nil},
+	// The fleet's live content (#7891): the Live Activity's content and the island's numbers, Persona Link's "Needs
+	// you" summary and the counts view's fill of the same agents. fleetlive_wire.go (the Host, the book of the counts
+	// view and the trays, and the forwarders task_close_work.go and fleet_sessions.go call) and fleet_snapshot.go (the
+	// session lists' report) stay in the root and match neither prefix; the root's integration tests keep their names.
+	{"assistant", "assistant/fleetlive", []string{"fleet_live", "fleet_attention"}, nil},
+	// The knowledge component's second move (#7891): the knowledge history import's layer, its tools and the module's
+	// host, and the remote knowledge folders' tools. knowledge_wire.go (the Host, with the day marks and the import's
+	// notice the root answers) matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/knowledge", []string{"knowledge_ui", "knowledge_folders"}, nil},
+	// The durable prepared approvals (#7891, #21461): a prepared card's durable descriptor, its executors by family, the
+	// claim, a card's end, the restart's read, rehydration and fail-closed reconcile. approvaldurable_wire.go (the Host,
+	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
+	// prefix; the root's restart tests keep their files' names.
+	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
+	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
+	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
+	// the root and matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/inboxvisibility", []string{"inbox_visibility_tools", "inbox_visibility_results"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

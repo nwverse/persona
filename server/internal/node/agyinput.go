@@ -307,12 +307,16 @@ func agyLogPrompt(path string, size int64) (prompt, output string, secret, ok bo
 		return "", "", false, false
 	}
 	defer f.Close()
-	from := max(size-agyInputTail, 0)
-	buf := make([]byte, size-from)
-	if _, err := f.ReadAt(buf, from); err != nil && !errors.Is(err, io.EOF) {
+	if size <= 0 {
 		return "", "", false, false
 	}
-	text := textfmt.StripTerminalEscapes(string(buf))
+	from := max(size-agyInputTail, 0)
+	buf := make([]byte, size-from)
+	n, err := f.ReadAt(buf, from)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", "", false, false
+	}
+	text := textfmt.StripTerminalEscapes(string(buf[:n]))
 	if from > 0 { // the first line was cut: not shown
 		if _, rest, cut := strings.Cut(text, "\n"); cut {
 			text = rest
@@ -385,9 +389,21 @@ func agyProcessStart(pid int) (time.Time, bool) {
 		if err != nil || !ok {
 			return time.Time{}, false
 		}
-		return boot.Add(time.Duration(ticks) * time.Second / agyUserHZ), true
+		return agyLinuxProcessStart(boot, ticks)
 	}
 	return time.Time{}, false
+}
+
+// agyLinuxProcessStart computes a Linux process start time from system boot time and
+// /proc/<pid>/stat starttime clock ticks without overflowing time.Duration on hosts
+// with uptime above ~1,067.5 days.
+func agyLinuxProcessStart(boot time.Time, ticks int64) (time.Time, bool) {
+	if ticks < 0 {
+		return time.Time{}, false
+	}
+	sec := ticks / agyUserHZ
+	rem := ticks % agyUserHZ
+	return time.Unix(boot.Unix()+sec, int64(boot.Nanosecond())+rem*(int64(time.Second)/agyUserHZ)).In(boot.Location()), true
 }
 
 // agyUserHZ is USER_HZ, the unit of /proc/<pid>/stat's start time: 100 on every Linux Persona runs on.
@@ -455,13 +471,21 @@ func (n *Node) agyTaskCommand(conversation, task string) string {
 	if err != nil {
 		return ""
 	}
-	from := max(info.Size()-agyInputTranscriptTail, 0)
-	buf := make([]byte, info.Size()-from)
-	if _, err := f.ReadAt(buf, from); err != nil && !errors.Is(err, io.EOF) {
+	return agyTaskCommandAt(f, info.Size(), conversation, task)
+}
+
+func agyTaskCommandAt(r io.ReaderAt, size int64, conversation, task string) string {
+	if size <= 0 {
+		return ""
+	}
+	from := max(size-agyInputTranscriptTail, 0)
+	buf := make([]byte, size-from)
+	n, err := r.ReadAt(buf, from)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return ""
 	}
 	mark := []byte("task id: " + conversation + "/" + task)
-	for _, line := range bytes.Split(buf, []byte("\n")) {
+	for _, line := range bytes.Split(buf[:n], []byte("\n")) {
 		if !bytes.Contains(line, mark) {
 			continue
 		}
@@ -887,7 +911,9 @@ func (s *agyInputs) messages(conversation, dir string, now time.Time) agyConvSee
 	s.mu.Unlock()
 	notes := map[string]agyMessageNote{}
 	for _, name := range unread {
-		notes[name] = readAgyMessage(filepath.Join(dir, name), conversation)
+		if m, ok := readAgyMessage(filepath.Join(dir, name), conversation); ok {
+			notes[name] = m
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -913,15 +939,24 @@ type agyMessageNote struct {
 // readAgyMessage reads one message file of conversation: the task whose end it reports (from <conversation>/task-N,
 // "Task id … finished" or "Task id … was canceled"), or the time of a restart notice (from system,
 // "… stopped due to server restart").
-func readAgyMessage(path, conversation string) (m agyMessageNote) {
+func readAgyMessage(path, conversation string) (m agyMessageNote, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return m
+		return m, false
 	}
 	defer f.Close()
 	head := make([]byte, agyInputMessageRead)
-	k, _ := io.ReadFull(f, head)
+	k, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return m, false
+	}
 	head = head[:k]
+	if k == 0 {
+		return m, false
+	}
+	if k < agyInputMessageRead && !bytes.HasSuffix(bytes.TrimSpace(head), []byte{'}'}) {
+		return m, false
+	}
 	sender := agyMsgField(head, "sender")
 	content := agyMsgField(head, "content")
 	switch {
@@ -934,7 +969,7 @@ func readAgyMessage(path, conversation string) (m agyMessageNote) {
 			m.restart = t
 		}
 	}
-	return m
+	return m, true
 }
 
 // agyTaskEndedContent reports whether a task message's content announces that the task has ended: finished, failed,

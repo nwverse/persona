@@ -444,7 +444,8 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
   usage?: string;
   usageMs?: number;
   ttftMs?: number;
-  /** The model that wrote it, under its words (#26534, ReplyModel.tsx): a finished exchange's reply only. */
+  /** The model that wrote it, under its words (#26534, ReplyModel.tsx): a finished exchange's reply only. A priced
+   *  reply's cost card names it instead (#28697). */
   replyModel?: ReplyModel;
 }) {
   // a long answer the hub cut for the page: its start, and "View full text" under it
@@ -467,7 +468,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
   if (!text) return null;
   const cwd = mid && sid ? getSession(mid, sid)?.cwd : undefined;
   return (
-    <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined}
+    <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} replyModel={bar ? replyModel?.answered : undefined}
       starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
       pinSource={!live && mid && sid && item?.id ? { mid, sid, id: item.id, lineId, role: "assistant", ts: item.ts } : undefined}
       textLang={item?.text_lang}
@@ -542,8 +543,10 @@ export const SegmentView = memo(function SegmentView({
   busy,
   dockTurnClock,
   liveLabel,
+  launcher,
 }: {
   seg: Segment;
+  launcher?: string;
   lineId?: string;
   live: boolean;
   mid: string;
@@ -745,7 +748,9 @@ export const SegmentView = memo(function SegmentView({
       {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
           approvalResult || seg.user.injected?.kind === "extension_event"
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
-          : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} roleActivity={collaborationRoles && seg.user.source.kind === "supervision" ? {
+              live, failed: seg.cut === true, launcher: seg.engineSwitch?.to ?? launcher, model: seg.replyModel?.answered,
+            } : undefined} />
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
           : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} />} /></Suspense>
           : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />

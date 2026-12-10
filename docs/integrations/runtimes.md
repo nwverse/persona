@@ -121,7 +121,7 @@ Call the SDK when things happen:
 | `rt.stream(id, text)` / `rt.streamEnd(id)` | The full text being generated / that segment ended (the SDK throttles to at most once every 120 ms) |
 | `rt.workspacesChanged(list)` | Its workspaces changed (one made, renamed or archived, a branch moved): the whole list, which the SDK also tells every node it connects to later. Only with `createWorkspace` and `prepareWorkspace` ("Workspaces" below) |
 | `rt.poolsChanged(list)` | A bounded pool of workers changed its limit or occupancy: the whole list `[{name, limit, busy, waiting}]`, which the SDK says again to every node it connects to and sends only to a node offering `runtime_pools`. The hub then waits before starting a task on the runtime's launchers while a pool is full (#23413) |
-| `rt.ask(interaction, {signal})` | A person must decide: the card goes to the phone and waits for an answer. Returns a `Resolution`; `{dismiss: true}` = handed back to the computer (tapped on the phone, expired, no hub), for the runtime's own UI. Meanwhile the session shows "Needs you" automatically |
+| `rt.ask(interaction, {signal})` | A person must decide: the card goes to the phone and waits for an answer. Returns a `Resolution`; `{dismiss: true}` = handed back to the computer (tapped on the phone, expired, no hub), for the runtime's own UI. A transport/update interruption that prevented the ask also sets `unavailable: true` and `error_code`; bridges must not present that as the person denying the request. Meanwhile the session shows "Needs you" automatically |
 | `rt.phoneFirst(id)` | Whether to ask the phone or the local UI first |
 | `rt.tools()` / `rt.callTool({name, args, session_id})` | The hub's tools (the phone's `phone_*`, `mail_*`) for your own Agent: list them and register as your own tools; calls go through node to the hub (`createRuntime`'s `onHub` is called after hello and whenever the hub comes and goes, which is the right time to fetch tools) |
 | Throw `RpcError(…, 'handover', {delivered: 'none'})` on send | A disk-only companion process: the session doesn't run here, and the program that can run it has been started; node hands the message to the runtime taking over (`requires: ['handover']`, DSH's `dsh-files`) |
@@ -235,6 +235,7 @@ The SDK exports the `WaitingInput`, `SessionInput` and `InputHandler` JSDoc type
   anything not among the options is what the user typed), `plan` (`plan` body; answer `approve` + `feedback`), `permission` (`tool_name`, `tool_input`, `summary`; answer `allow`).
 - **Who answers first** (`answerFirst`): `auto` (default) = the phone first if the phone sent this session a message or created it in the last 6 hours, or the local UI isn't open; otherwise the local UI first.
   `phone` / `local` pin one side. "Hand back to computer" on the phone and expiry both return `{dismiss: true}`, and the runtime then hands it to the local UI, so it never ends up unattended on both sides.
+  A hub/node restart or a runtime-update rejection is not a hand-back: resumable asks keep the bounded same-id reconnect wait, and if the ask still cannot be delivered or completed the SDK returns `{dismiss: true, unavailable: true, error_code}`. The Antigravity ACP bridge answers that with a JSON-RPC error, not `outcome: "cancelled"`, because agents report a cancelled permission request as the user denying it. The tool call stays blocked; only an explicit allow can execute it.
   A session the hub started through another runtime counts as phone-driven here too: the node says so with `runtime.driven` (#8097).
 - **Waiting in its own UI**: while a session waits on the user in the runtime's own dialog, call `rt.waitingOnUser(sessionId)` and the returned
   release when it ends: the session lists as `blocked` meanwhile, as for a card on the phone. A dialog nobody may be looking at (a web page
@@ -581,6 +582,7 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 | opencode (`opencode` / `opencode-<pid>`) | `integrations/opencode`: embedded `persona-opencode-runtime` ACP companion (`companion.mjs`, auto-supervised by `personad` via `server/internal/node/opencodebridge.go` when `opencode` is installed and no external companion or `opencode serve` plugin is connected; `start`, `models`, `modes`, `assistant: true` with loopback HTTP MCP proxy, lazy/idle ACP cleanup, reads 1.x & 2.x `opencode.db`) and opencode server plugin (`index.js`, one connection per `opencode serve` process, merges with herdr TUI panes) | `docs/integrations/opencode.md` |
 | Grok CLI (`grok-chat`) | `integrations/grok/companion.mjs`: optional standalone ACP companion with assistant tools, permission hooks, native renaming and restart recovery; also lists conversations started in a terminal (read-only while the terminal holds them). Outside the assistant's directories it lists only those and the conversations it started or continued, so a session another client opened through ACP (an Orca chat, a Paseo agent or one of Paseo's helper calls) is left to that client (#20079) | `integrations/grok/README.md` |
 | Hermes Agent (`hermes`) | `integrations/hermes/companion.mjs` provides an opt-in workspace launcher via the official `hermes acp` transport | `integrations/hermes/README.md` |
+| Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: opt-in workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always) | `integrations/kiro/README.md` |
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
 | Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
@@ -888,6 +890,17 @@ for the live pane only. The companion uses its loaded session to answer whether 
 work. Without a companion row, the pane reads its local export. The node links a task log when
 the local export names the corresponding file in that conversation's task directory.
 
+When the export confirms the foreground reply and only background tasks keep the ACP prompt open, the companion
+publishes the foreground turn as done. A task completion message starts a new foreground round. The next matching
+reply can settle that round, and the companion can deliver the head of the queue through the loaded worker when its
+options match. The tasks keep running and the hub can deliver relays during this background wait.
+
+The companion includes `agy_acp_pid` in its local session update when the foreground is done and background work
+remains. The node checks that the worker belongs to the companion, then samples its command processes and each
+remaining shell's task log. A quiet shell-only session can report `background_waiting`. After ten minutes without
+observed CPU use or new task output, it reports `background_stalled_since`. An intentional waiter keeps the waiting
+state. Foreground work, CPU activity and new log output clear the stall.
+
 A session is listed `unknown` when the evidence cannot say working, idle or done (`transcriptState` in
 `integrations/antigravity/lib/map.js`). It is never guessed as idle: an idle native summary closes a turn only when its
 step count covers the last exported step (or when both the export and an idle summary have zero steps). A freshly
@@ -1031,8 +1044,15 @@ with `node integrations/antigravity/install.mjs` and supervise
 `node ~/.persona/runtime-packages/persona-antigravity-runtime/current/antigravity/companion.mjs` under launchd / systemd.
 When run from that store without `--no-update`, the companion reports `persona-antigravity-runtime` in `runtime.hello`,
 installs the version `personad` carries as the new `current` ("Auto-update (optional)" above), waits for active ACP turns,
-availability probes, rewinds and phone permission cards to finish, then stops `agy acp` and exits so its supervisor restarts
-it on the new code; direct launches outside the store leave self-update off. The companion connects to the node's runtime
+availability probes, rewinds, phone permission cards and finite background work to finish, then stops `agy acp` and exits so
+its supervisor restarts it on the new code; direct launches outside the store leave self-update off. Finite background work
+is what the node's drain counts above, found in every session an `agy acp` process has loaded (`acpFiniteBackground`): a
+command matched to its call, a workflow, a subagent, never a `schedule`, and only tasks started after that process did
+(#17138), since stopping the process stops them all; an unreadable summary database counts as work, as in the
+stalled-prompt recovery. `updateDrainMaxMs` (10 minutes by default) still bounds that wait. The same work keeps the
+process when it would be replaced for being stale (such as after agy reported a quota or sign-in error; a new sign-in still
+replaces it once `signInGraceMs` ends) or when an Assistant switches
+channel, and the next turn runs on the old process until the work ends (#17200). The companion connects to the node's runtime
 socket, lists CLI transcripts, and uses `agy acp` for terminal-less session creation, sending and interruption. It can also
 serve as an assistant backend through the optional assistant contract above. It requires an installed, authenticated `agy`
 with ACP support; `--agy-bin`, `--agy-dir`, `--personad-bin`, `--socket`, `--no-update` and `--parent-stdin` override the
@@ -1226,6 +1246,14 @@ Session inventory, watch cursors, item pages and live item pushes read `transcri
 Antigravity Agent and Assistant sessions publish waiting messages in `Session.queued`, using an empty string for a
 photo-only message. Send Now cancels only the active prompt and starts the next queued message when it settles.
 Interrupt cancels the active prompt and clears the queue.
+
+A `/compact` turn settles its compaction (`session.compaction.settled`) as soon as the export shows the `CHECKPOINT`
+agy wrote after the turn's base, not only when agy answers the prompt (#28400). agy can keep working in that prompt
+after the checkpoint, for example when a restart notice wakes the model and it leaves a background command running,
+and then not answer for a long time. Once exported work follows the checkpoint, the queued messages are steered into
+that prompt in order, under the same conditions as Send Now, and later messages are steered instead of queued. A
+`/compact` that answers at its checkpoint leaves its queue to run as turns of their own, and other turns keep the
+queue as described above.
 
 Antigravity declares `caps.rewind` for idle Agent conversations. The selected message, duplicate occurrence from the
 end, and following user-input count are checked against `GetCascadeTrajectory`. The owned ACP process's private log

@@ -17,6 +17,8 @@ const (
 	DiscoveredOptInKey      = "execution.discovered_opt_in"
 	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
 	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
+	CapabilityPinningKey    = "assistant.capability_pinning"
+	CapabilityUsageKey      = "assistant.capability_usage"
 )
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
@@ -51,6 +53,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "default Lark message sender; bot preserves existing behavior; changing it never broadens a standing message grant",
 			Value: `"bot" or "user"; only supported identity-aware transports use this setting`,
 		},
+		"assistant.outbound_voice_gate": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_voice_gate"),
+			About: "off (the default, or follows manager.json's assistant.outbound_voice_gate until changed here): skips outbound voice lint and auto-fixes while keeping silent SHA-256 tamper binding. " +
+				"advisory: runs calibrated voice lint and shows all findings as collapsed non-blocking soft hints without locking Allow or blocking standing grants. " +
+				"strict: enforces blocking acknowledgement on remaining high-precision fact/polarity/commitment hard blocks while keeping calibrated heuristics non-blocking",
+			Value: `"off", "advisory" or "strict" (default "off")`,
+		},
 		"modules": {
 			Title: "Built-in modules",
 			About: "built-in feature modules switched off, and the opt-in ones switched on; a change applies when the manager next starts, not to the running process",
@@ -70,6 +79,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
 			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
 			Value: "true or false",
+		},
+		ExtensionInstructionsModeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_extension_instructions_mode"),
+			About: "inline (the default): keep every extension's instructions inline in CLAUDE.md and AGENTS.md, byte-for-byte unchanged. " +
+				"indexed (opt-in): keep extension blocks up to 512 UTF-8 bytes inline, materialize larger blocks to 1-hop managed skill reference files " +
+				"(.claude/skills/persona-ext-guides/references/ and .agents/skills/persona-ext-guides/references/), and leave compact index lines in CLAUDE.md and AGENTS.md. " +
+				"Older nodes and write/conflict errors fall back automatically to full inline instructions; switching back to inline removes the managed reference directory",
+			Value: `"inline" (default) or "indexed"`,
 		},
 		"assistant.conversation_topics_context": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
@@ -209,6 +226,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"settings and bound project directories for tasks.trust, then submit the owner's chosen subset in one atomic changes " +
 				"batch card. Switching down to model_led or guided takes effect immediately",
 			Value: "guided, model_led, or autonomous (persona_settings may only set guided or model_led)",
+		},
+		CapabilityPinningKey: {
+			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
+			About: "show or change which Persona tools, external MCP servers and skills stay loaded; writes require owner approval and return the exact undo update",
+			Value: `{kind: "tool"|"mcp_server"|"skill", name, mode: "default"|"pinned"|"folded", scene?: "*"|"main"|"leader"|"ordinary"|"space"}; or {updates: [...]}; or {reset_all: true}`,
+		},
+		CapabilityUsageKey: {
+			Title: "Tool and skill usage",
+			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
+			Value: "read-only (get)",
 		},
 		ModelLedBundleKey: {
 			Title: "Model-led recommended enablement bundle",
@@ -901,6 +928,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
 	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	ExtensionInstructionsModeKey:                    "title_extension_instructions_mode",
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
@@ -950,6 +978,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.memory_applicability":                "title_memory_applicability",
 	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",

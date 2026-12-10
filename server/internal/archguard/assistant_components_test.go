@@ -28,8 +28,8 @@ var componentHooks = []struct {
 	decls int
 }{
 	{"internal/assistant/knowledge/hooks.go", 3},      // the root's iMessage, recording- and knowledge-history-module tests (#22547, #22701)
-	{"internal/assistant/models/hooks.go", 9},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
-	{"internal/assistant/views/hooks.go", 8},          // the root's integration tests on the views' state and retry waits (#23800)
+	{"internal/assistant/models/hooks.go", 8},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
+	{"internal/assistant/views/hooks.go", 7},          // the root's integration tests on the views' state and retry waits (#23800)
 	{"internal/assistant/schedule/hooks.go", 7},       // the root's integration tests that seed the schedule's state, set its two clocks and its turn poll (#23799)
 	{"internal/assistant/availability/hooks.go", 2},   // the root's integration tests that read the owner's waits through the Service (#24055)
 	{"internal/assistant/inboxtranslate/hooks.go", 2}, // the root's mail translation test that empties the translation cache, and the stream tests' two waits (#7891)
@@ -37,12 +37,16 @@ var componentHooks = []struct {
 	{"internal/assistant/urgentcall/hooks.go", 3},     // the root's urgent-call and review-call tests: the loop's due steps, the default settings and the day's count (#7891)
 	{"internal/assistant/agentnaming/hooks.go", 10},   // the root's naming tests that seed and read the ledger and wait on the passes (#7891)
 	{"internal/assistant/ownerstyle/hooks.go", 11},    // the root's tone and style sample tests: the tone model they fake, the lookup's timeout, two lookups, the samples' six bounds and the tone's purpose (#7891)
-	{"internal/assistant/topics/hooks.go", 36},        // the root's topic integration tests: the worker book, the model, the organization's steps, backoffs and limits (#7891)
+	{"internal/assistant/topics/hooks.go", 19},        // the root's topic integration tests: the worker book, the model, the organization's steps, backoffs and limits (#7891)
 	{"internal/assistant/logicalhistory/hooks.go", 4}, // the root's branch tests: the rewind switch, a branch's snapshot and commit, a send's edit group (#7891)
 	{"internal/assistant/rulebooks/hooks.go", 9},      // the root's view tests: a push, a change, the pending views, the push, the debounce and the reasons; the factbooks settings test's read (#7891)
 	{"internal/assistant/convswitch/hooks.go", 6},     // the root's switch tests that run a batch or an item and seed or read the saved state (#7891)
 	{"internal/assistant/searchindex/hooks.go", 18},   // the root's search tests: the index's fakes, its sweep, reads and answers, its cursors (made and read), retries and lock (#7891)
-	{"internal/assistant/readiness/hooks.go", 13},     // the root's readiness tests: the record's key and the steps' words, the probe's waits, a launcher's lookup, a probe and its target, a reply's evidence (#7891)
+	{"internal/assistant/readiness/hooks.go", 8},      // the root's readiness tests: the record's key and the steps' words, the probe's waits, a probe and its target, a reply's evidence (#7891)
+	{"internal/assistant/northstar/hooks.go", 20},     // the root's north-star tests: the records' words, the readout's query and reads, the command's day, and the two flags (#7891)
+	{"internal/assistant/undelivered/hooks.go", 11},   // the root's kept-message tests: a pass, a send, a change under the held lock and one that takes it, the count, a drop, a delivery, the signed-out error, the compaction wait, a revocation and a look's outcome (#7891)
+	{"internal/assistant/notifylog/hooks.go", 2},      // the root's notification tests: the log's setting key and a restart's forgetting (#7891)
+	{"internal/assistant/fleetlive/hooks.go", 12},     // the root's fleet tests: the snapshot, the inputs a round reads, the telling, the Live Activity's and the summary's builds, and a round of their own and its type (#7891)
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

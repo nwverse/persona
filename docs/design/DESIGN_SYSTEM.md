@@ -133,6 +133,7 @@ Relationship to other docs:
 | `StyleSpecTests` (Apple) | Contrast floors for every style and theme color. |
 | `scripts/test/test_apple_design_rules.py` with `scripts/test/apple_design_rules_baseline.json` | Runs without a Mac. No `.glassEffect(` / `.buttonStyle(.glass…)` outside `Styling.swift`, `SystemCompat.swift` and Vision's `SwiftUICompat.swift`; no `switch AppStyle.current` or `AppStyle.current ==` outside `apple/Shared/Design`; every UI-test launch pins a style. Per-file counts that may only go down: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside the design layer, `.launchPersona(` in UI tests. |
 | `web/src/ui/theme-contrast.test.ts` | AA 4.5:1 for text tokens on seven backgrounds, both schemes. |
+| `web/src/ui/selection-contrast.test.ts` | The inverted-surface selection pair (`--selection-inverted-bg/fg`) stays at 4.5:1 in every scheme, tone and accent preset; pins the shared `::selection` rule and flags a hand-written dark surface pairing light text without the treatment. |
 | `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` | Per-file counts under `web/src` of hard-coded px font sizes, and of hex colors, arbitrary `rounded-[…]`, `shadow-[…]` and motion values past the tokens. Counts may only go down (`docs/operations/testing.md`, "Count ratchets"). |
 | `scripts/app/android_token_baseline.py` | Per-file counts of hard-coded colors, font sizes and dp in every Android module, the design system included (not the generated `Tokens.kt`), and of Material 3 components that pages may not use. Counts may only go down; a wildcard `material3` import outside the design system fails. |
 | `scripts/app/android_motion_baseline.py` | Per-file counts of literal animation specs under `android/**/src/main` (`tween` / `spring` / `snap` including empty, typed and positional forms; `keyframes { }` / `keyframes()`; default `AnimatedVisibility` / `Crossfade` / `AnimatedContent` / `animateContentSize` / `animate*AsState` / one-arg `animateTo` / `updateTransition.animate*`; default-spec `fadeIn`/`fadeOut`/`expand*`/`shrink*`/`slide*`/`scale*`). Duration and spring parameters decide token-backed (a token easing alone does not exempt a literal duration). `Tokens.kt` and `PersonaTheme.kt` (adapters) are exempt. Counts may only go down; `--update-baseline` refuses a rise or a new file and checks `version` (#9897). |
@@ -234,6 +235,8 @@ The web adds Indigo, Rose and Green to the app's five theme colors; Lark blue st
 the active tone made translucent with `color-mix`, never a fixed tint: a tinted tone sets `--glass-floor`, the least
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
+
+Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, or a `.selection-inverted` media label/badge/error text) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair. Translucent black scrims such as `bg-black/20`/`bg-black/25`/`bg-black/55` wrap light `bg-surface` panels and are **not** inverted — there is no substring wildcard over every `bg-black` class — so a new persistent dark overlay carrying selectable light text must add `.selection-inverted` on its own text-bearing root. `web/src/ui/selection-contrast.test.ts` parses each file's JSX tree and flags a text node whose effective colour is light (`text-white`, `text-white/<alpha>` such as `text-white/70`, `text-tooltip-fg`, near-white arbitrary values, including one inherited from a dark container) on a dark ground, unless covered by `.selection-inverted`/`.bg-tooltip-bg` or inside a standalone `.dark` scope; classes split across `cx()` parameters/arrays are aggregated. It cannot read class names built from string constants/variables/concatenation, dynamic class maps, or cross-component inheritance (a child component rendered inside a dark parent in another file) — those still require the explicit class by convention, and `selection-scrim.test.ts` pins the real Dialog/Palette/Mermaid scrim sources.
 
 ### 2.2 Typography
 
@@ -914,7 +917,8 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
 
 - **Where**: under a finished reply's words, before its action bar (web `views/chat/ReplyModel.tsx`), one per exchange;
   under the work when the reply has no words. Never on a live reply, never in a supervision trace, never on public share
-  pages.
+  pages. A reply whose bar has a cost card names its model in the card instead (#28697): the quiet label is not drawn
+  there, nor while the bar is still asking for prices; "Switched to" and the mismatch note stay.
 - **Quiet** (the model answered as picked, the pick is unknown, or an Antigravity Orchestrator reply has no recorded fallback):
   one line, web `text-submeta` `--ink-3`
   (hover `--ink-2` on `--hover`), the `spark` icon at 12 px, the model's name for people. It is a button: a click or tap
@@ -930,6 +934,9 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
   the label (over it with no room): **Model**, then **Answered by** with the name and, in `font-mono text-submeta`, the
   id exactly as reported with a copy button; **You picked** with name and id where known; and an explanation when the
   reply shows a warning. A press elsewhere, Escape (focus back on the label) or a scroll closes it.
+- **In the cost card**: the card's model row names the model that wrote the reply (the `sparkles` mark, 12 px
+  `--ink-2`) and, under it and in line with the name, the id as in the detail (`font-mono text-submeta` `--ink-2`) with
+  its copy button (web `views/chat/ModelId.tsx`, shared with the detail).
 
 ### 3.3 Cards and surfaces
 
@@ -1745,6 +1752,13 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 ### 3.6 Sheets
 
 - **Icon-only viewer and toolbar actions** use `ToolbarIcon` (in `ViewerChrome.swift`). Styled symbols fit a 20 pt envelope with optical sizes for compact marks and ellipses. The viewer adds the 44 pt target and a round surface for its outer buttons. Split menus explicitly use the primary foreground tint. Confirm and destructive actions keep their semantic colors.
+- **Workspace on iPhone and iPad.** The Workspace row appears under Pages when the paired hub supplies a workspace
+  manifest. It serves people who manage agent sessions and execution pools. An alert can open a tab or rise directly
+  to the session details. The page picker uses the hub's enabled tabs and opens its default tab on entry. Customize
+  Layout uses a separate edit sheet for visibility and order. Save applies the layout to the hub, and the default tab
+  stays available. The details sheet groups the breadcrumb, file changes and actions. Swipe actions also appear in
+  the row's Actions menu. The user confirms each server action, in a dialog for a single action or in a form when
+  it needs input. Workspace content uses native controls. An explicit web link opens in Safari's in-app browser.
 
 - **Live recording sheet** (#4240, `RecordingLiveSheet`; full screen and dark while it records since #8731, "The meeting room" below): a screen with its own navigation stack for something that keeps running when it is dismissed. It opens by itself when the activity starts, **Hide** or a swipe leaves it, and a one-row card on the page is the way back. After the activity ends the same sheet cross-fades to a wrap-up of what happens next, so the user is not dropped on a list. Reason: a recording is the one task whose controls must stay under the thumb while the user looks at what is being heard, and whose end needs visible follow-through (saved, transcribed, synced, minutes) instead of a word in a list row. A room meeting's sheet (#3862, a phone meeting recording started while the hub listed `meeting_conversation`) shows the meeting page in place of the live view, and after Stop the same page goes on as the meeting's thread in place of the wrap-up ("Meeting page (#3862)" below); ordinary recordings and #3746 meetings keep this sheet's look.
 - **Consent sheet** (#4741, `RecordingDayConsentView`): before something that records other people or sends their words to a model starts for the first time. A large-detent sheet with an inline title: the mode's mark, a heading that says what is about to happen, then one row per point (a `ThemedIcon` in the accent beside the words, read as one element), what the user can do later in a caption, and **Agree** (prominent, the one solid button) over **Not Now** (borderless) pinned at the bottom in a safe-area inset, so both stay in reach at every text size while the points scroll. Agree is the only way to agree; Not Now and a swipe down change nothing. The agreement is stored with the sheet's version, and a new version asks again. The points come from one list (`RecordingDayConsentPoint`) the tests count, not from the view.
@@ -4225,7 +4239,7 @@ title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
-module switches in General › Optional features using the same configuration form. Keep other lasting preferences,
+module switches and browser visibility in the capability's detail in **Settings › Integrations**. Keep other lasting preferences,
 including per-browser and advanced settings, in their owning category. Keep irreversible changes, internal debug
 controls and placeholder demos out of Labs.
 
@@ -5036,7 +5050,8 @@ to press; impromptu talks are meetings too (principles 1 and 4).
   after the meeting, has one row more under the facts: **Lark Meeting Notes** (another app's, **Original Meeting Notes**),
   which opens them in this app (`KBImportedNotesButton`, `kb-imported-notes`). Two recordings of one meeting both stay,
   the imported row goes; a recording naming a meeting the list doesn't have stays as it is (principle 4: one meeting,
-  one row).
+  one row). A meeting its app lists once per join (Feishu keeps an entry each time someone joins) is still one row: the
+  hub leaves the meeting's other entries out of the meetings list (#28748), so no client merges more than one.
 - **Hand to Agent after a meeting** (#8852): the meeting's page after it (the iPhone's **⋯**, the web's button beside
   Rename, Android's **Hand to Agent** toolbar action) offers **Hand to Agent…** only once the meeting is over and has
   something to hand, and only to someone with an Agent that can take it (principle 2: someone who only uses the assistant
@@ -5967,10 +5982,15 @@ own model). The everyday answer is the first page; each later page is one step m
   `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
   `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
 - **Collaboration roles (#26447)** sit in By purpose between the everyday model overview and model profiles. The
-  list leads with each role's name, handle and purpose, with execution details in a separate column when the card
-  has room and below the role on narrow screens. The existing Settings dialog opens on request with identity,
-  description, execution and an optional instruction. Backup choices stay collapsed until opened. The built-in
-  supervision role shares its settings with the background supervision purpose.
+  card separates dispatch roles from automatically triggered system roles. Each row shows its name, handle, purpose,
+  execution setup, and any ordered fallbacks. The default badge and Add role action belong to the dispatch section.
+  The existing Settings dialog keeps fallback fields behind a disclosure. A dispatch role shows a quiet suggestion when
+  an online computer lacks its only setup. The supervision editor shows how the system triggers the role and shares its
+  execution settings with the background supervision purpose.
+- **Supervision activity in web chat** uses the worker dispatch card surface and binding chip when Collaboration roles
+  is enabled. The header shows a status mark, a short task summary, and a vertical chevron. The chevron opens the structured
+  input in place and keeps the answer and interactive cards in the timeline. A folded background round uses the same status
+  mark and binding chip in its compact outcome row. Both disclosures open on request and work without motion.
 
 ## Integrations & Extensions in web Settings
 
@@ -5987,8 +6007,9 @@ status area. These states serve anyone browsing or managing an extension from th
 [Client support and fallback pages](../extensions/extensions.md#client-support-and-fallback-pages).
 
 People connecting a service can find its account, delivery and sync settings under one name. The selected
-assistant shows each service once by default. Bookmarks for the former Settings categories open the same
-catalog or detail. The capability chips
+assistant shows each service once by default. A built-in feature's detail gives people a way to turn it on or off and
+shows when the change requires an assistant restart. Its browser visibility preference stays in **Management**,
+and hiding the interface keeps that detail reachable from the catalog or Settings search. The older directory's capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
@@ -6013,7 +6034,7 @@ detail without a visited parent returns to the same assistant's directory. Confl
 names in a link show an unavailable page with Back. Browsing a linked assistant keeps the sidebar
 selection. The explicit switch action changes it.
 
-All integration kinds — built-in services, standalone channels and connectors, extensions, and
+All integration kinds — built-in modules and services, standalone channels and connectors, extensions, and
 standalone push or subscription sources — share one capability-composed detail shell mounted by
 `(manager, kind, id)` so crossing the 740 px split breakpoint changes only layout, scroll container,
 and Back placement without losing drafts. Capability sections mount in one canonical order:
