@@ -19,7 +19,7 @@ import { Button, IconButton, Spinner } from "../ui/atoms";
 import { Empty } from "../ui/Empty";
 import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnabled, restartManager, restartManagerError, setAssistantModuleState } from "../lib/settings/manager-modules";
 
-/** How long a restart may take before the page says it did not come up. */
+/** How long the page waits for the assistant to offer Personal To-dos. */
 const START_TIMEOUT_MS = 90_000;
 /** How often the page asks whether the restarted assistant has Personal To-dos. */
 const START_POLL_MS = 2_000;
@@ -29,7 +29,7 @@ type Phase =
   | { k: "hidden" }
   | { k: "off" }
   | { k: "restart" }
-  | { k: "starting" }
+  | { k: "starting"; restarting: boolean }
   | { k: "failed"; why: string }
   | { k: "unsupported" };
 
@@ -56,7 +56,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
 
   /** Waits for the restarted assistant to load Personal To-dos. */
   const waitForStart = useCallback(async (mine: number) => {
-    setPhase({ k: "starting" });
+    setPhase({ k: "starting", restarting: true });
     while (run.current === mine) {
       await wait(START_POLL_MS);
       if (run.current !== mine) return;
@@ -77,7 +77,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
   const restart = useCallback(async () => {
     const mine = ++run.current;
     if (moduleSwitchedOff(PERSONAL_TODOS_PAGE)) setModuleSwitchedOff(PERSONAL_TODOS_PAGE, false);
-    setPhase({ k: "starting" });
+    setPhase({ k: "starting", restarting: true });
     try {
       const res = await restartManager(manager);
       if (run.current !== mine) return;
@@ -91,7 +91,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
   const turnOn = useCallback(async () => {
     const mine = ++run.current;
     if (moduleSwitchedOff(PERSONAL_TODOS_PAGE)) setModuleSwitchedOff(PERSONAL_TODOS_PAGE, false);
-    setPhase({ k: "starting" });
+    setPhase({ k: "starting", restarting: false });
     try {
       const view = await setAssistantModuleState(manager, PERSONAL_TODOS_PAGE, "enabled");
       if (run.current !== mine) return;
@@ -107,7 +107,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
   const showHere = useCallback(() => {
     setModuleSwitchedOff(PERSONAL_TODOS_PAGE, false);
     if (serverLoaded.current && !hubServes(moduleFeature(PERSONAL_TODOS_PAGE), undefined, manager)) {
-      setPhase({ k: "starting" });
+      setPhase({ k: "starting", restarting: false });
       loaded();
     }
   }, [manager, loaded]);
@@ -122,7 +122,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
       if (view.loaded.includes(PERSONAL_TODOS_PAGE)) {
         serverLoaded.current = true;
         if (moduleSwitchedOff(PERSONAL_TODOS_PAGE)) return setPhase({ k: "hidden" });
-        setPhase({ k: "starting" });
+        setPhase({ k: "starting", restarting: false });
         return loaded();
       }
       setPhase({ k: isModuleSavedEnabled(view, PERSONAL_TODOS_PAGE) ? "restart" : "off" });
@@ -156,7 +156,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
         setPhase({ k: "hidden" });
       }
     } else if (phase.k === "hidden" && !hubServes(moduleFeature(PERSONAL_TODOS_PAGE), undefined, manager)) {
-      setPhase({ k: "starting" });
+      setPhase({ k: "starting", restarting: false });
       loaded();
     }
   }, [browserHidden, phase.k, manager, loaded]);
@@ -171,7 +171,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
         {phase.k === "checking" || phase.k === "starting" ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
             <Spinner size={18} />
-            <div className="text-sm text-ink-2">{t(phase.k === "checking" ? "todos-split.checking" : "todos-split.starting")}</div>
+            <div className="text-sm text-ink-2">{t(phase.k === "starting" && phase.restarting ? "todos-split.starting" : "todos-split.checking")}</div>
           </div>
         ) : phase.k === "hidden" ? (
           <Empty icon="checklist" title={t("todos-split.hidden_title")} detail={t("todos-split.hidden_detail")}

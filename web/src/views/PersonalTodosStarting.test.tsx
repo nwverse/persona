@@ -66,6 +66,7 @@ describe("PersonalTodosStarting", () => {
     await flush();
     expect(setAssistantModuleState).toHaveBeenCalledWith("personal-manager", "personal-todos", "enabled");
     expect(loadRoster).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain(t("todos-split.checking"));
     expect(restartManager).not.toHaveBeenCalled();
     expect(reconnectNow).not.toHaveBeenCalled();
   });

@@ -48,7 +48,7 @@ struct PersonalTodosStartingView: View {
             EmptyStateView(
                 symbol: Theme.Icon.todo,
                 title: String(localized: "Personal To-dos isn't on yet [To-dos Split]"),
-                message: String(localized: "Turning it on restarts the assistant once, which takes about a minute. [To-dos Split]"),
+                message: String(localized: "Turning it on may require restarting the assistant, which takes about a minute. [To-dos Split]"),
                 action: (title: String(localized: "Turn On Personal To-dos [To-dos Split]"), run: { Task { await turnOn() } })
             )
             .padding(Theme.Space.xl)
@@ -96,7 +96,7 @@ struct PersonalTodosStartingView: View {
     private func turnOn() async {
         guard let moduleSwitch else { return }
         Haptics.tap()
-        phase = .starting
+        phase = .checking
         do {
             try await Self.enable(moduleSwitch, onLoaded: up, onRestart: restart)
         } catch {
@@ -153,7 +153,7 @@ struct PersonalTodosStartingView: View {
     /// The module runs: the place reads again and its page takes over, which ends this view. Should the place still
     /// not offer it a while later, the page says so with Try Again rather than spinning on.
     private func up() async {
-        phase = .starting
+        phase = .checking
         onUp()
         try? await Task.sleep(for: .seconds(12))
         if !Task.isCancelled { phase = .failed(String(localized: "Personal To-dos is ready, but this page hasn't caught up yet. Try again. [To-dos Split]")) }

@@ -225,7 +225,7 @@ struct TasksKernelLabSection: View {
         case .starting:
             HStack(spacing: Theme.Space.s) {
                 RowProgress()
-                Text("Restarting the assistant. Personal To-dos will be ready in a moment… [To-dos Split]")
+                Text("Getting Personal To-dos ready… [To-dos Split]")
                     .font(Theme.Font.secondary)
                     .foregroundStyle(.secondary)
             }
