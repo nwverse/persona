@@ -143,7 +143,8 @@ type coverGap struct {
 
 // coverParts adds to merged, the merging call's answer, the parts' own items in each minutesCoverWindow of the meeting
 // the parts cite something in and merged cites nothing in (counting only what it cites of read, the lines the notes
-// carried), with the lines they cite added to read. A point or decision joins the merged topic titled as its part's
+// carried), and those the merging call never read (the per-part cap left them out), with the lines they cite added to
+// read. A point the merged answer has in about the same words stays out. A point or decision joins the merged topic titled as its part's
 // topic, else a topic of their own while the summary card has room for one (minutesTopics titles of topics that keep
 // an item, as buildOverview counts them; in the group of the merged topic closest in time when the merged topics are
 // grouped), else the titled topic closest in time; one from a part answered in the old shape (no topics) joins the
@@ -151,11 +152,22 @@ type coverGap struct {
 // so is an action for the same person or for nobody named; the same task for two people is two actions. The items
 // keep their part's words and marks.
 func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (minutesAnswer, []minutesLine, []coverGap) {
+	read = slices.Clip(read) // what it adds never lands in the caller's array
 	readTimes := timesOf(read)
 	mergedAt, _ := readTimes.cited(merged)
 	covered := map[int]bool{}
 	for _, sec := range mergedAt {
 		covered[coverSlot(sec)] = true
+	}
+	// due: an item at sec citing these is to be kept from its part when its stretch is bare, or when the merging call
+	// never read it (the per-part cap left out every note citing it), so nothing in the merged answer can stand for it.
+	noted := timesOf(read)
+	due := func(sec float64, line modelLine, photo modelPhoto, artifact modelArtifact) bool {
+		if !covered[coverSlot(sec)] {
+			return true
+		}
+		_, seen := noted.at(line, photo, artifact)
+		return !seen
 	}
 
 	// The merged answer's topics with when their items kept are, so a kept item can join the closest one.
@@ -261,11 +273,17 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 	sameAs := func(texts []string, text string) bool {
 		return slices.ContainsFunc(texts, func(t string) bool { return sameText(t, text) >= minutesSameText })
 	}
-	var decisionTexts, openTexts []string
+	var pointTexts, decisionTexts, openTexts []string
 	for _, tp := range merged.Topics {
+		for _, x := range tp.Points {
+			pointTexts = append(pointTexts, x.Text)
+		}
 		for _, x := range tp.Decisions {
 			decisionTexts = append(decisionTexts, x.Text)
 		}
+	}
+	for _, x := range merged.Points {
+		pointTexts = append(pointTexts, x.Text)
 	}
 	for _, x := range merged.Decisions {
 		decisionTexts = append(decisionTexts, x.Text)
@@ -281,9 +299,10 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		})
 	}
 	addPoint := func(x answerPoint, title, icon string, sec float64) {
-		if covered[coverSlot(sec)] {
+		if !due(sec, x.Line, x.Photo, x.Artifact) || sameAs(pointTexts, x.Text) {
 			return
 		}
+		pointTexts = append(pointTexts, x.Text)
 		if i := topicFor(title, icon, sec); i >= 0 {
 			merged.Topics[i].Points = append(merged.Topics[i].Points, x)
 		} else {
@@ -292,7 +311,7 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 		keep(sec, x.Line, x.Photo, x.Artifact)
 	}
 	addDecision := func(x answerItem, title, icon string, sec float64) {
-		if covered[coverSlot(sec)] || sameAs(decisionTexts, x.Text) {
+		if !due(sec, x.Line, x.Photo, x.Artifact) || sameAs(decisionTexts, x.Text) {
 			return
 		}
 		decisionTexts = append(decisionTexts, x.Text)
@@ -329,14 +348,14 @@ func coverParts(merged minutesAnswer, read []minutesLine, parts []partAnswer) (m
 			}
 		}
 		for _, x := range p.ans.Actions {
-			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && !covered[coverSlot(sec)] && !sameAction(x) {
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && due(sec, x.Line, x.Photo, x.Artifact) && !sameAction(x) {
 				actions = append(actions, x)
 				merged.Actions = append(merged.Actions, x)
 				keep(sec, x.Line, x.Photo, x.Artifact)
 			}
 		}
 		for _, x := range p.ans.Open {
-			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && !covered[coverSlot(sec)] && !sameAs(openTexts, x.Text) {
+			if sec, ok := pt.at(x.Line, x.Photo, x.Artifact); ok && due(sec, x.Line, x.Photo, x.Artifact) && !sameAs(openTexts, x.Text) {
 				openTexts = append(openTexts, x.Text)
 				merged.Open = append(merged.Open, x)
 				keep(sec, x.Line, x.Photo, x.Artifact)

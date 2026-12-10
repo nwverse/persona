@@ -364,7 +364,7 @@ func mergeAll(user string) string {
 	return string(raw)
 }
 
-// coverParts on its own: a merged answer that cites every stretch the parts cite is kept as it is; a bare stretch
+// coverParts on its own: a merged answer that cites every stretch the parts cite, and read every note, is kept as it is; a bare stretch
 // gains the parts' items there, joining the merged topic of the same title, else a topic of their own while the card
 // has room (in the closest topic's group), else the closest topic; a decision, action or open question the merged
 // answer words about the same way stays out; a merged item citing a line no note cites covers nothing; and read gains
@@ -437,6 +437,15 @@ func TestCoverParts(t *testing.T) {
 	}
 	if _, _, gaps := coverParts(full, all, parts); len(gaps) != 0 {
 		t.Errorf("covered: gaps %+v", gaps)
+	}
+	// A note the merging call never read (the per-part cap left it out) comes back even where the merged answer cites
+	// something, unless the merged answer has it in about the same words.
+	unseen := []partAnswer{{lines: lines(1, 20), ans: parse(`{"topics":[{"title":"Alpha","points":[{"text":"a1","line":1},
+	  {"text":"Read latency stays around **2.5 ms**","line":3},{"text":"The alpha rollout is on track.","line":4}]}]}`)}}
+	got, gotRead, _ = coverParts(parse(`{"topics":[{"title":"Alpha","points":[{"text":"The alpha rollout is on track","line":1}]}]}`),
+		read[:1], unseen)
+	if pts := got.Topics[0].Points; len(pts) != 2 || pts[1].Text != "Read latency stays around **2.5 ms**" || len(gotRead) != 2 {
+		t.Errorf("unseen notes: %+v, read %d lines", pts, len(gotRead))
 	}
 	// The same task for two people is two actions; for the same person (any case), or with nobody named, one.
 	owners := []partAnswer{{lines: lines(1, 40), ans: parse(`{"actions":[{"who":"Bob","what":"Update the dashboard","line":31},
