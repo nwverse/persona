@@ -279,7 +279,16 @@ func TestOpencodeSlowHelloLeavesChildAndHealthySocketInPlace(t *testing.T) {
 	opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 		return exec.Command("/bin/sh", "-c", "read unused"), nil
 	}
-	rh := sharedHost(t)
+	shortHome(t)
+	config := DefaultLocalConfig()
+	transport, err := OpenResidentTransport(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	_, stop := transport.sockets.startLocal(t.Context(), config, rh, newStandby(nil, t.Logf), t.Logf)
+	defer stop()
 	before, err := os.Lstat(rh.path)
 	if err != nil {
 		t.Fatal(err)

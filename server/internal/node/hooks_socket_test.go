@@ -2,8 +2,9 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"net"
+
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // Protocol tests can run the handler without a filesystem listener.
@@ -15,6 +16,10 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 	path := nodeclient.SocketPath()
 	owner := newSocketOwner(AttachSocketPath()+".run", nil, path)
 	if err := owner.check(ctx, path, true, socketLockWait); err != nil {
+		return nil, err
+	}
+	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil {
+		owner.close(nil)
 		return nil, err
 	}
 	context.AfterFunc(ctx, func() { owner.close(nil) })

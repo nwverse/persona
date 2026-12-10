@@ -47,7 +47,7 @@ func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
 	case "":
 		path = RuntimeSocketPath()
 	case "runtime.sock":
-		path = filepath.Join(shortTempDir(t), path)
+		return NewRuntimeHost(version, shortTempDir(t), path)
 	}
 	return NewRuntimeHost(version, filepath.Dir(path), path)
 }
