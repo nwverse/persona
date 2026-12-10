@@ -579,6 +579,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if a.CanWait && mayRaiseDecision {
 		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
 	}
+	var preparedVisual map[int]preparedVisualShot
+	visualPreflightNotice := ""
+	if mayRaiseDecision && priorReply == nil && decision.VisualEvidence != nil {
+		var preflightErr error
+		preparedVisual, visualPreflightNotice, preflightErr = s.preflightTaskVisualEvidence(ctx, t, decision)
+		if preflightErr != nil {
+			return "", preflightErr
+		}
+		if visualPreflightNotice != "" {
+			s.logf("task %s: %s", t.ID, visualPreflightNotice)
+		}
+	}
 	if priorReply != nil {
 		cur, ok := s.todoNow(t.ID)
 		if !ok || cur.DoneAt != nil || !cur.UpdatedAt.Equal(t.UpdatedAt) ||
@@ -1052,6 +1064,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		conclusion.Outcome, conclusion.Headline, conclusion.Reason, conclusion.EvidenceDetail, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend, decision
 		conclusion.VisualEvidence = decision.VisualEvidence.Clone()
+		applyPreparedVisualEvidence(conclusion.VisualEvidence, preparedVisual)
 		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = checkSource // recurring check, or the internal-delay consent answer path
 		deadline = decisionDeadline

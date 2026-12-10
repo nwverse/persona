@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistant/localimage"
+	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,7 +34,6 @@ const (
 	visualEvidenceMetricMaxRunes  = 40
 	visualEvidenceValueMaxRunes   = 36
 	visualEvidenceDeltaMaxRunes   = 24
-	visualEvidencePathMaxBytes    = 512
 	visualEvidenceMaxImageBytes   = botcard.MaxUploadImageBytes
 )
 
@@ -70,6 +68,10 @@ type visualScreenshot struct {
 	// client view omits it; readTodoImageScreenshot requires the id on this to-do. The card carries
 	// only the resulting Feishu img_key or a text label, never the id as a local path.
 	TodoImage string `json:"todo_image,omitempty"`
+	// Bytes validated by this review's preflight, reused by the immediate card send. Never
+	// serialized: a restart retries from durable ask/review state or the legacy source.
+	preflightName string
+	preflightData []byte
 }
 
 // visualMetricRow is one before/after verification metric comparison row.
@@ -195,7 +197,7 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 			Before: clipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes),
 			After:  clipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes),
 			Delta:  clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
-			Status: normalizeVisualMetricStatus(m.Status),
+			Status: visualevidence.NormalizeMetricStatus(m.Status),
 		}
 		if row.Metric != "" && (row.Before != "" || row.After != "") {
 			out.Metrics = append(out.Metrics, row)
@@ -213,12 +215,12 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		seenLinks[u] = true
 		label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 		if label == "" {
-			label = visualLinkFallbackLabel(u)
+			label = visualevidence.LinkFallbackLabel(u)
 		}
 		out.Links = append(out.Links, visualLink{
 			Label: label,
 			URL:   u,
-			Kind:  normalizeVisualLinkKind(lk.Kind),
+			Kind:  visualevidence.NormalizeLinkKind(lk.Kind),
 		})
 	}
 	if len(out.Screenshots) == 0 && len(out.Metrics) == 0 && len(out.Links) == 0 {
@@ -227,70 +229,9 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 	return out
 }
 
-func normalizeVisualMetricStatus(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "improved", "regressed", "unchanged", "pass", "fail", "warn":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		return ""
-	}
-}
-
-func normalizeVisualLinkKind(raw proto.TodoCardLinkKind) proto.TodoCardLinkKind {
-	normalized := proto.TodoCardLinkKind(strings.ToLower(strings.TrimSpace(string(raw))))
-	if normalized.Valid() {
-		return normalized
-	}
-	return ""
-}
-
-func visualLinkFallbackLabel(u string) string {
-	if parsed, err := url.Parse(u); err == nil && parsed.Hostname() != "" {
-		return clipWordSafe(parsed.Hostname(), 40)
-	}
-	return clipWordSafe(u, 40)
-}
-
-// validateVisualImagePathSyntax enforces strict syntactic path hygiene before any path is stored
-// or read: no NUL/control characters, no URL schemes, no home-directory "~" expansion, no ".."
-// traversal segments across "/" or "\", and only supported raster image extensions
-// (.png, .jpg, .jpeg, .webp, .gif).
+// validateVisualImagePathSyntax applies the shared visual-evidence path policy.
 func validateVisualImagePathSyntax(raw string) (string, error) {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return "", errors.New("path is empty")
-	}
-	if len(p) > visualEvidencePathMaxBytes {
-		return "", errors.New("path is too long")
-	}
-	for _, r := range p {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return "", errors.New("path contains control characters")
-		}
-	}
-	if strings.HasPrefix(p, "~") {
-		return "", errors.New("home-relative ('~') image paths are not allowed")
-	}
-	lower := strings.ToLower(p)
-	for _, scheme := range []string{"http://", "https://", "file://", "javascript:", "data:"} {
-		if strings.HasPrefix(lower, scheme) {
-			return "", errors.New("path must be a file path, not a URL")
-		}
-	}
-	if strings.ContainsRune(p, '\\') {
-		return "", errors.New("path must use forward slashes without backslashes")
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".." {
-			return "", errors.New("path traversal ('..') is not allowed")
-		}
-	}
-	switch strings.ToLower(path.Ext(p)) {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
-	default:
-		return "", errors.New("path must reference a PNG, JPEG, WebP, or GIF image")
-	}
-	return p, nil
+	return visualevidence.ValidateImagePathSyntax(raw)
 }
 
 // validateVisualEvidence validates and normalizes visual_evidence on task_review(needs_user).
@@ -345,7 +286,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 		after := clipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes)
 		delta := clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes)
 		rawStatus := strings.TrimSpace(m.Status)
-		status := normalizeVisualMetricStatus(rawStatus)
+		status := visualevidence.NormalizeMetricStatus(rawStatus)
 		if rawStatus != "" && status == "" {
 			return nil, fmt.Errorf("visual_evidence.metrics[%d].status: must be one of improved, regressed, unchanged, pass, fail, warn", idx)
 		}
@@ -372,7 +313,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 			return nil, fmt.Errorf("visual_evidence.links[%d].url: must be a valid http(s) URL without whitespace or control characters", idx)
 		}
 		rawKind := lk.Kind
-		kind := normalizeVisualLinkKind(rawKind)
+		kind := visualevidence.NormalizeLinkKind(rawKind)
 		if strings.TrimSpace(string(rawKind)) != "" && kind == "" {
 			return nil, fmt.Errorf("visual_evidence.links[%d].kind: must be one of preview, recording, report, dashboard, diff", idx)
 		}
@@ -382,7 +323,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 		seenURLs[normURL] = true
 		label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 		if label == "" {
-			label = visualLinkFallbackLabel(normURL)
+			label = visualevidence.LinkFallbackLabel(normURL)
 		}
 		out.Links = append(out.Links, visualLink{
 			Label: label,
@@ -395,6 +336,111 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// preparedVisualShot holds bytes admitted before the review commit for the immediate card
+// send. It is deliberately separate from visualScreenshot: review/ledger copies must not carry
+// unexported byte slices into the in-memory supervision book.
+type preparedVisualShot struct {
+	name string
+	data []byte
+}
+
+// preflightTaskVisualEvidence rejects deterministic caller-fixable screenshot failures before
+// a needs_user review is appended or its previous decision is superseded. Privacy-blocked tasks
+// are not probed. Transient node/RPC/read failures return no refusal and keep fail-open.
+func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decision reviewDecision) (map[int]preparedVisualShot, string, error) {
+	ve := decision.VisualEvidence
+	if ve == nil || len(ve.Screenshots) == 0 {
+		return nil, "", nil
+	}
+	privacyAsk := &acceptAsk{VisualEvidence: ve, Headline: decision.Headline, Reason: decision.Reason,
+		EvidenceDetail: decision.EvidenceDetail, CostOfWaiting: decision.CostOfWaiting, Options: decision.Options}
+	if ag := lastAgent(t); ag.SessionID != "" {
+		privacyAsk.MachineID, privacyAsk.SessionID = ag.MachineID, ag.SessionID
+	}
+	if s.askPolicyBlocked(ctx, t, privacyAsk) {
+		return nil, "", nil
+	}
+	prepared := make(map[int]preparedVisualShot)
+	refused, warnings := visualevidence.Preflight(ctx, len(ve.Screenshots),
+		func(i int) (label, imgKey, p, preview string) {
+			ss := ve.Screenshots[i]
+			return ss.Label, ss.ImgKey, ss.Path, ss.PreviewURL
+		},
+		func(imgCtx context.Context, i int) (string, error) {
+			ss := ve.Screenshots[i]
+			if ss.TodoImage != "" || strings.TrimSpace(ss.Path) == "" || botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
+				return "", nil
+			}
+			name, data, code, err := s.readVisualScreenshotBytes(imgCtx, t, ss)
+			if err == nil {
+				prepared[i] = preparedVisualShot{name: name, data: data}
+			}
+			return code, err
+		}, visualEvidencePerImageTimeout, visualEvidenceTotalTimeout)
+	if len(refused) > 0 {
+		return nil, "", fmt.Errorf("visual_evidence rejected before the review was committed; no review, state change, superseded decision or new card was saved:\n%s\nCorrect the call and retry task_review", strings.Join(refused, "\n"))
+	}
+	notice := ""
+	if len(warnings) > 0 {
+		notice = "\n\nVisual evidence preflight warning (the decision still proceeds because each item has a usable preview_url): " + strings.Join(warnings, "; ")
+	}
+	return prepared, notice, nil
+}
+
+// applyPreparedVisualEvidence reuses bytes validated before commit for the immediate card.
+func applyPreparedVisualEvidence(ve *visualEvidence, prepared map[int]preparedVisualShot) {
+	if ve == nil {
+		return
+	}
+	for i, p := range prepared {
+		if i >= 0 && i < len(ve.Screenshots) {
+			ve.Screenshots[i].preflightName, ve.Screenshots[i].preflightData = p.name, p.data
+		}
+	}
+}
+
+// maybeRedirectTaskAcceptanceAsk keeps task acceptance in task_review only for an explicit
+// todo_id the caller may review. Missing/unreadable tasks and unauthorized callers fall through
+// to the ordinary ask_user behavior; this is a routing guard, not a new task permission check.
+func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self string, a askUserCall, da askDeadlineArgs) error {
+	todoID := strings.TrimSpace(a.TodoID)
+	if todoID == "" || a.DecisionScope == "internal" {
+		return nil
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return nil // routing aid only; a store outage must not block unrelated questions
+	}
+	t, ok := s.todoNow(todoID)
+	if !ok || !s.canReviewLedger(ctx, self, t, t.Supervision) {
+		return nil
+	}
+	var text strings.Builder
+	for _, q := range a.Questions {
+		text.WriteString(q.Question)
+		text.WriteByte('\n')
+		text.WriteString(q.Body)
+		text.WriteByte('\n')
+	}
+	hasEvidence := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Reviews, func(r TaskReview) bool {
+		return r.VisualEvidence != nil && len(r.VisualEvidence.Screenshots) > 0
+	})
+	if !visualevidence.RedirectAskUser(todoID, a.WhyOwner, a.DecisionScope, text.String(), a.ContextView, hasEvidence) {
+		return nil
+	}
+	headline, recommend := "", ""
+	var options []string
+	if len(a.Questions) > 0 {
+		headline = a.Questions[0].Question
+		for _, o := range a.Questions[0].Options {
+			options = append(options, o.Label)
+		}
+	}
+	if len(da.Questions) > 0 {
+		recommend = da.Questions[0].Recommend
+	}
+	return errors.New(visualevidence.TaskReviewSkeleton(todoID, headline, recommend, options))
 }
 
 // ---- Privacy / Isolation Gate & Bounded Fail-Open Image Upload ----
@@ -605,18 +651,26 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 			continue
 		}
 		imgCtx, imgCancel := context.WithTimeout(totalCtx, visualEvidencePerImageTimeout)
-		name, data, code, err := s.readVisualScreenshotBytes(imgCtx, t, *ss)
-		if err != nil {
-			imgCancel()
-			ss.UploadError = code
-			changed = true
-			s.logf("task %s: visual evidence screenshot[%d] degraded (%s): %v", t.ID, i, code, err)
-			continue
+		var name string
+		var data []byte
+		if len(ss.preflightData) > 0 {
+			name, data = ss.preflightName, ss.preflightData
+		} else {
+			var code string
+			var readErr error
+			name, data, code, readErr = s.readVisualScreenshotBytes(imgCtx, t, *ss)
+			if readErr != nil {
+				imgCancel()
+				ss.UploadError = code
+				changed = true
+				s.logf("task %s: visual evidence screenshot[%d] degraded (%s): %v", t.ID, i, code, readErr)
+				continue
+			}
 		}
 		var res struct {
 			ImageKey string `json:"image_key"`
 		}
-		err = s.appCall(imgCtx, AppFeishu, FeishuUploadImage, map[string]any{
+		err := s.appCall(imgCtx, AppFeishu, FeishuUploadImage, map[string]any{
 			"name": name,
 			"data": data,
 		}, &res)
@@ -708,17 +762,28 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 	root := strings.TrimSpace(s.visualEvidenceRoot)
 	reqMachine := strings.TrimSpace(ss.MachineID)
 	hubMachine := strings.TrimSpace(s.settings(ctx).MachineID)
+	// An omitted machine_id follows the same local-target rule as the rest of this manager's
+	// evidence path. It must not silently skip the scratch allow-list (#28964).
+	targetsHub := reqMachine == "" || hubMachine != "" && s.sameMachine(reqMachine, hubMachine)
 	// When a hub-local artifact root is configured and the request targets the local hub (either
 	// implicitly with empty machine_id or explicitly naming hubMachine), ALWAYS enforce local root
 	// containment so setting machine_id cannot bypass visualEvidenceRoot.
-	if root != "" && (reqMachine == "" || (hubMachine != "" && s.sameMachine(reqMachine, hubMachine))) {
+	if root != "" && targetsHub {
 		return readContainedLocalImage(root, cleanPath)
 	}
-	if s.decisionScratchRoot != "" && filepath.IsAbs(cleanPath) && s.sameMachine(reqMachine, hubMachine) {
+	if s.decisionScratchRoot != "" && filepath.IsAbs(cleanPath) && targetsHub {
+		// Accept a symlinked HostDataDir/alias of the scratch root after resolving an existing
+		// target. A missing file has no real path but still gets the precise not_found code when
+		// its lexical name is under the configured root; os.Root rejects any link escape.
 		realRoot, rootErr := filepath.EvalSymlinks(s.decisionScratchRoot)
-		realPath, pathErr := filepath.EvalSymlinks(cleanPath)
-		if rootErr == nil && pathErr == nil && pathStrictlyUnderAny(realPath, []string{realRoot}) {
-			return readContainedLocalImage(realRoot, realPath)
+		if rootErr == nil {
+			if realPath, pathErr := filepath.EvalSymlinks(cleanPath); pathErr == nil &&
+				visualevidence.StrictlyUnderAny(realPath, []string{realRoot}) {
+				return readContainedLocalImage(realRoot, realPath)
+			}
+		}
+		if localimage.WithinRoot(s.decisionScratchRoot, cleanPath) {
+			return readContainedLocalImage(s.decisionScratchRoot, cleanPath)
 		}
 	}
 	// Never read uncontained arbitrary paths from the assistant host's filesystem or personal home
@@ -737,7 +802,7 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 	if !ok {
 		return "", nil, "invalid_path", errors.New("machine is not bound to a workspace of this task")
 	}
-	if !pathStrictlyUnderAny(normPath, allowedCwds) {
+	if !visualevidence.StrictlyUnderAny(normPath, allowedCwds) {
 		return "", nil, "invalid_path", errors.New("image path is outside the task's bound agent workspace")
 	}
 	return s.readTaskMachineImage(ctx, machine, normPath)
@@ -747,83 +812,9 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 // workspace directories permitted to serve a screenshot via node file.chunk RPC. It NEVER grants
 // implicit access to hubMachine unless a task agent is explicitly bound there with a non-root Cwd.
 func (s *Service) visualEvidenceRemoteTarget(t Todo, requested string) (machine string, cwds []string, ok bool) {
-	requested = strings.TrimSpace(requested)
-	validCwd := func(raw string) (string, bool) {
-		c := strings.TrimSpace(raw)
-		if c == "" || strings.ContainsRune(c, '\\') || strings.HasPrefix(c, "~") || !strings.HasPrefix(c, "/") {
-			return "", false
-		}
-		for _, seg := range strings.Split(c, "/") {
-			if seg == ".." {
-				return "", false
-			}
-		}
-		c = path.Clean(c)
-		if c == "/" || c == "." || c == "" {
-			return "", false
-		}
-		return c, true
-	}
-
-	targetMachine := requested
-	if targetMachine == "" {
-		if ag := lastAgent(t); ag.MachineID != "" {
-			if _, okCwd := validCwd(ag.Cwd); okCwd {
-				targetMachine = ag.MachineID
-			}
-		}
-		if targetMachine == "" {
-			for i := len(t.Agents) - 1; i >= 0; i-- {
-				if t.Agents[i].MachineID != "" {
-					if _, okCwd := validCwd(t.Agents[i].Cwd); okCwd {
-						targetMachine = t.Agents[i].MachineID
-						break
-					}
-				}
-			}
-		}
-	}
-	if targetMachine == "" {
-		return "", nil, false
-	}
-
-	seen := map[string]bool{}
-	var canonicalMachine string
-	for _, ag := range t.Agents {
-		if ag.MachineID == "" {
-			continue
-		}
-		if ag.MachineID != targetMachine && !s.sameMachine(targetMachine, ag.MachineID) {
-			continue
-		}
-		if canonicalMachine == "" {
-			canonicalMachine = ag.MachineID
-		}
-		if c, okCwd := validCwd(ag.Cwd); okCwd && !seen[c] {
-			seen[c] = true
-			cwds = append(cwds, c)
-		}
-	}
-	if canonicalMachine == "" || len(cwds) == 0 {
-		return "", nil, false
-	}
-	return canonicalMachine, cwds, true
-}
-
-func pathStrictlyUnderAny(cleanAbs string, allowedRoots []string) bool {
-	if !strings.HasPrefix(cleanAbs, "/") {
-		return false
-	}
-	for _, root := range allowedRoots {
-		if root == "" || root == "/" {
-			continue
-		}
-		prefix := strings.TrimRight(root, "/") + "/"
-		if strings.HasPrefix(cleanAbs, prefix) && len(cleanAbs) > len(prefix) {
-			return true
-		}
-	}
-	return false
+	return visualevidence.ResolveRemoteTarget(requested, len(t.Agents), func(i int) (string, string) {
+		return t.Agents[i].MachineID, t.Agents[i].Cwd
+	}, s.sameMachine)
 }
 
 // readContainedLocalImage reads an image strictly contained inside root (localimage.Read: os.OpenRoot, the root's real
@@ -845,10 +836,7 @@ func readContainedLocalImage(root, relOrAbs string) (string, []byte, string, err
 func (s *Service) readTaskMachineImage(ctx context.Context, machine, p string) (string, []byte, string, error) {
 	var head proto.FileChunk
 	if err := s.call(ctx, machine, "file.chunk", proto.FileChunkRequest{Path: p}, &head); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			return "", nil, "timeout", err
-		}
-		return "", nil, "read_failed", err
+		return "", nil, visualEvidenceRemoteReadCode(ctx, err), err
 	}
 	if head.Size <= 0 {
 		return "", nil, "invalid_format", errors.New("image file is empty")
@@ -867,13 +855,10 @@ func (s *Service) readTaskMachineImage(ctx context.Context, machine, p string) (
 			Revision: head.Revision,
 		}
 		if err := s.call(ctx, machine, "file.chunk", req, &chunk); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-				return "", nil, "timeout", err
-			}
-			return "", nil, "read_failed", err
+			return "", nil, visualEvidenceRemoteReadCode(ctx, err), err
 		}
 		if len(chunk.Data) == 0 {
-			return "", nil, "read_failed", errors.New("image stream ended early")
+			return "", nil, visualevidence.CodeRemoteUnavailable, errors.New("image stream ended early")
 		}
 		if int64(len(chunk.Data)) > visualEvidenceMaxImageBytes-int64(len(data)) || int64(len(chunk.Data)) > remaining {
 			return "", nil, "too_large", errors.New("image exceeded size limit while reading")
@@ -891,6 +876,13 @@ func (s *Service) readTaskMachineImage(ctx context.Context, machine, p string) (
 		name = "evidence.png"
 	}
 	return name, data, "", nil
+}
+
+// visualEvidenceRemoteReadCode separates a confirmed missing remote file from a node/RPC
+// outage. Permission, pathguard and malformed-response failures are not classified as missing:
+// they remain environmental and fail-open unless the caller already proved containment.
+func visualEvidenceRemoteReadCode(ctx context.Context, err error) string {
+	return visualevidence.RemoteReadCode(ctx, err)
 }
 
 // ---- Card & Plain-Text Rendering ----
@@ -943,7 +935,7 @@ func visualEvidencePanelTitle(l i18n.Lang, ve *visualEvidence, hasFollowUp bool)
 }
 
 func visualLinkKindLabel(l i18n.Lang, kind proto.TodoCardLinkKind) string {
-	switch normalizeVisualLinkKind(kind) {
+	switch visualevidence.NormalizeLinkKind(kind) {
 	case "preview":
 		return i18n.T(l, "assistant-reports.decision_visual_link_kind_preview")
 	case "recording":
@@ -956,29 +948,6 @@ func visualLinkKindLabel(l i18n.Lang, kind proto.TodoCardLinkKind) string {
 		return i18n.T(l, "assistant-reports.decision_visual_link_kind_diff")
 	default:
 		return ""
-	}
-}
-
-func formatVisualMetricDelta(delta, status string) string {
-	d := clipWordSafe(oneLine(delta), visualEvidenceDeltaMaxRunes)
-	var badge string
-	switch normalizeVisualMetricStatus(status) {
-	case "improved", "pass":
-		badge = "✅"
-	case "regressed", "fail":
-		badge = "❌"
-	case "warn":
-		badge = "⚠️"
-	case "unchanged":
-		badge = "➖"
-	}
-	switch {
-	case badge != "" && d != "":
-		return badge + " " + d
-	case badge != "":
-		return badge
-	default:
-		return d
 	}
 }
 
@@ -1002,7 +971,7 @@ func visualMetricRowsFiltered(ve *visualEvidence) []visualMetricRow {
 			Before: before,
 			After:  after,
 			Delta:  clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
-			Status: normalizeVisualMetricStatus(m.Status),
+			Status: visualevidence.NormalizeMetricStatus(m.Status),
 		})
 	}
 	return rows
@@ -1038,7 +1007,7 @@ func visualMetricsColumnElements(l i18n.Lang, rows []visualMetricRow) []map[stri
 	for _, r := range rows {
 		cells := []string{r.Metric, r.Before, r.After}
 		if hasDelta {
-			cells = append(cells, formatVisualMetricDelta(r.Delta, r.Status))
+			cells = append(cells, visualevidence.FormatMetricDelta(r.Delta, r.Status))
 		}
 		if rowEl := botcard.MetricColumnsRow(cells, weights, false); rowEl != nil {
 			out = append(out, rowEl)
@@ -1055,7 +1024,7 @@ func visualMetricsBulletMarkdown(l i18n.Lang, rows []visualMetricRow) string {
 	for _, r := range rows {
 		line := "- **" + botcard.EscapeMarkdownSafe(r.Metric) + "**: " +
 			botcard.EscapeMarkdownSafe(r.Before) + " → " + botcard.EscapeMarkdownSafe(r.After)
-		if d := formatVisualMetricDelta(r.Delta, r.Status); d != "" {
+		if d := visualevidence.FormatMetricDelta(r.Delta, r.Status); d != "" {
 			line += " (" + botcard.EscapeMarkdownSafe(d) + ")"
 		}
 		lines = append(lines, line)
@@ -1171,7 +1140,7 @@ func visualEvidencePanelElements(l i18n.Lang, ve *visualEvidence, useColumns boo
 			seen[safeURL] = true
 			label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 			if label == "" {
-				label = visualLinkFallbackLabel(safeURL)
+				label = visualevidence.LinkFallbackLabel(safeURL)
 			}
 			kindPrefix := ""
 			if kindLabel := visualLinkKindLabel(l, lk.Kind); kindLabel != "" {
@@ -1305,7 +1274,7 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 		lines := []string{strings.Trim(i18n.T(l, "assistant-reports.decision_visual_metrics_heading"), "*")}
 		for _, r := range rows {
 			line := "- " + r.Metric + ": " + r.Before + " → " + r.After
-			if d := formatVisualMetricDelta(r.Delta, r.Status); d != "" {
+			if d := visualevidence.FormatMetricDelta(r.Delta, r.Status); d != "" {
 				line += " (" + d + ")"
 			}
 			lines = append(lines, line)
@@ -1350,7 +1319,7 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 			seen[safeURL] = true
 			label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 			if label == "" {
-				label = visualLinkFallbackLabel(safeURL)
+				label = visualevidence.LinkFallbackLabel(safeURL)
 			}
 			prefix := ""
 			if kindLabel := visualLinkKindLabel(l, lk.Kind); kindLabel != "" {

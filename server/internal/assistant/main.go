@@ -590,7 +590,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
-	if filepath.IsAbs(o.HostDataDir) {
+	if filepath.IsAbs(o.HostDataDir) && svc.decisionScratchRoot == "" {
 		svc.decisionScratchRoot = filepath.Join(o.HostDataDir, "assistant", ".scratch")
 	}
 	// A node can reconnect before the scheduler starts. Its restored approval
