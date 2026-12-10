@@ -125,7 +125,9 @@ func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) e
 	if !c.s.meetingWritable(ctx, e) {
 		return kbwire.ErrReadOnly
 	}
-	_, err = writersOf(e).SetAttendance(id, attendance)
+	if _, err = writersOf(e).SetAttendance(id, attendance); err == nil {
+		c.s.meetingKick(id) // the room is told its new role (roomRole)
+	}
 	return err
 }
 

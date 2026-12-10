@@ -93,6 +93,12 @@ type MeetingRoomHeader struct {
 
 func RenderMeetingRoomHeader(d MeetingRoomHeader) string { return render("meeting/room_header", d) }
 
+// MeetingRoomRole tells a meeting's room that its role changed (meeting/room_role): the meeting's title and the role
+// now, worded as the header words it.
+type MeetingRoomRole struct{ Title, Role string }
+
+func RenderMeetingRoomRole(d MeetingRoomRole) string { return render("meeting/room_role", d) }
+
 // MeetingRoomHeard is a heard question for the room (meeting/room_heard): the lines before the tap at At.
 type MeetingRoomHeard struct {
 	Owner, At string

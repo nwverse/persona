@@ -262,7 +262,7 @@ the hub forwards App HTTP / WS unchanged through `/api/v1/bus/relay` to the mana
    - 503 `assistant_offline` (manager absent): no entry this time; check again on returning to foreground;
    - Android does not read `/info` and keeps using protocol 1.
 3. The extension sends new frames only when `start` carries `protocol: 2`. Clients without it (Android, #1931) receive no extra frames.
-4. Future features add `features`, not a protocol bump. Phase one: `target`, `runs`, `asks`, `resume`, `suspend`; advertise only implemented ones (#3502 has `target`, `runs`, `resume`; #3504 adds `asks`; #3505 adds `suspend`). #5004 adds `speak`: the extension takes `POST /speak` (4.15), which is not part of a call; an extension without it is older, and the iPhone says meeting answers in its on-device voice then. #5904 adds `speech_gate`: a run the user-speech gate refused (`unprompted`) with a task is kept for a `resend` (the app's "Send Anyway"), and `start` takes `speech_gate` (3.2); an extension without it keeps no such run, so the app offers no button for it, and its settings page shows no switch. #3862 phase 4 adds `meeting`: `start` takes `mode: "meeting"` (4.16); without it the iPhone makes no meeting call and Talk is transcribed on the phone. #9290 adds `hold`: the app's `hold` frame (3.2) pauses the upstream at once and nothing wakes it until the hold is off (4.9); without it the iPhone sends no `hold` and holds a system call on its side only (all-zero frames up, as when muted, and the extension's audio cleared and dropped). #2083 adds `dictation`: a protocol 2 start with `mode: "dictation"` needs no target and returns the same feature list in `ready`, without `target` (4.18). #14932 adds `reply`: protocol 2 calls (not dictation) receive paired `{"type":"reply","state":"start"|"end"}` frames when the upstream reports reply boundaries; older clients ignore unknown frame types, and an older extension without `reply` leaves the client on its silence-window heuristic.
+4. Future features add `features`, not a protocol bump. Phase one: `target`, `runs`, `asks`, `resume`, `suspend`; advertise only implemented ones (#3502 has `target`, `runs`, `resume`; #3504 adds `asks`; #3505 adds `suspend`). #5004 adds `speak`: the extension takes `POST /speak` (4.15), which is not part of a call; an extension without it is older, and the iPhone says meeting answers in its on-device voice then. #5904 adds `speech_gate`: a run the user-speech gate refused (`unprompted`) with a task is kept for a `resend` (the app's "Send Anyway"), and `start` takes `speech_gate` (3.2); an extension without it keeps no such run, so the app offers no button for it, and its settings page shows no switch. #3862 phase 4 adds `meeting`: `start` takes `mode: "meeting"` (4.16); without it the iPhone makes no meeting call and Talk is transcribed on the phone. #9290 adds `hold`: the app's `hold` frame (3.2) pauses the upstream at once and nothing wakes it until the hold is off (4.9); without it the iPhone sends no `hold` and holds a system call on its side only (all-zero frames up, as when muted, and the extension's audio cleared and dropped). #2083 adds `dictation`: a protocol 2 start with `mode: "dictation"` needs no target and returns the same feature list in `ready`, without `target` (4.18). #14932 adds `reply`: protocol 2 calls (not dictation) receive paired `{"type":"reply","state":"start"|"end"}` frames when the upstream reports reply boundaries; older clients ignore unknown frame types, and an older extension without `reply` leaves the client on its silence-window heuristic. #27582 adds `meeting_duplex`: a meeting call's `start` takes `continuous: true` (a server-side meeting bot's always-listening call, with no Talk spans and the `remain_silent` tool); an extension without it ignores `continuous` and runs a push-to-talk meeting call, so the meeting bot ends such a call and says the voice extension needs an update (5.12).
 
 ### 3.2 App → extension
 
@@ -1205,6 +1205,42 @@ An optional OpenAI-compatible streaming TTS endpoint lets voice calls speak with
   - **Queueing, cancellation and failures**: consecutive non-interruption replies enqueue behind the active TTS turn (`EnqueueTurn`) so earlier speech finishes playing before the next reply starts. Upstream `evInterrupted` (excluding superseded `incomplete` for an already-completed reply), app `interrupt`, reconnect (`lost`), suspension/hold (`pause`), and hang-up/shutdown cancel the bridge (and all queued turns), advance the generation watermark so no late frames follow `clear`/`reply{end}`, and drop remaining text deltas of the interrupted reply (`Close` runs outside `conversation.mu` at shutdown). Quiet pause waits while the bridge is active. A failed TTS piece is logged (without key, URL or text) and skipped; a turn whose pieces all fail still ends with `reply{end}` and the call continues.
   - **Barge-in and prompt rule** (`session_app.go`, `tts_call.go`, `prompts/voice/tts_after_ack.md`): while TTS is active or playing (`tts.Active()` or `now < pace.playEnd`), protocol 2 keeps the energy cut-in (`bargeMin`) armed even when `signals` is true (unless `echo_cancellation: false`, so uncancelled speaker echo does not cut TTS off). A cut-in cancels active and queued turns, sends `clear` and `reply{end}`, closes the assistant caption, and drops remaining text deltas of that reply without double-clearing if upstream `evInterrupted` arrives as well; `ownVoice` (`gate.go`) keeps TTS playback and `echoTail` from opening the user-speech gate. Calls with TTS on also include `voice/tts_after_ack.md` (en / zh-Hans / ja) so the model waits quietly after a brief barge-in acknowledgement instead of adding an unprompted follow-up line.
   - **Opt-in real-synthesis E2E** (`tts_e2e_test.go`): skipped unless `PERSONA_VOICE_TTS_E2E_URL` points at an OpenAI-compatible TTS server; verifies `GET /voices` and full Chinese, English, and barge-in calls against a mock text-only upstream.
+
+### 5.12 The official package and this module (#28665)
+
+The official `voice` package (5.8, #16264) is not built from this repository at release time. It lives in the official
+marketplace's repository (`nwverse/persona-extensions`, `extensions/voice`) as a **port** of `server/internal/modules/voice`
+pinned to a persona revision (its `port.json`, checked by its `tools/portcheck`), and is published there on its own
+cycle: a source change with a higher version is packaged on that repository's `main`, and a signed catalog update
+brings it to the official marketplace, from which hubs upgrade it by themselves when it is idle
+([extensions.md](../extensions/extensions.md), "Official marketplace"). A hub deploy replaces only `personad`. A hub that
+moved its voice to the package therefore kept the package's code however far the module moved on: the package 1.0.1,
+ported before #27582, ignored a meeting bot's `continuous: true` and ran a push-to-talk meeting call that dropped every
+frame the bot sent, so the bot never spoke.
+
+- **The record.** `server/internal/modules/voice/official_package.json` names the package version that carries the
+  module's code as it is now, and a digest of that code: the module's production Go files and `module.json`, and the
+  templates under `server/internal/prompts/voice/` and `server/internal/prompts/mcp/voice/` (not tests, `voicetest`,
+  `testdata` or the record's own files). `TestOfficialPackageRecordsThisCode` fails when the code no longer matches the
+  digest, and `scripts/ci/voice_package_record.py` (run by `scripts/hooks/merge-pr.sh` and by CI's guards with a base)
+  refuses a change to those files, or to the digest, that does not raise the version above the merge base's and
+  `main`'s. A port of a later revision is published under at least the version the record names at that revision.
+- **The built-in stands in.** On a build with the module, an installed official voice package (the built-in's verified
+  successor or a fresh install from the official marketplace) whose version is below the record runs older voice code
+  than the hub's own. The host then starts `personad voice` in the package's slot (`voiceStandIn`,
+  `server/internal/extmgr/voice_standin.go`): the same row, settings, key and socket, with the built-in's runtime, its
+  full hub credential (the program is the hub's own binary, as before the owner's upgrade) and what `voiceSpec` gives
+  the built-in. Nothing is written: the row stays the package's, the catalog and the extension's page still show the
+  package's version, and its log says once per start that the built-in runs in its place. The choice is made each time
+  the extension's program starts, so a hub deploy, a restart of the extension or an upgrade of the package applies it
+  without a hub restart: once the marketplace's version reaches the record, the automatic upgrade restarts the
+  extension and the package's own program runs again, with no owner step and no setting. A package the owner sandboxed
+  runs as installed (the built-in never runs in a sandbox), and a package at the record's version or newer always runs
+  itself.
+- **The meeting bot checks.** Where neither runs continuous meeting calls (a build without the module, a sandboxed
+  package), the meeting bot finds out from the call's `ready` (no `meeting_duplex`), ends that call before any meeting
+  audio goes to it and says why (`voice_outdated`, [meeting-minutes.md](./meeting-minutes.md), "Phase 5: hub
+  transcription").
 
 ## 6. iOS design
 

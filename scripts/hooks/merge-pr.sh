@@ -128,6 +128,10 @@ python3 "$root/scripts/ci/merge_docs_checks.py" --root "$root" --base "$base_sha
 # after the merge, and main collected unformatted files (#23824). Seconds; gofmt comes with Go, as the checks below need.
 python3 "$root/scripts/ci/merge_gofmt.py" --root "$root" --base "$base_sha" --head "$head" \
   || { echo "merge-pr: #$pr not merged: run gofmt -w on the files above in the PR first" >&2; exit 1; }
+# A change to the voice module's code raises the official voice package version it records (#28665): hubs run their
+# built-in voice in place of an older package, so the version must say which port carries the change.
+python3 "$root/scripts/ci/voice_package_record.py" --root "$root" --base "$base_sha" --head "$head" \
+  || { echo "merge-pr: #$pr not merged: raise the version in server/internal/modules/voice/official_package.json first" >&2; exit 1; }
 # A PR that changes Persona Core gets strict Core review instead of a required label (#17195). The core-change check
 # is advisory: it reports which core files changed and whether a label / reason section is present, but does not block
 # the merge. The label and description come from the snapshot above; the changed files from the diff of the verified

@@ -350,27 +350,51 @@ func (sess *session) SupportsSpeak() bool {
 	return u != nil && u.SupportsSpeak()
 }
 
-// setSpeakUnavailable keeps why the bot cannot speak ("" once Feishu grants the realtime endpoint again), tells the
-// capture feed (the live view's reason and the captions fallback) and refreshes the live card when it changed.
+// setSpeakUnavailable keeps why the bot cannot speak ("" once the reason no longer holds: Feishu grants the realtime
+// endpoint again, the voice extension answers with continuous meeting mode), tells the capture feed (the live view's
+// reason and whether it can speak, and the captions fallback) and refreshes the live card when it changed.
 func (sess *session) setSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 	sess.mu.Lock()
-	if sess.speakWhy == why {
+	was := sess.speakWhy
+	if was == why {
 		sess.mu.Unlock()
 		return
 	}
 	sess.speakWhy = why
 	feed := sess.feed
 	recordingID := sess.recordingID
+	canSpeak := why != recordingwire.SpeakVoiceOutdated && sess.audioUplink != nil && sess.audioUplink.SupportsSpeak()
 	sess.mu.Unlock()
 	if feed != nil {
 		feed.SetSpeakUnavailable(why)
+		if why == recordingwire.SpeakVoiceOutdated || was == recordingwire.SpeakVoiceOutdated {
+			// An outdated voice extension leaves the uplink up, so whether the bot can speak follows that reason too.
+			feed.SetCanSpeak(canSpeak)
+		}
 	}
-	if why != "" {
+	switch {
+	case why != "":
 		sess.svc.logf("meetingbot: meeting can only be listened to recording=%s reason=%s", recordingID, why)
-	} else {
+	case was == recordingwire.SpeakVoiceOutdated:
+		sess.svc.logf("meetingbot: the voice extension can talk in meetings again recording=%s", recordingID)
+	default:
 		sess.svc.logf("meetingbot: realtime audio granted again recording=%s", recordingID)
 	}
 	sess.notifyCardUpdate()
+}
+
+// clearSpeakUnavailable clears why the bot cannot speak only while it is why: the realtime endpoint granted again
+// does not clear an outdated voice extension, and the reverse.
+func (sess *session) clearSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	if sess.speakUnavailable() == why {
+		sess.setSpeakUnavailable("")
+	}
+}
+
+// canSpeak says whether the bot can speak in the meeting now: its audio extension negotiated the uplink and the voice
+// extension is not too old to talk (it keeps the uplink up but cannot use it).
+func (sess *session) canSpeak() bool {
+	return sess.SupportsSpeak() && sess.speakUnavailable() != recordingwire.SpeakVoiceOutdated
 }
 
 // speakUnavailable is why the bot cannot speak in the meeting ("" when no reason is known).
@@ -558,7 +582,7 @@ func (sess *session) openFeed(ctx context.Context, recordingID, attendance strin
 	sess.feed = feed
 	sess.voiceParentCtx = ctx
 	sess.onUplinkChange = func(canSpeak bool) {
-		feed.SetCanSpeak(canSpeak)
+		feed.SetCanSpeak(canSpeak && sess.speakUnavailable() != recordingwire.SpeakVoiceOutdated)
 		sess.reconcileVoice()
 		sess.notifyCardUpdate()
 	}
