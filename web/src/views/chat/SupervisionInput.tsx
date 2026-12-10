@@ -12,23 +12,10 @@ import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { useFullText } from "./FullText";
 import { Thumb } from "./Steps";
-import { parseSupervisionPrompt, type SupervisionTask } from "./supervision-prompt";
+import { parseSupervisionPrompt, supervisionTriggerLabel, type SupervisionTask } from "./supervision-prompt";
 import { hasSystemEventSummary } from "./system-event-summary";
 
 const SystemEventSummaryText = lazy(() => import("./SystemEventSummaryCard"));
-
-const SIGNALS = new Set([
-  "all_stopped", "ask", "check", "decision_reply", "estimate_due", "failed", "idle", "inbox",
-  "interrupted", "needs_you", "no_progress", "orphaned", "overdue", "park_decided", "parked_due",
-  "parked_summary", "pr_conflict", "pr_event", "pr_merged", "report", "review", "review_nudge",
-  "stalled", "started", "stuck", "timed_out", "todo_ready", "unjudged",
-]);
-
-function triggerLabel(task: SupervisionTask): string {
-  if (task.estimatedMinutes !== undefined) return t("chat-supervision.estimate_due_minutes", { minutes: task.estimatedMinutes });
-  const signal = SIGNALS.has(task.signal) ? task.signal : "unknown";
-  return t(`chat-supervision.signal_${signal}`);
-}
 
 const FALLBACK_ORIGIN = /^Agent System Context Initialization$/i;
 
@@ -84,7 +71,7 @@ function TaskSummary({ task, sid }: { task: SupervisionTask; sid: string }) {
             </h3>
             <span className="inline-flex min-w-0 items-baseline gap-1">
               <span aria-hidden="true" className="hidden sm:inline text-[length:var(--chat-secondary)] text-ink-3">·</span>
-              <span className="text-[length:var(--chat-secondary)] text-ink-3">{triggerLabel(task)}</span>
+              <span className="text-[length:var(--chat-secondary)] text-ink-3">{supervisionTriggerLabel(task)}</span>
             </span>
           </div>
           {(machine || route) && (
@@ -123,6 +110,12 @@ function TaskSummary({ task, sid }: { task: SupervisionTask; sid: string }) {
   );
 }
 
+export function SupervisionTasks({ tasks, sid }: { tasks: SupervisionTask[]; sid: string }) {
+  return <div className="flex min-w-0 flex-col gap-2" data-supervision-summary>
+    {tasks.map((task, i) => <TaskSummary key={i} task={task} sid={sid} />)}
+  </div>;
+}
+
 function TraceText({ item, mid, sid }: { item: Item; mid: string; sid: string }) {
   const full = useFullText(item, mid, sid);
   const tasks = useMemo(() => injectedOf(item)?.state === "supervise" ? parseSupervisionPrompt(full.text) : undefined, [item, full.text]);
@@ -130,9 +123,7 @@ function TraceText({ item, mid, sid }: { item: Item; mid: string; sid: string })
   return (
     <div className="flex min-w-0 flex-col gap-1" data-items={item.id}>
       {tasks ? (
-        <div className="flex min-w-0 flex-col gap-2" data-supervision-summary>
-          {tasks.map((task, i) => <TaskSummary key={i} task={task} sid={sid} />)}
-        </div>
+        <SupervisionTasks tasks={tasks} sid={sid} />
       ) : hasSummary ? <>
         <span className="text-[length:var(--chat-secondary)] text-ink-3">{t("chat-lines.supervision_input")}</span>
         <Suspense fallback={<div className="h-16" aria-hidden="true" />}>
