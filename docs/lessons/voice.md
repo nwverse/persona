@@ -649,7 +649,9 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   one. The clearest cuts hit the call's first TTS audio, within its first seconds; cuts later in a reply were followed by
   the user's line, as a real interruption is (or a reaction to being cut off: the hub log alone cannot tell).
 - **Why.** With TTS the energy rule is the only fast cut (a text-only reply is over on the service long before its speech),
-  and it counted any 500 ms over `voiceRMS` and twice the noise floor. The echo canceller had not settled on a voice it
+  and it counted any 500 ms over `voiceRMS` and twice the noise floor. The floor did not help: it is the quietest frame
+  of each of the last six seconds, the room's level between words, which echo peaks clear easily (and it is 0, leaving
+  only the -40 dBFS bar, until six seconds of audio have come). The echo canceller had not settled on a voice it
   had not heard yet, and the TTS audio came in bursts (a short first piece, the rest 2–3 s later) that the app gathers
   before playing, so the speech, and its echo, started up to a few seconds after the hub sent it.
 - **What holds it now.** Voice beginning in the first `ttsEchoSettle` of the speech playing is held until the service
