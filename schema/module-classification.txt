@@ -115,6 +115,7 @@ go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/attentionmetrics core
+go server/internal/assistant/autofresh core
 go server/internal/assistant/autonomy core
 go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
@@ -132,6 +133,7 @@ go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
+go server/internal/assistant/convattention core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
