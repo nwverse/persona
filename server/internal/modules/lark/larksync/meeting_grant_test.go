@@ -207,3 +207,9 @@ func (c *countingUserAuth) DeviceBegin(ctx context.Context, app larksyncwire.App
 	*c.scopes = slices.Clone(scopes)
 	return c.fakeUserAuth.DeviceBegin(ctx, app, scopes)
 }
+
+// The extension manager finds the owner's grant by these methods (extmgr ownerGrants).
+var _ interface {
+	OwnerToken(ctx context.Context, ownerOpenID, scope, refused string) (string, bool, error)
+	AskOwner(ctx context.Context, scope string, done func()) (string, error)
+} = (*Service)(nil)
