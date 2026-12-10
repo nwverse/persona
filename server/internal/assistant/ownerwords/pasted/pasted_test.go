@@ -15,7 +15,6 @@ func TestSplit(t *testing.T) {
 		quote   = assistantwire.AssistantPastedQuote
 		log     = assistantwire.AssistantPastedLog
 		forward = assistantwire.AssistantPastedForward
-		paste   = assistantwire.AssistantPastedPaste
 	)
 	for _, c := range []struct {
 		name, text, own string
@@ -31,8 +30,6 @@ func TestSplit(t *testing.T) {
 		{"a Go panic with frames", "panic: runtime error: index out of range\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/u/app/main.go:12 +0x1d\nfix it", "fix it", []assistantwire.AssistantPastedKind{log}},
 		{"a Python traceback", "what is this\nTraceback (most recent call last):\n  File \"app.py\", line 3, in <module>\n    run()\nValueError: bad input", "what is this\nValueError: bad input", []assistantwire.AssistantPastedKind{log}},
 		{"a forwarded mail", "FYI, see below.\n---------- Forwarded message ---------\nFrom: someone@example.com\nSubject: Invoice\n\nPlease pay by Monday.", "FYI, see below.", []assistantwire.AssistantPastedKind{forward}},
-		{"a paste around part of a message", "Check this one:\n<pasted_content id=\"a1\">line one\nline two</pasted_content id=\"a1\">\nthanks", "Check this one:\n\nthanks", []assistantwire.AssistantPastedKind{paste}},
-		{"one whole paste is the message itself", "<pasted_content id=\"b2\">Please draft the weekly update from my notes.</pasted_content id=\"b2\">", "Please draft the weekly update from my notes.", nil},
 		{"everything pasted", "```\nrm -rf build\n```", "", []assistantwire.AssistantPastedKind{code}},
 		{"several kinds, in their order", "> earlier\n```\nx\n```\nok", "ok", []assistantwire.AssistantPastedKind{code, quote}},
 	} {

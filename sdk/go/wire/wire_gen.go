@@ -8765,11 +8765,10 @@ const (
 	AssistantPastedKindQuote   = "quote"
 	AssistantPastedKindLog     = "log"
 	AssistantPastedKindForward = "forward"
-	AssistantPastedKindPaste   = "paste"
 )
 
 // AssistantPastedKinds are the values of AssistantPastedKind, in order.
-var AssistantPastedKinds = []string{"code", "quote", "log", "forward", "paste"}
+var AssistantPastedKinds = []string{"code", "quote", "log", "forward"}
 
 // AssistantMemoryParams: assistant.memory (assistant.memory.read): the assistant's memory entries of its own space
 // (never the health space's), by name. Read-only.

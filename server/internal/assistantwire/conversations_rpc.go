@@ -135,12 +135,11 @@ const (
 	AssistantPastedQuote   AssistantPastedKind = "quote"   // lines quoted with ">"
 	AssistantPastedLog     AssistantPastedKind = "log"     // a run of log, stack-trace or panic lines
 	AssistantPastedForward AssistantPastedKind = "forward" // a forwarded message: its header and what follows
-	AssistantPastedPaste   AssistantPastedKind = "paste"   // a terminal's paste wrapper around part of the message
 )
 
 // AssistantPastedKinds are the kinds in the order a message lists them.
 var AssistantPastedKinds = []AssistantPastedKind{AssistantPastedCode, AssistantPastedQuote, AssistantPastedLog,
-	AssistantPastedForward, AssistantPastedPaste}
+	AssistantPastedForward}
 
 // Known says whether this build knows the value.
 func (k AssistantPastedKind) Known() bool {

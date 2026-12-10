@@ -9114,8 +9114,8 @@ export const ASSISTANT_ROLES = ["user", "assistant"] as const;
 export type AssistantMessageVia = "voice" | (string & {});
 export const ASSISTANT_MESSAGE_VIAS = ["voice"] as const;
 
-export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | "paste" | (string & {});
-export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward", "paste"] as const;
+export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | (string & {});
+export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward"] as const;
 
 /**
  * assistant.memory (assistant.memory.read): the assistant's memory entries of its own space (never the health

@@ -1,8 +1,10 @@
 // Package pasted tells the owner's own words in a message from text they pasted into it (#28296): a fenced code
-// block, lines quoted with ">", a run of log, stack-trace or panic lines, a forwarded message from its header on, and
-// a terminal's paste wrapper around part of the message. It reads the text alone, by fixed rules and no model, so a
-// reader of the owner's words (owner_messages in ownerwords/source, assistant.messages in conversationhistory) can
-// leave such parts out. Code the owner wrote by hand in a fence counts as code too: what it marks is pasted-looking.
+// block, lines quoted with ">", a run of log, stack-trace or panic lines, and a forwarded message from its header on.
+// It reads the text alone, by fixed rules and no model, so a reader of the owner's words (owner_messages in
+// ownerwords/source, assistant.messages in conversationhistory) can leave such parts out. Code the owner wrote by hand
+// in a fence counts as code too: what it marks is pasted-looking. A paste is known by its shape only: the node's
+// transcript reader drops Claude Code's paste wrapper before the manager reads a line, so where a paste began and
+// ended at a computer's terminal is not known here.
 //
 //persona:layer library
 package pasted
@@ -15,8 +17,6 @@ import (
 )
 
 var (
-	// pasteRe is the wrapper Claude Code writes around a long paste (transcript.pastedRe's tags), with what it holds.
-	pasteRe = regexp.MustCompile(`(?s)<pasted_content\b[^>]*>(.*?)</pasted_content\b[^>]*>`)
 	// fenceRe opens or closes a fenced code block: three or more backticks (with no backtick after them) or tildes.
 	fenceRe = regexp.MustCompile("^ {0,3}(`{3,}[^`]*|~{3,}.*)$")
 	quoteRe = regexp.MustCompile(`^ {0,3}>`)
@@ -30,18 +30,10 @@ var (
 )
 
 // Split is text with its pasted-looking parts taken out (own) and the kinds of those parts, in
-// assistantwire.AssistantPastedKinds' order; own is text, trimmed, and kinds nil when nothing looks pasted. A message
-// that is one paste and nothing else is not a paste here: an app's or a phone keyboard's long message reaches a
-// terminal that way, so the wrapper alone says nothing of who wrote it.
+// assistantwire.AssistantPastedKinds' order; own is text, trimmed, and kinds nil when nothing looks pasted.
 func Split(text string) (own string, kinds []assistantwire.AssistantPastedKind) {
 	found := map[assistantwire.AssistantPastedKind]bool{}
 	text = strings.TrimSpace(text)
-	if m := pasteRe.FindStringSubmatchIndex(text); m != nil && m[0] == 0 && m[1] == len(text) {
-		text = strings.TrimSpace(text[m[2]:m[3]])
-	} else if m != nil {
-		text = pasteRe.ReplaceAllString(text, "\n")
-		found[assistantwire.AssistantPastedPaste] = true
-	}
 	lines := strings.Split(text, "\n")
 	keep := make([]bool, len(lines))
 	for i := 0; i < len(lines); {

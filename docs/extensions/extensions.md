@@ -1056,10 +1056,11 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   so `text` is the voice assistant's wording; `spoken` holds the owner's own lines the call heard just before, as its transcription
   has them (a call's later messages repeat its earlier lines). `pasted` names the parts that look pasted rather than written:
   `code` (a fenced block), `quote` (lines starting with `>`), `log` (two or more log, stack-trace or panic lines in a run),
-  `forward` (a forwarded message's header and what follows) and `paste` (a terminal's paste wrapper around part of a message; a
-  message that is one paste is not, since long app messages reach a terminal that way); `own_text` is the message without them,
-  absent when nothing else is left. Hand-written code in a fence counts as `code` too. The quotes, forwards and contexts the apps
-  send as context blocks were never part of `text`. The assistant's `owner_messages` tool marks its rows the same way.
+  and `forward` (a forwarded message's header and what follows); `own_text` is the message without them, absent when nothing else is
+  left. Hand-written code in a fence counts as `code` too, and a paste is known by its shape only: the node's transcript reader drops
+  Claude Code's paste wrapper before the manager reads a line, so plain prose pasted at a computer's terminal stays in `text`. The
+  quotes, forwards and contexts the apps send as context blocks were never part of `text`. The assistant's `owner_messages` tool
+  marks its rows the same way.
 - **Paging**: by `seq`. `limit` is 200 by default, at most 500. One call reads at most 8 of the node's pages (4,000 transcript items):
   a stretch of tool work can end a call with no messages and `next_seq` set. Pass `next_seq` as `after_seq` until it is absent.
   `since` / `until` (RFC 3339) bound the messages' times.

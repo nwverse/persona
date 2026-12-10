@@ -352,8 +352,7 @@
         "code",
         "quote",
         "log",
-        "forward",
-        "paste"
+        "forward"
       ]
     },
     "AssistantMemoryParams": {
