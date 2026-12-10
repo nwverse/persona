@@ -43,19 +43,25 @@ type Host interface {
 
 // Component holds the policy cache and runs the reload loop.
 type Component struct {
-	host  Host
-	cache policyCache
-	wake  chan struct{}
+	host           Host
+	cache          policyCache[proto.CommandGatePolicy]
+	features       policyCache[Features]
+	featureChanged func()
+	wake           chan struct{}
 
 	mu       sync.Mutex
 	interval time.Duration // 0: defaultReloadInterval
 }
 
 // New is the component for host, with the policy read once if there is a config file.
-func New(host Host) *Component {
-	c := &Component{host: host, wake: make(chan struct{}, 1)}
+func New(host Host, featureChanged ...func()) *Component {
+	c := &Component{host: host, wake: make(chan struct{}, 1), features: policyCache[Features]{keepMissing: true}}
+	if len(featureChanged) > 0 {
+		c.featureChanged = featureChanged[0]
+	}
 	if file := host.ConfigFile(); file != "" {
 		c.cache.read(file, false, host.ReadPolicy, host.Logf)
+		c.features.read(file, false, ReadFeatures, host.Logf)
 	}
 	return c
 }
@@ -92,12 +98,18 @@ func (c *Component) Policy() proto.CommandGatePolicy {
 	return policy
 }
 
-// Sync reads the policy again (force: even when the file looks unchanged, as on SIGHUP) and, when it changed since the
-// nodes were last told, tells them; it reports whether it did.
+// Sync rereads the settings and notifies the consumers of changed policies. A forced read ignores the file metadata.
 func (c *Component) Sync(ctx context.Context, force bool) bool {
 	c.cache.read(c.host.ConfigFile(), force, c.host.ReadPolicy, c.host.Logf)
-	if !c.cache.takePendingBroadcast() {
-		return false
+	c.features.read(c.host.ConfigFile(), force, ReadFeatures, c.host.Logf)
+	policyChanged := c.cache.takePendingBroadcast()
+	before, after, featuresChanged := c.features.takeBroadcastChange()
+	if featuresChanged && before.ToolSurfaceMode() != after.ToolSurfaceMode() && c.featureChanged != nil {
+		c.featureChanged()
+	}
+	boundaryChanged := featuresChanged && !before.Boundary().Equal(after.Boundary())
+	if !policyChanged && !boundaryChanged {
+		return featuresChanged
 	}
 	if err := c.host.InvalidateLark(ctx); err != nil {
 		c.host.Logf("assistant: invalidate command gate policy: %v", err)
@@ -105,9 +117,7 @@ func (c *Component) Sync(ctx context.Context, force bool) bool {
 	return true
 }
 
-// Run watches the config file with a lightweight stat poll and SIGHUP (on Unix) until ctx ends. Whenever
-// assistant.command_gate changes, it tells the connected nodes so toggling a policy flag takes effect without restarting
-// the manager.
+// Run watches the config file through a lightweight stat poll and SIGHUP (on Unix) until ctx ends.
 func (c *Component) Run(ctx context.Context) {
 	file := c.host.ConfigFile()
 	if file == "" {
@@ -138,34 +148,45 @@ func (c *Component) Run(ctx context.Context) {
 // policyCache caches the policy read from the config file using os.Stat (mtime, size, and inode identity). On read or
 // parse failure it fails closed by preserving the last valid policy (or the all-false zero policy before any valid
 // read).
-type policyCache struct {
+type cachedPolicy[T any] interface {
+	Clone() T
+	Equal(T) bool
+	Validate() error
+}
+
+type policyCache[T cachedPolicy[T]] struct {
+	keepMissing    bool
 	mu             sync.Mutex
 	loaded         bool
 	missing        bool
 	info           os.FileInfo
 	modTime        time.Time
 	size           int64
-	policy         proto.CommandGatePolicy
+	policy         T
 	errSeen        bool
 	errInfo        os.FileInfo
 	errModTime     time.Time
 	errSize        int64
-	broadcasted    proto.CommandGatePolicy
+	broadcasted    T
 	broadcastedSet bool
 }
 
-func (c *policyCache) read(file string, force bool, readPolicy func(string) (proto.CommandGatePolicy, error), logf func(string, ...any)) (proto.CommandGatePolicy, bool) {
+func (c *policyCache[T]) read(file string, force bool, readPolicy func(string) (T, error), logf func(string, ...any)) (T, bool) {
+	var zero T
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if file == "" {
-		return proto.CommandGatePolicy{}, false
+		return zero, false
 	}
 	info, err := os.Stat(file)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if c.keepMissing && c.loaded && !c.missing {
+				return c.policy.Clone(), false
+			}
 			c.loaded, c.missing, c.info, c.modTime, c.size = true, true, nil, time.Time{}, 0
 			c.errSeen, c.errInfo = false, nil
-			c.policy = proto.CommandGatePolicy{}
+			c.policy = zero
 			if !c.broadcastedSet {
 				c.broadcasted, c.broadcastedSet = c.policy.Clone(), true
 			}
@@ -207,16 +228,22 @@ func (c *policyCache) read(file string, force bool, readPolicy func(string) (pro
 	return c.policy.Clone(), !c.policy.Equal(c.broadcasted)
 }
 
-func (c *policyCache) takePendingBroadcast() bool {
+func (c *policyCache[T]) takePendingBroadcast() bool {
+	_, _, changed := c.takeBroadcastChange()
+	return changed
+}
+
+func (c *policyCache[T]) takeBroadcastChange() (before, after T, changed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.broadcastedSet {
 		c.broadcasted, c.broadcastedSet = c.policy.Clone(), true
-		return false
+		return before, after, false
 	}
 	if c.policy.Equal(c.broadcasted) {
-		return false
+		return before, after, false
 	}
-	c.broadcasted = c.policy.Clone()
-	return true
+	before, after = c.broadcasted, c.policy.Clone()
+	c.broadcasted = after
+	return before, after, true
 }

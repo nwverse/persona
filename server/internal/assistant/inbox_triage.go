@@ -29,7 +29,14 @@ const triageConcurrency = 4
 // TestInboxFallbackIsRetried); one given with no model or a held connection stays.
 // 1: "Needs you" is only what is aimed at the owner; pushes, alerts, chatter, @all notices and requests to others or to
 // bots are FYI (#7986).
-const inboxTriageRev = 1
+// 2: the rule fallback stops over-calling action: a Lark group mention needs an actual @me (not merely @all, and not a
+// mention kind with no @me flag at all) to be Needs you, and a doc notice is Needs you only when it is a mention of the
+// owner (a reply, a comment or a share falls back to FYI, since the owner may not even be the one being asked).
+// 3: tiers.md narrows "continuing a conversation" and "an @ in the body" to what actually names the owner (absent that,
+// default FYI), and narrows the "when unsure" default itself to needing a specific person waiting on a specific thing;
+// a plain card @ or bot @ in a lark-cli group (not a role-labeled card) now only sorts through the model, and an event
+// with nothing else to go on (fallbackEventTier) defaults to FYI instead of Needs you.
+const inboxTriageRev = 3
 
 // retriagePerPass is how many stale items one triage pass sorts again, besides the items with new content (which it
 // keeps waiting no longer than a couple of model calls). Rule-tiered items (RuleOf) get as many of their own.
@@ -362,13 +369,21 @@ func (b *inboxBook) ruleTier(it *InboxItem) string {
 	}
 	switch it.Kind {
 	case KindMention:
-		// An @all without an @me is an announcement: worth knowing, not waiting on me.
-		if it.Lark != nil && it.Lark.AtAll && !it.Lark.AtMe {
-			return TierFYI
+		// Only an unread @me (not only @all, and not merely a name mentioned somewhere in the body) is aimed at me.
+		if it.Lark != nil && it.Lark.AtMe {
+			return TierAction
 		}
+		return TierFYI
+	case KindDM:
 		return TierAction
-	case KindDM, KindDoc:
-		return TierAction
+	case KindDoc:
+		// mention: someone @ed me in the document. comment/reply/share and anything unlabeled may not be about me
+		// at all (the doc may not even involve me) — see docs/assistant/inbox.md "Docs: mentions in sheets, bases,
+		// and documents".
+		if it.Doc != nil && it.Doc.Notice == "mention" {
+			return TierAction
+		}
+		return TierFYI
 	case KindMoment: // an @ asks for me; a comment or a reply is mostly chatter
 		if it.Moment != nil && strings.HasPrefix(it.Moment.Notice, "atIn") {
 			return TierAction
@@ -443,6 +458,15 @@ func (b *inboxBook) promptItemIn(it *InboxItem, language string) prompts.InboxIt
 	if it.Connector != nil {
 		p.Source = it.Source
 		p.Described = b.kindWords(it.Source, it.Kind)
+	}
+	if it.Doc != nil {
+		p.DocNotice = it.Doc.Notice
+	}
+	if it.Lark != nil {
+		p.AtMe, p.AtAll = it.Lark.AtMe, it.Lark.AtAll
+	}
+	if it.Moment != nil {
+		p.MomentNotice = it.Moment.Notice
 	}
 	return p
 }
@@ -653,6 +677,32 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	}
 }
 
+// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305).
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *outboundvoice.SentDraft {
+	if card != "" {
+		var body MessageCard
+		if c, err := s.feedItem(ctx, card); err == nil && c != nil && c.Ref == id && json.Unmarshal(c.Body, &body) == nil {
+			return outboundvoice.ReplyDraft(true, body.Draft, nil, text)
+		}
+		return nil
+	}
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.items[id]; it != nil {
+		return outboundvoice.ReplyDraft(false, "", replyModelDrafts(it), text)
+	}
+	return nil
+}
+
+// replyModelDrafts are the model's texts a plain reply to it may send (#28305): its reply suggestion as the reply box
+// shows it (old clients' agent.draft too), then the drafts POST /draft handed the composer. Under b.mu.
+func replyModelDrafts(it *InboxItem) []outboundvoice.ModelDraft {
+	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback {
+		return outboundvoice.ReplyBoxDrafts(g.Text, g.Owner, it.HandedDrafts)
+	}
+	return outboundvoice.ReplyBoxDrafts("", nil, it.HandedDrafts)
+}
+
 // finishOnDemandDraft keeps the legacy transient result only while the item remains outside reply-policy scope. Inside
 // scope, the exact same text becomes a normal reply suggestion and old-App mirror; direct /reply and workbench sends then
 // traverse edit veto, snapshot authorization and send-once instead of mistaking model output for owner-authored text.
@@ -677,7 +727,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	if !applies && !authorization.applied {
 		// A legacy transient draft took no authorization snapshot. Unrelated triage/read updates during generation must
 		// not turn the old, policy-disabled endpoint into a stale-suggestion failure.
+		it.HandedDrafts = outboundvoice.HandDraft(it.HandedDrafts, text) // a "Send" of it is the model's in the ledger (#28305)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	if !bytes.Equal(authorization.before, itemState(it)) {
@@ -692,7 +744,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	if !applies {
+		it.HandedDrafts = outboundvoice.HandDraft(it.HandedDrafts, text)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	legacyPolicy := legacyReplyPolicyConfig(cfg.ReplyPolicy)
@@ -1138,28 +1192,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 				legacyMirrorVersion, legacyMirrorText = g.Version, g.Text
 			}
 		}
-		c = *it
-		if it.Lark != nil { // collection rewrites these fields while the reply is out
-			l := *it.Lark
-			c.Lark = &l
-		}
-		if it.Mail != nil {
-			m := *it.Mail
-			m.UIDs = append([]uint32(nil), it.Mail.UIDs...)
-			c.Mail = &m
-		}
-		if it.Doc != nil {
-			d := *it.Doc
-			c.Doc = &d
-		}
-		if it.Moment != nil {
-			m := *it.Moment
-			c.Moment = &m
-		}
-		if it.Connector != nil {
-			k := *it.Connector
-			c.Connector = &k
-		}
+		c = it.sourceCopy() // collection rewrites the source fields while the reply is out
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -1404,7 +1437,7 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 	var sent assistantwire.InboxSent
 	err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
 		err := s.appCall(ctx, AppInbox, inboxReplyMail, map[string]any{"account_id": m.AccountID, "uid": m.UIDs[len(m.UIDs)-1],
-			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID}, &sent)
+			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID, "draft": inboxDraftSent(ctx)}, &sent)
 		noteOutboundReadback(ctx, sent.Already)
 		return err
 	})

@@ -76,7 +76,7 @@ const ANCHORED_CATEGORIES = {
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
-    "standing-authorizations",
+    "standing-authorizations", "assistant-write-boundary",
   ],
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
@@ -85,7 +85,7 @@ const ANCHORED_CATEGORIES = {
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
-  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp"],
+  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],
   devices: ["devices", "this-browser", "hub-address", "computers", "install-app", "disconnect"],
   hub: ["hub-recovery", "hub-version", "hub-update", "hubs"],
