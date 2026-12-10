@@ -1620,11 +1620,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   target and a Lark chat's feed into `outboundvoice`, the own-device check and the answer-only error into `requestrole`,
   the raw `<at>` tag pattern into `outboundtext`), so the root's names for them are one-line forwarders. The inbox's
   side of owner style stays in the root, because it reads the inbox's book under its lock (the target an inbox item
-  names, and the visibility rules the component asks for through its `Host`), and so do the memory dream's and the
-  entity summary's cold-start checks, which call the component. The root's integration tests of the samples stay in the
-  root while they build a `Service`, setting the tone model and the lookup's timeout and reading the samples' bounds and
-  the tone's model purpose through `hooks.go`; the tone route's own tests, which need no root production code, are the
-  component's.
+  names, and the visibility rules the component asks for through its `Host`), and so does the entity summary's
+  cold-start check, which calls the component; the memory dream's check moved to `assistant/memorydream` with the
+  dreaming. The root's integration tests of the samples stay in the root while they build a `Service`, setting the tone
+  model and the lookup's timeout and reading the samples' bounds and the tone's model purpose through `hooks.go`; the
+  tone route's own tests, which need no root production code, are the component's.
 - **The conversation topics component** is `assistant/topics` (#7891): a conversation's topic board, its organization
   by the model after settled turns, the owner's own topics and corrections, a topic's handoff proof, the board's
   routes and change events, the topics' section of `<persona-context>` and their compaction recovery entry, and the
@@ -1828,6 +1828,78 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `fleet_sessions.go` compile unchanged through two one-line forwarders in the wire file. The root's integration tests
   run the live content through a whole `Service` and reach it through `hooks.go`; the builds' and the summary's own
   tests and the oracle, which need no root production code, are the component's.
+- **The knowledge component's second move** (#7891): the knowledge history import's layer (`knowledge_ui.go`: making
+  it, its `kb_history_*` tools and the module's host) and the remote knowledge folders' tools (`knowledge_folders.go`)
+  moved into `assistant/knowledge` with the codemod (`server/scripts/assistant_extract/knowledgeleft.map` has the
+  replay command and the hand edits). The layer is the component's state, so the `Service` loses its `ui` field and
+  the component's `Host` its `UI` method; the import's notice goes through `Host.HistoryNotice`, which the root
+  answers with the push tagged as the import's card (`card_layers.go`), so the `Host` does not widen. The root's
+  integration tests of both files build a whole `Service` and stay in the root; they ask the component's `HistoryTool`
+  whether the layer is there, so `hooks.go` gains nothing. The component's own tests of the moved code run on the fake
+  base.
+- **The durable prepared approvals** are `assistant/approvaldurable` (#7891, #21461): a prepared card's durable
+  descriptor, saved in `prepared_approvals` before the card shows so that the owner's answer can still be carried out
+  after the manager restarts, the executors that carry an answer out by the descriptor's family, the claim before the
+  one execution and the row's end after it, the restart's read and rehydration of a card that still waits, its end when
+  it cannot come back, and the fail-closed reconcile of an execution a restart interrupted. `approval_durable.go` moved
+  with the codemod (`server/scripts/assistant_extract/approvaldurable.map` has the replay command and the hand edits).
+  The executors' book, once the `Service`'s `preparedExec` field, is the component's own; the root reaches it through
+  `s.approvalDurable()` (`approvaldurable_wire.go`, with its `Host` over `platform.Base`), which makes it on first use
+  in the field that took that one's place, so the `Service` gains no field. All it asks comes as narrow questions in
+  values: the rows' timeout and the waiting window, whether the manager holds a card live, whether a card has a journal
+  entry and that entry's end, a card's end in the history, whether the hub keeps prepared cards' settings and their
+  apply and discard (so `BusHub` keeps those methods unexported), and the executors of the families whose code is the
+  root's, so neither the fleet's book, the journal's entries nor `RepositoryBinding` is in its signatures. The fleet's
+  pending cards stay the root's: the wire file moves a card's deadline, rehydrates a restored card and checks the
+  journal's live waiting card under the fleet's lock, and the component decides. So do the families whose code is the
+  root's: a repository's binding, a change to one of the assistant's own settings, and the message send, whose input and
+  meta records, builder and executor stay beside the outbound sender, because `outbound_messages.go` builds the same
+  records for its live card and the component would export them as records with exported fields. `settings_tool.go`
+  compiles unchanged through a one-line forwarder. The root's restart tests run the durable cards through a whole
+  `Service` and stay in the root, unchanged; the component's own tests run on a `platformtest.FakeBase` with an
+  in-memory `prepared_approvals` store.
+- **The Inbox's chat visibility boundary on tool calls** is `assistant/inboxvisibility` (#7891): which source a chat
+  tool reads, the veto before an Inbox conversation's call that would read an excluded chat or one the boundary cannot
+  verify, and the filter after a global search or chat list, which keeps only the rows the boundary can show.
+  `inbox_visibility_tools.go` and `inbox_visibility_results.go` moved with the codemod
+  (`server/scripts/assistant_extract/inboxvisibility.map` has the replay command and the hand edits). It holds no
+  state, so the `Service` gains no field: the root makes it at each use through `s.inboxVisibility()`, whose `Host`
+  over `platform.Base` the root answers in `inbox_visibility.go`. The `Host` asks the extension manager about a tool in
+  its own words (the source it reads, whether its provider declares the boundary's preflight), so no root type is in
+  its signatures. The Inbox's side of the boundary stays in `inbox_visibility.go`, because it reads and writes the
+  Inbox's book under its lock and names the Inbox's item, book and write, which wait for the Inbox plan's steps S8 and
+  S9: an item's exclusion with its merged members, the quarantine, the check before a model reads an item, the reply
+  preview and the owner style's inbox checks. The root's integration tests of the boundary run it through a whole
+  `Service` and stay in the root; the component's own tests run on a `platformtest.FakeBase`.
+- **The memory dreaming** is `assistant/memorydream` (#7891): the loop that settles the runs a restart or a lost reply
+  left open and runs the two passes (the preferences pass, which turns the owner's new words in the idle main
+  conversation into a memory change applied on their computer, and the style pass, which turns the owner's edits of
+  approved sends into style proposals and regression cases), and the review routes of the runs and the proposals.
+  `memory_dream.go` and `memory_dream_style.go` moved with the codemod into the package that already held the journal,
+  the preferences pass's core and the proposals' and the style's stores
+  (`server/scripts/assistant_extract/memorydream.map` has the replay command and the hand edits). It holds no state, so
+  the `Service` gains no field: the root makes it on each use through `s.memoryDreams()` (`memorydream_wire.go`, with
+  its `Host` over `platform.Base` and `platform.Routes`). The owner's settings reach it as a `Binding`, a value with
+  unexported fields that works out the computer confirmed to hold the main conversation only when a pass asks; the
+  rest are narrow questions in its own words, so no root type is in its signatures. The two privacy gates stay in the
+  root, each behind one `Host` method, because they read the guests', the origins', the to-dos' and the Inbox's books
+  under their locks and the info tags: the origin isolation of a source (`OriginBlocked`) and the knowledge base's
+  write check (`KBWriteAllowed`); both read the settings when they run. `service_run.go`, `profile.go` and
+  `settings_tool.go` compile unchanged through one-line forwarders in the wire file. The root's integration tests run
+  the passes through a whole `Service` and reach them through `hooks.go`; the tests that need no root production code
+  are the component's, on a `platformtest.FakeBase`.
+- **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
+  cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
+  classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
+  verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
+  has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`
+  (`convattention_wire.go`, with its `Host` over `platform.Base` and `platform.SessionLookup`), which makes it on first
+  use in the `Service`'s own `convAttention` field, now an atomic pointer, so the move adds no field. The settings come
+  in as the two values the cache reads (the main conversation and its route's machine). `supervise_owner_result.go`
+  (#19908's lane) compiles unchanged through a one-line forwarder of the scan's page bound. The fan-out of
+  `conversation_fanout.go` stays in the root: it reaches the relay book's types. The root's tests that run the scan
+  through the session lists stay in the root and read a revision's verdict through `hooks.go`; the cache's, the
+  scan's and the row decoration's own tests, which need no root production code, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
@@ -1847,7 +1919,14 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   it. The base's code judges, so a change it cannot read waits for code that can: a key the base's copy does not know
   is skipped with a notice, but a renamed key or moved lists are refused until code that reads both has landed,
   retiring the ratchet (its test and lists gone) is refused, and a fix to an archguard that does not build at the base
-  lands before a change to the root package, not with it. With `CI_BASE_SHA`, which check-fast's diff mode sets, the
+  lands before a change to the root package, not with it. A failure that names nothing the PR adds (no new name, no
+  list change, no count above the merge base's) is left to its own fix only when the base fails that same rule by
+  itself, which the base's ratchet tells by counting the base alone, and the merge is no further over that limit than
+  the base. Otherwise the PR's lists set the limit lower, as a baseline lowered on an older `main` does once `main` has
+  grown since, or an allowance row removed while its name is still in the tree, and the merge is refused: drop that
+  commit, rebase onto the current `main` and lower again as the last commit. A RULE line on a rule both fail that does
+  not say how far over its limit it is cannot be compared, and the merge could not be checked. With `CI_BASE_SHA`,
+  which check-fast's diff mode sets, the
   counts are held to the merge base's too, the message names the new files or fields, or says how many lines a line
   count gained over the merge base's count (whatever room its baseline had left: "above its limit" only when the count
   is), and the baseline may rise only by the allowances that landed (a fold). A line count has no allowance rows. A
