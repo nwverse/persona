@@ -216,7 +216,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "decision_record", "decisions_query":
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
-		return s.toolRulebookRead(ctx, machine, self, args, time.Now()) // rulebook_tool.go
+		return s.rulebooks().ToolRead(ctx, machine, self, args, time.Now()) // rulebooks/rulebook_tool.go
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -445,7 +445,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "conversations_list":
 		return s.toolConversationsList(ctx, self, args)
 	case "conversations_switch":
-		return s.toolConversationsSwitch(ctx, machine, self, args)
+		return s.convswitch().Tool(ctx, machine, self, args)
 	case "conversation_read":
 		return s.toolConversationRead(ctx, self, args)
 	case expandEventTool:
