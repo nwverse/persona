@@ -363,12 +363,12 @@ func TestSessionReviewLateFinishDoesNotReplacePending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	running, ok := sessionReviewRunningOn(reviews, sessionReviewMachine, sessionReviewSource)
+	running, ok := sessionReviewRunningOnForTest(reviews, sessionReviewMachine, sessionReviewSource)
 	if !ok || running.ReviewerID != secondReviewer {
 		t.Fatalf("second review is not running: %+v", running)
 	}
-	fx.ft.s.failSessionReview(context.Background(), running, "timeout")
-	fx.ft.s.finishSessionReview(context.Background(), running, "LATE_EXPIRED_RESULT\n<review-findings count=\"1\" blocking=\"0\"/>")
+	fx.ft.s.sessionReviewFailForTest(context.Background(), running, "timeout")
+	fx.ft.s.sessionReviewFinishForTest(context.Background(), running, "LATE_EXPIRED_RESULT\n<review-findings count=\"1\" blocking=\"0\"/>")
 	still := sessionReviewOneCard(t, fx.ft.s)
 	if still.ID != first.ID || still.ReviewReport != firstDisplayed {
 		t.Fatalf("a late expired result replaced the valid pending card: %+v", still)
@@ -461,7 +461,7 @@ func TestSessionReviewReadFailureKeepsPendingCard(t *testing.T) {
 	fx.ft.s.fleet.started.Do(func() {})
 	_, reviewer := fx.start(t)
 	finished := fx.finish(t, reviewer, sessionReviewRawReport, sessionReviewDisplayReport)
-	store.setFail(sessionReviewSetting)
+	store.setFail(sessionReviewSettingKey)
 	fx.ft.s.sessionReviewForgetLoaded()
 	fx.ft.s.FleetUp(t.Context())
 	still := sessionReviewOneCard(t, fx.ft.s)

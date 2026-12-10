@@ -30,7 +30,7 @@ func TestSessionReviewAnswerFromRecoveredInventory(t *testing.T) {
 				finished := first.finish(t, reviewer, sessionReviewRawReport, sessionReviewDisplayReport)
 				waitFor(t, "completed review cleanup", func() bool {
 					list, err := first.ft.s.sessionReviewRecords(t.Context())
-					e, ok := sessionReviewByID(list, finished.ID)
+					e, ok := sessionReviewByIDForTest(list, finished.ID)
 					return err == nil && ok && e.CleanedAt != nil
 				})
 				first.ft.cancel()

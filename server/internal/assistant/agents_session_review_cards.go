@@ -269,7 +269,7 @@ func (s *Service) sessionReviewPossible(id string) bool {
 	if ix, ok := s.pendingIx(id); ok {
 		return ix.ToolName == sessionReviewTool
 	}
-	return strings.HasPrefix(id, sessionReviewPrefix)
+	return strings.HasPrefix(id, sessionReviewIDPrefix)
 }
 
 func (s *Service) sessionReviewForAnswer(ctx context.Context, id string) (sessionReview, proto.Interaction, error) {

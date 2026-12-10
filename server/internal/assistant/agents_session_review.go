@@ -26,9 +26,9 @@ import (
 // source tree. The manager's acknowledged review book, never node state.put, owns identity, recovery and the result card.
 
 const (
-	sessionReviewSetting = "assistant.session_reviews"
-	sessionReviewTool    = codereview.ToolName
-	sessionReviewPrefix  = "review_"
+	sessionReviewSetting  = "assistant.session_reviews"
+	sessionReviewTool     = codereview.ToolName
+	sessionReviewIDPrefix = "review_"
 
 	sessionReviewRunning   = "running"
 	sessionReviewPending   = "pending"
@@ -278,7 +278,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	target := codereview.ResolveTarget(req, reviewCode, c.Launcher)
 	now := time.Now().UTC()
 	e := sessionReview{
-		ID: sessionReviewPrefix + randomHex(8), MachineID: machine, SessionID: c.SessionID,
+		ID: sessionReviewIDPrefix + randomHex(8), MachineID: machine, SessionID: c.SessionID,
 		ReviewerID: codereview.NewUUID(), SessionTitle: agentLabel(c), Cwd: c.Cwd, ReviewCwd: cwd,
 		Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
 		Language: string(lang), StartedAt: now, State: sessionReviewRunning,

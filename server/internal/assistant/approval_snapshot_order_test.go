@@ -101,7 +101,7 @@ func TestApprovalSnapshotOrderPreservesPreparedCard(t *testing.T) {
 				}})
 
 				st := newSettingsFaultStore()
-				st.setFailRead(sessionReviewSetting)
+				st.setFailRead(sessionReviewSettingKey)
 				ft.s.setStore(func() Store { return st })
 				ft.s.publish(context.Background())
 				ft.s.setStore(nil)

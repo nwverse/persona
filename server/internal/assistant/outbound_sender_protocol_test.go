@@ -950,10 +950,7 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 			State:     sessionReviewPending,
 			StartedAt: time.Now().UTC(),
 		}
-		if err := fx.ft.s.changeSessionReviews(ctx, func(doc *sessionReviewDocument) error {
-			doc.Reviews = append(doc.Reviews, e)
-			return nil
-		}); err != nil {
+		if err := fx.ft.s.sessionReviewAddForTest(ctx, e); err != nil {
 			t.Fatal(err)
 		}
 		_, ix, err := fx.ft.s.sessionReviewForAnswer(ctx, e.ID)

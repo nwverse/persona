@@ -2161,6 +2161,7 @@ const (
 	sessionReviewMachine  = "mac"
 	sessionReviewSource   = "source"
 	sessionReviewSourceWD = "/code/app"
+	sessionReviewPrefix   = sessionReviewPrefixForTest // the review cards' ids start with it
 )
 
 type sessionReviewFixture struct {
