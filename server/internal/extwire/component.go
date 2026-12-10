@@ -3,8 +3,8 @@ package extwire
 // ComponentNotifyPath accepts authenticated peer component alerts.
 const ComponentNotifyPath = "/api/v1/notify"
 
-// ComponentID identifies a peer component. It is the stable identity its authenticated manager token carries, and the
-// manager.hello id must match it. Opaque: callers compare it and hand it back, never parse it.
+// ComponentID identifies a peer component. It is the stable identity its authenticated component token carries, and
+// the manager.hello id must match it. Opaque: callers compare it and hand it back, never parse it.
 type ComponentID string
 
 // ComponentDeclaration is a peer component's manager.hello payload and its discovery entry.
