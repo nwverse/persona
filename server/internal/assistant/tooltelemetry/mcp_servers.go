@@ -92,10 +92,16 @@ func (s *savedMCPServers) setExtensionPin(in assistantwire.MCPServerUpdate) {
 	}
 }
 
-func (s savedMCPServers) public(extensions []proto.AssistantMCPServer, available bool) assistantwire.ManagedMCPServers {
+func (p pins) mcpOverride(name string) assistantwire.CapabilityPinMode {
+	return p[pinKey{capabilityKey{assistantwire.CapabilityMCPServer, name}, "*"}]
+}
+
+func (s savedMCPServers) public(extensions []proto.AssistantMCPServer, available bool, overrides pins) assistantwire.ManagedMCPServers {
 	out := assistantwire.ManagedMCPServers{Servers: make([]assistantwire.ManagedMCPServer, 0, len(s.Custom)+len(extensions)), ExtensionsAvailable: available}
 	for _, name := range slices.Sorted(maps.Keys(s.Custom)) {
-		out.Servers = append(out.Servers, s.Custom[name].View)
+		view := s.Custom[name].View
+		view.PinOverride = overrides.mcpOverride(name)
+		out.Servers = append(out.Servers, view)
 	}
 	for _, server := range extensions {
 		mode := assistantwire.CapabilityPinDefault
@@ -107,7 +113,7 @@ func (s savedMCPServers) public(extensions []proto.AssistantMCPServer, available
 		}
 		out.Servers = append(out.Servers, assistantwire.ManagedMCPServer{Name: server.ID, Source: assistantwire.MCPServerExtension,
 			ExtensionID: wireids.ExtensionID(server.Plugin), Transport: assistantwire.MCPStdio, Command: assistantwire.MCPCommandLabel(server.Command),
-			Enabled: true, PinMode: mode, EnvKeys: []string{}})
+			Enabled: true, PinMode: mode, PinOverride: overrides.mcpOverride(server.ID), EnvKeys: []string{}})
 	}
 	return out
 }
@@ -220,26 +226,35 @@ func (c *Component) MCPMounts(ctx context.Context, open func(string) (string, er
 	if err != nil {
 		return assistantwire.AssistantMCPMounts{}
 	}
+	overrides, _ := c.readPins(ctx)
 	var out assistantwire.AssistantMCPMounts
 	for _, pin := range state.ExtensionPins {
-		if pin.Mode == assistantwire.CapabilityFolded {
+		if cmp.Or(overrides.mcpOverride(pin.Name), pin.Mode) == assistantwire.CapabilityFolded {
 			out.ExtensionPins = append(out.ExtensionPins, pin)
 		}
 	}
+	for _, key := range slices.SortedFunc(maps.Keys(overrides), comparePins) {
+		if key.kind == assistantwire.CapabilityMCPServer && key.scene == "*" && overrides[key] == assistantwire.CapabilityFolded {
+			out.ExtensionPins = append(out.ExtensionPins, assistantwire.ExtensionMCPPin{Name: key.name, Mode: assistantwire.CapabilityFolded})
+		}
+	}
+	var mountedNames []string
 	for _, name := range slices.Sorted(maps.Keys(state.Custom)) {
 		saved := state.Custom[name]
-		if !saved.View.Enabled || saved.View.PinMode == assistantwire.CapabilityFolded {
+		if !saved.View.Enabled || cmp.Or(overrides.mcpOverride(name), saved.View.PinMode) == assistantwire.CapabilityFolded {
 			continue
 		}
 		var mount assistantwire.MCPServerMount
 		if err := readMCPMount(saved, open, &mount); err == nil {
 			out.Servers = append(out.Servers, mount)
+			mountedNames = append(mountedNames, name)
 		} else {
 			c.logf("assistant: could not open a configured MCP server")
 		}
 	}
 	if len(out.Servers)+len(out.ExtensionPins) != 0 {
-		sum := sha256.Sum256(raw) // Only the sealed setting contributes to the revision passed to the node.
+		selection, _ := json.Marshal([]any{mountedNames, out.ExtensionPins})
+		sum := sha256.Sum256(append(raw, selection...)) // Hash the sealed setting and the effective mount selection.
 		out.Revision = hex.EncodeToString(sum[:16])
 	}
 	return out

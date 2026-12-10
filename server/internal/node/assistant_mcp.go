@@ -156,7 +156,7 @@ func extensionMCPMounts(all []proto.AssistantMCPServer, pins []assistantwire.Ext
 	}
 	return slices.DeleteFunc(slices.Clone(all), func(s proto.AssistantMCPServer) bool {
 		return slices.ContainsFunc(pins, func(pin assistantwire.ExtensionMCPPin) bool {
-			return pin.Mode == assistantwire.CapabilityFolded && pin.Name == s.ID && pin.ExtensionID.String() == s.Plugin
+			return pin.Mode == assistantwire.CapabilityFolded && pin.Name == s.ID && (pin.ExtensionID == "" || pin.ExtensionID.String() == s.Plugin)
 		})
 	})
 }

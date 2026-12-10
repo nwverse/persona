@@ -39,7 +39,8 @@ func (c *Component) MCPServerRoutes(handle func(string, http.HandlerFunc), exten
 			return
 		}
 		catalog, err := extensions(ctx)
-		apierr.WriteJSON(w, state.public(catalog, err == nil))
+		pins, _ := c.readPins(ctx)
+		apierr.WriteJSON(w, state.public(catalog, err == nil, pins))
 	}))
 	handle(assistantwire.RouteSetCapabilityMCPServer, fullCapabilityOnly(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -66,7 +67,8 @@ func (c *Component) MCPServerRoutes(handle func(string, http.HandlerFunc), exten
 		case err != nil:
 			c.mcpSettingsUnavailable(w)
 		default:
-			apierr.WriteJSON(w, state.public(catalog, catalogErr == nil))
+			pins, _ := c.readPins(ctx)
+			apierr.WriteJSON(w, state.public(catalog, catalogErr == nil, pins))
 		}
 	}))
 }

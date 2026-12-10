@@ -42,6 +42,7 @@ type ManagedMCPServer struct {
 	URLHost     string              `json:"url_host,omitempty"`
 	Enabled     bool                `json:"enabled"`
 	PinMode     CapabilityPinMode   `json:"pin_mode"`
+	PinOverride CapabilityPinMode   `json:"pin_override,omitempty"`
 	EnvKeys     []string            `json:"env_keys"`
 	HasSecrets  bool                `json:"has_secrets"`
 }

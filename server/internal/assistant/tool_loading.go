@@ -46,11 +46,13 @@ func (s *Service) capabilitySensitivity() func(string) toolfold.Sensitivity {
 	return foldadapt.SensitivityCallback(s.ext)
 }
 
+func (s *Service) capabilityPinningChanged(ctx context.Context) {
+	s.mcpChanges.Notify()
+	s.settingsChanged(ctx)
+}
+
 func (s *Service) capabilityRoutes() {
-	s.fleet.telemetry.Routes(s.handle, s.capabilityCatalog, s.capabilitySensitivity, func(ctx context.Context) {
-		s.mcpChanges.Notify()
-		s.settingsChanged(ctx)
-	})
+	s.fleet.telemetry.Routes(s.handle, s.capabilityCatalog, s.capabilitySensitivity, s.capabilityPinningChanged)
 	s.fleet.telemetry.MCPServerRoutes(s.handle, func(ctx context.Context) ([]proto.AssistantMCPServer, error) {
 		var out []proto.AssistantMCPServer
 		err := s.appCall(ctx, AppPlugins, assistantwire.PluginsMCPServers, nil, &out)

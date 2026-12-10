@@ -56,6 +56,19 @@ func TestCustomMCPSettingsAndMounts(t *testing.T) {
 	if len(mounted.Servers) != 1 || mounted.Revision == "" || mounted.Servers[0].Env["TOKEN"] != "private-value" || len(mounted.ExtensionPins) != 1 {
 		t.Fatal("saved credential, custom mount or folded extension is missing")
 	}
+	cp := capabilityHTTP(c, func(context.Context) {})
+	putPins := func(update string) {
+		t.Helper()
+		if w := apiRequest(cp, http.MethodPut, assistantwire.CapabilityPinningPath, update); w.Code != http.StatusOK {
+			t.Fatalf("pin update failed: %d %s", w.Code, w.Body)
+		}
+	}
+	putPins(`{"updates":[{"kind":"mcp_server","name":"local","mode":"folded"},{"kind":"mcp_server","name":"remote","mode":"pinned"},{"kind":"mcp_server","name":"provided","mode":"pinned"}]}`)
+	if m := mounts(); len(m.Servers) != 1 || m.Servers[0].Name != "remote" || len(m.ExtensionPins) != 1 ||
+		m.ExtensionPins[0].Name != "local" || m.Revision == mounted.Revision || list().Servers[0].PinOverride != assistantwire.CapabilityFolded {
+		t.Fatal("capability overrides did not change the advertised mount selection")
+	}
+	putPins(`{"reset_all":true}`)
 	var updates sync.WaitGroup
 	for _, patch := range []string{
 		`{"source":"custom","name":"local","env":{"TOKEN":"private-rotated"}}`,
