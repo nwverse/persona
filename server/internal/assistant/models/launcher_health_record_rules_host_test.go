@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_launcher
-
-package assistant
+package models
 
 import (
 	"context"
@@ -12,13 +10,44 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The usage-limit record's merge and clear rules (#9386, recordHealth). The first five are the counterexamples two
 // adversarial reviews found in earlier fixes; the rest pin the rules that replace them.
+
+// seedUsageLimit, expireRecheckThrottle, reloadHealthService and familyLimitTurn are the root's
+// (launcher_health_record_rules_test, kept there for the root's own tests).
+
+func seedUsageLimit(t *testing.T, s *Component, machine, text string, reset *time.Time) {
+	t.Helper()
+	s.RecordHealth(context.Background(), machine, "work", HealthResult{Err: text, Kind: ErrKindUsageLimit, ResetsAt: reset, Source: HealthSourceSession})
+	editHealth(s, machine, "work", func(r *LauncherHealth) {
+		r.CheckedAt = time.Now().Add(-HealthRecheckThrottle - time.Second)
+	})
+}
+
+func expireRecheckThrottle(s *Component, machine string) {
+	editHealth(s, machine, "work", func(r *LauncherHealth) {
+		r.CheckedAt = time.Now().Add(-HealthRecheckThrottle - time.Second)
+	})
+	s.HealthState().Mu.Lock()
+	s.HealthState().RecheckAt[HealthKey(machine, "work")] = time.Now().Add(-HealthRecheckThrottle - time.Second)
+	s.HealthState().Mu.Unlock()
+}
+
+// reloadHealthService is the root's: the component made again on f with s's store (a restart, newComponentOn).
+func reloadHealthService(t *testing.T, s *Component, f *serviceHost) *Component {
+	t.Helper()
+	return newServiceOn(t, f, s.host.Store())
+}
+
+// familyLimitTurn is an Agent's turn with launcher work that ended on text's usage limit, its transcript last written at.
+func familyLimitTurn(sid, text string, at time.Time, reset *time.Time) proto.Session {
+	return proto.Session{SessionID: sid, Launcher: "work", Status: proto.StatusIdle, State: proto.StateUnread, UpdatedAt: at,
+		TurnError: text, TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: reset}
+}
 
 func probeModel(params json.RawMessage) string {
 	var p struct{ Model string }
@@ -28,7 +57,7 @@ func probeModel(params json.RawMessage) string {
 
 // A limit recorded while a probe ran outlives that probe's pass.
 func TestUsageLimitRuleNewerLimitOutlivesInFlightPass(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	oldReset, freshReset := time.Now().Add(time.Hour), time.Now().Add(7*24*time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your weekly limit", &oldReset)
@@ -44,7 +73,7 @@ func TestUsageLimitRuleNewerLimitOutlivesInFlightPass(t *testing.T) {
 	})
 	answer := make(chan bool, 1)
 	go func() {
-		_, bad := s.models().LauncherUnusableNow(ctx, "l4", "work")
+		_, bad := s.LauncherUnusableNow(ctx, "l4", "work")
 		answer <- bad
 	}()
 	select {
@@ -52,12 +81,12 @@ func TestUsageLimitRuleNewerLimitOutlivesInFlightPass(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the on-demand probe did not run")
 	}
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your weekly limit", Kind: models.ErrKindUsageLimit, ResetsAt: &freshReset, Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your weekly limit", Kind: ErrKindUsageLimit, ResetsAt: &freshReset, Source: HealthSourceSession})
 	close(release)
 	select {
 	case bad := <-answer:
 		rec := healthState(s, "l4", "work")
-		if !bad || rec.Kind != models.ErrKindUsageLimit || rec.ResetsAt == nil || !rec.ResetsAt.Equal(freshReset.UTC()) {
+		if !bad || rec.Kind != ErrKindUsageLimit || rec.ResetsAt == nil || !rec.ResetsAt.Equal(freshReset.UTC()) {
 			t.Fatalf("an older pass erased a newer limit: bad=%v record=%+v", bad, rec)
 		}
 	case <-time.After(3 * time.Second):
@@ -67,17 +96,17 @@ func TestUsageLimitRuleNewerLimitOutlivesInFlightPass(t *testing.T) {
 
 // A failed probe that reports a later weekly reset keeps refusing after the old short window passes.
 func TestUsageLimitRuleLaterResetOutlivesOldWindow(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		shortReset, weeklyReset := time.Now().Add(300*time.Millisecond), time.Now().UTC().Add(7*24*time.Hour).Truncate(time.Minute)
 		seedUsageLimit(t, s, "l4", "You've hit your weekly limit", &shortReset)
 		f.checks["l4/work"] = proto.LauncherCheck{Error: fmt.Sprintf("You've hit your weekly limit · resets %s (UTC)", weeklyReset.Format("Jan 2, 3:04pm"))}
-		if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); !bad {
+		if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); !bad {
 			t.Fatal("the weekly limit did not refuse the start")
 		}
 		<-time.After(time.Until(shortReset.Add(50 * time.Millisecond))) // the bubble's clock
-		if r, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); !bad {
+		if r, bad := s.LauncherUnusableNow(ctx, "l4", "work"); !bad {
 			t.Fatalf("the weekly limit was dropped at the old short reset: %+v", r)
 		}
 	})
@@ -95,14 +124,14 @@ func TestUsageLimitRuleKnownResetRecoversOrHolds(t *testing.T) {
 		{"no answer", proto.LauncherCheck{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f := launcherHealthHubOn(t, newStorelessService)
+			s, f := launcherHealthHubOnL2(t, newStorelessService)
 			reset := time.Now().In(time.FixedZone("offset", -7*60*60)).Add(7 * 24 * time.Hour)
 			seedUsageLimit(t, s, "l4", "You've hit your weekly limit", &reset)
 			f.checks["l4/work"] = tc.answer
-			if _, bad := s.models().LauncherUnusableNow(context.Background(), "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
+			if _, bad := s.LauncherUnusableNow(context.Background(), "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
 				t.Fatalf("bad=%v want %v, probes=%d", bad, tc.bad, checkedCount(f, "l4/work"))
 			}
-			if rec := healthState(s, "l4", "work"); !tc.bad && (rec.State != models.HealthOK || rec.ResetsAt != nil || rec.LimitModels != nil) {
+			if rec := healthState(s, "l4", "work"); !tc.bad && (rec.State != HealthOK || rec.ResetsAt != nil || rec.LimitModels != nil) {
 				t.Fatalf("recovery left the limit: %+v", rec)
 			}
 		})
@@ -121,18 +150,18 @@ func TestUsageLimitRuleUnknownResetIsRechecked(t *testing.T) {
 		{"came back", proto.LauncherCheck{OK: true, Model: "m"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f := launcherHealthHubOn(t, newStorelessService)
+			s, f := launcherHealthHubOnL2(t, newStorelessService)
 			ctx := context.Background()
-			s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "usage limit reached", Source: models.HealthSourceCheck})
+			s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "usage limit reached", Source: HealthSourceCheck})
 			f.checks["l4/work"] = tc.answer
-			if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); !bad || checkedCount(f, "l4/work") != 0 {
+			if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); !bad || checkedCount(f, "l4/work") != 0 {
 				t.Fatalf("fresh evidence: bad=%v probes=%d, want refused without a probe", bad, checkedCount(f, "l4/work"))
 			}
 			expireRecheckThrottle(s, "l4")
-			if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
+			if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
 				t.Fatalf("after the throttle: bad=%v want %v, probes=%d", bad, tc.bad, checkedCount(f, "l4/work"))
 			}
-			if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
+			if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); bad != tc.bad || checkedCount(f, "l4/work") != 1 {
 				t.Fatalf("right after a probe: bad=%v probes=%d, want no second probe", bad, checkedCount(f, "l4/work"))
 			}
 		})
@@ -142,11 +171,11 @@ func TestUsageLimitRuleUnknownResetIsRechecked(t *testing.T) {
 // Two families used up, each with its own reset (Sonnet's unknown, so the limit's is too): a pass of one clears only
 // that one, and the next probe asks the other.
 func TestUsageLimitRulePassClearsOnlyItsFamily(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	reset := time.Now().Add(7 * 24 * time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Sonnet limit", Kind: models.ErrKindUsageLimit, Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Sonnet limit", Kind: ErrKindUsageLimit, Source: HealthSourceSession})
 	if rec := healthState(s, "l4", "work"); !slices.Equal(rec.LimitFamilies(), []string{"opus", "sonnet"}) || rec.ResetsAt != nil || !rec.LimitResets["opus"].Equal(reset) {
 		t.Fatalf("second family did not add to the first: %+v", rec)
 	}
@@ -157,14 +186,14 @@ func TestUsageLimitRulePassClearsOnlyItsFamily(t *testing.T) {
 		return proto.LauncherCheck{OK: true, Model: "claude-" + m + "-4"}, nil
 	})
 	expireRecheckThrottle(s, "l4")
-	if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); !bad {
+	if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); !bad {
 		t.Fatal("an Opus pass cleared the Sonnet limit too")
 	}
 	if rec := healthState(s, "l4", "work"); !slices.Equal(rec.LimitFamilies(), []string{"sonnet"}) || rec.ResetsAt != nil {
 		t.Fatalf("after the Sonnet pass: %+v", rec)
 	}
 	expireRecheckThrottle(s, "l4")
-	if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); bad {
+	if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); bad {
 		t.Fatal("a Sonnet pass left the limit")
 	}
 	if !slices.Equal(asked, []string{"opus", "sonnet"}) {
@@ -175,17 +204,17 @@ func TestUsageLimitRulePassClearsOnlyItsFamily(t *testing.T) {
 // An older failure (a probe that started before the record changed) still adds a later reset and a family, and
 // never shortens or narrows the limit; an older pass is dropped.
 func TestUsageLimitRuleOlderResultOnlyAdds(t *testing.T) {
-	s, _ := launcherHealthHubOn(t, newStorelessService)
+	s, _ := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	reset, later, earlier := time.Now().Add(time.Hour), time.Now().UTC().Add(48*time.Hour), time.Now().Add(time.Minute)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
-	older := models.LauncherHealth{CheckedAt: time.Now().Add(-time.Hour)}
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your weekly limit", ResetsAt: &earlier, Source: models.HealthSourceCheck, Observed: &older})
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Model: "claude-opus-4", Source: models.HealthSourceCheck, Observed: &older})
+	older := LauncherHealth{CheckedAt: time.Now().Add(-time.Hour)}
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your weekly limit", ResetsAt: &earlier, Source: HealthSourceCheck, Observed: &older})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Model: "claude-opus-4", Source: HealthSourceCheck, Observed: &older})
 	if rec := healthState(s, "l4", "work"); !rec.Unusable() || !rec.ResetsAt.Equal(reset.UTC()) || !slices.Equal(rec.LimitFamilies(), []string{"opus"}) {
 		t.Fatalf("an older result took from the limit: %+v", rec)
 	}
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Sonnet limit", ResetsAt: &later, Source: models.HealthSourceCheck, Observed: &older})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Sonnet limit", ResetsAt: &later, Source: HealthSourceCheck, Observed: &older})
 	if rec := healthState(s, "l4", "work"); !rec.ResetsAt.Equal(later) || !slices.Equal(rec.LimitFamilies(), []string{"opus", "sonnet"}) {
 		t.Fatalf("an older failure's later reset and family were lost: %+v", rec)
 	}
@@ -193,24 +222,24 @@ func TestUsageLimitRuleOlderResultOnlyAdds(t *testing.T) {
 
 // A failure that did not reach the quota (a timeout) leaves the Opus limit, so a later Sonnet pass cannot admit Opus.
 func TestUsageLimitRuleOtherFailureKeepsLimit(t *testing.T) {
-	s, _ := launcherHealthHubOn(t, newStorelessService)
+	s, _ := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	reset := time.Now().Add(7 * 24 * time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceCheck})
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: models.HealthSourceCheck})
-	if rec := healthState(s, "l4", "work"); !rec.Unusable() || rec.Kind != models.ErrKindUsageLimit || !slices.Equal(rec.LimitFamilies(), []string{"opus"}) {
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "context deadline exceeded", Source: HealthSourceCheck})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: HealthSourceCheck})
+	if rec := healthState(s, "l4", "work"); !rec.Unusable() || rec.Kind != ErrKindUsageLimit || !slices.Equal(rec.LimitFamilies(), []string{"opus"}) {
 		t.Fatalf("a timeout erased the Opus limit: %+v", rec)
 	}
 }
 
 // A record written before limit_models keeps its family from the error's words.
 func TestUsageLimitRuleLegacyRecordKeepsFamily(t *testing.T) {
-	s, _ := launcherHealthHubOn(t, newStorelessService)
+	s, _ := launcherHealthHubOnL2(t, newStorelessService)
 	reset := time.Now().Add(time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
-	editHealth(s, "l4", "work", func(r *models.LauncherHealth) { r.LimitModels = nil })
-	s.models().RecordHealth(context.Background(), "l4", "work", models.HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: models.HealthSourceCheck})
+	editHealth(s, "l4", "work", func(r *LauncherHealth) { r.LimitModels = nil })
+	s.RecordHealth(context.Background(), "l4", "work", HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: HealthSourceCheck})
 	if rec := healthState(s, "l4", "work"); !rec.Unusable() {
 		t.Fatalf("a Sonnet pass cleared a legacy Opus record: %+v", rec)
 	}
@@ -219,15 +248,15 @@ func TestUsageLimitRuleLegacyRecordKeepsFamily(t *testing.T) {
 // An agent's turn that meets the Opus limit with a later reset is not "known already" for being before another
 // family's reset: once Sonnet's pass clears Sonnet, Opus holds until its own new reset.
 func TestUsageLimitRuleTurnLimitKeepsItsFamilysReset(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	soon, mid, week := time.Now().Add(time.Hour), time.Now().UTC().Add(72*time.Hour).Truncate(time.Second), time.Now().Add(7*24*time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &soon)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Sonnet limit", Kind: models.ErrKindUsageLimit, ResetsAt: &week, Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Sonnet limit", Kind: ErrKindUsageLimit, ResetsAt: &week, Source: HealthSourceSession})
 	f.setSessions("l4", proto.Session{SessionID: "s1", Launcher: "work", Status: proto.StatusIdle, State: proto.StateUnread, UpdatedAt: time.Now(),
 		TurnError: "You've hit your Opus limit", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: &mid})
-	s.models().LauncherLimitTurnEnded(ctx, "l4", "s1")
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: models.HealthSourceCheck})
+	s.LauncherLimitTurnEnded(ctx, "l4", "s1")
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: HealthSourceCheck})
 	if rec := healthState(s, "l4", "work"); rec.ResetsAt == nil || !rec.ResetsAt.Equal(mid) || !slices.Equal(rec.LimitFamilies(), []string{"opus"}) {
 		t.Fatalf("the turn's later Opus reset was dropped: %+v", rec)
 	}
@@ -236,21 +265,21 @@ func TestUsageLimitRuleTurnLimitKeepsItsFamilysReset(t *testing.T) {
 // limit_resets and the unknown resets survive a restart; rev does not, and a probe in the new process compares against
 // the version it read there.
 func TestUsageLimitRuleRestartKeepsFamilyResets(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
 	reset := time.Now().UTC().Add(7 * 24 * time.Hour)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Opus limit", ResetsAt: &reset, Source: models.HealthSourceSession})
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Sonnet limit", Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Opus limit", ResetsAt: &reset, Source: HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Sonnet limit", Source: HealthSourceSession})
 	restarted := reloadHealthService(t, s, f)
 	loaded := healthState(restarted, "l4", "work")
 	if loaded.Rev != 0 || !slices.Equal(loaded.LimitFamilies(), []string{"opus", "sonnet"}) || !loaded.LimitResets["opus"].Equal(reset) || loaded.ResetsAt != nil {
 		t.Fatalf("reloaded: %+v", loaded)
 	}
-	partial := restarted.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Model: "claude-opus-4-1", Source: models.HealthSourceCheck, Observed: &loaded})
+	partial := restarted.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Model: "claude-opus-4-1", Source: HealthSourceCheck, Observed: &loaded})
 	if partial.Rev == 0 || !partial.Unusable() || !slices.Equal(partial.LimitFamilies(), []string{"sonnet"}) || partial.ResetsAt != nil {
 		t.Fatalf("a current pass after the restart: %+v", partial)
 	}
-	if stale := restarted.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: models.HealthSourceCheck, Observed: &loaded}); !stale.Unusable() || stale.Rev != partial.Rev {
+	if stale := restarted.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: HealthSourceCheck, Observed: &loaded}); !stale.Unusable() || stale.Rev != partial.Rev {
 		t.Fatalf("a pass against the version before was taken: %+v", stale)
 	}
 }
@@ -261,21 +290,21 @@ func TestUsageLimitRuleRestartKeepsFamilyResets(t *testing.T) {
 func TestUsageLimitRuleLegacyResetSurvivesBareFailure(t *testing.T) {
 	for name, modelList := range map[string][]string{"main": nil, "first commit": {"opus"}} {
 		t.Run(name, func(t *testing.T) {
-			s, f := launcherHealthHub(t)
+			s, f := launcherHealthHubL2(t)
 			ctx := context.Background()
 			reset := time.Now().UTC().Add(7 * 24 * time.Hour)
-			legacy := map[string]any{"machine": "l4", "launcher": "work", "state": models.HealthFailing, "kind": models.ErrKindUsageLimit,
-				"error": "You've hit your Opus limit", "checked_at": time.Now().UTC().Add(-time.Minute), "source": models.HealthSourceSession, "resets_at": reset}
+			legacy := map[string]any{"machine": "l4", "launcher": "work", "state": HealthFailing, "kind": ErrKindUsageLimit,
+				"error": "You've hit your Opus limit", "checked_at": time.Now().UTC().Add(-time.Minute), "source": HealthSourceSession, "resets_at": reset}
 			if modelList != nil {
 				legacy["limit_models"] = modelList
 			}
-			if err := s.store().PutSetting(ctx, models.LaunchersHealthKey, map[string]any{"records": []any{legacy}}); err != nil {
+			if err := s.host.Store().PutSetting(ctx, LaunchersHealthKey, map[string]any{"records": []any{legacy}}); err != nil {
 				t.Fatal(err)
 			}
 			reloaded := reloadHealthService(t, s, f)
-			after := reloaded.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "usage limit reached", Source: models.HealthSourceCheck})
-			editHealth(reloaded, "l4", "work", func(r *models.LauncherHealth) { r.CheckedAt = time.Now().Add(-models.HealthStale - time.Minute) })
-			if _, bad := reloaded.models().LauncherUnusable(ctx, "l4", "work"); after.ResetsAt == nil || !after.ResetsAt.Equal(reset) || !after.LimitResets["opus"].Equal(reset) || !bad {
+			after := reloaded.RecordHealth(ctx, "l4", "work", HealthResult{Err: "usage limit reached", Source: HealthSourceCheck})
+			editHealth(reloaded, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-HealthStale - time.Minute) })
+			if _, bad := reloaded.LauncherUnusable(ctx, "l4", "work"); after.ResetsAt == nil || !after.ResetsAt.Equal(reset) || !after.LimitResets["opus"].Equal(reset) || !bad {
 				t.Fatalf("a bare failure dropped the persisted reset: %+v, still refused %v", after, bad)
 			}
 		})
@@ -285,19 +314,19 @@ func TestUsageLimitRuleLegacyResetSurvivesBareFailure(t *testing.T) {
 // A turn that repeats a family's known limit is nothing new, whatever another family's reset: it neither refreshes
 // the evidence nor delays the next probe.
 func TestUsageLimitRuleDuplicateTurnWithUnknownSibling(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	reset := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Opus limit", ResetsAt: &reset, Source: models.HealthSourceSession})
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Sonnet limit", Source: models.HealthSourceSession})
-	editHealth(s, "l4", "work", func(r *models.LauncherHealth) { r.CheckedAt = time.Now().Add(-time.Minute) })
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Opus limit", ResetsAt: &reset, Source: HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Sonnet limit", Source: HealthSourceSession})
+	editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-time.Minute) })
 	before := healthState(s, "l4", "work")
 	f.setSessions("l4", proto.Session{SessionID: "dup", Launcher: "work", Status: proto.StatusIdle, State: proto.StateUnread,
 		UpdatedAt: time.Now().Add(-time.Minute), TurnError: "You've hit your Opus limit", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: &reset})
-	s.models().LauncherLimitTurnSettled(ctx, "l4", "dup")
+	s.LauncherLimitTurnSettled(ctx, "l4", "dup")
 	after := healthState(s, "l4", "work")
 	f.checks["l4/work"] = proto.LauncherCheck{OK: true, Model: "claude-opus-4-1"}
-	s.models().LauncherUnusableNow(ctx, "l4", "work")
+	s.LauncherUnusableNow(ctx, "l4", "work")
 	if after.Rev != before.Rev || !after.CheckedAt.Equal(before.CheckedAt) || checkedCount(f, "l4/work") != 1 {
 		t.Fatalf("a repeated Opus turn refreshed the record (rev %d → %d) and held off the probe (%d probes)", before.Rev, after.Rev, checkedCount(f, "l4/work"))
 	}
@@ -315,47 +344,47 @@ func TestUsageLimitRuleFoldTable(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		rec     models.LauncherHealth
+		rec     LauncherHealth
 		event   limit
 		want    limit
 		changed bool
 	}{
-		{"no family, later reset", models.LauncherHealth{ResetsAt: at(h1)}, limit{agg: at(d3)}, limit{agg: at(d3)}, true},
-		{"no family, unknown learns reset", models.LauncherHealth{}, limit{agg: at(h1)}, limit{agg: at(h1)}, true},
-		{"no family, unknown says nothing", models.LauncherHealth{ResetsAt: at(h1)}, limit{}, limit{agg: at(h1)}, false},
-		{"bare later reset moves known resets only", models.LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": h1}},
+		{"no family, later reset", LauncherHealth{ResetsAt: at(h1)}, limit{agg: at(d3)}, limit{agg: at(d3)}, true},
+		{"no family, unknown learns reset", LauncherHealth{}, limit{agg: at(h1)}, limit{agg: at(h1)}, true},
+		{"no family, unknown says nothing", LauncherHealth{ResetsAt: at(h1)}, limit{}, limit{agg: at(h1)}, false},
+		{"bare later reset moves known resets only", LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": h1}},
 			limit{agg: at(d3)}, limit{[]string{"opus", "sonnet"}, map[string]time.Time{"opus": d3}, nil}, true},
-		{"bare earlier reset says nothing", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
+		{"bare earlier reset says nothing", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
 			limit{agg: at(h1)}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, false},
-		{"bare unknown says nothing", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
+		{"bare unknown says nothing", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
 			limit{}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, false},
-		{"new family with unknown reset", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
+		{"new family with unknown reset", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
 			limit{families: []string{"sonnet"}}, limit{[]string{"opus", "sonnet"}, map[string]time.Time{"opus": h1}, nil}, true},
-		{"own family, later reset", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
+		{"own family, later reset", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
 			limit{[]string{"opus"}, nil, at(d3)}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, true},
-		{"own family, earlier reset", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
+		{"own family, earlier reset", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": d3}, ResetsAt: at(d3)},
 			limit{[]string{"opus"}, nil, at(h1)}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, false},
-		{"own family, unknown reset", models.LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
+		{"own family, unknown reset", LauncherHealth{LimitModels: []string{"opus"}, LimitResets: map[string]time.Time{"opus": h1}, ResetsAt: at(h1)},
 			limit{families: []string{"opus"}}, limit{[]string{"opus"}, map[string]time.Time{"opus": h1}, at(h1)}, false},
-		{"unknown family learns its reset", models.LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": h1}},
+		{"unknown family learns its reset", LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": h1}},
 			limit{[]string{"sonnet"}, nil, at(d3)}, limit{[]string{"opus", "sonnet"}, map[string]time.Time{"opus": h1, "sonnet": d3}, at(d3)}, true},
-		{"passed reset named again is a new limit", models.LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": past}},
+		{"passed reset named again is a new limit", LauncherHealth{LimitModels: []string{"opus", "sonnet"}, LimitResets: map[string]time.Time{"opus": past}},
 			limit{families: []string{"opus"}}, limit{[]string{"opus", "sonnet"}, nil, nil}, true},
-		{"no-family limit named: its reset is a floor", models.LauncherHealth{ResetsAt: at(d3)},
+		{"no-family limit named: its reset is a floor", LauncherHealth{ResetsAt: at(d3)},
 			limit{[]string{"opus"}, nil, at(h1)}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, true},
-		{"no-family limit named with unknown reset", models.LauncherHealth{ResetsAt: at(d3)},
+		{"no-family limit named with unknown reset", LauncherHealth{ResetsAt: at(d3)},
 			limit{families: []string{"opus"}}, limit{[]string{"opus"}, nil, nil}, true},
-		{"main's format, nothing new", models.LauncherHealth{Error: "You've hit your Opus limit", ResetsAt: at(d3)},
+		{"main's format, nothing new", LauncherHealth{Error: "You've hit your Opus limit", ResetsAt: at(d3)},
 			limit{[]string{"opus"}, nil, at(d3)}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, false},
-		{"first commit's format, bare failure", models.LauncherHealth{LimitModels: []string{"opus"}, ResetsAt: at(d3)},
+		{"first commit's format, bare failure", LauncherHealth{LimitModels: []string{"opus"}, ResetsAt: at(d3)},
 			limit{}, limit{[]string{"opus"}, map[string]time.Time{"opus": d3}, at(d3)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := tc.rec
-			rec.Kind = models.ErrKindUsageLimit
-			changed := models.FoldLimit(&rec, tc.event.families, tc.event.agg)
+			rec.Kind = ErrKindUsageLimit
+			changed := FoldLimit(&rec, tc.event.families, tc.event.agg)
 			if changed != tc.changed || !slices.Equal(rec.LimitModels, tc.want.families) ||
-				!maps.EqualFunc(rec.LimitResets, tc.want.resets, time.Time.Equal) || !models.SameReset(rec.ResetsAt, tc.want.agg) {
+				!maps.EqualFunc(rec.LimitResets, tc.want.resets, time.Time.Equal) || !SameReset(rec.ResetsAt, tc.want.agg) {
 				t.Fatalf("changed=%v models=%v resets=%v reset=%v; want changed=%v %+v", changed, rec.LimitModels, rec.LimitResets, rec.ResetsAt, tc.changed, tc.want)
 			}
 		})
@@ -364,30 +393,30 @@ func TestUsageLimitRuleFoldTable(t *testing.T) {
 
 // The event rows of the design table: what advances the record's rev and check time, and what is dropped.
 func TestUsageLimitRuleEventRevisions(t *testing.T) {
-	s, _ := launcherHealthHubOn(t, newStorelessService)
+	s, _ := launcherHealthHubOnL2(t, newStorelessService)
 	ctx := context.Background()
 	reset := time.Now().Add(time.Hour)
 	seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
-	step := func(name string, r models.HealthResult, advances, fresh bool) models.LauncherHealth {
+	step := func(name string, r HealthResult, advances, fresh bool) LauncherHealth {
 		t.Helper()
 		before := healthState(s, "l4", "work")
-		after := s.models().RecordHealth(ctx, "l4", "work", r)
+		after := s.RecordHealth(ctx, "l4", "work", r)
 		if (after.Rev != before.Rev) != advances || !after.CheckedAt.Equal(before.CheckedAt) != fresh {
 			t.Fatalf("%s: rev %d → %d, checked %v → %v; want advance=%v fresh=%v", name, before.Rev, after.Rev, before.CheckedAt, after.CheckedAt, advances, fresh)
 		}
 		return after
 	}
-	older := models.LauncherHealth{CheckedAt: time.Now().Add(-time.Hour)}
-	step("older failure, nothing new", models.HealthResult{Err: "You've hit your Opus limit", Source: models.HealthSourceCheck, Observed: &older}, false, false)
-	if r := step("older failure, new family", models.HealthResult{Err: "You've hit your Sonnet limit", Source: models.HealthSourceCheck, Observed: &older}, true, false); !slices.Equal(r.LimitFamilies(), []string{"opus", "sonnet"}) {
+	older := LauncherHealth{CheckedAt: time.Now().Add(-time.Hour)}
+	step("older failure, nothing new", HealthResult{Err: "You've hit your Opus limit", Source: HealthSourceCheck, Observed: &older}, false, false)
+	if r := step("older failure, new family", HealthResult{Err: "You've hit your Sonnet limit", Source: HealthSourceCheck, Observed: &older}, true, false); !slices.Equal(r.LimitFamilies(), []string{"opus", "sonnet"}) {
 		t.Fatalf("older failure's family: %+v", r)
 	}
-	step("older pass", models.HealthResult{Ok: true, Model: "claude-opus-4", Source: models.HealthSourceCheck, Observed: &older}, false, false)
-	step("timeout", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceCheck}, false, false)
-	step("pass of no limited family", models.HealthResult{Ok: true, Model: "claude-haiku-4", Source: models.HealthSourceCheck}, false, false)
-	step("current failure", models.HealthResult{Err: "You've hit your Opus limit", Source: models.HealthSourceCheck}, true, true)
-	step("pass of one family", models.HealthResult{Ok: true, Model: "claude-opus-4", Source: models.HealthSourceCheck}, true, true)
-	if r := step("pass of the last family", models.HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: models.HealthSourceCheck}, true, true); r.State != models.HealthOK || r.LimitModels != nil || r.LimitResets != nil || r.ResetsAt != nil {
+	step("older pass", HealthResult{Ok: true, Model: "claude-opus-4", Source: HealthSourceCheck, Observed: &older}, false, false)
+	step("timeout", HealthResult{Err: "context deadline exceeded", Source: HealthSourceCheck}, false, false)
+	step("pass of no limited family", HealthResult{Ok: true, Model: "claude-haiku-4", Source: HealthSourceCheck}, false, false)
+	step("current failure", HealthResult{Err: "You've hit your Opus limit", Source: HealthSourceCheck}, true, true)
+	step("pass of one family", HealthResult{Ok: true, Model: "claude-opus-4", Source: HealthSourceCheck}, true, true)
+	if r := step("pass of the last family", HealthResult{Ok: true, Model: "claude-sonnet-4-5", Source: HealthSourceCheck}, true, true); r.State != HealthOK || r.LimitModels != nil || r.LimitResets != nil || r.ResetsAt != nil {
 		t.Fatalf("after the last family's pass: %+v", r)
 	}
 }
@@ -397,28 +426,28 @@ func TestUsageLimitRuleEventRevisions(t *testing.T) {
 func TestUsageLimitRuleRepeatedUnknownResetTurn(t *testing.T) {
 	for name, opus := range map[string]bool{"alone": false, "beside a known reset": true} {
 		t.Run(name, func(t *testing.T) {
-			s, f := launcherHealthHubOn(t, newStorelessService)
+			s, f := launcherHealthHubOnL2(t, newStorelessService)
 			ctx := context.Background()
 			if opus {
 				reset := time.Now().Add(time.Hour)
 				seedUsageLimit(t, s, "l4", "You've hit your Opus limit", &reset)
 			}
 			f.setSessions("l4", familyLimitTurn("s1", "You've hit your Sonnet limit", time.Now().Add(-time.Minute), nil))
-			s.models().LauncherLimitTurnSettled(ctx, "l4", "s1")
+			s.LauncherLimitTurnSettled(ctx, "l4", "s1")
 			first := healthState(s, "l4", "work")
 			if !slices.Contains(first.LimitFamilies(), "sonnet") || !first.Unusable() {
 				t.Fatalf("the first turn was not recorded: %+v", first)
 			}
 			for _, at := range []time.Time{time.Now().Add(-time.Minute), time.Now()} {
 				f.setSessions("l4", familyLimitTurn("s1", "You've hit your Sonnet limit", at, nil))
-				s.models().LauncherLimitTurnSettled(ctx, "l4", "s1")
+				s.LauncherLimitTurnSettled(ctx, "l4", "s1")
 			}
 			if again := healthState(s, "l4", "work"); again.Rev != first.Rev || !again.CheckedAt.Equal(first.CheckedAt) {
 				t.Fatalf("a repeated turn changed the record: rev %d → %d, checked %v → %v", first.Rev, again.Rev, first.CheckedAt, again.CheckedAt)
 			}
 			// Its evidence still from the first turn, the next start probes it at once.
 			f.checks["l4/work"] = proto.LauncherCheck{Error: "You've hit your Sonnet limit"}
-			if _, bad := s.models().LauncherUnusableNow(ctx, "l4", "work"); !bad || checkedCount(f, "l4/work") != 1 {
+			if _, bad := s.LauncherUnusableNow(ctx, "l4", "work"); !bad || checkedCount(f, "l4/work") != 1 {
 				t.Fatalf("after repeated turns: bad=%v probes=%d", bad, checkedCount(f, "l4/work"))
 			}
 		})
@@ -429,26 +458,26 @@ func TestUsageLimitRuleRepeatedUnknownResetTurn(t *testing.T) {
 // healthStale after the turn, and a turn older than that is not recorded. A reset further off than healthLimitMax is
 // misread and counts as none; a turn's time ahead of the hub's clock counts as now.
 func TestUsageLimitRuleUnknownResetTurnLifetime(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		now := time.Now()
-		misread := now.Add(models.HealthLimitMax + 24*time.Hour)
+		misread := now.Add(HealthLimitMax + 24*time.Hour)
 		f.setSessions("l4",
 			familyLimitTurn("fresh", "You've hit your Sonnet limit", now, nil),
-			familyLimitTurn("old", "You've hit your Sonnet limit", now.Add(-models.HealthStale+time.Hour), nil),
-			familyLimitTurn("stale", "You've hit your Sonnet limit", now.Add(-models.HealthStale-time.Minute), nil),
-			familyLimitTurn("misread", "You've hit your Sonnet limit", now.Add(-models.HealthStale+2*time.Hour), &misread),
+			familyLimitTurn("old", "You've hit your Sonnet limit", now.Add(-HealthStale+time.Hour), nil),
+			familyLimitTurn("stale", "You've hit your Sonnet limit", now.Add(-HealthStale-time.Minute), nil),
+			familyLimitTurn("misread", "You've hit your Sonnet limit", now.Add(-HealthStale+2*time.Hour), &misread),
 			familyLimitTurn("ahead", "You've hit your Sonnet limit", now.Add(time.Hour), nil))
-		settle := func(sid string) models.LauncherHealth {
+		settle := func(sid string) LauncherHealth {
 			t.Helper()
-			target := s.models().ResolveHealthTarget(ctx, "l4", "work")
-			s.models().HealthState().Mu.Lock()
-			if r, _ := s.models().HealthState().RecordFor("l4", "work", target); r != nil {
-				r.State = models.HealthOK // the limit before is over: the turn starts a record of its own
+			target := s.ResolveHealthTarget(ctx, "l4", "work")
+			s.HealthState().Mu.Lock()
+			if r, _ := s.HealthState().RecordFor("l4", "work", target); r != nil {
+				r.State = HealthOK // the limit before is over: the turn starts a record of its own
 			}
-			s.models().HealthState().Mu.Unlock()
-			s.models().LauncherLimitTurnSettled(ctx, "l4", sid)
+			s.HealthState().Mu.Unlock()
+			s.LauncherLimitTurnSettled(ctx, "l4", sid)
 			return healthState(s, "l4", "work")
 		}
 		if r := settle("stale"); r.State != "" {
@@ -458,21 +487,21 @@ func TestUsageLimitRuleUnknownResetTurnLifetime(t *testing.T) {
 			sid  string
 			want time.Time
 		}{
-			{"fresh", now}, {"old", now.Add(-models.HealthStale + time.Hour)}, {"misread", now.Add(-models.HealthStale + 2*time.Hour)}, {"ahead", now},
+			{"fresh", now}, {"old", now.Add(-HealthStale + time.Hour)}, {"misread", now.Add(-HealthStale + 2*time.Hour)}, {"ahead", now},
 		} {
 			r := settle(c.sid)
-			if r.Kind != models.ErrKindUsageLimit || r.Source != models.HealthSourceSession || !slices.Equal(r.LimitFamilies(), []string{"sonnet"}) || r.ResetsAt != nil ||
+			if r.Kind != ErrKindUsageLimit || r.Source != HealthSourceSession || !slices.Equal(r.LimitFamilies(), []string{"sonnet"}) || r.ResetsAt != nil ||
 				!r.CheckedAt.Equal(c.want) || !r.Unusable() {
 				t.Fatalf("%s: %+v, want checked at %v", c.sid, r, c.want)
 			}
 		}
 		settle("old")
 		time.Sleep(time.Hour - time.Minute) // sleep-ok: the fake clock of a synctest bubble, no wall time
-		if _, bad := s.models().LauncherUnusable(ctx, "l4", "work"); !bad {
+		if _, bad := s.LauncherUnusable(ctx, "l4", "work"); !bad {
 			t.Fatal("the old turn's limit ended before healthStale after the turn")
 		}
 		time.Sleep(2 * time.Minute) // sleep-ok: the fake clock of a synctest bubble, no wall time
-		if r, bad := s.models().LauncherUnusable(ctx, "l4", "work"); bad {
+		if r, bad := s.LauncherUnusable(ctx, "l4", "work"); bad {
 			t.Fatalf("the old turn's limit outlived healthStale after the turn: %+v", r)
 		}
 	})
@@ -481,33 +510,33 @@ func TestUsageLimitRuleUnknownResetTurnLifetime(t *testing.T) {
 // A family whose reset is unknown makes the record's reset unknown, but takes nothing from another family's known
 // reset: once the unknown family's evidence is stale, Opus's weekly limit still holds until its own reset.
 func TestUsageLimitRuleUnknownFamilyKeepsOtherFamilysReset(t *testing.T) {
-	s, f := launcherHealthHubOn(t, newStorelessService)
+	s, f := launcherHealthHubOnL2(t, newStorelessService)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		week := time.Now().UTC().Add(7 * 24 * time.Hour)
-		s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "You've hit your Opus limit", ResetsAt: &week, Source: models.HealthSourceSession, Kind: models.ErrKindUsageLimit})
+		s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "You've hit your Opus limit", ResetsAt: &week, Source: HealthSourceSession, Kind: ErrKindUsageLimit})
 		f.setSessions("l4", familyLimitTurn("s1", "You've hit your Sonnet limit", time.Now(), nil))
-		s.models().LauncherLimitTurnSettled(ctx, "l4", "s1")
+		s.LauncherLimitTurnSettled(ctx, "l4", "s1")
 		if r := healthState(s, "l4", "work"); !slices.Equal(r.LimitFamilies(), []string{"opus", "sonnet"}) || r.ResetsAt != nil {
 			t.Fatalf("the Sonnet turn was not added: %+v", r)
 		}
-		time.Sleep(models.HealthStale + time.Hour) // sleep-ok: the fake clock of a synctest bubble, no wall time
-		if r, bad := s.models().LauncherUnusable(ctx, "l4", "work"); !bad || !r.LimitResets["opus"].Equal(week) {
+		time.Sleep(HealthStale + time.Hour) // sleep-ok: the fake clock of a synctest bubble, no wall time
+		if r, bad := s.LauncherUnusable(ctx, "l4", "work"); !bad || !r.LimitResets["opus"].Equal(week) {
 			t.Fatalf("Opus's weekly limit ended with Sonnet's evidence: bad=%v %+v", bad, r)
 		}
 		// Held by Opus's reset alone, the record's evidence is stale: a new Sonnet turn renews it, once.
 		for range 2 {
 			before := healthState(s, "l4", "work")
 			f.setSessions("l4", familyLimitTurn("s1", "You've hit your Sonnet limit", time.Now(), nil))
-			s.models().LauncherLimitTurnSettled(ctx, "l4", "s1")
+			s.LauncherLimitTurnSettled(ctx, "l4", "s1")
 			after := healthState(s, "l4", "work")
-			if renewed := before.CheckedAt.Before(time.Now().Add(-models.HealthStale)); (after.Rev != before.Rev) != renewed ||
+			if renewed := before.CheckedAt.Before(time.Now().Add(-HealthStale)); (after.Rev != before.Rev) != renewed ||
 				renewed && !after.CheckedAt.Equal(time.Now()) {
 				t.Fatalf("a Sonnet turn on stale evidence: renewed=%v, rev %d → %d, checked %v → %v", renewed, before.Rev, after.Rev, before.CheckedAt, after.CheckedAt)
 			}
 		}
 		time.Sleep(time.Until(week.Add(time.Minute))) // sleep-ok: the fake clock of a synctest bubble, no wall time
-		if r, bad := s.models().LauncherUnusable(ctx, "l4", "work"); bad {
+		if r, bad := s.LauncherUnusable(ctx, "l4", "work"); bad {
 			t.Fatalf("held past every known reset with stale evidence: %+v", r)
 		}
 	})

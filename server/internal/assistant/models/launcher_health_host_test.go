@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_launcher
-
-package assistant
+package models
 
 import (
 	"context"
@@ -8,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -16,20 +13,58 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// pointDefaultAt is the root's pointDefaultAt (launcher_health_test, kept there for the root's own tests): name made
+// the launcher Model settings › Agents runs with no pick, and the machine made to list it: every other launcher is
+// then one the pickers may hide.
+func pointDefaultAt(t *testing.T, s *Component, f *serviceHost, name string) {
+	t.Helper()
+	f.mu.Lock()
+	if !slices.ContainsFunc(f.launcherList, func(l proto.Launcher) bool { return l.Name == name }) {
+		f.launcherList = append(f.launcherList, proto.Launcher{Name: name})
+	}
+	f.mu.Unlock()
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{Provider: "launcher." + name})
+}
+
+// unavailableAt is the root's unavailableAt (launcher_health_test, kept there for the root's own tests): what GET path
+// lists off (`unavailable`), by name, asked in lang, as the root's ServeHTTP hands the request to the routes.
+func unavailableAt(t *testing.T, s *Component, path, lang string) map[string]UnavailableLauncher {
+	t.Helper()
+	var body struct {
+		Unavailable []UnavailableLauncher `json:"unavailable"`
+	}
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Accept-Language", lang)
+	w := httptest.NewRecorder()
+	s.host.(*serviceHost).ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("GET %s: %d %s", path, w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	out := map[string]UnavailableLauncher{}
+	for _, u := range body.Unavailable {
+		out[u.Name] = u
+	}
+	return out
+}
+
 // A launcher that is not the configured default is hidden while its latest check fails, and comes back when one passes.
 func TestPickerHidesAFailedLauncherThatIsNotTheDefault(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	pointDefaultAt(t, s, f, "other")
 	f.mu.Lock()
 	f.checks["l4/work"] = proto.LauncherCheck{Error: `API Error: 401 invalid api key`}
 	f.mu.Unlock()
-	s.models().HealthRound(context.Background(), true)
+	s.HealthRound(context.Background(), true)
 	if names := launcherNamesAt(t, s, "/api/v1/machines/l4/launchers"); slices.Contains(names, "work") {
 		t.Fatalf("picker offers a launcher that failed its check: %v", names)
 	}
@@ -45,15 +80,15 @@ func TestPickerHidesAFailedLauncherThatIsNotTheDefault(t *testing.T) {
 // stays out of the launchers (and so of the presets). It goes back to the launchers when a check passes. The configured
 // default stays listed with its record, never in both; the main chat also lists failed launchers as unavailable.
 func TestNewAgentListsAFailedLauncherAsUnavailable(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	pointDefaultAt(t, s, f, "other")
 	f.mu.Lock()
 	f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "antigravity", Agent: "agy", DisplayName: "Antigravity"})
 	f.checks["l4/work"] = proto.LauncherCheck{Error: "API Error: 401 invalid api key"}
 	f.mu.Unlock()
 	ctx := context.Background()
-	s.models().HealthRound(ctx, true)
-	s.models().RecordHealth(ctx, "l4", "agy", models.HealthResult{Err: "Method not found: session/set_mode", Source: models.HealthSourceStart})
+	s.HealthRound(ctx, true)
+	s.RecordHealth(ctx, "l4", "agy", HealthResult{Err: "Method not found: session/set_mode", Source: HealthSourceStart})
 
 	for _, tc := range []struct{ lang, work, agy string }{
 		{"en", "Its key or sign-in was rejected in its last check on l4: API Error: 401 invalid api key",
@@ -65,20 +100,20 @@ func TestNewAgentListsAFailedLauncherAsUnavailable(t *testing.T) {
 	} {
 		got := unavailableAt(t, s, "/api/v1/machines/l4/launchers", tc.lang)
 		work, agy := got["work"], got["agy"]
-		if work.Code != models.UnavailableUnhealthy || work.Kind != "launcher" || work.Reason != tc.work {
+		if work.Code != UnavailableUnhealthy || work.Kind != "launcher" || work.Reason != tc.work {
 			t.Errorf("%s: work: %+v", tc.lang, work)
 		}
-		if agy.Code != models.UnavailableUnhealthy || agy.Agent != "agy" || agy.DisplayName != "Antigravity" || agy.Reason != tc.agy {
+		if agy.Code != UnavailableUnhealthy || agy.Agent != "agy" || agy.DisplayName != "Antigravity" || agy.Reason != tc.agy {
 			t.Errorf("%s: agy: %+v", tc.lang, agy)
 		}
 	}
 	if names := launcherNamesAt(t, s, "/api/v1/machines/l4/launchers?purpose=agent.new"); slices.Contains(names, "work") || slices.Contains(names, "agy") {
 		t.Fatalf("New Agent offers a launcher that failed its check: %v", names)
 	}
-	if got := unavailableAt(t, s, "/api/v1/machines/l4/launchers?purpose=agent.new", "en"); got["work"].Code != models.UnavailableUnhealthy {
+	if got := unavailableAt(t, s, "/api/v1/machines/l4/launchers?purpose=agent.new", "en"); got["work"].Code != UnavailableUnhealthy {
 		t.Fatalf("purpose=agent.new does not list work as unavailable: %+v", got)
 	}
-	if got := unavailableAt(t, s, "/api/v1/machines/l4/launchers?purpose=assistant", "en"); got["work"].Code != models.UnavailableUnhealthy {
+	if got := unavailableAt(t, s, "/api/v1/machines/l4/launchers?purpose=assistant", "en"); got["work"].Code != UnavailableUnhealthy {
 		t.Fatalf("the main chat omitted the failed compatible launcher: %+v", got)
 	}
 	if got := unavailableAt(t, s, "/api/v1/machines/server/launchers", "en"); len(got) != 0 {
@@ -110,9 +145,9 @@ func TestNewAgentListsAFailedLauncherAsUnavailable(t *testing.T) {
 // line is clipped to one short line.
 func TestUnhealthyUnavailableWordsEachClass(t *testing.T) {
 	long := strings.Repeat("x", 400) + "\nsecond line"
-	got := models.UnhealthyUnavailable(i18n.En, "box", []models.UnhealthyLauncher{
-		{ConfiguredLauncher: ConfiguredLauncher{Launcher: proto.Launcher{Name: "a"}, AgentType: "codex"}, Record: models.LauncherHealth{Kind: models.ErrKindUsageLimit}},
-		{ConfiguredLauncher: ConfiguredLauncher{Launcher: proto.Launcher{Name: "b"}}, Record: models.LauncherHealth{Kind: "something_new", Error: long}},
+	got := UnhealthyUnavailable(i18n.En, "box", []UnhealthyLauncher{
+		{ConfiguredLauncher: assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: "a"}, AgentType: "codex"}, Record: LauncherHealth{Kind: ErrKindUsageLimit}},
+		{ConfiguredLauncher: assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: "b"}}, Record: LauncherHealth{Kind: "something_new", Error: long}},
 	})
 	if len(got) != 2 || got[0].Reason != "Reached its subscription usage limit on box" || got[0].Agent != "codex" {
 		t.Fatalf("usage limit: %+v", got)
@@ -120,9 +155,9 @@ func TestUnhealthyUnavailableWordsEachClass(t *testing.T) {
 	if !strings.HasPrefix(got[1].Reason, "Failed its last check on box: xxx") || strings.Contains(got[1].Reason, "\n") || len([]rune(got[1].Reason)) > 200 {
 		t.Fatalf("unknown class with a long line: %q", got[1].Reason)
 	}
-	for _, kind := range []string{models.ErrKindAuth, models.ErrKindModelRoute, models.ErrKindCLIOutdated, models.ErrKindTimeout, models.ErrKindUsageLimit, models.ErrKindUpstream, models.ErrKindOnboarding, models.ErrKindOther} {
+	for _, kind := range []string{ErrKindAuth, ErrKindModelRoute, ErrKindCLIOutdated, ErrKindTimeout, ErrKindUsageLimit, ErrKindUpstream, ErrKindOnboarding, ErrKindOther} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			if text := i18n.T(lang, models.UnhealthyReasonKey(kind), i18n.Args{"machine": "box"}); !strings.Contains(text, "box") || strings.Contains(text, "unhealthy_") {
+			if text := i18n.T(lang, UnhealthyReasonKey(kind), i18n.Args{"machine": "box"}); !strings.Contains(text, "box") || strings.Contains(text, "unhealthy_") {
 				t.Errorf("%s %s: %q", kind, lang, text)
 			}
 		}
@@ -132,7 +167,7 @@ func TestUnhealthyUnavailableWordsEachClass(t *testing.T) {
 // A launcher never checked is offered as before (#4437): no result is not a failure, and the checks are off unless the
 // manager turns them on.
 func TestLauncherPickerKeepsWhatWasNeverChecked(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	f.mu.Lock()
 	f.launcherList = append(f.launcherList, proto.Launcher{Name: "fresh"})
 	f.mu.Unlock()
@@ -140,7 +175,7 @@ func TestLauncherPickerKeepsWhatWasNeverChecked(t *testing.T) {
 	if names := launcherNamesAt(t, s, "/api/v1/machines/server/launchers"); !slices.Contains(names, "fresh") {
 		t.Fatalf("picker hides a launcher never checked: %v", names)
 	}
-	if r, ok := s.models().LauncherHealth(context.Background(), "server", "fresh"); ok {
+	if r, ok := s.LauncherHealth(context.Background(), "server", "fresh"); ok {
 		t.Fatalf("never checked, yet a record: %+v", r)
 	}
 }
@@ -148,17 +183,17 @@ func TestLauncherPickerKeepsWhatWasNeverChecked(t *testing.T) {
 // A health store that cannot be read hides nothing: the records are read lazily, so a hub that just restarted (or a
 // database that is briefly away) must not empty the pickers (#4437).
 func TestLauncherPickerHidesNothingWhenTheRecordsCannotBeRead(t *testing.T) {
-	st := &memStore{}
-	s, f := launcherHealthHubOn(t, func(t *testing.T, f *fakeHub) *Service { return newServiceOn(t, f, st) })
+	st := &platformtest.MemStore{}
+	s, f := launcherHealthHubOnL2(t, func(t *testing.T, f *serviceHost) *Component { return newServiceOn(t, f, st) })
 	pointDefaultAt(t, s, f, "other")
 	f.checks["l4/work"] = proto.LauncherCheck{Error: `API Error: 400 Bare Claude model name cannot be routed`}
-	s.models().HealthRound(context.Background(), true)
+	s.HealthRound(context.Background(), true)
 	if names := launcherNamesAt(t, s, "/api/v1/machines/l4/launchers"); slices.Contains(names, "work") {
 		t.Fatalf("picker offers a launcher recorded as blocked: %v", names)
 	}
 
-	st.FailKey(models.LaunchersHealthKey, errors.New("database is restarting"))
-	restarted, rf := launcherHealthHubOn(t, func(t *testing.T, f *fakeHub) *Service { return newServiceOn(t, f, st) })
+	st.FailKey(LaunchersHealthKey, errors.New("database is restarting"))
+	restarted, rf := launcherHealthHubOnL2(t, func(t *testing.T, f *serviceHost) *Component { return newServiceOn(t, f, st) })
 	pointDefaultAt(t, restarted, rf, "other") // the fixture's own creation pointed it back at work
 	if names := launcherNamesAt(t, restarted, "/api/v1/machines/l4/launchers"); !slices.Contains(names, "work") {
 		t.Fatalf("an unreadable store hid the launcher: %v", names)
@@ -168,11 +203,11 @@ func TestLauncherPickerHidesNothingWhenTheRecordsCannotBeRead(t *testing.T) {
 // The launcher the configuration runs with no pick stays listed even when its latest check failed, with its record:
 // the next start will use it, and the form must be able to say why it may fail instead of going silent (#4437).
 func TestPickerKeepsTheConfiguredDefaultWithItsReason(t *testing.T) {
-	s, _ := launcherHealthHub(t)
-	s.models().HealthRound(context.Background(), true)
+	s, _ := launcherHealthHubL2(t)
+	s.HealthRound(context.Background(), true)
 	var body struct {
-		Launchers []models.LauncherWithHealth `json:"launchers"`
-		Default   map[string]string           `json:"default"`
+		Launchers []LauncherWithHealth `json:"launchers"`
+		Default   map[string]string    `json:"default"`
 	}
 	raw := getJSON(t, s, "/api/v1/machines/l4/launchers")
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -181,13 +216,13 @@ func TestPickerKeepsTheConfiguredDefaultWithItsReason(t *testing.T) {
 	if body.Default["provider"] != "work" {
 		t.Fatalf("the fixture's default is not work: %s", raw)
 	}
-	var kept *models.LauncherWithHealth
+	var kept *LauncherWithHealth
 	for i, l := range body.Launchers {
 		if l.Name == "work" {
 			kept = &body.Launchers[i]
 		}
 	}
-	if kept == nil || kept.Health == nil || kept.Health.State != models.HealthBlocked || kept.Health.Kind != models.ErrKindModelRoute {
+	if kept == nil || kept.Health == nil || kept.Health.State != HealthBlocked || kept.Health.Kind != ErrKindModelRoute {
 		t.Fatalf("the configured default lost its reason: %s", raw)
 	}
 	// The same machine's main-chat list has no such default, so the failed launcher is hidden there.
@@ -199,14 +234,15 @@ func TestPickerKeepsTheConfiguredDefaultWithItsReason(t *testing.T) {
 // The machines are checked spaces apart (healthStagger): every one runs the same probe prompt, and a model gateway
 // that pins it to one upstream account serves a burst of them behind one another until each times out.
 func TestLauncherHealthStaggersMachines(t *testing.T) {
-	s, f := launcherHealthHub(t)
-	models.HealthStagger = 150 * time.Millisecond
-	synctest.Test(t, func(t *testing.T) { s.models().HealthRound(context.Background(), true) }) // the gaps on the bubble's clock
-	if len(f.checkedAt) != 3 {
+	s, f := launcherHealthHubL2(t)
+	k := checkHooksOnL2(f)
+	HealthStagger = 150 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) { s.HealthRound(context.Background(), true) }) // the gaps on the bubble's clock
+	if len(k.checkedAt) != 3 {
 		t.Fatalf("checked %v", f.checked)
 	}
-	for i := 1; i < len(f.checkedAt); i++ {
-		if gap := f.checkedAt[i].Sub(f.checkedAt[i-1]); gap < 120*time.Millisecond { // a little under for waking from the timer
+	for i := 1; i < len(k.checkedAt); i++ {
+		if gap := k.checkedAt[i].Sub(k.checkedAt[i-1]); gap < 120*time.Millisecond { // a little under for waking from the timer
 			t.Fatalf("checks %d and %d only %v apart; the machines are not staggered (%v)", i-1, i, gap, f.checked)
 		}
 	}
@@ -215,15 +251,16 @@ func TestLauncherHealthStaggersMachines(t *testing.T) {
 // A check that times out is asked once more at once: a gateway can leave one request silent while the account
 // answers the next. Only a second timeout in a row is recorded; other errors are recorded without a second check.
 func TestLauncherHealthRetriesATimeoutOnce(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	f.checks["server/work"] = proto.LauncherCheck{Error: "90 秒内没有回答；signal: killed"} // answers the next time
 	f.checks["box/work"] = proto.LauncherCheck{Error: "90 秒内没有回答"}                   // silent twice
-	f.onCheck = func(f *fakeHub) {
+	k := checkHooksOnL2(f)
+	k.onCheck = func(f *serviceHost) {
 		if n := len(f.checked); n > 0 && f.checked[n-1] == "server/work" && slices.Contains(f.checked[:n-1], "server/work") {
 			delete(f.checks, "server/work")
 		}
 	}
-	s.models().HealthRound(context.Background(), true)
+	s.HealthRound(context.Background(), true)
 	count := func(key string) int {
 		n := 0
 		for _, c := range f.checked {
@@ -233,52 +270,53 @@ func TestLauncherHealthRetriesATimeoutOnce(t *testing.T) {
 		}
 		return n
 	}
-	if r := healthState(s, "server", "work"); r.State != models.HealthOK || r.Fails != 0 || count("server/work") != 2 {
+	if r := healthState(s, "server", "work"); r.State != HealthOK || r.Fails != 0 || count("server/work") != 2 {
 		t.Fatalf("server: %+v after %d checks (%v)", r, count("server/work"), f.checked)
 	}
-	if r := healthState(s, "box", "work"); r.State != models.HealthFailing || r.Kind != models.ErrKindTimeout || r.Fails != 1 || count("box/work") != 2 {
+	if r := healthState(s, "box", "work"); r.State != HealthFailing || r.Kind != ErrKindTimeout || r.Fails != 1 || count("box/work") != 2 {
 		t.Fatalf("box: %+v after %d checks (%v)", r, count("box/work"), f.checked)
 	}
-	if r := healthState(s, "l4", "work"); r.Kind != models.ErrKindModelRoute || count("l4/work") != 1 {
+	if r := healthState(s, "l4", "work"); r.Kind != ErrKindModelRoute || count("l4/work") != 1 {
 		t.Fatalf("l4: %+v after %d checks (%v)", r, count("l4/work"), f.checked)
 	}
 }
 
 // A CLI too old is the node's to update; the launcher checks again and works.
 func TestLauncherHealthUpgradesTheCLI(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: "error: unknown option '--plugin-dir'"}
-	f.repairRes = &proto.LauncherRepair{OK: true, Output: "Successfully updated"}
-	f.onRepair = func(f *fakeHub) { delete(f.checks, "l4/work") }
-	s.models().HealthRound(context.Background(), true)
+	k := checkHooksOnL2(f)
+	k.repairRes = &proto.LauncherRepair{OK: true, Output: "Successfully updated"}
+	k.onRepair = func(f *serviceHost) { delete(f.checks, "l4/work") }
+	s.HealthRound(context.Background(), true)
 	r := healthState(s, "l4", "work")
-	if r.State != models.HealthOK || r.Repair == nil || r.Repair.Action != models.LauncherRepairUpgrade || !r.Repair.OK || len(f.repairs) != 1 || f.repairs[0]["action"] != "upgrade_cli" {
-		t.Fatalf("%+v (repairs %v)", r, f.repairs)
+	if r.State != HealthOK || r.Repair == nil || r.Repair.Action != LauncherRepairUpgrade || !r.Repair.OK || len(k.repairs) != 1 || k.repairs[0]["action"] != "upgrade_cli" {
+		t.Fatalf("%+v (repairs %v)", r, k.repairs)
 	}
 }
 
 // A fresh usage limit waits for the recheck throttle (TestUsageLimitRuleUnknownResetIsRechecked: after it); a
 // launcher missing from the terminal's shell cannot be rechecked in the probe's login shell, where it runs fine.
 func TestLauncherHealthRecheckSkipsSpecialRecords(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "usage limit reached", Source: "check"})
-	if r := healthState(s, "l4", "work"); r.Kind != models.ErrKindUsageLimit {
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "usage limit reached", Source: "check"})
+	if r := healthState(s, "l4", "work"); r.Kind != ErrKindUsageLimit {
 		t.Fatalf("seed usage_limit: %+v", r)
 	}
 	n := len(f.checked)
-	if _, note, moved := s.models().HealthDetour(ctx, f.devices[1], "work"); !moved || !strings.Contains(note, "usage limit") {
+	if _, note, moved := s.HealthDetour(ctx, f.devices[1], "work"); !moved || !strings.Contains(note, "usage limit") {
 		t.Fatalf("usage limit detour: moved=%v note=%q", moved, note)
 	}
 	if len(f.checked) != n {
 		t.Fatalf("a usage limit was probed: %v", f.checked[n:])
 	}
 
-	editHealth(s, "l4", "work", func(r *models.LauncherHealth) {
-		r.State, r.Kind, r.BlockedReason = models.HealthBlocked, models.ErrKindNotInTerminal, "the new tab's shell (bash) has no command work"
+	editHealth(s, "l4", "work", func(r *LauncherHealth) {
+		r.State, r.Kind, r.BlockedReason = HealthBlocked, ErrKindNotInTerminal, "the new tab's shell (bash) has no command work"
 	})
 	n = len(f.checked)
-	if _, note, moved := s.models().HealthDetour(ctx, f.devices[1], "work"); !moved || !strings.Contains(note, models.ErrKindNotInTerminal) {
+	if _, note, moved := s.HealthDetour(ctx, f.devices[1], "work"); !moved || !strings.Contains(note, ErrKindNotInTerminal) {
 		t.Fatalf("terminal detour: moved=%v note=%q", moved, note)
 	}
 	if len(f.checked) != n {
@@ -288,17 +326,18 @@ func TestLauncherHealthRecheckSkipsSpecialRecords(t *testing.T) {
 
 // Two starts for the same failing launcher at once run one on-demand probe; the second waits for its answer.
 func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "broken", Source: "check"})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "broken", Source: "check"})
 	delete(f.checks, "l4/work") // the probe now succeeds; the stale record is what is wrong
 	release, entered := make(chan struct{}), make(chan struct{})
-	f.onCheck = func(*fakeHub) {
+	k := checkHooksOnL2(f)
+	k.onCheck = func(*serviceHost) {
 		close(entered)
 		<-release
 	}
 	type answer struct {
-		res     models.HealthResult
+		res     HealthResult
 		got     bool
 		checked bool
 	}
@@ -307,29 +346,29 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		r, g, c := s.models().RecheckLauncherNow(context.Background(), "l4", "work")
+		r, g, c := s.RecheckLauncherNow(context.Background(), "l4", "work")
 		answers <- answer{r, g, c}
 	}()
 	<-entered
-	waitFor(t, "the in-flight probe", func() bool {
-		s.models().HealthState().Mu.Lock()
-		n := len(s.models().HealthState().Recheck)
-		s.models().HealthState().Mu.Unlock()
+	waitForL2(t, "the in-flight probe", func() bool {
+		s.HealthState().Mu.Lock()
+		n := len(s.HealthState().Recheck)
+		s.HealthState().Mu.Unlock()
 		return n == 1
 	})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		r, g, c := s.models().RecheckLauncherNow(context.Background(), "l4", "work")
+		r, g, c := s.RecheckLauncherNow(context.Background(), "l4", "work")
 		answers <- answer{r, g, c}
 	}()
 	// Both callers must be parked in recheckLauncherNow before the probe is allowed to finish, or the second one
 	// could arrive after the cleanup and take the throttle branch instead of joining the probe.
-	waitFor(t, "the second caller to join the probe", func() bool {
-		s.models().HealthState().Mu.Lock()
-		rc := s.models().HealthState().Recheck[models.HealthKey("l4", "work")]
+	waitForL2(t, "the second caller to join the probe", func() bool {
+		s.HealthState().Mu.Lock()
+		rc := s.HealthState().Recheck[HealthKey("l4", "work")]
 		joined := rc != nil && rc.Waiters >= 1
-		s.models().HealthState().Mu.Unlock()
+		s.HealthState().Mu.Unlock()
 		return joined
 	})
 	close(release)
@@ -340,9 +379,9 @@ func TestLauncherHealthRecheckSingleFlight(t *testing.T) {
 			t.Fatalf("caller %d got %+v", i, a)
 		}
 	}
-	s.models().HealthState().Mu.Lock()
-	left := len(s.models().HealthState().Recheck)
-	s.models().HealthState().Mu.Unlock()
+	s.HealthState().Mu.Lock()
+	left := len(s.HealthState().Recheck)
+	s.HealthState().Mu.Unlock()
 	if left != 0 {
 		t.Fatalf("in-flight entries left: %d", left)
 	}
@@ -365,25 +404,25 @@ func TestLauncherHealthAfterStartError(t *testing.T) {
 		state                          string
 		checks                         int
 	}{
-		{"Paseo missing directory", "", "bad_request", "没有这个目录：~/missing", models.HealthOK, 0},
-		{"invalid start parameters", "", "bad_request", "invalid start parameters", models.HealthOK, 0},
-		{"Go node missing directory", "", "", "directory /home/me/missing does not exist", models.HealthOK, 0},
-		{"native archive restore failed", "s1", "native_archive_failed", "Codex cannot restore its archived session", models.HealthOK, 0},
-		{"native archive busy", "s1", "native_archive_busy", "the agent is working", models.HealthOK, 0},
-		{"native archive live", "s1", "native_archive_live", "Codex still has this session open", models.HealthOK, 0},
-		{"codex takeover refusal", "s1", "codex_takeover_writer_busy", "writer busy", models.HealthOK, 0},
-		{"single-session uncoded resume failure", "s1", "", "Error: Failed to resume session from /tmp/rollout.jsonl: thread/resume failed: list_turns is not supported yet (code -32601)", models.HealthOK, 0},
-		{"Paseo provider failed", "", "start_failed", "Provider unavailable", models.HealthFailing, 1},
+		{"Paseo missing directory", "", "bad_request", "没有这个目录：~/missing", HealthOK, 0},
+		{"invalid start parameters", "", "bad_request", "invalid start parameters", HealthOK, 0},
+		{"Go node missing directory", "", "", "directory /home/me/missing does not exist", HealthOK, 0},
+		{"native archive restore failed", "s1", "native_archive_failed", "Codex cannot restore its archived session", HealthOK, 0},
+		{"native archive busy", "s1", "native_archive_busy", "the agent is working", HealthOK, 0},
+		{"native archive live", "s1", "native_archive_live", "Codex still has this session open", HealthOK, 0},
+		{"codex takeover refusal", "s1", "codex_takeover_writer_busy", "writer busy", HealthOK, 0},
+		{"single-session uncoded resume failure", "s1", "", "Error: Failed to resume session from /tmp/rollout.jsonl: thread/resume failed: list_turns is not supported yet (code -32601)", HealthOK, 0},
+		{"Paseo provider failed", "", "start_failed", "Provider unavailable", HealthFailing, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f := launcherHealthHubOn(t, newStorelessService)
+			s, f := launcherHealthHubOnL2(t, newStorelessService)
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
-				before := s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
-				s.models().StartEnded(ctx, StartEnded{MachineID: "l4", SessionID: tc.sessionID, Launcher: "work", Code: tc.code, Error: tc.message})
+				before := s.RecordHealth(ctx, "l4", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
+				s.StartEnded(ctx, assistantwire.StartEnded{MachineID: "l4", SessionID: tc.sessionID, Launcher: "work", Code: tc.code, Error: tc.message})
 				synctest.Wait()
 				after := healthState(s, "l4", "work")
-				if after.State != tc.state || tc.state == models.HealthOK && after.Rev != before.Rev {
+				if after.State != tc.state || tc.state == HealthOK && after.Rev != before.Rev {
 					t.Fatalf("health after %q: %+v, want state %q (before: %+v)", tc.message, after, tc.state, before)
 				}
 				if got := checkedNow(f); len(got) != tc.checks {
@@ -397,10 +436,10 @@ func TestLauncherHealthAfterStartError(t *testing.T) {
 // The main chat's menu follows the same rule as New Agent's (#4437): a launcher whose latest check failed is not
 // offered there either, and comes back with a passing one.
 func TestMainChatPickerHidesWhatFailed(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	pointDefaultAt(t, s, f, "other")
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.other"})
-	s.models().HealthRound(context.Background(), true)
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.other"})
+	s.HealthRound(context.Background(), true)
 	const main = "/api/v1/machines/l4/launchers?purpose=assistant"
 	if names := launcherNamesAt(t, s, main); slices.Contains(names, "work") {
 		t.Fatalf("the main chat's menu offers the launcher that failed: %v", names)
@@ -413,19 +452,19 @@ func TestMainChatPickerHidesWhatFailed(t *testing.T) {
 }
 
 func TestAssistantPickerListsExhaustedLauncherWithReset(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	pointDefaultAt(t, s, f, "other")
 	f.mu.Lock()
 	f.launcherList = append(f.launcherList, proto.Launcher{Name: "work", Source: "claude", Agent: "claude", DisplayName: "Work", Assistant: true})
 	f.mu.Unlock()
 	ctx := context.Background()
 	reset := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
-	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "subscription usage limit", Kind: models.ErrKindUsageLimit, ResetsAt: &reset, Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "subscription usage limit", Kind: ErrKindUsageLimit, ResetsAt: &reset, Source: HealthSourceSession})
 	for _, configured := range []string{"other", "work"} {
-		setModel(t, s, "assistant", ModelBinding{Provider: "launcher." + configured})
+		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher." + configured})
 		path := "/api/v1/machines/l4/launchers?purpose=assistant"
 		got := unavailableAt(t, s, path, "en")["work"]
-		if got.Code != models.UnavailableUnhealthy || got.Agent != "claude" || got.ResetsAt == nil || !got.ResetsAt.Equal(reset) {
+		if got.Code != UnavailableUnhealthy || got.Agent != "claude" || got.ResetsAt == nil || !got.ResetsAt.Equal(reset) {
 			t.Fatalf("default %s: missing exhausted launcher/reset: %+v", configured, got)
 		}
 		if slices.Contains(launcherNamesAt(t, s, path), "work") {
@@ -435,11 +474,11 @@ func TestAssistantPickerListsExhaustedLauncherWithReset(t *testing.T) {
 }
 
 func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
 	f.mu.Lock()
 	f.sessions["worker"] = nil
-	f.devices = []Device{
+	f.devices = []assistantwire.Device{
 		{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"},
 	}
 	f.zshrc = map[string][]proto.Launcher{
@@ -456,16 +495,16 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 		"worker/gw":     {Agent: "claude", Error: `API Error: 401 {"error":"invalid or missing API key"}`},
 	}
 	f.mu.Unlock()
-	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{
+	if err := s.PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "claude-opus-5-5"},
 		Share:           "all",
 	}}); err != nil {
 		t.Fatal(err)
 	}
 
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	// Also record a native agy failure directly (agy is a runtime launcher, so periodic round skips until asked/failed).
-	s.models().RecordHealth(ctx, "worker", "agy", models.HealthResult{Agent: "agy", Err: "⚠ UNAUTHENTICATED (code 401): Please sign in.", Source: models.HealthSourceCheck})
+	s.RecordHealth(ctx, "worker", "agy", HealthResult{Agent: "agy", Err: "⚠ UNAUTHENTICATED (code 401): Please sign in.", Source: HealthSourceCheck})
 
 	for _, tc := range []struct {
 		launcher string
@@ -475,14 +514,14 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 		{"codex", "native:codex"},
 		{"agy", "native:agy"},
 	} {
-		r, ok := s.models().LauncherHealth(ctx, "worker", tc.launcher)
+		r, ok := s.LauncherHealth(ctx, "worker", tc.launcher)
 		if !ok {
 			t.Fatalf("%s: missing record", tc.launcher)
 		}
 		if r.Channel != tc.channel || r.ChannelKind != proto.ChannelNative {
 			t.Fatalf("%s: channel=%q kind=%q, want %q native", tc.launcher, r.Channel, r.ChannelKind, tc.channel)
 		}
-		if r.State != models.HealthNotLoggedIn || r.Kind != models.ErrKindNotLoggedIn || r.Fails != 0 || r.Repairs != 0 || r.BlockedReason != "" {
+		if r.State != HealthNotLoggedIn || r.Kind != ErrKindNotLoggedIn || r.Fails != 0 || r.Repairs != 0 || r.BlockedReason != "" {
 			t.Fatalf("%s: want neutral not_logged_in with zero fails/repairs, got %+v", tc.launcher, r)
 		}
 		if r.Failing() {
@@ -497,17 +536,17 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 	}
 
 	// Managed channel encountering 401 MUST stay failing/blocked red alert.
-	gw, ok := s.models().LauncherHealth(ctx, "worker", "gw")
+	gw, ok := s.LauncherHealth(ctx, "worker", "gw")
 	if !ok {
 		t.Fatal("gw: missing record")
 	}
 	if gw.Channel != "gw" || gw.ChannelKind != proto.ChannelManaged {
 		t.Fatalf("gw: channel=%q kind=%q, want gw managed", gw.Channel, gw.ChannelKind)
 	}
-	if !gw.Failing() || gw.Kind != models.ErrKindAuth || gw.Fails < 1 {
+	if !gw.Failing() || gw.Kind != ErrKindAuth || gw.Fails < 1 {
 		t.Fatalf("gw: managed 401 must remain failing(auth), got %+v", gw)
 	}
-	if gw.State != models.HealthBlocked { // no repair skill configured -> repairMachine blocks managed failing(auth)
+	if gw.State != HealthBlocked { // no repair skill configured -> repairMachine blocks managed failing(auth)
 		t.Fatalf("gw: want blocked after unconfigured repair, got %+v", gw)
 	}
 
@@ -521,7 +560,7 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 
 	// GET /api/v1/execution/health supports ?machine=, ?channel=, ?state=.
 	var resp struct {
-		Records []models.LauncherHealth `json:"records"`
+		Records []LauncherHealth `json:"records"`
 	}
 	if err := json.Unmarshal(getJSON(t, s, "/api/v1/execution/health?machine=worker&state=not_logged_in"), &resp); err != nil {
 		t.Fatal(err)
@@ -537,7 +576,7 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 	}
 
 	// healthLines (agents_list) must exclude not_logged_in, while still showing managed gw fault.
-	lines := s.models().HealthLines(ctx, "worker")
+	lines := s.HealthLines(ctx, "worker")
 	if strings.Contains(lines, "claude") || strings.Contains(lines, "codex") || strings.Contains(lines, "agy") {
 		t.Fatalf("healthLines leaked not_logged_in: %s", lines)
 	}
@@ -546,63 +585,63 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 	}
 
 	// Native Codex coded start error (CodeCodexNotLoggedIn) normalizes to not_logged_in, not red alert.
-	s.models().RecordStartFailure(ctx, "worker", "codex", fmt.Errorf("session.start: %w", &rpc.Error{
+	s.RecordStartFailure(ctx, "worker", "codex", fmt.Errorf("session.start: %w", &rpc.Error{
 		Code:    proto.CodeCodexNotLoggedIn,
 		Message: "Codex stopped on sign-in screen",
 	}))
-	if r := healthState(s, "worker", "codex"); r.State != models.HealthNotLoggedIn || r.Kind != models.ErrKindNotLoggedIn || r.Fails != 0 {
+	if r := healthState(s, "worker", "codex"); r.State != HealthNotLoggedIn || r.Kind != ErrKindNotLoggedIn || r.Fails != 0 {
 		t.Fatalf("native codex coded sign-in error did not normalize: %+v", r)
 	}
 }
 
 func TestHealthLoadLockedMigratesLegacyNativeAuthIdempotently(t *testing.T) {
-	st := &memStore{}
+	st := &platformtest.MemStore{}
 	f := newFakeHub().withMachine()
 	ctx := context.Background()
 	now := time.Now().UTC()
 
 	// Seed pre-PR-2 persisted records: native claude/codex blocked with auth, plus managed gw blocked with auth.
-	seed := models.HealthStore{
-		Records: []models.LauncherHealth{
-			{Machine: "worker", Launcher: "claude", Agent: "claude", State: models.HealthBlocked, Kind: models.ErrKindAuth, Error: "Not logged in · Please run /login", CheckedAt: now, Source: models.HealthSourceCheck, Fails: 4, Repairs: 2, BlockedReason: "no repair agent"},
-			{Machine: "worker", Launcher: "codex", Agent: "codex", State: models.HealthFailing, Kind: models.ErrKindAuth, Error: "401 Unauthorized", CheckedAt: now, Source: models.HealthSourceCheck, Fails: 2},
-			{Machine: "worker", Launcher: "gw", Agent: "claude", Channel: "gw", ChannelKind: proto.ChannelManaged, State: models.HealthBlocked, Kind: models.ErrKindAuth, Error: "401 invalid API key", CheckedAt: now, Source: models.HealthSourceCheck, Fails: 3, BlockedReason: "no repair agent"},
+	seed := HealthStore{
+		Records: []LauncherHealth{
+			{Machine: "worker", Launcher: "claude", Agent: "claude", State: HealthBlocked, Kind: ErrKindAuth, Error: "Not logged in · Please run /login", CheckedAt: now, Source: HealthSourceCheck, Fails: 4, Repairs: 2, BlockedReason: "no repair agent"},
+			{Machine: "worker", Launcher: "codex", Agent: "codex", State: HealthFailing, Kind: ErrKindAuth, Error: "401 Unauthorized", CheckedAt: now, Source: HealthSourceCheck, Fails: 2},
+			{Machine: "worker", Launcher: "gw", Agent: "claude", Channel: "gw", ChannelKind: proto.ChannelManaged, State: HealthBlocked, Kind: ErrKindAuth, Error: "401 invalid API key", CheckedAt: now, Source: HealthSourceCheck, Fails: 3, BlockedReason: "no repair agent"},
 		},
 	}
-	if err := st.PutSetting(ctx, models.LaunchersHealthKey, seed); err != nil {
+	if err := st.PutSetting(ctx, LaunchersHealthKey, seed); err != nil {
 		t.Fatal(err)
 	}
 
 	s1 := newServiceOn(t, f, st)
 	for _, launcher := range []string{"claude", "codex"} {
-		r, ok := s1.models().LauncherHealth(ctx, "worker", launcher)
-		if !ok || r.State != models.HealthNotLoggedIn || r.Kind != models.ErrKindNotLoggedIn || r.Fails != 0 || r.Repairs != 0 || r.BlockedReason != "" {
+		r, ok := s1.LauncherHealth(ctx, "worker", launcher)
+		if !ok || r.State != HealthNotLoggedIn || r.Kind != ErrKindNotLoggedIn || r.Fails != 0 || r.Repairs != 0 || r.BlockedReason != "" {
 			t.Fatalf("first load %s: got %+v (ok=%v)", launcher, r, ok)
 		}
 		if r.Channel != proto.NativeChannel(launcher) || r.ChannelKind != proto.ChannelNative {
 			t.Fatalf("first load %s: channel=%q kind=%q", launcher, r.Channel, r.ChannelKind)
 		}
 	}
-	if gw, ok := s1.models().LauncherHealth(ctx, "worker", "gw"); !ok || gw.State != models.HealthBlocked || gw.Kind != models.ErrKindAuth || gw.Fails != 3 {
+	if gw, ok := s1.LauncherHealth(ctx, "worker", "gw"); !ok || gw.State != HealthBlocked || gw.Kind != ErrKindAuth || gw.Fails != 3 {
 		t.Fatalf("first load managed gw must stay blocked(auth): %+v (ok=%v)", gw, ok)
 	}
 
 	// Second reload from persisted store must be completely idempotent.
 	s2 := newServiceOn(t, f, st)
 	for _, launcher := range []string{"claude", "codex"} {
-		r, ok := s2.models().LauncherHealth(ctx, "worker", launcher)
-		if !ok || r.State != models.HealthNotLoggedIn || r.Kind != models.ErrKindNotLoggedIn || r.Fails != 0 {
+		r, ok := s2.LauncherHealth(ctx, "worker", launcher)
+		if !ok || r.State != HealthNotLoggedIn || r.Kind != ErrKindNotLoggedIn || r.Fails != 0 {
 			t.Fatalf("second load %s: got %+v (ok=%v)", launcher, r, ok)
 		}
 	}
 }
 
 func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
 	f.mu.Lock()
 	f.sessions["worker"] = nil
-	f.devices = []Device{
+	f.devices = []assistantwire.Device{
 		{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"},
 	}
 	// worker has claude and codex installed, NOT agy.
@@ -620,7 +659,7 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 	}
 	f.mu.Unlock()
 
-	if err := s.models().SaveChannel(ctx, proto.ChannelConfig{
+	if err := s.SaveChannel(ctx, proto.ChannelConfig{
 		Name:    "relay",
 		BaseURL: "https://gw.example",
 		APIKey:  "test-key",
@@ -635,21 +674,21 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 		t.Fatal(err)
 	}
 	// Configure explicit alias names for the three runtimes.
-	catalog, _ := s.models().ReadChannelCatalog(ctx)
-	catalog[0].AliasNames = []models.ChannelAliasName{
+	catalog, _ := s.ReadChannelCatalog(ctx)
+	catalog[0].AliasNames = []ChannelAliasName{
 		{Runtime: "claude", Name: "relay"},
 		{Runtime: "codex", Name: "relay-codex"},
 		{Runtime: "agy", Name: "agy-relay"},
 	}
-	if err := s.models().PutSetting(ctx, models.ExecChannelsKey, catalog); err != nil {
+	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}
-	s.models().ExecChannelState().Set(catalog)
+	s.ExecChannelState().Set(catalog)
 
 	// Trigger POST /api/v1/execution/health/check for channel=relay on worker.
 	raw := postJSON(t, s, "/api/v1/execution/health/check?machine=worker&channel=relay")
 	var resp struct {
-		Records []models.LauncherHealth `json:"records"`
+		Records []LauncherHealth `json:"records"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		t.Fatalf("decode response: %v (%s)", err, raw)
@@ -665,32 +704,32 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 		t.Fatalf("missing expected protocol probes: %v", f.checked)
 	}
 	rec := resp.Records[0]
-	if rec.State != models.HealthFailing || rec.Kind != models.ErrKindAuth {
+	if rec.State != HealthFailing || rec.Kind != ErrKindAuth {
 		t.Fatalf("aggregate channel state = %q (%q), want failing(auth): %+v", rec.State, rec.Kind, rec)
 	}
 	if len(rec.Endpoints) != 2 {
 		t.Fatalf("want 2 protocol endpoints, got %+v", rec.Endpoints)
 	}
 	// Protocol endpoints do not overwrite each other: anthropic_messages stays ok while openai_responses is failing(auth).
-	claudeView, ok := s.models().LauncherHealth(ctx, "worker", "relay")
-	if !ok || claudeView.State != models.HealthOK || claudeView.Model != "claude-opus-5-5" {
+	claudeView, ok := s.LauncherHealth(ctx, "worker", "relay")
+	if !ok || claudeView.State != HealthOK || claudeView.Model != "claude-opus-5-5" {
 		t.Fatalf("anthropic_messages endpoint projection = %+v (ok=%v), want ok", claudeView, ok)
 	}
-	codexView, ok := s.models().LauncherHealth(ctx, "worker", "relay-codex")
-	if !ok || codexView.State != models.HealthFailing || codexView.Kind != models.ErrKindAuth {
+	codexView, ok := s.LauncherHealth(ctx, "worker", "relay-codex")
+	if !ok || codexView.State != HealthFailing || codexView.Kind != ErrKindAuth {
 		t.Fatalf("openai_responses endpoint projection = %+v (ok=%v), want failing(auth)", codexView, ok)
 	}
-	if _, exists := s.models().LauncherHealth(ctx, "worker", "agy-relay"); exists {
+	if _, exists := s.LauncherHealth(ctx, "worker", "agy-relay"); exists {
 		t.Fatal("unprobed gemini_native endpoint should not exist")
 	}
 }
 
 func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
 	f.mu.Lock()
 	f.sessions["worker"] = nil
-	f.devices = []Device{
+	f.devices = []assistantwire.Device{
 		{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"},
 	}
 	f.zshrc = map[string][]proto.Launcher{
@@ -701,7 +740,7 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	}
 	f.mu.Unlock()
 	// Save seen launchers snapshot so execDeclOf sees worker as Known with claude and codex installed.
-	if err := s.models().PutSetting(ctx, models.LaunchersZshrcKey, map[string][]proto.Launcher{
+	if err := s.PutSetting(ctx, LaunchersZshrcKey, map[string][]proto.Launcher{
 		"worker": {
 			{Name: "claude", Source: "builtin", Agent: "claude"},
 			{Name: "codex", Source: "zshrc", Agent: "codex"},
@@ -709,7 +748,7 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.models().SaveChannel(ctx, proto.ChannelConfig{
+	if err := s.SaveChannel(ctx, proto.ChannelConfig{
 		Name:    "relay",
 		BaseURL: "https://gw.example",
 		APIKey:  "test-key",
@@ -723,10 +762,10 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	}
 
 	// Mark native:claude and native:codex as not_logged_in on worker.
-	s.models().RecordHealth(ctx, "worker", "claude", models.HealthResult{Agent: "claude", NotLoggedIn: true, Err: "not logged in", Source: models.HealthSourceCheck})
-	s.models().RecordHealth(ctx, "worker", "codex", models.HealthResult{Agent: "codex", NotLoggedIn: true, Err: "not logged in", Source: models.HealthSourceCheck})
+	s.RecordHealth(ctx, "worker", "claude", HealthResult{Agent: "claude", NotLoggedIn: true, Err: "not logged in", Source: HealthSourceCheck})
+	s.RecordHealth(ctx, "worker", "codex", HealthResult{Agent: "codex", NotLoggedIn: true, Err: "not logged in", Source: HealthSourceCheck})
 
-	d := s.models().ExecDecl(ctx)
+	d := s.ExecDecl(ctx)
 	mr := d.Machines["worker"]
 	// mr.Runtimes MUST NOT hide claude or codex!
 	if !slices.Contains(mr.Runtimes, "claude") || !slices.Contains(mr.Runtimes, "codex") {
@@ -738,7 +777,7 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	if !vNativeClaude.Blocked() {
 		t.Fatalf("native:claude should be blocked when not_logged_in: %+v", vNativeClaude)
 	}
-	if !slices.ContainsFunc(vNativeClaude.Reasons, func(r models.ExecReason) bool { return r.Code == proto.ReasonChannelNotLoggedIn }) {
+	if !slices.ContainsFunc(vNativeClaude.Reasons, func(r ExecReason) bool { return r.Code == proto.ReasonChannelNotLoggedIn }) {
 		t.Fatalf("native:claude missing ReasonChannelNotLoggedIn: %+v", vNativeClaude.Reasons)
 	}
 	// Verify i18n wording for ReasonChannelNotLoggedIn in all 3 locales.
@@ -767,18 +806,18 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	req := httptest.NewRequest("POST", "/api/v1/execution/validate", strings.NewReader(`{"machine":"worker","spec":{"runtime":"claude","channel":"native:claude"}}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	s.ServeHTTP(w, req)
+	s.host.(*serviceHost).ServeHTTP(w, req)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), string(proto.ReasonChannelNotLoggedIn)) {
 		t.Fatalf("POST /execution/validate: %d %s", w.Code, w.Body.String())
 	}
 }
 
 func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	ctx := context.Background()
 	f.mu.Lock()
 	f.sessions["worker"] = nil
-	f.devices = []Device{
+	f.devices = []assistantwire.Device{
 		{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"},
 	}
 	f.zshrc = map[string][]proto.Launcher{
@@ -789,7 +828,7 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 	}
 	f.mu.Unlock()
 
-	if err := s.models().SaveChannel(ctx, proto.ChannelConfig{
+	if err := s.SaveChannel(ctx, proto.ChannelConfig{
 		Name:    "relay",
 		BaseURL: "https://gw.example",
 		APIKey:  "test-key",
@@ -802,28 +841,28 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	catalog, _ := s.models().ReadChannelCatalog(ctx)
-	catalog[0].AliasNames = []models.ChannelAliasName{
+	catalog, _ := s.ReadChannelCatalog(ctx)
+	catalog[0].AliasNames = []ChannelAliasName{
 		{Runtime: "claude", Name: "relay"},
 		{Runtime: "agy", Name: "agy-relay"},
 	}
-	if err := s.models().PutSetting(ctx, models.ExecChannelsKey, catalog); err != nil {
+	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}
-	s.models().ExecChannelState().Set(catalog)
+	s.ExecChannelState().Set(catalog)
 
 	reset1 := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 	reset2 := reset1.Add(time.Hour)
 	t.Run("channel-backed agy launcher keeps per-model quota and updates reset", func(t *testing.T) {
-		s.models().RecordHealth(ctx, "worker", "agy-relay", models.HealthResult{
+		s.RecordHealth(ctx, "worker", "agy-relay", HealthResult{
 			Agent:    "agy",
 			Model:    "gemini-4-neon-high",
-			Kind:     models.ErrKindUsageLimit,
+			Kind:     ErrKindUsageLimit,
 			Err:      "Individual quota reached. Resets in 2h.",
 			ResetsAt: &reset1,
-			Source:   models.HealthSourceSession,
+			Source:   HealthSourceSession,
 		})
-		h, ok := s.models().LauncherHealth(ctx, "worker", "agy-relay")
+		h, ok := s.LauncherHealth(ctx, "worker", "agy-relay")
 		if !ok || !h.AgyQuota() {
 			t.Fatalf("LauncherHealth(agy-relay) = (%+v, %v), want AgyQuota=true", h, ok)
 		}
@@ -834,10 +873,10 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 		if _, otherBlocked := h.AgyModelQuota("gemini-4-hydrogen-high"); otherBlocked {
 			t.Fatal("unrelated model gemini-4-hydrogen-high must not be blocked")
 		}
-		if _, unavailable := s.models().ModelQuotaUnavailable(ctx, "worker", "agy-relay", "gemini-4-neon-high"); !unavailable {
+		if _, unavailable := s.ModelQuotaUnavailable(ctx, "worker", "agy-relay", "gemini-4-neon-high"); !unavailable {
 			t.Fatal("ModelQuotaUnavailable(agy-relay, gemini-4-neon-high) = false, want true")
 		}
-		if _, unavailable := s.models().ModelQuotaUnavailable(ctx, "worker", "agy-relay", "gemini-4-hydrogen-high"); unavailable {
+		if _, unavailable := s.ModelQuotaUnavailable(ctx, "worker", "agy-relay", "gemini-4-hydrogen-high"); unavailable {
 			t.Fatal("ModelQuotaUnavailable(agy-relay, gemini-4-hydrogen-high) = true, want false")
 		}
 		if probe, _ := h.AgyQuotaProbe(time.Now().UTC()); probe != "gemini-4-neon-high" {
@@ -845,55 +884,55 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 		}
 
 		// Newer limit evidence on the same model updates the per-model reset time.
-		s.models().RecordHealth(ctx, "worker", "agy-relay", models.HealthResult{
+		s.RecordHealth(ctx, "worker", "agy-relay", HealthResult{
 			Agent:    "agy",
 			Model:    "gemini-4-neon-high",
-			Kind:     models.ErrKindUsageLimit,
+			Kind:     ErrKindUsageLimit,
 			Err:      "Individual quota reached. Resets in 3h.",
 			ResetsAt: &reset2,
-			Source:   models.HealthSourceSession,
+			Source:   HealthSourceSession,
 		})
-		h2, _ := s.models().LauncherHealth(ctx, "worker", "agy-relay")
+		h2, _ := s.LauncherHealth(ctx, "worker", "agy-relay")
 		gotReset2, blocked2 := h2.AgyModelQuota("gemini-4-neon-high")
 		if !blocked2 || gotReset2 == nil || !gotReset2.Equal(reset2) {
 			t.Fatalf("updated AgyModelQuota(gemini-4-neon-high) = (%v, %v), want (%v, true)", gotReset2, blocked2, reset2)
 		}
 
 		// A passing turn on another model keeps gemini-4-neon-high blocked; passing on gemini-4-neon-high clears it.
-		s.models().RecordHealth(ctx, "worker", "agy-relay", models.HealthResult{
+		s.RecordHealth(ctx, "worker", "agy-relay", HealthResult{
 			Ok:     true,
 			Agent:  "agy",
 			Model:  "gemini-4-hydrogen-high",
-			Source: models.HealthSourceSession,
+			Source: HealthSourceSession,
 		})
-		h3, _ := s.models().LauncherHealth(ctx, "worker", "agy-relay")
+		h3, _ := s.LauncherHealth(ctx, "worker", "agy-relay")
 		if _, stillBlocked := h3.AgyModelQuota("gemini-4-neon-high"); !stillBlocked {
 			t.Fatal("unrelated model success cleared gemini-4-neon-high quota block")
 		}
-		s.models().RecordHealth(ctx, "worker", "agy-relay", models.HealthResult{
+		s.RecordHealth(ctx, "worker", "agy-relay", HealthResult{
 			Ok:     true,
 			Agent:  "agy",
 			Model:  "gemini-4-neon-high",
-			Source: models.HealthSourceSession,
+			Source: HealthSourceSession,
 		})
-		h4, _ := s.models().LauncherHealth(ctx, "worker", "agy-relay")
-		if h4.State != models.HealthOK {
+		h4, _ := s.LauncherHealth(ctx, "worker", "agy-relay")
+		if h4.State != HealthOK {
 			t.Fatalf("after gemini-4-neon-high success, state = %q, want ok (%+v)", h4.State, h4)
 		}
 	})
 
 	t.Run("single-endpoint managed agy launcher records model quota even when r.Agent is empty", func(t *testing.T) {
-		putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
+		putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
 			Name: "agy-managed", Agent: "agy", BaseURL: "https://gw.example",
 		}})
-		s.models().RecordHealth(ctx, "worker", "agy-managed", models.HealthResult{
+		s.RecordHealth(ctx, "worker", "agy-managed", HealthResult{
 			Model:    "gemini-4-neon-high",
-			Kind:     models.ErrKindUsageLimit,
+			Kind:     ErrKindUsageLimit,
 			Err:      "You have exhausted your capacity on this model. Resets in 2h.",
 			ResetsAt: &reset1,
-			Source:   models.HealthSourceSession,
+			Source:   HealthSourceSession,
 		})
-		h, ok := s.models().LauncherHealth(ctx, "worker", "agy-managed")
+		h, ok := s.LauncherHealth(ctx, "worker", "agy-managed")
 		if !ok || !h.AgyQuota() {
 			t.Fatalf("LauncherHealth(agy-managed) = (%+v, %v), want AgyQuota=true", h, ok)
 		}

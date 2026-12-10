@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_launcher
-
-package assistant
+package models
 
 import (
 	"context"
@@ -10,18 +8,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// agyRouteError is the root's (launcher_health_runtime_test, kept there for the root's own tests).
+const agyRouteError = `API Error: 400 no account match for model example-model`
+
 // launcherHealthRuntimeHub is launcherHealthHub whose machines also list agy and dsh, and whose main chat runs on agy.
-func launcherHealthRuntimeHub(t *testing.T) (*Service, *fakeHub) {
+func launcherHealthRuntimeHub(t *testing.T) (*Component, *serviceHost) {
 	t.Helper()
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "work"}, agyRuntimeLauncher, dshRuntimeLauncher}
 	f.mu.Unlock()
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.agy"})
 	return s, f
 }
 
@@ -33,25 +34,25 @@ func TestLauncherHealthRoundRechecksTheMainChatsRuntime(t *testing.T) {
 	s, f := launcherHealthRuntimeHub(t)
 	ctx := context.Background()
 	long := time.Now().Add(-45 * time.Minute)
-	s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart, At: long})
-	s.models().RecordHealth(ctx, "server", "dsh", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart, At: long})
+	s.RecordHealth(ctx, "server", "agy", HealthResult{Err: agyRouteError, Source: HealthSourceStart, At: long})
+	s.RecordHealth(ctx, "server", "dsh", HealthResult{Err: agyRouteError, Source: HealthSourceStart, At: long})
 	f.mu.Lock()
 	f.checks["server/agy"] = proto.LauncherCheck{Agent: "agy", Error: agyRouteError}
 	f.mu.Unlock()
 
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	checked := checkedNow(f)
 	if !slices.Contains(checked, "server/agy") || slices.Contains(checked, "server/dsh") ||
 		slices.ContainsFunc(checked, func(c string) bool { return c == "l4/agy" || c == "box/agy" || c == "l4/dsh" || c == "box/dsh" }) {
 		t.Fatalf("checked %v: want the failing main chat runtime launcher only, not other runtimes' nor agy where it never failed", checked)
 	}
 	r := healthState(s, "server", "agy")
-	if !r.Unusable() || r.Kind != models.ErrKindModelRoute || r.Fails != 2 || r.Source != models.HealthSourceCheck || time.Since(r.CheckedAt) > time.Minute {
+	if !r.Unusable() || r.Kind != ErrKindModelRoute || r.Fails != 2 || r.Source != HealthSourceCheck || time.Since(r.CheckedAt) > time.Minute {
 		t.Fatalf("a failing recheck should say it fails now: %+v", r)
 	}
 
 	n := len(checkedNow(f))
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	if got := checkedNow(f)[n:]; slices.Contains(got, "server/agy") {
 		t.Fatalf("rechecked within the interval: %v", got)
 	}
@@ -59,23 +60,23 @@ func TestLauncherHealthRoundRechecksTheMainChatsRuntime(t *testing.T) {
 	f.mu.Lock()
 	delete(f.checks, "server/agy") // the account fixed
 	f.mu.Unlock()
-	editHealth(s, "server", "agy", func(r *models.LauncherHealth) {
-		r.CheckedAt = time.Now().Add(-models.DefaultHealthInterval - time.Minute)
+	editHealth(s, "server", "agy", func(r *LauncherHealth) {
+		r.CheckedAt = time.Now().Add(-DefaultHealthInterval - time.Minute)
 	})
-	s.models().HealthRound(ctx, true)
-	if r := healthState(s, "server", "agy"); r.State != models.HealthOK || r.Fails != 0 || r.Source != models.HealthSourceCheck {
+	s.HealthRound(ctx, true)
+	if r := healthState(s, "server", "agy"); r.State != HealthOK || r.Fails != 0 || r.Source != HealthSourceCheck {
 		t.Fatalf("a passing recheck should clear the record: %+v", r)
 	}
 
-	editHealth(s, "server", "agy", func(r *models.LauncherHealth) {
-		r.CheckedAt = time.Now().Add(-models.DefaultHealthInterval - time.Minute)
+	editHealth(s, "server", "agy", func(r *LauncherHealth) {
+		r.CheckedAt = time.Now().Add(-DefaultHealthInterval - time.Minute)
 	})
 	n = len(checkedNow(f))
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	if got := checkedNow(f)[n:]; slices.Contains(got, "server/agy") {
 		t.Fatalf("a runtime's launcher that works was checked again: %v", got)
 	}
-	if r, ok := s.models().LauncherHealth(ctx, "server", "agy"); !ok || r.State != models.HealthOK {
+	if r, ok := s.LauncherHealth(ctx, "server", "agy"); !ok || r.State != HealthOK {
 		t.Fatalf("the passing record should stay while the machine lists the launcher: %+v %v", r, ok)
 	}
 }
@@ -95,19 +96,19 @@ func TestLauncherHealthRoundRepairsOnlyCurrentEligibleFailures(t *testing.T) {
 		{"box", "agy", 7 * time.Hour},    // eligible main chat runtime, expired
 	}
 	for _, tc := range records {
-		s.models().RecordHealth(ctx, tc.machine, tc.launcher, models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart, At: now.Add(-tc.age)})
+		s.RecordHealth(ctx, tc.machine, tc.launcher, HealthResult{Err: agyRouteError, Source: HealthSourceStart, At: now.Add(-tc.age)})
 	}
 
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	checked := checkedNow(f)
 	for _, tc := range records {
 		r := healthState(s, tc.machine, tc.launcher)
-		if r.State != models.HealthFailing || !r.CheckedAt.Equal(now.Add(-tc.age)) || r.BlockedReason != "" || r.Repairs != 0 ||
+		if r.State != HealthFailing || !r.CheckedAt.Equal(now.Add(-tc.age)) || r.BlockedReason != "" || r.Repairs != 0 ||
 			slices.Contains(checked, tc.machine+"/"+tc.launcher) {
 			t.Errorf("%s/%s should keep its recorded failure: %+v, checked %v", tc.machine, tc.launcher, r, checked)
 		}
 	}
-	if r := healthState(s, "l4", "work"); r.State != models.HealthBlocked || r.BlockedReason == "" {
+	if r := healthState(s, "l4", "work"); r.State != HealthBlocked || r.BlockedReason == "" {
 		t.Errorf("current failure of a checked launcher should still enter repair: %+v", r)
 	}
 }
@@ -116,16 +117,16 @@ func TestLauncherHealthRoundRepairsOnlyCurrentEligibleFailures(t *testing.T) {
 // failing anywhere, is not checked.
 func TestLauncherHealthRoundRechecksAgentsDefaultRuntime(t *testing.T) {
 	s, f := launcherHealthRuntimeHub(t)
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.dsh"})
+	setModel(t, s, "agent.new", assistantwire.ModelBinding{Provider: "launcher.dsh"})
 	ctx := context.Background()
-	s.models().RecordHealth(ctx, "box", "dsh", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart, At: time.Now().Add(-time.Hour)})
+	s.RecordHealth(ctx, "box", "dsh", HealthResult{Err: agyRouteError, Source: HealthSourceStart, At: time.Now().Add(-time.Hour)})
 
-	s.models().HealthRound(ctx, true)
+	s.HealthRound(ctx, true)
 	checked := checkedNow(f)
 	if !slices.Contains(checked, "box/dsh") || slices.ContainsFunc(checked, func(c string) bool { return c == "server/dsh" || c == "l4/dsh" || strings.HasSuffix(c, "/agy") }) {
 		t.Fatalf("checked %v: want only dsh where it failed", checked)
 	}
-	if r := healthState(s, "box", "dsh"); r.State != models.HealthOK {
+	if r := healthState(s, "box", "dsh"); r.State != HealthOK {
 		t.Fatalf("a passing recheck should clear Agents' default: %+v", r)
 	}
 }
@@ -139,19 +140,19 @@ func TestLauncherHealthCheckNowRechecksTheMainChatsRuntime(t *testing.T) {
 	f.hello.Agents.LauncherHealth.Enabled = nil
 	f.mu.Unlock()
 	ctx := context.Background()
-	s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart, At: time.Now().Add(-45 * time.Minute)})
-	s.models().RecordHealth(ctx, "server", "dsh", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart})
+	s.RecordHealth(ctx, "server", "agy", HealthResult{Err: agyRouteError, Source: HealthSourceStart, At: time.Now().Add(-45 * time.Minute)})
+	s.RecordHealth(ctx, "server", "dsh", HealthResult{Err: agyRouteError, Source: HealthSourceStart})
 
 	var out struct {
-		Records []models.LauncherHealth `json:"records"`
+		Records []LauncherHealth `json:"records"`
 	}
 	if err := json.Unmarshal(postJSON(t, s, "/api/v1/launchers/health/check?machine=server&launcher=agy"), &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Records) != 1 || out.Records[0].Launcher != "agy" || out.Records[0].State != models.HealthOK {
+	if len(out.Records) != 1 || out.Records[0].Launcher != "agy" || out.Records[0].State != HealthOK {
 		t.Fatalf("check now of agy: %+v", out.Records)
 	}
-	if r := healthState(s, "server", "agy"); r.State != models.HealthOK {
+	if r := healthState(s, "server", "agy"); r.State != HealthOK {
 		t.Fatalf("record after check now: %+v", r)
 	}
 
@@ -160,14 +161,14 @@ func TestLauncherHealthCheckNowRechecksTheMainChatsRuntime(t *testing.T) {
 		if err := json.Unmarshal(postJSON(t, s, "/api/v1/launchers/health/check?machine=server&launcher="+launcher), &out); err != nil {
 			t.Fatal(err)
 		}
-		if len(out.Records) != 1 || out.Records[0].Launcher != launcher || out.Records[0].State != models.HealthOK {
+		if len(out.Records) != 1 || out.Records[0].Launcher != launcher || out.Records[0].State != HealthOK {
 			t.Fatalf("check now of %s: %+v", launcher, out.Records)
 		}
 	}
 	if got := checkedNow(f)[n:]; !slices.Equal(got, []string{"server/agy", "server/dsh"}) {
 		t.Fatalf("checked %v: want the two launchers asked for, once each", got)
 	}
-	if r := healthState(s, "server", "dsh"); r.State != models.HealthOK {
+	if r := healthState(s, "server", "dsh"); r.State != HealthOK {
 		t.Fatalf("a passing check now should clear dsh's record: %+v", r)
 	}
 }
@@ -176,21 +177,21 @@ func TestLauncherHealthCheckNowRechecksTheMainChatsRuntime(t *testing.T) {
 // "Test again" checks it and answers its new record (still failing, then passing); a check of one launcher keeps the
 // records of the others the machine lists, checked or not, and drops only those of a launcher it no longer lists.
 func TestLauncherHealthCheckNowChecksAnyListedRuntimeLauncher(t *testing.T) {
-	s, f := launcherHealthHub(t)
+	s, f := launcherHealthHubL2(t)
 	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "work"}, agyRuntimeLauncher, dshRuntimeLauncher}
 	f.hello.Agents.LauncherHealth.Enabled = nil
 	f.checks["server/agy"] = proto.LauncherCheck{Agent: "agy", Error: "Method not found: session/set_mode"}
 	f.mu.Unlock()
 	ctx := context.Background()
-	s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Err: "Method not found: session/set_mode", Source: models.HealthSourceStart, At: time.Now().Add(-30 * time.Minute)})
-	s.models().RecordHealth(ctx, "server", "dsh", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart})
-	s.models().RecordHealth(ctx, "server", "gone", models.HealthResult{Err: agyRouteError, Source: models.HealthSourceStart})
+	s.RecordHealth(ctx, "server", "agy", HealthResult{Err: "Method not found: session/set_mode", Source: HealthSourceStart, At: time.Now().Add(-30 * time.Minute)})
+	s.RecordHealth(ctx, "server", "dsh", HealthResult{Err: agyRouteError, Source: HealthSourceStart})
+	s.RecordHealth(ctx, "server", "gone", HealthResult{Err: agyRouteError, Source: HealthSourceStart})
 
-	check := func() []models.LauncherHealth {
+	check := func() []LauncherHealth {
 		t.Helper()
 		var out struct {
-			Records []models.LauncherHealth `json:"records"`
+			Records []LauncherHealth `json:"records"`
 		}
 		if err := json.Unmarshal(postJSON(t, s, "/api/v1/launchers/health/check?machine=server&launcher=agy"), &out); err != nil {
 			t.Fatal(err)
@@ -198,23 +199,23 @@ func TestLauncherHealthCheckNowChecksAnyListedRuntimeLauncher(t *testing.T) {
 		return out.Records
 	}
 	got := check()
-	if len(got) != 1 || got[0].Launcher != "agy" || got[0].State == models.HealthOK || got[0].Kind != models.ErrKindCLIOutdated || got[0].Source != models.HealthSourceCheck {
+	if len(got) != 1 || got[0].Launcher != "agy" || got[0].State == HealthOK || got[0].Kind != ErrKindCLIOutdated || got[0].Source != HealthSourceCheck {
 		t.Fatalf("test again of a failing agy: %+v", got)
 	}
-	if r, ok := s.models().LauncherHealth(ctx, "server", "dsh"); !ok || !r.Unusable() {
+	if r, ok := s.LauncherHealth(ctx, "server", "dsh"); !ok || !r.Unusable() {
 		t.Fatalf("checking agy dropped dsh's record, which the machine still lists: %+v %v", r, ok)
 	}
-	if r, ok := s.models().LauncherHealth(ctx, "server", "gone"); ok {
+	if r, ok := s.LauncherHealth(ctx, "server", "gone"); ok {
 		t.Fatalf("the record of a launcher the machine no longer lists stayed: %+v", r)
 	}
 
 	f.mu.Lock()
 	delete(f.checks, "server/agy") // agy updated
 	f.mu.Unlock()
-	if got := check(); len(got) != 1 || got[0].State != models.HealthOK {
+	if got := check(); len(got) != 1 || got[0].State != HealthOK {
 		t.Fatalf("test again of a fixed agy: %+v", got)
 	}
-	if r := healthState(s, "server", "agy"); r.State != models.HealthOK || r.Unusable() {
+	if r := healthState(s, "server", "agy"); r.State != HealthOK || r.Unusable() {
 		t.Fatalf("a passing test again should clear agy's record: %+v", r)
 	}
 	if checked := checkedNow(f); slices.ContainsFunc(checked, func(c string) bool { return c != "server/agy" }) {
