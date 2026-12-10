@@ -2,7 +2,7 @@
   "title": "Network & access",
   "subtitle": "How the Persona server is reached, and who can open this admin page.",
   "endpoints": "Candidate addresses",
-  "endpoints_footer": "Auto-discovered IPv6 / LAN addresses plus the ones configured above. They're rediscovered with the new config after a restart.",
+  "endpoints_footer": "Auto-discovered IPv6 / LAN addresses plus the ones configured above. They're rediscovered with the new config after the Persona server restarts.",
   "security": "Security",
   "security_footer": "These affect what the app trusts. Change them only in the security section of hub.json on the computer running the Persona server.",
   "trusted_cidrs": "Trusted ranges",

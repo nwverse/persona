@@ -55,7 +55,7 @@
   "add_provider": "Add provider",
   "no_matching_providers": "No providers match “{query}”",
   "managed_title": "Model accounts added in Persona",
-  "managed_footer": "The server stores keys securely. It makes direct API requests and uses your computers to start Agents.",
+  "managed_footer": "The Persona server stores keys securely. It makes direct API requests and uses your computers to start Agents.",
   "managed_empty": "No providers yet. Choose Add provider to paste a key, then assign it under Models.",
   "zshrc_title": "Discovered on your computers ({file})",
   "zshrc_footer": "Persona checks your computers for launch commands each time you open this page.",

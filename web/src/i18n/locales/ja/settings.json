@@ -55,7 +55,7 @@
   "add_provider": "プロバイダーを追加",
   "no_matching_providers": "「{query}」に一致するプロバイダーはありません",
   "managed_title": "Persona で追加したモデルアカウント",
-  "managed_footer": "キーはサーバーで暗号化して保存されます。API への直接リクエストはサーバーから送られ、Agent はお使いのコンピュータで起動します。",
+  "managed_footer": "キーは Persona サーバーで暗号化して保存されます。API への直接リクエストは Persona サーバーから送られ、Agent はお使いのコンピューターで起動します。",
   "managed_empty": "プロバイダーがありません。「プロバイダーを追加」でキーを登録し、「モデル設定」で用途を選びます。",
   "zshrc_title": "コンピュータで自動検出した設定（{file}）",
   "zshrc_footer": "このページを開くたびに、Persona は各コンピュータの起動コマンドを確認します。",

@@ -34,7 +34,7 @@
   "metric_disk": "Min free disk",
   "not_set": "No floor",
   "section_global": "Global static floor & schedule",
-  "section_global_footer": "Applies to every computer unless overridden below. Leave any field blank to use the built-in default shown as a placeholder.",
+  "section_global_footer": "Applies to every computer unless overridden below. Leave any field blank to use the Persona server's default shown as a placeholder.",
   "field_memory_gib": "Min free memory (GiB)",
   "field_procs": "Max working Agents",
   "field_load": "CPU load per core",

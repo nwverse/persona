@@ -154,7 +154,7 @@
   "claim_err_mesh_machine_unsupported_title": "別の Persona サーバー経由で接続されたコンピューターは共有に未対応です",
   "claim_err_mesh_machine_unsupported_next": "所有権の検証はこの Persona サーバーに直接接続されたコンピューターのみ対応しています。対象コンピューターが接続されている Persona サーバーの管理画面を開くか、メインサーバーへ直接接続してください。",
   "claim_err_authority_unavailable_title": "このコンピューターの担当アシスタントが現在利用できません",
-  "claim_err_authority_unavailable_next": "担当アシスタントに接続できないか共有権限を確認できません。「概要」でアシスタントがオンラインになるのを待ってから「再プレビュー」を押してください。",
+  "claim_err_authority_unavailable_next": "Persona サーバーが担当アシスタントに接続できないか、共有権限を確認できません。「概要」でアシスタントがオンラインになるのを待ってから「再プレビュー」を押してください。",
   "claim_err_manager_unsupported_title": "担当アシスタントは共有の所有権管理にまだ対応していません",
   "claim_err_manager_unsupported_next": "このコンピューターを管理するアシスタントのバージョンが古いかプロトコルが非互換です。アシスタントと Persona サーバーを更新してから「再プレビュー」を押してください。",
   "claim_err_member_hub_title": "メインサーバーでセッションを帰属してください",

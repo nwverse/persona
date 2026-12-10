@@ -2,7 +2,7 @@
   "title": "ネットワークとアクセス",
   "subtitle": "Persona サーバーへのアクセス方法と、この管理画面を開ける相手を設定します。",
   "endpoints": "候補アドレス",
-  "endpoints_footer": "自動検出したIPv6 / LANのアドレスと、上で設定したアドレスです。再起動後に新しい設定で検出し直します。",
+  "endpoints_footer": "自動検出したIPv6 / LANのアドレスと、上で設定したアドレスです。Persona サーバーの再起動後に新しい設定で検出し直します。",
   "security": "セキュリティ",
   "security_footer": "アプリの信頼判定に影響します。変更は Persona サーバーを動かしているコンピューターでhub.jsonのsecurityを編集してください。",
   "trusted_cidrs": "信頼するネットワーク",

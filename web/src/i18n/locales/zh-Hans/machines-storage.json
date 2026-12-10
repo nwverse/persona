@@ -163,7 +163,7 @@
   "git_skip_retained_refs": "仍保留 Git 分支或引用",
   "git_skip_retained_objects": "仍保留 Git 对象或 pack 文件",
   "git_skip_retained_files": "存在空对象仓骨架之外的额外文件",
-  "git_skip_not_on_disk": "Persona 服务器保留了镜像配置，但磁盘上无本地缓存",
+  "git_skip_not_on_disk": "已保存镜像配置，但磁盘上无本地缓存",
   "git_skip_missing": "磁盘目录已不存在",
   "git_skip_resource_changed": "预览后磁盘或配置状态已发生变化",
   "git_skip_revision_conflict": "工作区记录发生并发更新",

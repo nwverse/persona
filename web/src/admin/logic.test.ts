@@ -328,12 +328,12 @@ describe("the group", () => {
     const m = mesh({ role: "member", center: { hub_id: OFFICE, name: "公司", online: true } });
     const n = memberNotice(m)!;
     expect(n.title).toBe("这台 Persona 服务器为组成员，由中心服务器「公司」统一管理");
-    expect(n.detail).toContain("设备、互联等设置请前往中心 hub 的管理界面操作");
+    expect(n.detail).toContain("设备、互联等设置请前往中心服务器的管理界面操作");
     expect(n.offline).toBe(false);
     expect(n.detail).not.toContain("无法连接");
     const off = memberNotice({ ...m, center: { ...m.center, online: false } })!;
     expect(off.offline).toBe(true);
-    expect(off.detail).toContain("当前无法连接到中心 hub");
+    expect(off.detail).toContain("当前无法连接到中心服务器");
   });
   it("names the center even when the hub did not", () => {
     expect(centerName(mesh({ center: { hub_id: OFFICE, name: "", online: true } }))).toBe("公司");

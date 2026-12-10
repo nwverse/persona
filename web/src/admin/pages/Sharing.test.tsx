@@ -344,7 +344,7 @@ describe("Sharing Admin page", () => {
     expect(dialog()!.textContent).toContain("已有所有者");
   });
 
-  it("refuses mutations on a member hub and points administrators to the primary hub", async () => {
+  it("refuses mutations on a member hub and points administrators to the primary server", async () => {
     share({
       mesh: {
         role: "member",
@@ -396,10 +396,10 @@ describe("Sharing Admin page", () => {
         { status: 409, code: "inspection_changed", title: "Preview expired or changed", next: "Re-inspect" },
         { status: 409, code: "ownership_conflict", title: "already has an owner", next: "cannot be changed" },
         { status: 503, code: "machine_offline", title: "This computer is currently unavailable", next: "Persona Link" },
-        { status: 409, code: "mesh_machine_unsupported", title: "connected through another Persona server", next: "primary hub" },
+        { status: 409, code: "mesh_machine_unsupported", title: "connected through another Persona server", next: "primary server" },
         { status: 409, code: "authority_unavailable", title: "assistant managing this computer is unavailable", next: "Overview" },
         { status: 409, code: "manager_unsupported", title: "doesn't support sharing ownership", next: "Update the assistant" },
-        { status: 409, code: "member_hub", title: "Claim sessions on the primary server", next: "primary hub" },
+        { status: 409, code: "member_hub", title: "Claim sessions on the primary server", next: "primary server" },
       ],
     },
     {
@@ -415,10 +415,10 @@ describe("Sharing Admin page", () => {
         { status: 409, code: "inspection_changed", title: "プレビューの期限が切れた", next: "再プレビュー" },
         { status: 409, code: "ownership_conflict", title: "すでに所有者がいます", next: "変更できません" },
         { status: 503, code: "machine_offline", title: "コンピューターは現在利用できません", next: "Persona Link" },
-        { status: 409, code: "mesh_machine_unsupported", title: "別の Persona サーバー経由で接続されたコンピューター", next: "メインハブ" },
+        { status: 409, code: "mesh_machine_unsupported", title: "別の Persona サーバー経由で接続されたコンピューター", next: "メインサーバー" },
         { status: 409, code: "authority_unavailable", title: "担当アシスタントが現在利用できません", next: "概要" },
         { status: 409, code: "manager_unsupported", title: "所有権管理にまだ対応していません", next: "更新してから" },
-        { status: 409, code: "member_hub", title: "メインハブでセッションを帰属", next: "メインハブ" },
+        { status: 409, code: "member_hub", title: "メインサーバーでセッションを帰属", next: "メインサーバー" },
       ],
     },
   ])("shows specific claim preview reasons and next steps for every failure code in $lang", async ({ lang, reviewBtn, retryBtn, cases }) => {
