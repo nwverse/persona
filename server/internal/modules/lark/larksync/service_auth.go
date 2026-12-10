@@ -400,6 +400,12 @@ func (s *Service) pollDevice(ctx context.Context, botID string) (connectorwire.P
 // account is kept (who it is, nothing secret), the binding made or renewed with the sealed pair, healthy, and due to
 // run soon. It gives the account's label.
 func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app larksyncwire.App, tok larksyncwire.Token) (string, error) {
+	return s.adoptAs(ctx, botID, pending, tier, app, tok, true)
+}
+
+// adoptAs is adopt; a binding it makes is enabled (synced daily) only when enable says so: an authorization given for
+// a meeting alone (meeting_grant.go) makes one that does not sync until the owner turns it on.
+func (s *Service) adoptAs(ctx context.Context, botID, pending, tier string, app larksyncwire.App, tok larksyncwire.Token, enable bool) (string, error) {
 	if tok.OpenID == "" || tok.AccessToken == "" || tok.RefreshToken == "" {
 		return "", errExchange
 	}
@@ -442,7 +448,7 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 		st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == pending })
 		b := st.binding(key)
 		if b == nil {
-			st.bindings = append(st.bindings, syncBinding{Key: key, BotID: botID, AccountID: accID, Enabled: true})
+			st.bindings = append(st.bindings, syncBinding{Key: key, BotID: botID, AccountID: accID, Enabled: enable})
 			b = &st.bindings[len(st.bindings)-1]
 		}
 		if larksyncwire.ValidTier(tier) {

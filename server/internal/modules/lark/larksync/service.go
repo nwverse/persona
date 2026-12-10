@@ -368,6 +368,12 @@ type Service struct {
 	auth     larksyncwire.UserAuth
 
 	lastPrune time.Time
+
+	// ownerAsk is the meeting's authorization of the owner under way (meeting_grant.go), nil when none.
+	ownerMu  sync.Mutex
+	ownerAsk *ownerAsk
+	// ownerPoll replaces the wait between polls of the owner's device authorization (tests).
+	ownerPoll time.Duration
 }
 
 // NewService constructs a Lark user sync service over host.
