@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
@@ -38,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
@@ -50,7 +52,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -311,8 +315,9 @@ type Service struct {
 	// inbox.triage / supervision_triage purpose. Tests inject deterministic verdicts and failures.
 	digestUrgencyModel jsonModel
 	driftChecks        driftCheckBook
-	toneAdaptModel     outboundToneChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
-	toneAdaptLimiter   outboundToneLimiter   // non-blocking concurrency cap (maxOutboundToneInFlight) protecting shared inbox.triage
+	// ownerstyleComponent is the owner style component (ownerstyle_wire.go: ownerstyle() reads it, and makes it for a
+	// Service a test builds as a literal): the tone adaptation's model and its cap on adaptations in flight.
+	ownerstyleComponent atomic.Pointer[ownerstyle.Component]
 
 	mux            *http.ServeMux
 	routes         []string
@@ -346,8 +351,9 @@ type Service struct {
 	// (backgroundSignedOut).
 	born  time.Time
 	pubMu sync.Mutex
-	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
-	urgentWake chan struct{}
+	// urgentcallComponent is the urgent calls' component (urgentcall_wire.go: urgentcall() reads it, and makes it for
+	// a Service a test builds as a literal).
+	urgentcallComponent atomic.Pointer[urgentcall.Component]
 	// calls are the calls going on now on the owner's devices (live_calls.go).
 	calls liveCalls
 	seq   uint64
@@ -369,7 +375,7 @@ type Service struct {
 	titles           titleBook              // titles.go
 	extEvents        extEventBook           // extension_event.go
 	phoneKept        keptPhoneTools         // fleet_tools.go: the phone's tools as the hub last listed them
-	agentNames       agentNamingBook        // agent_naming.go
+	agentNames       agentNamingRef         // agentnaming_wire.go: the naming component, made at its first use
 	taskActivity     taskActivityBook       // task_close_activity.go: owner input/view activity, not read receipts
 	taskCloseStops   taskCloseStopBook      // tasks_close_stops.go: stopped Agents of completed tasks
 	spawnedDone      spawnedDoneBook        // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
@@ -495,20 +501,17 @@ type Service struct {
 	tpush              todosPush                    // todos.go: the {"type":"todos"} waiting for the rest of its write
 	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
 
-	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
-	outbound                 outboundonce.Once // one card per hand-off the owner is asked about, none again once allowed
-	dtree                    directionTreeBook // direction_tree.go: the direction tree the apps were last told of
-	tview                    todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
-	trevision                todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
-	todoListResponses        todoListResponseCache
-	categories               todoCategoryBook // optional to-do organization metadata
-	offers                   routeBook        // route.go: the directions offered for New chats
-	fleetUp                  atomic.Bool      // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	inbox                    inboxBook        // inbox_book.go
-	board                    boardBook        // workspace_board.go: the workspace board
-	conversationTopicEvents  conversationTopicNotifications
-	conversationTopicWorkers conversationTopicWorkerBook
-	conversationTopicJSON    conversationTopicJSONModel // nil: the configured knowledge model; tests may supply one
+	lreports          leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
+	outbound          outboundonce.Once // one card per hand-off the owner is asked about, none again once allowed
+	dtree             directionTreeBook // direction_tree.go: the direction tree the apps were last told of
+	tview             todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
+	trevision         todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	todoListResponses todoListResponseCache
+	categories        todoCategoryBook // optional to-do organization metadata
+	offers            routeBook        // route.go: the directions offered for New chats
+	fleetUp           atomic.Bool      // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
+	inbox             inboxBook        // inbox_book.go
+	board             boardBook        // workspace_board.go: the workspace board
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
 	devicesList          *devicelist.Cache[devicesListReply]
@@ -587,6 +590,9 @@ type Service struct {
 	// repomirrorsComponent is the repomirrors component (repomirrors_wire.go: repomirrors() reads it, and makes it for a
 	// Service a test builds as a literal).
 	repomirrorsComponent atomic.Pointer[repomirrors.Component]
+	// topicsComponent is the conversation topics component (topics_wire.go: topics() reads it, and makes it for a
+	// Service a test builds as a literal).
+	topicsComponent atomic.Pointer[topics.Component]
 }
 
 var _ Handler = (*Service)(nil)
@@ -597,7 +603,7 @@ func New(o Options) *Service {
 	// Off has added it already, a caller that names ids itself has not.
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
-		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
+		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
@@ -629,7 +635,7 @@ func New(o Options) *Service {
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
 	convtags.Routes(s.handle, tagsHost{s})
-	s.conversationTopicRoutes()
+	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
 	s.conversationBranchRoutes()
@@ -643,7 +649,7 @@ func New(o Options) *Service {
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
-	s.agentNamingRoutes()  // agent_naming_request.go
+	s.agentNaming().Routes()
 	s.questionReadRoutes() // question_reads.go
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
@@ -654,13 +660,13 @@ func New(o Options) *Service {
 	s.undeliveredRoutes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
-	s.outboundToneRoutes()
+	s.ownerstyle().Routes()
 	s.ruleSuggestionRoutes()
 	s.northStarRoutes()
 	s.selfCheckRoutes()
-	s.urgentCallRoutes() // urgent_call.go
-	s.liveCallRoutes()   // live_calls.go
-	s.attentionRoutes()  // attention.go
+	s.urgentcall().Routes() // urgentcall/urgent_call.go
+	s.liveCallRoutes()      // live_calls.go
+	s.attentionRoutes()     // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
 	s.directionOutsideRoutes()
@@ -1134,9 +1140,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			}
 		}
 	}
-	if err == nil && startsSession(method) {
-		if started, ok := desktopStartCalled(params, res); ok {
-			s.nameDesktopStart(device, started) // a session it made in Claude's desktop app (desktop_start_naming.go)
+	if err == nil && agentnaming.StartsSession(method) {
+		if started, ok := agentnaming.DesktopStartCalled(params, res); ok {
+			s.agentNaming().NameDesktopStart(device, started) // a session it made in Claude's desktop app (agentnaming)
 		}
 	}
 	laterTaken(err == nil)
@@ -1628,7 +1634,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
-		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.topics().TurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.infoTagTurnSettled, r.MachineID, r.SessionID)
@@ -1711,7 +1717,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.wakeConversationSwitches()        // queued Assistant conversation batch items (conversations_switch.go)
 	s.models().FollowStarts(ctx, d)     // the app's starts, for launcher health (launcher_health_starts.go)
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
-	s.agentNamesChanged(d)
+	s.agentNaming().SessionsChanged(d)
 }
 
 func randomHex(n int) string {

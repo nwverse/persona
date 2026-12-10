@@ -94,7 +94,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	hello := s.hello(ctx)
 	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
-		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx),
+		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(),
 		PromptRuntimeSlim:  autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
 	for _, tool := range s.phoneTools(ctx) {
@@ -2117,7 +2117,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 		return nil, badRequest(errRenameMain, s.lang(ctx)) // the apps show the persona there (#1313)
 	}
 	if c, found := s.session(ctx, p.MachineID, p.SessionID); found && !c.Assistant {
-		return s.renameAgent(ctx, p, c)
+		return s.agentNaming().Rename(ctx, p, c)
 	}
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
 		p.MachineID == s.settings(ctx).MachineID && s.isLeader(ctx, p.SessionID)

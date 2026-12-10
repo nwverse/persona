@@ -700,6 +700,9 @@ struct ChatView: View {
             scratch.visibleLines.removeAll()
             planLineShown = false
             editBranches.resetForSessionSwitch()
+            #if os(iOS)
+            menu.clearCopyToast()
+            #endif
         }
         // Leaving the conversation (another agent shown in place, the page gone, or hidden in the shell: `onTabVisibility`)
         // leaves the phone's voice chat bound to it with the bar back to it at the top, and coming back takes the bar away
@@ -2968,6 +2971,9 @@ struct ChatView: View {
                 // centred in it as before, and a piece too wide only overflows itself.
                 .frame(minWidth: .zero, maxWidth: .infinity)
                 .layoutPriority(usesShellComposer ? 1 : 0)
+                #if os(iOS)
+                .overlay(alignment: .top) { MessageCopyToast(menu: menu) }
+                #endif
                 // What the footer takes of the page: the pending cards grow into the rest while the keyboard is up.
                 // Exact, like the cards' own height inside it (`PendingCards.shown`): the cards take one from the other for
                 // what the footer holds besides them, which must not move with their own height (#1580).
@@ -6387,7 +6393,7 @@ struct ChatView: View {
             let from = isUser ? String(localized: "Me") : (model.session(key)?.agentLabel ?? "Claude")
             let quote = ContextRef.quote(text, from: from, msg: id, part: part)
             guard let quotes = ContextRef.adding(quote, to: model.composerContexts[key] ?? []) else { return }
-            withAnimation(Theme.Motion.state) { model.composerContexts[key] = quotes }
+            withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) { model.composerContexts[key] = quotes }
             model.composerFocus = key // ready to type the reply, as in Telegram
         }
         // A message that led with comments puts them back over the box as cards, the words in it (iOS; the web does the same).

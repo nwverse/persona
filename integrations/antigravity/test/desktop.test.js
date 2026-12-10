@@ -2397,3 +2397,400 @@ test('listSessions deduplicates mixed-case UUIDs and archive clears lowercase ve
   releaseBlockedList?.()
   await waitUntil('archived mixed-case session removed', () => (node.last('runtime.sessions')?.sessions?.length ?? 1) === 0)
 })
+
+test('start, listHistory, exclusion probe, rename, and unarchive canonicalize mixed-case hub IDs (#28049)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-canonical-all-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const createdUpper = 'BBBBBBBB-1111-4222-8333-444444444444'
+  const createdLower = createdUpper.toLowerCase()
+  const directArchivedUpper = 'DDDDDDDD-1111-4222-8333-444444444444'
+  const directArchivedLower = directArchivedUpper.toLowerCase()
+  const archivedHubUpper = 'CCCCCCCC-1111-4222-8333-444444444444'
+  const archivedHubLower = archivedHubUpper.toLowerCase()
+  const nowIso = new Date().toISOString()
+
+  let directArchivedInDesktop = false
+  let archivedHubArchived = true
+  const getConvIds = []
+  const updateCalls = []
+
+  const runtime = createDesktopRuntime({
+    dir,
+    home: '/workspace/home',
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5409, httpPort: 51249, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListModels') return { models: [{ id: 'pro', displayName: 'Pro', default: true }] }
+      if (method === 'CreateConversation') {
+        return {
+          conversation: {
+            id: createdUpper,
+            metadata: { createTime: nowIso },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'ListConversations') {
+        const list = []
+        if (!directArchivedInDesktop) {
+          list.push({
+            id: directArchivedUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Direct Archive Target', archived: false },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          })
+        }
+        if (params?.includeArchived || !archivedHubArchived) {
+          list.push({
+            id: archivedHubUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Hub History Row', archived: archivedHubArchived },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          })
+        }
+        return { conversations: list }
+      }
+      if (method === 'GetConversation') {
+        getConvIds.push(params?.conversationId)
+        // Strict case-sensitive hub: only the original uppercase ID succeeds.
+        if (params?.conversationId === directArchivedUpper) {
+          return {
+            conversation: {
+              id: directArchivedUpper,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Direct Archive Target', archived: directArchivedInDesktop },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        if (params?.conversationId === archivedHubUpper) {
+          return {
+            conversation: {
+              id: archivedHubUpper,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Hub History Row', archived: archivedHubArchived },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        throw new Error('conversation not found for non-hub casing: ' + params?.conversationId)
+      }
+      if (method === 'UpdateConversation') {
+        updateCalls.push(params)
+        if (params?.conversationId === archivedHubUpper && params?.annotations?.archived === false) {
+          archivedHubArchived = false
+        }
+        return {}
+      }
+      return {}
+    },
+    call: async (_hub, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [directArchivedLower]: { summary: 'Direct Archive Target', lastModifiedTime: nowIso, stepCount: 3 },
+          },
+        }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  // Seed convIds with directArchivedUpper via initial ListConversations.
+  await runtime.pushNow()
+  await waitUntil('direct-archive target listed with canonical lowercase id', () =>
+    (node.last('runtime.sessions')?.sessions || []).some(r => r.session_id === 'desktop-agy-' + directArchivedLower))
+
+  // 1. start() canonicalizes mixed-case hub ID, retains hub casing for UpdateConversation, and keeps sessionMeta/recentlyCreated aligned with listSessions().
+  const started = await node.peer.call('session.start', {
+    cwd: '/workspace/project-alpha',
+    title: 'Initial Title',
+    model: 'pro',
+  })
+  assert.equal(started.session.session_id, 'desktop-agy-' + createdLower)
+
+  await runtime.pushNow()
+  await waitUntil('started session listed with canonical lowercase id and preserved meta', () => {
+    const rows = node.last('runtime.sessions')?.sessions || []
+    return rows.some(r => r.session_id === 'desktop-agy-' + createdLower)
+  })
+  const listed = node.last('runtime.sessions').sessions.find(r => r.session_id === 'desktop-agy-' + createdLower)
+  assert.equal(listed.cwd, '/workspace/project-alpha')
+  assert.equal(listed.started_by_persona, true)
+  assert.equal(listed.model, 'pro')
+
+  // Rename using uppercase or lowercase session_id sends retained hub ID and updates cached meta/recentlyCreated.
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + createdUpper, title: 'Renamed Title' })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: createdUpper, annotations: { title: 'Renamed Title' } })
+  await runtime.pushNow()
+  await waitUntil('renamed title reflected in listSessions', () =>
+    node.last('runtime.sessions')?.sessions?.some(r => r.session_id === 'desktop-agy-' + createdLower && r.title === 'Renamed Title'))
+
+  // 2. Archived directly in Desktop (omitted from ListConversations, still in trajectories under lowerId):
+  // the conv === null GetConversation exclusion probe must use retained hub casing (directArchivedUpper) and exclude it.
+  directArchivedInDesktop = true
+  await runtime.pushNow()
+  await waitUntil('exclusion probe uses retained hub ID and filters directly archived session', () =>
+    getConvIds.includes(directArchivedUpper) &&
+    !(node.last('runtime.sessions')?.sessions || []).some(r => r.session_id === 'desktop-agy-' + directArchivedLower))
+
+  // 3. listHistory() emits canonical lowercase session_id for hub-only uppercase archived rows and retains convIds so unarchive() sends archivedHubUpper.
+  const hist = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 20,
+  })
+  const histRow = hist.rows.find(r => r.session_id === 'desktop-agy-' + archivedHubLower)
+  assert.ok(histRow, `expected lowercase history row, got ${hist.rows.map(s => s.session_id).join(', ')}`)
+  assert.equal(histRow.archived, true)
+
+  await node.peer.call('session.unarchive', { session_id: 'desktop-agy-' + archivedHubLower })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: archivedHubUpper, annotations: { archived: false } })
+})
+
+test('desktop preserves hub cascadeId casing in send/interrupt/waiting/resolveCall, persists initial send model override, and canonicalizes disk brain IDs in listHistory (#28090)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-hub-casing-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const mixedUpper = 'EEEEEEEE-1111-4222-8333-555555555555'
+  const mixedLower = mixedUpper.toLowerCase()
+  const freshUpper = 'FFFFFFFF-1111-4222-8333-666666666666'
+  const freshLower = freshUpper.toLowerCase()
+  const parentUpper = '99999999-1111-4222-8333-777777777777'
+  const parentLower = parentUpper.toLowerCase()
+  const childLower = '88888888-1111-4222-8333-888888888888'
+  const diskOnlyUpper = 'AAAAAAAA-9999-4222-8333-999999999999'
+  const diskOnlyLower = diskOnlyUpper.toLowerCase()
+  const nowIso = new Date().toISOString()
+
+  mkdirSync(join(dir, 'brain', diskOnlyUpper, '.system_generated', 'logs'), { recursive: true })
+  writeFileSync(
+    join(dir, 'brain', diskOnlyUpper, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Disk only mixed case' }) + '\n',
+  )
+
+  const stepCalls = []
+  const sendCalls = []
+  const cancelCalls = []
+  const interactCalls = []
+  let showWaiting = true
+  let showResolveCall = false
+
+  const waitingStep = {
+    stepIndex: 1,
+    step: {
+      status: 'CORTEX_STEP_STATUS_WAITING',
+      requestedInteraction: { runCommand: {} },
+      runCommand: { commandLine: 'echo hello' },
+    },
+  }
+
+  const runtime = createDesktopRuntime({
+    dir,
+    home: '/workspace/home',
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5410, httpPort: 51250, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListModels') {
+        return {
+          models: [
+            { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', default: true },
+            { id: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+            { id: 'pro', displayName: 'Antigravity Pro (Auto)' },
+          ],
+        }
+      }
+      if (method === 'CreateConversation') {
+        return {
+          conversation: {
+            id: freshUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: params?.title || 'Fresh' },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'ListConversations') {
+        return {
+          conversations: [
+            {
+              // Hub ConversationService returns lowercase while trajectories use uppercase.
+              id: mixedLower,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Mixed Traj' },
+              state: { runState: showWaiting || showResolveCall ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+            {
+              id: childLower,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Child' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          ],
+        }
+      }
+      if (method === 'GetConversation') {
+        if (params?.conversationId === freshUpper) {
+          return {
+            conversation: {
+              id: freshUpper,
+              metadata: { createTime: nowIso },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        if (params?.conversationId === mixedLower) {
+          return {
+            conversation: {
+              id: mixedLower,
+              metadata: { createTime: nowIso },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        throw new Error('not found: ' + params?.conversationId)
+      }
+      return {}
+    },
+    call: async (_hub, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [mixedUpper]: {
+              summary: 'Mixed Traj',
+              status: showWaiting || showResolveCall ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 2,
+              lastUserInputStepIndex: 0,
+            },
+            [parentUpper]: {
+              summary: 'Parent',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 1,
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/parent-project' }],
+            },
+            [childLower]: {
+              summary: 'Child',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 1,
+              trajectoryMetadata: { parentConversationId: parentUpper },
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        stepCalls.push(body.cascadeId)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong cascadeId casing: ' + body.cascadeId)
+        if (showResolveCall) {
+          return {
+            steps: [{
+              status: 'CORTEX_STEP_STATUS_RUNNING',
+              runCommand: { commandLine: '~/.persona/bin/persona-node tool web_publish \'{"title":"Case"}\'' },
+            }],
+          }
+        }
+        if (showWaiting) return { steps: [waitingStep] }
+        return {
+          steps: [{
+            userInput: {
+              userConfig: { plannerConfig: { requestedModel: { model: 'gemini-4-neon-high' } } },
+            },
+          }],
+        }
+      }
+      if (method === 'HandleCascadeUserInteraction') {
+        interactCalls.push(body)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong interaction cascadeId casing: ' + body.cascadeId)
+        showWaiting = false
+        return {}
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sendCalls.push(structuredClone(body))
+        return {}
+      }
+      if (method === 'CancelCascadeInvocation') {
+        cancelCalls.push(body.cascadeId)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong cancel cascadeId casing: ' + body.cascadeId)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  node.resolve = async () => ({ allow: true })
+
+  await runtime.start()
+  await node.ready
+
+  // 1. refreshWaiting uses uppercase hub cascadeId for GetCascadeTrajectorySteps and HandleCascadeUserInteraction,
+  // while keeping canonical lowercase session_id on the interaction card.
+  await waitUntil('waiting interaction handled with hub cascadeId casing', () => interactCalls.length === 1)
+  assert.equal(node.asked[0].session_id, 'desktop-agy-' + mixedLower)
+  assert.equal(interactCalls[0].cascadeId, mixedUpper)
+  assert.equal(interactCalls[0].interaction.trajectoryId, mixedUpper)
+
+  // 2. listSessions inherits parent cwd when parent trajectory key is uppercase.
+  await runtime.pushNow()
+  await waitUntil('child row listed with inherited parent cwd', () => {
+    const child = (node.last('runtime.sessions')?.sessions || []).find(s => s.session_id === 'desktop-agy-' + childLower)
+    return child?.cwd === '/workspace/parent-project'
+  })
+
+  // 3. send() and interrupt() preserve mixedUpper trajectory cascadeId.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + mixedLower, text: 'hello mixed' })
+  assert.equal(sendCalls.at(-1).cascadeId, mixedUpper)
+  await node.peer.call('session.interrupt', { session_id: 'desktop-agy-' + mixedLower })
+  assert.equal(cancelCalls.at(-1), mixedUpper)
+
+  // 4. resolveCall() matches trajectory under mixedUpper even when ListConversations returned mixedLower.
+  showResolveCall = true
+  const resolved = await node.peer.call('session.resolve_call', { kind: 'cli', tool_name: 'web_publish' })
+  assert.deepEqual(resolved, { session_id: 'desktop-agy-' + mixedLower, matches: 1 })
+  showResolveCall = false
+
+  // 5. Initial send() with explicit model/effort on a freshly created conversation uses freshUpper
+  // AND persists the overridden model in sessionMeta so listSessions reflects it immediately.
+  const started = await node.peer.call('session.start', { cwd: '/workspace/fresh', title: 'Fresh', model: 'pro' })
+  assert.equal(started.session.session_id, 'desktop-agy-' + freshLower)
+  await node.peer.call('session.send', {
+    session_id: 'desktop-agy-' + freshLower,
+    text: 'first prompt with override',
+    model: 'gemini-4-neon-high',
+    effort: 'low',
+  })
+  assert.equal(sendCalls.at(-1).cascadeId, freshUpper)
+  assert.equal(sendCalls.at(-1).cascadeConfig?.plannerConfig?.requestedModel?.model, 'gemini-4-neon-low')
+  await runtime.pushNow()
+  await waitUntil('fresh session reflects persisted initial send model override', () => {
+    const row = (node.last('runtime.sessions')?.sessions || []).find(s => s.session_id === 'desktop-agy-' + freshLower)
+    return row?.model === 'gemini-4-neon-low'
+  })
+
+  // 6. listHistory() emits canonical lowercase session_id for mixed-case brain/<UUID> directories on disk.
+  const hist = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 50,
+  })
+  assert.ok(
+    hist.rows.some(r => r.session_id === 'desktop-agy-' + diskOnlyLower),
+    `expected canonical lowercase session_id for mixed-case disk brain dir, got ${hist.rows.map(r => r.session_id).join(', ')}`,
+  )
+  assert.ok(
+    !hist.rows.some(r => r.session_id === 'desktop-agy-' + diskOnlyUpper),
+    'mixed-case disk brain dir must not emit non-canonical uppercase session_id',
+  )
+})

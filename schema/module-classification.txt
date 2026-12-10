@@ -99,6 +99,7 @@ go server/internal/assistant/agenthighlights/agenthighlightsadapt core
 go server/internal/assistant/agenthighlights/agenthighlightstest core
 go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
+go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
@@ -206,6 +207,7 @@ go server/internal/assistant/nodeupdate core
 go server/internal/assistant/outboundonce core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
+go server/internal/assistant/ownerstyle core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
 go server/internal/assistant/ownerwords/progress core
@@ -221,8 +223,11 @@ go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/outboundscan core
 go server/internal/assistant/outboundtext core
 go server/internal/assistant/outboundvoice core
+# Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
+go server/internal/assistant/placement core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/ports core
 go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/promisecheck core
@@ -293,6 +298,7 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
@@ -300,6 +306,7 @@ go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
 go server/internal/assistant/undeliveredbg core
+go server/internal/assistant/urgentcall core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core

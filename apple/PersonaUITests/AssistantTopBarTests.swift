@@ -136,8 +136,8 @@ final class AssistantTopBarTests: XCTestCase {
 
         avatar(app).tap()
         app.buttons["详细信息"].tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "你的私人助手")).firstMatch.waitForExistence(timeout: 5),
-                      "详细信息 did not open the profile:\n\(app.debugDescription)")
+        XCTAssertTrue(app.buttons["assistant-profile-avatar"].firstMatch.waitForExistence(timeout: 5),
+                      "Details did not open the profile:\n\(app.debugDescription)")
         backToMain(app, from: "详细信息")
         avatar(app).tap()
         app.buttons["知识库"].tap()
@@ -172,8 +172,8 @@ final class AssistantTopBarTests: XCTestCase {
     @MainActor func testButtonsAndPickingAConversation() throws {
         let app = launch(main)
         _ = avatar(app)
-        let new = app.buttons["新对话"].firstMatch
-        XCTAssertTrue(new.exists && new.isHittable, "no 新对话 on the right:\n\(app.debugDescription)")
+        let new = app.buttons["assistant-new"].firstMatch
+        XCTAssertTrue(new.exists && new.isEnabled, "New Chat is unavailable:\n\(app.debugDescription)")
         new.tapCenter()
         // The conversation's own composer says Ask Persona… too: the page changed when its messages are gone and New Chat
         // (nothing to start anew from) is off.
@@ -198,7 +198,7 @@ final class AssistantTopBarTests: XCTestCase {
         XCTAssertLessThan(mainRow.frame.minY, app.buttons["sidebar-inbox"].firstMatch.frame.minY, "the main conversation is not the first row")
         XCTAssertEqual(app.buttons.matching(identifier: "sidebar-main").count, 1, "the main conversation shows more than once")
         XCTAssertTrue(app.drawerSettingsButton.exists, "no Settings at the drawer's foot")
-        XCTAssertTrue(app.buttons["搜索对话"].exists, "no search button")
+        XCTAssertTrue(app.textFields["assistant-sidebar-search"].exists, "no search field at the drawer's foot")
         shot(app, "sidebar")
         // A conversation the user opened, in Recent: the morning brief's is that scheduled task's own, under Scheduled Tasks (#3566, #5197).
         let pick = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "帮我约周五")).firstMatch

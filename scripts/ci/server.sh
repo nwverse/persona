@@ -14,11 +14,14 @@ export GOFLAGS
 # function is shared by compile, build and all so the two lanes cannot drift. `compile` exits before Postgres and the
 # test shards; it is NOT a substitute for `build`'s build-tag, tunnel, core-only, module-omission, schema/SDK and
 # sample-extension steps, or for any test, privacy, guard or ratchet acceptance (docs/operations/testing.md).
+# CI_VET_SECONDS: the two vet steps' budget (600 s unless set). CI's compile-only job sets 1800: on a hosted runner
+# with no cache a whole-tree go vet took 576 s or more (three of four runs of 2026-12-09 stopped at 600 s).
 compile_steps() {
+  local vet_seconds="${CI_VET_SECONDS:-600}"
   ci_run 'Go formatting' 120 python3 scripts/ci/gofmt.py server sdk/go
-  ci_run 'Server vet' 600 bash -c 'cd server && go vet -ldflags= ./...'
+  ci_run 'Server vet' "$vet_seconds" bash -c 'cd server && go vet -ldflags= ./...'
   ci_run 'Server build' 600 bash -c 'cd server && go build ./...'
-  ci_run 'Windows node build and vet' 600 bash -c 'cd server && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet -ldflags= ./...'
+  ci_run 'Windows node build and vet' "$vet_seconds" bash -c 'cd server && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet -ldflags= ./...'
 }
 
 if [ "$lane" = all ] || [ "$lane" = build ] || [ "$lane" = compile ]; then
@@ -123,6 +126,10 @@ if [ "$lane" = all ] || [ "$lane" = core-other ]; then
   ci_run 'Core-only install from packages' 900 python3 scripts/ci/core-install.py --timeout 840
 fi
 
+# CI_SERVER_TESTS=0 (CI's routine dispatch, .github/workflows/server-test.yml's build job): the lane's checks above, without
+# Postgres or a test shard. Any other value, or none, runs the lane in full.
+if [ "${CI_SERVER_TESTS:-1}" = 0 ]; then exit 0; fi
+
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-db.XXXXXX")"
 container="persona-ci-db-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
 cleanup() {
@@ -150,8 +157,9 @@ for shard in node managers other; do
   # internal/modules/voice) plus roughly 166 other packages. On a loaded 8-core gate runner its warm, listing and
   # partition phases can pass the old 900s outer budget (the lane was killed by run.py --timeout 900 at about
   # 903-917s, exit 124). 1800s is the portable/gate outer bound; the inner per-partition Go -timeout stays 10m and
-  # the hosted workflow's job-level 20-minute cap is unchanged. The warm phase itself compiles only the non-partitioned
-  # packages, so the giant packages are not compiled twice (scripts/ci/server-shards.py).
+  # the hosted job's limit is 60 minutes for managers and core-managers (#28119), so this budget is what stops them.
+  # The warm phase itself compiles only the non-partitioned packages, so the giant packages are not compiled twice
+  # (scripts/ci/server-shards.py).
   if [ "$shard" = managers ]; then shard_budget=1800; fi
   if [ "$lane" = all ] || [ "$lane" = "$shard" ]; then
     ci_run "Server $shard tests with Postgres" "$shard_budget" python3 scripts/ci/server-shards.py "$shard" --database-file "$fixture/database.json"

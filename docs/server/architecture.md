@@ -1404,6 +1404,14 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   log lines it recorded), so a component's tests need no fake of the root package. The root keeps
   `type Store = platform.Store` in `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a
   type a component needs is named from its own package.
+- **The ports** (`server/internal/assistant/ports`, #7891) are what the assistant takes from the parts around it,
+  interfaces the root once declared itself: `Hub` (the hub's bus, which `BusHub` implements), `Devices` (the manager's
+  own connections to the computers, `internal/devices`) and the store's logical conversations
+  (`LogicalConversationStore` and `LogicalSwitchStore`, which `internal/db` implements). The root names them through
+  aliases where it declared them (`hub.go`, `devices.go`, `logical_devices.go`), so its code and its tests read as
+  before; a component that needs one names it from `ports`, so no root type is in its `Host`, and an alias goes once no
+  root file names it. They are not ports in the platform's sense: the platform's are what the assistant gives its
+  components, and the root's `*Service` implements them.
 - **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
   the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
   comment says how to replay a move). The root builds it with `knowledge.New(host, options)` (`newKnowledge` in
@@ -1428,11 +1436,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
   the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
   builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
-  The root's integration tests of these clusters stay in the root while they build a `Service`; the hooks they seed and
-  read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its `hooks.go`. The 147
-  tests of those clusters that need no root production code are internal tests of the component, so a change to it
-  runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
-  component's own `TestMain`.
+  The root's integration tests of these clusters stay in the root while they need the root's own code or state; the
+  hooks they seed and read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its
+  `hooks.go`. The 147 tests of those clusters that need no root production code are internal tests of the component,
+  so a change to it runs them without compiling the root package; the key rotation's take their own database
+  (`dbtest`) in the component's own `TestMain`. A root test that built a `Service` only to reach the component through
+  `s.models()` moves there too and runs on `serviceHost` (`server/internal/assistant/models/service_host_test.go`), a
+  `Host` that answers as that `Service` does and keeps the root fake hub's fields; its helpers are copies of the root's.
 - **The views component** is `assistant/views` (#23800): the conversation cards (the view tools, their stored cards
   and the feed snapshot's memo, the card actions and their delivery, the inline views a reply carries), the pages
   (Dashboards: the page tool, their drawing, events, taps, alerts, Overview cards, history and refresh) and the
@@ -1531,6 +1541,71 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   which stay in the root and set the book through `hooks.go`. Those forwarders are the move's debt, listed in the map's
   header: the ones #19908's files read go when that lane can name the component, the others as their callers are next
   edited.
+- **The urgent calls' component** is `assistant/urgentcall` (#7891): the owner's urgent-call settings and their
+  routes, the `urgent_call` tool and its gates, the ring through the hub's `call.ring`, what the phones report, and
+  the loop that rings a missed matter once more and then pushes and reminds, `urgent_call.go`, `urgent_call_loop.go`
+  and `urgent_call_tool.go` moved with the codemod (`server/scripts/assistant_extract/urgentcall.map` has the replay
+  command). Its state (the loop's wake-up) is the component's, held by the `Service` in one field in its place; the
+  root reaches it through `s.urgentcall()` (`urgentcall_wire.go`, with its `Host` over `platform.Base` and
+  `platform.Routes`), which makes it on first use. What the component asks of the rest stays behind the `Host` in
+  narrow words (whether a text or its track is redacted, the main conversation a test call rings for, the call's card
+  source, the hub's ring), so no root type is in its signatures; `BusHub.CallRing` stays in the wire file as a method
+  of the root's hub client. The owner's "what counts as urgent" list in `persona_settings` stays in
+  `urgent_call_rules.go`, because it is built from the settings tool's own types. The review meeting's call words the
+  calls share (its why, its review, how long it may last) moved into the component; `modules_weekly_review_call.go`
+  names them from there. The root's integration tests stay in the root while they ring through a `Service`, and run
+  the loop's due steps, start from the default settings and count the day's matters through `hooks.go`; the live
+  judge's cases and checks (`urgentcall/testdata/judge/urgent_call.json`) and the owner-quote table, which need no
+  root production code, are the component's own. No file of #19908's lane changed.
+- **The agent naming component** is `assistant/agentnaming` (#7891): the background pass that names a coding Agent's
+  session from its dialogue, a name asked for on a request or by the `agent_autoname` tool, that tool's receipt, the
+  names of the sessions Claude's desktop app starts, and the ledger of how often each session was named, five files
+  moved with the same codemod (`server/scripts/assistant_extract/agentnaming.map` has the replay command). Its state
+  (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
+  through `s.agentNaming()` (`agentnaming_wire.go`, with its `Host`), which makes it on first use in the `Service`'s
+  own `agentNames` field, so the move adds no field. A start's tab naming (`agent_tab_start.go`) stays in the root and
+  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
+  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
+  with the settings (`agent_naming_settings.go`), which hand the component its `Prefs`. The root keeps one forwarder,
+  `nameAgentRow`, which the fleet's lists call and `dispatch_test.go` names (#19908's lane owns that file). The root's
+  integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger
+  through its `hooks.go`; the three tests that need no root production code (the receipt's card match and ledger
+  snapshot, what a started session carries) are the component's own, on a `platformtest.FakeBase`.
+- **The owner style component** is `assistant/ownerstyle` (#7891): the owner's own words as style samples for a reply
+  draft (the recent messages the owner typed in a conversation, never one an Agent or the assistant sent in their name,
+  with the knowledge base's communication style as a cold start) and the outbound tone adaptation's route, model call
+  and guard, `owner_style_samples.go` and `outbound_tone.go` moved with the codemod
+  (`server/scripts/assistant_extract/ownerstyle.map` has the replay command). The tone adaptation's model and its cap on
+  adaptations in flight are the component's state, so the `Service` loses two fields for one; the root reaches it
+  through `s.ownerstyle()` (`ownerstyle_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`), which
+  makes it on first use. The pure helpers the two files shared with the rest of the root moved down first (a message's
+  target and a Lark chat's feed into `outboundvoice`, the own-device check and the answer-only error into `requestrole`,
+  the raw `<at>` tag pattern into `outboundtext`), so the root's names for them are one-line forwarders. The inbox's
+  side of owner style stays in the root, because it reads the inbox's book under its lock (the target an inbox item
+  names, and the visibility rules the component asks for through its `Host`), and so do the memory dream's and the
+  entity summary's cold-start checks, which call the component. The root's integration tests of the samples stay in the
+  root while they build a `Service`, setting the tone model and the lookup's timeout and reading the samples' bounds and
+  the tone's model purpose through `hooks.go`; the tone route's own tests, which need no root production code, are the
+  component's.
+- **The conversation topics component** is `assistant/topics` (#7891): a conversation's topic board, its organization
+  by the model after settled turns, the owner's own topics and corrections, a topic's handoff proof, the board's
+  routes and change events, the topics' section of `<persona-context>` and their compaction recovery entry, and the
+  topic summaries of the conversation list, six files moved with the codemod
+  (`server/scripts/assistant_extract/topics.map` has the replay command). Its state (the change events waiting to be
+  told, the organization's jobs and backoffs, and the model a test supplies) is the component's, so the `Service`
+  loses three fields for one atomic pointer; the root reaches it through `s.topics()` (`topics_wire.go`, with its
+  `Host` over `platform.Base` and `platform.Routes`), which makes it on first use, also for a `Service` a test builds
+  as a literal. What the topics read of the to-do clusters' and the direction's state stays in the root beside that
+  state (`conversation_topics_todo_routes.go`, `conversation_topics_todo_worker.go`,
+  `conversation_topics_todo_context.go`), and the `Host` asks it for values (a request's machine, whether a board
+  outlives its conversation, a linked to-do's view, journey and whether it is open, a recovery hook's track), not for
+  the settings or the to-dos themselves. The `Host`'s history reads take the component's `LogicalStore`, the root's
+  logical conversation store method for method, until that interface moves to a package both can name.
+  `profile.go` (Settings v2) compiles unchanged through five one-line forwarders in `topics_wire.go`. The root's
+  integration tests of the topics stay in the root while they build a `Service`. They set the worker book and the
+  model, run the organization's steps and backoffs and read its limits through `hooks.go`; outside that file the
+  component exports no function or constant only those tests use. The tests that need no root production code are
+  the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

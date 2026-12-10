@@ -84,6 +84,28 @@ var movedClusters = []struct {
 	// generation's repair and the routes. durablehistory_wire.go is the root's side (the Host, the forwarders the rest
 	// of the package reads it by, the page meta and the loop that also runs the logical sweeps) and matches no prefix.
 	{"assistant", "assistant/durablehistory", []string{"conversation_history"}, nil},
+	// Urgent calls (#7891): the settings and their routes, the urgent_call tool and its gates, the ring, the phones'
+	// reports and the loop that rings again and reminds. urgent_call_rules.go (the owner's "what counts as urgent"
+	// list in persona_settings, built from the settings tool's types) and urgentcall_wire.go stay in the root and
+	// match none of these names.
+	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
+	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
+	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
+	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
+	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
+	// the component exports, declared again in the root, fails here.
+	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
+		"agent_naming_tool", "desktop_start_naming"}, nil},
+	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
+	// tone adaptation. ownerstyle_wire.go is the root's side (the Host over the inbox's visibility rules and config)
+	// and matches neither prefix; the root's integration tests of both keep their files' names.
+	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
+	// The conversation topics (#7891): the board, its organization after settled turns, its routes and events, the
+	// context section, the recovery entry and the list's summaries. The root keeps the topics' reads of the to-do and
+	// direction state (conversation_topics_todo_*.go) and topics_wire.go, which match none of these prefixes.
+	{"assistant", "assistant/topics", []string{"conversation_topics.go", "conversation_topics_context",
+		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
+		"conversation_topics_worker"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

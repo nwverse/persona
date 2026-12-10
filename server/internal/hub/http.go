@@ -1640,7 +1640,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		var started *assistantwire.StartedSession
 		if p.ResumeSessionID == "" && res.Session.SessionID != "" && res.Session.SourceKind == proto.SourceClaudeDesktop {
 			// Seeded under a placeholder title (node/claudedesktop_new.go): the manager names it from what the start
-			// asked, off the start's path (assistant/desktop_start_naming.go, #13728).
+			// asked, off the start's path (assistant/agentnaming/desktop_start_naming.go, #13728).
 			started = &assistantwire.StartedSession{SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 				Title: res.Session.Title, NameFrom: cutNameFrom(nameFrom)}
 		}
@@ -1740,6 +1740,14 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
 		}
+	}
+	if firstInput && !handoff && !hasSubagent && replay == nil && personSent(r.Context()) && res.Session.SessionID != "" {
+		// A first message that goes in with the start is the owner speaking, as one sent after the start is (send.go):
+		// the manager takes it as the owner's activity in the session (last_user_msg_at among it, which keeps it in
+		// Agents Highlights). Only a start the owner makes now: a held start played again when its computer is back may
+		// come hours later, while they are away. The assistant's own starts come as device calls and never pass here.
+		h.asstOf(h.sessionOwner(m.cfg.ID, res.Session.SessionID)).userSpoke(context.WithoutCancel(r.Context()),
+			assistantwire.UserSpokeParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID}, At: time.Now().UTC()})
 	}
 	if poolReservation != "" {
 		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
