@@ -148,7 +148,7 @@ func TestKeptMessageGoesInAndIsClaimedUnderTheSharedLock(t *testing.T) {
 		}
 		return nil, nil
 	})
-	c.RunKeptPass(context.Background(), time.Now().Add(time.Hour))
+	c.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if len(sent) != 1 || sent[0]["client_msg_id"] != "msg-1" || sent[0]["session_id"] != "conv1" || sent[0]["text"] != "hello" {
 		t.Fatalf("sent %+v, want msg-1 once", sent)
 	}
