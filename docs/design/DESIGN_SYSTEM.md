@@ -133,6 +133,7 @@ Relationship to other docs:
 | `StyleSpecTests` (Apple) | Contrast floors for every style and theme color. |
 | `scripts/test/test_apple_design_rules.py` with `scripts/test/apple_design_rules_baseline.json` | Runs without a Mac. No `.glassEffect(` / `.buttonStyle(.glass…)` outside `Styling.swift`, `SystemCompat.swift` and Vision's `SwiftUICompat.swift`; no `switch AppStyle.current` or `AppStyle.current ==` outside `apple/Shared/Design`; every UI-test launch pins a style. Per-file counts that may only go down: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside the design layer, `.launchPersona(` in UI tests. |
 | `web/src/ui/theme-contrast.test.ts` | AA 4.5:1 for text tokens on seven backgrounds, both schemes. |
+| `web/src/ui/selection-contrast.test.ts` | The inverted-surface selection pair (`--selection-inverted-bg/fg`) stays at 4.5:1 in every scheme, tone and accent preset; pins the shared `::selection` rule and flags a hand-written dark surface pairing light text without the treatment. |
 | `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` | Per-file counts under `web/src` of hard-coded px font sizes, and of hex colors, arbitrary `rounded-[…]`, `shadow-[…]` and motion values past the tokens. Counts may only go down (`docs/operations/testing.md`, "Count ratchets"). |
 | `scripts/app/android_token_baseline.py` | Per-file counts of hard-coded colors, font sizes and dp in every Android module, the design system included (not the generated `Tokens.kt`), and of Material 3 components that pages may not use. Counts may only go down; a wildcard `material3` import outside the design system fails. |
 | `scripts/app/android_motion_baseline.py` | Per-file counts of literal animation specs under `android/**/src/main` (`tween` / `spring` / `snap` including empty, typed and positional forms; `keyframes { }` / `keyframes()`; default `AnimatedVisibility` / `Crossfade` / `AnimatedContent` / `animateContentSize` / `animate*AsState` / one-arg `animateTo` / `updateTransition.animate*`; default-spec `fadeIn`/`fadeOut`/`expand*`/`shrink*`/`slide*`/`scale*`). Duration and spring parameters decide token-backed (a token easing alone does not exempt a literal duration). `Tokens.kt` and `PersonaTheme.kt` (adapters) are exempt. Counts may only go down; `--update-baseline` refuses a rise or a new file and checks `version` (#9897). |
@@ -234,6 +235,8 @@ The web adds Indigo, Rose and Green to the app's five theme colors; Lark blue st
 the active tone made translucent with `color-mix`, never a fixed tint: a tinted tone sets `--glass-floor`, the least
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
+
+Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, the black media viewers) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair, through the grouped rule for `.selection-inverted`, `.bg-tooltip-bg` and `[class*="bg-black"]`. A new dark overlay that carries light text uses one of those families or the `.selection-inverted` class rather than relying on the global fill.
 
 ### 2.2 Typography
 
