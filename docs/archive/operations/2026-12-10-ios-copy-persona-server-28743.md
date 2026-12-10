@@ -560,7 +560,7 @@ A point-in-time record of the iOS change for #28743: every value it rewords in `
 |  |  | ja | このhubでは会議の録音がオフのため、新しい議事録は作成されません。すでにある内容はそのまま残ります。 | この Persona サーバーでは会議の録音がオフのため、新しい議事録は作成されません。すでにある内容はそのまま残ります。 |
 | `Meeting recording is off on this hub.` | recording start refusal and Apple Watch all-day view (Recording/MeetingRecorder.swift:148, PersonaWatch/WatchAllDayView.swift:232) | en | Meeting recording is off on this hub. | Meeting recording is off on this Persona server. |
 |  |  | zh-Hans | 这台 hub 关闭了会议录音。 | 这台 Persona 服务器关闭了会议录音。 |
-|  |  | ja | このhubでは会議の録音がオフです。 | この Persona サーバーでは会議の録音がオフです。 |
+|  |  | ja | このhubでは会議の録音がオフです。 | Persona サーバーでは会議の録音がオフです。 |
 | `Meeting recording is off on this hub. The recordings you already have stay here to read or delete.` | Recordings section, recording off (Recording/RecordingsSection.swift:79) | en | Meeting recording is off on this hub. The recordings you already have stay here to read or delete. | Meeting recording is off on this Persona server. The recordings you already have stay here to read or delete. |
 |  |  | zh-Hans | 这台 hub 关闭了会议录音。已有的录音都还在这里，可以查看，也可以删除。 | 这台 Persona 服务器关闭了会议录音。已有的录音都还在这里，可以查看，也可以删除。 |
 |  |  | ja | このhubでは会議の録音がオフです。すでにある録音はここに残り、読むことも削除することもできます。 | この Persona サーバーでは会議の録音がオフです。すでにある録音はここに残り、読むことも削除することもできます。 |
