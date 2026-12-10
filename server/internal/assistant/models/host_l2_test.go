@@ -213,17 +213,19 @@ func (h *hostL2) Call(ctx context.Context, device, method string, params, out an
 
 // launchersList is the root fake hub's launchers.list (fake_test.go) where the gate or a host's list is set: the call
 // is noted and its machine looked up as every node call is (serviceHost.deviceCall), it waits for the gate with the
-// hub unlocked, and then answers from the hub's lists as they are then. Without either, it is serviceHost's.
+// hub unlocked, and then answers from the hub's lists as they are then. Without either it is serviceHost's, and so
+// is what the root's hub answered before its gate: a test's own answer (answerNode) and a read of the external
+// launchers.
 func (h *hostL2) launchersList(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
 	f := h.serviceHost
-	f.mu.Lock()
-	gate, hosts := h.gate, h.hostLaunchers
-	f.mu.Unlock()
-	if gate == nil && hosts == nil {
-		return f.deviceCall(ctx, p)
-	}
 	var a map[string]any
 	_ = json.Unmarshal(p.Params, &a)
+	f.mu.Lock()
+	gate, hosts, answered := h.gate, h.hostLaunchers, f.nodes[assistantwire.DeviceLaunchersList] != nil
+	f.mu.Unlock()
+	if (gate == nil && hosts == nil) || answered || a["source"] == proto.ExternalLauncherSource {
+		return f.deviceCall(ctx, p)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, p)
