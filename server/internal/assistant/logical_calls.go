@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -247,7 +248,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if method == DeviceSessionItems || method == "session.item" || method == "session.image" || method == DeviceAssistantHandoff || navigation {
 		var out json.RawMessage
 		for attempt := 0; attempt < 3; attempt++ {
-			out, err = s.logicalHistoryCall(ctx, st, c, method, raw)
+			out, err = s.logicalHistory().Call(ctx, st, c, method, raw)
 			if !errors.Is(err, db.ErrConversationHistoryChanged) {
 				break
 			}
@@ -465,7 +466,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return logicalRefusal(ctx, "private_segment")
 				}
@@ -474,7 +475,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		if method == assistantwire.DeviceSessionRewind {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
-				source, err := activeLogicalItemID(active, ref)
+				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
 					return &rpc.Error{Code: proto.CodeRewindRetiredSegment, Message: "Messages from before switching engines or computers cannot be rewound."}
 				}
