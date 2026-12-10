@@ -72,7 +72,7 @@ func TestCountsViewFollowsTheSharedFixtures(t *testing.T) {
 					Muted: s.mutedAs(sess.MachineID, sess.SessionID, sess.SpaceName)})
 			}
 			var r fleetRound
-			_, v := r.linkAndCounts("en", agents, c.Input.Interactions, nil, nil, opt.None[assistantwire.TodoCounts]())
+			_, v := r.liveLinkAndCounts("en", agents, c.Input.Interactions, nil, nil, opt.None[assistantwire.TodoCounts]())
 			count := v.Counts.AgentsNeedsYou
 			if count == nil || v.Totals == nil || v.Totals.AgentsNeedsYou == nil {
 				t.Fatalf("no agents_needs_you: %+v", v)
@@ -104,8 +104,8 @@ func TestCountsViewFollowsTheSharedFixtures(t *testing.T) {
 // made, with the to-dos as the manager last counted them, and the view told.
 func countsRound(s *Service, r *fleetRound) {
 	var quiet []fleetInput
-	agents, ixs, told := s.fleetInputsForRound(nil, &quiet)
-	_, v := r.linkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
+	agents, ixs, told := s.liveFleetInputsForRound(nil, &quiet)
+	_, v := r.liveLinkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
 	s.tellCounts(v)
 }
 
@@ -289,7 +289,7 @@ func TestCountsViewCountsTheToDosAsTheListDoes(t *testing.T) {
 			s := newFleetTestNoStore(t).s
 			s.todosCounted(s.todoViewGen(), p, nil)
 			var r fleetRound
-			_, v := r.linkAndCounts("en", nil, nil, nil, nil, s.fleet.live.counts.todos.kept())
+			_, v := r.liveLinkAndCounts("en", nil, nil, nil, nil, s.fleet.live.counts.todos.kept())
 			got := v.Counts.TodosNeedsYou
 			if got == nil || v.Totals == nil || v.Totals.TodosNeedsYou == nil || got.N != want ||
 				*v.Totals.TodosNeedsYou != want || got.More != want || got.Keys != nil || got.Held != nil {

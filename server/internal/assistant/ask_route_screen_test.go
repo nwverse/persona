@@ -204,11 +204,11 @@ func TestSupervisorHeldAgentsAreNotTheUsers(t *testing.T) {
 		card("e", "plain", proto.IxScreen, false),
 		card("f", "deciding", proto.IxQuestion, true),
 	}
-	st := buildFleet(agents, ixs)
+	st := liveBuildFleet(agents, ixs)
 	if st.NeedsYou != 4 {
 		t.Fatalf("Live Activity needs you = %d, want 4 (all but the supervisor-held agent)", st.NeedsYou)
 	}
-	att := linkAttention(i18n.Default, agents, ixs, map[string]bool{"d": true, "e": true})
+	att := liveLinkAttention(i18n.Default, agents, ixs, map[string]bool{"d": true, "e": true})
 	if att.NeedsYou != 4 {
 		t.Fatalf("Persona Link needs you = %d, want 4", att.NeedsYou)
 	}

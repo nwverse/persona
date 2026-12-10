@@ -58,8 +58,8 @@ func newCoverFlow(t *testing.T, n int, delegate bool) *coverFlow {
 
 // look is one of liveLoop's looks: the summary of the fleet as it is now, handed to the devices.
 func (cf *coverFlow) look() {
-	agents, ixs, told := cf.s.fleetInputs()
-	cf.d.SetAttention(linkAttention(cf.s.lang(context.Background()), agents, ixs, told))
+	agents, ixs, told := cf.s.liveFleetInputs()
+	cf.d.SetAttention(liveLinkAttention(cf.s.lang(context.Background()), agents, ixs, told))
 }
 
 // raise has a hook raise ix (it waits for an answer until the test ends) and waits until the card is pending.
@@ -85,7 +85,7 @@ func (cf *coverFlow) appRings() {
 // told waits until n cards are the user's (tell rang them).
 func (cf *coverFlow) told(t *testing.T, n int) {
 	t.Helper()
-	waitUntil(t, func() bool { _, _, told := cf.s.fleetInputs(); return len(told) >= n })
+	waitUntil(t, func() bool { _, _, told := cf.s.liveFleetInputs(); return len(told) >= n })
 }
 
 func permissionCard(id, session string, at time.Time) proto.Interaction {

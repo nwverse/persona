@@ -32,7 +32,7 @@ type liveRound struct {
 
 func roundOf(t *testing.T, agents []fleetInput, ixs []proto.Interaction, told map[string]bool) liveRound {
 	t.Helper()
-	r := liveRound{ixs: ixs, told: told, state: buildFleetIn("en", agents, ixs), attention: linkAttention("en", agents, ixs, told)}
+	r := liveRound{ixs: ixs, told: told, state: liveBuildFleetIn("en", agents, ixs), attention: liveLinkAttention("en", agents, ixs, told)}
 	for _, a := range agents {
 		r.rows, r.machines, r.muted, r.started = append(r.rows, *a.Session), append(r.machines, a.Machine), append(r.muted, a.Muted), append(r.started, a.TurnStart)
 	}
@@ -80,9 +80,9 @@ func TestLiveRoundsOverKeptListsAreFreshRounds(t *testing.T) {
 	}
 	round := func(what string) {
 		t.Helper()
-		agents, ixs, told := s.fleetInputsInto(kept)
+		agents, ixs, told := s.liveFleetInputsInto(kept)
 		got := roundOf(t, agents, ixs, told)
-		agents, ixs, told = s.fleetInputs()
+		agents, ixs, told = s.liveFleetInputs()
 		want := roundOf(t, agents, ixs, told)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: over the kept lists\n%+v\nover new copies\n%+v", what, got, want)
@@ -176,8 +176,8 @@ func TestLiveRoundWithAMachineListedTwice(t *testing.T) {
 	s := New(Options{Hub: newFakeHub(), Logf: func(string, ...any) {}, Devices: d})
 	kept := map[string][]proto.Session{}
 	for range 3 {
-		agents, ixs, told := s.fleetInputsInto(kept)
-		fresh, fixs, ftold := s.fleetInputs()
+		agents, ixs, told := s.liveFleetInputsInto(kept)
+		fresh, fixs, ftold := s.liveFleetInputs()
 		if got, want := roundOf(t, agents, ixs, told), roundOf(t, fresh, fixs, ftold); !reflect.DeepEqual(got, want) || len(agents) != 6 {
 			t.Fatalf("over the kept list\n%+v\nover new copies\n%+v", got, want)
 		}
@@ -211,9 +211,9 @@ func liveFleet(tb testing.TB, machines, rows int) *Service {
 // liveLoop's.
 func liveRoundOnce(s *Service, kept map[string][]proto.Session, r *fleetRound) (assistantwire.FleetState, link.Attention) {
 	var quiet []fleetInput
-	agents, ixs, told := s.fleetInputsForRound(kept, &quiet)
-	st := r.buildFleet("en", agents, ixs)
-	attention, _ := r.linkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
+	agents, ixs, told := s.liveFleetInputsForRound(kept, &quiet)
+	st := r.liveBuildRound("en", agents, ixs)
+	attention, _ := r.liveLinkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
 	return st, attention
 }
 
@@ -256,12 +256,12 @@ func TestLiveRoundsOverKeptListsFoldChildren(t *testing.T) {
 		s.fleet.foldMu.Lock()
 		s.fleet.folds = nil
 		s.fleet.foldMu.Unlock()
-		agents, ixs, told := s.fleetInputsInto(kept)
+		agents, ixs, told := s.liveFleetInputsInto(kept)
 		got := roundOf(t, agents, ixs, told)
 		s.fleet.foldMu.Lock()
 		keptFold := s.fleet.folds["mac"]
 		s.fleet.foldMu.Unlock()
-		fresh, fixs, ftold := s.fleetInputs()
+		fresh, fixs, ftold := s.liveFleetInputs()
 		want := roundOf(t, fresh, fixs, ftold)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("round %d: over the kept list\n%+v\nover new copies\n%+v", i, got, want)

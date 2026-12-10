@@ -136,15 +136,6 @@ func (s *Service) tellLive(st assistantwire.FleetState) {
 	}
 }
 
-// fleetSnapshot computes the fleet from every machine's sessions and the pending interactions.
-func (s *Service) fleetSnapshot() assistantwire.FleetState {
-	agents, ixs, _ := s.fleetInputs()
-	l := s.lang(context.Background())
-	s.fleet.live.book.roundMu.Lock()
-	defer s.fleet.live.book.roundMu.Unlock()
-	return s.fleet.live.book.round.buildFleet(l, agents, ixs)
-}
-
 // fleetInputs is every machine's agents as the fleet sees them, the pending interactions (oldest first), and which of
 // those are the user's (pendingCards). Each agent points into its machine's decorated list, a copy of its own that
 // nothing else holds and the fleet only reads: liveLoop builds the fleet up to ten times a second, and a copy of every

@@ -78,7 +78,7 @@ func TestLinkAttentionFollowsTheSharedFixtures(t *testing.T) {
 	for _, c := range readAttentionCases(t) {
 		t.Run(c.Name, func(t *testing.T) {
 			agents, ixs, told := fixtureInputs(t, c)
-			got := linkAttention("en", agents, ixs, told)
+			got := liveLinkAttention("en", agents, ixs, told)
 			if got.NeedsYou != c.Expected.NeedsYou || got.More != c.Expected.More || got.Rev != "" || got.WebURL != "" {
 				t.Fatalf("needs_you %d more %d rev %q web %q; want %d %d", got.NeedsYou, got.More, got.Rev, got.WebURL,
 					c.Expected.NeedsYou, c.Expected.More)
@@ -112,7 +112,7 @@ func TestLiveActivityKeepsItsOwnCount(t *testing.T) {
 	}
 	agents, ixs, _ := fixtureInputs(t, named("badge_rules"))
 	agents = slices.DeleteFunc(agents, func(a fleetInput) bool { return a.Session.Quiet }) // as fleetInputs does
-	st := buildFleet(agents, ixs)
+	st := liveBuildFleet(agents, ixs)
 	var ids []string
 	for _, it := range st.Items {
 		ids = append(ids, string(it.ID))
@@ -120,7 +120,7 @@ func TestLiveActivityKeepsItsOwnCount(t *testing.T) {
 	if st.NeedsYou != 7 || strings.Join(ids, " ") != "mac/s-perm mac/s-assistant mac/s-looking" {
 		t.Fatalf("Live Activity: needs you %d, items %v", st.NeedsYou, ids)
 	}
-	if agents, ixs, _ := fixtureInputs(t, named("codex_subagent_counts")); buildFleet(agents, ixs).NeedsYou != 0 {
+	if agents, ixs, _ := fixtureInputs(t, named("codex_subagent_counts")); liveBuildFleet(agents, ixs).NeedsYou != 0 {
 		t.Fatal("Live Activity counts a Codex sub-agent")
 	}
 }
@@ -133,8 +133,8 @@ func TestLinkAttentionOfTheFleetsInputs(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "s-1", Cwd: "/home/user/project", Title: "Fix the login redirect",
 		Status: proto.StatusIdle, UpdatedAt: time.Now()}})
 	summary := func() link.Attention {
-		agents, ixs, told := s.fleetInputs()
-		return linkAttention("en", agents, ixs, told)
+		agents, ixs, told := s.liveFleetInputs()
+		return liveLinkAttention("en", agents, ixs, told)
 	}
 	if a := summary(); a.NeedsYou != 0 || a.Items == nil {
 		t.Fatalf("before a card %+v; want an empty list", a)
@@ -537,8 +537,8 @@ func TestLinkAttentionAfterAManagerRestart(t *testing.T) {
 			s2 := New(Options{Hub: f2, Store: func() Store { return rst }, Logf: testLogf(t), Devices: d})
 			s2.FleetUp(context.Background())
 			summary := func() link.AttentionItem {
-				agents, ixs, told := s2.fleetInputs()
-				a := linkAttention("en", agents, ixs, told)
+				agents, ixs, told := s2.liveFleetInputs()
+				a := liveLinkAttention("en", agents, ixs, told)
 				if len(a.Items) != 1 {
 					t.Fatalf("after the restart %+v", a)
 				}

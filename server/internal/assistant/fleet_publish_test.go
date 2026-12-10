@@ -54,7 +54,7 @@ func TestFleetEventsGoOutAsTheSameLine(t *testing.T) {
 	for _, list := range [][]proto.Session{nasty, {}, changed, unencodable} {
 		d.setSessions("mac", list)
 		s.publishSessions("mac")
-		s.tellLive(s.fleetSnapshot())
+		s.liveTellLive(s.fleetSnapshot())
 	}
 	if got := h.toldOf(assistantwire.EventFleetSessions); got != 4 {
 		t.Fatalf("told %d lists, want 4", got)
@@ -499,7 +499,7 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		if rowNamed(ft.lastList(root), session) == nil {
 			t.Fatal("fresh outage: the hub did not receive the projected root's row")
 		}
-		agents, _, _ := s.fleetInputs()
+		agents, _, _ := s.liveFleetInputs()
 		if !slices.ContainsFunc(agents, func(a fleetInput) bool { return a.Session.MachineID == root && a.Session.SessionID == session }) {
 			t.Fatal("fresh outage: the live fleet round omitted the projected root's row")
 		}

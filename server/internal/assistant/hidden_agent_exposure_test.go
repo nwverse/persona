@@ -45,8 +45,8 @@ func TestHiddenDirectoryAmbientExposure(t *testing.T) {
 			if fleet.NeedsYou != 0 || fleet.Unread != 0 || fleet.Working != 1 {
 				t.Fatalf("live counts include hidden sessions: %+v", fleet)
 			}
-			agents, ixs, told := ft.s.fleetInputs()
-			if got := linkAttention(i18n.Default, agents, ixs, told); got.NeedsYou != 0 {
+			agents, ixs, told := ft.s.liveFleetInputs()
+			if got := liveLinkAttention(i18n.Default, agents, ixs, told); got.NeedsYou != 0 {
 				t.Fatalf("Link needs-you includes hidden: %+v", got)
 			}
 			if !ft.s.muted("mac", "hidden-done") {
