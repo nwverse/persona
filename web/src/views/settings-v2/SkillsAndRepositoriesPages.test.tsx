@@ -86,14 +86,17 @@ function deferred<T>() {
 function installHubFetch(opts?: {
   failCodex?: boolean;
   legacy404?: boolean;
+  enumVisibility?: boolean;
   onAssistant?: (count: number, manager: string | null) => Promise<Response> | Response | undefined;
   onLaunchers?: (count: number, machineId: string) => Promise<Response> | Response | undefined;
   onSkills?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
   onUsage?: (window: string | null, scene: string | null) => Promise<Response> | Response | undefined;
+  onToolSurface?: (body?: Record<string, unknown>) => Response;
   onPinningPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onVisibilityPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onMcpPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onCliCapabilities?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
+  onInspect?: (params: URLSearchParams) => Promise<Response> | Response | undefined;
 }) {
   const requests: { method: string; path: string; manager: string | null; body?: Record<string, unknown> }[] = [];
   let assistantCalls = 0;
@@ -135,6 +138,70 @@ function installHubFetch(opts?: {
           : undefined;
       requests.push({ method, path: url.pathname + url.search, manager, body: parsedBody });
 
+      if (url.pathname.endsWith("/assistant/capabilities/inspect")) {
+        if (opts?.legacy404) return json({ error: "not found" }, 404);
+        const custom = await opts?.onInspect?.(url.searchParams);
+        if (custom) return custom;
+        const kind = url.searchParams.get("kind");
+        const name = url.searchParams.get("name") || "";
+        if (kind === "tool") {
+          return json({
+            kind: "tool",
+            name,
+            source: "persona",
+            loading_scene: url.searchParams.get("scene") === "all" ? "main" : (url.searchParams.get("scene") || "main"),
+            default_state: name === "mail_delete_all" ? "folded" : "eager",
+            effective_state: name === "mail_delete_all" ? "folded" : "eager",
+            pin_override: "default",
+            sensitive_locked: name === "mail_delete_all",
+            description: `Full untruncated description for ${name}.`,
+            input_schema: JSON.stringify(
+              {
+                type: "object",
+                required: ["thread_id"],
+                properties: {
+                  thread_id: { type: "string", description: "Target conversation identifier." },
+                  limit: { type: "integer", description: "Max items to return." },
+                },
+              },
+              null,
+              2,
+            ),
+            breakdown: {
+              total_bytes: 2048,
+              description_bytes: 600,
+              schema_bytes: 1430,
+              schema_description_bytes: 820,
+              schema_structure_bytes: 610,
+            },
+            properties: [
+              { name: "limit", type: "integer", required: false, description: "Max items to return.", bytes: 180 },
+              { name: "thread_id", type: "string", required: true, description: "Target conversation identifier.", bytes: 640 },
+            ],
+          });
+        }
+        const scope = url.searchParams.get("scope") || "shared";
+        const file = url.searchParams.get("file") || "SKILL.md";
+        return json({
+          kind: "skill",
+          name,
+          scope,
+          source: scope === "cli" ? "cli" : "builtin",
+          status: "ready",
+          total_bytes: 4096,
+          files: [
+            { path: "SKILL.md", size_bytes: 2560 },
+            { path: "references/guide.md", size_bytes: 1536 },
+          ],
+          active_file: file,
+          content: file === "references/guide.md" ? "## Reference Guide\n\nDetailed reference notes." : "# Skill Title\n\nPrimary instructions.",
+          content_bytes: file === "references/guide.md" ? 1536 : 2560,
+          truncated: false,
+        });
+      }
+      if (url.pathname.endsWith("/assistant/capabilities/tool-surface")) {
+        return opts?.onToolSurface?.(parsedBody) ?? json({ error: "not found" }, 404);
+      }
       if (url.pathname.endsWith("/assistant/capabilities/usage")) {
         if (opts?.legacy404) return json({ error: "not found" }, 404);
         const custom = await opts?.onUsage?.(url.searchParams.get("window"), url.searchParams.get("scene"));
@@ -177,7 +244,7 @@ function installHubFetch(opts?: {
               sensitive_locked: false,
               recommendation: "none",
               description: "List inbox threads for the assistant.",
-              visibility_disabled: false,
+              ...(opts?.enumVisibility ? { visibility: "allowed" } : { visibility_disabled: false }),
             },
             {
               name: "calendar_search",
@@ -198,7 +265,7 @@ function installHubFetch(opts?: {
               sensitive_locked: false,
               recommendation: "pin",
               description: "Search upcoming calendar events.",
-              visibility_disabled: false,
+              ...(opts?.enumVisibility ? { visibility: "allowed" } : { visibility_disabled: false }),
             },
             {
               name: "mail_delete_all",
@@ -218,7 +285,7 @@ function installHubFetch(opts?: {
               sensitive_locked: true,
               recommendation: "none",
               description: "High-sensitivity destructive mail action.",
-              visibility_disabled: false,
+              ...(opts?.enumVisibility ? { visibility: "allowed" } : { visibility_disabled: false }),
             },
             {
               name: "space_only_tool",
@@ -237,7 +304,7 @@ function installHubFetch(opts?: {
               pin_override: "default",
               sensitive_locked: false,
               recommendation: "none",
-              visibility_disabled: false,
+              ...(opts?.enumVisibility ? { visibility: "allowed" } : { visibility_disabled: false }),
             },
             {
               name: "manual_pinned_tool",
@@ -257,7 +324,7 @@ function installHubFetch(opts?: {
               sensitive_locked: false,
               recommendation: "none",
               description: "Manually pinned tool that defaults to on demand.",
-              visibility_disabled: false,
+              ...(opts?.enumVisibility ? { visibility: "allowed" } : { visibility_disabled: false }),
             },
             {
               name: "figma-mcp",
@@ -908,8 +975,8 @@ describe("Settings v2 SkillsPage", () => {
     ]);
   });
 
-  it("distinguishes default_state labels, enforces S2 sensitive lock, sends tri-state pin overrides and space->ordinary tool visibility", async () => {
-    const { requests } = installHubFetch();
+  it.each([false, true])("distinguishes loading policy and preserves visibility controls (enum=%s)", async (enumVisibility) => {
+    const { requests } = installHubFetch({ enumVisibility });
     history.replaceState(null, "", "/settings?tab=skills");
 
     await act(async () => {
@@ -999,6 +1066,35 @@ describe("Settings v2 SkillsPage", () => {
         body: { reset_all: true },
       }),
     );
+  });
+
+  it.each([
+    { visibility: "disabled", visibility_disabled: false },
+    { visibility_disabled: true },
+  ])("filters and renders disabled tools across hub versions: %j", async (visibility) => {
+    installHubFetch({ onUsage: () => json({
+      window: "7d", scene: "main", loading_scene: "main", totals: {},
+      items: [
+        { name: "blocked_tool", kind: "tool", source: "builtin", default_state: "folded",
+          effective_state: "excluded", pin_override: "default", recommendation: "none", ...visibility },
+        { name: "allowed_tool", kind: "tool", source: "builtin", default_state: "eager",
+          effective_state: "eager", pin_override: "default", recommendation: "none", visibility: "allowed" },
+      ],
+    }) });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-filter="disabled"]')!.click());
+    await flush();
+    expect(host.textContent).toContain("blocked_tool");
+    expect(host.textContent).not.toContain("allowed_tool");
+    const row = host.querySelector<HTMLElement>('[data-cap-tool-row="blocked_tool"]')!;
+    expect(row.getAttribute("data-disabled")).toBe("true");
+    await act(async () => row.querySelector<HTMLButtonElement>('[data-cap-tool-expand="blocked_tool"]')!.click());
+    await flush();
+    expect(row.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   });
 
   it("manages external MCP with closed enabled/disabled enum, null secret deletion, and extension pin-only updates", async () => {
@@ -1107,6 +1203,154 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector('[data-cli-config-file=".mcp.json"]')?.textContent).toContain("Missing");
   });
 
+  it("confirms tool loading changes before saving and reloads after a stale setting", async () => {
+    let mode = "legacy";
+    let conflict = false;
+    const path = "/api/v1/assistant/capabilities/tool-surface";
+    const { requests } = installHubFetch({
+      onToolSurface: (body) => {
+        if (body && conflict) {
+          mode = "compact";
+          return json({ error: "changed" }, 409);
+        }
+        if (body) mode = String(body.mode);
+        return json({ configured_mode: mode, effective_mode: mode, source: "settings" });
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    const toggle = () => host.querySelector<HTMLButtonElement>('[data-settings-row="main-tool-surface"] [role="switch"]')!;
+    const puts = () => requests.filter((r) => r.path === path && r.method === "PUT");
+    const confirm = () => document.querySelector<HTMLButtonElement>('[data-testid="cap-surface-confirm"]')!;
+
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    await act(async () => toggle().click());
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Change main-chat tool loading?");
+    expect(puts()).toHaveLength(0);
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === "Cancel")!;
+    await act(async () => cancel.click());
+    expect(puts()).toHaveLength(0);
+
+    await act(async () => toggle().click());
+    await act(async () => confirm().click());
+    await flush();
+    expect(puts()[0]).toMatchObject({ manager: "assistant", body: { mode: "compact", expected_mode: "legacy" } });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+
+    conflict = true;
+    await act(async () => toggle().click());
+    await act(async () => confirm().click());
+    await flush();
+    expect(puts()[1].body).toEqual({ mode: "legacy", expected_mode: "compact" });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("changed elsewhere");
+    expect(requests.filter((r) => r.path === path && r.method === "GET")).toHaveLength(2);
+  });
+
+  it("shows source and exact client budgets separately from shared skills and retains inspect drawer state", async () => {
+    installHubFetch({
+      onToolSurface: () => json({
+        configured_mode: "legacy", effective_mode: "compact", file_mode: "compact", source: "manager_file",
+      }),
+      onUsage: (window) => json({
+        eager_context_bytes: 19_500, recommended_budget_bytes: 20_000, loading_scene: "main",
+        totals: { calls_total: 0, calls_direct: 0, calls_folded: 0 },
+        budget_projection: {
+          source: window === "30d" ? "session" : "reference",
+          unit: "weighted_bytes",
+          profiles: window === "30d"
+            ? [{ client: "codex", eager_context_bytes: 19_500, startup_budget_bytes: 20_000, discovery_budget_bytes: 32_000, discovery_spare_bytes: 12_500,
+                last_advertised: { revision: "list-2", used_bytes: 24_500, remaining_bytes: 7_500, promoted_count: 2 } }]
+            : [{ client: "antigravity", eager_context_bytes: 19_500, startup_budget_bytes: 20_000, discovery_budget_bytes: 26_000, discovery_spare_bytes: 6_500 }],
+        },
+        items: [{
+          name: "task_plan", kind: "tool", source: "persona", schema_bytes: 1_024, effective_state: "folded",
+          default_state: "folded", pin_override: "pinned", loading_reason: "budget", recommendation: "none",
+          calls_total: 2, calls_direct: 0, calls_folded: 0, calls_discovered: 2, calls_error: 0, fold_rate: 0, error_rate: 0, avg_duration_ms: 0,
+        }],
+      }),
+      onInspect: () => json({
+        kind: "tool", name: "task_plan", source: "persona", loading_scene: "main",
+        default_state: "folded", effective_state: "folded", pin_override: "pinned", loading_reason: "budget",
+        description: "Full compact tool description.", input_schema: '{"type":"object","properties":{}}',
+        breakdown: { total_bytes: 1_024, declaration_overhead_bytes: 256, description_bytes: 30,
+          schema_bytes: 33, schema_description_bytes: 0, schema_structure_bytes: 33 },
+        properties: [],
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    const surface = host.querySelector('[data-settings-row="main-tool-surface"]')!;
+    expect(surface.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
+    expect(surface.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(surface.textContent).toContain("Compact tool loading is active.");
+    expect(surface.textContent).toContain("manager.json");
+    const projection = host.querySelector('[data-testid="cap-budget-projection"]')!;
+    expect(projection.textContent).not.toContain("26000");
+    await act(async () => projection.querySelector("button")!.click());
+    expect(projection.textContent).toContain("Reference budgets");
+    expect(projection.textContent).toContain("26000 B search limit");
+    expect(projection.textContent).toContain("6500 B available");
+    expect(projection.textContent).not.toContain("Last advertised list");
+    expect(projection.textContent).toContain("256 B");
+    expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toContain("3.0 KB / 8.0 KB");
+
+    expect(host.querySelector('[data-cap-state-badge="task_plan"]')?.textContent).toBe("On demand");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-tool-expand="task_plan"]')!.click());
+    expect(host.querySelector('[data-cap-tool-detail="task_plan"]')?.textContent).toContain("stay within the startup budget");
+    expect(host.querySelector('[data-cap-tool-detail="task_plan"]')?.textContent).toContain("Calls after tool search2");
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-window="30d"]')!.click());
+    await flush();
+    expect(projection.textContent).toContain("Budget declared by the active client.");
+    expect(projection.textContent).toContain("Codex · 19500 B at startup");
+    expect(projection.textContent).toContain("Last advertised list · 24500 B used · 7500 B remaining · 2 promoted");
+    expect(projection.textContent).not.toContain("12500 B available");
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tool-inspect-task_plan"]')!.click());
+    await flush();
+    const drawer = document.body.querySelector('[data-cap-inspect-drawer="tool"]')!;
+    expect(drawer.querySelector('[data-inspect-effective-state="folded"]')?.textContent).toBe("On demand");
+    expect(drawer.querySelector("[data-inspect-loading-policy]")?.textContent).toContain("stay within the startup budget");
+    expect(drawer.querySelector("[data-inspect-total-bytes]")?.textContent).toContain("1024 weighted B");
+    expect(drawer.querySelector('[data-inspect-legend="declaration_overhead"]')?.textContent).toContain("256 B");
+  });
+
+  it("shows the configured CLI write boundary and links to read-only Permissions help", async () => {
+    const { requests } = installHubFetch({
+      onCliCapabilities: () => json({
+        launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+        write_boundary: { mode: "enforce", os_sandbox: true },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    expect(host.querySelector('[data-settings-row="cli-write-boundary"]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cli-subtab-tools"]')!.click());
+    await flush();
+    const link = host.querySelector<HTMLButtonElement>('[data-settings-row="cli-write-boundary"]')!;
+    expect(link.textContent).toContain("Configured to block restricted writes");
+    expect(link.textContent).toContain("operating system write sandbox");
+    expect(link.querySelector('[role="switch"]')).toBeNull();
+    await act(async () => link.click());
+    await flush();
+    expect(location.search).toContain("tab=safety");
+    expect(location.hash).toBe("#assistant-write-boundary");
+    const policy = host.querySelector('[data-settings-row="assistant-write-boundary"]')!;
+    expect(policy.textContent).toContain("manager.json");
+    expect(policy.querySelector('input, button, select')).toBeNull();
+    expect(requests.every((request) => request.method !== "PUT")).toBe(true);
+  });
+
   it("gracefully degrades on older hubs returning 404 for new capability endpoints without blocking shared skills or CLI skills", async () => {
     installHubFetch({ legacy404: true });
     history.replaceState(null, "", "/settings?tab=skills");
@@ -1127,5 +1371,225 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector('[data-settings-group="skills"]')?.textContent).toContain("persona-builtin");
     expect(host.querySelector('[data-settings-group="saved-prompts"]')?.textContent).toContain("/review");
     expect(host.querySelector('[data-cli-skill="frontend-motion"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="main-tool-surface"]')).toBeNull();
+  });
+
+  it("opens on-demand Tool inspection drawer with byte breakdown, sorted parameters, S2 lock badge, and collapsible raw JSON", async () => {
+    const { requests } = installHubFetch();
+    history.replaceState(null, "", "/settings?tab=skills");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    // No inspect request fires on initial load (strictly on-demand)
+    expect(requests.some((r) => r.path.includes("/assistant/capabilities/inspect"))).toBe(false);
+
+    // Click inline inspect icon on mail_delete_all (S2 sensitive_locked)
+    const inspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="cap-tool-inspect-mail_delete_all"]')!;
+    expect(inspectBtn).not.toBeNull();
+    await act(async () => inspectBtn.click());
+    await flush();
+
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/capabilities/inspect?kind=tool&name=mail_delete_all&scene=all",
+        manager: "assistant",
+      }),
+    );
+
+    const dialog = document.body.querySelector('[data-cap-inspect-drawer="tool"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector("[data-inspect-sensitive-locked]")?.textContent).toContain("High-sensitivity lock");
+    expect(dialog.querySelector("[data-inspect-breakdown]")).not.toBeNull();
+    expect(dialog.querySelector('[data-inspect-legend="description"]')?.textContent).toContain("600 B");
+    expect(dialog.querySelector('[data-inspect-legend="schema_description"]')?.textContent).toContain("820 B");
+    expect(dialog.querySelector('[data-inspect-legend="schema_structure"]')?.textContent).toContain("610 B");
+    expect(dialog.querySelector("[data-inspect-tool-description]")?.textContent).toContain(
+      "Full untruncated description for mail_delete_all.",
+    );
+
+    // Properties sorted descending by bytes (thread_id 640 B before limit 180 B)
+    const propNames = [...dialog.querySelectorAll<HTMLElement>("[data-inspect-prop]")].map(
+      (el) => el.dataset.inspectProp,
+    );
+    expect(propNames).toEqual(["thread_id", "limit"]);
+    expect(dialog.querySelector('[data-inspect-prop="thread_id"]')?.textContent).toContain("Required");
+
+    // Raw inputSchema JSON is collapsed by default and expands on click
+    const schemaToggle = dialog.querySelector<HTMLButtonElement>('[data-testid="cap-inspect-schema-toggle"]')!;
+    expect(schemaToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(dialog.querySelector("[data-inspect-schema-code]")).toBeNull();
+    await act(async () => schemaToggle.click());
+    await flush();
+    expect(schemaToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(dialog.querySelector("[data-inspect-schema-code]")?.textContent).toContain('"thread_id"');
+  });
+
+  it("opens Skill inspection drawer for shared and CLI skills, switches files, toggles view mode, shows truncation & offline notices, and avoids stale races", async () => {
+    const slowRef = deferred<Response>();
+    let refReqCount = 0;
+    const { requests } = installHubFetch({
+      onInspect: (params) => {
+        if (params.get("scope") === "shared" && params.get("file") === "references/slow.md") {
+          refReqCount++;
+          return slowRef.promise;
+        }
+        if (params.get("scope") === "shared" && params.get("file") === "references/big.md") {
+          return json({
+            kind: "skill",
+            name: "persona-builtin",
+            scope: "shared",
+            source: "builtin",
+            status: "ready",
+            total_bytes: 400000,
+            files: [
+              { path: "SKILL.md", size_bytes: 2048 },
+              { path: "references/slow.md", size_bytes: 1024 },
+              { path: "references/big.md", size_bytes: 396928 },
+            ],
+            active_file: "references/big.md",
+            content: "# Truncated reference\n\nPartial body...",
+            content_bytes: 396928,
+            truncated: true,
+          });
+        }
+        if (params.get("scope") === "shared") {
+          return json({
+            kind: "skill",
+            name: "persona-builtin",
+            scope: "shared",
+            source: "builtin",
+            status: "ready",
+            total_bytes: 400000,
+            files: [
+              { path: "SKILL.md", size_bytes: 2048 },
+              { path: "references/slow.md", size_bytes: 1024 },
+              { path: "references/big.md", size_bytes: 396928 },
+            ],
+            active_file: "SKILL.md",
+            content: "# Builtin Skill\n\nMain body.",
+            content_bytes: 2048,
+            truncated: false,
+          });
+        }
+        if (params.get("scope") === "cli") {
+          return json({
+            kind: "skill",
+            name: params.get("name") || "",
+            scope: "cli",
+            source: "cli",
+            status: "offline",
+            status_text: "Mac Studio is offline.",
+            total_bytes: 0,
+            files: [],
+            active_file: "SKILL.md",
+            content: "",
+            content_bytes: 0,
+            truncated: false,
+          });
+        }
+        return undefined;
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    // Open Shared Skill inspect drawer
+    const sharedInspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="shared-skill-inspect-persona-builtin"]')!;
+    await act(async () => sharedInspectBtn.click());
+    await flush();
+
+    const drawer = document.body.querySelector('[data-cap-inspect-drawer="skill"]')!;
+    expect(drawer).not.toBeNull();
+    expect(drawer.querySelector("[data-inspect-active-file]")?.textContent).toBe("SKILL.md");
+
+    // Trigger slow file load, then immediately switch to references/big.md before slow resolves
+    await act(async () => drawer.querySelector<HTMLButtonElement>('[data-inspect-file="references/slow.md"]')!.click());
+    await flush(3);
+    expect(refReqCount).toBe(1);
+
+    await act(async () => drawer.querySelector<HTMLButtonElement>('[data-inspect-file="references/big.md"]')!.click());
+    await flush();
+    expect(drawer.querySelector("[data-inspect-active-file]")?.textContent).toBe("references/big.md");
+    expect(drawer.querySelector("[data-inspect-truncated-notice]")?.textContent).toContain("256 KiB");
+
+    // Stale slow response resolving afterward must NOT overwrite references/big.md
+    slowRef.resolve(
+      json({
+        kind: "skill",
+        name: "persona-builtin",
+        scope: "shared",
+        source: "builtin",
+        status: "ready",
+        total_bytes: 400000,
+        files: [{ path: "SKILL.md", size_bytes: 2048 }, { path: "references/slow.md", size_bytes: 1024 }],
+        active_file: "references/slow.md",
+        content: "STALE CONTENT",
+        content_bytes: 1024,
+        truncated: false,
+      }),
+    );
+    await flush();
+    expect(drawer.querySelector("[data-inspect-active-file]")?.textContent).toBe("references/big.md");
+    expect(drawer.textContent).not.toContain("STALE CONTENT");
+
+    // Toggle to Source view
+    await act(async () => drawer.querySelector<HTMLButtonElement>('[data-inspect-view="source"]')!.click());
+    await flush();
+    expect(drawer.querySelector("[data-inspect-source]")?.textContent).toContain("# Truncated reference");
+
+    // Close drawer, then inspect a CLI skill (passing machine_id & launcher) and verify offline status_text
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="cap-inspect-close"]')!.click());
+    await flush();
+
+    const cliInspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="cli-skill-inspect-frontend-motion"]')!;
+    await act(async () => cliInspectBtn.click());
+    await flush();
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/capabilities/inspect?kind=skill&name=frontend-motion&scope=cli&machine_id=mac-studio&launcher=agy",
+        manager: "assistant",
+      }),
+    );
+    const cliDrawer = document.body.querySelector('[data-cap-inspect-drawer="skill"]')!;
+    expect(cliDrawer.querySelector('[data-inspect-skill-status="offline"]')?.textContent).toContain("Mac Studio is offline.");
+  });
+
+  it("shows a calm upgrade notice in the inspect drawer when an older hub returns 404/501", async () => {
+    installHubFetch({ legacy404: true });
+    history.replaceState(null, "", "/settings?tab=skills");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const sharedInspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="shared-skill-inspect-persona-builtin"]')!;
+    await act(async () => sharedInspectBtn.click());
+    await flush();
+
+    const unsupported = document.body.querySelector("[data-inspect-unsupported]");
+    expect(unsupported).not.toBeNull();
+    expect(unsupported?.textContent).toContain("does not support viewing full content yet");
   });
 });

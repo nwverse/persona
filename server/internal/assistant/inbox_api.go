@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -248,6 +249,7 @@ func (s *Service) inboxRoutes() {
 			}
 			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
 		}
+		ctx = context.WithValue(ctx, sentDraftKey{}, s.sentDraft(ctx, r.PathValue("id"), in.Card, strings.TrimSpace(in.Text))) // to the ledger (#28305)
 		send := func() (InboxItem, error) {
 			return s.replyInboxCheckedRole(ctx, r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
 		}
@@ -542,6 +544,9 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 	failed := s.saveInboxFilings(ctx, []*inboxFiling{w})
 	if failed[id] {
 		return InboxItem{}, errInboxNotPersisted
+	}
+	if done {
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
 	b.mu.Lock()
 	out := it.listed()

@@ -20,6 +20,26 @@ type Catalog struct {
 	folding       bool
 	loadAll       bool
 	sensitiveMode string
+	sotaMain      bool
+	language      string
+	mainBudget    mainBudgetObservation
+}
+
+// WithMainSurface gives the report its compact-main mode and any recent main
+// client negotiation. Other scenes keep the existing projection.
+func (c Catalog) WithMainSurface(component *Component, enabled bool, session, language string, currentRevision func(string) bool) Catalog {
+	if enabled && !c.loadAll {
+		c.sotaMain, c.language = true, language
+		if component != nil {
+			c.mainBudget = component.budget.get(session, time.Now())
+			if c.mainBudget.session != "" && currentRevision != nil && !currentRevision(c.mainBudget.revision) {
+				// Keep the recent client limit while waiting for its new list. The
+				// prior revision's declarations and confirmed totals are stale.
+				c.mainBudget.tools, c.mainBudget.advertisement = nil, nil
+			}
+		}
+	}
+	return c
 }
 
 func NewCatalog(tools, spaceTools []proto.Tool, visibility *assistantwire.ToolVisibilityPolicies, folding, loadAll bool, sensitiveMode string, extensionLists ...[]proto.Tool) Catalog {
@@ -34,7 +54,26 @@ func NewCatalog(tools, spaceTools []proto.Tool, visibility *assistantwire.ToolVi
 }
 
 func (c Catalog) hasTool(name string) bool {
-	return slices.ContainsFunc(c.tools, func(tool proto.Tool) bool { return tool.Name == name })
+	_, ok := c.tool(name)
+	return ok
+}
+
+func (c Catalog) tool(name string) (proto.Tool, bool) {
+	for _, tool := range slices.Backward(c.tools) {
+		if tool.Name == name {
+			return tool, true
+		}
+	}
+	return proto.Tool{}, false
+}
+
+func (c Catalog) loadingReport(scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (effective, defaults map[string]assistantwire.CapabilityLoadingState, visibility assistantwire.ToolVisibilityDecision) {
+	effective, visibility = c.loadingStates(scene, p, declared, now)
+	defaults = effective
+	if len(p) > 0 {
+		defaults, _ = c.loadingStates(scene, nil, declared, now)
+	}
+	return effective, defaults, visibility
 }
 
 func (c Catalog) loadingStates(scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (map[string]assistantwire.CapabilityLoadingState, assistantwire.ToolVisibilityDecision) {

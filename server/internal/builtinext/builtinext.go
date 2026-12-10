@@ -102,6 +102,9 @@ func VolcSpeech(s moduleswitch.Set) (Volc, bool) { return volc.Get(s) }
 type Voice struct {
 	// TranscriptionContribution is the id of its transcription contribution.
 	TranscriptionContribution string
+	// PackageVersion is the version of the official voice package that carries this build's voice code (#28665): an
+	// installed official package of a lower version runs older code, and the host runs this built-in in its place.
+	PackageVersion string
 	// GatewayProvider is the upstream a quota gateway extension's settings give the extension (config, its name and
 	// API key), serialized as the extension reads PERSONA_VOICE_GATEWAY_CONFIG; false when they give none.
 	GatewayProvider func(config json.RawMessage, name, key string) (json.RawMessage, bool)
@@ -111,10 +114,6 @@ type Voice struct {
 	// State is what the extension lacks before a conversation can start ("" nothing) and the settings it does not
 	// take, merged as the extension merges them; an error when they do not merge (the extension says why itself).
 	State func(VoiceSources) (setup string, warnings []string, err error)
-	// FormURL is the address in the settings form config ("" none).
-	FormURL func(config json.RawMessage) string
-	// FormTTSURL is the streaming TTS endpoint address in the settings form config ("" none).
-	FormTTSURL func(config json.RawMessage) string
 	// Handler serves the extension's HTTP side in this process on a configuration as hub.json gives it, reaching
 	// the hub at hubURL with hubToken: the manager's end-to-end tests of meeting transcription run it so.
 	Handler func(config json.RawMessage, hubURL, hubToken string, logger *log.Logger) (http.Handler, error)

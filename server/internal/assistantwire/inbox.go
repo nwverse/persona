@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The inbox (docs/assistant/inbox.md) is the manager's: the items and their state (admission, triage, events, mutes, done,
@@ -188,6 +189,36 @@ var TranslateLanguages = map[string]string{
 type InboxSent struct {
 	Already    bool   `json:"already,omitempty"`
 	MessageRef string `json:"message_ref,omitempty"`
+}
+
+// InboxDraftSent rides on a reply (InboxReply's and InboxReplyMail's "draft") that sends, with the default sender, a
+// model's draft (#28305): a suggestion the owner confirmed, a task's message card, or a draft POST /draft handed the
+// composer. The extension manager then keeps the send in the sent-as-user ledger, as the audited sends are. Absent for
+// every other reply; an older extension manager ignores it and keeps no row, as before. Authored is model or
+// model_edited, Surface where the draft was sent from (empty: a suggestion, as before the field), ToneCard the tone card
+// the draft used and ToneCardVersion its version (0: not known), MachineID and SessionID the conversation that wrote it.
+type InboxDraftSent struct {
+	Authored        proto.SentAuthored    `json:"authored"`
+	Surface         InboxDraftSurface     `json:"surface,omitempty"`
+	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
+	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
+	MachineID       wireids.MachineID     `json:"machine_id,omitempty"`
+	SessionID       wireids.SessionID     `json:"session_id,omitempty"`
+}
+
+// InboxDraftSurface is where a model's draft that a reply sends with the default sender came from: the ledger row's
+// let_through surface. A value from a newer manager that this build does not know stays as it came: Known is false.
+type InboxDraftSurface string
+
+const (
+	InboxDraftSuggestion InboxDraftSurface = "inbox_suggestion" // the item's reply suggestion, confirmed
+	InboxDraftTaskCard   InboxDraftSurface = "task_draft"       // a task's message card, sent from its conversation
+	InboxDraftOnDemand   InboxDraftSurface = "inbox_draft"      // a draft POST /draft handed the composer, sent with "Send"
+)
+
+// Known says whether this build knows the value.
+func (s InboxDraftSurface) Known() bool {
+	return s == InboxDraftSuggestion || s == InboxDraftTaskCard || s == InboxDraftOnDemand
 }
 
 // InboxChatTitleParams requests a connector's read-only display name for Target.
@@ -606,9 +637,20 @@ func (c *InboxVisibilityConfig) AppliesTo(source string) bool {
 	return false
 }
 
+const (
+	// DefaultInboxAutoStartDelayMinutes is the default wait window before auto-starting a kind="agent" suggestion.
+	DefaultInboxAutoStartDelayMinutes = 5
+	// MaxInboxAutoStartDelayMinutes is the upper bound for the configurable auto-start wait window.
+	MaxInboxAutoStartDelayMinutes = 60
+)
+
 // InboxAgentConfig is manager.json's inbox.agent: the AI twin (docs/assistant/inbox.md).
 type InboxAgentConfig struct {
 	Enabled bool `json:"enabled"`
+	// AutoStartAgent automatically starts kind="agent" suggestions after AutoStartDelayMinutes when Enabled is true.
+	AutoStartAgent bool `json:"auto_start_agent,omitempty"`
+	// AutoStartDelayMinutes is how many minutes to wait before auto-starting (0 starts immediately; nil defaults to 5; range 0..60).
+	AutoStartDelayMinutes *int `json:"auto_start_delay_minutes,omitempty"`
 	// Machine and Launcher run the agent; default: the assistant's.
 	Machine  string `json:"machine,omitempty"`
 	Launcher string `json:"launcher,omitempty"`
@@ -627,6 +669,15 @@ type InboxAgentConfig struct {
 	// (extmgr/self_settings.go inboxAgentRules). The database value wins once set; without either, what the twin takes on
 	// is set by inbox policies. Kept so older hub.json files still parse.
 	Rules string `json:"rules,omitempty"`
+}
+
+// EffectiveAutoStartDelayMinutes returns the clamped wait window in minutes, preserving an explicit 0 while defaulting
+// nil (unset) to DefaultInboxAutoStartDelayMinutes.
+func (c InboxAgentConfig) EffectiveAutoStartDelayMinutes() int {
+	if c.AutoStartDelayMinutes == nil {
+		return DefaultInboxAutoStartDelayMinutes
+	}
+	return min(max(*c.AutoStartDelayMinutes, 0), MaxInboxAutoStartDelayMinutes)
 }
 
 // InboxReplyPolicyConfig is manager.json's opt-in inbox.reply_policy configuration.

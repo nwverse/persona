@@ -359,6 +359,7 @@ The built-in Mochi face on Android uses `Tokens.Mochi.DarkOffline` for the body 
 | Token | Value | Use |
 | --- | --- | --- |
 | `state` / `standard` | snappy 0.25 s (`:613`) | a state change snaps |
+| `pressDown` | easeOut 0.08 s | a soft button compresses on contact and returns with `state` on release. Reduce Motion holds its size and applies the press feedback immediately |
 | `layout` | smooth 0.3 s (`:614`) | a layout change glides |
 | `expand` | smooth 0.4 s (`:620`) | |
 | `reveal` / `conceal` | easeOut 0.28 s / easeIn 0.2 s (`:635`) | `reveal`: what opens in the chat fades in over all its space (`.unfolding`); `conceal`: a menu or an inbox event fading away. What closes in the chat goes at once, its space with it (#3005). `conceal` also fades in a To-dos row the hub re-filed, where it now is (iOS, hubs with `todo_view`, from #10465's switch-on) |
@@ -372,6 +373,11 @@ The built-in Mochi face on Android uses `Tokens.Mochi.DarkOffline` for the body 
 | `workingArcTurn` | one turn a second, in the compositor | the To-dos list's ◐ on a to-do being worked on (iOS, hubs with `todo_view`, from #10465's switch-on): paused off screen and still with Reduce Motion (`ContinuousMotionTests`) |
 | `Theme.Motion.recordingLevelFrame` | a 1/30 s clock | the live recording's level meter only (`RecordingLevelMeter`); fixed-height bars scaled vertically, one still frame with Reduce Motion or Low Power Mode. Reason: the level changes many times a second, and a 30 fps clock read inside the meter redraws only the meter (#4240) |
 | Built-in Mochi motion | `personaFrameInterval` (15 fps requested) | On iOS and visionOS, thinking, working and needs-you retain static SwiftUI pieces in `PersonaFaceMotion` and animate only transforms and opacities in the render server. Keyframes come from the shared drawing's actual motion functions, use wall-clock phase and do not restart for equivalent updates. `VisibleWork` remains the visibility owner; ineligible, Reduce Motion, Low Power Mode and held cases use `PersonaFace(moving: false)`, and idle keeps its separate infrequent blink. Mac, widgets and the Live Activity keep their existing renderers |
+
+On iOS, a toast enters from 8 pt toward its edge with `state` and fades out in place with `conceal`. With Reduce Motion it
+appears in place immediately and fades out on the same curve. With Reduce Motion, the composer swaps the send button using
+its 0.2 s fade at full size and a lifted message keeps the conversation sharp while the action bar fades in at full size.
+The `pressDown` duration and curve are published in `spec/tokens/motion.json`.
 
 The composer and attach panel own about 20 more one-off tokens (Telegram-derived; the attach panel itself is a system sheet since #4312). Web: 150 ms state, 220 ms glide, 300 ms collapse, side panels opening (320 ms, no overshoot) and closing (240 ms) over the page in transforms only (`ui/panel-motion.ts`, `docs/web/web.md` "Panel motion"), `--ease-out-strong` and `--ease-spring` (used by `.seg-thumb`, switches, menus, and dialogs); a menu panel opens with `pop-in` (180 ms) from the edge next to what opened it and, closed, plays it backwards toward that edge (140 ms on `cubic-bezier(0.4, 0, 1, 1)`, as the all-chats panel leaves) on an inert copy, since its callers drop it at once (`leaveAsCopy` in `web/src/ui/atoms.tsx`, #23823; none under Reduce Motion or without Web Animations), plus `.card-interactive` grounded hover tonal lift in dark mode, whisper hairline sharpening, and press compression (`150 ms`); the reply bar (#5314, cindy's) stays 250 ms after the pointer leaves and fades over 250 ms (`REPLY_BAR_LINGER_MS`, `REPLY_BAR_FADE_MS` in `web/src/ui/motion.ts`). Web sidebar group folds use `--sidebar-fold-open` / `--sidebar-fold-close` (250 / 200 ms) and `--sidebar-fold-open-ease` / `--sidebar-fold-close-ease`, shared by the clipped, fully visible content and its chevron. Wide-screen sidebar expand/collapse transitions (`web/src/lib/sidebar-transition.ts`, `240 ms` expand / `220 ms` collapse on `cubic-bezier(0.22, 1, 0.36, 1)` (280 / 240 read as slow, the owner 2026-12-02)) cross-morph locked-width full/rail layers in lockstep with the column width and macOS G2 contour while remaining instant under Reduce Motion and disabled during drag resizing. `spec/tokens/motion.json` carries this shared set (state, layout, expand, reveal, conceal, drawer, springBack, keyboard, the needs-you breath, and the composer's send swap and press, `composerSwap` and `composerPress`: its curve, durations, scales and blur, section 3.1), checked against `Theme.Motion` by `scripts/assets/test_gen_tokens.py`. Android Glass moves with the `state` and `layout` springs (`IosSpring` in `PersonaTheme.kt`: damping ratio `1 - bounce`, stiffness `(2π / duration)²`) and swaps and presses the composer's send as iOS does (`ComposerActionSlot`, `SendButton(pressScales)`); Brief and Board keep their tweens for those style-local springs (DS-11). Every shared entry in `spec/tokens/motion.json` is on generated `Tokens.Motion`. `SharedMotion` exposes the shared call-site specs `expand`, `reveal`, `conceal`, `drawer`, `springBack`, `keyboard` (via `IosMassSpring`), and Android's send-bubble flight specs `sendFlight` / `sendFlightFallback` / `sendFlightPlacement` (`Tokens.Motion.SendFlight`, #18677); `state` / `layout` live on Glass's `PersonaMotion` / `IosSpring` (Brief and Board keep style tweens); composer send uses `ComposerMotion` / `Tokens.Motion.Composer*`; Needs You breath uses `Tokens.Motion.NeedsYouBreath`. Chat unfolding and the closeout card fold use `reveal` (`CloseoutCard.swift:48`, #9897). Literal `tween` / `spring` / default `AnimatedVisibility` / `Crossfade` counts are ratcheted per file by `scripts/app/android_motion_baseline.py`. Android page stacks share `rememberPageTransitions()` (`PageTransitions.kt`). Glass push and a tapped pop run 350 ms on cubic-bezier(0.28, 1.02, 0.48, 0.96); the page behind travels round(0.3 × width), a black dim of 0.10 × coverage darkens it, and the front card's shadow is black at opacity 0.04, radius 12, offset (0, −3), only while that transition runs. A predictive pop uses the same 350 ms and travel with a linear ease, so the gesture tracks the finger. Those values were measured on the iPhone simulator (Xcode 27.2): a CADisplayLink read the navigation coordinator's 0.35 s transition, `_UIParallaxTransitionCardView`'s shadow and `_UIParallaxDimmingView`, and the cubic was fit to presentation-layer x at the vsync marks. The procedure, including which private views were read, is in `docs/android/android-design.md` (Design system). Brief and Board keep the previous opaque trailing-edge push/pop (300/260 ms, quarter-width parallax, RTL mirrored), their predictive pop uses that same easing, and all three are instant when system animations are off. Beside the sidebar column that page slot is clipped to its inset, so the slide stays in the detail column (`SplitNavigation.swift:140-143`). An upright overlaid Agents list replaces its detail instantly and only the list slides away with Glass's `layout` spring (Brief/Board keep their tweens), copying `SplitNavigation.swift:125-208`. A swiped message springs back with `springBack` in every style (`swipeToReply`, `MessageMenu.swift:470`).
 
@@ -559,6 +565,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   from its bottom left with a pill search box on top. Typing @ anchors it above the box when space permits. A 24 px
   header (12 px medium, `ink-3`) names each populated group. Rows are 36 px tall (44 px on touch), with a 16 px icon,
   a 14 px name and 12 px secondary text. The slash menu's glide fill marks the active row. A quiet status line reports pending data while local options stay usable. An empty search shows "No matching items".
+  The Assistant panel lists other directions under Directions when their conversation or linked Agent is known (#29051).
+  A pick inserts the same inline chip as a session reference and sends it with the user's words and attachments to their current chat.
 - Web permission picker (#5324, `PermissionPicker.tsx`): the mode's symbol (14 px), its name (13 px, truncates) and a
   chevron; Full access tints the words `red`, Auto-review `mode-acts`; under a 300 px composer (a 320 px phone) only
   the symbol. A mode not reported yet is named by no value: the raised hand and "Permission mode", no tooltip (#5756). Its menu is the shared `Menu` (300 px) with each mode's symbol, name and check; descriptions are tooltips
@@ -917,7 +925,8 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
 
 - **Where**: under a finished reply's words, before its action bar (web `views/chat/ReplyModel.tsx`), one per exchange;
   under the work when the reply has no words. Never on a live reply, never in a supervision trace, never on public share
-  pages.
+  pages. A reply whose bar has a cost card names its model in the card instead (#28697): the quiet label is not drawn
+  there, nor while the bar is still asking for prices; "Switched to" and the mismatch note stay.
 - **Quiet** (the model answered as picked, the pick is unknown, or an Antigravity Orchestrator reply has no recorded fallback):
   one line, web `text-submeta` `--ink-3`
   (hover `--ink-2` on `--hover`), the `spark` icon at 12 px, the model's name for people. It is a button: a click or tap
@@ -933,6 +942,9 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
   the label (over it with no room): **Model**, then **Answered by** with the name and, in `font-mono text-submeta`, the
   id exactly as reported with a copy button; **You picked** with name and id where known; and an explanation when the
   reply shows a warning. A press elsewhere, Escape (focus back on the label) or a scroll closes it.
+- **In the cost card**: the card's model row names the model that wrote the reply (the `sparkles` mark, 12 px
+  `--ink-2`) and, under it and in line with the name, the id as in the detail (`font-mono text-submeta` `--ink-2`) with
+  its copy button (web `views/chat/ModelId.tsx`, shared with the detail).
 
 ### 3.3 Cards and surfaces
 
@@ -4179,6 +4191,19 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 - [ ] Review size: says whether the change is large or small (section 1.4); a large one has had a person look at its screenshots.
 - [ ] Performance (Apple clients): the review checklist in `docs/apple/performance.md` is pasted and marked; no new main-thread IO, expensive `@State` initial value or work in `body`, and a change to a hot path (chat list, composer, Agents list, pushes, launch, images) attaches before and after numbers.
 
+## Conversation layout on Apple (#28869)
+
+People who use Terminal from an Agent conversation can change where the shortcut appears. On iPhone and iPad,
+**Settings › Appearance & Navigation › Conversation Layout** uses the system's inline picker. **Move to More** is
+the default. **Show in Main Menu** uses a spare slot in the conversation menu. If the menu is full, Terminal stays
+in More. Native Mac Settings offers the same choice in its Conversation Layout section. **Toolbar** is the Mac
+default, and **More** puts the shortcut in an AppKit menu. Hiding removes the shortcut from the conversation header.
+
+The setting applies to devices of the same kind on the selected Hub. **Restore Default** clears that device kind's
+override so the shortcut follows the inherited layout. While saving, the picker keeps the last confirmed selection.
+A conflict reloads the current selection and asks the user to review it before choosing again. An older Hub or an
+unreachable layout owner leaves the controls read-only and explains why.
+
 ## Page-sized settings and large-window keyboard shortcuts (Android)
 
 - When `LocalLargeWindowInput` is true, `JSettingsPresentationFrame` presents the existing Settings navigation as a centered dialog card with the style's opaque surface, panel radius, one scrim and reduced-motion-aware fade; the enclosing `JSheet` clears its full-window container and outer scrim so they do not blend twice. Compact and wide-phone windows keep the original opaque full-window presentation. `SettingsPageSizing.maximumWidth` and `maximumHeight` alias `ReadingWidth`; `minimumWindowMargin` is `Tokens.Space.xl`. The card is centered inside `safeDrawingPadding`; it does not read a device model or introduce another window breakpoint. The existing list-detail directive still decides when its two panes fit and falls back to one pane without squeezing them.
@@ -4235,7 +4260,7 @@ title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
-module switches in General › Optional features using the same configuration form. Keep other lasting preferences,
+module switches and browser visibility in the capability's detail in **Settings › Integrations**. Keep other lasting preferences,
 including per-browser and advanced settings, in their owning category. Keep irreversible changes, internal debug
 controls and placeholder demos out of Labs.
 
@@ -5046,7 +5071,8 @@ to press; impromptu talks are meetings too (principles 1 and 4).
   after the meeting, has one row more under the facts: **Lark Meeting Notes** (another app's, **Original Meeting Notes**),
   which opens them in this app (`KBImportedNotesButton`, `kb-imported-notes`). Two recordings of one meeting both stay,
   the imported row goes; a recording naming a meeting the list doesn't have stays as it is (principle 4: one meeting,
-  one row).
+  one row). A meeting its app lists once per join (Feishu keeps an entry each time someone joins) is still one row: the
+  hub leaves the meeting's other entries out of the meetings list (#28748), so no client merges more than one.
 - **Hand to Agent after a meeting** (#8852): the meeting's page after it (the iPhone's **⋯**, the web's button beside
   Rename, Android's **Hand to Agent** toolbar action) offers **Hand to Agent…** only once the meeting is over and has
   something to hand, and only to someone with an Agent that can take it (principle 2: someone who only uses the assistant
@@ -6002,8 +6028,9 @@ status area. These states serve anyone browsing or managing an extension from th
 [Client support and fallback pages](../extensions/extensions.md#client-support-and-fallback-pages).
 
 People connecting a service can find its account, delivery and sync settings under one name. The selected
-assistant shows each service once by default. Bookmarks for the former Settings categories open the same
-catalog or detail. The capability chips
+assistant shows each service once by default. A built-in feature's detail gives people a way to turn it on or off and
+shows when the change requires an assistant restart. Its browser visibility preference stays in **Management**,
+and hiding the interface keeps that detail reachable from the catalog or Settings search. The older directory's capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
@@ -6028,7 +6055,7 @@ detail without a visited parent returns to the same assistant's directory. Confl
 names in a link show an unavailable page with Back. Browsing a linked assistant keeps the sidebar
 selection. The explicit switch action changes it.
 
-All integration kinds — built-in services, standalone channels and connectors, extensions, and
+All integration kinds — built-in modules and services, standalone channels and connectors, extensions, and
 standalone push or subscription sources — share one capability-composed detail shell mounted by
 `(manager, kind, id)` so crossing the 740 px split breakpoint changes only layout, scroll container,
 and Back placement without losing drafts. Capability sections mount in one canonical order:
@@ -6103,8 +6130,7 @@ space keeps its needs-you conversations visible. About this space opens the nati
 New Chat opens that same home's space-bound composer. Requests that fail keep existing conversations and offer Retry.
 Headers use the existing sidebar glyph, spacing, type and disclosure tokens; every button label stays on one line.
 Foreground extension navigation supersedes older HTTP results, and unsuccessful tab changes restore authoritative selection.
-The UI change self-check follows principles 1–4 and 7; light/dark simulator review and optimized-build measurements remain
-required on an Apple build host before merge.
+The UI change self-check follows principles 1–4 and 7; light/dark simulator review and optimized-build measurements remain required on an Apple build host before merge.
 
 ## Connection model recommendations and refresh (web)
 

@@ -76,8 +76,8 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
-		CollaborationRoles: settings.collaborationRolesOn(),
-		PromptRuntimeSlim:  autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
+		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -380,10 +380,11 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 
 func (s *Service) startOnResult(ctx context.Context, machine string, p StartParams, main bool) (proto.Session, bool, error) {
 	preparing := time.Now()
+	spaceDispatchEffort := false
 	if p.Space != "" && p.Purpose == "" && p.GuestTools == nil && strings.TrimSpace(cmp.Or(p.Launcher, p.Runtime, p.Channel, p.Model)) == "" {
-		if e, ok := s.spaceTrack(ctx, p.Space); ok && e.Config.Dispatch != nil {
-			dp := e.Config.Dispatch
+		if dp := s.spaceConversationDispatch(ctx, p.Space); dp != nil {
 			p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = dp.Launcher, dp.Runtime, dp.Channel, dp.Model, cmp.Or(strings.TrimSpace(p.Effort), dp.Effort)
+			spaceDispatchEffort = dp.Effort != ""
 		}
 	}
 	p, err := s.models().ProjectConversationStart(ctx, machine, p)
@@ -446,7 +447,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	// send their saved assistant.newEffort on every start) is not a pick: Model
 	// configuration still holds, matching keepStartPick (model_pick.go).
 	effort := strings.TrimSpace(p.Effort)
-	if !p.TaskExecution && p.Purpose == "" && strings.TrimSpace(p.Launcher) == "" && strings.TrimSpace(p.Model) == "" &&
+	if !p.TaskExecution && p.Purpose == "" && !spaceDispatchEffort && strings.TrimSpace(p.Launcher) == "" && strings.TrimSpace(p.Model) == "" &&
 		strings.TrimSpace(p.Runtime) == "" && strings.TrimSpace(p.Channel) == "" {
 		effort = ""
 	}

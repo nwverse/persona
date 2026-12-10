@@ -75,15 +75,17 @@ func (c *conversation) newCallTTSBridge(tts TTSEndpoint, outRate int) *ttsBridge
 		model:       tts.Model(),
 		voice:       tts.DefaultVoice(),
 		defaultRate: tts.SampleRate(),
+		logf:        c.logf,
 	})
 	return newTTSBridge(ttsBridgeConfig{
-		client:     client,
-		outputRate: outRate,
-		onStart:    c.onTTSStart,
-		onFrame:    c.onTTSFrame,
-		onDone:     c.onTTSDone,
-		onError:    c.onTTSError,
-		logf:       c.logf,
+		client:      client,
+		outputRate:  outRate,
+		sharedSpeed: true,
+		onStart:     c.onTTSStart,
+		onFrame:     c.onTTSFrame,
+		onDone:      c.onTTSDone,
+		onError:     c.onTTSError,
+		logf:        c.logf,
 	})
 }
 
@@ -176,6 +178,9 @@ func (c *conversation) onTTSFrame(gen uint64, pcm []byte) {
 		}
 		c.replyAudio.add(now, len(pcm), c.outRate)
 		c.modelActed(now) // before its caption of the user's line closes, if that is still open: this answers it
+		if !now.Before(c.pace.playEnd) {
+			c.ttsRunAt = now // the app had nothing of it left to play: it starts again, and so does its echo (cutIn)
+		}
 		c.pace.played(now, len(pcm), c.outRate)
 		c.closeUser()
 		select {
@@ -305,6 +310,7 @@ func (c *conversation) cancelTTSLocked(sendClear bool) {
 		return
 	}
 	c.tts.Cancel()
+	c.bargeHeld = time.Time{} // the speech it was held for is gone (confirmCutIn)
 	c.ttsCancelGen = c.ttsLastGen
 	c.ttsCurGen = 0
 	c.ttsReplyHadTurn = false

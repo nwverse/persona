@@ -16,7 +16,7 @@ and nothing else (`server/internal/assistant/ownerwords`, wired in `server/inter
 | --- | --- | --- | --- |
 | A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected; and nothing from a conversation an extension opened (`source.ExtensionOpened`: origin `extension` or `lark_agent`, or any `opened_by`, read from the origins book, `db.ConversationOrigins`, once a page has a line to keep, #24949), whose user lines are the extension's prompt and relays, not the owner's; nor from a guest conversation that answers someone else (`source.AnswersSomeoneElse`: every guest but a meeting's room, read from the guests book, `db.GuestConversations`, #25203), whose user lines are another person's or its opener's script whichever token opened it | `persona`, `owner_app` |
 | A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` with `source.OwnerInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
-| A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer, nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
+| A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer (a line under six runes, an owner's "ok", is matched whole and only by a call that may have gone to its own session: not one aimed at another herdr pane, nor an `agent_send` naming another session, #28730), nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
 
 Lines left out:
 
@@ -28,7 +28,9 @@ Lines left out:
   whose sender the node could not look for everywhere (`unverified`). What Persona's conversations send Agents
   themselves carries its source, so the node marks it (#26538): `agent_send` and `agent_interrupt`'s next instruction
   a message-source block (`prompts.SentSource`: another conversation's, or a side conversation's), as do the words a
-  task card routes to its Agent (the owner said them in the app, where they are kept once); a task's first prompt and
+  task card routes to its Agent (the owner said them in the app, where they are kept once) and what the manager sends
+  on a task's own route (a rework round, an auto-review's rework, an event or a topic follow-up:
+  `prompts.TaskInputSource`, #28883; a text that already says who it is from keeps its own); a task's first prompt and
   an `agent_send` resume go with a client message id and a `message_source`, as an A2A start does, their text
   unchanged. A slash command goes bare. A script outside Persona that types into Agents can put the same block in
   front of its words, naming itself (kind `scheduled_task`);
@@ -138,12 +140,22 @@ input, never a rule.
   triage off, scheduled and progress-triggered rounds skip the lease, model and task creation. The queue keeps its
   pending lines under the existing retention rules.
 - When enabled, the loop checks the queue every minute. A round starts when 20 lines are pending, or when any line is
-  pending and the last round was 5 minutes ago. A round holds the manager's background lease `owner-words-triage`
-  (`manager_background_leases`), so no two rounds sort the same lines.
+  pending and the last round was the owner's interval ago: the module setting
+  `assistant.owner_words_triage_every_minutes`, whole minutes from 5 to 240, 15 by default (#28876; it was a fixed 5
+  minutes), changed through `persona_settings` with the owner's approval, `null` restoring the default. Each round is a
+  model call that carries the open tasks whatever the number of lines, so a longer wait sorts more lines a call: on one
+  owner's real arrival times (576 and 429 lines a day), 5 minutes made about 139 calls a day at 3.4 lines each, 15
+  minutes about 62 with a line waiting 7 minutes typically (13 at the 90th percentile), 30 minutes about 44. A round
+  holds the manager's background lease `owner-words-triage` (`manager_background_leases`), so no two rounds sort the
+  same lines.
 - **What a round takes**: the newest pending lines that arrived in the last 48 hours and that the owner has not sorted
   themselves, in at most 3 batches of 20, one model call each. Older lines stay pending. Turning automatic triage on
   sorts the last two days' backlog, newest first, 60 lines a round.
-- **The model**: the purpose `owner_words.triage` under Sorting (`inbox.triage`), whose model it follows. The prompt is
+- **The model**: the purpose `owner_words.triage` under Sorting (`inbox.triage`), whose model it follows until it is
+  given its own (#28773): it keeps a record of its own, `model_config.owner_words.triage` (`models.OwnModelRecord`),
+  which Settings › Models offers with provider, model and effort fields and a reset, as Meeting minutes under
+  Information processing. A batch reads about 50k tokens and makes a judgment the owner relies on, which a model fit
+  for Sorting's short calls may not answer (#28731); setting it moves none of Sorting's other uses. The prompt is
   `server/internal/prompts/assistant/owner_words_triage.md` (English, its reasons and titles in the owner's language);
   the user message is JSON data (`prompts.OwnerWordsTriageInput`): the lines oldest first with their time, channel,
   tab, directory, conversation and words (cut to 1,500 characters), for a Persona conversation's line the turn before
@@ -179,9 +191,21 @@ input, never a rule.
   when its outcome is known, its parts are values (a reason, a one-line title of at most 120 characters, a task id) and
   it names only what the batch offered, a join only a line that opens a task. A line with no row, two rows, a row that
   does not hold, a field the row should not have, or a whole answer that is not that object, is not sure, with the
-  reason in the owner's language (`assistant-owner_words`); never dropped. No second call asks again for those lines. A call that fails as the same call may not (`ai.Transient`: a stream that
+  reason in the owner's language (`assistant-owner_words`); never dropped. No second call asks again for those lines.
+  An answer cut off at its room (4,096 tokens, with the connection's effort) is asked for once more with twice the room
+  and thinking off (`ai.Request.DisableThinking`, #28731): a thinking model behind a gateway spent the whole room on
+  thinking at 4,096 and again at 8,192 tokens in 42 calls out of 42, writing no answer, and with thinking off answered
+  a batch of 20 lines in seconds. A call that fails as the same call may not (`ai.Transient`: a stream that
   stopped partway, a reset connection, an upstream's 5xx) is made again, three times at most, 5 and then 10 seconds
   apart (#24292). A failed call (no answer) leaves the batch pending for the next round.
+- **A bound on each call's input** (#28875): a batch whose user message would be over 160 KiB (`inputMax`) is sorted
+  in halves instead, the earlier lines first, each half its own call with the same tasks and split again while it is
+  over; a batch under the bound is one call as before. A Persona conversation's lines bring the turns around them: on
+  one hub a day of long replies gave 20-line batches a median of 174 KB and at most 252 KB, the 80 tasks about 62 KB of
+  it, while a later stretch of 64 batches stayed under 155 KB. A provider may cut a long message without an error (the
+  Antigravity CLI keeps about its first 192 KB), and the model then never sees what came after the cut: in a dry run of
+  that day's hour it named the cut in 12 of 17 reasons and left those lines not sure. A half whose call fails ends the
+  batch: its lines and those of the half after it stay pending (the dry run says how many).
 - **New work is a suggestion** (#25296): the triage never creates a task. A line the model calls new work keeps
   `suggest:<title>`, and a line about the same matter `joins:<the suggesting line>`; neither is on any task. A pending
   suggestion (of the last 7 days, or of a window run's window) is offered to later batches as a task with
@@ -206,7 +230,7 @@ input, never a rule.
 
 ```sh
 personad assistant owner-utterances triage --since 2026-11-20T00:00:00Z --until 2026-12-04T00:00:00Z --dry-run \
-  --model-file model.json [--lang zh-Hans] [--rows] [--allow-other-model] [--concurrency N]
+  --model-file model.json [--lang zh-Hans] [--rows] [--allow-other-model] [--concurrency N] [--queue]
 ```
 
 It reads the window's lines as the backfill's dry run keeps them (so it needs no queue yet), sorts them as rounds
@@ -220,13 +244,36 @@ run is offered each batch's tasks as a window run is; what it cannot see is a ta
 then.
 `--without-opened` leaves out the tasks the triage opened itself (`task_workspace_tasks`), so a window can be measured
 again after a real run as if that run had opened none (#24292). `--without-corrections` shows the model none of the owner's
-corrections, so lines corrected by hand can be measured against them without their answers among its examples (#25154). `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
+corrections, so lines corrected by hand can be measured against them without their answers among its examples (#25154).
+`--queue` reads the window's rows from the queue itself (`owner_utterances`, `[since, until)`, every channel and
+state, each with its own id and its triage cleared in memory) instead of what the backfill would keep, so the lines
+nodes report from Agents' terminals (`terminal`, rule `node_report`), which the backfill's sources do not hold, are
+measured as rounds sort them (#28732: 552 of a real hub's 1,268 rows in two and a half days); the rows' ids are the
+queue's, for matching a row of `--rows` to the table. A database without the queue's table is refused. `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
 only what the database holds, so a matter spanning two batches opens two tasks and the session hints start empty.
 
-A command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
+With the manager's model (#28779):
+
+```sh
+personad assistant owner-utterances triage --since 2026-12-08T00:00:00Z --until 2026-12-10T12:00:00Z --dry-run \
+  --manager-model [--manager ID] [--rows]
+```
+
+the running manager makes the measurement instead, with the triage's own model whatever it is: a launcher it runs on
+a computer (`model.run`: Claude Code, Codex, Antigravity), or a key from a secret provider, neither of which a command
+can call. It is a window run asked with `dry_run: true` (`POST …/triage/window`, `modapi.OwnerUtteranceWindow.DryRun`;
+"Sorting a past window" for the route and how the command follows it), and differs from a real one in three ways: it
+sorts every line that arrived in the window, whatever its state and the owner's corrections, as rounds would find them
+pending; it writes nothing (no verdict, link, task or lease; the batches go through the dry run's in-memory ground,
+`dryGround`, so a later batch is offered what an earlier one would suggest); and a failed model call leaves its batch
+unsorted and the run goes on, until 3 calls in a row failed. One batch at a time, so it takes one of a computer's two
+`model.run` slots. Only one window run, real or dry, runs at a time. Its rows and counts come back as a window run's;
+"left pending" counts the lines a failed call left unsorted. Code: `triage/drywindow.go`.
+
+Otherwise a command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
 names one: `{"provider", "model", "api", "base_url", "api_key_file", "bearer"}`. It must be the triage's: the provider
-and model Sorting's record stores (`model_config.inbox.triage`; the provider's default model when the record names
-none). The command prints both and refuses to run when they differ, or when nothing is stored, unless
+and model its own record stores (`model_config.owner_words.triage`, #28773) when that names a provider, else Sorting's
+(`model_config.inbox.triage`); the provider's default model when the record names none. The command prints both and refuses to run when they differ, or when nothing is stored, unless
 `--allow-other-model`. The key is read from `api_key_file` and never printed.
 
 ## Backfill and measurement

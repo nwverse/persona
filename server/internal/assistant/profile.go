@@ -283,7 +283,7 @@ type Settings struct {
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
-	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5). Read on every assembly, so a change applies from the next message.
+	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB). Read on every assembly, so a change applies from the next message.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
 	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
 	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
@@ -413,9 +413,10 @@ type Settings struct {
 	BriefingWaits moduleValue `json:"briefing_waits,omitempty"`
 	// WeeklyReview sets when the module prepares a review and which sources it reads (#19125).
 	WeeklyReview moduleValue `json:"weekly_review,omitempty"`
-	// Task Workspace stores its progress threshold and its default-off opt-in to automatic triage here.
+	// Task Workspace stores its progress threshold, its default-off opt-in to automatic triage and its interval here.
 	ProgressAway            moduleValue `json:"progress_away_hours,omitempty"`
 	OwnerWordsTriageEnabled moduleValue `json:"owner_words_triage_enabled,omitempty"`
+	OwnerWordsTriageEvery   moduleValue `json:"owner_words_triage_every_minutes,omitempty"`
 	// InterjectBackground: a message the user sends while a Claude conversation is still answering moves what runs in
 	// the foreground (Bash commands, subagents) to the background, so the message is taken up at once instead of after
 	// them (Claude Code 2.1.139 or later, node/assistant_interject.go). nil is off (the default). A round the
@@ -435,10 +436,11 @@ type Settings struct {
 	OwnerApprovalPhrases []string `json:"owner_reply_approval_phrases"`
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
-	LoadAllTools *bool `json:"load_all_tools,omitempty"`
-	// ToolFolding is the MCP tool-folding switch (#23568); ST4 defaults nil to on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
+	LoadAllTools *bool                         `json:"load_all_tools,omitempty"`
+	ToolSurface  assistantwire.ToolSurfaceMode `json:"sota_tool_surface,omitempty"`
+	// ToolFolding is the MCP tool-folding switch (#23568); an unset value defaults on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
 	ToolFolding *bool `json:"tool_folding,omitempty"`
-	// ToolFoldingSensitive selects the ST4 S2 treatment: "exclude" (default scene baseline) or "fold" (fold-only).
+	// ToolFoldingSensitive selects the high-sensitivity treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
 	// runtimes) get the next message suggested by the suggest.next model after a turn (#4644, suggest_next.go). nil is
@@ -669,7 +671,7 @@ var (
 	todosV2CanWaitSLAOptions       = []int{0, 24, 48, 72}
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
 	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default),
-	// 8 KB, 16 KB and 32 KB (the fourth tier, H5; memoryExtensionStandingCeiling is the largest).
+	// 8 KB, 16 KB and 32 KB (memoryExtensionStandingCeiling is the largest).
 	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, memoryExtensionStandingCeiling}
 )
 
@@ -1354,7 +1356,7 @@ type assistantView struct {
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
 	// owner's direction leaders, space/track and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
-	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved H3 switch (active only with H2).
+	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved standing-rules switch (active only with applicability).
 	MemoryApplicability   bool `json:"memory_applicability"`
 	MemoryHandoffStanding bool `json:"memory_handoff_standing"`
 	// MeetingAttendanceDefault is in effect (off until changed).

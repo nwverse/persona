@@ -114,6 +114,8 @@ type managerInfo struct {
 	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
 	CapabilitiesCatalogV1    bool `json:"capabilities_catalog_v1,omitempty"`
 	FeedTail                 bool `json:"feed_tail,omitempty"`
+	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
+	UIPlacementsV1 bool `json:"ui_placements_v1,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
 	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
@@ -209,6 +211,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
 		}
 		if m.Builtin {
@@ -261,6 +264,32 @@ func (h *Hub) devicesOwner() string {
 		return h.cfg.DevicesOwner
 	}
 	return assistantwire.AssistantID
+}
+
+func (h *Hub) validateDevicesOwner(ctx context.Context) error {
+	return h.validateFixedManager(ctx, "devices_owner", h.cfg.DevicesOwner)
+}
+
+// validateFixedManager checks the persisted role. An identity can be enrolled after the Hub starts.
+func (h *Hub) validateFixedManager(ctx context.Context, field, id string) error {
+	if id == "" {
+		return nil
+	}
+	if !busManagerID.MatchString(id) {
+		return fmt.Errorf("%s %q is not a valid manager ID", field, clip(id, 64))
+	}
+	s := h.managerStore()
+	if s == nil {
+		return fmt.Errorf("%s cannot be checked without the manager store", field)
+	}
+	ident, err := s.BusIdentityByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check %s %q: %w", field, id, err)
+	}
+	if ident != nil && ident.Role != bus.RoleManager {
+		return fmt.Errorf("%s %q requires a manager identity", field, id)
+	}
+	return nil
 }
 
 // managerOwnsMachine: a machine of hub.json's, or one the apps see (a member hub's), is manager id's (machineOwner).
@@ -347,14 +376,13 @@ func init() {
 	})
 }
 
-// updateManagerStatus commits the update only if this connection still represents the manager. The caller can
-// invalidate the roster after the lock is released.
+// updateManagerStatus commits the update only if this connection still represents the manager.
 func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus) bool {
 	capabilities, _ := capabilityList(status.Capabilities)
 	modules, _ := capabilityList(status.ModuleFeatures)
 	h.bus.mu.Lock()
-	defer h.bus.mu.Unlock()
 	if h.bus.current[c.ident.ID] != c {
+		h.bus.mu.Unlock()
 		return false
 	}
 	current := c.presence
@@ -368,12 +396,17 @@ func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus
 		next.Features = replaceModuleFeatures(current.Features, modules)
 	}
 	if current.sameStatus(next) {
+		h.bus.mu.Unlock()
 		return false
 	}
 	c.presence.PendingRestart = next.PendingRestart
 	c.presence.Switch = next.Switch
 	c.presence.Capabilities = next.Capabilities
 	c.presence.Features = next.Features
+	h.bus.mu.Unlock()
+	if !slices.Equal(disabledNodeModules(current.Features), disabledNodeModules(next.Features)) {
+		go h.pushNodeFeatures(c.ident.ID)
+	}
 	return true
 }
 
@@ -718,6 +751,9 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			}
 		}
 		h.managersChanged()
+		if req.Default != nil {
+			go h.pushNodeFeatures("")
+		}
 		if req.Name != nil || req.Default != nil {
 			h.managerUpdated(id) // its prompts name the assistant (Hello.AssistantName)
 		}
@@ -803,8 +839,7 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			writeJSON(w, map[string]any{"source": src, "manager": id, "from": from})
 		}
 	})
-	// Revoke: its token stops working and its connection is hung up; a pending install is called off. Not the
-	// default (make another one the default first) and not the one the hub runs itself.
+	// Revoke a manager's token and connection, or call off a pending install.
 	api.HandleFunc("DELETE /api/v1/managers/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		info, ok := h.findManager(w, r, id)
@@ -817,6 +852,12 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			return
 		case info.Default:
 			writeErrCode(w, http.StatusConflict, "default_manager", errors.New("make another manager the default first"))
+			return
+		case id == h.devicesOwner():
+			writeErrCode(w, http.StatusConflict, "devices_owner", i18n.Err("hub-admin_machines.devices_owner"))
+			return
+		case id == h.uiPlacementsOwner():
+			writeErrCode(w, http.StatusConflict, "ui_placements_owner", i18n.Err("hub-admin_machines.ui_placements_owner"))
 			return
 		}
 		// Installed or not, its codes and then its identity go in one transaction (DeleteBusIdentity): a join that

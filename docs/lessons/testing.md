@@ -321,7 +321,9 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - `-openAssistantSharing YES` opens the share sheet one second after the conversation key is known, which on a warm
   launch is before the assistant's manager is: the sheet then says the conversation "has to be readable now"
   (`authority_unavailable`) instead of showing the form (2026-12-09, #27435). Launch through the runtime CLI, wait for
-  `personactl.py online`, then `personactl.py tap --id assistant-top-share`. The app also switches its icon when
+  `personactl.py online`, then `personactl.py tap --id assistant-top-share` in the Assistant | Agents switch layout
+  (`-app.navigation separate`); the Tab Bar layout's bar has no Share button (#29040), its Share conversation is the
+  title menu's (`persona-avatar`, then `assistant-share`). The app also switches its icon when
   `-ui.scheme` changes between launches, and the system's "You have changed the icon" alert covers the first screenshot
   in the new appearance: launch once in that appearance and dismiss the alert before the shots.
 - `MOCK_EXTENSIONS=1` keeps plugin settings, secrets, and switches in process memory (2026-11-04, #1711). After light-mode `ExtensionSettingsTests`, "Example Notes" is configured;
@@ -651,7 +653,7 @@ listed" did, and its title check (the row takes the old session's title, read of
 transcript was long enough to be listed (`longTurn`). Before asserting a row is absent, assert it is there in the same
 setup.
 
-## A throwaway hub started from an Agent's terminal uses the real state directory (2026-11-17, #10096)
+## A throwaway hub started from an Agent's terminal uses the real state directory (#10096)
 
 An Agent that Persona started inherits `PERSONA_HOME`, and `identity.DataDir` takes it before `HOME`: a throwaway
 `personad hub run` with only `HOME=<tmp>` reads and writes the machine's real `~/.persona/hub.json` (a first run writes a
@@ -721,11 +723,11 @@ program visible through that directory after the Hub confirms.
 
 - With `http_proxy` (or `HTTPS_PROXY`, `ALL_PROXY`) set in the shell, about 30 suites under `scripts/mock/` run by hand failed with socket timeouts: their `urlopen` calls to the mock on `127.0.0.1` went to the proxy. CI never sees it, since `scripts/ci/python-tests.py` starts every suite with the environment `server_test_env.clean_environment` cleans. By hand, unset the proxy variables or go through `python3 scripts/ci/python-tests.py`; a new suite opens loopback URLs with `build_opener(ProxyHandler({}))` (as `scripts/mock/test_todo_view_mock.py` does) and needs neither.
 
-## A test's premise must hold before the event it races with (2026-11-23, #14007)
+## A test's premise must hold before the event it races with (#14007)
 
 - `TestSayWaitsForTheUserToStop` (voice) ended the bound turn before the call began and then started talking. The hub
 link's first event can read that finished turn before the call has heard the first frame of the user's voice, and the
-answer is then rightly said at once: nobody was talking yet. It failed about one run in 25 on two loaded cores, and on
+answer is then rightly said at once: nobody was talking yet. It failed intermittently under load, and on
 the gate. Make the premise true first and wait on something observable (here: the service got the user's audio, which
 the call weighs before it sends it on), then trigger what it races with. A longer sleep only makes the race rarer.
 - The same holds for stubs: install them before any setup that may already run the code under test. The agy root tests

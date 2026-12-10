@@ -115,8 +115,8 @@ import (
 // Guarding Antigravity ACP stdout/nativeRequest against JSON null/non-object payloads and rejecting stale _start() after stop/process replacement add 107 B (308,409 B -> 308,516 B).
 // Hardening opencode companion & plugin assistant isMemoryWrite with symlink/namei/multi-resource/allowlisted-rawInput/diff/metadata containment (opencode/lib/memory-write.js) adds 2,064 B (308,516 B -> 310,580 B).
 // Persona-owned prepared identity persistence, scoped marker validation, lazy restoration and fail-closed
-// supervision-policy recovery (#17348) measured 310,620 B against the 308,516 B ACP main: +2,104 B.
-// Its Antigravity part is unchanged by the separately packed OpenCode change above, giving a 312,684 B union.
+// supervision-policy recovery (#17348) grew the packed size; its Antigravity part is unchanged by the separately
+// packed OpenCode change above, so the two additions are counted independently.
 // Fixing Antigravity supervision policy >24KB early-newline split fallback and hardening policyRoot/session/file symlink + O_NOFOLLOW checks add 337 B (312,684 B -> 313,021 B).
 // Hardening Paseo read-only (plan) start and takeover (withholding initialPrompt until verified, active-receiver resolution, pre-mutation pendingReadonly eviction, 0..callWait op/send coordination, and zombie inFlight cleanup) adds 2,516 B (313,021 B -> 315,537 B).
 // Refreshing expired native Antigravity OAuth through bounded ACP authentication (#17537) brought main to 317,692 B (+2,155 B); Antigravity readNativeError reload-on-not_found, fail-fast permanent loss, and non-API local notice / timeout formatting (#17577) add 271 B (317,692 B -> 317,963 B).
@@ -470,7 +470,14 @@ func TestDistBudget(t *testing.T) {
 	// adds 254 B packed (498,339 B -> 498,593 B).
 	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
 	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
-	const budget = 498_819
+	// Aborting in-flight refreshWaiting queries on offline and removed Desktop sessions in
+	// `integrations/antigravity/lib/desktop.js` (#28698) adds 34 B packed (498,819 B -> 498,853 B).
+	// Looping readSync across short reads in `integrations/antigravity/lib/media-guard.js` (#28767)
+	// adds 50 B packed (498,853 B -> 498,903 B).
+	// Packing runtime packages without their JavaScript comments (`jscomments.go`, #28442) brings them from 498,877 B
+	// to 437,677 B (Go 1.27.3, after merging 6c5e4e8bc5). This lowers the budget; it does not loosen it: 440,000 B is
+	// 58,903 B under the 498,903 B before it and leaves 2,323 B (about 0.5 %) for toolchain drift and concurrent merges.
+	const budget = 440_000
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

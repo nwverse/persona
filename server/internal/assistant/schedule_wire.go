@@ -77,7 +77,7 @@ func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 }
 
 func (h scheduleHost) ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time) {
-	h.s.armPageRoutine(ctx, id, routineID, now)
+	h.s.pageRoutine().Arm(ctx, id, routineID, now)
 }
 
 func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
@@ -105,7 +105,9 @@ func (h scheduleHost) BriefReached(session string) { h.s.briefReached(session) }
 
 func (h scheduleHost) BriefSent(run schedule.ScheduleRun) { h.s.briefSent(run) }
 
-func (h scheduleHost) CleanOrphanPageRoutines(ctx context.Context) { h.s.cleanOrphanPageRoutines(ctx) }
+func (h scheduleHost) CleanOrphanPageRoutines(ctx context.Context) {
+	h.s.pageRoutine().CleanOrphans(ctx)
+}
 
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
 	h.s.clearConversationOriginDevice(sid)
@@ -174,7 +176,7 @@ func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine stri
 }
 
 func (h scheduleHost) IsPageRoutineSession(ctx context.Context, session string) bool {
-	return h.s.isPageRoutineSession(ctx, session)
+	return h.s.pageRoutine().IsSession(ctx, session)
 }
 
 func (h scheduleHost) IsStopping() bool { return h.s.isStopping() }
@@ -186,7 +188,7 @@ func (h scheduleHost) KeepNoticeLater(to string, src string, title string, text 
 }
 
 func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref SessionRef, replace bool) {
-	h.s.keepTrainingChat(ctx, day, ref, replace)
+	h.s.healthTell().KeepTrainingChat(ctx, day, ref, replace)
 }
 
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
@@ -248,17 +250,17 @@ func (h scheduleHost) OwnersPresent(now time.Time) map[string]time.Time {
 func (h scheduleHost) PageContentChanged(id string) { h.s.pageContentChanged(id) }
 
 func (h scheduleHost) PageRoutineTask(ctx context.Context, id string) (schedule.Task, bool) {
-	return h.s.pageRoutineTask(ctx, id)
+	return h.s.pageRoutine().Task(ctx, id)
 }
 
 func (h scheduleHost) PageRoutineUnbound(ctx context.Context, routineID string) {
-	h.s.pageRoutineUnbound(ctx, routineID)
+	h.s.pageRoutine().Unbound(ctx, routineID)
 }
 
 func (h scheduleHost) PageStatusChanged(id string) { h.s.pageStatusChanged(id) }
 
 func (h scheduleHost) PreparePageRoutineRun(ctx context.Context, t schedule.Task) (string, error) {
-	return h.s.preparePageRoutineRun(ctx, t)
+	return h.s.pageRoutine().PrepareRun(ctx, t)
 }
 
 func (h scheduleHost) PrepareRoutineFacts(ctx context.Context, task *schedule.Task, at time.Time, skip func() bool) bool {
@@ -373,7 +375,7 @@ func (h scheduleHost) TitleFixed(machine string, id string, started time.Time, k
 func (h scheduleHost) TodosLoaded() bool { return h.s.todosLoaded() }
 
 func (h scheduleHost) TrainingChat(ctx context.Context, day string) (SessionRef, bool) {
-	return h.s.trainingChat(ctx, day)
+	return h.s.healthTell().TrainingChat(ctx, day)
 }
 
 func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.s.transientTriageOn(ctx) }

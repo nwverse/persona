@@ -53,7 +53,8 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines (pages_routine.go) and views_wire.go stay in the root and match none of these prefixes.
+	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
 		"timeline_importance", "view_actions", "views.go", "views_inline"}, nil},
@@ -117,8 +118,8 @@ var movedClusters = []struct {
 	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
 	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
 	// root's side of that boundary, and the automatic batches that stay in the root (limit_fallback.go,
-	// machine_fallback.go, auto_fresh_segment.go, models_lark_agent_existing.go) match no prefix; the root's
-	// conversations_switch_*_test.go integration tests are tests, which this check does not read.
+	// machine_fallback.go, models_lark_agent_existing.go; the idle rotation is assistant/autofresh's) match no prefix;
+	// the root's conversations_switch_*_test.go integration tests are tests, which this check does not read.
 	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
 	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
 	// route. The root keeps search_reindex.go (emptying the index from the command line) and
@@ -159,6 +160,72 @@ var movedClusters = []struct {
 	// view and the trays, and the forwarders task_close_work.go and fleet_sessions.go call) and fleet_snapshot.go (the
 	// session lists' report) stay in the root and match neither prefix; the root's integration tests keep their names.
 	{"assistant", "assistant/fleetlive", []string{"fleet_live", "fleet_attention"}, nil},
+	// The knowledge component's second move (#7891): the knowledge history import's layer, its tools and the module's
+	// host, and the remote knowledge folders' tools. knowledge_wire.go (the Host, with the day marks and the import's
+	// notice the root answers) matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/knowledge", []string{"knowledge_ui", "knowledge_folders"}, nil},
+	// The durable prepared approvals (#7891, #21461): a prepared card's durable descriptor, its executors by family, the
+	// claim, a card's end, the restart's read, rehydration and fail-closed reconcile. approvaldurable_wire.go (the Host,
+	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
+	// prefix; the root's restart tests keep their files' names.
+	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
+	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
+	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
+	// the root and matches neither prefix; the root's integration tests keep their files' names.
+	{"assistant", "assistant/inboxvisibility", []string{"inbox_visibility_tools", "inbox_visibility_results"}, nil},
+	// The memory dreaming (#7891): the loop that settles the runs a restart left open and runs the preferences and the
+	// style passes, and the review routes of the runs and the proposals. memorydream_wire.go (the Host, the two privacy
+	// gates, the settings switch and the forwarders service_run.go, profile.go and settings_tool.go call) is the
+	// root's side and matches no prefix; the root's integration tests keep their files' names. The names are the
+	// set's own in the root: the component exports Store and Snapshot, which the root also declares (the platform's
+	// Store, the hub's Snapshot).
+	{"assistant", "assistant/memorydream", []string{"memory_dream"}, []string{
+		"memoryDreamProgress", "memoryDreamRun", "memoryDreamChange", "memoryDreamSource", "memoryDreamKind",
+		"memoryDreamState", "memoryDreamReason", "memoryDreamWriteState", "memoryDreamKey", "dreamStyle",
+		"dreamNoChange", "dreamChanged", "dreamFailed", "dreamModel", "dreamMemory", "dreamInterrupted",
+		"dreamWriteUndone", "dreamWriteConflict", "dreamWriteMissing", "dreamBinding", "newDreamBinding", "dreamHost",
+		"memoryDreamStyleKey", "memoryDreamStyleTimeout", "memoryDreamStyleInterval", "memoryDreamStyleMinEdits",
+		"memoryDreamStyleMaxEntities", "memoryDreamStyleMaxDiffs", "memoryDreamStyleMaxPages",
+		"memoryDreamStyleMaxWatermarks", "memoryDreamStyleLookbackDays", "memoryDreamSentStore",
+		"memoryDreamStyleProgress", "memoryDreamStyleEntityState", "dreamStyleEditRow", "dreamStyleEntityRef",
+		"dreamStyleCandidate", "dreamBoundaryBucket", "parseDreamStyleEditRow", "extractDreamStyleTarget",
+		"isDreamStyleNoisePayload", "cleanDreamStyleDiffSide", "cleanDreamStyleDiffPair", "resolveDreamStyleEntity",
+		"expandDreamStylePeopleSiblingsStrict", "verifyDreamStyleProposalRecord", "listMemoryDreamProposals",
+		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
+	// The main conversation's silent-round unread cache (#7891): the cache, the bounded scan of the conversation's tail
+	// off the node's read loop, and the main row's decoration from a verdict. convattention_wire.go (the Host, the
+	// accessor and the scan's page bound under the name supervise_owner_result.go reads) and conversation_fanout.go stay
+	// in the root and match no prefix here; the root's integration tests keep their files' names.
+	{"assistant", "assistant/convattention", []string{"conversation_attention"}, nil},
+	// The idle fresh_segment rotation (#7891): the minute loop and its sweep, the fences, the segment probe, the
+	// automatic switch batch, what a settled batch leaves and the last rotation's receipt. autofresh_wire.go (the Host,
+	// the policy read from the settings and the manager's config, and the loop's forwarder) and
+	// auto_fresh_segment_settings.go stay in the root and match no prefix; the root's integration tests keep their
+	// files' names.
+	{"assistant", "assistant/autofresh", []string{"auto_fresh_segment.go"}, nil},
+	// The independent session review (#7891, #1808): the book, its two routes, the tick, the reviewer's turn end and
+	// the result card's Send and Dismiss. sessionreview_wire.go (the Host, the two reads of the fleet's book that hold
+	// its locks, and the forwarders supervise_autoreview.go, supervise_signals.go, fleet_events.go, fleet_ix.go,
+	// tools.go and service.go call) is the root's side and matches no prefix; the root's integration tests keep their
+	// files' names.
+	{"assistant", "assistant/sessionreview", []string{"agents_session_review"}, nil},
+	// A dashboard page's bound routine (#7891, #13020): the routine following its page, the data grant a routine's run
+	// gets for its own page, the run's header and skip checks, and the routine's rule in the owner's words.
+	// pageroutine_wire.go (the Host, the origin book's read and the forwarders orchestration_policy.go, tools.go,
+	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
+	// names.
+	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
+	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
+	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
+	// calls) is the root's side and matches no prefix; the rest of the Core Task's reads, writes, links and stages
+	// (task_reads.go, task_writes.go, task_links.go, task_stages.go, task_stage_kind.go) stays in the root.
+	{"assistant", "assistant/task/records", []string{"task_tool_records"}, nil},
+	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
+	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
+	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
+	// adapter) stay in the root; the root's integration tests keep their files' names.
+	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

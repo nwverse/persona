@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 // runtimeEvent takes a runtime's push for the hub (its list is the host's: RuntimeHost.event).
@@ -117,13 +118,10 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		// Antigravity's ACP stream is live replies like Claude's (#26900): the machine's switch for the engine settles
 		// whether its text goes out at all, and, as for a Claude session's live text (livereply.go), only a session the
 		// hub watches is told: a chat nobody has open gets no full text. Its turns' presence above is kept either way.
-		// A watched session's empty delta still goes out after the switch turns off: it clears text already sent without
-		// revealing any new content.
-		if h.agent() == agyAgent {
-			watched := n.runtimes.watchedOn(h, p.SessionID)
-			if !watched || n.live.agyOff.Load() && p.Text != "" {
-				return
-			}
+		// The companion can end already published text after unwatch or after the switch turns off. Forward the empty
+		// boundary so the hub clears its retained text before a later subscription.
+		if h.agent() == agyAgent && p.Text != "" && (n.live.agyOff.Load() || !n.runtimes.watchedOn(h, p.SessionID)) {
+			return
 		}
 		n.deltaMu.Lock()
 		_ = n.peer.Notify("session.delta", params)
@@ -442,7 +440,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	default:
 		return nil, fmt.Errorf("unsupported interaction kind %q", ix.Kind)
 	}
-	// ST3b (#23568 §4.4): a runtime permission card for a folded meta-call
+	// Folded-call permissions (#23568): a runtime permission card for a folded meta-call
 	// (persona_tool_call / persona_call) must present the real inner tool and
 	// arguments. The card title/risk class and the AlwaysKeys computed below all
 	// read ix, so canonicalize once here; the shared pure mapping also backs the
@@ -642,6 +640,18 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// a dismiss: a dismiss reached the runtime before it heard the hub was gone (detach), and the Paseo bridge took a
 	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128).
 	ix.Resumable = ownID || ix.ToolUseID != ""
+	if h.assistantEnvironment() && isAsstSession && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
+		writeboundary.ToolKind(ix.ToolName) == "file" {
+		decision := n.fileBoundaryDecision(ctx, assistantSid, execCwd, ix.ToolName, ix.ToolInput, nil)
+		if decision.Action() == writeboundary.Confirm && ix.Kind == proto.IxPlan {
+			ix.AlwaysKeys, ix.AlwaysLabel = nil, "" // the plan confirmation covers its artifact write
+		} else if res, handled, err := n.resolveWriteBoundary(ctx, ix, decision); handled {
+			return res, err
+		}
+		if decision.Action() == writeboundary.Allow && ix.Kind == proto.IxPermission && ixMeta.PermissionMode != proto.ModePlan {
+			return proto.Resolution{Allow: proto.Bool(true)}, nil
+		}
+	}
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
 		requestMode := ""
 		if rt == agyRuntimeID && ix.SessionID == assistantSid {
@@ -777,6 +787,16 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 		Command string `json:"command"`
 	}
 	if json.Unmarshal(ix.ToolInput, &bashIn) != nil || strings.TrimSpace(bashIn.Command) == "" || truncatedCommandNoteRe.MatchString(bashIn.Command) {
+		// A reported command that could not be verified never receives an
+		// ordinary fallback approval while the main boundary is active.
+		gateIx := ix
+		gateIx.SessionID = session
+		gateIx.AlwaysKeys, gateIx.AlwaysLabel = nil, ""
+		decision := n.fileBoundaryDecision(ctx, session, execCwd, "Bash", nil, nil)
+		if decision.Action() != writeboundary.Pass {
+			res, _, err := n.resolveWriteBoundary(ctx, gateIx, decision.AsDenied())
+			return res, true, err
+		}
 		return nil, false, nil
 	}
 	if identity.InSpace(sessionCwd) || (hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) {
@@ -835,7 +855,11 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 		if out.userDenied {
 			return proto.Resolution{Allow: proto.Bool(false), Message: out.userNote}, true, nil
 		}
-		return proto.Resolution{Allow: proto.Bool(false), Message: out.reason, Reason: "gate_rule"}, true, nil
+		reason := "gate_rule"
+		if out.reasonCode == assistantWriteBoundaryReason {
+			reason = out.reasonCode
+		}
+		return proto.Resolution{Allow: proto.Bool(false), Message: out.reason, Reason: reason}, true, nil
 	}
 	if ix.ContinueApprovalID != "" {
 		return proto.Resolution{Dismiss: true}, true, nil

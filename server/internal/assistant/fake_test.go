@@ -35,10 +35,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fakeHub is the hub as the assistant sees it in unit tests: its hello, the machines with their sessions, a node on
-// each that starts and continues conversations (s1, s2…; resume_only refuses one it doesn't know, like a transcript
-// that was cleaned up), a model (a Messages API the hello's "ai" points at, fakeModel), and what the assistant pushed
-// and reported. settings are the assistant's own a test service starts with (newTestService…).
 type fakeHub struct {
 	mu                 sync.Mutex
 	revokedDevices     map[string]bool
@@ -177,6 +173,7 @@ type fakeHub struct {
 	// infoTag answers the information tagging (info_tag.go): {"categories":[]} when empty; infoTagFails fails it.
 	infoTag                   string
 	infoTagFails              bool
+	infoTagModelDelay         time.Duration
 	outboundPrivacyModelDelay time.Duration
 	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (capture_sort.go): it fails when empty.
@@ -498,7 +495,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		devices := f.devices
 		if devices == nil {
 			devices = []Device{}
-			for id := range f.sessions {
+			for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
 				up := !f.down[id] && f.downLists[id] == 0
 				if f.downLists[id] > 0 {
 					f.downLists[id]--
@@ -584,13 +581,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			return nil, fmt.Errorf("%s: %w", p.Device, apierr.ErrOffline)
 		}
 		sid, _ := a["session_id"].(string)
-		exists := false
-		for _, s := range list {
-			if sessionNamesID(s, sid) {
-				exists = true
-				break
-			}
-		}
+		exists := slices.ContainsFunc(list, func(s proto.Session) bool { return sessionNamesID(s, sid) })
 		return json.Marshal(map[string]any{"exists": exists})
 	case DeviceSessionItems:
 		if after, ok := a["after_seq"].(float64); ok && f.itemsPage > 0 {
@@ -1138,6 +1129,12 @@ func (f *fakeHub) setItems(items ...proto.Item) {
 	f.mu.Lock()
 	f.items = items
 	f.mu.Unlock()
+}
+
+func (f *fakeHub) infoTagCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.infoTagAsked)
 }
 
 func (f *fakeHub) lastSnapshot() Snapshot {
@@ -1743,10 +1740,6 @@ func launcherAgent(name string) string {
 	return "claude"
 }
 
-// fakeModel is the model the API purposes run on (manager.json's "ai" in the hello, unless the test set the models
-// itself): a Messages API that answers a tab's name with f.tabReply, the Agents triage with f.triage and the done
-// judge with f.judge (each an error when empty), and the others with f.replies in turn (an error with noModel),
-// keeping what was asked.
 func (f *fakeHub) fakeModel(t testing.TB) {
 	t.Helper()
 	f.mu.Lock()
@@ -1790,6 +1783,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasPrefix(in.System, "You tag a piece of text"): // information tagging (info_tag.go)
 			f.infoTagAsked = append(f.infoTagAsked, modelCall{in.System, user})
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
+			delay = f.infoTagModelDelay
 			if strings.Contains(in.System, "proposed for delivery outside Persona") {
 				delay = f.outboundPrivacyModelDelay
 			}
@@ -1905,8 +1899,7 @@ func nodePagePrompt(it proto.Item) bool {
 	return it.ClientMsgID != "" || it.From != "" || prompts.ParseInjected(it.Text) == nil
 }
 
-// fakeAnswer is how the fake model gives one answer: after delay (a caller that gives up first gets none), stopping for
-// stop ("": end_turn; "max_tokens": cut off).
+// fakeAnswer delays a fake model answer and optionally stops it as max_tokens.
 type fakeAnswer struct {
 	delay time.Duration
 	stop  string

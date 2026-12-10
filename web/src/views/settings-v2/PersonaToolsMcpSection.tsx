@@ -5,7 +5,7 @@
 import { useId, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { bytes, when, whenExact } from "../../lib/format";
-import { Button, Collapse, Dialog, Loading, SECRET_INPUT, Switch } from "../../ui/atoms";
+import { Button, Collapse, Dialog, IconButton, Loading, SECRET_INPUT, Switch } from "../../ui/atoms";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
@@ -54,6 +54,7 @@ export interface PersonaToolsMcpSectionProps {
   onSetToolPin: (toolName: string, mode: CapabilityPinMode) => Promise<void>;
   onToggleToolVisibility: (toolName: string, enabled: boolean) => Promise<void>;
   onSaveMCPServer: (update: MCPServerUpdate, clearOverride?: boolean) => Promise<void>;
+  onInspectTool?: (toolName: string) => void;
   onRetryUsage: () => void;
   onRetryMcp: () => void;
 }
@@ -111,6 +112,7 @@ export function PersonaToolsMcpSection({
   onSetToolPin,
   onToggleToolVisibility,
   onSaveMCPServer,
+  onInspectTool,
   onRetryUsage,
   onRetryMcp,
 }: PersonaToolsMcpSectionProps) {
@@ -134,7 +136,7 @@ export function PersonaToolsMcpSection({
     const list = toolEntries.filter((entry) => {
       if (toolFilter === "eager" && entry.effective_state !== "eager") return false;
       if (toolFilter === "recommended" && entry.recommendation === "none") return false;
-      if (toolFilter === "disabled" && entry.visibility_disabled !== true) return false;
+      if (toolFilter === "disabled" && entry.visibility !== "disabled") return false;
       if (!q) return true;
       const hay = `${entry.name} ${entry.source} ${entry.description ?? ""}`.toLowerCase();
       return hay.includes(q);
@@ -291,11 +293,12 @@ export function PersonaToolsMcpSection({
                   <div className="divide-y divide-line">
                     {filteredTools.map((entry) => {
                       const expanded = expandedTool === entry.name;
-                      const isDisabled = entry.visibility_disabled === true;
+                      const isDisabled = entry.visibility === "disabled";
                       const pinBusy = busyKey === `pin:tool:${entry.name}`;
                       const visBusy = busyKey === `vis:${entry.name}`;
-                      const stateBadgeText =
-                        entry.pin_override === "default"
+                      const stateBadgeText = entry.loading_reason
+                        ? defaultStateShort(entry.effective_state)
+                        : entry.pin_override === "default"
                           ? defaultStateLabel(entry.default_state)
                           : entry.pin_override === "pinned"
                             ? t("settings-v2.cap_manual_pinned")
@@ -368,7 +371,11 @@ export function PersonaToolsMcpSection({
                                     rate: formatRatePercent(entry.error_rate),
                                   })}
                                 </span>
-                                <span>{bytes(entry.schema_bytes)}</span>
+                                <span>
+                                  {entry.loading_reason
+                                    ? t("settings-v2.cap_weighted_tool_size", { bytes: entry.schema_bytes })
+                                    : bytes(entry.schema_bytes)}
+                                </span>
                                 <Icon
                                   name="chevron"
                                   size={11}
@@ -387,7 +394,18 @@ export function PersonaToolsMcpSection({
                             </button>
 
                             <div className="sv2-cap-row-actions">
-                              {entry.visibility_disabled !== undefined && (
+                              {onInspectTool && (
+                                <IconButton
+                                  icon="read"
+                                  size={26}
+                                  iconSize={13}
+                                  label={t("settings-v2.cap_inspect_tool_aria", { name: entry.name })}
+                                  title={t("settings-v2.cap_inspect_view_content")}
+                                  testId={`cap-tool-inspect-${entry.name}`}
+                                  onClick={() => onInspectTool(entry.name)}
+                                />
+                              )}
+                              {entry.visibility !== undefined && (
                                 <div className="sv2-cap-switch-wrap">
                                   <Switch
                                     on={!isDisabled}
@@ -428,9 +446,36 @@ export function PersonaToolsMcpSection({
                                 <dd className="tabular-nums">{formatAvgDuration(entry.avg_duration_ms)}</dd>
                                 <dt>{t("settings-v2.cap_detail_default_policy")}</dt>
                                 <dd>{defaultStateLabel(entry.default_state)}</dd>
+                                {entry.loading_reason && (
+                                  <>
+                                    <dt>{t("settings-v2.cap_detail_requested")}</dt>
+                                    <dd>{t(`settings-v2.cap_requested_${entry.pin_override}`)}</dd>
+                                    <dt>{t("settings-v2.cap_detail_loading_reason")}</dt>
+                                    <dd>{t(`settings-v2.cap_reason_${entry.loading_reason}`)}</dd>
+                                  </>
+                                )}
+                                {typeof entry.calls_discovered === "number" && (
+                                  <>
+                                    <dt>{t("settings-v2.cap_detail_discovered")}</dt>
+                                    <dd className="tabular-nums">{entry.calls_discovered}</dd>
+                                  </>
+                                )}
                                 <dt>{t("settings-v2.cap_detail_errors")}</dt>
                                 <dd className="tabular-nums">{entry.calls_error}</dd>
                               </dl>
+                              {onInspectTool && (
+                                <div className="sv2-skill-detail-actions">
+                                  <Button
+                                    tone="secondary"
+                                    size="sm"
+                                    icon="read"
+                                    testId={`cap-tool-inspect-detail-${entry.name}`}
+                                    onClick={() => onInspectTool(entry.name)}
+                                  >
+                                    {t("settings-v2.cap_inspect_tool_full_action")}
+                                  </Button>
+                                </div>
+                              )}
                             </div>
                           </Collapse>
                         </div>
@@ -856,7 +901,7 @@ function CustomMCPDialog({
             disabled={isEdit}
             onChange={(e) => setName(e.target.value)}
             placeholder="my-mcp-server"
-            className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
+            className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60"
           />
         </div>
 
@@ -908,7 +953,7 @@ function CustomMCPDialog({
                     ? t("settings-v2.cap_mcp_keep_current", { current: server.command })
                     : "npx"
                 }
-                className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
               />
             </div>
 
@@ -923,7 +968,7 @@ function CustomMCPDialog({
                 value={argsText}
                 onChange={(e) => setArgsText(e.target.value)}
                 placeholder={isEdit ? t("settings-v2.cap_mcp_args_keep_placeholder") : t("settings-v2.cap_mcp_args_placeholder")}
-                className="w-full rounded-control bg-field px-2.5 py-1.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                className="w-full rounded-control bg-field px-2.5 py-1.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
               />
             </div>
 
@@ -968,7 +1013,7 @@ function CustomMCPDialog({
                               : t("settings-v2.cap_mcp_env_leave_blank")
                           }
                           aria-label={key}
-                          className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-50"
+                          className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-50"
                         />
                         <Button
                           tone="quiet"
@@ -996,7 +1041,7 @@ function CustomMCPDialog({
                     }
                     placeholder="API_TOKEN"
                     aria-label={t("settings-v2.cap_mcp_env_key_aria")}
-                    className="h-8 w-36 shrink-0 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                    className="h-8 w-36 shrink-0 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
                   />
                   <input
                     {...SECRET_INPUT}
@@ -1010,7 +1055,7 @@ function CustomMCPDialog({
                     }
                     placeholder={t("settings-v2.cap_mcp_env_value_placeholder")}
                     aria-label={t("settings-v2.cap_mcp_env_value_aria")}
-                    className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+                    className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 font-mono text-submeta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
                   />
                   <Button
                     tone="quiet"
@@ -1040,7 +1085,7 @@ function CustomMCPDialog({
                   ? t("settings-v2.cap_mcp_keep_current", { current: server.url_host })
                   : "https://mcp.example.com/sse"
               }
-              className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+              className="h-8 w-full rounded-control bg-field px-2.5 font-mono text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
             />
             <p className="text-submeta text-ink-3">{t("settings-v2.cap_mcp_http_hint")}</p>
           </div>

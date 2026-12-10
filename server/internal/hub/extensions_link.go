@@ -262,6 +262,9 @@ func (h *Hub) features() []string {
 	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	out = append(out, h.taskContractsFeatures()...)
+	if h.managerCan(h.uiPlacementsOwner(), assistantwire.CapabilityUIPlacementsV1) {
+		out = append(out, assistantwire.CapabilityUIPlacementsV1)
+	}
 	out = h.appendDefaultManagerFeatures(out)
 	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
 		out = append(out, assistantwire.CapabilityHealthTell)
@@ -318,6 +321,8 @@ func (h *Hub) features() []string {
 		switch f {
 		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 			continue // only the Hub's opt-in enables the local terminal protocol
+		case assistantwire.CapabilityUIPlacementsV1:
+			continue // only the public owner's current Manager capability enables the Hub contract
 		case assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
@@ -361,6 +366,8 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 			switch f {
 			case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 				continue // keep the Hub's opt-in authoritative
+			case assistantwire.CapabilityUIPlacementsV1:
+				continue // the default Manager does not determine the public layout capability
 			case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 				continue // publish these from negotiated manager capabilities
 			}
@@ -722,7 +729,11 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", "manager"
-			pr.Out.Host = "manager"
+			if isComponent && pr.In.Host != "" {
+				pr.Out.Host = pr.In.Host
+			} else {
+				pr.Out.Host = "manager"
+			}
 			if guardedRevoke {
 				// A legacy manager receives its existing endpoint only after this hub enforced the owner.
 				segments := strings.SplitN(pr.Out.URL.EscapedPath(), "/", 8)

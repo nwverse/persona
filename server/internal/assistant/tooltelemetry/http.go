@@ -17,7 +17,8 @@ import (
 
 // Routes registers the full-access Manager endpoints. changed runs after a committed settings update.
 func (c *Component) Routes(handle func(string, http.HandlerFunc), catalog func(context.Context) Catalog,
-	sensitivity func() func(string) toolfold.Sensitivity, changed func(context.Context)) {
+	sensitivity func() func(string) toolfold.Sensitivity, changed func(context.Context), inventory Inventory) {
+	c.inspectRoute(handle, catalog, sensitivity, inventory)
 	handle(assistantwire.RouteCapabilityUsage, ownerOnly(func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		query, ctx := r.URL.Query(), r.Context()
@@ -115,10 +116,21 @@ func validateEagerTools(changes []assistantwire.CapabilityPin, sensitivity func(
 			continue
 		}
 		name := change.Name
-		if toolfold.SensitivityOf(name, declared()) == toolfold.SensitivityHigh {
+		authority := toolfold.SOTAAuthority(name)
+		isAdapter := authority != name
+		compact := isAdapter && current().sotaMain && (change.Scene == "*" || change.Scene == toolfold.SceneMain.Name())
+		classified := toolfold.SensitivityOf(name, declared())
+		if compact {
+			classified = toolfold.SOTASensitivityOf(name, declared())
+		}
+		if classified == toolfold.SensitivityHigh {
 			return "sensitive_tool_locked", i18n.Err("assistant-capabilities.sensitive_tool", i18n.Args{"name": name})
 		}
-		if !builtinNames()[name] && !current().hasTool(name) {
+		available := !isAdapter && builtinNames()[name]
+		if compact {
+			available = current().hasTool(authority)
+		}
+		if !available && !current().hasTool(name) {
 			return "capability_tool_unknown", i18n.Err("assistant-capabilities.unknown_tool", i18n.Args{"name": name})
 		}
 	}

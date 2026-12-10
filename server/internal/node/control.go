@@ -269,7 +269,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	resumeWithTranscript := false
 	if resume != "" {
-		if a, ok := n.agent(resume); ok {
+		if a, ok := n.agent(resume); ok && !(a.Agent == "claude" && n.paneProcessStopped(ctx, resume, a.PaneID)) {
 			if codexModeIsReadOnly(mode) && a.Agent == "codex" {
 				return nil, readonlyStartUnsupported() // A live thread without a local rollout cannot acquire CLI flags either.
 			}
@@ -446,7 +446,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
 	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
 	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
-	// settings/hooks/plugin files stay owned by node startup and doctor (ST3a).
+	// settings/hooks/plugin files stay owned by node startup and doctor.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		return nil, err
 	}

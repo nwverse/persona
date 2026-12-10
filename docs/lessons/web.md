@@ -1,5 +1,22 @@
 # Lessons: web UI and interactions
 
+## A suffix Range on an empty file is a malformed 206, not a failure (#28980)
+
+The hub serves files through Go's `http.ServeContent`. For a 0-byte file and `Range: bytes=-N` it answers `206` with
+`Content-Range: bytes 0--1/0`, `Content-Length: 0` and no body. Background tasks read a command's output that way and
+showed "Couldn't load output" for every command that had printed nothing yet. Accept exactly that answer, with no
+body, as empty output; a server that ignores Range and every other malformed range still fail. The mock hub
+answered such a file with `416`, so screenshots and UI tests could not show the bug: make a mock answer what the hub
+answers, not what a range handler ought to.
+
+## Resolve source references before sending file paths to a node (#28699)
+
+Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
+path helper. Decode a supported Windows file URI into a drive path, remove a literal `:line[:column]` before URL
+decoding, and carry the line separately through the file panel and its nested Markdown links. An encoded colon in
+a filename is not a source suffix. Keep `file:` acceptance scoped to a known machine or file viewer, and reject
+remote URI authorities; a file on a remote node must never launch an editor on the browser's computer.
+
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
 The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
@@ -841,6 +858,10 @@ A background wake can reopen an exchange before its recap. Find the live exchang
 
 A paged list can publish rows before its independent source-status request completes. Gate the optional Personal agents section on both results, not merely a loaded count, and keep its subscription mounted while hidden. An `agents` event that says the list changed (`session_ids: []`, which the hub sends when a source is added or removed, when its listing starts or stops failing, and for an extension's keyless `agentsrc.updated`) must reread source status as well as sessions in bounded mode; otherwise enabling a source leaves the entry hidden until a reload. An event naming sessions rereads only the sessions, and the status with them once it is a minute old (#7681): the status read asks every source's extension in turn, and a session's new message does not change it. Cold failures with no conversations stay hidden, while refresh errors for existing conversations retain their retry UI. Regress both result orders and live empty/setup transitions under StrictMode.
 
+## Edit the saved sidebar arrangement by group ID (#28869)
+
+An assistant switch changes the visible groups. Merge its group edits into the saved order by ID so other assistants' groups keep their titles, positions, and assignments. Legacy navigation replaces the whole `pages` object on a write. Carry along unedited fields, including another client's `more: false`, even when the Web sidebar does not use them to render.
+
 ## Report evidence is separate from report prose (#2554)
 
 The supervision feed's `body.evidence` is a separate array, not part of `body.text`. Hide that array only in the report renderer: preserve authored links and newlines in the body, as well as review-checklist evidence. The server also carries report evidence into its supervision prompt and uses it to validate completion handoffs; removing the wire field would change supervision behavior and break compatibility. Check the actual feed renderer, including expanded progress reports, rather than filtering URL-shaped text.
@@ -1579,6 +1600,13 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 A narrow shell can unmount its sidebar list and mount the same list in the Agents page in one React commit. A hook-local snapshot and cooldown make every handoff download the whole inventory again. Share the credential-scoped snapshot, in-flight request and refresh deadline; a one-second last-consumer grace permits handoff but does not keep the full inventory indefinitely. Reset must synchronously abort and invalidate even when the same credentials reload in one commit. Test simultaneous consumers, StrictMode, expiry, late responses and local-edit overlays. An 8,356-row synthetic fixture with 20 handoffs went from 21 GETs (159,636,834 response bytes) to one (7,601,754 bytes); those are uncompressed test response bytes, not production transfer bytes.
 
+## Route public layout invalidations by their own source (#28869)
+
+The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
+Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
+assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
+current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2135,3 +2163,11 @@ A Playwright spec that measures words before dragging across them must wait for 
 (`ui/font-startup.ts` imports `font-assets/faces.css` after the first paint). `document.fonts.ready` resolves before
 those faces are registered, Inter then widens the words by a few pixels, and the drag ends a letter short; on a busy
 machine this failed 2 of 12 runs on `main`. Wait until an `Inter` face in `document.fonts` reports `loaded`.
+
+## Module links resolve against the assistant's catalog (#28451)
+
+Settings search can name a built-in module before its detail has loaded. Resolve that module ID against the target
+assistant's capability catalog before making the detail request. A registered provider may have a different ID from
+the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
+catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
+review on `/reviews/<id>` when the weekly review module is off.

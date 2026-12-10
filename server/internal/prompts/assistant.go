@@ -57,17 +57,22 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 
-	WorkGuide    bool
-	ModelLed     bool
-	Autonomous   bool
-	Owner        string // "" is "user"
-	Assistant    string // what the owner calls the assistant (Hello.AssistantName); "" is Persona
-	Machines     []AssistantMachine
-	Notes        string // Settings › Assistant › About me, trimmed
-	ExtraDirs    []string
-	StateDir     string
-	KnowledgeDir string
-	OnHub        bool
+	WorkGuide       bool
+	SOTAToolSurface bool
+	ModelLed        bool
+	Autonomous      bool
+	Owner           string // "" is "user"
+	Assistant       string // what the owner calls the assistant (Hello.AssistantName); "" is Persona
+	Machines        []AssistantMachine
+	Notes           string // Settings › Assistant › About me, trimmed
+	ExtraDirs       []string
+	StateDir        string
+	KnowledgeDir    string
+	OnHub           bool
+
+	// WriteBoundary adds the delegation rule for a protected main conversation.
+	WriteBoundary bool
+
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
 	// Language is the language the user reads, by its own name ("English", or Japanese written in Japanese); "" is Chinese, as before i18n.
@@ -284,6 +289,7 @@ type SnapshotMiss struct {
 // SnapshotTask is a task opened from an assistant conversation: a todo and its agents (docs/assistant/unified-entry.md).
 type SnapshotTask struct {
 	ID, Title, State string
+	Unstarted        bool   // the projected state is not_started
 	Machine, Session string // its latest agent, when it has one
 	Last             string // what that agent said last, in a line
 	PlacementWait    string // additional placement detail when another state takes precedence
@@ -322,7 +328,7 @@ type SnapshotTask struct {
 
 // SnapshotOwner is whose a task in the snapshot is, never rendered: the conversation that handed it out (its todo's
 // origin, "" for the user's own to-do) and the one that supervises it, so a conversation other than the main one gets
-// only its own tasks (assistant/context.go scopeSnapshot).
+// only its own tasks (assistant/livesnapshot.Scope).
 type SnapshotOwner struct {
 	Origin, Supervisor string
 }
@@ -422,6 +428,7 @@ type Snapshot struct {
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
 	OpenTodosLoaded bool               // false when the store could not be read; do not report that as zero
+	UnstartedHidden int                // unstarted tasks in this scope without a displayed row
 	Plans           []SnapshotPlan     // plan cards in the main conversation waiting for "Start", newest first (at most five)
 	PlansTotal      int
 
@@ -448,9 +455,9 @@ type Snapshot struct {
 	// Scoped: the snapshot of a conversation other than the main one and its stand-ins: Tasks, Unaccepted and Approvals
 	// hold only the tasks it handed out or supervises, and OpenTodos only its open ones Tasks does not show; other
 	// conversations' tasks and the user's own to-dos are left to todo_list (OpenTodosTotal still counts every open
-	// to-do; assistant/context.go scopeSnapshot).
+	// to-do; assistant/livesnapshot.Scope).
 	Scoped bool
-	// Omit: the sections left out to keep the block within its budget (assistant/context.go fitSnapshot).
+	// Omit: the sections left out to keep the block within its budget (assistant/livesnapshot.Fit).
 	Omit SnapshotOmit
 }
 

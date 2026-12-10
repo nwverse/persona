@@ -5,6 +5,8 @@ import LoomCore
 import LoomUI
 import PersonaMacKit
 import PersonaMacLoom
+import PersonaModuleAPI
+import PersonaWire
 
 /// Owns the paired hub, the event socket and every surface (main window, menu bar, island, notifications).
 /// Screens are `.loom` files from the profile; a route without a native screen opens the hub's web page,
@@ -27,6 +29,23 @@ final class AppController {
     private(set) var counts = CountsBook()
     private(set) var link: HubLink = .signedOut
     private(set) var sessions: [Value] = []
+    private(set) var sessionTerminalPlacement: UIPlacementVisibility = .pinned
+
+    private lazy var uiPlacements: UIPlacementReader = {
+        let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region)
+        reader.onProjectionChanged = { [weak self] in
+            guard let self else { return }
+            let placement = ConversationHeaderPlacement.terminal.visibility(in: self.uiPlacements.projection, on: .mac)
+            guard placement != self.sessionTerminalPlacement else { return }
+            self.sessionTerminalPlacement = placement
+            self.window.sessionTerminalChanged(placement.rawValue)
+        }
+        reader.onEditorChanged = { [weak self] in
+            guard let self else { return }
+            self.window.placementEditorChanged(self.placementEditorValue())
+        }
+        return reader
+    }()
 
     lazy var window = MainWindow(controller: self, window: windowShell)
     lazy var statusMenu = StatusMenu(controller: self)
@@ -106,6 +125,18 @@ final class AppController {
     }
 
     private func received(_ event: HubEvent) {
+        switch event.type {
+        case "hello":
+            if let client, let hello = try? JSON.decoder.decode(UIPlacementHello.self, from: event.json) {
+                uiPlacements.hello(hello, write: { try await client.placements($0) }) { try await client.placements() }
+            }
+        case UIPlacementHello.invalidationType:
+            if let change = try? JSON.decoder.decode(UIPlacementInvalidation.self, from: event.json) {
+                uiPlacements.invalidate(change)
+            }
+            return
+        default: break
+        }
         if event.type == "counts", counts.take(event: event.json) { countsChanged() }
         if event.type == "sessions" || event.type == "session" { refreshSessions() }
         if event.type == "interaction" || event.type == "interactions" { notifier.interactionEvent(event.json) }
@@ -143,6 +174,7 @@ final class AppController {
 
     func hubSaidUnauthorized() {
         socket?.stop()
+        uiPlacements.reset()
         window.showSetup()
     }
 
@@ -156,6 +188,7 @@ final class AppController {
         }
         do {
             let account = try await Pairing(store: store).pair(link)
+            uiPlacements.reset()
             self.account = account
             client = HubClient(account: account)
             connect()
@@ -171,6 +204,7 @@ final class AppController {
     func signOut() async {
         socket?.stop()
         socket = nil
+        uiPlacements.reset()
         await Pairing(store: store).signOut()
         account = nil
         client = nil
@@ -182,6 +216,27 @@ final class AppController {
 
     func settingsValue() -> Value {
         settings.value(hub: account?.url.absoluteString ?? "", device: account?.deviceName ?? Host.current().localizedName ?? "Mac")
+    }
+
+    func placementEditorValue() -> Value {
+        let terminal = ConversationHeaderPlacement.terminal
+        let editor = uiPlacements.editor(for: terminal.id)
+        return .record([
+            "status": .string(editor.status.rawValue),
+            "visibility": .string((editor.visibility ?? terminal.defaultVisibility(on: .mac)).rawValue),
+            "hasOverride": .bool(editor.hasOverride),
+            "canRetry": .bool(editor.canRetry),
+            "feedback": .string(editor.feedback?.rawValue ?? ""),
+        ])
+    }
+
+    func editTerminalPlacement(_ choice: String) async {
+        let terminal = ConversationHeaderPlacement.terminal
+        switch choice {
+        case "retry": uiPlacements.retry()
+        case "restore": await uiPlacements.edit(.restoreDefault, entry: terminal.id)
+        default: await uiPlacements.edit(.setVisibility(UIPlacementVisibility(rawValue: choice)), entry: terminal.id)
+        }
     }
 
     private func applySettings() {

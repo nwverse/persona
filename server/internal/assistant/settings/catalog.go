@@ -237,6 +237,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
+		ToolSurfaceKey: {
+			Title: i18n.T(i18n.Default, "assistant-capabilities.tool_surface_title"),
+			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
+			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
+		},
 		ModelLedBundleKey: {
 			Title: "Model-led recommended enablement bundle",
 			About: "read-only preview of recommended companion settings (agent_card_supervision=supervised, task_lessons=true, " +
@@ -431,6 +436,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "after how many hours away Persona sums up, when you come back, what became of your messages and tasks (Task Workspace)",
 			Value: "hours: 0 (off) or 0.5–24; null restores the default, 2",
 		},
+		modapi.OwnerWordsTriageEveryKey: {
+			Title: "How long my messages wait to be sorted",
+			About: "with automatic task creation from your messages on (Task Workspace), the longest a message waits before " +
+				"Persona sorts the waiting ones into tasks in one go; 20 waiting messages are sorted at once. Each sort is one " +
+				"model call, so a longer wait makes fewer calls",
+			Value: "whole minutes from 5 to 240; null restores the default, 15",
+		},
 		modapi.OwnerWordsTriageEnabledKey: {
 			Title: i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_title"),
 			About: i18n.T(i18n.En, "assistant-settings_tool.owner_words_triage_about"),
@@ -472,22 +484,21 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.tool_folding": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding"),
-			About: "off (the default): the manager marks tools with the established core/leader loading rule and the tool reply is " +
-				"unchanged. on (ST1, staged rollout): the manager decides per conversation scene with the shared toolfold policy " +
+			About: "off: the manager marks tools with the established core/leader loading rule and the tool reply is " +
+				"unchanged. on (the default): the manager decides per conversation scene with the shared toolfold policy " +
 				"(a small fixed core set per scene; coding Agents are marked too) and marks the reply with folding; the protocol " +
-				"meta-tools (persona_tools_search / persona_tool_call) and the personad mcp advertisement ship in the following " +
-				"stage. assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +
+				"meta-tools (persona_tools_search / persona_tool_call) are advertised by personad mcp. " +
+				"assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +
 				"sent their new tool list",
 			Value: "true or false",
 		},
 		"assistant.tool_folding_sensitive": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding_sensitive"),
-			About: "exclude (the default): high-sensitivity S2 tools (privileged execution, credential stores, network operations, " +
+			About: "exclude (the default): high-sensitivity tools (privileged execution, credential stores, network operations, " +
 				"desktop/device control, endpoint probing; an exact reviewed table, never name heuristics) are excluded by default " +
-				"from unrelated scenes' tool lists, search and calls once the ST4 visibility wiring lands; Main and Leader fold " +
-				"them but keep them discoverable, and an explicit allowlist can reopen a tool. fold: S2 tools are only folded behind " +
-				"the discovery meta-tools. Orthogonal to assistant.tool_folding so it can be rolled back independently. ST1 stores " +
-				"and validates the value only",
+				"from unrelated scenes' tool lists, search and calls; Main and Leader fold " +
+				"them but keep them discoverable, and an explicit allowlist can reopen a tool. fold: high-sensitivity tools are " +
+				"only folded behind the discovery meta-tools. Orthogonal to assistant.tool_folding so it can be rolled back independently.",
 			Value: "exclude or fold (default exclude)",
 		},
 		"assistant.agent_tasks": {
