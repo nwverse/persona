@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// SharedGroup is one target several to-dos wait on: how many, which to-dos, which blockers and of which kinds.
 type SharedGroup struct {
 	TargetRef  string   `json:"target_ref"`
 	Count      int      `json:"count"`
@@ -96,6 +97,9 @@ func SharedBlockers(active []db.TodoBlockerRow) []SharedGroup {
 	return out
 }
 
+// NormalizePRRef is a PR reference in the form blockers compare and store: trimmed and without a trailing slash, and
+// for an http or https URL with its scheme and host in lower case (its user info, path, query and fragment keep
+// theirs).
 func NormalizePRRef(raw string) string {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if s == "" {
@@ -155,6 +159,8 @@ func ParseBlockedByPRs(raw []string) ([]string, error) {
 	return out, nil
 }
 
+// LaterResolution reports whether row resolved after previous: a resolved row beats an unresolved one, and of two
+// resolved at the same instant the one with the greater id wins, so the latest does not depend on the rows' order.
 func LaterResolution(row, previous db.TodoBlockerRow) bool {
 	return row.ResolvedAt != nil && (previous.ResolvedAt == nil || row.ResolvedAt.After(*previous.ResolvedAt) ||
 		row.ResolvedAt.Equal(*previous.ResolvedAt) && row.ID > previous.ID)

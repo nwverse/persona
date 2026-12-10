@@ -17,7 +17,7 @@ type RepoPR struct {
 	Conflicts bool
 }
 
-// Repo is one bound repository's delivery gate input for aggregateRepoGate.
+// Repo is one bound repository's delivery gate input for RepoGate.
 type Repo struct {
 	RepoKey   string   // deterministic canonical identifier (e.g. canonical URL or repo ID)
 	RepoLabel string   // human-readable repository name (e.g. "owner/repo")
@@ -276,13 +276,17 @@ func OpenNonDraftPR(g *assistantwire.RepoGate) bool {
 		return false
 	}
 	switch g.State {
-	case assistantwire.TodoRepoGateStateBlockedCi, assistantwire.TodoRepoGateStateBlockedConflict, assistantwire.TodoRepoGateStateBlockedChanges, assistantwire.TodoRepoGateStateAwaitingReview, assistantwire.TodoRepoGateStateChecksPending:
+	case assistantwire.TodoRepoGateStateBlockedCi, assistantwire.TodoRepoGateStateBlockedConflict,
+		assistantwire.TodoRepoGateStateBlockedChanges, assistantwire.TodoRepoGateStateAwaitingReview,
+		assistantwire.TodoRepoGateStateChecksPending:
 		return true
 	default:
 		return false
 	}
 }
 
+// RepoGateWait is the "waiting on a PR" a to-do shows for gate g: the blocking repository and PR, and why it blocks;
+// nil unless OpenNonDraftPR(g).
 func RepoGateWait(g *assistantwire.RepoGate) *assistantwire.TodoWait {
 	if !OpenNonDraftPR(g) {
 		return nil

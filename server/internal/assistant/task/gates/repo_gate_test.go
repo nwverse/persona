@@ -10,10 +10,10 @@ import (
 
 func TestRepoGateEmptyInput(t *testing.T) {
 	if got := RepoGate(nil); got != nil {
-		t.Fatalf("aggregateRepoGate(nil) = %+v, want nil", got)
+		t.Fatalf("RepoGate(nil) = %+v, want nil", got)
 	}
 	if got := RepoGate([]Repo{}); got != nil {
-		t.Fatalf("aggregateRepoGate(empty) = %+v, want nil", got)
+		t.Fatalf("RepoGate(empty) = %+v, want nil", got)
 	}
 }
 
