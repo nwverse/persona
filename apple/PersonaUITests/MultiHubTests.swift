@@ -317,7 +317,7 @@ final class MultiHubTests: XCTestCase {
         XCTAssertTrue(work.waitForNonExistence(timeout: 10), "Work's answered approval is still on the list")
 
         // All Hubs keeps Work current. Home's answer must still take Home's route.
-        pickHubFilter(app, "全部 hub")
+        pickHubFilter(app, "全部 Persona 服务器")
         revealApproval(allowHome, on: "服务器 · Home")
         allowHome.tap()
         let afterHome = try await answers(after: afterWork)
@@ -558,7 +558,7 @@ final class MultiHubTests: XCTestCase {
         XCTAssertTrue(repair.waitForExistence(timeout: 5), "no Pair Again for the revoked group:\n\(app.debugDescription)")
         shot("revoked group \(scheme)")
         repair.tap()
-        XCTAssertTrue(app.navigationBars["连接 hub"].waitForExistence(timeout: 5), "Pair Again did not open the pairing sheet")
+        XCTAssertTrue(app.navigationBars["连接 Persona 服务器"].waitForExistence(timeout: 5), "Pair Again did not open the pairing sheet")
     }
 
     /// A new device whose network can only reach a member hub pairs through `via`, reads center data, survives a cold

@@ -49,7 +49,7 @@ struct LarkChatStatesTests {
     @Test func noNetworkAndTimeoutsStayQuietOverMessages() {
         let offline = LarkLoadProblem.of(URLError(.cannotConnectToHost))
         #expect(offline.kind == .offline)
-        #expect(offline.title == "连不上 hub")
+        #expect(offline.title == "连不上 Persona 服务器")
         #expect(offline.inline == nil)
         let late = LarkLoadProblem.of(URLError(.timedOut))
         #expect(late.kind == .timeout)
