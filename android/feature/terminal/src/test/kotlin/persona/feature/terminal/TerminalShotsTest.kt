@@ -15,12 +15,10 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -29,8 +27,6 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -98,8 +94,7 @@ class TerminalShotsTest {
                     }
                     settle()
                     openDisplay()
-                    rule.onNodeWithText(rule.activity.getString(R.string.terminal_experimental_renderer))
-                        .assertIsDisplayed().assertIsOff()
+                    rule.onNodeWithText(rule.activity.getString(R.string.terminal_wrap)).assertIsDisplayed().assertIsOn()
                     val mode = if (night) "dark" else "light"
                     shot("terminal-display-en-${appearance.key}-$mode-${scale.toInt()}x")
                     closeDisplay()
@@ -122,8 +117,7 @@ class TerminalShotsTest {
 
     private fun shots(language: String, polling: String, offline: String, settings: String, wrap: String) {
         val transport = Screen()
-        val preferences = MemoryTerminalPreferences()
-        val model = TerminalViewModel(SessionKey("lab", "s1"), transport, preferences = preferences)
+        val model = TerminalViewModel(SessionKey("lab", "s1"), transport)
         var dark by mutableStateOf(false)
         rule.mainClock.autoAdvance = false
         rule.setContent {
@@ -150,19 +144,7 @@ class TerminalShotsTest {
             rule.onNodeWithContentDescription(settings).performClick()
             settle()
             rule.onNodeWithText(wrap).assertExists()
-            val renderer = rule.onNodeWithText(rule.activity.getString(R.string.terminal_experimental_renderer))
-            renderer.assertIsOff()
             if (round > 0) capture("display")
-            if (round == 1 && language == "en") {
-                renderer.performClick()
-                settle()
-                renderer.assertIsOn()
-                assertTrue(preferences.ghosttyEnabled)
-                renderer.performClick()
-                settle()
-                renderer.assertIsOff()
-                assertFalse(preferences.ghosttyEnabled)
-            }
             rule.activity.onBackPressedDispatcher.onBackPressed()
             settle()
         }

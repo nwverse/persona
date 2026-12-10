@@ -7,18 +7,23 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import persona.core.designsystem.AppStyleStore
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35])
 class TerminalPreferencesTest {
-    @Test fun nativeOptInIsOffByDefaultAndCanBeReversedInDeviceStorage() {
+    @Test fun terminalReadsTheSameDevicePreferenceAsLabs() {
         val context = RuntimeEnvironment.getApplication()
-        val preferences = SharedTerminalPreferences(context)
-        assertFalse(preferences.ghosttyEnabled)
-        preferences.ghosttyEnabled = true
-        assertTrue(SharedTerminalPreferences(context).ghosttyEnabled)
-        assertFalse(MemoryTerminalPreferences().ghosttyEnabled)
-        preferences.ghosttyEnabled = false
-        assertFalse(SharedTerminalPreferences(context).ghosttyEnabled)
+        val styleStore = AppStyleStore(context)
+        val preferences = SharedTerminalPreferences(context, styleStore)
+        assertFalse(preferences.nativeVtEnabled)
+        styleStore.setTerminalNativeVt(true)
+        assertTrue(preferences.nativeVtEnabled)
+        assertTrue(SharedTerminalPreferences(context, AppStyleStore(context)).nativeVtEnabled)
+        assertFalse(SharedTerminalPreferences(context, null).nativeVtEnabled)
+        assertFalse(MemoryTerminalPreferences().nativeVtEnabled)
+        styleStore.setTerminalNativeVt(false)
+        assertFalse(preferences.nativeVtEnabled)
+        assertFalse(SharedTerminalPreferences(context, AppStyleStore(context)).nativeVtEnabled)
     }
 }

@@ -172,18 +172,7 @@ internal fun TerminalPage(
         content = { Text(text, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink, maxLines = 8, overflow = TextOverflow.Ellipsis) },
         confirm = stringResource(R.string.terminal_paste) to { model.type(text); paste = null }) }
     selecting?.let { text -> TerminalSelectText(text) { selecting = null } }
-    if (display) {
-        var experimental by remember(model) { mutableStateOf(model.ghosttyEnabled) }
-        TerminalDisplaySheet(
-            state.fontSize, model::font, wrap, { wrap = it }, wrapEnabled = !active,
-            experimental = experimental,
-            onExperimental = { enabled ->
-                model.ghosttyEnabled = enabled
-                experimental = enabled
-            },
-            onDismiss = { display = false },
-        )
-    }
+    if (display) TerminalDisplaySheet(state.fontSize, model::font, wrap, { wrap = it }, wrapEnabled = !active, onDismiss = { display = false })
 }
 
 /**
@@ -220,9 +209,10 @@ fun TerminalCover(
     resumeOnOpen: Boolean = false,
 ) {
     val context = LocalContext.current.applicationContext
+    val styleStore = LocalAppStyleStore.current
     TerminalCoverFrame(open, onClose) { grab ->
         val model = viewModel(key = "terminal-cover:${key.machineId}:${key.sessionId}") {
-            TerminalViewModel(key, transport, preferences = SharedTerminalPreferences(context), resumer = resumer)
+            TerminalViewModel(key, transport, preferences = SharedTerminalPreferences(context, styleStore), resumer = resumer)
         }
         TerminalPage(model, onClose, key.sessionId, grab, resumeOnOpen = resumeOnOpen)
     }
@@ -324,11 +314,11 @@ private fun terminalSubtitle(state: TerminalUiState): String? = when {
     else -> null
 }
 
-/** Display choices for people working directly in a terminal. */
+/** "Display": the font size (a step at a time, the sheet stays open) and folding what is only watched. */
 @Composable
 private fun TerminalDisplaySheet(
     fontSize: Float, onFont: (Boolean) -> Unit, wrap: Boolean, onWrap: (Boolean) -> Unit, wrapEnabled: Boolean,
-    experimental: Boolean, onExperimental: (Boolean) -> Unit, onDismiss: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
     JSheet(onDismiss, title = stringResource(R.string.terminal_display)) {
@@ -343,10 +333,6 @@ private fun TerminalDisplaySheet(
         })
         JSwitchRow(stringResource(R.string.terminal_wrap), wrap, onWrap, enabled = wrapEnabled,
             subtitle = stringResource(if (wrapEnabled) R.string.terminal_wrap_on_note else R.string.terminal_wrap_off_note))
-        JSwitchRow(
-            stringResource(R.string.terminal_experimental_renderer), experimental, onExperimental,
-            subtitle = stringResource(R.string.terminal_experimental_renderer_note), titleLines = 2,
-        )
     }
 }
 

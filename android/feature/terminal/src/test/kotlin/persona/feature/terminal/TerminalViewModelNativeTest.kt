@@ -45,8 +45,8 @@ class TerminalViewModelNativeTest {
                     return fake.input(key, text, size, scroll, at, click)
                 }
             }
-            val preferences = MemoryTerminalPreferences(drive = false, ghosttyEnabled = true)
-            val frames = TerminalFrames(nativeEnabled = { preferences.ghosttyEnabled }, createNative = engines::create)
+            val preferences = MemoryTerminalPreferences(drive = false, nativeVtEnabled = true)
+            val frames = TerminalFrames(nativeEnabled = { preferences.nativeVtEnabled }, createNative = engines::create)
             val model = store.own(TerminalViewModel(key, transport, dispatcher, preferences, frames = frames))
             val phone = TerminalSize(20, 6)
             model.grid(phone)
@@ -112,7 +112,7 @@ class TerminalViewModelNativeTest {
         }
     }
 
-    @Test fun productionModelReadsTheLocalOptInAtTheNextFullFrame() = runTest {
+    @Test fun productionModelAppliesDeviceChoiceAtTheNextFullFrameOrReopening() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         val store = ViewModelStore()
@@ -124,13 +124,30 @@ class TerminalViewModelNativeTest {
             runCurrent()
             try {
                 transport.events.emit(terminalFrame(1, true, "primary")); runCurrent()
-                preferences.ghosttyEnabled = true
+                preferences.nativeVtEnabled = true
                 transport.events.emit(terminalFrame(2, false, "\u001b[?1049h\u001b[HX")); runCurrent()
                 assertEquals("Xrimary", TerminalGrid.plain(model.state.value.lines[0]))
                 transport.events.emit(terminalFrame(3, true, "primary\u001b[?1049h\u001b[HX")); runCurrent()
                 assertEquals("X", TerminalGrid.plain(model.state.value.lines[0]))
+
+                preferences.nativeVtEnabled = false
+                transport.events.emit(terminalFrame(4, false, "\u001b[HY")); runCurrent()
+                assertEquals("Y", TerminalGrid.plain(model.state.value.lines[0]))
+                transport.events.emit(terminalFrame(5, true, "legacy\u001b[?1049h\u001b[HX")); runCurrent()
+                assertEquals("Xegacy", TerminalGrid.plain(model.state.value.lines[0]))
             } finally {
                 running.cancelAndJoin()
+            }
+
+            preferences.nativeVtEnabled = true
+            val reopened = launch { model.run() }
+            runCurrent()
+            try {
+                assertEquals(FakeTerminal.Subscription(null, 0, null, false), transport.subscriptions.last())
+                transport.events.emit(terminalFrame(1, true, "reopened\u001b[?1049h\u001b[HX")); runCurrent()
+                assertEquals("X", TerminalGrid.plain(model.state.value.lines[0]))
+            } finally {
+                reopened.cancelAndJoin()
             }
         } finally {
             store.clear()

@@ -89,7 +89,7 @@ class TerminalViewModel internal constructor(
         resumer: TerminalResumer? = null,
     ) : this(key, transport, parserDispatcher, preferences, resumer, TerminalFrames(
         shadowEnabled = BuildConfig.TERMINAL_VT_SHADOW,
-        nativeEnabled = { preferences.ghosttyEnabled },
+        nativeEnabled = { preferences.nativeVtEnabled },
         reportShadow = { counts ->
             if (counts.comparedFrames == 1L || counts.comparedFrames % 120 == 0L) {
                 Log.d("TerminalVtShadow", counts.toString())
@@ -133,6 +133,7 @@ class TerminalViewModel internal constructor(
     suspend fun run(): Unit = coroutineScope {
         check(!running)
         running = true
+        frames.reopen()
         unsupported = false; retryAt = 0 // a retained page registers again when it becomes visible
         val receiver = launch(start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
@@ -245,9 +246,6 @@ class TerminalViewModel internal constructor(
     }
     fun marked(text: String) { _state.update { it.copy(marked = text) } }
 
-    internal var ghosttyEnabled: Boolean
-        get() = preferences.ghosttyEnabled
-        set(value) { preferences.ghosttyEnabled = value }
     /** A size step up or down, kept on the phone; the view lays out the new grid and a driven pane follows it. */
     fun font(up: Boolean) {
         val size = TerminalFontSize.next(_state.value.fontSize, up)

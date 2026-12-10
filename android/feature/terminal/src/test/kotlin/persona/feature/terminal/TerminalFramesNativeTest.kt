@@ -18,10 +18,10 @@ class TerminalFramesNativeTest {
     @Test fun offIsLegacyAndBothSwitchDirectionsWaitForAFullFrame() {
         val preferences = MemoryTerminalPreferences()
         val engines = NativeEngines()
-        assertFalse(preferences.ghosttyEnabled)
-        TerminalFrames(nativeEnabled = { preferences.ghosttyEnabled }, createNative = engines::create).use { frames ->
+        assertFalse(preferences.nativeVtEnabled)
+        TerminalFrames(nativeEnabled = { preferences.nativeVtEnabled }, createNative = engines::create).use { frames ->
             frames.applyScreen(1, true, "primary")
-            preferences.ghosttyEnabled = true
+            preferences.nativeVtEnabled = true
             frames.applyScreen(2, false, "-diff")
             assertEquals("primary-diff", frames.view().textAt(0))
             assertEquals(0, engines.created.size)
@@ -29,7 +29,7 @@ class TerminalFramesNativeTest {
             frames.applyScreen(3, true, "primary")
             val first = engines.created.single()
             val snapshot = frames.view().lines
-            preferences.ghosttyEnabled = false
+            preferences.nativeVtEnabled = false
             frames.applyScreen(4, false, "\u001b[?1049h\u001b[Halt")
             assertEquals("alt", frames.view().textAt(0))
             assertEquals("primary", TerminalGrid.plain(snapshot[0]))
@@ -41,7 +41,7 @@ class TerminalFramesNativeTest {
             assertEquals("Xegacy", frames.view().textAt(0))
             assertEquals(1, engines.created.size)
 
-            preferences.ghosttyEnabled = true
+            preferences.nativeVtEnabled = true
             frames.forget()
             assertEquals(TerminalFrames.Result.Gap, frames.apply(terminalFrame(8, false, "orphaned diff")))
             frames.applyScreen(9, true, "new native")

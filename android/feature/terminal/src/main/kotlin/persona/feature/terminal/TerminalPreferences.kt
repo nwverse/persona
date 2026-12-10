@@ -1,6 +1,7 @@
 package persona.feature.terminal
 
 import android.content.Context
+import persona.core.designsystem.AppStyleStore
 import java.util.Locale
 
 /**
@@ -13,7 +14,7 @@ interface TerminalPreferences {
     /** The terminal's font size in dp ([TerminalFontSize]): a new size is a new grid, so a driven pane lays itself out again. */
     var fontSize: Float
     /** Opt in to the experimental renderer on this device. Applied at a full-frame boundary. */
-    var ghosttyEnabled: Boolean
+    val nativeVtEnabled: Boolean
 }
 
 /** The terminal's font size: 7–20 in steps of 0.5 as on iOS, 15 unless the user changed it (iOS changed it to 15 too). */
@@ -38,14 +39,14 @@ object TerminalFontSize {
 class MemoryTerminalPreferences(
     override var drive: Boolean = true,
     fontSize: Float = TerminalFontSize.DEFAULT,
-    @Volatile override var ghosttyEnabled: Boolean = false,
+    @Volatile override var nativeVtEnabled: Boolean = false,
 ) : TerminalPreferences {
     override var fontSize: Float = TerminalFontSize.valid(fontSize)
         set(value) { field = TerminalFontSize.valid(value) }
 }
 
 /** On the phone (SharedPreferences `persona-terminal`), shared by every pairing. */
-internal class SharedTerminalPreferences(context: Context) : TerminalPreferences {
+internal class SharedTerminalPreferences(context: Context, private val styleStore: AppStyleStore?) : TerminalPreferences {
     private val stored = context.applicationContext.getSharedPreferences("persona-terminal", Context.MODE_PRIVATE)
     override var drive: Boolean
         get() = stored.getBoolean("drive", true)
@@ -53,7 +54,6 @@ internal class SharedTerminalPreferences(context: Context) : TerminalPreferences
     override var fontSize: Float
         get() = TerminalFontSize.valid(stored.getFloat("font_size", TerminalFontSize.DEFAULT))
         set(value) = stored.edit().putFloat("font_size", TerminalFontSize.valid(value)).apply()
-    override var ghosttyEnabled: Boolean
-        get() = stored.getBoolean("ghostty_enabled", false)
-        set(value) = stored.edit().putBoolean("ghostty_enabled", value).apply()
+    override val nativeVtEnabled: Boolean
+        get() = styleStore?.terminalNativeVt?.value ?: false
 }

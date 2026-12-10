@@ -21,6 +21,7 @@ internal class TerminalFrames(
     private var comparator = if (shadowEnabled) TerminalVtShadowComparator() else null
     private var shadow: GhosttyTerminalEngine? = null
     private var native: TerminalGridEngine? = null
+    private var nativeRequested = false
     private var nativeFailed = false
     private var closed = false
     /** Number of native failures in this frame stream. It carries no frame, exception, or connection details. */
@@ -53,7 +54,8 @@ internal class TerminalFrames(
         }
         val bytes = try { Base64.getDecoder().decode(frame.data.orEmpty()) } catch (_: IllegalArgumentException) { return gap() }
 
-        val useNative = if (frame.full) nativeEnabled() else native != null
+        if (frame.full) nativeRequested = nativeEnabled()
+        val useNative = if (frame.full) nativeRequested else native != null
         if (!useNative && frame.full) {
             discardNative()
             nativeFailed = false
@@ -145,6 +147,11 @@ internal class TerminalFrames(
         closed = true
         forget()
         comparator = null
+    }
+
+    /** A retained terminal needs a full frame when the device's renderer choice changed while it was closed. */
+    @Synchronized fun reopen() {
+        if (epoch != null && nativeRequested != nativeEnabled()) forget()
     }
 
     @Synchronized fun forget() {
