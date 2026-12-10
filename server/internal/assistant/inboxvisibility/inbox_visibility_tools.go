@@ -5,13 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func inboxVisibilitySource(cfg *assistantwire.InboxVisibilityConfig, source string) bool {
-	return cfg.AppliesTo(source)
-}
 
 // Tool classifies built-in Lark tools and resolves extension tools to their source. Result filtering
 // uses the same classification as the pre-dispatch veto so no connector-specific spelling bypasses either boundary.
@@ -68,7 +63,7 @@ func (c *Component) ToolRefusal(ctx context.Context, machine, session, origin, n
 	if cfg == nil || !cfg.DirectChats && len(cfg.Chats) == 0 {
 		return proto.ToolResult{}, false
 	}
-	if !inboxVisibilitySource(cfg, source) {
+	if !cfg.AppliesTo(source) {
 		return proto.ToolResult{}, false
 	}
 	providerChecks := c.host.ToolPreflight(name)

@@ -42,7 +42,7 @@ func (c *Component) ToolResult(ctx context.Context, machine, session, origin, na
 	if !known {
 		return denied()
 	}
-	if !inboxVisibilitySource(cfg, source) {
+	if !cfg.AppliesTo(source) {
 		return result
 	}
 	resultKind := kind
