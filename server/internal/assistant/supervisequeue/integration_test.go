@@ -596,6 +596,41 @@ func TestServiceBacklogRetryingSiblingDoesNotHoldValidHead(t *testing.T) {
 	}
 }
 
+func TestAgedSupervisionRecheckDoesNotStarvePeer(t *testing.T) {
+	now := time.Now().UTC()
+	old := now.Add(-10 * time.Minute)
+	st := newBacklogStore(false)
+	st.seedSetting("assistant", map[string]any{"machine_id": "server", "main": "main-conv"})
+	st.todos = []db.TodoRow{{ID: "todo_retry", Title: "Needs revalidation", CreatedAt: old, UpdatedAt: old}}
+	st.supervision = []db.TodoSupervisionRow{{TodoID: "todo_retry", Supervisor: "main-conv", UpdatedAt: old}}
+	st.seedSetting(relaySettingKey, map[string]any{"queue": map[string][]map[string]any{"main-conv": {
+		{"tool": "supervise", "text": "retrying aged head", "at": old, "queued_at": old,
+			"signals": mustMarshalSignals(t, []map[string]any{{"Todo": "todo_retry", "Kind": "all_stopped", "Key": "all-stopped", "At": old}})},
+		{"tool": "conversation_send", "from": "peer-conv", "text": "peer behind aged head", "at": now, "queued_at": now},
+	}}})
+	main := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	svc, hub := newBacklogService(acceptanceUnavailableStore{st}, main)
+	svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: []proto.Session{main}})
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for queueLenFor(st, "main-conv") != 1 {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatal("aged recheck blocked an eligible peer relay")
+		}
+	}
+	sends := hub.snapshotSends()
+	if len(sends) != 1 || sends[0].Source != proto.SourceConversation || !strings.Contains(sends[0].Text, "peer behind aged head") {
+		t.Fatalf("expected one peer delivery, got %+v", sends)
+	}
+	if !strings.Contains(string(st.rawSetting(relaySettingKey)), "retrying aged head") {
+		t.Fatal("the unvalidated supervision digest was not preserved")
+	}
+}
+
 func TestServiceBacklogHundredDuplicatesAndNonSupervisionPreserved(t *testing.T) {
 	now := time.Now().UTC()
 	doneAt := now.Add(-15 * time.Minute)
