@@ -5,7 +5,7 @@
 // sidebar entries, its titles), never a module's code.
 //
 // A module is present only while it is enabled: the hub serves it (the hub flag rule below) and this browser has not
-// switched it off (Settings › General › Optional features, core/module-switch.ts). An off module has no sidebar
+// hidden it in its integration detail (core/module-switch.ts). A hidden module has no sidebar
 // entry and does not load its code or strings. Its page can show a Settings link when the current assistant has it off.
 // Its code and strings load on first use (loadModule), never at start.
 // General owns the permanent browser switches. Labs admits only reversible trials with a stable default and a tracked exit.
@@ -464,7 +464,7 @@ export interface ModuleDescriptor {
   needs?: readonly string[];
   /** Declared, not yet served: modules it uses when they are there (#13430 `wants`). */
   wants?: readonly string[];
-  /** Its name and one line on what it does, for the switch in Settings › General › Optional features (shell namespaces). */
+  /** Its name and one line on what it does, for Settings search and module navigation (shell namespaces). */
   title: () => string;
   description: () => string;
   routes?: readonly ModuleRoute[];
@@ -542,16 +542,15 @@ export function connectModuleHub(get: () => HubState, subscribe: (l: () => void)
   offHubConn?.();
   hubState = get;
   managerModules = manager;
-  const refresh = () => { if (enabledKey() !== lastEnabled) changed(); };
   // Both hello and reset() replace state.features with a new array reference, so watching reference changes persists
   // every hello's module flags and forgets them on reset() even before a hello has flushed.
   let lastFeatures: readonly string[] = get().features;
   const offHello = subscribe(() => {
     const s = get();
     if (s.features !== lastFeatures) rememberHubModules((lastFeatures = s.features));
-    refresh();
+    if (enabledKey() !== lastEnabled) changed();
   });
-  const offManager = manager?.subscribe(refresh);
+  const offManager = manager?.subscribe(changed);
   offHubConn = () => { offHello(); offManager?.(); };
   changed();
 }
@@ -764,12 +763,7 @@ export function moduleKBKindAt(kind: string): ModuleDescriptor | "absent" | null
  *  app; before App, main.tsx asks src/modules/standalone.ts, which does the same with this browser's switch. */
 export function standaloneAt(segments: readonly string[]): ModuleDescriptor | "absent" | null {
   const base = segments[0];
-  if (!base) return null;
-  for (const d of registry.values()) {
-    if (!d.standalonePages?.includes(base)) continue;
-    return moduleState(d) === "off" ? "absent" : d;
-  }
-  return null;
+  return base ? moduleWith((d) => d.standalonePages?.includes(base)) : null;
 }
 
 /** Whether an enabled module draws the page at /<base> on its own: what the core's links to it ask before they show. */
