@@ -40,6 +40,17 @@ func RenderAssistantSelectedSkills(skills []AssistantSelectedSkill) string {
 	return render("assistant/selected_skills", skills)
 }
 
+type AssistantPinnedSkill struct{ Name, Summary string }
+
+// RenderPinnedSharedSkills renders one bounded section from sanitized metadata. The caller measures these exact
+// bytes and skips the section when there are no summaries to include.
+func RenderPinnedSharedSkills(language string, skills []AssistantPinnedSkill) string {
+	return render("assistant/pinned_shared_skills", struct {
+		Language string
+		Skills   []AssistantPinnedSkill
+	}{language, skills})
+}
+
 // AssistantMachine is one computer in the assistant's CLAUDE.md, as seen from where the assistant runs.
 type AssistantMachine struct {
 	Name, ID string
@@ -369,10 +380,10 @@ type SnapshotProfile struct {
 // launcher's), how many other candidates follow it (the hub picks among them at dispatch), the older names it answers
 // to, and when to use it.
 type SnapshotTier struct {
-	Name, Launcher, Model, Effort, Speed, PermissionMode, Description string
-	More                                                              int
-	FallbackModels                                                    []string
-	Aliases                                                           []string
+	Name, Launcher, Runtime, Model, Effort, Speed, PermissionMode, Description string
+	More                                                                       int
+	FallbackModels                                                             []string
+	Aliases                                                                    []string
 }
 
 // Snapshot is the live context a starting assistant gets in its system prompt.

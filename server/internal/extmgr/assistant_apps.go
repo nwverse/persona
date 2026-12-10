@@ -70,6 +70,8 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		}
 		h.larkxDMAudit(audit)
 		return map[string]any{}, nil
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsMCPServers:
+		return h.extensions.assistantMCPServers(), nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsSkillsNeed:
 		// Marked rather than forgotten: a skill with programs sends its files only when marked (extensionSkillsFor),
 		// every other one whenever the digest kept is not its own.
