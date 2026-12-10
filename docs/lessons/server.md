@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## A finished turn can still have a terminal picker (2026-12-10, #28855)
+
+Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
+resting-screen probe and the ordinary screen-card revision guard. Keep model/reminder choices with the user.
+A rejected `wait_until` wake stays pending under its original message ID; report the dialog once, and do not count
+a queued response as delivery. The existing transcript correlator confirms it without a second message.
+
 ## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
 
 CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill
@@ -420,6 +427,11 @@ stored the empty registry over what it kept. A node's report of state the hub ke
 connection (`codexHanded`); the hub keeps such a report only from a connection it has done that part for
 (`codexInventoryHanded`: `hookedAt` equal to the manager's `ConnectedAt`), which also covers older nodes. Write a test
 of the sequence, not only of each side's storage.
+
+A live feature push can arrive after the hub produced a handshake snapshot. The manager orders the snapshot request
+and its delivery together against live `node.configure` calls. The node changes the switch and detaches the removed
+hosts' state in `eng.use → eng.mu → n.mu` order, then ends their terminal streams and sends notifications after
+releasing those locks.
 
 ## On macOS a process holds inheritable sockets nobody meant to hand on (2026-11-14, #7489)
 
