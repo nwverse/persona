@@ -194,6 +194,9 @@ func (e *engine) putMeetingFields(id string, u *RecordingUpload, now time.Time) 
 			if u.Capture.BotOpenID != "" {
 				c.BotOpenID = u.Capture.BotOpenID
 			}
+			// Every capture upload says who joined as the capture knows it by then (a room it named before knowing it is
+			// one gone again): the list is replaced, an empty one included (#28751).
+			c.Participants = slices.Clone(u.Capture.Participants)
 			if u.Capture.PageToken != "" {
 				c.PageToken = u.Capture.PageToken
 			}
@@ -206,9 +209,6 @@ func (e *engine) putMeetingFields(id string, u *RecordingUpload, now time.Time) 
 			if u.Capture.CardChatID != "" {
 				c.CardChatID = u.Capture.CardChatID
 			}
-			// Every capture upload says who joined as the capture knows it by then (a room it named before knowing it is
-			// one gone again): the list is replaced, an empty one included (#28751).
-			c.Participants = slices.Clone(u.Capture.Participants)
 			m.Capture = &c
 		}
 	}
@@ -287,12 +287,6 @@ func (e *engine) UpdateCaptureCard(rawID string, messageID recordingwire.Capture
 	return err
 }
 
-// captureCopy is c with a list of its own.
-func captureCopy(c recordingwire.MeetingCapture) recordingwire.MeetingCapture {
-	c.Participants = slices.Clone(c.Participants)
-	return c
-}
-
 // ActiveCaptures lists recordings whose capture.kind matches kind (or any capture kind when kind is "")
 // and that have not yet completed, ended, stopped, or been trimmed, oldest first.
 func (e *engine) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.ActiveCapture {
@@ -343,6 +337,12 @@ func (e *engine) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.
 		return strings.Compare(string(a.ID), string(b.ID))
 	})
 	return out
+}
+
+// captureCopy is c with a list of its own.
+func captureCopy(c recordingwire.MeetingCapture) recordingwire.MeetingCapture {
+	c.Participants = slices.Clone(c.Participants)
+	return c
 }
 
 // RoomView is declared in recordingwire (docs/plans/plan-kb-recording-port.md).

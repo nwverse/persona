@@ -152,14 +152,14 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	if ac.Capture.PageToken != "" {
 		sess.pageToken = ac.Capture.PageToken
 	}
+	for _, name := range ac.Capture.Participants {
+		sess.addParticipantLocked(name)
+	}
 	if ac.Capture.CardMessageID != "" {
 		sess.cardMessageID = string(ac.Capture.CardMessageID)
 	}
 	if ac.Capture.CardChatID != "" {
 		sess.cardChatID = string(ac.Capture.CardChatID)
-	}
-	for _, name := range ac.Capture.Participants {
-		sess.addParticipantLocked(name)
 	}
 	if ac.Transcription != "" {
 		sess.transcription = ac.Transcription
