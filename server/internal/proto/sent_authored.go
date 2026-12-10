@@ -51,15 +51,16 @@ type ToneCardID string
 // String returns the id as it is on the wire.
 func (id ToneCardID) String() string { return string(id) }
 
-// Valid reports whether id can be kept: 1 to ToneCardIDMost characters of valid UTF-8, no space at either end and no
-// control characters.
+// Valid reports whether id can be kept: 1 to ToneCardIDMost characters of valid UTF-8, no space at either end, and no
+// control, format or line and paragraph separator characters: a bidi override or isolate (a format character) in an id
+// shown beside other text could reorder what surrounds it.
 func (id ToneCardID) Valid() bool {
 	s := string(id)
 	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > ToneCardIDMost || strings.TrimSpace(s) != s {
 		return false
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return false
 		}
 	}

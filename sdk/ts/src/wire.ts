@@ -7163,7 +7163,8 @@ export interface ConnectorSentRecordParams {
   authored?: string;
   /**
    * The id of the tone (style) card the text was composed with, when one was (#28305). Opaque to the hub; one it
-   * cannot keep (empty, longer than 128 characters, space at either end, control characters) is invalid_params.
+   * cannot keep (empty, longer than 128 characters, space at either end, control, format or line-separator characters
+   * such as a bidi override) is invalid_params.
    */
   tone_card?: string;
   /**

@@ -6904,7 +6904,8 @@ type ConnectorSentRecordParams struct {
 	// extension's own word, which the hub cannot check; a value outside the list is invalid_params.
 	Authored string `json:"authored,omitempty"`
 	// The id of the tone (style) card the text was composed with, when one was (#28305). Opaque to the hub; one it
-	// cannot keep (empty, longer than 128 characters, space at either end, control characters) is invalid_params.
+	// cannot keep (empty, longer than 128 characters, space at either end, control, format or line-separator characters
+	// such as a bidi override) is invalid_params.
 	ToneCard string `json:"tone_card,omitempty"`
 	// The version of that tone card, when the extension knows it (#28305): tone cards change, so the id alone does not
 	// say which wording was used. Only with tone_card; one below 1, above 2147483647 or without tone_card is

@@ -26,7 +26,8 @@ func TestSentAuthoredAndToneCardID(t *testing.T) {
 			t.Errorf("ToneCardID(%q).Valid() = false, want true", ok)
 		}
 	}
-	for _, bad := range []ToneCardID{"", " card", "card ", "a\nb", "a\x00b", ToneCardID(long + "x"), ToneCardID("\xff")} {
+	for _, bad := range []ToneCardID{"", " card", "card ", "a\nb", "a\x00b", ToneCardID(long + "x"), ToneCardID("\xff"),
+		"warm\u202ebrief", "warm\u2066brief\u2069", "warm\u200bbrief", "warm\u2028brief", "warm\u0085brief"} { // bidi override and isolate, zero-width space, separators
 		if bad.Valid() {
 			t.Errorf("ToneCardID(%q).Valid() = true, want false", bad)
 		}
