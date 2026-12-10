@@ -661,27 +661,26 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		t.Fatalf("an unset tone card is NULL: %v %v", null, err)
 	}
 	for name, bad := range map[string]SentAsUser{
-		"authored":               {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
-		"tone_card":              {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
-		"long_card":              {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
-		"version without a card": {Connector: "larkcli", Action: "send", ToneCardVersion: 2},
-		"version below 1":        {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: -1},
+		"authored":                {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
+		"tone_card":               {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
+		"long_card":               {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
+		"version without a card":  {Connector: "larkcli", Action: "send", ToneCardVersion: 2},
+		"version below 1":         {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: -1},
+		"version above the bound": {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: proto.ToneCardVersionMost + 1},
 	} {
 		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
 			t.Errorf("RecordSentAsUser accepted an invalid %s", name)
 		}
 	}
-	for name, stmt := range map[string]string{
-		"authored_chk":  `INSERT INTO sent_as_user (connector, action, authored) VALUES ('larkcli', 'send', 'assistant')`,
-		"tone_card_chk": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', '')`,
-		"tone_card_len": `INSERT INTO sent_as_user (connector, action, tone_card) VALUES ('larkcli', 'send', repeat('x', 65))`,
-		"version_alone": `INSERT INTO sent_as_user (connector, action, tone_card_version) VALUES ('larkcli', 'send', 2)`,
-		"version_zero":  `INSERT INTO sent_as_user (connector, action, tone_card, tone_card_version) VALUES ('larkcli', 'send', 'warm-brief', 0)`,
-		"version_high":  `INSERT INTO sent_as_user (connector, action, tone_card, tone_card_version) VALUES ('larkcli', 'send', 'warm-brief', 9007199254740992)`,
-	} {
-		if _, err := d.pool.Exec(ctx, stmt); err == nil {
-			t.Errorf("CHECK constraint %s did not refuse its insert", name)
-		}
+	// The columns carry no CHECK (the N-1 gap rules): a row an older or foreign writer left outside the closed set reads
+	// back as it is, and its authorship is not the model's to this side (outboundvoice.LedgerAuthored).
+	var foreign int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (connector, action, authored, tone_card_version)
+		VALUES ('larkcli', 'send', 'assistant', 2) RETURNING id`).Scan(&foreign); err != nil {
+		t.Fatalf("a column refused a value only the writer holds: %v", err)
+	}
+	if one, ok, err := d.SentAsUserByID(ctx, foreign); err != nil || !ok || one.Authored != "assistant" || one.Authored.ByModel() || one.ToneCardVersion != 2 {
+		t.Fatalf("a foreign row: %+v ok=%v err=%v", one, ok, err)
 	}
 }
 

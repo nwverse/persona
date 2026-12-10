@@ -80,8 +80,8 @@ func (d *DB) RecordSentAsUser(ctx context.Context, s SentAsUser) (int64, error) 
 	return id, err
 }
 
-// nullableAuthored is a row's authored column (#28305): NULL when unset, an error for a value this side does not know
-// (the column's CHECK refuses it too).
+// nullableAuthored is a row's authored column (#28305): NULL when unset, an error for a value this side does not know.
+// The column has no CHECK (the N-1 gap rules), so this is what holds it.
 func nullableAuthored(v proto.SentAuthored) (any, error) {
 	if v == "" {
 		return nil, nil
@@ -104,7 +104,7 @@ func nullableToneCard(v proto.ToneCardID) (any, error) {
 }
 
 // nullableToneCardVersion is a row's tone_card_version column (#28305): NULL when unset, an error for one the ledger
-// cannot keep or one without its card (the column's CHECK refuses both too).
+// cannot keep or one without its card (the column has no CHECK, so this is what holds it).
 func nullableToneCardVersion(card proto.ToneCardID, v proto.ToneCardVersion) (any, error) {
 	switch {
 	case v == 0:
