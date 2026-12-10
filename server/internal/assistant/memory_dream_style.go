@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
-	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -105,12 +104,12 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 	if !ok {
 		return
 	}
-	cfg := s.settings(ctx)
-	if !s.memoryDreamingOn(ctx, cfg) {
+	b := s.memoryDreamBinding(ctx)
+	if !b.dreaming {
 		return
 	}
-	machine := s.confirmedMainMachine(ctx, cfg)
-	if !s.sameMachine(machine, cfg.MachineID) {
+	machine := b.mainMachine(ctx)
+	if !s.sameMachine(machine, b.machine) {
 		return
 	}
 	e, err := s.knowledge.Get(ctx)
@@ -166,7 +165,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		if s.memoryDreamStyleOriginBlocked(ctx, cfg, parsed.OriginMachine, parsed.OriginSession, parsed.OriginExtension, visCfg, getDevices(), originCache) {
+		if s.memoryDreamStyleOriginBlocked(ctx, parsed.OriginMachine, parsed.OriginSession, parsed.OriginExtension, visCfg, getDevices(), originCache) {
 			continue
 		}
 		ref, ok := resolveDreamStyleEntity(e, parsed.Source, parsed.Conversation, parsed.ContactID, parsed.AllowPersonFallback)
@@ -240,7 +239,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 			continue
 		}
 		if verified.Locked {
-			if s.memoryDreamCanCommit(ctx, cfg, machine) && s.knowledge.Writable(ctx) {
+			if s.memoryDreamCanCommit(ctx, b, machine) && s.knowledge.Writable(ctx) {
 				if err := memorydream.ProposalsAt(st).DismissPendingForEntity(ctx, verified.Key); err != nil {
 					s.logf("memory dreaming (style): dismiss locked proposals for %s: %v", verified.Key, err)
 				}
@@ -323,7 +322,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 				holdTone(lang, toneRows[0].ID)
 				continue
 			}
-			if !s.memoryDreamCanCommit(ctx, cfg, machine) || !s.knowledge.Writable(ctx) {
+			if !s.memoryDreamCanCommit(ctx, b, machine) || !s.knowledge.Writable(ctx) {
 				return
 			}
 			revision, err := e.CommunicationStyleDreamRevision(string(verified.Kind), verified.ID, verified.CurrentStyle)
@@ -341,7 +340,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 					maxRowID = r.ID
 				}
 			}
-			sources, allowedSrc := s.memoryDreamStyleSources(ctx, cfg, toneRows, visCfg, getDevices())
+			sources, allowedSrc := s.memoryDreamStyleSources(ctx, toneRows, visCfg, getDevices())
 			if !allowedSrc {
 				holdTone(lang, toneRows[0].ID)
 				continue
@@ -374,14 +373,14 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 					safeWM = id
 				}
 			}
-			if safeWM > 0 && s.memoryDreamCanCommit(ctx, cfg, machine) {
+			if safeWM > 0 && s.memoryDreamCanCommit(ctx, b, machine) {
 				recordWM(memorydream.StyleLangWatermarkKey(verified.Key, lang), safeWM)
 				anyWork = true
 			}
 		}
 	}
 
-	if !s.memoryDreamCanCommit(ctx, cfg, machine) {
+	if !s.memoryDreamCanCommit(ctx, b, machine) {
 		return
 	}
 	if len(regressionBatch) > 0 {
@@ -403,7 +402,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 			rawPairs[i] = assistantwire.MemoryDreamFewShotPair{Before: r.Before, After: r.After}
 			sentIDs[i] = r.ID
 		}
-		sources, allowedSrc := s.memoryDreamStyleSources(ctx, cfg, bkt.rows, visCfg, getDevices())
+		sources, allowedSrc := s.memoryDreamStyleSources(ctx, bkt.rows, visCfg, getDevices())
 		if !allowedSrc {
 			continue
 		}
@@ -423,7 +422,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 	if anyWork {
 		if err := memorydream.UpdateStyleProgressCAS(ctx, st, memoryDreamStyleKey, func(p *memoryDreamStyleProgress) bool {
 			for key, id := range wmUpdates {
-				setDreamStyleWatermark(p, key, id, now, oldestScannedID, cutoff)
+				memorydream.SetStyleWatermark(p, key, id, now, oldestScannedID, cutoff)
 			}
 			if now.After(p.CheckedAt) {
 				p.CheckedAt = now
@@ -435,12 +434,12 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 	}
 }
 
-func (s *Service) memoryDreamStyleSources(ctx context.Context, cfg Settings, rows []dreamStyleEditRow, vis *assistantwire.InboxVisibilityConfig, devices []Device) ([]memoryDreamSource, bool) {
+func (s *Service) memoryDreamStyleSources(ctx context.Context, rows []dreamStyleEditRow, vis *assistantwire.InboxVisibilityConfig, devices []Device) ([]memoryDreamSource, bool) {
 	origins := make(map[string]bool)
 	seen := make(map[string]bool)
 	var sources []memoryDreamSource
 	for _, row := range rows {
-		if s.memoryDreamStyleOriginBlocked(ctx, cfg, row.OriginMachine, row.OriginSession, row.OriginExtension, vis, devices, origins) {
+		if s.memoryDreamStyleOriginBlocked(ctx, row.OriginMachine, row.OriginSession, row.OriginExtension, vis, devices, origins) {
 			return nil, false
 		}
 		href := deeplink.ConversationOf(row.OriginSession, row.OriginMachine, s.id)
@@ -623,10 +622,6 @@ func parseDreamStyleEditRow(row db.SentAsUser) (dreamStyleEditRow, bool) {
 	}, true
 }
 
-func decodeStringOrList(raw json.RawMessage) []string {
-	return memorydream.DecodeStringOrList(raw)
-}
-
 func extractDreamStyleTarget(
 	source, chat, conversation, thread, feedID, resolvedTarget, channel, accountID string,
 	recipientRaw, toRaw, ccRaw, bccRaw json.RawMessage,
@@ -654,10 +649,10 @@ func extractDreamStyleTarget(
 		addAlias(raw)
 	}
 
-	toList := decodeStringOrList(toRaw)
-	ccList := decodeStringOrList(ccRaw)
-	bccList := decodeStringOrList(bccRaw)
-	recList := decodeStringOrList(recipientRaw)
+	toList := memorydream.DecodeStringOrList(toRaw)
+	ccList := memorydream.DecodeStringOrList(ccRaw)
+	bccList := memorydream.DecodeStringOrList(bccRaw)
+	recList := memorydream.DecodeStringOrList(recipientRaw)
 	for _, list := range [][]string{toList, ccList, bccList, recList} {
 		for _, item := range list {
 			addAlias(item)
@@ -801,14 +796,10 @@ func cleanDreamStyleDiffPair(rawBefore, rawAfter string) (before, after string, 
 	return before, after, true
 }
 
-// memoryDreamStyleOriginBlocked enforces fail-closed origin session isolation:
-// requires the owner's own assistant machine and a positively verified personal
-// non-guest, non-extension, non-lark-agent, non-isolated, non-health, non-Just-me
-// session with no pending info-tag turn, no excluded OriginInbox item, no isolated/redacted
-// linked Todo, and no sensitive conversation category.
+// memoryDreamStyleOriginBlocked enforces fail-closed origin session isolation (checkDreamStyleOriginBlocked) for
+// one sent row's origin, an extension's always blocked, remembering each session's answer in cache.
 func (s *Service) memoryDreamStyleOriginBlocked(
 	ctx context.Context,
-	cfg Settings,
 	machine, session, ext string,
 	visCfg *assistantwire.InboxVisibilityConfig,
 	devices []Device,
@@ -821,213 +812,9 @@ func (s *Service) memoryDreamStyleOriginBlocked(
 	if blocked, ok := cache[cacheKey]; ok {
 		return blocked
 	}
-	blocked := s.checkDreamStyleOriginBlocked(ctx, cfg, machine, session, visCfg, devices)
+	blocked := s.checkDreamStyleOriginBlocked(ctx, machine, session, visCfg, devices)
 	cache[cacheKey] = blocked
 	return blocked
-}
-
-func (s *Service) checkDreamStyleOriginBlocked(
-	ctx context.Context,
-	cfg Settings,
-	machine, session string,
-	visCfg *assistantwire.InboxVisibilityConfig,
-	devices []Device,
-) bool {
-	if !s.sameMachine(machine, cfg.MachineID) {
-		return true
-	}
-	if s.dreamStyleOriginSessionIsGuest(ctx, session) {
-		return true
-	}
-	originKind, originRef, untrusted := s.dreamStyleOriginSessionInfo(ctx, session)
-	if untrusted {
-		return true
-	}
-	if originKind == OriginInbox && originRef != "" && s.ownerStyleInboxItemIDExcluded(ctx, originRef, visCfg) {
-		return true
-	}
-	if s.infoTagWaiting.Has(session) {
-		return true
-	}
-
-	verifiedPersonal := false
-	if sp, _ := s.selfSpace(ctx, session); sp != "" {
-		return true
-	}
-	dirMach := s.directionMachine(ctx, cfg, session)
-	if cwd := s.callerCwd(ctx, dirMach, session); cwd != "" {
-		if runSpace(proto.Session{Cwd: cwd}) != "" {
-			return true
-		}
-		verifiedPersonal = true
-	}
-	noted, err := s.readNotedSpaces(ctx, []string{session})
-	if err != nil {
-		return true
-	}
-	if sp, ok := noted[session]; ok {
-		if sp != "" {
-			return true
-		}
-		verifiedPersonal = true
-	}
-
-	seenMachines := map[string]bool{}
-	checkMachine := func(mid string) bool {
-		mid = s.canonical(strings.TrimSpace(mid))
-		if mid == "" || seenMachines[mid] {
-			return false
-		}
-		seenMachines[mid] = true
-		if s.justMeNow(mid, session) {
-			return true
-		}
-		if c, ok := s.session(ctx, mid, session); ok {
-			if spaceOf(c) != "" || runSpace(c) != "" {
-				return true
-			}
-			if !(s.isLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
-				!(c.Status == proto.StatusOffline && c.Space == "" && c.Cwd == "") {
-				verifiedPersonal = true
-			}
-		}
-		if del, ok, delErr := s.deletedConversation(ctx, mid, session); delErr != nil || (ok && del.Space != "") {
-			return true
-		} else if ok {
-			verifiedPersonal = true
-		}
-		return false
-	}
-	if checkMachine(machine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(dirMach) {
-		return true
-	}
-	for _, d := range devices {
-		if checkMachine(d.ID) {
-			return true
-		}
-	}
-	if !verifiedPersonal {
-		// Fail closed whenever no authoritative source confirms personal space "".
-		return true
-	}
-
-	// If durable conversation categories exist, reject any conversation carrying sensitive categories
-	// (or fail closed if the category store cannot be read).
-	if st, durable := s.store().(infoCategoryStore); durable {
-		rctx, cancel := context.WithTimeout(ctx, infoCategoryStoreTimeout)
-		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
-		cancel()
-		if catErr != nil {
-			return true
-		}
-		var cats []string
-		for _, r := range rows[session] {
-			if !r.RemovedByUser {
-				cats = append(cats, r.Category)
-			}
-		}
-		if len(cats) > 0 {
-			norm, _ := normalCategories(cats)
-			if pol := policyOf(infoUse{Categories: norm, Known: true}); pol.NoKBWrite || pol.Redact || pol.ConfirmOutbound {
-				return true
-			}
-		}
-	}
-
-	// Check every Todo (open or completed) tied to this session so a completed health/isolated
-	// task cannot bypass isolation during the daily dream pass.
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return true
-	}
-	var related []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		matched := t.Origin == session || (t.Supervision != nil && t.Supervision.Supervisor == session)
-		if !matched {
-			for _, ag := range t.Agents {
-				if ag.SessionID == session {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			related = append(related, *t)
-		}
-	}
-	s.todos.mu.RUnlock()
-	for _, t := range related {
-		for _, sp := range t.Spaces {
-			if strings.TrimSpace(sp.Space) != "" {
-				return true
-			}
-		}
-		if s.ownerStyleTodoBlocked(ctx, t) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Service) dreamStyleOriginSessionIsGuest(ctx context.Context, session string) bool {
-	if session == "" {
-		return true
-	}
-	b := &s.guests
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := s.guestsLocked(ctx); err != nil {
-		return true
-	}
-	return b.m[session] != nil
-}
-
-func (s *Service) dreamStyleOriginSessionInfo(ctx context.Context, session string) (origin, ref string, untrusted bool) {
-	b := &s.origins
-	b.mu.Lock()
-	if !s.originsLocked(ctx) {
-		b.mu.Unlock()
-		return "", "", true
-	}
-	o := b.m[session]
-	b.mu.Unlock()
-	if o == nil {
-		return "", "", false
-	}
-	if o.Origin == OriginLarkAgent || o.Origin == OriginExtension || o.Ext != "" {
-		return o.Origin, o.Ref, true
-	}
-	return o.Origin, strings.TrimSpace(o.Ref), false
-}
-
-func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, session string) bool {
-	if strings.TrimSpace(text) == "" {
-		return false
-	}
-	if check := kbWriteCheckOf(ctx); check != nil {
-		if err := check(text); err != nil {
-			return false
-		}
-	}
-	if session != "" {
-		if s.infoTagWaiting.Has(session) {
-			return false
-		}
-		if space, _ := s.selfSpace(ctx, session); space != "" {
-			return false
-		}
-	}
-	// Background dreaming fails closed when info.tag fails or times out, rather than writing untagged
-	// content into the knowledge base.
-	info, tagState := s.exitUseTagged(ctx, text, "", "")
-	if tagState == privacy.TagTimedOut() {
-		return false
-	}
-	pol := policyOf(info)
-	return !pol.NoKBWrite && !pol.Redact
 }
 
 // resolveDreamStyleEntity maps (source, conversation) to an existing canonical KB chat
@@ -1292,10 +1079,6 @@ func (s *Service) verifyDreamStyleEntity(
 	return ref, true
 }
 
-func setDreamStyleWatermark(progress *memoryDreamStyleProgress, key string, id int64, now time.Time, oldestScannedID int64, cutoff time.Time) {
-	memorydream.SetStyleWatermark(progress, key, id, now, oldestScannedID, cutoff)
-}
-
 func verifyDreamStyleProposalRecord(ctx context.Context, s *Service, e *kb.Engine, rec assistantwire.MemoryDreamProposalRecord, vis *assistantwire.InboxVisibilityConfig) (dreamStyleEntityRef, bool) {
 	aliases := make(map[string]bool, len(rec.ExtraAliases))
 	for _, a := range rec.ExtraAliases {
@@ -1344,17 +1127,16 @@ func listMemoryDreamProposals(ctx context.Context, s *Service) (assistantwire.Me
 		proposals = append(proposals, prop)
 	}
 	// Run all KB/visibility checks outside conversationWrites.RLock; hold RLock only for the final tombstone check.
-	cfg := s.settings(ctx)
 	devices := s.devices(ctx)
 	vctx, vcancel := context.WithTimeout(ctx, 2*time.Second)
 	refs := memorydream.FilterProposalSourcesOnly(proposals, s.id, func(machine, id string) bool {
 		return validSessionID(id) && s.conversationIDAvailable(vctx, id) == nil &&
-			s.conversationAvailable(vctx, machine, id) == nil && !s.isShadowedAssistant(cfg, machine, id) &&
-			!s.justMeNow(machine, id) && !s.checkDreamStyleOriginBlocked(vctx, cfg, machine, id, inboxCfg.Visibility, devices)
+			s.conversationAvailable(vctx, machine, id) == nil && !s.memoryDreamShadowed(vctx, machine, id) &&
+			!s.justMeNow(machine, id) && !s.checkDreamStyleOriginBlocked(vctx, machine, id, inboxCfg.Visibility, devices)
 	})
 	vcancel()
 
-	s.conversationWrites.RLock()
+	release := s.memoryDreamHoldDeletes()
 	tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
 	proposals, err = memorydream.DropDeletedProposals(proposals, refs, func(id string) (bool, error) {
 		cerr := s.conversationIDAvailable(tctx, id)
@@ -1364,7 +1146,7 @@ func listMemoryDreamProposals(ctx context.Context, s *Service) (assistantwire.Me
 		return false, cerr
 	})
 	tcancel()
-	s.conversationWrites.RUnlock()
+	release()
 	if err != nil {
 		return assistantwire.MemoryDreamProposalsResponse{}, err
 	}

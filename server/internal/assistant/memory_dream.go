@@ -39,6 +39,32 @@ const (
 	dreamWriteMissing  = memorydream.Missing
 )
 
+// dreamBinding is what a memory dreaming pass reads of the owner's settings: the computer the assistant is set to
+// run on, the main conversation, whether memory dreaming is on (the saved choice, else the manager's default), and the
+// computer confirmed to hold the main conversation. That last one is worked out from the same settings, and only when
+// a pass asks for it (mainMachine), since working it out may ask the computers for their sessions. The zero
+// dreamBinding has no main conversation and dreaming off.
+type dreamBinding struct {
+	machine  string
+	main     string
+	dreaming bool
+	confirm  func(context.Context) string
+}
+
+// newDreamBinding is the binding of settings that name machine and main, with memory dreaming on or off; confirm
+// works out the computer confirmed to hold main by the same settings ("" for none).
+func newDreamBinding(machine, main string, dreaming bool, confirm func(context.Context) string) dreamBinding {
+	return dreamBinding{machine: machine, main: main, dreaming: dreaming, confirm: confirm}
+}
+
+// mainMachine is the computer confirmed to hold the main conversation; "" when none is.
+func (b dreamBinding) mainMachine(ctx context.Context) string {
+	if b.confirm == nil {
+		return ""
+	}
+	return b.confirm(ctx)
+}
+
 func (s *Service) memoryDreamLoop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
@@ -65,35 +91,23 @@ func (s *Service) memoryDreamTick(ctx context.Context) {
 	}
 }
 
-// A saved choice wins over the manager's default, which is false unless configured.
-func (s *Service) memoryDreamingOn(ctx context.Context, v Settings) bool {
-	if v.MemoryDreaming != nil {
-		return *v.MemoryDreaming
-	}
-	return s.hello(ctx).Assistant.MemoryDreaming
+func (s *Service) memoryDreamCanCommit(ctx context.Context, b dreamBinding, machine string) bool {
+	current := s.memoryDreamBinding(ctx)
+	return ctx.Err() == nil && current.main == b.main && s.sameMachine(current.machine, machine) &&
+		s.sameMachine(current.mainMachine(ctx), machine) &&
+		!s.hello(ctx).Assistant.Standby && current.dreaming
 }
 
-func (s *Service) memoryDreamCanCommit(ctx context.Context, cfg Settings, machine string) bool {
-	current := s.settings(ctx)
-	return ctx.Err() == nil && current.Main == cfg.Main && s.sameMachine(current.MachineID, machine) &&
-		s.sameMachine(s.confirmedMainMachine(ctx, current), machine) &&
-		!s.hello(ctx).Assistant.Standby && s.memoryDreamingOn(ctx, current)
-}
-
-func (s *Service) memoryDreaming(ctx context.Context) bool {
-	return s.memoryDreamingOn(ctx, s.settings(ctx))
-}
-
-func (s *Service) dreamTarget(ctx context.Context, cfg Settings) (string, string, memoryDreamReason) {
-	machine := s.confirmedMainMachine(ctx, cfg)
-	if cfg.Main == "" || machine == "" || !s.sameMachine(machine, cfg.MachineID) {
+func (s *Service) dreamTarget(ctx context.Context, b dreamBinding) (string, string, memoryDreamReason) {
+	machine := b.mainMachine(ctx)
+	if b.main == "" || machine == "" || !s.sameMachine(machine, b.machine) {
 		return "", "", assistantwire.MemoryDreamReasonNoConversation
 	}
 	d, ok := s.device(ctx, machine)
 	if !ok || !d.Online && !d.Reachable {
 		return "", "", assistantwire.MemoryDreamReasonComputerOffline
 	}
-	chat, ok := s.session(ctx, machine, cfg.Main)
+	chat, ok := s.session(ctx, machine, b.main)
 	if !ok || !chat.Assistant || spaceOf(chat) != "" {
 		return "", "", assistantwire.MemoryDreamReasonNoConversation
 	}
@@ -109,24 +123,24 @@ func (s *Service) dreamTarget(ctx context.Context, cfg Settings) (string, string
 }
 
 func (s *Service) memoryDream(ctx context.Context) {
-	cfg, st := s.settings(ctx), s.store()
-	if st == nil || s.hello(ctx).Assistant.Standby || !s.memoryDreamingOn(ctx, cfg) {
+	b, st := s.memoryDreamBinding(ctx), s.store()
+	if st == nil || s.hello(ctx).Assistant.Standby || !b.dreaming {
 		return
 	}
 	journal := memorydream.At(st)
-	machine, cwd, reason := s.dreamTarget(ctx, cfg)
+	machine, cwd, reason := s.dreamTarget(ctx, b)
 	if reason != "" {
 		if err := journal.Wait(ctx, reason, time.Time{}); err != nil {
 			s.logf("memory dreaming: save waiting state: %v", err)
 		}
 		return
 	}
-	memorydream.PreferencesOn(st, dreamHost{s, cfg}).Run(ctx, machine, cfg.Main, cwd, s.id)
+	memorydream.PreferencesOn(st, dreamHost{s, b}).Run(ctx, machine, b.main, cwd, s.id)
 }
 
 type dreamHost struct {
-	s   *Service
-	cfg Settings
+	s *Service
+	b dreamBinding
 }
 
 func (h dreamHost) Recent(ctx context.Context, machine, session string) (memorydream.Page, error) {
@@ -150,7 +164,7 @@ func (h dreamHost) Generate(ctx context.Context, input string) (string, error) {
 }
 
 func (h dreamHost) CanWrite(ctx context.Context, machine, session string) bool {
-	return h.s.memoryDreamCanCommit(ctx, h.cfg, machine) && !h.s.schedule().SessionBusy(ctx, machine, session)
+	return h.s.memoryDreamCanCommit(ctx, h.b, machine) && !h.s.memoryDreamSessionBusy(ctx, machine, session)
 }
 
 func (h dreamHost) Apply(ctx context.Context, run memoryDreamRun, change memoryDreamChange, resumeOnly bool) (memoryDreamWriteState, error) {
@@ -168,11 +182,6 @@ func (s *Service) applyMemoryDream(ctx context.Context, run memoryDreamRun, chan
 		"operation_id": run.ID, "content": change.After, "resume_only": resumeOnly,
 	}, &out)
 	return out.State, err
-}
-
-func memoryDreamUserText(it proto.Item) (string, bool) {
-	msg, ok := extensionMessage(it)
-	return msg.Text, ok
 }
 
 func (s *Service) prepareMemoryDreamChange(ctx context.Context, run memoryDreamRun, change memoryDreamChange) error {
@@ -228,10 +237,10 @@ func (s *Service) memoryDreamOutcome(ctx context.Context, run memoryDreamRun) (m
 	if change.After == "" {
 		return dreamNoChange, "", nil
 	}
-	cfg := s.settings(ctx)
+	b := s.memoryDreamBinding(ctx)
 	progress := change.Progress
-	resumeOnly := time.Since(run.StartedAt) >= 5*time.Minute || cfg.Main != progress.Session ||
-		!s.memoryDreamCanCommit(ctx, cfg, progress.Machine) || s.schedule().SessionBusy(ctx, progress.Machine, progress.Session)
+	resumeOnly := time.Since(run.StartedAt) >= 5*time.Minute || b.main != progress.Session ||
+		!s.memoryDreamCanCommit(ctx, b, progress.Machine) || s.memoryDreamSessionBusy(ctx, progress.Machine, progress.Session)
 	state, err := s.applyMemoryDream(ctx, run, change, resumeOnly)
 	result, reason := memorydream.Outcome(state)
 	return result, reason, err
@@ -265,21 +274,21 @@ func (s *Service) memoryDreamRoutes() {
 
 func (s *Service) writeMemoryDreamStatus(w http.ResponseWriter, r *http.Request, code int) {
 	ctx := r.Context()
-	cfg := s.settings(ctx)
+	b := s.memoryDreamBinding(ctx)
 	var reason memoryDreamReason
-	if cfg.Main == "" {
+	if b.main == "" {
 		reason = assistantwire.MemoryDreamReasonNoConversation
 	}
-	status, err := memorydream.At(s.store()).Status(ctx, s.memoryDreamingOn(ctx, cfg), reason, time.Now())
+	status, err := memorydream.At(s.store()).Status(ctx, b.dreaming, reason, time.Now())
 	if err != nil {
 		memorydream.WriteStatus(w, code, status, err)
 		return
 	}
-	references := s.filterMemoryDreamSources(ctx, cfg, &status)
+	references := s.filterMemoryDreamSources(ctx, &status)
 	// A deletion can commit while visibility is being checked. Serialize the final
 	// tombstone check and response with deletion without holding the lock over node reads.
-	s.conversationWrites.RLock()
-	defer s.conversationWrites.RUnlock()
+	release := s.memoryDreamHoldDeletes()
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	err = memorydream.ProtectDeletedSources(&status, s.id, references, func(id string) (bool, error) {
@@ -293,7 +302,7 @@ func (s *Service) writeMemoryDreamStatus(w http.ResponseWriter, r *http.Request,
 }
 
 // A link from personal memory must still reach a conversation visible in that space.
-func (s *Service) filterMemoryDreamSources(ctx context.Context, cfg Settings, status *assistantwire.MemoryDreamStatus) [][]string {
+func (s *Service) filterMemoryDreamSources(ctx context.Context, status *assistantwire.MemoryDreamStatus) [][]string {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	visibility := sync.OnceValues(func() (*assistantwire.InboxVisibilityConfig, error) {
@@ -303,7 +312,7 @@ func (s *Service) filterMemoryDreamSources(ctx context.Context, cfg Settings, st
 	devices := sync.OnceValue(func() []Device { return s.devices(ctx) })
 	return memorydream.FilterSources(status, s.id, func(kind memoryDreamKind, machine, id string) bool {
 		if ctx.Err() != nil || !validSessionID(id) || s.conversationIDAvailable(ctx, id) != nil ||
-			s.conversationAvailable(ctx, machine, id) != nil || s.isShadowedAssistant(cfg, machine, id) ||
+			s.conversationAvailable(ctx, machine, id) != nil || s.memoryDreamShadowed(ctx, machine, id) ||
 			s.justMeNow(machine, id) {
 			return false
 		}
@@ -321,7 +330,7 @@ func (s *Service) filterMemoryDreamSources(ctx context.Context, cfg Settings, st
 		}
 		if kind == dreamStyle {
 			vis, err := visibility()
-			return err == nil && !s.checkDreamStyleOriginBlocked(ctx, cfg, machine, id, vis, devices())
+			return err == nil && !s.checkDreamStyleOriginBlocked(ctx, machine, id, vis, devices())
 		}
 		return kind == assistantwire.MemoryDreamKindPreferences
 	}, s.visibleMemoryDreamMessage(ctx))
@@ -331,8 +340,7 @@ func (s *Service) filterMemoryDreamSources(ctx context.Context, cfg Settings, st
 // withholds anchors into retired segments that the user cleared from the visible history.
 func (s *Service) visibleMemoryDreamMessage(ctx context.Context) func(string, string, string) bool {
 	index := sync.OnceValues(func() (map[[2]string]*db.LogicalConversation, error) {
-		_, rows, err := s.readLogicalIndex(false)
-		return rows, err
+		return s.memoryDreamLogicalIndex()
 	})
 	return func(machine, session, item string) bool {
 		rows, err := index()

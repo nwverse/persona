@@ -583,13 +583,13 @@ func TestMemoryDreamStyleWatermarksCapsAndEviction(t *testing.T) {
 	const oldestScannedID int64 = 500
 	for i := range 600 {
 		if i < 300 {
-			setDreamStyleWatermark(&p, fmt.Sprintf("chats:exp_id_%04d", i), int64(i+1), base.Add(24*time.Hour+time.Duration(i)*time.Minute), oldestScannedID, cutoff)
+			memorydream.SetStyleWatermark(&p, fmt.Sprintf("chats:exp_id_%04d", i), int64(i+1), base.Add(24*time.Hour+time.Duration(i)*time.Minute), oldestScannedID, cutoff)
 		} else {
-			setDreamStyleWatermark(&p, fmt.Sprintf("chats:exp_age_%04d", i), oldestScannedID+int64(i), cutoff.Add(-time.Hour-time.Duration(i)*time.Minute), oldestScannedID, cutoff)
+			memorydream.SetStyleWatermark(&p, fmt.Sprintf("chats:exp_age_%04d", i), oldestScannedID+int64(i), cutoff.Add(-time.Hour-time.Duration(i)*time.Minute), oldestScannedID, cutoff)
 		}
 	}
 	for i := range 666 {
-		setDreamStyleWatermark(&p, fmt.Sprintf("chats:active_%04d", i), oldestScannedID+1000+int64(i), base.Add(time.Duration(i)*time.Minute), oldestScannedID, cutoff)
+		memorydream.SetStyleWatermark(&p, fmt.Sprintf("chats:active_%04d", i), oldestScannedID+1000+int64(i), base.Add(time.Duration(i)*time.Minute), oldestScannedID, cutoff)
 	}
 	if len(p.Entities) != memoryDreamStyleMaxWatermarks {
 		t.Fatalf("watermark map len = %d, want %d", len(p.Entities), memoryDreamStyleMaxWatermarks)
