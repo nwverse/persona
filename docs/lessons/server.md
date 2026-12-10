@@ -1,5 +1,23 @@
 # Lessons: hub / node and networking
 
+## A reverse proxy behind an HTTP/1 server enables full duplex (2026-12-10, #28352)
+
+`httputil.ReverseProxy` over an HTTP/1 `http.Transport` reads a request body twice: up to its `Content-Length`, then
+once more to see it end (`net/http` `transferWriter.writeBody`). The upstream may answer in between, and Go's HTTP/1
+server closes a request's unread body as the answer's first bytes go out. The second read then fails with
+`http: invalid Read on closed Body`, the transport drops the upstream connection, and the answer being copied stops
+partway (an HTTP/2 hop in front reports `INTERNAL_ERROR`). The window is microseconds, so it only shows on a busy
+machine: a voice extension's streamed `/speak` was cut off this way behind the manager's relay server (`relayServer`).
+
+- A handler that proxies a body it has not read into memory calls `http.NewResponseController(w).EnableFullDuplex()`
+  first; every wrapper between it and the server needs `Unwrap() http.ResponseWriter`, or the call silently does nothing.
+  It changes nothing for requests without a body (GET, WebSocket upgrades, event streams) or on HTTP/2, which is always
+  full duplex.
+- A body already read into memory (`bytes.Reader`) is safe: the second read is the reader's own EOF. The hub's relay to a
+  manager keeps bodies up to 1 MiB this way, but a larger one, or one with an idempotency key, streams.
+- To test it, serve the handler with `testkit.HoldBodyEnd`: it holds any read after the body's last byte until the answer
+  has been flushed, so the order a busy machine may hit becomes certain.
+
 ## Content from another service reaches jsonb with U+0000 in it (2026-12-09, #27789)
 
 A Lark message or document can carry U+0000. encoding/json writes it as `\u0000`, which jsonb refuses with `22P05`;

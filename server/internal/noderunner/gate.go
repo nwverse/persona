@@ -32,7 +32,12 @@ func newGateForwarder(socket string) (*http.Server, string, error) {
 			http.Error(w, "gate unavailable", http.StatusServiceUnavailable)
 		},
 	}
-	srv := &http.Server{Handler: proxy, ReadHeaderTimeout: 30 * time.Second}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Go's HTTP/1 server would close the body as the gate's answer starts, while the proxy may still read it:
+		// docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		proxy.ServeHTTP(w, r)
+	}), ReadHeaderTimeout: 30 * time.Second}
 	srv.RegisterOnShutdown(transport.CloseIdleConnections)
 	go func() { _ = srv.Serve(ln) }()
 	return srv, "http://" + ln.Addr().String(), nil
