@@ -48,6 +48,10 @@ type session struct {
 	cardChatID    string
 	attendees     []string
 	attendeeSet   map[string]struct{}
+	// participants is who the platform says joined (MeetingCapture.Participants), rooms the names of the meeting
+	// rooms in it: never attendees or participants (#28751).
+	participants []string
+	rooms        map[string]struct{}
 
 	// Auto-leave tracking: wall-clock activity timestamps and live non-bot participant presence.
 	sessionOpenedAt       time.Time
@@ -86,6 +90,10 @@ type session struct {
 	onUplinkChange   func(canSpeak bool)
 	// speakWhy is why the bot cannot speak in the meeting, while it says (#28501): Feishu refused its live audio.
 	speakWhy recordingwire.SpeakUnavailable
+	// realtime is which identity asks for the live audio (owner_identity.go); heard is the captions asked about while
+	// the meeting runs on captions (captions_ask.go).
+	realtime realtimeState
+	heard    captionAsks
 
 	audioCancel context.CancelFunc
 	audioWG     sync.WaitGroup
@@ -115,6 +123,7 @@ func newSession(svc *Service, client meetingClient, capPort recordingwire.Captur
 		meetingNo:             meetingNo,
 		topic:                 topic,
 		attendeeSet:           map[string]struct{}{},
+		rooms:                 map[string]struct{}{},
 		activeHumans:          map[string]struct{}{},
 		leftByEvent:           map[string]time.Time{},
 		knownJoinTime:         map[string]int64{},
@@ -147,11 +156,17 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	if ac.Capture.PageToken != "" {
 		sess.pageToken = ac.Capture.PageToken
 	}
+	for _, name := range ac.Capture.Participants {
+		sess.addParticipantLocked(name)
+	}
 	if ac.Capture.CardMessageID != "" {
 		sess.cardMessageID = string(ac.Capture.CardMessageID)
 	}
 	if ac.Capture.CardChatID != "" {
 		sess.cardChatID = string(ac.Capture.CardChatID)
+	}
+	if !ac.Capture.OwnerAskedAt.IsZero() && sess.recordingID != "" {
+		sess.svc.owners.seed(sess.recordingID) // the owner got this meeting's card before (owner_identity.go)
 	}
 	if ac.Transcription != "" {
 		sess.transcription = ac.Transcription
@@ -208,6 +223,46 @@ func (sess *session) addAttendeeLocked(name string) {
 	sess.attendeeSet[clean] = struct{}{}
 	sess.attendees = append(sess.attendees, clean)
 	sess.dirty = true
+}
+
+// addParticipantLocked records name as someone who joined the meeting.
+func (sess *session) addParticipantLocked(name string) {
+	clean := strings.Join(strings.Fields(name), " ")
+	if clean != "" && !slices.Contains(sess.participants, clean) {
+		sess.participants = append(sess.participants, clean)
+		sess.dirty = true
+	}
+}
+
+// notePersonLocked records p from the platform's list of participants: a meeting room only as a room; anyone else as
+// an attendee, and as a participant once they joined.
+func (sess *session) notePersonLocked(p larkmeetingwire.MeetingParticipant) {
+	if p.UserType == larkmeetingwire.ParticipantUserRoom {
+		if clean := strings.Join(strings.Fields(p.UserName), " "); clean != "" {
+			if _, known := sess.rooms[clean]; !known {
+				sess.rooms[clean] = struct{}{}
+				sess.dirty = true
+			}
+		}
+		return
+	}
+	sess.addAttendeeLocked(p.UserName)
+	if joinedMeeting(p) {
+		sess.addParticipantLocked(p.UserName)
+	}
+}
+
+// joinedMeeting: p is or was in the meeting, not only called or ringing.
+func joinedMeeting(p larkmeetingwire.MeetingParticipant) bool {
+	return p.JoinTime > 0 || p.Status == larkmeetingwire.ParticipantStatusInMeeting || p.Status == larkmeetingwire.ParticipantStatusLeft
+}
+
+// withoutRoomsLocked is names without the meeting rooms known by now (a room can be named before it is known as one).
+func (sess *session) withoutRoomsLocked(names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		_, room := sess.rooms[n]
+		return room
+	})
 }
 
 func participantKey(openID, userName string) string {
@@ -470,7 +525,7 @@ func (sess *session) applyMeetingInfo(info larkmeetingwire.MeetingInfo) {
 			sawBot = true
 			continue
 		}
-		sess.addAttendeeLocked(p.UserName)
+		sess.notePersonLocked(p)
 		key := participantKey(oid, p.UserName)
 		if key == "" {
 			continue
@@ -826,6 +881,7 @@ func (sess *session) pollOnce(ctx context.Context) {
 		}
 	}
 
+	sess.askAddressedCaptions(ctx)
 	if ended {
 		sess.requestEnd("events_ended")
 		return
@@ -939,7 +995,12 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) (bool, []pendin
 				}
 				sess.seenParticipantEvents[evKey] = struct{}{}
 			}
-			sess.addAttendeeLocked(p.UserName)
+			if _, room := sess.rooms[strings.Join(strings.Fields(p.UserName), " ")]; !room {
+				sess.addAttendeeLocked(p.UserName)
+				if p.Action == larkmeetingwire.ParticipantJoined {
+					sess.addParticipantLocked(p.UserName)
+				}
+			}
 			if key == "" {
 				continue
 			}
@@ -1002,10 +1063,10 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 	}
 
 	var cal *recordingwire.RecordingCalendar
-	if sess.topic != "" || len(sess.attendees) > 0 {
+	if attendees := sess.withoutRoomsLocked(sess.attendees); sess.topic != "" || len(attendees) > 0 {
 		cal = &recordingwire.RecordingCalendar{
 			Title:     sess.topic,
-			Attendees: slices.Clone(sess.attendees),
+			Attendees: attendees,
 		}
 	}
 
@@ -1030,6 +1091,7 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 			JoinedAt:      sess.joinedAt,
 			CardMessageID: recordingwire.CaptureCardID(sess.cardMessageID),
 			CardChatID:    recordingwire.CaptureChatID(sess.cardChatID),
+			Participants:  sess.withoutRoomsLocked(sess.participants),
 		},
 	}
 	if complete {

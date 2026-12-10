@@ -113,7 +113,7 @@ struct AssistantTopBarTests {
         // The new-conversation page: no session lines.
         let home = AssistantCopyText.info(title: nil, isMain: false, sessionID: nil, machine: nil, machineID: "server",
                                           cwd: "~/.persona/assistant", launcher: "claude", model: nil)
-        #expect(home == "Persona 助手（hub 上的 Claude）\n所在机器：server\n工作目录：~/.persona/assistant\n启动器：claude")
+        #expect(home == "Persona 助手（Persona 服务器上的 Claude）\n所在机器：server\n工作目录：~/.persona/assistant\n启动器：claude")
     }
 
     @Test func dragSettles() {
@@ -277,6 +277,23 @@ struct AssistantTopBarTests {
         // and the main chat and the direction still stay out.
         #expect(AssistantSidebarGroups.recent(all, leaders: ["lead"], main: main, background: "bg", withTasks: true).map(\.sessionID)
                 == ["bg", "inbox", "task", "a", "lark"])
+    }
+
+    /// Recent is the first five of one list (#28723): the rest of it, in its order, is what Forward To lists past Recent
+    /// (Other Persona Chats), so the two never disagree on an order.
+    @Test func recentIsTheFirstOfTheListForwardToContinues() throws {
+        func s(_ id: String, hoursAgo: Double) throws -> Session {
+            var x = try JSON.decoder.decode(Session.self, from: JSONSerialization.data(withJSONObject:
+                ["session_id": id, "machine_id": "hub", "status": "idle", "title": id, "assistant": true]))
+            x.updatedAt = Date(timeIntervalSince1970: 1_800_000_000 - hoursAgo * 3600)
+            return x
+        }
+        let all = try (0..<8).map { try s("c\($0)", hoursAgo: Double($0)) } + [try s("main", hoursAgo: 0)]
+        let main = all.last?.key
+        let list = AssistantSidebarGroups.ordered(all, leaders: ["c1"], main: main, background: nil, order: ["c6"])
+        #expect(list.map(\.sessionID) == ["c6", "c0", "c2", "c3", "c4", "c5", "c7"], "the user's order first, then the newest; no main, no direction")
+        #expect(AssistantSidebarGroups.recent(all, leaders: ["c1"], main: main, background: nil, order: ["c6"]).map(\.key)
+                == list.prefix(AssistantSidebarGroups.recentLimit).map(\.key))
     }
 
     /// Waiting for You and Recent (#28606, as on the web): the waiting chats above Recent; the running and unread ones
