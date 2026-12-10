@@ -135,7 +135,7 @@ func partTail(lines []minutesLine, a minutesAnswer) []minutesLine {
 	return lines[i:]
 }
 
-// coverGap is a stretch of the meeting the merged answer cited nothing of and coverParts kept the parts' items of.
+// coverGap is a stretch of the meeting the merged answer left out and coverParts kept the parts' items of.
 type coverGap struct {
 	from, to float64 // seconds from the start: the first and last item kept
 	items    int

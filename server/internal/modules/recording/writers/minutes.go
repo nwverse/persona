@@ -716,7 +716,7 @@ func (e *engine) writeMinutes(ctx context.Context, id string) error {
 		// the parts (#28751).
 		merged, mergedRead, gaps := coverParts(merged, mergedRead, collected)
 		if len(gaps) > 0 {
-			e.logf("recording %s: minutes: the merge of %d parts cited nothing of %s; kept the parts' items there",
+			e.logf("recording %s: minutes: the merge of %d parts left out what the parts noted at %s; kept the parts' items there",
 				id, len(collected), gapsText(gaps, r.StartedAt, zone))
 		}
 		return merged, mergedRead, nil

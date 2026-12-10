@@ -270,7 +270,9 @@ func TestMinutesLongMeetingKeepsItsEnd(t *testing.T) {
 	if bullets != len(m.Points)+len(m.Decisions) || !strong {
 		t.Errorf("card: %d bullets for %d points and %d decisions; the tail decision bold: %v", bullets, len(m.Points), len(m.Decisions), strong)
 	}
-	if !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "cited nothing of") && strings.Contains(l, "20:4") }) {
+	if !slices.ContainsFunc(logs, func(l string) bool {
+		return strings.Contains(l, "left out what the parts noted at") && strings.Contains(l, "20:4")
+	}) {
 		t.Errorf("logs %q", logs)
 	}
 	checkOverview(t, m)
