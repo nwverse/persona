@@ -117,8 +117,8 @@ type Devices interface {
 	GatewayRetryAt(source, provider string, now time.Time) time.Time
 	// Follow has the node send the manager a session's items and text as they are made (on), or stop.
 	Follow(ctx context.Context, machine, session string, on bool) error
-	// SetAttention hands over Persona Link's "Needs you" summary (fleet_attention.go) on every look; it goes on to the
-	// computers only when it changed.
+	// SetAttention hands over Persona Link's "Needs you" summary (fleetlive/fleet_attention.go) on every look; it goes
+	// on to the computers only when it changed.
 	SetAttention(a link.Attention)
 	// LinkRang waits, within one deadline and while ctx lasts, for one of the manager's Persona Link desktops to have
 	// confirmed it handed card's notification to Notification Center: false at once while there is none

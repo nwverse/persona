@@ -72,7 +72,7 @@ core draw no badges; the schema guards both languages against a hand-written cop
   its to-dos, each round asks for a count, and the view leaves `todos_needs_you` out.
 - **Who writes what.** `fleetcount.AgentsNeedsYou` decides the Agents rows and `fleetcount.PersonaCards` decides which
   cards count for Persona. The live round supplies quiet agents for the Persona count alone
-  (`fleetInputsForRound` in `server/internal/assistant/fleet_live.go`). The adapter's `Fleet.View`
+  (`fleetInputsForRound` in `server/internal/assistant/fleetlive/fleet_live.go`). The adapter's `Fleet.View`
   (`server/internal/assistant/fleetcount/fleetcountadapt/view.go`) writes `counts` and `totals` from the same
   tallies. Package assistant adds `epoch`, `rev`, `as_of` and `build`. `spec/fixtures/counts/surfaces.json`
   names `Fleet.View` as each count's `producer`, and the adapter's tests hold it to the table.

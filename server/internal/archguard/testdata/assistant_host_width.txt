@@ -23,6 +23,7 @@ convswitch            21   # embeds platform.Base, platform.Routes
 feed                  19   # embeds platform.Base
 externalsources       18   # embeds platform.Base, platform.Request
 urgentcall            17   # embeds platform.Base, platform.Routes
+fleetlive             15   # embeds platform.Base
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
 rulebooks             15   # embeds platform.Base
 undelivered           15   # embeds platform.Base, platform.Routes
