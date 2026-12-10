@@ -112,6 +112,7 @@ type managerInfo struct {
 	CountsView bool `json:"counts_view,omitempty"`
 	// IntegrationsProjectionV1 is the connected assistant's read-only settings projection.
 	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
+	CapabilitiesCatalogV1    bool `json:"capabilities_catalog_v1,omitempty"`
 	FeedTail                 bool `json:"feed_tail,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
@@ -200,6 +201,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.Main, m.MainMachineID = h.rosterMainConversation(b.ID)
 			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
 			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
+			m.CapabilitiesCatalogV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityCatalogV1)
 			m.FeedTail = slices.Contains(p.Capabilities, assistantwire.CapabilityFeedTail)
 			m.TasksContractsV1 = p.offersTaskContracts()
 			m.TasksWriteRoutesV1 = p.offersTaskWrites()
@@ -695,10 +697,14 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 				}
 			}
 		}
+		previous := "" // the default before this request: its prompts stop naming the sign-in identity
 		if req.Default != nil {
 			if !*req.Default {
 				writeErr(w, http.StatusBadRequest, errors.New("make another manager the default instead"))
 				return
+			}
+			if previous = h.defaultOwner(r.Context()); previous == id {
+				previous = ""
 			}
 			if err := s.PutSetting(r.Context(), managerDefaultKey, id); err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
@@ -712,6 +718,12 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			}
 		}
 		h.managersChanged()
+		if req.Name != nil || req.Default != nil {
+			h.managerUpdated(id) // its prompts name the assistant (Hello.AssistantName)
+		}
+		if previous != "" {
+			h.managerUpdated(previous)
+		}
 		info, _ = h.managerByID(r.Context(), id)
 		writeJSON(w, map[string]any{"manager": info})
 	})
