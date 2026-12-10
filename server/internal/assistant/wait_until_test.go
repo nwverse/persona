@@ -327,6 +327,28 @@ func TestWaitUntilAfterTimeoutRegistersANewRound(t *testing.T) {
 	}
 }
 
+func TestWaitUntilSupersedingDecidedWaitFencesOldWake(t *testing.T) {
+	s, f, task := newWaitUntilFixture(t)
+	ctx := context.Background()
+	expireWaitUntil(t, s, task.ID)
+	s.sweepAgentWaits(ctx, time.Now()) // outcome=timeout, wake not committed yet
+	if got := todoNow(s, task.ID).Supervision.parking(); got.AgentWait.Outcome != agentWaitOutcomeTimeout || !got.AgentWait.WakeSentAt.IsZero() {
+		t.Fatalf("test setup did not stop between outcome and wake: %+v", got.AgentWait)
+	}
+	if res := s.agentTool(ctx, "box", "s1", "wait_until", waitUntilTestArgs("2h")); res.IsError {
+		t.Fatalf("replacement wait: %s", resultText(res))
+	}
+	s.sweepAgentWaits(ctx, time.Now())
+	s.sweepAgentWaits(ctx, time.Now())
+	if wakes := sentWakes(f, "ended (timeout)"); len(wakes) != 0 {
+		t.Fatalf("superseded timeout still woke the worker: %d", len(wakes))
+	}
+	cur := todoNow(s, task.ID)
+	if p := cur.Supervision.parking(); p.AgentWait.Outcome != "" || !p.AgentWait.WakeSentAt.IsZero() {
+		t.Fatalf("new round was fenced instead of old round: %+v", p.AgentWait)
+	}
+}
+
 func TestWaitUntilWorkerAdoptsSupervisorPark(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	enableWaitUntilForTest(t, s)

@@ -330,6 +330,16 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		if p := v.parking(); p != nil && !supersedeAt.IsZero() && p.At.Equal(supersedeAt) {
 			p.ParkEndedAt = now
 			p.WatchStopped = true
+			if p.AgentWait != nil {
+				// The worker is awake and registering its next round now. Fence the old round so the background
+				// sweep cannot later send a stale timeout/cancel notice beside the new wait.
+				if p.AgentWait.Outcome == "" {
+					p.AgentWait.Outcome = agentWaitOutcomeCancelled
+				}
+				if p.AgentWait.WakeSentAt.IsZero() {
+					p.AgentWait.WakeSentAt = now
+				}
+			}
 		}
 		v.Reviews = append(v.Reviews, TaskReview{
 			At: now, Verdict: reviewParked, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn,
