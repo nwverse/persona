@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## Resolve source references before sending file paths to a node (#28699)
+
+Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
+path helper. Decode a supported Windows file URI into a drive path, remove a literal `:line[:column]` before URL
+decoding, and carry the line separately through the file panel and its nested Markdown links. An encoded colon in
+a filename is not a source suffix. Keep `file:` acceptance scoped to a known machine or file viewer, and reject
+remote URI authorities; a file on a remote node must never launch an editor on the browser's computer.
+
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
 The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
@@ -2135,3 +2143,11 @@ A Playwright spec that measures words before dragging across them must wait for 
 (`ui/font-startup.ts` imports `font-assets/faces.css` after the first paint). `document.fonts.ready` resolves before
 those faces are registered, Inter then widens the words by a few pixels, and the drag ends a letter short; on a busy
 machine this failed 2 of 12 runs on `main`. Wait until an `Inter` face in `document.fonts` reports `loaded`.
+
+## Module links resolve against the assistant's catalog (#28451)
+
+Settings search can name a built-in module before its detail has loaded. Resolve that module ID against the target
+assistant's capability catalog before making the detail request. A registered provider may have a different ID from
+the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
+catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
+review on `/reviews/<id>` when the weekly review module is off.

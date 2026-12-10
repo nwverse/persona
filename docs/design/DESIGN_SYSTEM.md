@@ -4244,7 +4244,7 @@ title for that visit, using the existing description.
 
 Admit a temporary trial of a real feature or a choice between the stable and new implementations of one capability.
 Keep the stable default and a lossless rollback, with a linked tracking issue for graduation or removal. Put shipped
-module switches in General › Optional features using the same configuration form. Keep other lasting preferences,
+module switches and browser visibility in the capability's detail in **Settings › Integrations**. Keep other lasting preferences,
 including per-browser and advanced settings, in their owning category. Keep irreversible changes, internal debug
 controls and placeholder demos out of Labs.
 
@@ -5055,7 +5055,8 @@ to press; impromptu talks are meetings too (principles 1 and 4).
   after the meeting, has one row more under the facts: **Lark Meeting Notes** (another app's, **Original Meeting Notes**),
   which opens them in this app (`KBImportedNotesButton`, `kb-imported-notes`). Two recordings of one meeting both stay,
   the imported row goes; a recording naming a meeting the list doesn't have stays as it is (principle 4: one meeting,
-  one row).
+  one row). A meeting its app lists once per join (Feishu keeps an entry each time someone joins) is still one row: the
+  hub leaves the meeting's other entries out of the meetings list (#28748), so no client merges more than one.
 - **Hand to Agent after a meeting** (#8852): the meeting's page after it (the iPhone's **⋯**, the web's button beside
   Rename, Android's **Hand to Agent** toolbar action) offers **Hand to Agent…** only once the meeting is over and has
   something to hand, and only to someone with an Agent that can take it (principle 2: someone who only uses the assistant
@@ -6011,8 +6012,9 @@ status area. These states serve anyone browsing or managing an extension from th
 [Client support and fallback pages](../extensions/extensions.md#client-support-and-fallback-pages).
 
 People connecting a service can find its account, delivery and sync settings under one name. The selected
-assistant shows each service once by default. Bookmarks for the former Settings categories open the same
-catalog or detail. The capability chips
+assistant shows each service once by default. A built-in feature's detail gives people a way to turn it on or off and
+shows when the change requires an assistant restart. Its browser visibility preference stays in **Management**,
+and hiding the interface keeps that detail reachable from the catalog or Settings search. The older directory's capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
@@ -6037,7 +6039,7 @@ detail without a visited parent returns to the same assistant's directory. Confl
 names in a link show an unavailable page with Back. Browsing a linked assistant keeps the sidebar
 selection. The explicit switch action changes it.
 
-All integration kinds — built-in services, standalone channels and connectors, extensions, and
+All integration kinds — built-in modules and services, standalone channels and connectors, extensions, and
 standalone push or subscription sources — share one capability-composed detail shell mounted by
 `(manager, kind, id)` so crossing the 740 px split breakpoint changes only layout, scroll container,
 and Back placement without losing drafts. Capability sections mount in one canonical order:

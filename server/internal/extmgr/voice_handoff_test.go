@@ -581,12 +581,14 @@ func TestVoiceProviderKeyFollowsTheAddress(t *testing.T) {
 // A quota gateway changing restarts the built-in voice extension (which is given its upstream), never the package
 // that took its id: restarting it would drop its calls.
 func TestGatewayChangeDoesNotRestartInstalledVoice(t *testing.T) {
-	needsVoiceModule(t)
+	voice := needsVoiceModule(t)
 	ctx := context.Background()
 	h, phone := voiceMarketHub(t)
 	setUpBuiltinVoice(t, h, true)
 	addQuotaGateway(t, h, false) // no key yet: no upstream, so the upgrade is offered
-	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", true, false))
+	// At the version this build's voice code ships in: the package runs its own program (an older one would have the
+	// built-in stand in for it, which is restarted: TestGatewayChangeRestartsTheStandIn).
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, voice.PackageVersion, true, false))
 	handoffVoice(t, h, phone, mid)
 	waitLong(t, "the package's program", func() bool {
 		hp := h.extensions.get(voiceExtensionID)
@@ -743,8 +745,8 @@ func TestVoiceModulesOffHoldsInstalledProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, secrets := storedVoice(t, h)
-	saved := h.opts.Modules
-	h.opts.Modules = moduleswitch.Off("voice")
+	saved := h.modules()
+	h.SyncModules(moduleswitch.Off("voice"))
 	reg := restartExtensions(h)
 	reloadMarkets(h)
 	if reg.Get(voiceExtensionID) != nil || reg.SnapshotExact(voiceExtensionID) != nil || h.extensions.get(voiceExtensionID) != nil ||
@@ -754,7 +756,7 @@ func TestVoiceModulesOffHoldsInstalledProvider(t *testing.T) {
 	if after, now := storedVoice(t, h); !reflect.DeepEqual(after, before) || !reflect.DeepEqual(now, secrets) {
 		t.Fatalf("the held row changed:\n%+v\n%+v", after, before)
 	}
-	h.opts.Modules = saved
+	h.SyncModules(saved)
 	reg = restartExtensions(h)
 	reloadMarkets(h)
 	p := reg.SnapshotExact(voiceExtensionID)

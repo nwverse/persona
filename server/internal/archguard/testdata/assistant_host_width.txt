@@ -18,9 +18,12 @@ models                59   # embeds platform.Base, platform.Routes, platform.Ses
 views                 53   # embeds platform.Base, platform.Routes, platform.SessionLookup
 knowledge             30   # embeds platform.Base
 topics                28   # embeds platform.Base, platform.Routes
+memorydream           25   # embeds platform.Base, platform.Routes
 logicalhistory        24   # embeds platform.Base, platform.Routes
 convswitch            21   # embeds platform.Base, platform.Routes
 feed                  19   # embeds platform.Base
+approvaldurable       18   # embeds platform.Base
+autofresh             18   # embeds platform.Base
 externalsources       18   # embeds platform.Base, platform.Request
 urgentcall            17   # embeds platform.Base, platform.Routes
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
@@ -42,10 +45,12 @@ segmentrotate         6    # embeds nothing
 inboxtranslate        5    # embeds platform.Base, platform.Routes
 task/taskapp          5    # embeds platform.Base
 commandgate           4    # embeds nothing
+inboxvisibility       4    # embeds platform.Base
 launcherlist          4    # embeds nothing
 ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
 closedtasks           3    # embeds platform.Base
+convattention         3    # embeds platform.Base, platform.SessionLookup
 ownerwords            2    # embeds nothing
 platform.SessionLookup 2   # one session as its machine lists it, raw or decorated (internal/assistant/platform)
 agentdays             1    # embeds platform.Base

@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A finished turn can still have a terminal picker (2026-12-10, #28855)
+
+Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
+resting-screen probe and the ordinary screen-card revision guard. Keep model/reminder choices with the user.
+A rejected `wait_until` wake stays pending under its original message ID; report the dialog once, and do not count
+a queued response as delivery. The existing transcript correlator confirms it without a second message.
+
+## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
+
+CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill
+directory as its root. A link on `SKILL.md` can lead to another directory, so deriving the root from that resolved file
+would widen which references inspection may read. Resolve each inspection file against the skill directory and open it
+through `os.Root` so a link changed during the lookup still cannot escape.
+
 ## A reverse proxy behind an HTTP/1 server enables full duplex (2026-12-10, #28352)
 
 `httputil.ReverseProxy` over an HTTP/1 `http.Transport` reads a request body twice: up to its `Content-Length`, then
