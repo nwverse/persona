@@ -248,7 +248,6 @@ func (s *Service) busyTaskRun(ctx context.Context, id string, err error) (proto.
 type pageRoutineCaller struct {
 	machine string
 	session string
-	task    schedule.Task
 	page    *db.AssistantPageRow
 }
 
@@ -491,7 +490,6 @@ func (s *Service) pageRoutineCallerOf(ctx context.Context, machine, session, id,
 	return pageRoutineCaller{
 		machine: s.canonicalMachine(machine),
 		session: session,
-		task:    cur,
 		page:    p,
 	}, nil
 }
