@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Stateful lazy components must stay shared by routes, background loops and recovery, even on a zero-value
+  `Service` (#29102). Group related component pointers without changing their atomic initialization; preserve
+  in-flight tracking and check both the Service-field limit and root source/test line deltas before merging.
+
 - A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
   current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
   in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
