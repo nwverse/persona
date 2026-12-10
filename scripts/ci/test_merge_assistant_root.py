@@ -588,6 +588,26 @@ class RealRatchetTests(unittest.TestCase):
             self.assertIn("the base passes assistant-root-files on its own", lines[-1])
             self.assertIn(DROP, lines[-1])
 
+    def test_a_real_failure_without_a_rule_line_could_not_be_checked(self):
+        # The real ratchet on a root package that does not parse fails without a RULE line. Counting the base alone,
+        # that is "could not check" (exit 2); the merge run reads the same base/ first, so there it is refused.
+        repo = m.changed_ratchets.Repository(ROOT)
+        with tempfile.TemporaryDirectory(prefix="merge-assistant-root-test-") as temp:
+            for side in ("base", "merged"):
+                m.write_side(repo, "HEAD", temp, side)
+                # The ratchet parses a file that declares a type or names Service: this one does not parse.
+                Path(temp, side, "internal/assistant/zz_broken.go").write_text("package assistant\n\ntype {\n")
+            code, output = m.run_trusted(ROOT, temp)
+            self.assertNotEqual(code, 0, output[-3000:])
+            self.assertRegex(output, m.MERGE_RAN)
+            self.assertIn("zz_broken.go", output)
+            self.assertEqual(m.rule_lines(output), [])
+            with self.assertRaises(m.CheckError) as caught:
+                m.alone_output(code, output)
+            self.assertIn("failed on the base alone without a RULE line", str(caught.exception))
+            lines, _ = m.verdict(code, output, lambda: self.fail("the base was counted alone"))
+            self.assertIn("the ratchet failed without a RULE line", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()
