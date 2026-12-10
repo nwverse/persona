@@ -121,6 +121,37 @@ func (b *conversationSwitchBook) settle(state conversationSwitchState) {
 	b.due = limitFallbackDue(state)
 }
 
+// The book's own steps for the root's automatic batches outside it (the usage-limit fallback, limit_fallback.go; the
+// cross-machine failover, machine_fallback.go; the idle fresh_segment rotation, auto_fresh_segment.go; an existing Lark
+// /agent conversation's runtime change, models_lark_agent_existing.go): each holds the book while it reads the state,
+// adds a batch of its own and saves it, as executeConversationSwitches does.
+
+// lockConversationSwitches holds the book (unlockConversationSwitches lets it go).
+func (s *Service) lockConversationSwitches() { s.conversationSwitches.mu.Lock() }
+
+// unlockConversationSwitches lets the book go.
+func (s *Service) unlockConversationSwitches() { s.conversationSwitches.mu.Unlock() }
+
+// settleConversationSwitches records what state leaves to do, with the book held (conversationSwitchBook.settle).
+func (s *Service) settleConversationSwitches(state conversationSwitchState) {
+	s.conversationSwitches.settle(state)
+}
+
+// noteConversationSwitchBatch says, with the book held, that a batch was saved: the book is not idle, so the next
+// wake runs it even before the book settles.
+func (s *Service) noteConversationSwitchBatch() { s.conversationSwitches.idle = false }
+
+// autoFreshRotations is the idle fresh_segment rotation's book: its cooldowns and backoffs, its clock and its policy
+// override.
+func (s *Service) autoFreshRotations() *segmentrotate.Book { return &s.conversationSwitches.autoFresh }
+
+// conversationSwitchesIdle says whether the book settled idle: no item under way and no continuation to hand over.
+func (s *Service) conversationSwitchesIdle() bool {
+	s.conversationSwitches.mu.Lock()
+	defer s.conversationSwitches.mu.Unlock()
+	return s.conversationSwitches.idle
+}
+
 type conversationsSwitchArgs struct {
 	ConversationIDs []string `json:"conversation_ids,omitempty"`
 	Machine         string   `json:"machine_id,omitempty"`
@@ -145,6 +176,27 @@ type conversationsSwitchArgs struct {
 
 type conversationSwitchResolver func(ctx context.Context, machine, id string) (proto.Session, error)
 type conversationSwitchConfirm func(string) (bool, string, error)
+
+// logicalSwitchRequest is what a logical switch of a conversation begins from (beginLogicalSwitch, logical_switch.go):
+// the body of POST /api/v1/assistant/conversations/{id}/switch, what a batch item asks for, and the target a
+// direction clear records. The switch store keeps it, marshalled, as the operation's Request (db.ConversationSwitch).
+type logicalSwitchRequest struct {
+	OperationID   string `json:"operation_id"`
+	ExpectedEpoch int64  `json:"expected_epoch"`
+	MachineID     string `json:"machine_id"`
+	// Runtime, Channel, Model and Effort are the spec the target segment runs (docs/assistant/execution-spec.md
+	// "Execution identity"); Launcher is the alias that runs it, filled from the spec, or, from a caller that names
+	// only a launcher, the one the spec is read from (specSwitchRequest).
+	Runtime            string `json:"runtime,omitempty"`
+	Channel            string `json:"channel,omitempty"`
+	Launcher           string `json:"launcher"`
+	Model              string `json:"model,omitempty"`
+	Effort             string `json:"effort,omitempty"`
+	PermissionMode     string `json:"permission_mode,omitempty"`
+	ConfigDir          string `json:"config_dir,omitempty"`
+	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
+	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
+}
 
 func (a *conversationsSwitchArgs) validate(status bool) error {
 	a.Machine = strings.TrimSpace(a.Machine)

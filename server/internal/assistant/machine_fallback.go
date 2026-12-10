@@ -311,9 +311,8 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 		return
 	}
 
-	book := &s.conversationSwitches
-	book.mu.Lock()
-	defer book.mu.Unlock()
+	s.lockConversationSwitches()
+	defer s.unlockConversationSwitches()
 	state, _, err := s.loadConversationSwitches(ctx)
 	if err != nil {
 		s.logf("machine fallback %s/%s: switch state: %v", logicalMachine, short(sid), err)
@@ -325,12 +324,12 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 			return
 		}
 	}
-	defer func() { book.settle(state) }()
+	defer func() { s.settleConversationSwitches(state) }()
 
 	if conversationSwitchPending(state, logicalMachine, sid) {
 		return
 	}
-	// Re-read the logical conversation under book.mu so epoch fencing reflects the latest state.
+	// Re-read the logical conversation with the book held so epoch fencing reflects the latest state.
 	c, err = st.LogicalConversation(ctx, logicalMachine, sid)
 	if err != nil || (c != nil && (c.Deleted || c.Switch != nil)) {
 		return

@@ -123,8 +123,8 @@ func clearLimitHealth(s *Service, launcher string) {
 // forceLimitRestoreDue moves fallback batch id's restore time into the past, as the reset passing would.
 func forceLimitRestoreDue(t *testing.T, s *Service, id string) {
 	t.Helper()
-	s.conversationSwitches.mu.Lock()
-	defer s.conversationSwitches.mu.Unlock()
+	s.lockConversationSwitches()
+	defer s.unlockConversationSwitches()
 	state := limitFallbackState(t, s)
 	for i := range state.Batches {
 		if state.Batches[i].ID == id {
@@ -248,7 +248,7 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	if a, ok := c.Active(); !ok || a.Launcher != "sub" || a.Model != "old-model" || c.Switch != nil {
 		t.Fatalf("not back on its launcher: %+v", c)
 	}
-	if !r.s.conversationSwitches.idle {
+	if !r.s.conversationSwitchesIdle() {
 		t.Fatal("switch book not idle after the restore")
 	}
 
@@ -736,13 +736,13 @@ func TestLimitFallbackQueuedPastItsResetIsCalledOff(t *testing.T) {
 		t.Fatalf("a busy conversation's fallback should wait: %+v", fallbacks)
 	}
 	// Its work outlasted the limit.
-	r.s.conversationSwitches.mu.Lock()
+	r.s.lockConversationSwitches()
 	state := limitFallbackState(t, r.s)
 	state.Batches[len(state.Batches)-1].Fallback.ResetsAt = time.Now().Add(-time.Minute)
 	if err := r.s.saveConversationSwitches(ctx, state); err != nil {
 		t.Fatal(err)
 	}
-	r.s.conversationSwitches.mu.Unlock()
+	r.s.unlockConversationSwitches()
 	report := conversationSwitchTestStatus(t, r.s, fallbacks[0].ID)
 	if item := conversationSwitchTestItemFor(t, report, "main-chat"); item.Outcome != conversationSwitchRefused {
 		t.Fatalf("not called off: %+v", item)

@@ -174,9 +174,8 @@ func (s *Service) larkAgentStartSwitch(ctx context.Context, machine, sid string,
 	if !ok || !s.segmentsEnabled(ctx) {
 		return errors.New("this hub cannot move an existing Lark /agent conversation to another runtime; update the manager")
 	}
-	book := &s.conversationSwitches
-	book.mu.Lock()
-	defer book.mu.Unlock()
+	s.lockConversationSwitches()
+	defer s.unlockConversationSwitches()
 	state, _, err := s.loadConversationSwitches(ctx)
 	if err != nil {
 		return err
@@ -186,7 +185,7 @@ func (s *Service) larkAgentStartSwitch(ctx context.Context, machine, sid string,
 			return err
 		}
 	}
-	defer book.settle(state)
+	defer s.settleConversationSwitches(state)
 	for _, batch := range state.Batches {
 		for _, item := range batch.Items {
 			if item.Machine == machine && item.ConversationID == sid &&

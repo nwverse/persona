@@ -261,9 +261,8 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 		return
 	}
 	resolve := s.conversationSwitchResolver(machine)
-	book := &s.conversationSwitches
-	book.mu.Lock()
-	defer book.mu.Unlock()
+	s.lockConversationSwitches()
+	defer s.unlockConversationSwitches()
 	state, _, err := s.loadConversationSwitches(ctx)
 	if err != nil {
 		s.logf("limit fallback %s/%s: switch state: %v", machine, short(sid), err)
@@ -275,7 +274,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 			return
 		}
 	}
-	defer func() { book.settle(state) }()
+	defer func() { s.settleConversationSwitches(state) }()
 	if why := limitFallbackBlocked(state, machine, sid, now, fb.FailedTurnAt); why != "" {
 		s.logf("limit fallback %s/%s: %s", machine, short(sid), why)
 		return

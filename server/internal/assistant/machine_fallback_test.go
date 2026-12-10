@@ -246,10 +246,10 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 	})
 
 	// 4) Epoch fence: a stale failover batch with an outdated ExpectedEpoch is refused and never overwrites.
-	r.s.conversationSwitches.mu.Lock()
+	r.s.lockConversationSwitches()
 	state, _, err := r.s.loadConversationSwitches(ctx)
 	if err != nil {
-		r.s.conversationSwitches.mu.Unlock()
+		r.s.unlockConversationSwitches()
 		t.Fatal(err)
 	}
 	stale := conversationSwitchBatch{
@@ -268,7 +268,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 	}
 	state.Batches = append(state.Batches, stale)
 	r.s.runConversationSwitchesLocked(ctx, &state)
-	r.s.conversationSwitches.mu.Unlock()
+	r.s.unlockConversationSwitches()
 
 	var staleOutcome string
 	for _, b := range state.Batches {

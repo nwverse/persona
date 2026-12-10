@@ -28,7 +28,7 @@ func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {
 }
 
 func (s *Service) autoFreshSegmentPolicy() segmentrotate.Policy {
-	book := &s.conversationSwitches.autoFresh
+	book := s.autoFreshRotations()
 	if override, ok := book.OverridePolicy(); ok {
 		return override
 	}
@@ -61,7 +61,7 @@ func (s *Service) autoFreshSegmentLoop(ctx context.Context) {
 }
 
 func (s *Service) sweepAutoFreshSegments(ctx context.Context, now time.Time) {
-	s.conversationSwitches.autoFresh.Sweep(ctx, autoFreshHost{s: s}, now)
+	s.autoFreshRotations().Sweep(ctx, autoFreshHost{s: s}, now)
 }
 
 type autoFreshHost struct{ s *Service }
@@ -246,9 +246,8 @@ func (s *Service) autoFreshEligibleSession(ctx context.Context, st logicalSwitch
 
 func (s *Service) startAutoFreshSegment(ctx context.Context, st logicalSwitchStore, policy segmentrotate.Policy, logicalMachine, sid string, now time.Time, reason string) bool {
 	ref := segmentrotate.NewRef(logicalMachine, sid)
-	book := &s.conversationSwitches
-	book.mu.Lock()
-	defer book.mu.Unlock()
+	s.lockConversationSwitches()
+	defer s.unlockConversationSwitches()
 	state, _, err := s.loadConversationSwitches(ctx)
 	if err != nil {
 		s.logf("assistant: auto fresh_segment %s/%s: switch state: %v", logicalMachine, short(sid), err)
@@ -260,9 +259,9 @@ func (s *Service) startAutoFreshSegment(ctx context.Context, st logicalSwitchSto
 			return false
 		}
 	}
-	defer func() { book.settle(state) }()
+	defer func() { s.settleConversationSwitches(state) }()
 
-	if conversationSwitchPending(state, logicalMachine, sid) || book.autoFresh.CoolingDown(ref, now) || autoFreshPersistedCoolingDown(state, logicalMachine, sid, now, policy) {
+	if conversationSwitchPending(state, logicalMachine, sid) || s.autoFreshRotations().CoolingDown(ref, now) || autoFreshPersistedCoolingDown(state, logicalMachine, sid, now, policy) {
 		return false
 	}
 	_, c, current, _, _, ok := s.autoFreshEligibleSession(ctx, st, logicalMachine, sid, now, policy)
@@ -297,8 +296,8 @@ func (s *Service) startAutoFreshSegment(ctx context.Context, st logicalSwitchSto
 		s.logf("assistant: auto fresh_segment %s/%s: save batch: %v", logicalMachine, short(sid), err)
 		return false
 	}
-	book.idle = false
-	book.autoFresh.NoteAttempt(ref, now, policy.FailureCooldown())
+	s.noteConversationSwitchBatch()
+	s.autoFreshRotations().NoteAttempt(ref, now, policy.FailureCooldown())
 	s.logf("assistant: auto fresh_segment started for %s/%s (epoch=%d, reason=%s, batch=%s)",
 		logicalMachine, short(sid), epoch, reason, batch.ID)
 	if s.runConversationSwitchesLocked(ctx, &state) {
@@ -310,9 +309,9 @@ func (s *Service) startAutoFreshSegment(ctx context.Context, st logicalSwitchSto
 }
 
 // autoFreshSegmentsLocked records cooldown/backoff once an automatic fresh_segment batch settles,
-// and prunes old settled batches. Called under s.conversationSwitches.mu.
+// and prunes old settled batches. Called with the book held (lockConversationSwitches).
 func (s *Service) autoFreshSegmentsLocked(state *conversationSwitchState, now time.Time) bool {
-	afBook := &s.conversationSwitches.autoFresh
+	afBook := s.autoFreshRotations()
 	if afBook.HasCustomClock() {
 		now = afBook.Now()
 	}
