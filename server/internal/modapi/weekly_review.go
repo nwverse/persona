@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"regexp"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -90,11 +91,13 @@ const WeeklyReviewIndexKey = "index"
 
 func WeeklyReviewRecordKey(id assistantwire.WeeklyReviewID) string { return "review." + string(id) }
 
-var weeklyReviewIDPattern = lazyre.New(`^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$`)
+var weeklyReviewIDPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$`)
+})
 
 // ValidWeeklyReviewID recognizes the stored ISO week keys.
 func ValidWeeklyReviewID(id assistantwire.WeeklyReviewID) bool {
-	return weeklyReviewIDPattern.MatchString(string(id))
+	return weeklyReviewIDPattern().MatchString(string(id))
 }
 
 // ReadWeeklyReviewList reads the existing index, including the empty list on a store with no reviews.

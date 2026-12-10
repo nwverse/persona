@@ -1,4 +1,4 @@
-package assistant
+package modruntime
 
 import (
 	"context"
@@ -9,10 +9,16 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/reviews"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
+	_ "github.com/nwverse/persona/server/internal/modules/all"
 )
 
 type weeklyReviewJobKey struct{}
@@ -23,12 +29,12 @@ type reviewJobRead struct {
 }
 
 type weeklyReviewJobsStore struct {
-	memStore
+	platformtest.MemStore
 	indexReads chan reviewJobRead
 }
 
 func (st *weeklyReviewJobsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == weeklyReviewKeys+modapi.WeeklyReviewIndexKey && ctx.Value(weeklyReviewJobKey{}) != nil {
+	if key == "weekly_review."+modapi.WeeklyReviewIndexKey && ctx.Value(weeklyReviewJobKey{}) != nil {
 		read := reviewJobRead{cancelled: ctx.Done(), release: make(chan struct{})}
 		select {
 		case st.indexReads <- read:
@@ -37,7 +43,7 @@ func (st *weeklyReviewJobsStore) Setting(ctx context.Context, key string, out an
 		}
 		<-read.release
 	}
-	return st.memStore.Setting(ctx, key, out)
+	return st.MemStore.Setting(ctx, key, out)
 }
 
 func TestHotWeeklyReviewJoinsBothJobsAndKeepsHistory(t *testing.T) {
@@ -49,8 +55,8 @@ func TestHotWeeklyReviewJoinsBothJobsAndKeepsHistory(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		st := &weeklyReviewJobsStore{indexReads: make(chan reviewJobRead)}
-		s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Modules: mods[idx : idx+1], Logf: testLogf(t)})
-		staticReview := seedWeeklyReviewHistory(t, st)
+		s, archive := newWeeklyHistoryRuntime(t, st, mods[idx:idx+1])
+		staticReview := seedWeeklyReviewHistory(t, archive)
 		path := "/api/v1/weekly-reviews/" + string(staticReview.ID)
 		assertHistory := func(on bool) {
 			t.Helper()
@@ -63,29 +69,32 @@ func TestHotWeeklyReviewJoinsBothJobsAndKeepsHistory(t *testing.T) {
 			}
 			var details assistantwire.WeeklyReview
 			w := weeklyRequest(t, s, http.MethodGet, path)
-			mustDo(t, json.Unmarshal(w.Body.Bytes(), &details))
+			if err := json.Unmarshal(w.Body.Bytes(), &details); err != nil {
+				t.Fatal(err)
+			}
 			if w.Code != http.StatusOK || details.Title != staticReview.Title || len(details.Pages) != 1 || (details.Meeting != nil) != on {
 				t.Fatalf("historic review while enabled=%v: %d %s", on, w.Code, w.Body)
 			}
 			w = weeklyRequest(t, s, http.MethodGet, "/api/v1/weekly-reviews")
 			var list assistantwire.WeeklyReviewList
-			mustDo(t, json.Unmarshal(w.Body.Bytes(), &list))
+			if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+				t.Fatal(err)
+			}
 			if w.Code != http.StatusOK || len(list.Reviews) != 1 || list.Reviews[0].ID != staticReview.ID {
 				t.Fatalf("historic list: %d %s", w.Code, w.Body)
 			}
 		}
 		ctx := context.WithValue(t.Context(), weeklyReviewJobKey{}, true)
-		stop := s.moduleRuntime.StartJobs(ctx, make(chan struct{}), func(context.Context) {})
+		stop := s.StartJobs(ctx, make(chan struct{}), func(context.Context) {})
 		readJobs := func() []reviewJobRead {
 			t.Helper()
 			return []reviewJobRead{<-st.indexReads, <-st.indexReads}
 		}
 		assertHistory(true)
 		old := readJobs()
-		off := make(chan *httptest.ResponseRecorder, 1)
+		off := make(chan error, 1)
 		go func() {
-			_, w := putTestModule(t, s, moduleID, assistantwire.ModuleSwitchStateDisabled)
-			off <- w
+			off <- s.Publish(settings.ModuleSwitch{Disabled: []string{moduleID}}, func(bool) {})
 		}()
 		for _, job := range old {
 			<-job.cancelled
@@ -107,10 +116,12 @@ func TestHotWeeklyReviewJoinsBothJobsAndKeepsHistory(t *testing.T) {
 			t.Error("switch returned while a job was still exiting")
 		}
 		close(old[1].release)
-		if w := <-off; w.Code != http.StatusOK {
-			t.Fatalf("disable = %d %s", w.Code, w.Body)
+		if err := <-off; err != nil {
+			t.Fatal(err)
 		}
-		switchTestModule(t, s, moduleID, true)
+		if err := s.Publish(settings.ModuleSwitch{}, func(bool) {}); err != nil {
+			t.Fatal(err)
+		}
 		assertHistory(true)
 		last := readJobs()
 		stopped := make(chan struct{})
@@ -123,19 +134,19 @@ func TestHotWeeklyReviewJoinsBothJobsAndKeepsHistory(t *testing.T) {
 	})
 }
 
-func seedWeeklyReviewHistory(t *testing.T, st Store) assistantwire.WeeklyReview {
+func seedWeeklyReviewHistory(t *testing.T, archive reviews.WeeklyArchive) assistantwire.WeeklyReview {
 	t.Helper()
 	review := assistantwire.WeeklyReview{ID: "2026-W40", Title: "Earlier review", State: assistantwire.WeeklyReviewStateReady,
 		Pages: []assistantwire.WeeklyReviewPage{{Title: "Earlier notes"}},
 	}
-	mustDo(t, st.PutSetting(t.Context(), weeklyReviewKeys+modapi.WeeklyReviewRecordKey(review.ID), review))
-	mustDo(t, st.PutSetting(t.Context(), weeklyReviewKeys+modapi.WeeklyReviewIndexKey, assistantwire.WeeklyReviewList{
+	putWeeklyTestRecord(t, archive, modapi.WeeklyReviewRecordKey(review.ID), review)
+	putWeeklyTestRecord(t, archive, modapi.WeeklyReviewIndexKey, assistantwire.WeeklyReviewList{
 		Reviews: []assistantwire.WeeklyReviewSummary{{ID: review.ID, Title: review.Title, State: review.State}},
-	}))
+	})
 	return review
 }
 
-func weeklyRequest(t *testing.T, s *Service, method, path string) *httptest.ResponseRecorder {
+func weeklyRequest(t *testing.T, s *Runtime, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, path, nil))
@@ -143,17 +154,59 @@ func weeklyRequest(t *testing.T, s *Service, method, path string) *httptest.Resp
 }
 
 func TestWeeklyReviewArchiveWorksWithoutAnyModules(t *testing.T) {
-	st := &memStore{}
-	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Modules: []modapi.Module{}, Logf: testLogf(t)})
+	st := &platformtest.MemStore{}
+	s, archive := newWeeklyHistoryRuntime(t, st, []modapi.Module{})
 	w := weeklyRequest(t, s, http.MethodGet, "/api/v1/weekly-reviews")
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"reviews":[]}` {
 		t.Fatalf("empty archive: %d %s", w.Code, w.Body)
 	}
-	review := seedWeeklyReviewHistory(t, st)
+	review := seedWeeklyReviewHistory(t, archive)
 	w = weeklyRequest(t, s, http.MethodGet, "/api/v1/weekly-reviews/"+string(review.ID))
 	var stored assistantwire.WeeklyReview
-	mustDo(t, json.Unmarshal(w.Body.Bytes(), &stored))
+	if err := json.Unmarshal(w.Body.Bytes(), &stored); err != nil {
+		t.Fatal(err)
+	}
 	if w.Code != http.StatusOK || stored.ID != review.ID || len(stored.Pages) != 1 || stored.Pages[0].Title != review.Pages[0].Title {
 		t.Fatalf("archive without weekly review module: %d %s", w.Code, w.Body)
+	}
+}
+
+type weeklyHistoryTestPort struct {
+	modapi.WeeklyReviewPort
+	archive reviews.WeeklyArchive
+}
+
+func (p weeklyHistoryTestPort) Load(ctx context.Context, key string) (json.RawMessage, error) {
+	return p.archive.Load(ctx, key)
+}
+func (weeklyHistoryTestPort) Setting(context.Context) json.RawMessage { return nil }
+func (weeklyHistoryTestPort) Location(context.Context) *time.Location { return time.UTC }
+func (weeklyHistoryTestPort) Lang(context.Context) string             { return "en" }
+func (weeklyHistoryTestPort) Todos(context.Context) ([]modapi.WeeklyReviewTodo, error) {
+	return nil, nil
+}
+func (weeklyHistoryTestPort) OwnerMessages(context.Context, time.Time, time.Time) ([]time.Time, error) {
+	return nil, nil
+}
+func (weeklyHistoryTestPort) QuietHours(context.Context) (int, int, bool) { return 0, 0, false }
+
+func newWeeklyHistoryRuntime(t *testing.T, st platform.Store, mods []modapi.Module) (*Runtime, reviews.WeeklyArchive) {
+	t.Helper()
+	archive := reviews.NewWeeklyArchive(func() platform.Store { return st }, t.Logf)
+	r := &Runtime{}
+	r.Bind(assistantwire.WeeklyReviewsRoute, archive.List, true)
+	r.BindModuleRead(assistantwire.WeeklyReviewRoute, archive.Open)
+	r.Load(mods, nil, modapi.Ports{WeeklyReview: weeklyHistoryTestPort{archive: archive}}, nil, identity, t.Logf)
+	return r, archive
+}
+
+func putWeeklyTestRecord(t *testing.T, archive reviews.WeeklyArchive, key string, v any) {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = archive.Save(t.Context(), key, raw); err != nil {
+		t.Fatal(err)
 	}
 }
