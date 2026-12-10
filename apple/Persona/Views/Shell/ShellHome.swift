@@ -119,8 +119,9 @@ struct ShellHome: View {
 
 /// How tall Needs You may be on the new conversation page: what is left between the end of the welcome's first two rows of
 /// things to ask and the composer (2026-11-02, #283: on iPhone Duo's outer screen three rows and the composer took half of the
-/// screen and cut the suggestions in two). It shows as many rows as fit there, at least one. No limit until it is all
-/// measured.
+/// screen and cut the suggestions in two). It shows as many rows as fit there; with no room for a row and its "N more"
+/// line, the count line alone (#28095: under the tab bar the room went below a row at the default text size). No limit
+/// until it is all measured.
 private struct NeedsRoom {
     /// The page's height with the keyboard down: the most it has been at this width. The keyboard makes the whole page
     /// shorter (not its safe area: `ignoresSafeArea(.keyboard)` does not get the height back), and typing must not take
@@ -265,12 +266,16 @@ struct ShellNeedsYou: View {
                     list(all, shown: 3)
                     list(all, shown: 2)
                     list(all, shown: 1)
+                    // No room for a row and the line under it over the things to ask (large text, the tab bar under
+                    // the composer, a notice): the count line alone, one line where a row and "N more" took two
+                    // (#28095). One thing waiting keeps its row, as tall. The last is drawn whole when nothing fits.
+                    list(all, shown: all.count == 1 ? 1 : 0)
                 }
             }
         }
     }
 
-    /// Its own height whatever it is offered: with no room even for one row, the last one is drawn whole, not squeezed.
+    /// Its own height whatever it is offered: `body` picks the first that fits; `shown: 0` is the count line alone.
     private func list(_ all: [Line], shown: Int) -> some View {
         Group {
             if AppStyle.current.usesBeautifulUI { beautiful(all, shown: shown) } else { plain(all, shown: shown) }
@@ -280,9 +285,11 @@ struct ShellNeedsYou: View {
 
     /// The line for what is not shown: how many are left and where they are. The inbox holds only its own: once agents
     /// are among them it says Needs You, and with only agents left it opens Agents.
-    private func more(_ hidden: ArraySlice<Line>) -> (text: String, open: () -> Void) {
+    /// With none shown above it, it is the count alone ("3 need you").
+    private func more(_ hidden: ArraySlice<Line>, noneShown: Bool = false) -> (text: String, open: () -> Void) {
         let agents = hidden.filter { if case .agent = $0 { true } else { false } }.count
-        let text = agents > 0 ? String(localized: "\(hidden.count) more need you") : String(localized: "\(hidden.count) more in Inbox")
+        let text = noneShown ? StateName.count(.needsYou, hidden.count)
+            : agents > 0 ? String(localized: "\(hidden.count) more need you") : String(localized: "\(hidden.count) more in Inbox")
         return (text, { [model] in model.selectedTab = agents == hidden.count ? .chats : .mail })
     }
 
@@ -291,7 +298,7 @@ struct ShellNeedsYou: View {
         BUIListSection(StateName.needsYou.text, count: all.count) {
             ForEach(all.prefix(shown)) { line in beautifulRow(line) }
             if all.count > shown {
-                let rest = more(all.dropFirst(shown))
+                let rest = more(all.dropFirst(shown), noneShown: shown == 0)
                 Button(action: rest.open) {
                     BUIListRow(rest.text, accessory: .disclosure) {
                         IconTile(Theme.Icon.inbox, tint: Color.secondary)
@@ -343,7 +350,7 @@ struct ShellNeedsYou: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(all.prefix(shown)) { line in row(line) }
             if all.count > shown {
-                let rest = more(all.dropFirst(shown))
+                let rest = more(all.dropFirst(shown), noneShown: shown == 0)
                 Button(action: rest.open) {
                     HStack(spacing: Theme.Space.m) {
                         ThemedIcon(Theme.Icon.inbox)
