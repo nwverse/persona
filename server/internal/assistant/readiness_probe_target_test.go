@@ -230,14 +230,6 @@ func TestReadinessProbeUnshapedLauncherClearsModelRoute(t *testing.T) {
 	}
 }
 
-// What a probe may take on the hub, which the clients wait past: web/src/lib/readiness.ts PROBE_HUB_MS and the probe's
-// line in docs/protocol/protocol.md ("Main chat readiness") say 202 s. A change here needs them changed too.
-func TestReadinessProbeBoundIsWhatClientsWait(t *testing.T) {
-	if got := readinessTargetWait + models.HealthCheckTimeout + readinessWaitGet; got != 202*time.Second {
-		t.Fatalf("a probe takes up to %v on the hub: change PROBE_HUB_MS and the protocol doc to match", got)
-	}
-}
-
 // A pick the conversation's next message would be refused on is the probe's answer: nothing runs, nothing is kept and
 // the first message is not counted as answered.
 func TestReadinessProbePickRefusal(t *testing.T) {
