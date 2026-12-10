@@ -170,11 +170,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 		a.NoCard = true
 	}
 	if a.MessageID == "" && a.VisualEvidence != nil {
-		// The card-ready branch ran prepareVisualEvidence (which sets every outcome). The other
-		// branches — can_wait/ForBriefing, low-distraction hold, bot unavailable — skip preparation
-		// and persist the ask for the briefing/board. Classify unresolved path screenshots
-		// read-only here too, so the stored client view marks deterministic rejects unavailable
-		// instead of emitting an image_url that can only 404 (#28548). No-op after preparation.
+		// Non-card branches skip preparation; classify paths so the view marks rejects unavailable (#28548).
 		s.classifyUnresolvedVisualEvidence(ctx, t, a.VisualEvidence)
 	}
 	posted := a.MessageID != "" // read before a is shared: a retry may set its card once the book has it

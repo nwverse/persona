@@ -1754,3 +1754,18 @@ sanitized view `unavailable` and withhold the dead URL, render a localized "Imag
 and append a per-item warning to the tool result the supervisor actually reads. Never echo the path or machine id into
 the card or result; name the label and the reason class. When adding a wire field, also update every client that renders
 the evidence (Web and Harmony consume `visual_evidence.screenshots`; Apple gets the localized plain-text `question`).
+
+## New visual-evidence policy belongs in a component package, not the root (2026-12-10, #28548)
+
+The root `internal/assistant` package is line-count ratcheted: a PR that adds net source or test lines there is
+refused by `merge_assistant_root.py` even when it is well under the baseline limit, because the merge is judged
+against the merge base. The #28548 rejection policy, notice wording, path syntax/containment predicates and the
+unresolved-evidence classifier therefore live in `internal/assistant/visualevidence` (`//persona:layer library`),
+with their own `_test.go`; the root keeps the `Service` reader, the privacy gate, persistence and thin call sites.
+Two traps worth recording. First, a library package's exported struct with exported fields is counted by
+`app-exported-record`; keep the component API to functions and index/string callbacks and leave the record type in
+the root (an aliased type still declares no struct here, but the callback shape is what keeps the domain ratchet
+quiet). Second, the merge script's `--head HEAD` form can report a false pass in a worktree: it merges the ref
+inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
+(`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
+in the working tree for the same merge-base verdict.

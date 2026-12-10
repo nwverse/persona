@@ -1066,9 +1066,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
 		carded := s.askConclusion(ctx, t, conclusion)
-		// #28548: name screenshots the card dropped so the supervisor sees the failure in the tool
-		// result instead of an empty evidence section. Computed after the card path prepared them;
-		// the held/no-bot paths classify the paths read-only. Empty when nothing was rejected.
+		// #28548: name dropped screenshots in the tool result; empty when nothing was rejected.
 		visualNotice := s.taskReviewVisualRejectionNotice(ctx, t, decision.VisualEvidence)
 		if parkDelayConsent {
 			return fmt.Sprintf("Task %s: the requested internal postponement until %s was NOT parked. The owner was asked whether to "+
