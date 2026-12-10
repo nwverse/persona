@@ -93,6 +93,10 @@ func TestNoVoiceWithoutItsModule(t *testing.T) {
 	if p := h.extensions.reg.Get("talk"); p == nil || p.Record.Source == extension.SourceBuiltin {
 		t.Fatalf("hub.json's entry: %+v", p)
 	}
+	row := capabilityExtensionAt(t, h, "talk")
+	if row.Origin != "configured_extension" || !row.ReadOnly || (row.Provider.Module == "voice") != built {
+		t.Fatalf("stopped configured voice lost its registration: %+v", row)
+	}
 	// Both addresses are still read without the module (the official package's keys follow them, #16264).
 	if h.extensions.voiceID != "" || takesOverVoice(h.modules(), voiceEntry("talk")) ||
 		voiceURL(h.modules(), json.RawMessage(`{"url":"wss://x/v1/live"}`)) != "wss://x/v1/live" ||

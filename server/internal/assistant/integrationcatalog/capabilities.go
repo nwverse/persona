@@ -16,11 +16,15 @@ const builtinModuleKind = assistantwire.IntegrationKind(assistantwire.Capability
 
 // ModuleState pairs a compiled manifest with the saved switch and its admission to the running kernel.
 type ModuleState struct {
-	Manifest modapi.Info
-	Enabled  bool
-	Loaded   bool
-	BootOff  bool
-	Rejected bool
+	manifest modapi.Info
+	enabled  bool
+	loaded   bool
+	bootOff  bool
+	rejected bool
+}
+
+func NewModuleState(manifest modapi.Info, enabled, loaded, bootOff, rejected bool) ModuleState {
+	return ModuleState{manifest: manifest, enabled: enabled, loaded: loaded, bootOff: bootOff, rejected: rejected}
 }
 
 // Capabilities is the view of a single manager's integration graph and module state.
@@ -35,9 +39,9 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 	// Only a compiled module (or an independently registered service such as the Lark gateway) belongs here.
 	moduleFeatures := make(map[string]bool, len(modules))
 	for _, m := range modules {
-		moduleFeatures[m.Manifest.Feature] = true
+		moduleFeatures[m.manifest.Feature] = true
 	}
-	input.Services = slices.DeleteFunc(slices.Clone(input.Services), func(service assistantwire.IntegrationServiceRead) bool {
+	input.services = slices.DeleteFunc(slices.Clone(input.services), func(service assistantwire.IntegrationServiceRead) bool {
 		return service.ModuleFeature != "" && service.Availability.State == assistantwire.IntegrationStateModuleOff &&
 			!moduleFeatures[service.ModuleFeature]
 	})
@@ -49,8 +53,8 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		}
 	}
 	providers := make(map[assistantwire.CapabilityModuleID]assistantwire.IntegrationExtensionRead)
-	for _, ext := range input.Extensions {
-		key := integrationResource(assistantwire.IntegrationKindExtension, ext.ID)
+	for _, ext := range input.extensions.values {
+		key := Resource(assistantwire.IntegrationKindExtension, ext.ID)
 		item, ok := c.items[key]
 		if !ok {
 			continue
@@ -68,7 +72,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		}
 	}
 	for _, m := range modules {
-		id := assistantwire.CapabilityModuleID(m.Manifest.ID)
+		id := assistantwire.CapabilityModuleID(m.manifest.ID)
 		provider := providers[id]
 		if key, ok := c.moduleRoot(m, provider.ID); ok {
 			c.attachModule(key, m, provider.Provider, true)
@@ -77,8 +81,8 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 	}
 	for id, provider := range providers {
 		if provider.Provider.Official {
-			key := integrationResource(assistantwire.IntegrationKindExtension, provider.ID)
-			c.attachModule(key, ModuleState{Manifest: modapi.Info{ID: id.String()}, Enabled: !slices.Contains(off, id.String())}, provider.Provider, false)
+			key := Resource(assistantwire.IntegrationKindExtension, provider.ID)
+			c.attachModule(key, ModuleState{manifest: modapi.Info{ID: id.String()}, enabled: !slices.Contains(off, id.String())}, provider.Provider, false)
 		}
 	}
 	for key, item := range c.items {
@@ -91,33 +95,40 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 }
 
 func capabilityItem(node *integrationNode) assistantwire.CapabilityCatalogItem {
+	availability := node.item.Availability
+	if node.item.RelationshipIssue == assistantwire.IntegrationRelationshipIssueOwnerUnavailable {
+		availability = integrationUnavailable(assistantwire.IntegrationReasonReadFailed)
+	}
 	return assistantwire.CapabilityCatalogItem{
 		Ref: capabilityRef(node.item.Ref), Name: node.item.Name, Origin: assistantwire.CapabilityOrigin(node.item.Origin),
-		Tier: assistantwire.CapabilityTierFeatured, Availability: capabilityAvailability(node.item.Availability),
+		Tier: assistantwire.CapabilityTierFeatured, Availability: capabilityAvailability(availability),
 		RelationshipIssue: assistantwire.CapabilityRelationshipIssue(node.item.RelationshipIssue),
 	}
 }
 
 func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.IntegrationResourceID) (Key, bool) {
-	id := assistantwire.CapabilityModuleID(m.Manifest.ID)
-	key := integrationResource(builtinModuleKind, assistantwire.IntegrationResourceID(id))
+	id := assistantwire.CapabilityModuleID(m.manifest.ID)
+	key := Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))
 	origin := assistantwire.IntegrationOrigin(assistantwire.CapabilityOriginBuiltinModule)
-	if host := m.Manifest.HostTarget; host != nil {
-		target := integrationResource(assistantwire.IntegrationKind(host.Kind), assistantwire.IntegrationResourceID(host.ID))
+	state := integrationAvailable()
+	if host := m.manifest.HostTarget; host != nil {
+		target := Resource(assistantwire.IntegrationKind(host.Kind), assistantwire.IntegrationResourceID(host.ID))
 		if host.Kind == modapi.HostTargetExtension && provider != "" {
-			target.ID = provider
+			target.id = provider
 		}
 		if n := c.book.nodes[target]; n != nil {
 			if n.module == id && c.book.canonical(target) == target {
 				return target, true
 			}
+			state = integrationUnavailable(assistantwire.IntegrationReasonManagedElsewhere)
 		} else {
-			if c.book.Failed(target.Kind) {
+			state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+			if c.book.Failed(target.kind) {
 				return Key{}, false
 			}
 			// A dormant build keeps its host address as long as the address is free. The
 			// placeholder carries only the module switch, with no domain settings sections.
-			if !m.Loaded || host.Kind == modapi.HostTargetExtension {
+			if !m.loaded || host.Kind == modapi.HostTargetExtension {
 				key, origin = target, assistantwire.IntegrationOriginBuiltinService
 				if host.Kind == modapi.HostTargetExtension {
 					origin = assistantwire.IntegrationOriginBuiltinExtension
@@ -125,14 +136,13 @@ func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.Integrat
 			}
 		}
 	}
-	state := integrationAvailable()
 	switch {
-	case !m.Loaded && m.BootOff:
-		state.State = assistantwire.IntegrationStateModuleOff
-	case !m.Loaded || key.Kind != builtinModuleKind:
+	case !m.loaded && m.bootOff:
+		state = assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}
+	case !m.loaded:
 		state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
 	}
-	n := c.book.add(key, m.Manifest.Title, origin, state)
+	n := c.book.add(key, m.manifest.Title, origin, state)
 	n.catalogOnly = true
 	c.items[key] = capabilityItem(n)
 	return key, true
@@ -141,29 +151,29 @@ func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.Integrat
 func (c *Capabilities) attachModule(key Key, m ModuleState, provider assistantwire.IntegrationModuleProvider, compiled bool) {
 	item := c.items[key]
 	lifecycle := assistantwire.CapabilityModuleLifecycle{
-		ModuleID: assistantwire.CapabilityModuleID(m.Manifest.ID),
-		Enabled:  m.Enabled, Loaded: m.Loaded, Compiled: compiled, HotReload: m.Manifest.HotReload,
+		ModuleID: assistantwire.CapabilityModuleID(m.manifest.ID),
+		Enabled:  m.enabled, Loaded: m.loaded, Compiled: compiled, HotReload: m.manifest.HotReload,
 	}
 	if provider.Official {
 		lifecycle.Loaded = provider.Loaded
 	}
-	lifecycle.RestartRequired = compiled && !lifecycle.HotReload && !m.Rejected && m.Enabled == m.BootOff
+	lifecycle.RestartRequired = compiled && !lifecycle.HotReload && !m.rejected && m.enabled == m.bootOff
 	switch {
 	case !compiled:
 		lifecycle.Reason = assistantwire.CapabilityLifecycleReason(i18n.T(c.lang, "extension-catalog.module_from_extension"))
-	case m.Rejected && !provider.Official:
+	case m.rejected && !provider.Official:
 		lifecycle.Reason = assistantwire.CapabilityLifecycleReason(i18n.T(c.lang, "extension-catalog.module_load_failed"))
 	}
-	moduleCategories := make([]assistantwire.IntegrationCategoryID, 0, len(m.Manifest.Categories))
-	for _, id := range m.Manifest.Categories {
+	moduleCategories := make([]assistantwire.IntegrationCategoryID, 0, len(m.manifest.Categories))
+	for _, id := range m.manifest.Categories {
 		moduleCategories = append(moduleCategories, assistantwire.IntegrationCategoryID(id))
 	}
 	item.Categories = appendCategoryIDs(nil, moduleCategories, item.Categories)
-	if tier := assistantwire.CapabilityTier(m.Manifest.Tier); tier.Valid() {
+	if tier := assistantwire.CapabilityTier(m.manifest.Tier); tier.Valid() {
 		item.Tier = tier
 	}
 	item.ModuleLifecycle = &lifecycle
-	item.Contributions = mergeContributions(item.Contributions, m.Manifest)
+	item.Contributions = mergeContributions(item.Contributions, m.manifest)
 	c.items[key] = item
 }
 
@@ -194,19 +204,19 @@ func (c *Capabilities) Incomplete() bool { return len(c.book.readFailed) != 0 }
 
 // MissingSourceFailed distinguishes an absent resource from one whose source never answered.
 func (c *Capabilities) MissingSourceFailed(key Key) bool {
-	if key.Kind == assistantwire.IntegrationKindService && key.ID == "lark" {
+	if key.kind == assistantwire.IntegrationKindService && key.id == "lark" {
 		// The Lark gateway is registered by an extension, unlike the host's other service roots.
 		return c.book.Failed(assistantwire.IntegrationKindExtension)
 	}
-	return c.book.Failed(key.Kind)
+	return c.book.Failed(key.kind)
 }
 
 // ConfigurationAvailable says whether the root has a live domain settings form to read.
 func (c *Capabilities) ConfigurationAvailable(root Key) bool {
-	return root.Kind == assistantwire.IntegrationKindExtension && !c.book.nodes[root].catalogOnly
+	return root.kind == assistantwire.IntegrationKindExtension && !c.book.nodes[root].catalogOnly
 }
 
-func (c *Capabilities) Detail(root Key, config Configuration) assistantwire.CapabilityDetail {
+func (c *Capabilities) Detail(root Key, groups []string, configErr error) assistantwire.CapabilityDetail {
 	node := c.book.nodes[root]
 	out := assistantwire.CapabilityDetail{Item: c.items[root], Sections: []assistantwire.CapabilitySection{}}
 	if node.catalogOnly {
@@ -217,7 +227,7 @@ func (c *Capabilities) Detail(root Key, config Configuration) assistantwire.Capa
 		ref  assistantwire.CapabilityRef
 	}
 	sections := make(map[sectionKey]assistantwire.CapabilitySection)
-	for _, section := range c.book.sections(node, config) {
+	for _, section := range c.book.sections(node, groups, configErr) {
 		kind := assistantwire.CapabilitySectionKindConfiguration
 		switch section.Kind {
 		case assistantwire.IntegrationSectionKindConnection:
@@ -233,16 +243,22 @@ func (c *Capabilities) Detail(root Key, config Configuration) assistantwire.Capa
 		if node.readOnly || out.Item.RelationshipIssue != "" {
 			edit = assistantwire.CapabilitySectionEditReadOnly
 		}
-		value := assistantwire.CapabilitySection{Kind: kind, Ref: ref, Availability: capabilityAvailability(section.Availability), Edit: edit}
+		availability := capabilityAvailability(section.Availability)
+		if out.Item.RelationshipIssue == assistantwire.CapabilityRelationshipIssueOwnerUnavailable {
+			availability = out.Item.Availability
+		}
+		value := assistantwire.CapabilitySection{Kind: kind, Ref: ref, Availability: availability, Edit: edit}
 		if section.CredentialsReadOnly && edit != assistantwire.CapabilitySectionEditReadOnly {
 			value.CredentialsEdit = assistantwire.CapabilitySectionEditReadOnly
 		}
 		key := sectionKey{kind: kind, ref: ref}
 		if previous, ok := sections[key]; ok {
-			// Several legacy routing panels can share an address but differ in edit
-			// access, for example a read-only channel alongside an editable subscription.
+			// Several domain panels can map to the same section of a resource.
 			if previous.Edit != value.Edit {
 				value.Edit = assistantwire.CapabilitySectionEditReadOnly
+				value.CredentialsEdit = ""
+			} else if previous.CredentialsEdit != "" {
+				value.CredentialsEdit = previous.CredentialsEdit
 			}
 			if integrationAvailabilityRank(section.Availability) < integrationAvailabilityRank(assistantwire.IntegrationAvailability{
 				State: assistantwire.IntegrationState(previous.Availability.State), Reason: assistantwire.IntegrationReason(previous.Availability.Reason),
@@ -284,7 +300,7 @@ func appendCategoryIDs(out []assistantwire.IntegrationCategoryID, groups ...[]as
 }
 
 func resourceCategories(node *integrationNode) []assistantwire.IntegrationCategoryID {
-	switch node.key.Kind {
+	switch node.key.kind {
 	case assistantwire.IntegrationKindService, assistantwire.IntegrationKindConnector:
 		if slices.Contains(node.item.Capabilities, assistantwire.IntegrationFilterCapabilityData) {
 			return []assistantwire.IntegrationCategoryID{"data"}

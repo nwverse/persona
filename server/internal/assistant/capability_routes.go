@@ -40,10 +40,13 @@ func (s *Service) readCapabilities(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
 		return
 	}
-	lang := s.botLang(withRequestLang(r).Context())
+	lang := i18n.FromRequest(r)
 	if query := strings.TrimSpace(r.URL.Query().Get("lang")); query != "" {
 		lang = i18n.Resolve(query)
+	} else if lang == "" && s.hub != nil {
+		lang = s.botLang(r.Context())
 	}
+	lang = lang.Or(i18n.Default)
 	ctx, cancel := context.WithTimeout(i18n.With(r.Context(), lang), integrationReadTimeout)
 	defer cancel()
 	sw, err := settings.ReadModuleSwitch(ctx, s.store())
@@ -54,7 +57,7 @@ func (s *Service) readCapabilities(w http.ResponseWriter, r *http.Request) {
 	off := sw.OffFor(s.optInModules())
 	reads := s.integrationReader(true)
 	reads.load(ctx, integrationcatalog.CollectionReads|integrationcatalog.ReadServiceStatus)
-	catalog := integrationcatalog.NewCapabilities(reads.manager, reads.input, s.capabilityModules(off), off, lang)
+	catalog := integrationcatalog.NewCapabilities(reads.manager, reads.input.snapshot(), s.capabilityModules(off), off, lang)
 	if !detail {
 		if catalog.Incomplete() {
 			writeCapabilityUnavailable(w)
@@ -63,13 +66,14 @@ func (s *Service) readCapabilities(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, catalog.Catalog())
 		return
 	}
-	key := integrationcatalog.Key{Kind: assistantwire.IntegrationKind(kind), ID: assistantwire.IntegrationResourceID(r.PathValue("id"))}
+	key := integrationcatalog.Resource(assistantwire.IntegrationKind(kind), assistantwire.IntegrationResourceID(r.PathValue("id")))
 	if root, ok := catalog.Root(key); ok {
-		var config integrationcatalog.Configuration
+		var groups []string
+		var configErr error
 		if catalog.ConfigurationAvailable(root) {
-			config = reads.configuration(ctx, root)
+			groups, configErr = reads.configuration(ctx, root)
 		}
-		apierr.WriteJSON(w, catalog.Detail(root, config))
+		apierr.WriteJSON(w, catalog.Detail(root, groups, configErr))
 		return
 	}
 	if catalog.MissingSourceFailed(key) {
@@ -88,10 +92,8 @@ func (s *Service) capabilityModules(off []string) []integrationcatalog.ModuleSta
 	out := make([]integrationcatalog.ModuleState, 0, len(manifests))
 	for _, manifest := range manifests {
 		id := manifest.ID
-		out = append(out, integrationcatalog.ModuleState{
-			Manifest: manifest, Enabled: !slices.Contains(off, id), Loaded: s.modules.Loaded(id),
-			BootOff: slices.Contains(s.moduleSettings.offAtStart, id), Rejected: s.modules.Rejected(id),
-		})
+		out = append(out, integrationcatalog.NewModuleState(manifest, !slices.Contains(off, id), s.modules.Loaded(id),
+			slices.Contains(s.moduleSettings.offAtStart, id), s.modules.Rejected(id)))
 	}
 	return out
 }
