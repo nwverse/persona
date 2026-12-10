@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -2161,7 +2162,7 @@ const (
 	sessionReviewMachine  = "mac"
 	sessionReviewSource   = "source"
 	sessionReviewSourceWD = "/code/app"
-	sessionReviewPrefix   = sessionReviewPrefixForTest // the review cards' ids start with it
+	sessionReviewPrefix   = sessionreview.ReviewIDPrefix // the review cards' ids start with it
 )
 
 type sessionReviewFixture struct {
@@ -2287,7 +2288,7 @@ func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed st
 	waitFor(t, "the finished session-review card", func() bool {
 		for _, ix := range sessionReviewCards(fx.ft.s) {
 			if strings.Contains(ix.ReviewReport, displayed) {
-				return fx.ft.s.sessionReviewTakingCount() == 0 // sessionReviewTurnEnded took this run before its card
+				return fx.ft.s.sessionReviewComp().TakingCountForTest() == 0 // sessionReviewTurnEnded took this run before its card
 			}
 		}
 		return false
