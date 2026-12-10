@@ -184,7 +184,7 @@ func daemonHost(t *testing.T, daemons ...map[string]any) (*RuntimeHost, *syncBuf
 	rh.logger = log.New(logs, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); rh.waitDone() })
-	if err := rh.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
 	return rh, logs

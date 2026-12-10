@@ -79,7 +79,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	rh1 := testRuntimeHost(t, "v1", filepath.Join(sockDir, "runtime.sock"))
 	rh1.logger = log.New(io.Discard, "", 0)
-	if err := rh1.Listen(ctx1); err != nil {
+	if err := listenTestRuntime(ctx1, rh1); err != nil {
 		cancel1()
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	rh2 := testRuntimeHost(t, "v2", filepath.Join(sockDir, "runtime.sock"))
 	rh2.logger = log.New(io.Discard, "", 0)
 	rh2.SetHandoverPipe(reclaimed)
-	if err := rh2.Listen(ctx2); err != nil {
+	if err := listenTestRuntime(ctx2, rh2); err != nil {
 		cancel2()
 		t.Fatal(err)
 	}

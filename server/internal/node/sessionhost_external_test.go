@@ -302,7 +302,8 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	})
 	next := NewRuntimeHost("test", data, filepath.Join(dir, "runtime.sock"))
 	next.autoCompanions = true
-	next.socket = next.runtimeSocket(t.Context(), nil)
+	wake := make(chan struct{}, 1)
+	next.ctx, next.socketCheck = t.Context(), wake
 	next.setAgyBridge(true)
 	defer next.setAgyBridge(false)
 	next.agy.mu.Lock()
@@ -338,7 +339,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		t.Fatalf("supervising %q pid %d expected %q", gotInstance, gotPID, gotExpected)
 	}
 	select {
-	case <-next.socket.wake:
+	case <-wake:
 	case <-time.After(companionHelloGrace + 2*time.Second):
 		t.Fatal("the adopted companion did not request a socket check while waiting for hello")
 	}

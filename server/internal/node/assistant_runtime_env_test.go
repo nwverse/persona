@@ -859,7 +859,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 	shared.leaseDisconnectGrace = 40 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := shared.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, shared); err != nil {
 		t.Fatal(err)
 	}
 

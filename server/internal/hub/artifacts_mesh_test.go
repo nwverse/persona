@@ -1180,7 +1180,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 	nodeDone := make(chan struct{})
 	go func() {
 		defer close(nodeDone)
-		_ = n.Serve(nodeCtx, nodeIn, nodeOut)
+		_ = n.Serve(nodeCtx, nodeIn, nodeOut, nil)
 	}()
 	hubPeerDone := make(chan struct{})
 	go func() {

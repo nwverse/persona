@@ -569,7 +569,7 @@ func TestAttachStopsOpencodeBridgeOnShutdown(t *testing.T) {
 
 	go func() {
 		defer close(attachDone)
-		attachErr = Attach(ctx, func() (*Node, error) { return nil, io.EOF }, nil, rh)
+		attachErr = attachTestResident(ctx, func() (*Node, error) { return nil, io.EOF }, nil, rh)
 	}()
 
 	select {
@@ -652,7 +652,7 @@ func TestNodeServeStopsOpencodeBridgeOnShutdown(t *testing.T) {
 
 	go func() {
 		defer close(serveDone)
-		serveErr = n.Serve(ctx, pr, io.Discard)
+		serveErr = serveStandalone(ctx, n, DefaultLocalConfig(), pr, io.Discard)
 	}()
 
 	select {

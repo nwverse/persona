@@ -330,7 +330,7 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 		if enable {
 			host.EnableAutoCompanions()
 		}
-		if err := host.Listen(ctx); err != nil {
+		if err := listenTestRuntime(ctx, host); err != nil {
 			t.Fatal(err)
 		}
 		defer host.setAgyDesktopBridge(false)
