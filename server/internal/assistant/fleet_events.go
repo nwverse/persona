@@ -288,7 +288,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
 		}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
-		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
+		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params, s.lineJudged)
 		return out, true, err
 	case assistantwire.NodeGoalWait:
 		var q assistantwire.GoalWaitQuery
@@ -537,7 +537,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return nil, true, err
 			}
 		}
-		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name(), p.Assistant()); err != nil {
+		scene, err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name(), p.Assistant())
+		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
@@ -545,31 +546,32 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if res, refused := s.guestRefuses(ctx, machine, p.SessionID(), p.Name(), p.Guest()); refused {
 			return res, true, nil
 		}
-		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, func(ctx context.Context) mcpdedup.Outcome {
+		run := s.fleet.telemetry.ObserveMCP(scene, p, func(ctx context.Context) proto.ToolResult {
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
-				return mcpdedup.ClassifyResult(s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args()))
+				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()
 				session := s.guestEffectiveSession(ctx, machine, p.SessionID())
 				if res, own := lark.GuestToolCall(ctx, key, session, p.Name(), p.Args()); own {
-					return mcpdedup.ClassifyResult(res)
+					return res
 				}
 				done := lark.GuestToolStep(ctx, key, p.Name())
 				res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), false, p.Origin())
 				done(res.IsError)
-				return mcpdedup.ClassifyResult(res)
+				return res
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
-				return mcpdedup.ClassifyResult(s.roomToolCall(ctx, rec, p.Name(), p.Args()))
+				return s.roomToolCall(ctx, rec, p.Name(), p.Args())
 			}
 			session := s.guestEffectiveSession(ctx, machine, p.SessionID())
 			res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), p.Assistant(), p.Origin())
 			if p.Assistant() {
 				res = s.a2aAttachInTurn(ctx, session, res)
 			}
-			return mcpdedup.ClassifyResult(res)
+			return res
 		})
+		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, run)
 		return res, true, err
 	}
 	if reply, ok, err := s.kernel.Answer(ctx, method, params); ok { // module node methods (kb.cli_put_doc)
@@ -606,7 +608,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
-	s.liveChanged(true)
+	s.fleetLive().LiveChanged(true)
 }
 
 // FleetEvent takes the hub's fleet.* events.
@@ -638,7 +640,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			if c.AppOnline && !wasOnline {
 				go s.ownerAppeared(context.WithoutCancel(ctx), "app_online", "")
 			} else if !c.AppOnline && wasOnline {
-				go s.modules.OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
+				go s.moduleKernel(ctx).OwnerWordsProgress().Presence(time.Now().UTC(), "app_offline") // ownerwords/progress
 			}
 		}
 	case assistantwire.EventMutes:
@@ -650,7 +652,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		for _, m := range s.fleetMachines() {
 			s.publishSessions(m.ID)
 		}
-		s.liveChanged(false)
+		s.fleetLive().LiveChanged(false)
 	case assistantwire.EventPins:
 		var p assistantwire.FleetPins
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
@@ -688,7 +690,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
-		if wp := s.modules.WebPublish(); wp != nil {
+		if wp := s.moduleKernel(ctx).WebPublish(); wp != nil {
 			wp.OnHubEvent(name, params)
 		}
 	default:

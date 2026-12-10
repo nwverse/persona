@@ -63,6 +63,7 @@ GET /api/v1/hub/update/backup-scope # hub installation administration: declared 
 GET /api/v1/hub/update/backups # hub installation administration: owned local recovery snapshots
 GET /api/v1/hub/update/backups/{id}/entries # hub installation administration: owned snapshot metadata
 GET /api/v1/hub/update/history
+GET /api/v1/hub/update/layers/{id} # hub installation administration: the authorized detail of the status layers (titles and refs)
 GET /api/v1/interactions
 GET /api/v1/interactions/history
 GET /api/v1/looks
@@ -139,6 +140,7 @@ GET /i/{code}/docker
 PATCH /api/v1/looks/uploads/{id} # the hub keeps the looks: personas/ is its own directory (look_uploads.go)
 PATCH /api/v1/machines/{mid}/files/entry
 PATCH /api/v1/managers/{id}
+POST /api/v1/admin/cli/bus-token
 POST /api/v1/admin/devices/pair
 POST /api/v1/admin/doctor
 POST /api/v1/admin/login

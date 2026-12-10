@@ -67,6 +67,7 @@ checks, and projection parity on its own schedule. Domain endpoints serve both m
 | `target_override` | Optional detail metadata. Clients can display `topics`, `groups_and_topics`, or `threads` as the precedence hint. Older clients can still edit the default target and follow `settings_url` to `settings/plugins/<id>` or `settings/connectors/feishu-bot`. |
 | `configuration.*.section` | A manifest property can group a field under `connection`, `channel`, `inbox`, or `advanced`. Omitted or empty keeps the existing form valid. Older clients ignore the returned form hint. Extensions declaring the hint need a matching minimum hub version in `engines.persona` for install-time validation. |
 | `integrations_projection_v1` | A connected assistant names it in `manager.hello`. A hub that serves the projection publishes `integrations_projection_v1: true` on that assistant's entry in `GET /api/v1/managers`. With the field absent, use the existing settings reads for the same assistant. Older clients keep their existing read and write routes. |
+| `capabilities_catalog_v1` | An updated hub exposes this on the selected assistant's manager roster entry when its live capability list includes it. Use the catalog and detail at `/api/v1/assistant/capabilities` with full access. If the roster flag is absent for an online assistant, use its existing Integrations and Modules reads. A refusal or outage stays with that assistant. Scoped guest probes keep their original response. |
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
 
@@ -1007,14 +1008,15 @@ On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer
 ### The owner's close while an Agent still runs (#25811)
 
 Done or Pass pressed in an app closes the task at once; the manager no longer asks through a permission card in the
-main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}`,
-`POST /todos/{id}/accept` and `POST /todos/{id}/asks/{ask}/answer`. No new route or capability.
+main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}` and
+`POST /todos/{id}/accept`. No new route or capability.
 
 | Pair | What happens |
 | --- | --- |
 | New client, new manager | The task closes at once; the client says what its Agent still runs, with View and Undo. |
 | New client, older manager | The manager still raises its permission card in the main chat and waits up to 45 s; no reply carries `still_running`, so the client says nothing more than it did. |
 | Older client, new manager | The task closes at once; the older client ignores `still_running` and shows its usual "Done". |
+| Asks answer, any versions (#26342) | No reachable manager state emitted `still_running` on `POST /todos/{id}/asks/{ask}/answer`; #26342 removes the member from `TodoAskAnswered`. An older manager never sent it there either, so every client and manager pairing behaves as before; PATCH and `/accept` keep `still_running`. |
 
 ## Outbound sender selection and `outbound_send`
 

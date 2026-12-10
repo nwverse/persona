@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -32,7 +33,7 @@ import (
 //   - each Agent's state as the apps get it — the unified state, "Needs you", "Unread" / "Seen", the work and todos it shows —
 //     and the session lists (this file, fleet_sessions.go, fleet_seen.go);
 //   - the pushes and the Live Activity's content: when a finished turn is worth a push, a card's push, what the
-//     activity shows (fleet_push.go, fleet_live.go);
+//     activity shows (fleet_push.go, internal/assistant/fleetlive);
 //   - the nodes' MCP tools and assistant.lark (fleet_tools.go).
 //
 // The hub is told what the apps need (assistantwire fleet.*: the lists, the pending interactions, the fleet, the
@@ -178,10 +179,10 @@ type fleetBook struct {
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told (fleet_live.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
 
 	started  sync.Once
-	loops    sync.WaitGroup // expireLoop and liveLoop (fleetStart)
+	loops    sync.WaitGroup // expireLoop and the live loop (fleetStart)
 	restored sync.Once      // the first reconnect and the first arriving card both wait for prior-process cleanup
 
 	q         fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
@@ -189,6 +190,7 @@ type fleetBook struct {
 	follows   map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
 	unsettled map[[2]string]bool // follows the devices did not take (fleet_follow.go): the next follow asks them again
 	mcpOps    mcpdedup.Deduper
+	telemetry *tooltelemetry.Component
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -354,6 +356,36 @@ func (g guardedStore) AlwaysAllowed(ctx context.Context, session string, keys []
 	return g.st.AlwaysAllowed(ctx, session, keys)
 }
 
+// commandFamilyStore is the optional global command-family grant store (db.DB keeps it; an in-memory
+// or partial test store may not).
+type commandFamilyStore interface {
+	AllowCommandFamilies(ctx context.Context, tool string, families []string) error
+	CommandFamiliesAllowed(ctx context.Context, families []string) (bool, error)
+}
+
+// commandFamilies returns the family store when the backing store keeps it, else nil.
+func (s *Service) commandFamilies() commandFamilyStore {
+	st, ok := s.store().(commandFamilyStore)
+	if !ok {
+		return nil
+	}
+	return guardedFamilyStore{st}
+}
+
+// guardedFamilyStore mirrors guardedStore: a test store that embeds a partial interface may panic on the
+// missing family methods; a panic here is reported as the store being unavailable.
+type guardedFamilyStore struct{ st commandFamilyStore }
+
+func (g guardedFamilyStore) AllowCommandFamilies(ctx context.Context, tool string, families []string) (err error) {
+	defer guard(&err)
+	return g.st.AllowCommandFamilies(ctx, tool, families)
+}
+
+func (g guardedFamilyStore) CommandFamiliesAllowed(ctx context.Context, families []string) (ok bool, err error) {
+	defer guard(&err)
+	return g.st.CommandFamiliesAllowed(ctx, families)
+}
+
 func (g guardedStore) MarkSeen(ctx context.Context, machine, session string, at time.Time) (err error) {
 	defer guard(&err)
 	return g.st.MarkSeen(ctx, machine, session, at)
@@ -417,7 +449,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 		loops, stop := context.WithCancel(ctx)
 		context.AfterFunc(s.runCtx(), stop)
 		s.fleet.loops.Go(func() { s.expireLoop(loops) })
-		s.fleet.loops.Go(func() { s.liveLoop(loops) })
+		s.fleet.loops.Go(func() { s.fleetLive().Loop(loops) })
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)

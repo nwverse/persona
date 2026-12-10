@@ -582,6 +582,7 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 | opencode (`opencode` / `opencode-<pid>`) | `integrations/opencode`: embedded `persona-opencode-runtime` ACP companion (`companion.mjs`, auto-supervised by `personad` via `server/internal/node/opencodebridge.go` when `opencode` is installed and no external companion or `opencode serve` plugin is connected; `start`, `models`, `modes`, `assistant: true` with loopback HTTP MCP proxy, lazy/idle ACP cleanup, reads 1.x & 2.x `opencode.db`) and opencode server plugin (`index.js`, one connection per `opencode serve` process, merges with herdr TUI panes) | `docs/integrations/opencode.md` |
 | Grok CLI (`grok-chat`) | `integrations/grok/companion.mjs`: optional standalone ACP companion with assistant tools, permission hooks, native renaming and restart recovery; also lists conversations started in a terminal (read-only while the terminal holds them). Outside the assistant's directories it lists only those and the conversations it started or continued, so a session another client opened through ACP (an Orca chat, a Paseo agent or one of Paseo's helper calls) is left to that client (#20079) | `integrations/grok/README.md` |
 | Hermes Agent (`hermes`) | `integrations/hermes/companion.mjs` provides an opt-in workspace launcher via the official `hermes acp` transport | `integrations/hermes/README.md` |
+| Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: opt-in workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always) | `integrations/kiro/README.md` |
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
 | Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
@@ -889,6 +890,17 @@ for the live pane only. The companion uses its loaded session to answer whether 
 work. Without a companion row, the pane reads its local export. The node links a task log when
 the local export names the corresponding file in that conversation's task directory.
 
+When the export confirms the foreground reply and only background tasks keep the ACP prompt open, the companion
+publishes the foreground turn as done. A task completion message starts a new foreground round. The next matching
+reply can settle that round, and the companion can deliver the head of the queue through the loaded worker when its
+options match. The tasks keep running and the hub can deliver relays during this background wait.
+
+The companion includes `agy_acp_pid` in its local session update when the foreground is done and background work
+remains. The node checks that the worker belongs to the companion, then samples its command processes and each
+remaining shell's task log. A quiet shell-only session can report `background_waiting`. After ten minutes without
+observed CPU use or new task output, it reports `background_stalled_since`. An intentional waiter keeps the waiting
+state. Foreground work, CPU activity and new log output clear the stall.
+
 A session is listed `unknown` when the evidence cannot say working, idle or done (`transcriptState` in
 `integrations/antigravity/lib/map.js`). It is never guessed as idle: an idle native summary closes a turn only when its
 step count covers the last exported step (or when both the export and an idle summary have zero steps). A freshly
@@ -1032,8 +1044,15 @@ with `node integrations/antigravity/install.mjs` and supervise
 `node ~/.persona/runtime-packages/persona-antigravity-runtime/current/antigravity/companion.mjs` under launchd / systemd.
 When run from that store without `--no-update`, the companion reports `persona-antigravity-runtime` in `runtime.hello`,
 installs the version `personad` carries as the new `current` ("Auto-update (optional)" above), waits for active ACP turns,
-availability probes, rewinds and phone permission cards to finish, then stops `agy acp` and exits so its supervisor restarts
-it on the new code; direct launches outside the store leave self-update off. The companion connects to the node's runtime
+availability probes, rewinds, phone permission cards and finite background work to finish, then stops `agy acp` and exits so
+its supervisor restarts it on the new code; direct launches outside the store leave self-update off. Finite background work
+is what the node's drain counts above, found in every session an `agy acp` process has loaded (`acpFiniteBackground`): a
+command matched to its call, a workflow, a subagent, never a `schedule`, and only tasks started after that process did
+(#17138), since stopping the process stops them all; an unreadable summary database counts as work, as in the
+stalled-prompt recovery. `updateDrainMaxMs` (10 minutes by default) still bounds that wait. The same work keeps the
+process when it would be replaced for being stale (such as after agy reported a quota or sign-in error; a new sign-in still
+replaces it once `signInGraceMs` ends) or when an Assistant switches
+channel, and the next turn runs on the old process until the work ends (#17200). The companion connects to the node's runtime
 socket, lists CLI transcripts, and uses `agy acp` for terminal-less session creation, sending and interruption. It can also
 serve as an assistant backend through the optional assistant contract above. It requires an installed, authenticated `agy`
 with ACP support; `--agy-bin`, `--agy-dir`, `--personad-bin`, `--socket`, `--no-update` and `--parent-stdin` override the
