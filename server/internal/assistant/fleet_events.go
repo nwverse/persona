@@ -46,6 +46,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 	if event == "session.items" {
 		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
 		s.topics().ItemsChanged(machine, params)
+		s.observeToolItems(machine, params, SessionItems{})
 	}
 	if !s.fleetOn() {
 		return true
@@ -690,7 +691,8 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
-		if wp := s.moduleKernel(ctx).WebPublish(); wp != nil {
+		// Settlement belongs to the manager's port, including work admitted before a live switch.
+		if wp := s.moduleRuntime.Current().Kernel().WebPublish(); wp != nil {
 			wp.OnHubEvent(name, params)
 		}
 	default:

@@ -306,7 +306,7 @@ func (r *Reader) machineOf(ctx context.Context, machine string) (string, error) 
 		return "", nil
 	}
 	canonical := r.host.Canonical(machine)
-	for _, d := range r.host.Devices(ctx) {
+	for _, d := range r.host.DeviceList(ctx) {
 		if d.ID == machine || d.ID == canonical || strings.EqualFold(d.Name, machine) {
 			return d.ID, nil
 		}
@@ -327,7 +327,7 @@ func (r *Reader) targets(ctx context.Context, from time.Time) []ownerTarget {
 	}
 	names := map[string]string{}
 	var machines []string
-	for _, d := range r.host.Devices(ctx) {
+	for _, d := range r.host.DeviceList(ctx) {
 		names[d.ID] = cmp.Or(d.Name, d.ID)
 		machines = append(machines, d.ID)
 	}
@@ -409,7 +409,7 @@ func (r *Reader) keepScan(key ownerScanKey, sc *ownerScan) {
 // sc.done.
 func (r *Reader) scan(ctx context.Context, key ownerScanKey, targets []ownerTarget, sc *ownerScan) {
 	offline := map[string]string{}
-	for _, d := range r.host.Devices(ctx) {
+	for _, d := range r.host.DeviceList(ctx) {
 		if !d.Reachable {
 			offline[d.ID] = cmp.Or(d.Name, d.ID)
 		}
