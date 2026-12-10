@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -58,13 +59,16 @@ func startStreamingExtension(t *testing.T, sock string) {
 	t.Cleanup(func() { _ = srv.Close() })
 }
 
-// heldServer serves hub's routes over HTTP/1.1 only, as the plain listener and a front proxy reach the hub, with the end
-// of each request body held back until the answer has started (testkit.HoldBodyEnd).
-func heldServer(t *testing.T, hub *voiceMeshHub) *httptest.Server {
+// heldServer serves hub's routes as its listeners do (idleBodies(h.routes()), public.go) over HTTP/1.1 only, as the
+// plain listener and a front proxy reach the hub, with the end of each request body held back until the answer has
+// started (testkit.HoldBodyEnd). public marks its connections as a public front proxy's; otherwise they are loopback.
+func heldServer(t *testing.T, hub *voiceMeshHub, public bool) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(testkit.HoldBodyEnd(idleBodies(hub.h.routes())))
-	srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
-		return context.WithValue(ctx, publicProxyKey{}, true)
+	if public {
+		srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, publicProxyKey{}, true)
+		}
 	}
 	srv.StartTLS() // EnableHTTP2 is off: HTTP/1.1
 	t.Cleanup(srv.Close)
@@ -75,8 +79,10 @@ func heldServer(t *testing.T, hub *voiceMeshHub) *httptest.Server {
 // with the body. The transport reads a body up to its length and then once more to see it end; on a busy machine the
 // answer could come in between, and Go's HTTP/1 server closed the body as the answer's first bytes went out: the second
 // read failed, the transport dropped its connection and the answer was cut off. testkit.HoldBodyEnd makes that order
-// certain: before the fix each case here failed. The extension's own proxy in the manager is extmgr's
-// TestRelayedBodyOutlivesTheAnswer.
+// certain: before the fix each case here failed. Each case runs through the handler the hub's listeners (or its peer
+// server) serve, so every wrapper between the server and the proxy is in the way: one that hid full duplex from
+// http.ResponseController (a missing Unwrap) turns the cases through it red. The extension's own proxy in the manager
+// is extmgr's TestRelayedBodyOutlivesTheAnswer.
 func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 	sock := filepath.Join(shortTempDir(t), "stream.sock")
 	startStreamingExtension(t, sock)
@@ -92,25 +98,41 @@ func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 		st, _ := center.do(t, http.MethodGet, "/api/v1/machines", memberTok, "")
 		return st == http.StatusOK
 	})
-	memberHeld, centerHeld := heldServer(t, member), heldServer(t, center)
+	// The center's side of the mesh: the handler the peer server serves the streams other hubs open with (peer_http.go).
+	peerHeld := httptest.NewServer(testkit.HoldBodyEnd(http.HandlerFunc(center.h.servePeerHTTP)))
+	t.Cleanup(peerHeld.Close)
+	fromMember := map[string]string{hdrPeerTTL: strconv.Itoa(meshTTL), hdrPeerSource: "lan 127.0.0.1 tls"}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	t.Cleanup(client.CloseIdleConnections)
 
-	for _, c := range []struct {
+	type relayCase struct {
 		name, base, token, path string
 		body                    int
-	}{
-		// memberForward → meshForwardTo (peer_http.go): the mesh's proxy streams every body.
-		{"a member passes a request on to its center", memberHeld.URL, memberTok, "/api/v1/extensions/voice/stream", 64},
-		// serveMemberVoiceRoute (voice_fallback.go) keeps /speak bodies up to voiceSpeakBodyLimit; a larger one streams.
-		{"a member passes a large /speak on to its center", memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", voiceSpeakBodyLimit + 1},
-		// relayTo (extensions_link.go) keeps bodies up to relayRetryBodyLimit for a retry; a larger one streams.
-		{"a hub relays a large body to its manager", centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1},
-	} {
+		header                  map[string]string
+	}
+	var cases []relayCase
+	for _, public := range []bool{true, false} {
+		where := map[bool]string{true: " (public)", false: " (this computer)"}[public]
+		memberHeld, centerHeld := heldServer(t, member, public), heldServer(t, center, public)
+		cases = append(cases,
+			// memberForward → meshForwardTo (peer_http.go): the mesh's proxy streams every body.
+			relayCase{"a member passes a request on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/stream", 64, nil},
+			// serveMemberVoiceRoute (voice_fallback.go) keeps /speak bodies up to voiceSpeakBodyLimit; a larger one streams.
+			relayCase{"a member passes a large /speak on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", voiceSpeakBodyLimit + 1, nil},
+			// relayTo (extensions_link.go) keeps bodies up to relayRetryBodyLimit for a retry; a larger one streams.
+			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, nil})
+	}
+	// relayTo again, for a request a member passed on: through the center's peer chain, not its listeners'.
+	cases = append(cases, relayCase{"a center relays a large body a member passed on", peerHeld.URL, centerTok,
+		"/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, fromMember})
+	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for i := range 2 {
 				req, _ := http.NewRequest(http.MethodPost, c.base+c.path, bytes.NewReader(bytes.Repeat([]byte{'x'}, c.body)))
 				req.Header.Set("Authorization", "Bearer "+c.token)
+				for k, v := range c.header {
+					req.Header.Set(k, v)
+				}
 				res, err := client.Do(req)
 				if err != nil {
 					t.Fatalf("request %d: %v", i, err)

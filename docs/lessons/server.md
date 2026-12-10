@@ -15,8 +15,11 @@ machine: a voice extension's streamed `/speak` was cut off this way behind the m
   full duplex.
 - A body already read into memory (`bytes.Reader`) is safe: the second read is the reader's own EOF. The hub's relay to a
   manager keeps bodies up to 1 MiB this way, but a larger one, or one with an idempotency key, streams.
-- To test it, serve the handler with `testkit.HoldBodyEnd`: it holds any read after the body's last byte until the answer
-  has been flushed, so the order a busy machine may hit becomes certain.
+- To test it, serve the handler the server really serves (the whole chain of wrappers) with `testkit.HoldBodyEnd`: it
+  holds any read after the body's last byte until the answer has started on the connection, so the order a busy machine
+  may hit becomes certain, and a wrapper that hides full duplex turns the test red.
+- An answer kept in a buffer until the proxy is done (`extmgr`'s `bufferedAnswer`, the hub's `bufferedWriter`) needs no
+  full duplex: nothing reaches the connection while the proxy still reads the body.
 
 ## Content from another service reaches jsonb with U+0000 in it (2026-12-09, #27789)
 
