@@ -254,7 +254,10 @@ only the prompt and the answer travel.
   through", failures in the window show beside the status ("Recent: 2 of 6 failed"), and a tripped breaker's status
   is red (open) or orange (half open). `circuit.last_failure` is the last failure's one line (`ai.LogReason`) and
   `last_failure_kind` what it ran into, which the hub tells from the error itself, never its text
-  (`purposeFailureKindFor`: `timeout`, `truncated`, `rate_limit`, `auth`, `upstream`, `other`). The row's **?** and
+  (`purposeFailureKindFor`: `timeout`, `truncated`, `rate_limit`, `auth`, `upstream`, `other`). The live window excludes
+  caller cancellation, a model refusal, a missing configuration and unsupported image input; an excluded half-open
+  probe only releases its probe generation. The separate 7-day usage accounting still records a completed refused call
+  as a failure. The row's **?** and
   the editor show both, and suggest a lower effort when the purpose runs at the highest (`xhigh`, `max`) and ran out
   of time or output. The Apple and Android apps do not show it yet.
 - **How it runs and isolation guarantees**: the node runs the launcher in a fresh `persona-check-*` temporary directory
