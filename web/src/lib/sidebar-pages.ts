@@ -39,19 +39,33 @@ const isExtensionPage = (k: string) => k.startsWith("p:");
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
 
+/** Older Harmony clients saved their native space keys in the shared arrangement. */
+function pageKey(key: string): string {
+  if (key === "knowledge") return "kb";
+  if (key === "schedules") return "routines";
+  return key;
+}
+
+const pageKeys = (v: unknown): string[] => [...new Set(strings(v).map(pageKey))];
+
 /** Choices as stored or as the hub sends them. Preserve fields this client does not edit for the next full pages write. */
 export function readPrefs(v: unknown): SidebarPrefs {
   if (!v || typeof v !== "object" || Array.isArray(v)) return NONE;
   const { order, shown, hidden, more, groups, assign, removed, ...other } = v as Record<string, unknown>;
-  const p: SidebarPrefs = { ...other, order: strings(order), shown: strings(shown), hidden: strings(hidden) };
+  const p: SidebarPrefs = { ...other, order: pageKeys(order), shown: pageKeys(shown), hidden: pageKeys(hidden) };
   const groupList = (Array.isArray(groups) ? groups : [])
     .filter((g): g is PageGroup => typeof g?.id === "string")
     .map(({ title, ...group }) => (title ? { ...group, title: String(title) } : group));
-  const assignments = Object.entries(assign && typeof assign === "object" ? assign : {}).filter((e): e is [string, string] => typeof e[1] === "string");
+  const assignments = new Map<string, string>();
+  for (const [key, group] of Object.entries(assign && typeof assign === "object" ? assign : {})) {
+    if (typeof group !== "string") continue;
+    const canonical = pageKey(key);
+    if (key === canonical || !assignments.has(canonical)) assignments.set(canonical, group);
+  }
   const removedIds = strings(removed);
   if (typeof more === "boolean") p.more = more;
   if (groupList.length) p.groups = groupList;
-  if (assignments.length) p.assign = Object.fromEntries(assignments);
+  if (assignments.size) p.assign = Object.fromEntries(assignments);
   if (removedIds.length) p.removed = removedIds;
   return p;
 }
