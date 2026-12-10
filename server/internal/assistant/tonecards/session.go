@@ -51,8 +51,10 @@ func (s Session) Origin(origin, ref, ext string) Session {
 	return s
 }
 
-// The origins (proto.Session.Origin, assistant/origins.go and recording.go) whose conversations the owner reads.
-var ownerOrigins = map[string]bool{"user": true, "channel": true, "aside": true, "weekly_review": true, "meeting_followup": true}
+// The origins (proto.Session.Origin, assistant/origins.go and recording.go) whose conversations the owner reads. A
+// channel's own conversation is not one: one a public mention started answers people as the owner, and nothing kept
+// tells it from the owner's own chat on that channel once that turn is over, so it carries no card (fail closed).
+var ownerOrigins = map[string]bool{"user": true, "aside": true, "weekly_review": true, "meeting_followup": true}
 
 // place is where the conversation speaks, false for one that never carries a card. In order: anything unknown, a
 // guest, the background supervisor (its rounds too) and a turn answering a public mention never (that turn's message
@@ -98,7 +100,7 @@ func (s Session) place() (assistantwire.TonePlace, bool) {
 // conversation's block, rendered as covering only notification and card text, unless both together pass ToneBlockMost.
 func (c *Component) SessionBlock(ctx context.Context, s Session) (block, owner string, carries bool) {
 	place, ok := s.place()
-	if !ok || !c.HasCards(ctx) {
+	if !ok || c.Revision(ctx) == 0 { // nothing ever saved; once a set was, an empty one clears with ""
 		return "", "", false
 	}
 	res := c.Resolve(ctx, place)

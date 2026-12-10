@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +148,14 @@ func TestFirstSaveMakesTheDefaultBindings(t *testing.T) {
 	}
 	if len(h.changed) != 1 || h.changed[0] != 1 {
 		t.Fatalf("Host.Changed = %v, want [1]", h.changed)
+	}
+	// The owner clears every binding of the cards they keep: a later edit does not bring the defaults back.
+	cleared := commit(t, c, "persona.example", assistantwire.ToneProposal{Base: set.Revision, Bindings: &assistantwire.ToneBindingsChange{}})
+	edited := ownerDraft()
+	edited.ID, edited.Rules = set.Cards[slices.IndexFunc(set.Cards, func(c assistantwire.ToneCard) bool { return c.Name == "Briefly" })].ID, "Even shorter."
+	if again := commit(t, c, "persona.example", assistantwire.ToneProposal{Base: cleared.Revision,
+		Cards: []assistantwire.ToneCardDraft{edited}}); len(again.Bindings) != 0 {
+		t.Fatalf("defaults came back after the owner cleared them: %+v", again.Bindings)
 	}
 }
 

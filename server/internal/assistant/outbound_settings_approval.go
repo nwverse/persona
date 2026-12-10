@@ -210,7 +210,7 @@ func (s *Service) ownerSettingsCard(ctx context.Context, prefix, summary string,
 	s.fleet.mu.Lock()
 	active := 0
 	for _, p := range s.fleet.interactions {
-		if outboundSettingsCard(p.ix) && now.Before(p.ix.ExpiresAt) {
+		if outboundSettingsCard(p.ix) && strings.HasPrefix(p.ix.ID, prefix) && now.Before(p.ix.ExpiresAt) { // each kind its own budget
 			active++
 			if !p.claimed && bytes.Equal(p.ix.ToolInput, raw) {
 				s.fleet.mu.Unlock()
@@ -219,7 +219,7 @@ func (s *Service) ownerSettingsCard(ctx context.Context, prefix, summary string,
 		}
 	}
 	s.fleet.mu.Unlock()
-	if active >= 64 {
+	if active >= 64 || prefix == toneProposalCardPrefix && active >= 8 { // an extension's tone proposals never crowd out settings
 		return ix, errors.New("too many pending outward-message approvals")
 	}
 	ix = s.ownCard(ctx, proto.Interaction{ID: prefix + rand.Text(),

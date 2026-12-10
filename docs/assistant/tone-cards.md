@@ -40,7 +40,7 @@ A **surface** is where Persona speaks. It also fixes **who** speaks; a card neve
 
 | Surface | Speaker | What it covers |
 | --- | --- | --- |
-| `main_chat` | Persona to the owner | The main chat, directions (leaders), and the conversations the owner opened or reads: side chats, asides, channel chats with the owner, weekly review and meeting follow-up conversations |
+| `main_chat` | Persona to the owner | The main chat, directions (leaders), and the conversations the owner opened or reads: side chats, asides, weekly review and meeting follow-up conversations. A channel's own conversation other than the main chat carries no card in v0.1: one a public mention started answers people as the owner, and nothing kept tells it apart once that turn is over |
 | `briefing` | Persona to the owner | A scheduled task's run in its own conversation |
 | `voice` | Persona to the owner | A live voice call with the owner |
 | `push` | Persona to the owner | Notification and card text the model writes for the owner (`notify_user`, `ask_user`) |
@@ -161,8 +161,9 @@ be internal, and at least **5** (`familiarDaysUnknownReach`) when its reach is u
 
 ## Default bindings
 
-The first save that starts with no bindings and brings none of its own makes the default bindings from each card's
-`default_use`:
+The first card makes the default bindings: a save that starts with no card and no binding and brings no bindings of
+its own makes them from each card's `default_use` (an owner who clears the bindings of cards they keep does not get
+them back on a later edit):
 
 | `default_use` | Bindings made |
 | --- | --- |
@@ -227,14 +228,21 @@ neither rules nor examples renders nothing. One rendered block holds at most 600
 `answer_again`, logical switches and the compaction refresh). There the manager classifies the conversation, resolves
 its place and sets the node parameter `style_instructions` to the rendered block. Owner-facing places are
 `{surface, audience: owner, channel: app, conversation: <session id>}` in the owner's language. The parameter is left
-out entirely (the node keeps what it had) while there are no cards, when the node does not announce
-`assistant_style_instructions`, and for every conversation that is never a surface. Once any card exists it is always
-sent, `""` included, so a removed card clears.
+out entirely (the node keeps what it had) while no set was ever saved, when the node does not announce
+`assistant_style_instructions`, for every conversation that is never a surface, and for the AI twin while the Inbox's
+book is busy. Once a set has been saved it is always sent, `""` included, so a removed card clears, the last card
+retired too. The key never enters a logical send's durable input or its idempotency hash.
 
 The push surface rides the same block: when `{surface: push}` resolves to the conversation's own card, the block says
 it also covers notification and card text; when it resolves to no card, it does not; when it resolves to a different
-card, that card's block, saying it covers notification and card text, follows the conversation's, as long as the
-conversation has a card of its own and both fit in one block (6000 characters).
+card, that card's block follows the conversation's (or stands alone when the conversation has none), saying it covers
+only notification and card text and not the replies, as long as both fit in one block (6000 characters).
+
+A turn that answers a public mention leaves the conversation's slot as it is: the mention's own message carries the
+`channel_reply` card for that reply (below), so the slot of the main chat never flips for one mention. The AI twin's
+slot carries only the owner's override for its item's conversation or person (the item's place, from
+`ownerstyle.TonePlace`); a less specific card reaches it through the owner-style chain in its first message, after the
+owner's own recent lines and the knowledge base's profile ("Outward drafting"), so its slot is `""` otherwise.
 
 The node keeps the text per conversation through resumes, compactions, branches, rounds and rewinds, and joins it after
 the supervision policy, separated by a blank line, into the one system-layer text: Claude's single
@@ -259,9 +267,14 @@ settles; an idle one resumes in a new process) and joins the policy only on the 
 supervision relay stay as they were.
 
 **Single model calls.** An Inbox reply draft carries the block in its system prompt; the AI twin gets it in its
-`style_instructions` slot and its first message; tone adapt carries it in its system prompt for the owner's-voice
-direction only, and output that leaks the card's tag is rejected. Extensions read a resolution with the block ready
-to use ("Extensions" below).
+first message (and an override in its `style_instructions` slot); tone adapt carries it in its system prompt for the owner's-voice
+direction only, and output that leaks the card's tag is rejected. A public mention's message carries the block in its
+own context block right after the public caution (`channel/mention_message.md`), resolved at `channel_reply` with the
+channel, the chat as the conversation and the chat shape as the only signal. A live voice call reads its block from
+`GET /api/v1/style/resolve` (`surface=voice`, audience owner, channel voice, the bound conversation) while its upstream
+socket connects, within the snapshot budget, and puts it before the owner's voice notes; meeting calls, dictation and
+read-aloud get no card, and a failed read keeps the call's last good answer. Extensions read a resolution with the
+block ready to use ("Extensions" below).
 
 ## Outward drafting
 
@@ -292,7 +305,9 @@ resolve returns the new card.
 | --- | --- |
 | Inbox drafts, tone adapt | The next call |
 | Owner-facing conversations on Claude | The next message, through the snapshot section. Claude keeps a resumed conversation's system prompt until it is compacted (`docs/assistant/assistant.md`, "Live snapshots and prefix caching"), so the new `--append-system-prompt` text itself takes over at the next compaction or in a new conversation |
-| As-owner conversations on Claude (AI twin, channel replies) | The next compaction or a new conversation: they have no snapshot section |
+| As-owner conversations on Claude (the AI twin's override, `lark_agent` and extension conversations) | The next compaction or a new conversation: they have no snapshot section |
+| A public mention's reply | The next mention: the card is in the message |
+| A live voice call | The call's next upstream session: a new call, a reconnect or a wake |
 | Codex | `developerInstructions` are sent on `thread/start` and `thread/resume`; whether a resumed thread's model reads a changed value is not measured, so owner-facing conversations also rely on the snapshot section |
 | Runtimes announcing `supervision_policy` | The next `session.send`, which carries the joined text |
 | Extensions and programs reading the HTTP route | Their next resolve |
@@ -309,8 +324,9 @@ resolve returns the new card.
 `GET /api/v1/style/resolve` answers the same as `style.resolve` for programs holding a full token (such as the voice
 program) or the `style.read` scope; its query parameters are `surface`, `audience`, `channel`, `setting`, `conversation`,
 `contact`, `lang`, `chat`, `members`, `owner_days` and `reach`. The hub lists `style_cards` in `hub.capabilities`
-when it answers these calls. Both scopes are granted by name only: a legacy full-hub grant does not include them
-(`server/internal/extwire/style_scopes.go`). The answer's `setting` is the one the place resolved with, given or
+when it answers these calls. `style.write` is granted by name only; `style.read` is also covered by the legacy
+full-hub grant, since it reads less than `assistant.read`, which that grant has (the built-in voice program reads its
+card that way) (`server/internal/extwire/style_scopes.go`, `server/internal/extension/scopes.go`). The answer's `setting` is the one the place resolved with, given or
 derived, and `block` is the card inside the guardrail, ready to put in a prompt verbatim; both are empty when they do
 not apply. A refused change carries `tone_conflict` or `tone_invalid`. The extension rows and every error are in
 `docs/extensions/extensions.md` ("Tone cards").
@@ -322,7 +338,10 @@ which conversation it is about when it names one. It reuses the outward-settings
 `ix_tone_proposal_`): its decision class is outward when the change reaches a surface that writes as the owner, and the
 owner-knows class otherwise. It is never approved by autonomy or by an extension: only the owner's own answer resolves
 it. Allow saves the change as the next revision; if another change was saved first, the card fails and
-`style.proposal` says why. Deny saves nothing. An unanswered card expires after 24 hours.
+`style.proposal` says why. A change that was saved but whose card was not finished (an Allow at the last moment, a
+failed write) reads as applied: allowing it again saves nothing more, and `style.proposal` answers `applied`. Deny saves
+nothing. An unanswered card expires after 24 hours. At most 8 tone proposals wait at once, on their own budget apart
+from the outward-message settings' cards.
 
 **What a persona extension calls.** It reads `style.current` for the base revision and the existing cards. To learn
 each register from matching history it resolves the places its history comes from with `style.resolve` and sorts the
@@ -336,7 +355,11 @@ the current set and proposes again.
 `channel: lark`, `conversation: lark:<chat id>`, `contact: lark:<user id>` for a direct chat, and the signals it knows:
 the chat type as `chat` (`announcement` for an announcement or broadcast group), the member count, the owner's days and
 `reach: external` for an external or cross-tenant chat. It puts `block` into its prompt as it is, or nothing when the
-answer has no card. Whatever it leaves out counts as unknown and moves the setting toward the formal one.
+answer has no card. Whatever it leaves out counts as unknown and moves the setting toward the formal one. It does this
+for prompts it renders outside a Persona conversation's system layer (an automatic reply in a guest conversation, a
+draft); a conversation it starts as `lark_agent` or `extension` already carries a card in its system layer (with no chat
+facts: the `public_professional` one), so its turns should not paste a second block, and it removes any hard-coded
+style line (language, length, tone) from those prompts so the card and the owner's language decide.
 
 ## The assistant's name
 
@@ -352,9 +375,8 @@ guardrail names the assistant by it.
 
 ## Limits in v0.1
 
-- A live voice call carries no card: the voice templates take only the assistant's name (`Assistant`), and the voice
-  program neither fills it nor reads `GET /api/v1/style/resolve` yet, so a call still speaks as "Persona" and the
-  `voice` surface is reachable only through the route.
+- A voice call on protocol 1 sends no conversation, so only bindings without a conversation reach it; read-aloud
+  takes the assistant's name from the last call's read.
 - Meetings, guests and the Lark bot's proxy replies (Persona speaking to others for the owner) are not wired: those
   conversations and replies get no card.
 - A scheduled task delivered into an existing conversation (the main chat, a direction, a side chat) uses that
@@ -364,9 +386,12 @@ guardrail names the assistant by it.
   fixed.
 - Inbox items carry no member count, so an Inbox group is `large_group` at least; and Lark is never guessed internal,
   so a Lark direct chat needs 5 days of the owner's lines to be `familiar`.
-- The AI twin's system layer is resolved without its item's chat (audience `group`, no conversation, no signals), so
-  it takes the `public_professional` card; the card for the item's own place reaches the twin through the owner-style
-  chain in its first message ("Outward drafting").
+- The AI twin's first message is where its chain runs, so after a compaction only an override (its slot) remains.
+- The assistant's name from a look package is cleaned to one line of at most 64 characters with no tags.
+- A `lark_agent` or `extension` conversation's first start does not know its extension's channel, so a binding that
+  names only that channel applies from its second message (setting bindings, the defaults, apply from the first).
+- A public mention carries the chat shape only (no member count or reach), so its setting is `large_group` or
+  `public_professional`, never `familiar`.
 - Conversations started by `lark_agent` and `extension` origins carry no chat facts: their place is audience `group`
   on the extension's channel with no conversation and no signals, so they resolve `public_professional`, and a
   conversation or contact binding cannot single one out.

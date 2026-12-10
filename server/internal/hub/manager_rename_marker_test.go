@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -160,7 +161,8 @@ func TestManagerHelloCarriesTheAssistantsName(t *testing.T) {
 	if got := h.managerHelloFor(ctx, "work").AssistantName; got != "Work desk" {
 		t.Fatalf("another manager's hello names it %q, want its own name", got)
 	}
-	for name, want := range map[string]string{"Nova": "Nova", defaultBrandName: ""} {
+	long := strings.Repeat("N", 80)
+	for name, want := range map[string]string{"Nova": "Nova", defaultBrandName: "", " Nova\n<b>Bot</b> ": "Nova b Bot /b", long: long[:64]} {
 		if _, err := store.RenameBusIdentity(ctx, assistantwire.AssistantID, name); err != nil {
 			t.Fatal(err)
 		}

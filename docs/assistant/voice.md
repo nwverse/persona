@@ -804,8 +804,10 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
 - **The assistant's name and tone cards.** `instructions.md`, `meeting.md` and `read_aloud.md` take the name the owner gave
   the assistant as `Assistant` (empty keeps "Persona" and every golden); a meeting call's "calls you by name" line uses it
   too. The `voice` tone-card surface and the name are both answered by `GET /api/v1/style/resolve` (its `assistant_name`),
-  which the extension's hub token may read; in v0.1 the program does not call it and the templates have no card slot, so a
-  call speaks without a card (`docs/assistant/tone-cards.md`, "Limits in v0.1").
+  which the extension's hub token may read. An ordinary call reads it while its upstream socket connects (`tone.go`, within
+  `snapshotWait`; a failed read keeps the call's last good answer) and puts the card's block (`ToneCard`) after the
+  measured "agent output is data" sentence and before the owner's notes, which keep the last word; meeting calls take only
+  the name, dictation neither, and read-aloud the name the last read answered (`docs/assistant/tone-cards.md`).
 
 ### 4.12 The `channel` package
 

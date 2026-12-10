@@ -157,8 +157,9 @@ func edit(cur assistantwire.ToneSet, p assistantwire.ToneProposal) (assistantwir
 	switch {
 	case p.Bindings != nil:
 		next.Bindings = slices.Clone(p.Bindings.Bindings)
-	case len(cur.Bindings) == 0 && len(next.Cards) > 0:
-		// The first save: each card's default use puts it where it is for (tonecardadapt.Defaults).
+	case len(cur.Bindings) == 0 && len(cur.Cards) == 0 && len(next.Cards) > 0:
+		// The first card (no card and no binding before): each card's default use puts it where it is for
+		// (tonecardadapt.Defaults). An owner who cleared the bindings of the cards they keep gets no defaults back.
 		defaults, err := tonecardadapt.Defaults(next.Cards)
 		if err != nil {
 			return next, coded(err)
@@ -278,6 +279,9 @@ func (c *Component) Commit(ctx context.Context, ask Ask) (assistantwire.ToneSet,
 	next.At = c.host.Now()
 	saved, err := store.Save(ctx, ask.base.Revision, next, ask.by, ask.reason)
 	if errors.Is(err, tonecardstore.ErrStale) {
+		if done, ok := c.applied(ctx, ask); ok { // saved before, its card not finished: it stays saved, once
+			return done, nil
+		}
 		return assistantwire.ToneSet{}, toneConflict("the tone cards changed since this change was prepared")
 	}
 	if err != nil {
@@ -288,6 +292,23 @@ func (c *Component) Commit(ctx context.Context, ask Ask) (assistantwire.ToneSet,
 	c.mu.Unlock()
 	c.host.Changed(ctx, saved.Revision)
 	return saved, nil
+}
+
+// Applied says whether ask's change is saved: the revision after its base holds exactly its cards and bindings. A change
+// saved whose confirmation card was not finished (a late Allow, a failed write) reads as applied, never as failed.
+func (c *Component) Applied(ctx context.Context, ask Ask) bool {
+	_, ok := c.applied(ctx, ask)
+	return ok
+}
+
+// applied is the revision ask's change made, when it is saved (Applied).
+func (c *Component) applied(ctx context.Context, ask Ask) (assistantwire.ToneSet, bool) {
+	store := c.host.Store()
+	if store == nil || ask.next.Revision == 0 {
+		return assistantwire.ToneSet{}, false
+	}
+	got, err := store.At(ctx, ask.next.Revision)
+	return got, err == nil && got.Revision == ask.next.Revision && sameSet(got, ask.next)
 }
 
 // checked is tonecardadapt.Check with its failure coded for the caller.

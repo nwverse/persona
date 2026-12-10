@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -174,7 +173,7 @@ func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id st
 // p is the send's (nil for the context): a start's origin and role, a public mention's turn. Unknown counts as never.
 func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any) (block, owner string, carries bool) {
 	tc := s.tonecards()
-	if !tc.HasCards(ctx) {
+	if tc.Revision(ctx) == 0 { // nothing ever saved: every send stays as it was (a later empty set clears with "")
 		return "", "", false
 	}
 	v := tonecards.NewSession(id).Public(p["public"] == true)
@@ -195,12 +194,10 @@ func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p ma
 			Main(id == cfg.Main && machine == cfg.mainRouteMachine() || machine == cfg.MachineID && s.isLeader(ctx, id)).
 			Background(s.isBackgroundSession(ctx, id) || s.isBackgroundCallerOn(ctx, machine, id)).
 			Scheduled(origin == OriginTask && s.runsScheduledTask(ctx, id))
-		// The AI twin's item place; TryLock: a send made under the Inbox lock goes on without it (the next one has it).
-		if origin == OriginInbox && s.inbox.mu.TryLock() {
-			if it := s.inbox.itemOfAgent(id); it != nil {
-				v = v.Item(ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(it)))
-			}
-			s.inbox.mu.Unlock()
+		if place, known, busy := s.inbox.twinPlace(id, origin == OriginInbox); busy {
+			return "", "", false // the Inbox's book is held: leave the twin's card as it is
+		} else if known {
+			v = v.Item(place)
 		}
 	}
 	return tc.SessionBlock(ctx, v)

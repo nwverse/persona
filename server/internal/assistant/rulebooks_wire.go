@@ -218,6 +218,8 @@ func (h tonecardsHost) Proposal(ctx context.Context, id assistantwire.ToneApprov
 	}
 	out := assistantwire.ToneProposalStatus{Approval: id, State: assistantwire.ToneProposalDeclined}
 	switch late := !time.Now().Before(rec.Interaction.ExpiresAt); {
+	case h.s.tonecards().Applied(ctx, ask): // saved, whatever its card says (a late Allow, a failed finish)
+		out.State, out.Revision = assistantwire.ToneProposalApplied, ask.Next().Revision
 	case rec.Status == "pending" && !late:
 		out.State = assistantwire.ToneProposalPending
 	case rec.Status == "pending" || rec.Status == "expired" || rec.Status == "cancelled":

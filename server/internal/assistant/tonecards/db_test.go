@@ -58,8 +58,9 @@ func TestOnPostgres(t *testing.T) {
 	if saved.Revision != cur.Revision+1 || len(saved.Cards) != 1 || saved.Cards[0].ID != id || saved.Cards[0].Version != 1 {
 		t.Fatalf("commit = %+v, want revision %d with card %s at version 1", saved, cur.Revision+1, id)
 	}
-	if _, err := c.Commit(t.Context(), ask); code(err) != assistantwire.CodeToneConflict {
-		t.Fatalf("the same ask again: %v, want tone_conflict", err)
+	// The same ask again (an Allow whose card was not finished): it stays saved, once, and reads as applied.
+	if again, err := c.Commit(t.Context(), ask); err != nil || again.Revision != saved.Revision || !c.Applied(t.Context(), ask) {
+		t.Fatalf("the same ask again: %+v, %v, want revision %d applied once", again, err, saved.Revision)
 	}
 	restarted := tonecards.New(newHost(store))
 	res := restarted.Resolve(t.Context(), ownerPlace)

@@ -82,7 +82,7 @@ func TestSessionBlockClassifiesConversations(t *testing.T) {
 		{"aside", known.Origin("aside", "conv1", ""), "owner"},
 		{"weekly review", known.Origin("weekly_review", "r1", ""), "owner"},
 		{"meeting follow-up", known.Origin("meeting_followup", "m1", ""), "owner"},
-		{"own channel chat", known.Origin("channel", "feishu", ""), "owner"},
+		{"channel conversation (may answer mentions as the owner)", known.Origin("channel", "feishu", ""), ""},
 		{"scheduled task", known.Origin("task", "t1", "").Scheduled(true), "owner"},
 		{"task worker", known.Origin("task", "", ""), ""},
 		{"background supervisor", known.Origin("task", "", "").Background(true), ""},
@@ -142,6 +142,15 @@ func TestSessionBlockTwinCarriesOnlyItsOverride(t *testing.T) {
 	}
 	if block, _, carries := sessionComponent(sessionBindings...).SessionBlock(ctx, twin); !carries || block != "" {
 		t.Fatalf("a setting card reached the twin's system layer: %v %q", carries, block)
+	}
+}
+
+// Once a set was saved, a set with no card left (the last card retired) still carries: "" clears what nodes keep.
+func TestSessionBlockClearsTheLastRetiredCard(t *testing.T) {
+	c := tonecards.New(sessionHost{&sessionSets{set: assistantwire.ToneSet{Revision: 3}}})
+	if block, owner, carries := c.SessionBlock(context.Background(), tonecards.NewSession("s1").Known(true).Main(true)); !carries ||
+		block != "" || owner != "" {
+		t.Fatalf("an empty saved set must clear the slot: %v %q %q", carries, block, owner)
 	}
 }
 

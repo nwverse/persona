@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -703,7 +704,17 @@ func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
 	if id == h.defaultOwner(ctx) {
 		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
 	}
-	if name = strings.TrimSpace(name); name == defaultBrandName {
+	// A look package's name is someone else's text: one line, no tags, at most 64 characters, before any prompt says it.
+	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '<' || r == '>' {
+			return ' '
+		}
+		return r
+	}, name)), " ")
+	if r := []rune(name); len(r) > 64 {
+		name = strings.TrimSpace(string(r[:64]))
+	}
+	if name == defaultBrandName {
 		return ""
 	}
 	return name
