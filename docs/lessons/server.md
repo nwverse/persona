@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## Count a peer's refusal only on its word, and a 101 skips WriteHeader (2026-12-10, #28863)
+
+A mesh member counted every 401 from its center as a failed credential of the client's address. The member updated
+past its center, the center did not read the newer web app's socket sign-in, and it answered a valid token with 401;
+ten of those in a minute blocked the address for 15 minutes. The member checked that block before anything checked a
+token, so the owner's phone on the same address was refused as well.
+
+- A status code is no verdict across versions: a credential in a form an older server cannot read looks exactly like a
+  wrong one. Count only what the other side says it read and refused (`X-Persona-Peer-Auth: refused`), and never let a
+  source's block refuse a request whose credential nobody has checked yet.
+- `httputil.ReverseProxy` writes a 101 straight to the hijacked connection with the writer's headers and never calls
+  `WriteHeader`, so a wrapper that strips or rewrites headers in `WriteHeader` misses every upgrade. Change a 101's
+  headers in the proxy's `ModifyResponse` (`finishUpgrade`).
+
 ## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
 
 CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill

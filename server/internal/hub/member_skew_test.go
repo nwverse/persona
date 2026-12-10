@@ -81,6 +81,9 @@ func dialWS(t *testing.T, base string, protocols []string) (string, int) {
 		return "", resp.StatusCode
 	}
 	defer c.CloseNow()
+	if v := resp.Header.Get(hdrPeerAuth); v != "" {
+		t.Fatalf("the center's verdict reached the client in the 101: %q", v)
+	}
 	var hello map[string]any
 	if err := wsjson.Read(ctx, c, &hello); err != nil || hello["type"] != "hello" {
 		t.Fatalf("no hello: %v %v", hello, err)

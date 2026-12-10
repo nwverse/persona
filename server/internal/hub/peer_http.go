@@ -175,7 +175,7 @@ func (h *Hub) setupPeerHTTP(l *peerLink) {
 		},
 		Transport:      l.transport,
 		FlushInterval:  -1,
-		ModifyResponse: nameWSProtocol,
+		ModifyResponse: finishUpgrade,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
@@ -390,7 +390,7 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		if r.TLS != nil {
 			tlsWord = "tls"
 		}
-		ctx, cancel := context.WithCancel(r.Context())
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), toClientKey{}, toClient{}))
 		ms := &h.mesh
 		ms.mu.Lock()
 		meshPut(&ms.proxied, &cancel, struct{}{})
@@ -467,15 +467,17 @@ func (h *Hub) chargeRefusal(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// wsProtocolKey marks a request whose WebSocket token wsAuthForCenter moved: the value is the subprotocol the
-// browser offered besides it, which the 101 must name (the link proxy's ModifyResponse).
-type wsProtocolKey struct{}
+// toClient marks a request memberForward passes on for a client of this hub (not one an intermediate hub relays);
+// protocol is the WebSocket subprotocol wsAuthForCenter kept for the browser, which the 101 must name (finishUpgrade).
+type toClient struct{ protocol string }
+
+type toClientKey struct{}
 
 // wsAuthForCenter moves the token of a persona-auth. subprotocol (url_sign.go) on /api/v1/ws into the Authorization
 // header, which every center version reads. A web app as new as this member sends its token only in the subprotocol,
 // and a center older than that (#27877) refused the socket with 401 although the token was valid (#28863). Such a
 // center also names no subprotocol in its 101, and a browser that offered one fails the handshake without it: the
-// request carries the one to name (wsProtocolKey). A request with an Authorization header of its own goes as it is.
+// request carries the one to name (toClient). A request with an Authorization header of its own goes as it is.
 func wsAuthForCenter(r *http.Request) *http.Request {
 	if r.URL.Path != "/api/v1/ws" || r.Header.Get("Authorization") != "" {
 		return r
@@ -488,20 +490,27 @@ func wsAuthForCenter(r *http.Request) *http.Request {
 	for _, offered := range moved.Header.Values("Sec-WebSocket-Protocol") {
 		for item := range strings.SplitSeq(offered, ",") {
 			if strings.TrimSpace(item) == wsAuthSubprotocol {
-				return moved.WithContext(context.WithValue(moved.Context(), wsProtocolKey{}, wsAuthSubprotocol))
+				return moved.WithContext(context.WithValue(moved.Context(), toClientKey{}, toClient{protocol: wsAuthSubprotocol}))
 			}
 		}
 	}
 	return moved
 }
 
-// nameWSProtocol names the subprotocol wsAuthForCenter kept for the browser when the center's 101 names none.
-func nameWSProtocol(res *http.Response) error {
-	if res.StatusCode != http.StatusSwitchingProtocols || res.Request == nil || res.Header.Get("Sec-WebSocket-Protocol") != "" {
+// finishUpgrade completes a 101 on its way to a client of this hub. ReverseProxy writes an upgrade's answer without
+// WriteHeader, so codeWriter never sees it: the peer-only verdict comes off here, and the subprotocol wsAuthForCenter
+// kept for the browser is named when the center named none.
+func finishUpgrade(res *http.Response) error {
+	if res.StatusCode != http.StatusSwitchingProtocols || res.Request == nil {
 		return nil
 	}
-	if want, _ := res.Request.Context().Value(wsProtocolKey{}).(string); want != "" {
-		res.Header.Set("Sec-WebSocket-Protocol", want)
+	to, ok := res.Request.Context().Value(toClientKey{}).(toClient)
+	if !ok {
+		return nil // an intermediate hop: the hub that forwarded it for its client still reads the verdict
+	}
+	res.Header.Del(hdrPeerAuth)
+	if to.protocol != "" && res.Header.Get("Sec-WebSocket-Protocol") == "" {
+		res.Header.Set("Sec-WebSocket-Protocol", to.protocol)
 	}
 	return nil
 }
