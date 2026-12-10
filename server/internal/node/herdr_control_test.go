@@ -247,6 +247,7 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 // answered when ready) runs the launcher with --resume and prompts no first message, and herdr's restore resumes it
 // through the same launcher (#1879).
 func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
+	knownProbes(t, "work_claude")
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "fresh"))
 	writeTranscript(t, home, cwd, startID, time.Now(),
