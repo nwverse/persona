@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -52,8 +53,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -101,7 +104,7 @@ type Options struct {
 	// SecretKey is the path of the key the model providers' keys are sealed with (the manager's own secret.key,
 	// models_launchers.go); "" makes one for this run only (tests).
 	SecretKey string
-	// Build is this manager's version, kept with what the north star records (north_star.go); "" in tests.
+	// Build is this manager's version, kept with what the north star records (northstar/north_star.go); "" in tests.
 	Build string
 	// ID is the manager this assistant is ("" and assistantwire.AssistantID: the built-in one). Its directories on a
 	// computer are named after it (identity.AssistantDirName, docs/assistant/managers.md "Directories on a computer").
@@ -152,8 +155,11 @@ type Service struct {
 	// modules are the feature modules loaded (modules.go); nil, none.
 	modules *kernel.Kernel
 	// moduleSwitch is the same list as the provider seams read it (moduleswitch): recording's and Lark's layers.
-	moduleSwitch    moduleswitch.Set
-	modulesOff      []string // the ids the modules setting switched off at start (loadModules): built-in and client-only
+	moduleSwitch   moduleswitch.Set
+	moduleSettings struct {
+		changes    *settings.ModuleChanges
+		offAtStart []string
+	}
 	compactRecovery compactRecoveryCache
 	agyNodePush     agyNodeConfigPush
 	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
@@ -208,8 +214,9 @@ type Service struct {
 	build string
 	// supRoles supplements direction role baselines for working legacy supervisors (supervision_roles.go).
 	supRoles supervisionRoleBook
-	// northStarOn: the north star's recording start is saved (north_star.go).
-	northStarOn atomic.Bool
+	// northstarComponent is the north star's component (northstar_wire.go: northStar() reads it, and makes it for a
+	// Service a test builds as a literal).
+	northstarComponent atomic.Pointer[northstar.Component]
 	// nodeAnswering: the computers' requests being answered now, but the ones that wait on a person (idle.go).
 	nodeAnswering atomic.Int64
 	// taskStarting counts queued and running task starts through linking or failure bookkeeping (idle.go).
@@ -394,7 +401,7 @@ type Service struct {
 	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
-	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
+	undelivered      undeliveredSide        // undelivered_wire.go: the owner's messages that could not go in (assistant/undelivered)
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
 	avail            availBook              // availability_wire.go: the rounds the manager saw, and the component
@@ -612,6 +619,7 @@ func New(o Options) *Service {
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
+	s.moduleSettings.changes = settings.NewModuleChanges(nil)
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	s.relays.now = o.RelayNow
 	if o.SpeakerTurnsImport {
@@ -634,6 +642,7 @@ func New(o Options) *Service {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
+	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf)
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s})
 	s.expireSupervisionHolds(context.Background(), time.Now())
@@ -663,12 +672,12 @@ func New(o Options) *Service {
 	s.captureRoutes()      // captures.go: quick capture
 	s.notificationRoutes() // notifications_log.go: unified notification log
 	s.healthTellRoutes()
-	s.undeliveredRoutes()
+	s.keptMessages().Routes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
 	s.ownerstyle().Routes()
 	s.ruleSuggestionRoutes()
-	s.northStarRoutes()
+	s.northStar().Routes()
 	s.selfCheckRoutes()
 	s.urgentcall().Routes() // urgentcall/urgent_call.go
 	s.liveCallRoutes()      // live_calls.go
@@ -679,6 +688,7 @@ func New(o Options) *Service {
 	s.dispatchPolicyRoutes() // dispatch_policy_routes.go
 	s.dispatchGuardRoutes()  // dispatch_guard.go
 	s.toolVisibilityRoutes()
+	s.capabilityRoutes()
 	s.startPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
 	s.machineResourcesRoutes() // machine_resources_routes.go
@@ -1061,7 +1071,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			}
 			if err := s.models().LauncherScopeErr(ctx, scopeMachine, name); err != nil {
 				if method == DeviceAssistantSend {
-					s.recordManagerSend(device, p, nil, err) // a failed start or resume all the same (north_star.go)
+					s.northStar().RecordManagerSend(device, p, nil, err) // a failed start or resume all the same (northstar/north_star.go)
 				}
 				return beforeNodeWrite(method, err)
 			}
@@ -1153,7 +1163,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	laterTaken(err == nil)
 	if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
-		s.recordManagerSend(device, sent, res, err) // the north star's availability (north_star.go)
+		s.northStar().RecordManagerSend(device, sent, res, err) // the north star's availability (northstar/north_star.go)
 	}
 	if err != nil || out == nil || len(res) == 0 {
 		return err
@@ -1487,12 +1497,12 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for id, q := range queued {
 		view(id, s.directionMachine(ctx, cfg, id)).Queued = q
 	}
-	kept, ok := s.undeliveredViews(ctx)
+	kept, ok := s.keptMessages().Views(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, q := range kept {
 		for _, k := range q {
 			v := view(id, k.Machine)
-			v.Undelivered = append(v.Undelivered, k.wire()) // the owner's messages that could not go in (undelivered.go)
+			v.Undelivered = append(v.Undelivered, k.Shown()) // the owner's messages that could not go in (assistant/undelivered)
 		}
 	}
 	logicalKept, ok := s.logicalUndeliveredViews(ctx)
@@ -1710,7 +1720,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 		s.drainRelays(d.MachineID, d.Sessions)
 	}
 	s.schedule().SessionsUpdated(d.MachineID, d.Sessions) // session idle edge: wake busy-held schedules and busy-deferred retries
-	s.undeliveredSeen(d)                                  // kept owner messages go once their conversation runs again (undelivered.go)
+	s.keptMessages().Seen(d)                              // kept owner messages go once their conversation runs again (assistant/undelivered)
 	s.viewsComp().ViewActionsSeen(d)                      // pending card actions retry once their conversation settles (views/view_actions.go)
 	s.originsChanged(d.MachineID, d.Sessions)             // conversations from before origins were noted (origins.go)
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
