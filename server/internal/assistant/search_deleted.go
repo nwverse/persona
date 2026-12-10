@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -31,34 +30,20 @@ func (s *Service) dropSearchIndex(ctx context.Context, st searchStore, machine, 
 	return nil
 }
 
-func (s *Service) finishDeletedConversation(ctx context.Context, machine, id string) error {
-	s.clearConversationOriginDevice(id)
-	s.logicalChanged()
-	s.historyWake()
-	if err := errors.Join(s.dropSearchIndex(ctx, s.searchDB(), machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
-		return err
-	}
-	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.
-	if err := s.dropConversationTags(ctx, id); err != nil {
-		return err
-	}
-	if err := s.dropDirectionSession(ctx, machine, id); err != nil {
-		return err
-	}
-	s.sessionsChanged(machine)
-	s.publish(ctx)
-	return nil
+// searchDrop takes a deleted conversation out of the index, in the database and in memory.
+func (s *Service) searchDrop(ctx context.Context, machine, id string) error {
+	return s.dropSearchIndex(ctx, s.searchDB(), machine, id)
 }
 
 func (s *Service) writeSearchAnswer(ctx context.Context, w http.ResponseWriter, answer searchAnswer) {
 	// Database reads happen before this fence. The bus recorder buffers the
 	// final response, so no client/network stream holds this manager lock.
-	s.conversationWrites.RLock()
-	defer s.conversationWrites.RUnlock()
+	s.searchFence().Lock()
+	defer s.searchFence().Unlock()
 	allowed := map[searchKey]bool{}
 	var remaining []proto.Session
 	for _, c := range answer.candidates {
-		_, deleted, err := s.deletedConversation(ctx, c.MachineID, c.SessionID)
+		deleted, err := s.searchDeleted(ctx, c.MachineID, c.SessionID)
 		if err != nil {
 			apierr.Call(w, err)
 			return

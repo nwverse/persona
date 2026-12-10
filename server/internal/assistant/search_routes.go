@@ -73,8 +73,6 @@ func (s *Service) searchRoutes() {
 	})
 }
 
-func searchTitleOf(c proto.Session, main string) string { return aisearch.SessionTitle(c, main) }
-
 func (s *Service) searchChats(ctx context.Context, q string, limit int) searchAnswer {
 	ans := searchAnswer{Results: []searchResult{}}
 	list, main := s.searchConversations(ctx)
