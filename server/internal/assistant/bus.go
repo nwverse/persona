@@ -248,7 +248,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	if reviewEnabled {
 		capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 	}
-	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityFeedTail,
+	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, devicewire.CapabilityTerminalOutput)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
@@ -954,6 +954,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return out, err
 	}
 	if out, ok, err := s.rulebooks().Request(ctx, method, params); ok { // extensions' managed rulebooks (rulebooks/rulebooks_rpc.go)
+		return out, err
+	}
+	if out, ok, err := s.tonecards().Request(ctx, method, params); ok { // extensions' style.* (tonecards/rpc.go)
 		return out, err
 	}
 	if out, ok, err := s.extensionEventRequest(ctx, method, params); ok { // extensions' assistant.event (extension_event.go)

@@ -6,14 +6,190 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func companionHelloTestHost(ctx context.Context) (*RuntimeHost, <-chan struct{}) {
+	rh := NewRuntimeHost("test", "", "runtime.sock")
+	rh.logger = log.New(io.Discard, "", 0)
+	wake := make(chan struct{}, 1)
+	rh.ctx, rh.socketCheck = ctx, wake
+	return rh, wake
+}
+
+func wantCompanionSocketWake(t *testing.T, wake <-chan struct{}, want bool) {
+	t.Helper()
+	var woke bool
+	select {
+	case <-wake:
+		woke = true
+	default:
+	}
+	if woke != want {
+		t.Fatalf("socket worker wake = %t, want %t", woke, want)
+	}
+}
+
+// testRuntimeHost keeps the fixture's data beside its endpoint, as in the default
+// installation. Hosted runner tests with separate directories pass both explicitly.
+func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
+	t.Helper()
+	switch path {
+	case "":
+		path = RuntimeSocketPath()
+	case "runtime.sock":
+		return NewRuntimeHost(version, shortTempDir(t), path)
+	}
+	return NewRuntimeHost(version, filepath.Dir(path), path)
+}
+
+func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.byRuntime(id)
+}
+
+// listenTestRuntime isolates the runtime protocol fixtures from the manager
+// and hook endpoints. Production starts runtime acceptance with its owner.
+func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
+	owner := newSocketOwner(filepath.Join(filepath.Dir(rh.path), "test-node.run"), nil, rh.path)
+	if err := owner.check(ctx, rh.path, false, socketLockWait); err != nil {
+		return err
+	}
+	rh.start(ctx, nil)
+	rh.startAutoCompanions()
+	rh.bgWG.Go(func() {
+		defer owner.close(nil)
+		defer rh.stop()
+		owner.serve(ctx, rh.path, rh.logger.Printf, nil, func(c net.Conn, _ *socketBinding) {
+			rh.bgWG.Go(func() { rh.serve(ctx, c) })
+		})
+	})
+	return nil
+}
+
+func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
+	rh := NewRuntimeHost(n.Version, n.dir, path)
+	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
+	if n.runtimes != nil {
+		rh.reg = n.runtimes
+	}
+	if rh.reg.logf == nil && n.logger != nil {
+		rh.reg.logf = n.logger.Printf
+	}
+	return rh
+}
+
+func listenNodeTestRuntime(ctx context.Context, n *Node, path string) (*RuntimeHost, error) {
+	rh := newNodeTestRuntime(n, path)
+	if err := listenTestRuntime(ctx, rh); err != nil {
+		return nil, err
+	}
+	rh.attach(n)
+	return rh, nil
+}
+
+func TestCompanionHelloTimeoutsShareSocketCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("early checks are for the Unix runtime socket")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		rh, wake := companionHelloTestHost(ctx)
+		var agy, opencode companionHello
+		defer agy.watch(ctx, rh, nil)()
+		gap := companionCheckWindow / 2
+		synctest.Sleep(gap)
+		defer opencode.watch(ctx, rh, nil)()
+		synctest.Sleep(companionHelloGrace - gap - time.Nanosecond)
+		wantCompanionSocketWake(t, wake, false)
+		synctest.Sleep(time.Nanosecond)
+		wantCompanionSocketWake(t, wake, true)
+		// A worker could have drained the first wake before this second timeout.
+		synctest.Sleep(gap)
+		wantCompanionSocketWake(t, wake, false)
+		synctest.Sleep(2 * companionHelloGrace)
+		wantCompanionSocketWake(t, wake, false)
+	})
+}
+
+func TestCompanionHelloWaitEndsWithLaunch(t *testing.T) {
+	for _, reason := range []string{"registered before start returned", "registered after start", "runner exited", "yielded", "context canceled", "named pipe"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				rh, wake := companionHelloTestHost(t.Context())
+				rh.opencode.instance = "builtin-test"
+				register := func() {
+					conn, hello := startOpencodeHello(t, ctx, rh, opencodeRuntimeID, "builtin-test")
+					if err := <-hello; err != nil {
+						conn.Close()
+						t.Fatal(err)
+					}
+					_ = conn.Close()
+				}
+				if reason == "registered before start returned" {
+					register()
+				}
+				if reason == "named pipe" {
+					rh.pipe = `\\.\pipe\persona-test-runtime`
+				}
+				exited := make(chan struct{})
+				rh.opencode.mu.Lock()
+				stop := rh.opencode.hello.watch(ctx, rh, exited)
+				rh.opencode.mu.Unlock()
+				defer stop()
+				switch reason {
+				case "registered after start":
+					register()
+				case "runner exited":
+					close(exited)
+				case "yielded":
+					stop()
+				case "context canceled":
+					cancel()
+				}
+				synctest.Sleep(companionHelloGrace)
+				wantCompanionSocketWake(t, wake, false)
+			})
+		})
+	}
+}
+
+func TestCompanionHelloIgnoresExternalAndPreviousInstances(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("early checks are for the Unix runtime socket")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rh, wake := companionHelloTestHost(ctx)
+		var previous companionHello
+		stopPrevious := previous.watch(ctx, rh, nil)
+		stopPrevious()
+		rh.opencode.instance = "current"
+		defer rh.opencode.hello.watch(ctx, rh, nil)()
+		for _, id := range []string{opencodeRuntimeID + "-external", opencodeRuntimeID} {
+			conn, hello := startOpencodeHello(t, ctx, rh, id, "previous")
+			defer conn.Close()
+			if err := <-hello; err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Sleep(companionHelloGrace)
+		wantCompanionSocketWake(t, wake, true)
+	})
+}
 
 // sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
 func sharedHost(t *testing.T) *RuntimeHost {
@@ -23,11 +199,11 @@ func sharedHost(t *testing.T) *RuntimeHost {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	rh := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	rh.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := rh.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
 	return rh

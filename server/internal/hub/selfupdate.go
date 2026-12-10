@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/updatelayers"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
@@ -73,6 +74,8 @@ type updateRecord struct {
 	Source      string                    `json:"source,omitempty"`
 	Commit      string                    `json:"commit,omitempty"`
 	Backup      *update.DevelopmentBackup `json:"backup,omitempty"`
+	// Layers is the status layers' result at the end of this update (one entry per hub, manager and computer).
+	Layers []updatelayers.Summary `json:"layers,omitempty"`
 }
 
 // updateSettings are kept in Postgres (settings hub_update).
@@ -98,23 +101,21 @@ type updateSettings struct {
 
 func (s updateSettings) auto() bool { return s.Auto == nil || *s.Auto }
 
-// busyCode is why a busy[] item blocks the restart. The set is closed (docs/assistant/manager-handover.md §11, the hub
-// layer's rows of the blocker codes); a client shows an unknown code as "other".
-type busyCode string
-
+// The busy codes say why a busy[] item blocks the restart. The set is closed (docs/assistant/manager-handover.md §11, the
+// hub layer's rows of the blocker codes); a client shows an unknown code as "other".
 const (
-	busyConversationTurn     busyCode = "conversation_turn"      // a conversation is working on a turn
-	busyConversationNeedsYou busyCode = "conversation_needs_you" // a conversation waits for the owner
-	busyMachineRedeploying   busyCode = "machine_redeploying"    // a machine is being redeployed
+	busyConversationTurn     = "conversation_turn"      // a conversation is working on a turn
+	busyConversationNeedsYou = "conversation_needs_you" // a conversation waits for the owner
+	busyMachineRedeploying   = "machine_redeploying"    // a machine is being redeployed
 )
 
 // busyItem is something the restart would interrupt.
 type busyItem struct {
-	MachineID string   `json:"machine_id"`
-	Machine   string   `json:"machine"`
-	SessionID string   `json:"session_id,omitempty"`
-	Title     string   `json:"title"`
-	Code      busyCode `json:"code"`
+	MachineID string `json:"machine_id"`
+	Machine   string `json:"machine"`
+	SessionID string `json:"session_id,omitempty"`
+	Title     string `json:"title"`
+	Code      string `json:"code"` // one of the busy codes above
 }
 
 type updater struct {
@@ -142,13 +143,19 @@ type updater struct {
 	idleEvery  time.Duration
 	manualIdle time.Duration
 
-	mu          sync.Mutex
-	settings    updateSettings
-	loaded      bool
-	state       string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
-	progress    string
-	errText     string
-	release     *update.Published
+	mu       sync.Mutex
+	settings updateSettings
+	loaded   bool
+	state    string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
+	progress string
+	errText  string
+	release  *update.Published
+	// layerSince, layerEpoch, layerRev and lastLayers: the status layers (manager-handover.md §11), when each item took
+	// its state, the epoch and revision they are reported at, and the last snapshot (selfupdate_layers.go).
+	layerSince  updatelayers.Since
+	layerEpoch  string
+	layerRev    int
+	lastLayers  updatelayers.Layers
 	blocked     error  // why release cannot be installed here (unreplaced), as of when it was read; nil when it can
 	newestImage string // a Docker hub: the newest release tag of its image
 	lastCheck   time.Time
@@ -521,6 +528,9 @@ func (u *updater) saveLocked(ctx context.Context) error {
 }
 
 func (u *updater) record(ctx context.Context, r updateRecord) error {
+	if r.Layers == nil {
+		r.Layers = u.layerSummary(time.Now())
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.recordLocked(ctx, r)
@@ -947,6 +957,9 @@ type updateView struct {
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
+	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
+	Layers *updatelayers.RedactedLayers `json:"layers,omitempty"`
 
 	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
 	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
@@ -982,6 +995,7 @@ func (u *updater) view() updateView { return u.viewIn(u.h.userLang()) }
 
 // viewIn is the view with its texts for people in l.
 func (u *updater) viewIn(l i18n.Lang) updateView {
+	managers, nodes := u.h.layerInputs()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	selfUpdates, source := u.h.selfUpdates(), u.h.updateSource()
@@ -997,6 +1011,8 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.DevelopmentProgress = &progress
 	}
 	v.Source = "release"
+	rl := u.layersLocked(time.Now(), managers, nodes).Redacted()
+	v.Layers = &rl
 	v.Backup = u.settings.DevelopmentBackup
 	dv := &developmentView{Configured: u.developmentAvailable(), Branch: "main", CurrentCommit: u.h.build.Commit,
 		CurrentUpdatedAt: u.currentUpdatedAtLocked()}
