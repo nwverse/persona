@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// WriteLinkError answers a link route's error: a bad input, a managed link, the to-do book unavailable, a missing
+// task or link, a repository's problem, or a link the task already has.
 func (c *Component) WriteLinkError(w http.ResponseWriter, err error) {
 	var pgErr *pgconn.PgError
 	var inputErr taskapp.LinkInputError

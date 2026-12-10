@@ -19,6 +19,8 @@ func (c *Component) HandleTodoAndTask(todo, task string, fn http.HandlerFunc) {
 	c.HandleTask(task, fn)
 }
 
+// HandleTask installs fn at pattern behind the kernel's setting, and a task's own route behind an extension's scope
+// too: a task the extension may not see answers as one that does not exist.
 func (c *Component) HandleTask(pattern string, fn http.HandlerFunc) {
 	if assistantwire.IsTaskItemRoute(pattern) {
 		fn = c.taskScoped(fn)
@@ -26,6 +28,7 @@ func (c *Component) HandleTask(pattern string, fn http.HandlerFunc) {
 	c.host.Handle(pattern, WithKernel(c.host.TasksKernelEnabled, fn))
 }
 
+// TaskItemRequest says whether r came in on one task's own route (/api/v1/tasks/{id}…).
 func TaskItemRequest(r *http.Request) bool {
 	return assistantwire.IsTaskItemRoute(r.Pattern)
 }
@@ -40,6 +43,8 @@ func (c *Component) taskScoped(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
+// PutTaskQuiet is PUT /api/v1/tasks/{id}/quiet: full credentials set or clear the task's quiet mark, and the reply is
+// the task as written.
 func (c *Component) PutTaskQuiet(w http.ResponseWriter, r *http.Request) {
 	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
@@ -72,6 +77,7 @@ func (c *Component) PutTaskQuiet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// WriteTaskItemNotFound answers 404 for a task that does not exist, as a task's own route or a to-do's says it.
 func WriteTaskItemNotFound(w http.ResponseWriter, r *http.Request) {
 	if TaskItemRequest(r) {
 		writeTaskNotFound(w)
@@ -100,6 +106,7 @@ func (c *Component) OwnerTaskID(w http.ResponseWriter, r *http.Request) (string,
 	return id, true
 }
 
+// Capabilities are the Core Task contracts the manager advertises to the hub.
 func Capabilities() []string {
 	return []string{assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes,
 		assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskInbox, assistantwire.CapabilityTaskSearch}
