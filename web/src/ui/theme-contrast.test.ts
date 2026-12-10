@@ -241,6 +241,9 @@ describe("default palette contrast", () => {
   }
 });
 
+// How far a pending comment's fill stands from the page (luminance contrast), in every tone and theme color (#28581).
+const PENDING_APART = { light: 1.15, dark: 1.9 };
+
 // Tones (#19395, src/ui/tone.ts): five neutral palettes for each scheme, each held to the default palette's floors.
 const VARIANTS = (["light", "dark"] as const).flatMap((scheme) => TONES.map((tone) => [scheme, tone] as const));
 describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
@@ -267,7 +270,7 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
     }
   });
 
-  it("keeps words readable when selected, pending a comment, commented or flashing, alone and under the live selection", () => {
+  it("keeps words readable when selected, pending a comment, commented or flashing, alone and under the live selection, and sets pending words apart from the page", () => {
     // Highlights paint over the words and the selection over them; a layer without a text color shows the one below it
     // (CSS Pseudo-Elements 4, highlight painting), so the selection on a pending comment shows the comment's text color.
     const rule = (selector: string) => {
@@ -328,6 +331,10 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
           expect(contrast(ink, fill), `${context.name}: ${state} (accent ${colors.accent})`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
         }
       }
+      // The words a comment is for stand apart from the page around them at a glance, on a phone too (#28581): the
+      // light fill once nearly matched a gray page (1.03:1), the dark one read as faint (1.24:1).
+      const pending = paint(colors, { fill: t.page, ink: t.ink }, rule("::highlight(persona-comment-draft)")).fill;
+      expect(contrast(pending, t.page), `pending fill against the page (accent ${colors.accent})`).toBeGreaterThanOrEqual(PENDING_APART[scheme]);
     }
   });
 
