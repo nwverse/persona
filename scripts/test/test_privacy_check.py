@@ -1695,9 +1695,8 @@ class RangeAndPushTests(unittest.TestCase):
                 self.assertRegex(result.stderr, r"^privacy_check: [^\n]*\n$")
 
 
-class MergeStagedTests(unittest.TestCase):
-    """--staged while a merge is being committed (#27805): what the merged branch recorded is its own business, so
-    only what the merge commit adds is scanned, the lines new relative to every parent."""
+class StagedScanTestBase(unittest.TestCase):
+    """Shared temporary repository and assertions for staged line-scope tests."""
 
     run_command = PrivacyCheckIntegrationTests.run_command
     git = PrivacyCheckIntegrationTests.git
@@ -1721,17 +1720,6 @@ class MergeStagedTests(unittest.TestCase):
         self.git("add", name)
         self.git("commit", "-q", "--no-verify", "-m", message)
 
-    def upstream(self, name, text):
-        """A commit on master, which the topic branch then merges."""
-        self.git("checkout", "-q", "master")
-        self.commit(name, text, message="upstream")
-        self.git("checkout", "-q", "topic")
-
-    def merge(self, conflict=False):
-        result = self.run_command("git", "merge", "--no-commit", "--no-ff", "master")
-        self.assertEqual(result.returncode != 0, conflict, result.stdout + result.stderr)
-        self.assertTrue(self.git("rev-parse", "-q", "--verify", "MERGE_HEAD").stdout.strip())
-
     def assert_clean(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("privacy_check: clean", result.stdout)
@@ -1742,6 +1730,22 @@ class MergeStagedTests(unittest.TestCase):
         # The kind and origin, never the value (a path hit names its file, which holds it).
         shown = [l for l in result.stdout.splitlines() if ":path: " not in l]
         self.assertNotIn("secretbox", "\n".join(shown) + result.stderr)
+
+
+class MergeStagedTests(StagedScanTestBase):
+    """--staged while a merge is being committed (#27805): what the merged branch recorded is its own business, so
+    only what the merge commit adds is scanned, the lines new relative to every parent."""
+
+    def upstream(self, name, text):
+        """A commit on master, which the topic branch then merges."""
+        self.git("checkout", "-q", "master")
+        self.commit(name, text, message="upstream")
+        self.git("checkout", "-q", "topic")
+
+    def merge(self, conflict=False):
+        result = self.run_command("git", "merge", "--no-commit", "--no-ff", "master")
+        self.assertEqual(result.returncode != 0, conflict, result.stdout + result.stderr)
+        self.assertTrue(self.git("rev-parse", "-q", "--verify", "MERGE_HEAD").stdout.strip())
 
     def test_a_file_the_merged_branch_brings_in_unchanged_passes(self):
         self.commit("mine.md", "my own clean change\n")
@@ -1835,16 +1839,79 @@ class MergeStagedTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scan did not complete", result.stderr)
 
-    def test_an_ordinary_staged_change_is_still_scanned_whole(self):
-        self.upstream("upstream.md", "published upstream on secretbox\n")
-        (self.repo / "plain.md").write_text("a plain note\nstaged on secretbox\n")
-        self.git("add", "plain.md")
-        self.assert_hits(self.scan("--staged"), "plain.md:2")
-        self.git("commit", "-q", "--no-verify", "-m", "mine")
-        (self.repo / "plain.md").write_text("on secretbox first\nthen clean\n")
-        self.git("add", "plain.md")
-        self.assert_hits(self.scan("--staged"), "plain.md:1")
-        self.assertNotEqual(self.run_command("git", "commit", "-q", "-m", "mine again").returncode, 0)
+
+class OrdinaryStagedTests(StagedScanTestBase):
+    """For a non-merge commit, --staged answers only for lines the index adds to HEAD (#28761)."""
+
+    def test_an_existing_hit_outside_the_new_lines_does_not_block_a_clean_addition(self):
+        self.commit("existing.md", "first line on secretbox\nsecond line\n")
+        (self.repo / "existing.md").write_text(
+            "first line on secretbox\nsecond line\nthird line, clean and new\n")
+        self.git("add", "existing.md")
+        self.assert_clean(self.scan("--staged"))
+        # The real pre-commit and commit-msg hooks let the commit through.
+        self.git("commit", "-q", "-m", "clean addition")
+
+    def test_a_new_matching_line_fails_at_its_staged_line_and_the_hook_refuses_the_commit(self):
+        self.commit("existing.md", "first line on secretbox\nsecond line\n")
+        (self.repo / "existing.md").write_text(
+            "first line on secretbox\nsecond line\nthird line, clean and new\nfourth line on secretbox\n")
+        self.git("add", "existing.md")
+        self.assert_hits(self.scan("--staged"), "existing.md:4")
+        self.assertNotEqual(self.run_command("git", "commit", "-q", "-m", "new hit").returncode, 0)
+
+    def test_a_new_file_with_a_hit_fails(self):
+        (self.repo / "added.md").write_text("clean first line\nsecond line on secretbox\n")
+        self.git("add", "added.md")
+        self.assert_hits(self.scan("--staged"), "added.md:2")
+
+    def test_a_renamed_file_answers_only_for_its_new_lines(self):
+        body = ["line %d of a longer note" % n for n in range(2, 11)]
+        self.commit("long.md", "line 1 on secretbox\n" + "\n".join(body) + "\n")
+        self.git("mv", "long.md", "moved.md")
+        with (self.repo / "moved.md").open("a") as file:
+            file.write("line 11, clean and new\n")
+        self.git("add", "moved.md")
+        self.assert_clean(self.scan("--staged"))
+        with (self.repo / "moved.md").open("a") as file:
+            file.write("line 12 on secretbox\n")
+        self.git("add", "moved.md")
+        self.assert_hits(self.scan("--staged"), "moved.md:12")
+
+    def test_deleted_lines_are_not_scanned(self):
+        self.commit("removed.md", "first line\nsecretbox line to remove\nthird line\n")
+        (self.repo / "removed.md").write_text("first line\nthird line\n")
+        self.git("add", "removed.md")
+        self.assert_clean(self.scan("--staged"))
+        self.git("commit", "-q", "-m", "remove a line")
+
+    def test_a_first_commit_without_head_scans_every_staged_file(self):
+        self.commit("already.md", "an earlier staged file on secretbox\n")
+        self.git("checkout", "-q", "--orphan", "unborn")
+        self.assert_hits(self.scan("--staged"), "already.md:1")
+
+    def test_a_mode_change_falls_back_to_the_whole_file(self):
+        self.commit("mode.md", "an existing line on secretbox\n")
+        self.git("update-index", "--chmod=+x", "mode.md")
+        self.assert_hits(self.scan("--staged"), "mode.md:1")
+
+    def test_an_existing_lockfile_source_finding_outside_added_lines_passes(self):
+        self.write_lock(UNAPPROVED_URL)
+        self.git("add", "web/package-lock.json")
+        self.git("commit", "-q", "--no-verify", "-m", "old lockfile")
+        with self.lock.open("a") as file:
+            file.write("\n")
+        self.git("add", "web/package-lock.json")
+        self.assert_clean(self.scan("--staged"))
+
+    def test_a_gitlink_is_not_compared_as_two_text_blobs(self):
+        first = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,vendor/tool" % first)
+        self.git("commit", "-q", "--no-verify", "-m", "add gitlink")
+        self.commit("clean.md", "a clean second commit\n")
+        second = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("update-index", "--cacheinfo", "160000,%s,vendor/tool" % second)
+        self.assert_clean(self.scan("--staged"))
 
 
 class MessageTests(unittest.TestCase):
