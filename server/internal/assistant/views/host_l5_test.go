@@ -368,8 +368,8 @@ func newViewService(t *testing.T) (*Component, *nodeHub, *fakeViewsStore) {
 	return s, f, st
 }
 
-// viewMemoConversations counts the conversations whose cards the feed snapshot's memo holds (views.go): what the
-// root's test read through the ViewMemoConversations hook.
+// viewMemoConversations counts the conversations whose cards the feed snapshot's memo holds (views.go), as the
+// ViewMemoConversations hook the root's test read did.
 func viewMemoConversations(c *Component) int {
 	c.viewMemo.mu.Lock()
 	defer c.viewMemo.mu.Unlock()
