@@ -16,6 +16,9 @@ import (
 // assistant root package"). The component's own code and tests keep its unexported names; a hook production code
 // could name by accident can never be deleted.
 
+// FleetRound is the round the root's tests keep from one of their rounds to the next, as Loop keeps its own.
+type FleetRound = fleetRound
+
 // FleetSnapshot computes the fleet from every machine's sessions and the pending interactions.
 func (c *Component) FleetSnapshot() assistantwire.FleetState {
 	agents, ixs, _ := c.fleetInputs()
@@ -59,14 +62,14 @@ func LinkAttention(l i18n.Lang, agents []Input, ixs []proto.Interaction, told ma
 }
 
 // HidingIntroducedRound is a round that leaves out agent-introduced unread rows, as the setting does.
-func HidingIntroducedRound() *Round { return &Round{hideAgentIntroducedUnread: true} }
+func HidingIntroducedRound() *FleetRound { return &FleetRound{hideAgentIntroducedUnread: true} }
 
 // BuildRound is the round's buildFleet.
-func (r *Round) BuildRound(l i18n.Lang, agents []Input, ixs []proto.Interaction) assistantwire.FleetState {
+func (r *fleetRound) BuildRound(l i18n.Lang, agents []Input, ixs []proto.Interaction) assistantwire.FleetState {
 	return r.buildFleet(l, agents, ixs)
 }
 
 // LinkAndCounts is the round's linkAndCounts.
-func (r *Round) LinkAndCounts(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input, todos opt.Option[assistantwire.TodoCounts]) (link.Attention, assistantwire.CountsView) {
+func (r *fleetRound) LinkAndCounts(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input, todos opt.Option[assistantwire.TodoCounts]) (link.Attention, assistantwire.CountsView) {
 	return r.linkAndCounts(l, agents, ixs, told, quiet, todos)
 }

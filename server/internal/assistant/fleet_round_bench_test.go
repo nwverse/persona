@@ -69,7 +69,7 @@ func BenchmarkRound(b *testing.B) {
 	agents, ixs, told := roundFleet()
 	todos := roundTodos()
 	b.Run("round", func(b *testing.B) {
-		var r fleetlive.Round
+		var r fleetlive.FleetRound
 		if st := r.BuildRound("en", agents, ixs); st.NeedsYou == 0 || st.Working == 0 || st.Unread == 0 {
 			b.Fatalf("the fleet: %+v", st)
 		}
@@ -85,7 +85,7 @@ func BenchmarkRound(b *testing.B) {
 	})
 	b.Run("counts-tell", func(b *testing.B) {
 		s := New(Options{Hub: newFakeHub(), Logf: func(string, ...any) {}, Devices: newFleetDevs()})
-		var r fleetlive.Round
+		var r fleetlive.FleetRound
 		_, v := r.LinkAndCounts("en", agents, ixs, told, nil, todos)
 		s.tellCounts(v)
 		b.ReportAllocs()

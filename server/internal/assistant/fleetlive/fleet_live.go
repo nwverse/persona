@@ -52,7 +52,7 @@ type liveBook struct {
 	signal chan struct{}
 
 	roundMu sync.Mutex
-	round   Round
+	round   fleetRound
 }
 
 func (l *liveBook) ch() chan struct{} {
@@ -94,7 +94,7 @@ func (c *Component) Loop(ctx context.Context) {
 	// fleet gone quiet holds no second copy of its lists.
 	var lists map[string][]proto.Session
 	var quiet []Input
-	round := Round{logf: c.host.Logf}
+	round := fleetRound{logf: c.host.Logf}
 	for {
 		select {
 		case <-ctx.Done():
@@ -279,18 +279,18 @@ func keyOf(sess *proto.Session) agentKey { return agentKey{sess.MachineID, sess.
 // for until it needs the user), nor quiet tasks' and directory-hidden agents, which fleetInputsInto leaves out first.
 // A session fleetcount refuses counts nowhere. A side session folded under its parent is not either: buildFleetIn
 // counts it under that row first (foldSidesIn, #7944). foldSidesIn asks it of the rows it folds; a round's own rows
-// read it from what the round built (Round.onLive).
+// read it from what the round built (fleetRound.onLive).
 func liveCounted(a Input) bool {
 	agent, failed := kitoutcome.Unpack(fleetcountadapt.Agent(a.Session, a.Muted, 0))
 	return failed == nil && agent.Counts(fleetcount.SurfaceLiveActivity())
 }
 
-// Round is what the needs-you rows keep from one round to the next: each surface's agents and cards as the
+// fleetRound is what the needs-you rows keep from one round to the next: each surface's agents and cards as the
 // adapter holds them (their arrays reused, not the counting core's), the sessions the last Live Activity found waiting
-// and Persona Link's cards in their order. Loop keeps one; the zero Round is a round over new arrays. logf,
+// and Persona Link's cards in their order. Loop keeps one; the zero fleetRound is a round over new arrays. logf,
 // when set, says when the number of sessions and cards fleetcount refused changes: they are left out of the rows,
 // never filled in.
-type Round struct {
+type fleetRound struct {
 	live, link                fleetcountadapt.Fleet
 	waiting                   []*proto.Session
 	cards                     []proto.Interaction
@@ -303,7 +303,7 @@ type Round struct {
 // fill puts a round's agents and cards into f; told says which cards the owner was told of (nil: none). onLive
 // records, for each agent, whether fleetcount counts it on the Live Activity at all (Agent.Counts), which the working
 // and finished rows follow too.
-func (r *Round) fill(f *fleetcountadapt.Fleet, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input) {
+func (r *fleetRound) fill(f *fleetcountadapt.Fleet, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input) {
 	f.Reset()
 	r.onLive = r.onLive[:0]
 	refused := 0
@@ -457,13 +457,13 @@ type shownAgent struct {
 
 // buildFleetIn is buildFleet with the texts for people in l (the user's language), over arrays of its own.
 func buildFleetIn(l i18n.Lang, agents []Input, ixs []proto.Interaction) assistantwire.FleetState {
-	var r Round
+	var r fleetRound
 	return r.buildFleet(l, agents, ixs)
 }
 
 // buildFleet is buildFleetIn over the arrays the last round kept. Every agent is counted, but only the items shown
 // (fleetMaxItems) are written out: their titles, places and lines are most of what a fleet costs.
-func (r *Round) buildFleet(l i18n.Lang, agents []Input, ixs []proto.Interaction) assistantwire.FleetState {
+func (r *fleetRound) buildFleet(l i18n.Lang, agents []Input, ixs []proto.Interaction) assistantwire.FleetState {
 	var st assistantwire.FleetState
 	agents, ixs = foldSidesIn(agents, ixs)
 	r.fill(&r.live, agents, ixs, nil, nil)

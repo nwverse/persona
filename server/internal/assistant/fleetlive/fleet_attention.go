@@ -45,7 +45,7 @@ const (
 // are the user's; without Rev and WebURL: the devices fill them in for each computer. The same input in any order gives the same
 // summary: cards and items of the same time are ordered by their ids.
 func linkAttention(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool) link.Attention {
-	var r Round
+	var r fleetRound
 	return r.linkAttention(l, agents, ixs, told)
 }
 
@@ -53,7 +53,7 @@ func linkAttention(l i18n.Lang, agents []Input, ixs []proto.Interaction, told ma
 // counts, by which card and whether each notifies is fleetcount's (fleetcount.AgentsNeedsYou, Persona Link's surface),
 // and its items are fleetcountadapt's: the cards are read oldest first, those of the same time by id, so that the card
 // that stands for an agent does not depend on the order they were read in.
-func (r *Round) linkAttention(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool) link.Attention {
+func (r *fleetRound) linkAttention(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool) link.Attention {
 	r.fillLink(agents, ixs, told, nil)
 	defer r.letLinkGo()
 	return r.link.Link(string(l), SessionTitle)
@@ -62,7 +62,7 @@ func (r *Round) linkAttention(l i18n.Lang, agents []Input, ixs []proto.Interacti
 // fillLink puts a round's agents and cards into the fleet Persona Link's summary is decided on, the cards oldest first
 // and those of the same time by id (linkAttention), told which cards are the owner's. The counts view also takes
 // quiet tasks' agents for its Persona card count.
-func (r *Round) fillLink(agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input) {
+func (r *fleetRound) fillLink(agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input) {
 	r.cards = append(r.cards[:0], ixs...)
 	slices.SortStableFunc(r.cards, func(a, b proto.Interaction) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
@@ -71,7 +71,7 @@ func (r *Round) fillLink(agents []Input, ixs []proto.Interaction, told map[strin
 }
 
 // letLinkGo lets the round's lists go until the next one.
-func (r *Round) letLinkGo() {
+func (r *fleetRound) letLinkGo() {
 	r.link.Reset()
 	clear(r.cards)
 }
@@ -79,7 +79,7 @@ func (r *Round) letLinkGo() {
 // linkAndCounts is linkAttention and the counts view of the same agents and cards, decided on one fill of the fleet:
 // Loop's round. The view carries the Agents badge and Persona cards (which also take quiet agents), and todos
 // as the manager last worked them out (TodoCounts). The root's tellCounts adds the epoch, rev, as_of and build.
-func (r *Round) linkAndCounts(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input, todos opt.Option[assistantwire.TodoCounts]) (link.Attention, assistantwire.CountsView) {
+func (r *fleetRound) linkAndCounts(l i18n.Lang, agents []Input, ixs []proto.Interaction, told map[string]bool, quiet []Input, todos opt.Option[assistantwire.TodoCounts]) (link.Attention, assistantwire.CountsView) {
 	r.fillLink(agents, ixs, told, quiet)
 	defer r.letLinkGo()
 	needsYou := fleetcount.AgentsNeedsYou(fleetcount.SurfaceBadge(), r.link.Agents(), r.link.Cards())

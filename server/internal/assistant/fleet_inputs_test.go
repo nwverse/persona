@@ -210,7 +210,7 @@ func liveFleet(tb testing.TB, machines, rows int) *Service {
 // liveRoundOnce is one of the live loop's rounds without the telling: the fleet read (over kept, nil: new copies) and
 // the state, the summary and the counts view built from it, over the needs-you arrays r kept from its last round, as
 // The live loop's.
-func liveRoundOnce(s *Service, kept map[string][]proto.Session, r *fleetlive.Round) (assistantwire.FleetState, link.Attention) {
+func liveRoundOnce(s *Service, kept map[string][]proto.Session, r *fleetlive.FleetRound) (assistantwire.FleetState, link.Attention) {
 	var quiet []fleetlive.Input
 	agents, ixs, told := s.fleetLive().FleetInputsForRound(kept, &quiet)
 	st := r.BuildRound("en", agents, ixs)
@@ -229,7 +229,7 @@ func BenchmarkLiveRound(b *testing.B) {
 			if way == "kept" {
 				kept = map[string][]proto.Session{}
 			}
-			var r fleetlive.Round
+			var r fleetlive.FleetRound
 			if st, _ := liveRoundOnce(s, kept, &r); st.Working != 10 {
 				b.Fatalf("the fleet: %+v", st)
 			}

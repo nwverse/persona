@@ -19,8 +19,9 @@
 # platform's fake; task_close_work.go (#19908's) and fleet_sessions.go (which another change of this series edits) come
 # back from the commit before the move and keep calling the root's one-line forwarders sessionTitle and liveChanged in
 # fleetlive_wire.go; fleet_loops_run_test.go looks for the live loop's frame under its new name
-# (fleetlive.(*Component).Loop); and the comments that name a moved name. Round stays exported: the root's tests declare
-# rounds of their own.
+# (fleetlive.(*Component).Loop); and the comments that name a moved name. After the move, the round the codemod exports
+# (Round, below) takes its unexported name back (fleetRound), and the root's tests, which declare rounds of their own,
+# name it through hooks.go's FleetRound.
 #
 # What stays in the root, and why: the session lists' report of the assistant's snapshot (fleet_snapshot.go), whose
 # book (fleetBook.rep) the session lists, the pushes and task_close_work.go (#19908's) read field by field; the counts

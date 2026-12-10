@@ -21,7 +21,7 @@ func TestBuildFleetDecorateAndDisplayHideAgentIntroducedUnread(t *testing.T) {
 	a.SetAgentIntroduced(true)
 	n.SetAgentIntroduced(true)
 	rows := []fleetlive.Input{{Machine: "m1", Session: &u}, {Machine: "m1", Session: &a}, {Machine: "m1", Session: &n}}
-	if off, on := (&fleetlive.Round{}).BuildRound(i18n.En, rows, nil), fleetlive.HidingIntroducedRound().BuildRound(i18n.En, rows, nil); off.Unread != 2 || on.Unread != 1 || on.NeedsYou != 1 {
+	if off, on := (&fleetlive.FleetRound{}).BuildRound(i18n.En, rows, nil), fleetlive.HidingIntroducedRound().BuildRound(i18n.En, rows, nil); off.Unread != 2 || on.Unread != 1 || on.NeedsYou != 1 {
 		t.Fatalf("fleet counts off=%+v on=%+v", off, on)
 	}
 	s, _ := newQuietService(t)

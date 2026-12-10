@@ -61,7 +61,7 @@ func logicalAssistantFixture(t *testing.T) (*fleetTest, *logicalRouteMemStore) {
 }
 
 func personaCardsCount(s *Service) int {
-	var round fleetlive.Round
+	var round fleetlive.FleetRound
 	agents, ixs, told := s.fleetLive().FleetInputs()
 	_, view := round.LinkAndCounts(i18n.Default, agents, ixs, told, nil, opt.None[assistantwire.TodoCounts]())
 	if view.Counts.PersonaCards == nil {

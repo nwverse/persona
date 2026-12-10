@@ -72,7 +72,7 @@ func TestCountsViewFollowsTheSharedFixtures(t *testing.T) {
 				agents = append(agents, fleetlive.Input{Machine: "Mac", Session: sess,
 					Muted: s.mutedAs(sess.MachineID, sess.SessionID, sess.SpaceName)})
 			}
-			var r fleetlive.Round
+			var r fleetlive.FleetRound
 			_, v := r.LinkAndCounts("en", agents, c.Input.Interactions, nil, nil, opt.None[assistantwire.TodoCounts]())
 			count := v.Counts.AgentsNeedsYou
 			if count == nil || v.Totals == nil || v.Totals.AgentsNeedsYou == nil {
@@ -103,7 +103,7 @@ func TestCountsViewFollowsTheSharedFixtures(t *testing.T) {
 
 // countsRound is one of the live loop's rounds over s's fleet, the Live Activity left out: the summary and the counts
 // view made, with the to-dos as the manager last counted them, and the view told.
-func countsRound(s *Service, r *fleetlive.Round) {
+func countsRound(s *Service, r *fleetlive.FleetRound) {
 	var quiet []fleetlive.Input
 	agents, ixs, told := s.fleetLive().FleetInputsForRound(nil, &quiet)
 	_, v := r.LinkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
@@ -146,7 +146,7 @@ func TestTheCountsViewIsToldWhenItChanges(t *testing.T) {
 		}
 		ft.d.setSessions("mac", list)
 	}
-	var r fleetlive.Round
+	var r fleetlive.FleetRound
 	waiting("s-1")
 	before := time.Now().UnixMilli()
 	countsRound(s, &r)
@@ -289,7 +289,7 @@ func TestCountsViewCountsTheToDosAsTheListDoes(t *testing.T) {
 			}
 			s := newFleetTestNoStore(t).s
 			s.todosCounted(s.todoViewGen(), p, nil)
-			var r fleetlive.Round
+			var r fleetlive.FleetRound
 			_, v := r.LinkAndCounts("en", nil, nil, nil, nil, s.fleet.live.counts.todos.kept())
 			got := v.Counts.TodosNeedsYou
 			if got == nil || v.Totals == nil || v.Totals.TodosNeedsYou == nil || got.N != want ||
@@ -356,7 +356,7 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 		}
 		return list.Counts.NeedsYou
 	}
-	var r fleetlive.Round
+	var r fleetlive.FleetRound
 	last := func(views int) assistantwire.CountsView {
 		t.Helper()
 		countsRound(s, &r)
@@ -464,7 +464,7 @@ func TestCountsViewRecountsOneReadAtATime(t *testing.T) {
 	s.setStore(func() Store { return slow })
 	clock := &todosClock{until: map[string][]func(){}}
 	s.tpush.after, s.fleet.live.counts.todos.after, s.tview.after = clock.on("push"), clock.on("recount"), clock.on("view")
-	var r fleetlive.Round
+	var r fleetlive.FleetRound
 
 	countsRound(s, &r) // nothing counted yet: the round asks for a count
 	if n := clock.waiting("recount"); n != 1 {
