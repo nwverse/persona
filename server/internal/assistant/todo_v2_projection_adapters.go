@@ -12,6 +12,14 @@ import (
 //     so direction_tree, leader_reports, and tasks_snapshot share one source of truth when todos_v2=true;
 //   - compute read-only direct-child rollup summaries for parent goals without ever auto-closing parents.
 
+func projectionViewCountsAsOpen(v assistantwire.TodoSummary) bool { return viewCountsAsOpen(v) }
+
+func projectionViewIsClosed(v assistantwire.TodoSummary) bool { return viewIsClosed(v) }
+
+func projectionViewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
+	return viewNeedsYou(v, quiet)
+}
+
 // todoCarriedByParent mirrors the section count membership of projection.Counts. The caller supplies
 // whether the direct parent is present and unclosed. Outside decisions keep their own count.
 func todoCarriedByParent(t Todo, parentUnclosed bool) bool {

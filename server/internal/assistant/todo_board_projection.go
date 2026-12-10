@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -18,64 +19,106 @@ import (
 // direction_id), the By-to-do sidebar folded tree, and unified summary counts in one deterministic
 // pass so clients stay thin renderers.
 
-type todoBoardItemMeta struct {
-	item        listedTodo
-	section     assistantwire.TodoBoardSectionKey
-	subOrder    int
-	viewRank    int
-	rootGoalID  string
-	surfaced    bool
-	needsYou    bool
-	carried     bool
-	directionID string
-	itemType    string
+// todoBoardRow is one listed to-do as the board reads it (the root's listedBoardRow).
+type todoBoardRow interface {
+	// ID is the to-do's id; PartOf is the id of the to-do it is a step of, "" for none.
+	ID() string
+	PartOf() string
+	// Section is the board section the to-do files under and its order within that section (classifyBoardSection).
+	Section() (assistantwire.TodoBoardSectionKey, int)
+	// Stated reports whether the read stated the to-do's section instead of leaving it to the to-do's view.
+	Stated() bool
+	// View is the to-do's projected view, nil when the read projected none.
+	View() *assistantwire.TodoSummary
+	Quiet() bool
+	// ItemType is the to-do's item type as the board shows it.
+	ItemType() string
+	// Direction is the to-do's effective direction, DirectionName its label.
+	Direction() string
+	DirectionName() string
+	// Project is the to-do's explicit project, "" for none.
+	Project() string
+	ChildSummary() *assistantwire.TodoChildSummary
+	ParentTitle() string
+	CreatedAt() time.Time
+	// Carriable reports whether an unclosed parent may carry the to-do in its counts: it is a step of another to-do
+	// and no outside decision.
+	Carriable() bool
 }
 
-func projectTodoBoard(items []listedTodo, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
+// todoBoardDirectionRow is one listed to-do as its effective direction is resolved (the root's listedDirectionRow).
+type todoBoardDirectionRow interface {
+	ID() string
+	PartOf() string
+	// OwnDirection is the direction id the to-do stores; DirectionStored reports whether it stores its direction, even
+	// none.
+	OwnDirection() string
+	DirectionStored() bool
+	// Owner is the conversation that supervises the to-do, including the owner of a task-leader Agent; "" for none.
+	Owner() string
+	// Origin is the conversation the to-do came from.
+	Origin() string
+}
+
+type todoBoardItemMeta struct {
+	item         todoBoardRow
+	childSummary *assistantwire.TodoChildSummary
+	section      assistantwire.TodoBoardSectionKey
+	subOrder     int
+	viewRank     int
+	rootGoalID   string
+	surfaced     bool
+	needsYou     bool
+	carried      bool
+	directionID  string
+	itemType     string
+}
+
+// projectBoard computes the board of items, folding children when foldChildren is set (in the direction tree, with
+// open children as their own entries, when includeOpenChildren is set). With listCounts, the list's rollup, the counts
+// follow the list's direct-parent rollup; without, every to-do counts in its own section.
+func projectBoard(items []todoBoardRow, directions map[string]string, foldChildren, includeOpenChildren bool, listCounts *assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
 	metaByID := make(map[string]*todoBoardItemMeta, len(items))
 	orderedIDs := make([]string, 0, len(items))
-	legacy := options.listCounts != nil
+	legacy := listCounts != nil
 
 	for _, item := range items {
-		if item.ID == "" {
+		if item.ID() == "" {
 			continue
 		}
-		if _, dup := metaByID[item.ID]; dup {
+		if _, dup := metaByID[item.ID()]; dup {
 			continue
 		}
-		sec, sub := classifyBoardSection(item)
+		sec, sub := item.Section()
 		rank := math.MaxInt
 		needsYou := sec == boardSectionNeedsYou
-		if item.View != nil {
-			rank = item.View.Rank
+		if item.View() != nil {
+			rank = item.View().Rank
 		}
 		if legacy {
-			needsYou = needsYou && !item.Quiet
-			if item.View != nil {
-				needsYou = projectionViewNeedsYou(*item.View, item.Quiet)
+			needsYou = needsYou && !item.Quiet()
+			if item.View() != nil {
+				needsYou = viewNeedsYou(*item.View(), item.Quiet())
 			}
 		}
-		itemType := strings.TrimSpace(item.ItemType)
-		if itemType == "" {
-			itemType = effectiveTodoItemType(item.Todo, false)
+		metaByID[item.ID()] = &todoBoardItemMeta{
+			item:         item,
+			childSummary: item.ChildSummary(),
+			section:      sec,
+			subOrder:     sub,
+			viewRank:     rank,
+			directionID:  item.Direction(),
+			itemType:     item.ItemType(),
+			needsYou:     needsYou,
 		}
-		metaByID[item.ID] = &todoBoardItemMeta{
-			item:        item,
-			section:     sec,
-			subOrder:    sub,
-			viewRank:    rank,
-			directionID: item.EffectiveDirectionID,
-			itemType:    itemType,
-			needsYou:    needsYou,
-		}
-		orderedIDs = append(orderedIDs, item.ID)
+		orderedIDs = append(orderedIDs, item.ID())
 	}
 
 	// The legacy board summary follows the list's direct-parent rollup even when folding is disabled.
 	countedBySection := make(map[assistantwire.TodoBoardSectionKey]int, len(assistantwire.TodoBoardSectionKeys))
 	for _, id := range orderedIDs {
 		m := metaByID[id]
-		parent := metaByID[m.item.PartOf]
+		parent := metaByID[m.item.PartOf()]
 		if !legacy {
 			if parent != nil && parent != m {
 				addBoardChildSummary(parent, m)
@@ -83,7 +126,7 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 			continue
 		}
 		if parent != nil {
-			m.carried = todoBoardCarried(m.item, parent.item, parent.section)
+			m.carried = boardCarried(m.item, parent.item, parent.section)
 		}
 		if !m.carried {
 			countedBySection[m.section]++
@@ -98,18 +141,18 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 	// Resolve the ancestor that carries hidden descendants and the children that surface as blockers.
 	foldedChildren := make(map[string][]wireids.TodoID)
 	surfacedChildren := make(map[string][]wireids.TodoID)
-	if options.foldChildren {
+	if foldChildren {
 		for _, id := range orderedIDs {
 			m := metaByID[id]
-			if options.includeOpenChildren && !isBoardClosedSection(m.section) {
+			if includeOpenChildren && !closedSection(m.section) {
 				continue
 			}
-			rootID := resolveBoardFoldTarget(id, metaByID, options.includeOpenChildren)
+			rootID := resolveBoardFoldTarget(id, metaByID, includeOpenChildren)
 			if rootID == "" {
 				continue
 			}
 			// Never fold an open child under a closed parent; open work must stay visible.
-			if isBoardClosedSection(metaByID[rootID].section) && !isBoardClosedSection(m.section) {
+			if closedSection(metaByID[rootID].section) && !closedSection(m.section) {
 				continue
 			}
 			m.rootGoalID = rootID
@@ -138,13 +181,13 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 		}
 		entry := assistantwire.TodoBoardEntry{
 			TodoID:       wireids.TodoID(id),
-			ChildSummary: m.item.ChildSummary,
-			ParentTitle:  m.item.ParentTitle,
+			ChildSummary: m.childSummary,
+			ParentTitle:  m.item.ParentTitle(),
 		}
-		if options.includeOpenChildren && isBoardOpenSection(m.section) {
-			parent := metaByID[m.item.PartOf]
-			if parent != nil && parent != m && parent.directionID == m.directionID && isBoardOpenSection(parent.section) {
-				entry.PartOf = wireids.TodoID(parent.item.ID)
+		if includeOpenChildren && openSection(m.section) {
+			parent := metaByID[m.item.PartOf()]
+			if parent != nil && parent != m && parent.directionID == m.directionID && openSection(parent.section) {
+				entry.PartOf = wireids.TodoID(parent.item.ID())
 			}
 		}
 		if fc := foldedChildren[id]; len(fc) > 0 {
@@ -170,15 +213,15 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 
 	var counts assistantwire.TodoBoardCounts
 	if legacy {
-		counts = boardCountsFromSections(countedBySection, *options.listCounts)
+		counts = sectionCounts(countedBySection, *listCounts)
 	} else {
 		listCounts := assistantwire.TodoCounts{NeedsYou: rawBySection[boardSectionNeedsYou]}
 		for _, group := range statusGroups {
-			if isBoardOpenSection(group.Key) {
+			if openSection(group.Key) {
 				listCounts.Open += group.TotalCount
 			}
 		}
-		counts = boardCountsFromSections(rawBySection, listCounts)
+		counts = sectionCounts(rawBySection, listCounts)
 	}
 
 	// 2. Build direction_groups.
@@ -194,7 +237,7 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 		var dc assistantwire.TodoBoardDirectionCounts
 		todoIDs := make([]wireids.TodoID, 0, len(bucket))
 		for _, m := range bucket {
-			todoIDs = append(todoIDs, wireids.TodoID(m.item.ID))
+			todoIDs = append(todoIDs, wireids.TodoID(m.item.ID()))
 			dc.Total++
 			if m.needsYou && !m.carried {
 				dc.NeedsYou++
@@ -228,7 +271,7 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 	sidebarTree := make([]assistantwire.TodoBoardSidebarNode, 0)
 	for _, id := range orderedIDs {
 		m := metaByID[id]
-		if !isBoardOpenSection(m.section) {
+		if !openSection(m.section) {
 			continue
 		}
 		if m.rootGoalID != "" && !m.surfaced {
@@ -270,8 +313,8 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 			FoldedCount:   len(fc),
 			NeedsYouCount: needsYouCount,
 			ActiveCount:   activeCount,
-			ChildSummary:  m.item.ChildSummary,
-			ParentTitle:   m.item.ParentTitle,
+			ChildSummary:  m.childSummary,
+			ParentTitle:   m.item.ParentTitle(),
 		}
 		if len(fc) > 0 {
 			node.ChildIds = fc
@@ -290,7 +333,7 @@ func projectTodoBoard(items []listedTodo, directions map[string]string, options 
 	}
 }
 
-func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
+func sectionCounts(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
 	return assistantwire.TodoBoardCounts{
 		NeedsYou:      list.NeedsYou,
 		CanWait:       sections[boardSectionCanWait],
@@ -306,15 +349,15 @@ func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int,
 }
 
 func addBoardChildSummary(parent, child *todoBoardItemMeta) {
-	if parent.item.ChildSummary == nil {
-		parent.item.ChildSummary = &assistantwire.TodoChildSummary{}
+	if parent.childSummary == nil {
+		parent.childSummary = &assistantwire.TodoChildSummary{}
 	}
-	sum := parent.item.ChildSummary
+	sum := parent.childSummary
 	sum.Total++
-	if isBoardClosedSection(child.section) {
+	if closedSection(child.section) {
 		sum.Done++
 	}
-	if isBoardOpenSection(child.section) {
+	if openSection(child.section) {
 		sum.Open++
 	}
 	switch child.section {
@@ -325,10 +368,11 @@ func addBoardChildSummary(parent, child *todoBoardItemMeta) {
 	}
 }
 
-func todoBoardCarried(row, parent listedTodo, parentSection assistantwire.TodoBoardSectionKey) bool {
+// boardCarried reports whether parent, in parentSection, carries row in the board's counts.
+func boardCarried(row, parent todoBoardRow, parentSection assistantwire.TodoBoardSectionKey) bool {
 	// A canonical parent does not carry its step's own action.
-	return todoCarriedByParent(row.Todo, !isBoardClosedSection(parentSection)) &&
-		(parent.stateSection == "" || row.View.Section != assistantwire.TodoListSectionNeedsYou)
+	return !closedSection(parentSection) && row.Carriable() &&
+		(!parent.Stated() || row.View().Section != assistantwire.TodoListSectionNeedsYou)
 }
 
 func boardSectionPriority(section assistantwire.TodoBoardSectionKey) int {
@@ -338,11 +382,11 @@ func boardSectionPriority(section assistantwire.TodoBoardSectionKey) int {
 	return len(assistantwire.TodoBoardSectionKeys)
 }
 
-func isBoardClosedSection(section assistantwire.TodoBoardSectionKey) bool {
+func closedSection(section assistantwire.TodoBoardSectionKey) bool {
 	return section == boardSectionDone || section == boardSectionCancelled
 }
 
-func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
+func openSection(section assistantwire.TodoBoardSectionKey) bool {
 	switch section {
 	case boardSectionNeedsYou, boardSectionCanWait, boardSectionInProgress, boardSectionPendingReview, boardSectionWaiting, boardSectionTodo:
 		return true
@@ -358,7 +402,7 @@ func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, d
 	if start == nil {
 		return ""
 	}
-	parent := strings.TrimSpace(start.item.PartOf)
+	parent := strings.TrimSpace(start.item.PartOf())
 	if parent == "" || parent == id || metaByID[parent] == nil {
 		return ""
 	}
@@ -376,12 +420,12 @@ func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, d
 		if directionTree && node.directionID != start.directionID {
 			return ""
 		}
-		next := strings.TrimSpace(node.item.PartOf)
+		next := strings.TrimSpace(node.item.PartOf())
 		ancestor := metaByID[next]
 		if next == "" || next == cur || ancestor == nil {
 			return cur
 		}
-		if directionTree && (!isBoardClosedSection(node.section) || ancestor.directionID != node.directionID) {
+		if directionTree && (!closedSection(node.section) || ancestor.directionID != node.directionID) {
 			return cur
 		}
 		cur = next
@@ -389,23 +433,23 @@ func resolveBoardFoldTarget(id string, metaByID map[string]*todoBoardItemMeta, d
 	return ""
 }
 
-// resolveDirectDirectionID resolves a to-do's own direction without traversing part_of links:
+// directDirection resolves a to-do's own direction without traversing part_of links:
 //  1. Explicit direction_id (trimmed; never overridden).
 //  2. The supervisor's direction, including the owner of a task-leader Agent, when present in directions.
 //  3. origin when present in directions.
-func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[string]string) string {
-	if dirID := strings.TrimSpace(t.DirectionID); dirID != "" {
+func directDirection(t todoBoardDirectionRow, directions map[string]string) string {
+	if dirID := strings.TrimSpace(t.OwnDirection()); dirID != "" {
 		return dirID
 	}
-	if t.directionStored || len(directions) == 0 {
+	if t.DirectionStored() || len(directions) == 0 {
 		return ""
 	}
-	if sup := strings.TrimSpace(tb.taskOwner(t.Todo)); sup != "" {
+	if sup := strings.TrimSpace(t.Owner()); sup != "" {
 		if _, ok := directions[sup]; ok {
 			return sup
 		}
 	}
-	if origin := strings.TrimSpace(t.Origin); origin != "" {
+	if origin := strings.TrimSpace(t.Origin()); origin != "" {
 		if _, ok := directions[origin]; ok {
 			return origin
 		}
@@ -413,7 +457,7 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 	return ""
 }
 
-// resolveEffectiveDirections uses persisted ownership. The older attribution rules below apply
+// effectiveDirections uses persisted ownership. The older attribution rules below apply
 // only to rows created before direction was explicitly stored:
 //  1. Explicit direction_id (trimmed; never overridden).
 //  2. The supervisor's direction (when present in directions).
@@ -422,33 +466,33 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 //  5. Unanimous subtree child fallback for undirected umbrella parents: if all directed descendants
 //     agree on one single direction in directions, inherit it for the parent and propagate to any
 //     undirected siblings under that parent.
-func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions map[string]string) map[string]string {
-	if !slices.ContainsFunc(items, func(t listedTodo) bool { return !t.directionStored && t.DirectionID == "" }) {
+func effectiveDirections(items []todoBoardDirectionRow, directions map[string]string) map[string]string {
+	if !slices.ContainsFunc(items, func(t todoBoardDirectionRow) bool { return !t.DirectionStored() && t.OwnDirection() == "" }) {
 		resolved := make(map[string]string, len(items))
 		for _, t := range items {
-			resolved[t.ID] = t.DirectionID
+			resolved[t.ID()] = t.OwnDirection()
 		}
 		return resolved
 	}
-	byID := make(map[string]listedTodo, len(items))
+	byID := make(map[string]todoBoardDirectionRow, len(items))
 	direct := make(map[string]string, len(items))
 	orderedIDs := make([]string, 0, len(items))
 
 	for _, item := range items {
-		if item.ID == "" {
+		if item.ID() == "" {
 			continue
 		}
-		if _, dup := byID[item.ID]; dup {
+		if _, dup := byID[item.ID()]; dup {
 			continue
 		}
-		byID[item.ID] = item
-		direct[item.ID] = tb.resolveDirectDirectionID(item, directions)
-		orderedIDs = append(orderedIDs, item.ID)
+		byID[item.ID()] = item
+		direct[item.ID()] = directDirection(item, directions)
+		orderedIDs = append(orderedIDs, item.ID())
 	}
 
 	children := make(map[string][]string)
 	for _, id := range orderedIDs {
-		parentID := strings.TrimSpace(byID[id].PartOf)
+		parentID := strings.TrimSpace(byID[id].PartOf())
 		if parentID == "" || parentID == id {
 			continue
 		}
@@ -461,12 +505,12 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	// Pass 2: cycle-safe ancestor chain inheritance from direct directions.
 	resolved := make(map[string]string, len(orderedIDs))
 	for _, id := range orderedIDs {
-		if d := direct[id]; d != "" || byID[id].directionStored {
+		if d := direct[id]; d != "" || byID[id].DirectionStored() {
 			resolved[id] = d
 			continue
 		}
 		visited := map[string]bool{id: true}
-		cur := strings.TrimSpace(byID[id].PartOf)
+		cur := strings.TrimSpace(byID[id].PartOf())
 		for cur != "" && !visited[cur] {
 			visited[cur] = true
 			parent, ok := byID[cur]
@@ -477,7 +521,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 				resolved[id] = d
 				break
 			}
-			cur = strings.TrimSpace(parent.PartOf)
+			cur = strings.TrimSpace(parent.PartOf())
 		}
 	}
 
@@ -485,7 +529,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 	if len(directions) > 0 {
 		umbrella := make(map[string]string)
 		for _, id := range orderedIDs {
-			if resolved[id] != "" || byID[id].directionStored || len(children[id]) == 0 {
+			if resolved[id] != "" || byID[id].DirectionStored() || len(children[id]) == 0 {
 				continue
 			}
 			visited := map[string]bool{id: true}
@@ -523,11 +567,11 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 			}
 			// Pass 4: propagate newly resolved umbrella parent directions to undirected descendants.
 			for _, id := range orderedIDs {
-				if resolved[id] != "" || byID[id].directionStored {
+				if resolved[id] != "" || byID[id].DirectionStored() {
 					continue
 				}
 				visited := map[string]bool{id: true}
-				cur := strings.TrimSpace(byID[id].PartOf)
+				cur := strings.TrimSpace(byID[id].PartOf())
 				for cur != "" && !visited[cur] {
 					visited[cur] = true
 					parent, ok := byID[cur]
@@ -538,7 +582,7 @@ func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions m
 						resolved[id] = d
 						break
 					}
-					cur = strings.TrimSpace(parent.PartOf)
+					cur = strings.TrimSpace(parent.PartOf())
 				}
 			}
 		}
@@ -552,8 +596,8 @@ func compareBoardMeta(a, b *todoBoardItemMeta) int {
 		cmp.Compare(boardSectionPriority(a.section), boardSectionPriority(b.section)),
 		cmp.Compare(a.subOrder, b.subOrder),
 		cmp.Compare(a.viewRank, b.viewRank),
-		b.item.CreatedAt.Compare(a.item.CreatedAt),
-		strings.Compare(a.item.ID, b.item.ID),
+		b.item.CreatedAt().Compare(a.item.CreatedAt()),
+		strings.Compare(a.item.ID(), b.item.ID()),
 	)
 }
 
@@ -571,8 +615,8 @@ func compareBoardDirectionMember(a, b *todoBoardItemMeta) int {
 		childOrder,
 		cmp.Compare(a.subOrder, b.subOrder),
 		cmp.Compare(a.viewRank, b.viewRank),
-		b.item.CreatedAt.Compare(a.item.CreatedAt),
-		strings.Compare(a.item.ID, b.item.ID),
+		b.item.CreatedAt().Compare(a.item.CreatedAt()),
+		strings.Compare(a.item.ID(), b.item.ID()),
 	)
 }
 
@@ -612,18 +656,19 @@ func compareBoardDirectionGroup(a, b assistantwire.TodoBoardDirectionGroup) int 
 	)
 }
 
-// Each to-do belongs to one group: its explicit project, its bound repository set, or its direction's remaining
-// work. The repository set keeps all bindings even when several repositories share a name.
-func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
+// projectGroups are the board's project groups of list, the projects titled by titles. Each to-do belongs to one
+// group: its explicit project, its bound repository set (repos, by to-do id), or its direction's remaining work. The
+// repository set keeps all bindings even when several repositories share a name.
+func projectGroups(list []todoBoardRow, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
 	groups := make(map[string]*assistantwire.TodoBoardProjectGroup)
 	for _, row := range list {
-		direction := row.EffectiveDirectionID
+		direction := row.Direction()
 		key := "direction:" + url.QueryEscape(direction)
-		group := assistantwire.TodoBoardProjectGroup{DirectionID: wireids.ConversationID(direction), Project: row.Project}
-		if row.Project != "" {
-			key += "/project:" + url.QueryEscape(row.Project)
-			group.Label = cmp.Or(titles[row.Project], row.Project)
-		} else if bindings := repos[row.ID]; len(bindings) > 0 {
+		group := assistantwire.TodoBoardProjectGroup{DirectionID: wireids.ConversationID(direction), Project: row.Project()}
+		if row.Project() != "" {
+			key += "/project:" + url.QueryEscape(row.Project())
+			group.Label = cmp.Or(titles[row.Project()], row.Project())
+		} else if bindings := repos[row.ID()]; len(bindings) > 0 {
 			repositories := make([]assistantwire.TodoBoardRepository, 0, len(bindings))
 			for _, b := range bindings {
 				repositories = append(repositories, assistantwire.TodoBoardRepository{RepoID: assistantwire.TodoRepositoryID(b.RepoID), Label: taskapp.WorkspaceRepositoryLabel(b)})
@@ -635,7 +680,7 @@ func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRep
 				key += "/" + url.QueryEscape(string(repo.RepoID))
 			}
 		} else {
-			group.Label = row.EffectiveDirectionName
+			group.Label = row.DirectionName()
 		}
 		current := groups[key]
 		if current == nil {
@@ -643,13 +688,13 @@ func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRep
 			current = &group
 			groups[key] = current
 		}
-		current.TodoIds = append(current.TodoIds, wireids.TodoID(row.ID))
+		current.TodoIds = append(current.TodoIds, wireids.TodoID(row.ID()))
 		current.Counts.Total++
-		section, _ := classifyBoardSection(row)
-		if isBoardOpenSection(section) {
+		section, _ := row.Section()
+		if openSection(section) {
 			current.Counts.Open++
 		}
-		if section == boardSectionNeedsYou && !row.Quiet {
+		if section == boardSectionNeedsYou && !row.Quiet() {
 			current.Counts.NeedsYou++
 		}
 	}
@@ -661,17 +706,18 @@ func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRep
 	return out
 }
 
-// projectionViewCountsAsOpen reports whether a projected view is open (matching projection.Counts.Open
+// viewCountsAsOpen reports whether a projected view is open (matching projection.Counts.Open
 // and assistantwire.TodoBoardProjection.Counts.OpenTotal: neither done nor someday).
-func projectionViewCountsAsOpen(v assistantwire.TodoSummary) bool {
-	return !projectionViewIsClosed(v) && v.Section != assistantwire.TodoListSectionSomeday
+func viewCountsAsOpen(v assistantwire.TodoSummary) bool {
+	return !viewIsClosed(v) && v.Section != assistantwire.TodoListSectionSomeday
 }
 
-func projectionViewIsClosed(v assistantwire.TodoSummary) bool {
+// viewIsClosed reports whether a projected view is done.
+func viewIsClosed(v assistantwire.TodoSummary) bool {
 	return v.Phase == assistantwire.TodoPhaseDone || v.Section == assistantwire.TodoListSectionDone
 }
 
-// projectionViewNeedsYou is the immediate, non-quiet attention counted by projection.Counts.
-func projectionViewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
+// viewNeedsYou is the immediate, non-quiet attention counted by projection.Counts.
+func viewNeedsYou(v assistantwire.TodoSummary, quiet bool) bool {
 	return v.Section == assistantwire.TodoListSectionNeedsYou && !quiet
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -15,6 +16,10 @@ func (s *Service) todoBoardOf(ctx context.Context, rows []listedTodo, p todoProj
 	board.ProjectGroups = boardProjectGroups(rows, p.repos, s.todoProjectTitles(ctx, p.facts))
 	board.PendingDecisions = s.pendingBoardDecisions(ctx, rows)
 	return board
+}
+
+func boardProjectGroups(list []listedTodo, repos map[string][]repository.TaskRepository, titles map[string]string) []assistantwire.TodoBoardProjectGroup {
+	return projectGroups(listedBoardRows(list), repos, titles)
 }
 
 func (s *Service) pendingBoardDecisions(ctx context.Context, rows []listedTodo) []assistantwire.TodoPendingDecision {

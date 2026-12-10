@@ -2,12 +2,13 @@ package assistant
 
 import (
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // The board projection's root side (#15774): the section constants, the options a board read passes, the section a
-// listed to-do files under, and its effective direction.
+// listed to-do files under, its effective direction, and the listed rows as the board's projection reads them.
 
 const (
 	boardSectionNeedsYou      = assistantwire.TodoBoardSectionKeyNeedsYou
@@ -32,6 +33,24 @@ type todoBoardOptions struct {
 func buildTodoBoardProjectionWithOptions(items []listedTodo, directions map[string]string, foldChildren bool, listCounts assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
 	return projectTodoBoard(items, directions, todoBoardOptions{foldChildren: foldChildren, listCounts: &listCounts})
 }
+
+func projectTodoBoard(items []listedTodo, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
+	return projectBoard(listedBoardRows(items), directions, options.foldChildren, options.includeOpenChildren, options.listCounts)
+}
+
+func boardCountsFromSections(sections map[assistantwire.TodoBoardSectionKey]int, list assistantwire.TodoCounts) assistantwire.TodoBoardCounts {
+	return sectionCounts(sections, list)
+}
+
+func todoBoardCarried(row, parent listedTodo, parentSection assistantwire.TodoBoardSectionKey) bool {
+	return boardCarried(listedBoardRow{&row}, listedBoardRow{&parent}, parentSection)
+}
+
+func isBoardClosedSection(section assistantwire.TodoBoardSectionKey) bool {
+	return closedSection(section)
+}
+
+func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool { return openSection(section) }
 
 // classifyBoardSection maps a listedTodo to a board section and a deterministic
 // sub-section priority, respecting the server-computed todo_view when present.
@@ -113,3 +132,58 @@ func (s *Service) populateTodoEffectiveDirections(items []listedTodo, directions
 		items[i].EffectiveDirectionName = strings.TrimSpace(directions[dirID])
 	}
 }
+
+// resolveEffectiveDirections is each of items' effective direction, by to-do id (effectiveDirections).
+func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions map[string]string) map[string]string {
+	rows := make([]todoBoardDirectionRow, len(items))
+	for i := range items {
+		rows[i] = listedDirectionRow{tb, &items[i]}
+	}
+	return effectiveDirections(rows, directions)
+}
+
+func listedBoardRows(items []listedTodo) []todoBoardRow {
+	rows := make([]todoBoardRow, len(items))
+	for i := range items {
+		rows[i] = listedBoardRow{&items[i]}
+	}
+	return rows
+}
+
+// listedBoardRow is a listed to-do as the board's projection reads it.
+type listedBoardRow struct{ t *listedTodo }
+
+func (r listedBoardRow) ID() string     { return r.t.ID }
+func (r listedBoardRow) PartOf() string { return r.t.PartOf }
+func (r listedBoardRow) Section() (assistantwire.TodoBoardSectionKey, int) {
+	return classifyBoardSection(*r.t)
+}
+func (r listedBoardRow) Stated() bool                     { return r.t.stateSection != "" }
+func (r listedBoardRow) View() *assistantwire.TodoSummary { return r.t.View }
+func (r listedBoardRow) Quiet() bool                      { return r.t.Quiet }
+func (r listedBoardRow) ItemType() string {
+	if itemType := strings.TrimSpace(r.t.ItemType); itemType != "" {
+		return itemType
+	}
+	return effectiveTodoItemType(r.t.Todo, false)
+}
+func (r listedBoardRow) Direction() string                             { return r.t.EffectiveDirectionID }
+func (r listedBoardRow) DirectionName() string                         { return r.t.EffectiveDirectionName }
+func (r listedBoardRow) Project() string                               { return r.t.Project }
+func (r listedBoardRow) ChildSummary() *assistantwire.TodoChildSummary { return r.t.ChildSummary }
+func (r listedBoardRow) ParentTitle() string                           { return r.t.ParentTitle }
+func (r listedBoardRow) CreatedAt() time.Time                          { return r.t.CreatedAt }
+func (r listedBoardRow) Carriable() bool                               { return todoCarriedByParent(r.t.Todo, true) }
+
+// listedDirectionRow is a listed to-do as its effective direction is resolved, its owner as tb reads it.
+type listedDirectionRow struct {
+	tb *treeBuild
+	t  *listedTodo
+}
+
+func (r listedDirectionRow) ID() string            { return r.t.ID }
+func (r listedDirectionRow) PartOf() string        { return r.t.PartOf }
+func (r listedDirectionRow) OwnDirection() string  { return r.t.DirectionID }
+func (r listedDirectionRow) DirectionStored() bool { return r.t.directionStored }
+func (r listedDirectionRow) Owner() string         { return r.tb.taskOwner(r.t.Todo) }
+func (r listedDirectionRow) Origin() string        { return r.t.Origin }
