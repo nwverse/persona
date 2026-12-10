@@ -373,6 +373,12 @@ func (o *socketOwner) quiesceKept() (release func()) {
 	}
 }
 
+func (k *keptSocket) canHandover() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return !k.closed && k.matchesPath()
+}
+
 func (k *keptSocket) close() {
 	k.mu.Lock()
 	if k.closed {

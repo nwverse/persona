@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"golang.org/x/sys/unix"
 )
@@ -26,7 +27,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := transport.PrepareExec(false)
+	files, err := transport.PrepareExec(nodeupdate.Check{})
 	if err != nil {
 		t.Fatal(err)
 	}

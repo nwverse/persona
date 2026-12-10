@@ -188,7 +188,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 					return &nodeupdate.Check{Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, ResidentHandover: true}, nil
 				}
 				p.prepare = func(context.Context) error { return nil }
-				p.prepareExec = func(bool) (*node.ResidentFiles, error) {
+				p.prepareExec = func(nodeupdate.Check) (*node.ResidentFiles, error) {
 					return nil, errors.New("prepare exec boom")
 				}
 			},

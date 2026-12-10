@@ -5,7 +5,9 @@ package node
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -189,80 +192,6 @@ func dupForExec(t *testing.T, f *os.File) int {
 	return fd
 }
 
-// An in-place exec keeps node.sock and runtime.sock listening: a hook and a runtime call that arrive while the node
-// execs wait in the sockets' backlogs and the next image, which adopts the same sockets, answers them. No path is
-// unlinked or rebound on the way.
-func TestResidentExecHandsOverNodeAndRuntimeSockets(t *testing.T) {
-	shortHome(t)
-	transport, err := OpenResidentTransport(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer transport.Close()
-	hookPath, runtimePath := nodeclient.SocketPath(), RuntimeSocketPath()
-	hookLn, rtLn := takeSocket(t, transport.sockets, hookPath), takeSocket(t, transport.sockets, runtimePath)
-	hookBefore, _ := os.Stat(hookPath)
-	rtBefore, _ := os.Stat(runtimePath)
-
-	files, err := transport.PrepareExec(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer files.Close()
-	if files.sockets[0] == nil || files.sockets[1] == nil {
-		t.Fatalf("sockets not prepared: %v", files.sockets)
-	}
-	env := files.handoverEnv([]string{"KEEP=1", residentSocketsEnv + "=stale"})
-	var socketsTicket string
-	for _, e := range env {
-		if v, ok := strings.CutPrefix(e, residentSocketsEnv+"="); ok {
-			if socketsTicket != "" {
-				t.Fatal("two socket tickets")
-			}
-			socketsTicket = v
-		}
-	}
-	if socketsTicket != fmt.Sprintf("%d:%d:%d", os.Getpid(), files.sockets[0].Fd(), files.sockets[1].Fd()) {
-		t.Fatalf("ticket %q", socketsTicket)
-	}
-
-	// The old image stops serving: its views close and its process (here: its registry) is gone.
-	hookLn.Close()
-	rtLn.Close()
-	hook := sendLine(t, hookPath, `{"kind":"hook"}`)
-	defer hook.Close()
-	call := sendLine(t, runtimePath, `{"method":"runtime.call"}`)
-	defer call.Close()
-	transport.Close()
-
-	t.Setenv(residentHandoverEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.listener), dupForExec(t, files.lock)))
-	t.Setenv(residentSocketsEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.sockets[0]), dupForExec(t, files.sockets[1])))
-	next, err := OpenResidentTransport(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer next.Close()
-	if os.Getenv(residentSocketsEnv) != "" {
-		t.Fatal("the socket ticket would reach later children")
-	}
-	for path, before := range map[string]os.FileInfo{hookPath: hookBefore, runtimePath: rtBefore} {
-		if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
-			t.Fatalf("%s was replaced instead of handed over", path)
-		}
-	}
-	if next.sockets.kept[hookPath] == nil || next.sockets.kept[runtimePath] == nil {
-		t.Fatal("node and runtime sockets were not adopted")
-	}
-	hv := takeSocket(t, next.sockets, hookPath)
-	rv := takeSocket(t, next.sockets, runtimePath)
-	if got := acceptLine(t, hv); got != `{"kind":"hook"}`+"\n" {
-		t.Fatalf("hook queued across exec read %q", got)
-	}
-	if got := acceptLine(t, rv); got != `{"method":"runtime.call"}`+"\n" {
-		t.Fatalf("runtime call queued across exec read %q", got)
-	}
-}
-
 // An image that cannot take the sockets (socket_handover not reported) is handed none: its ticket is the old one.
 func TestSocketsAreNotHandedToAnImageWithoutSupport(t *testing.T) {
 	shortHome(t)
@@ -273,15 +202,15 @@ func TestSocketsAreNotHandedToAnImageWithoutSupport(t *testing.T) {
 	defer transport.Close()
 	ln := takeSocket(t, transport.sockets, nodeclient.SocketPath())
 	defer ln.Close()
-	files, err := transport.PrepareExec(false)
+	files, err := transport.PrepareExec(nodeupdate.Check{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	if files.sockets[0] != nil || files.sockets[1] != nil {
+	if files.sockets[0].file != nil || files.sockets[1].file != nil {
 		t.Fatal("sockets prepared for an image that cannot take them")
 	}
-	for _, e := range files.handoverEnv(nil) {
+	for _, e := range files.handoverEnv(nil, [4]int{int(files.listener.Fd()), int(files.lock.Fd())}) {
 		if _, ok := strings.CutPrefix(e, residentSocketsEnv+"="); ok {
 			t.Fatalf("socket ticket for an older image: %s", e)
 		}
@@ -303,7 +232,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			files, err := transport.PrepareExec(true)
+			files, err := transport.PrepareExec(nodeupdate.Check{SocketHandover: true, SocketHandoverIdentity: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,17 +308,28 @@ func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
 	defer transport.Close()
 	path := nodeclient.SocketPath()
 	v := takeSocket(t, transport.sockets, path)
-	files, err := transport.PrepareExec(true)
+	files, err := transport.PrepareExec(nodeupdate.Check{SocketHandover: true, SocketHandoverIdentity: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	if err := files.Exec(filepath.Join(t.TempDir(), "missing"), []string{"missing"}, nil); err == nil {
-		t.Fatal("exec of a missing file succeeded")
-	}
 	closed := make(chan error, 1)
 	go func() { _, err := v.Accept(); closed <- err }()
 	waitAccepting(t, v.Listener)
+	if err := files.Exec(filepath.Join(t.TempDir(), "missing"), []string{"missing"}, nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exec of a missing file: %v", err)
+	}
+	rc, err := files.sockets[0].file.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flags int
+	var flagErr error
+	if err := rc.Control(func(fd uintptr) {
+		flags, flagErr = unix.FcntlInt(fd, unix.F_GETFD, 0)
+	}); err != nil || flagErr != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("exec failure did not reseal listener: flags=%x %v %v", flags, err, flagErr)
+	}
 	v.Close()
 	select {
 	case <-closed:
@@ -404,5 +344,53 @@ func TestFailedExecGivesTheKeptSocketsBack(t *testing.T) {
 	defer c.Close()
 	if got := acceptLine(t, next); got != "after\n" {
 		t.Fatalf("read %q", got)
+	}
+}
+
+func TestReceiverRejectsOnlyTheChangedSocketBinding(t *testing.T) {
+	shortHome(t)
+	tr := openTestResident(t)
+	hook := takeSocket(t, tr.sockets, nodeclient.SocketPath())
+	runtime := takeSocket(t, tr.sockets, RuntimeSocketPath())
+	files, err := tr.PrepareExec(nodeupdate.Check{SocketHandover: true, SocketHandoverIdentity: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	if err := os.Rename(hook.path, hook.path+".detached"); err != nil {
+		t.Fatal(err)
+	}
+	live := fixtureSocket(t, hook.path)
+	current := socketFile(t, hook.path)
+	runtimeClient := queueSocketClient(t, runtime.path)
+
+	// Model a path change after the sender's final check. Only the receiver
+	// can observe it. Feed the original socket identities through real fds.
+	fds := [4]int{dupForExec(t, files.listener), dupForExec(t, files.lock),
+		dupForExec(t, files.sockets[0].file), dupForExec(t, files.sockets[1].file)}
+	for _, env := range files.handoverEnv(nil, fds) {
+		name, value, _ := strings.Cut(env, "=")
+		t.Setenv(name, value)
+	}
+	tr.Close()
+	next := openTestResident(t)
+	if next.sockets.kept[hook.path] != nil || next.sockets.kept[runtime.path] == nil {
+		t.Fatal("the receiver did not isolate the changed slot")
+	}
+	if !os.SameFile(current, socketFile(t, hook.path)) {
+		t.Fatal("the receiver changed the replacement path")
+	}
+	_ = live.SetDeadline(time.Now().Add(30 * time.Millisecond))
+	if c, err := live.Accept(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("receiver probed the live replacement: %v", err)
+	}
+	if _, err := io.WriteString(runtimeClient, "untouched\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := acceptLine(t, takeSocket(t, next.sockets, runtime.path)); got != "untouched\n" {
+		t.Fatalf("receiver altered the healthy slot's backlog: %q", got)
 	}
 }

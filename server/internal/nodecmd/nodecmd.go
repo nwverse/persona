@@ -157,7 +157,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, json.NewEncoder(os.Stdout).Encode(nodeupdate.Check{
 			Version: b.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Program: b.Program,
 			ResidentHandover: node.ResidentHandoverSupported, SocketHandover: node.SocketHandoverSupported, AdoptionMarker: true,
-			PTYHandover:     node.PTYHandoverSupported,
+			SocketHandoverIdentity: node.SocketHandoverSupported, PTYHandover: node.PTYHandoverSupported,
 			RuntimePackages: runtimepkg.Embedded(), RuntimePackagesReported: true,
 		})
 	case "node-update-watch":

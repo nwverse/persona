@@ -151,9 +151,13 @@ func Attach(ctx context.Context, newNode func() (*Node, error), extra <-chan net
 // AttachWithTransport serves on a resident-owned listener that can retain duplicates through an executable handover.
 func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, runtimes *RuntimeHost, transport *ResidentTransport) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	ln := transport.Listener
-	go func() { <-ctx.Done(); ln.Close() }()
+	attachDone := make(chan struct{})
+	go func() { <-ctx.Done(); _ = ln.Close() }()
+	defer func() {
+		cancel()
+		<-attachDone // before an exec obtains the attach fd and changes its blocking mode
+	}()
 	logger := log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)
 	logf := logger.Printf
 	if runtimes != nil {
@@ -169,6 +173,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	}
 	relayed := make(chan net.Conn)
 	go func() {
+		defer close(attachDone)
 		defer close(relayed)
 		acceptloop.Run(ctx, ln, logf, func(c net.Conn) {
 			select {
