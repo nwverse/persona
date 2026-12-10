@@ -1897,9 +1897,9 @@ final class AppModel {
             ForwardMemory.forget(group: group) // and where forwards went (#3807)
             AgentsDisplayStore.forget(group: group, in: stateFolder)
             // And the lists saved for it (#28380): the next hub paired takes the first group again, and Demo Mode is in it
-            // too; either would show the forgotten hub's machines, Agents and cards at its next launch. In write order:
-            // a save already queued goes first (`saveSnapshot`), and one still waiting in its throttle finds the app
-            // unpaired and writes nothing.
+            // too; either would show the forgotten hub's machines, Agents and cards at its next launch. In write order
+            // (#28517): a save already queued goes first (`saveSnapshot`), and one still waiting in its throttle finds
+            // the app unpaired and writes nothing.
             StateCache.removeInWriteOrder(Self.snapshotName(group), in: stateFolder)
         }
         LarkDrafts.shared.forget()
@@ -6917,7 +6917,7 @@ final class AppModel {
                     interactions: Array(self.interactions.values.filter { $0.group == g }), assistant: assistant,
                     managers: self.managerRosters[g]?.managers, defaultManager: self.managerRosters[g]?.defaultID,
                     picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick)
-                // In write order with the other disk caches (#28380): Disconnect's delete of these lists comes after
+                // In write order with the other disk caches (#28517): Disconnect's delete of these lists comes after
                 // any write queued before it, and leaving for the background drains the queue (`CacheWrites.drain`).
                 CacheWrites.enqueue { StateCache.saveNow(name, snapshot, in: folder) }
             }
