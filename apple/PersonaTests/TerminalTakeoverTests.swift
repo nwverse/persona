@@ -109,6 +109,44 @@ struct TerminalTakeoverTests {
         #expect(sent.of("terminal_unsubscribe").count == 1)
     }
 
+    @Test func switchingTheRendererReplaysAnIdleTerminalWithoutDuplicatingScrollback() async throws {
+        let (model, socket, sent) = try app()
+        let feed = feed(model)
+        feed.setGrid(TerminalGridSize(cols: 10, rows: 4), model)
+        await feed.tick(model)
+        deliver(socket, #"{"type":"terminal_control","machine_id":"m","session_id":"pane:w1:p3","state":"active","cols":10,"rows":4}"#)
+
+        func frame(_ seq: Int, _ text: String, full: Bool = false) {
+            let bytes = Data(text.utf8).base64EncodedString()
+            deliver(socket, #"{"type":"terminal","machine_id":"m","session_id":"pane:w1:p3","epoch":"phone","seq":\#(seq),"full":\#(full),"cols":10,"rows":4,"data":"\#(bytes)"}"#)
+        }
+
+        func replay() {
+            frame(1, "one\r\ntwo\r\nthree\r\nfour", full: true)
+            frame(2, "\r\nfive")
+        }
+
+        replay()
+        #expect(feed.scrollback.count == 1 && feed.content.liveDamage == nil)
+
+        for enabled in [true, false] {
+            let previousRequests = sent.of("terminal_subscribe").count
+            feed.setWantsNativeVT(enabled, model)
+            let request = try #require(sent.of("terminal_subscribe").last)
+            #expect(sent.of("terminal_subscribe").count == previousRequests + 1)
+            #expect(request["epoch"] == nil)
+            #expect(request["control"] as? [String: Int] == ["cols": 10, "rows": 4])
+            #expect(sent.of("terminal_unsubscribe").isEmpty)
+
+            replay()
+            #expect(feed.drives && feed.scrollback.count == 1)
+            #expect((feed.content.liveDamage != nil) == enabled)
+        }
+
+        frame(3, "\r\nsix")
+        #expect(feed.scrollback.count == 2)
+    }
+
     @Test func aPollingTerminalLeavesItsPageSubscriptionWhenStopped() async throws {
         let (model, socket, sent) = try app()
         let feed = feed(model)

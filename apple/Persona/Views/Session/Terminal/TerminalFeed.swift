@@ -62,6 +62,7 @@ final class TerminalFeed {
 
     @ObservationIgnored private let grid = TerminalGrid(cols: 1, rows: 1)
     @ObservationIgnored private var liveFrame: TerminalRenderFrame?
+    @ObservationIgnored private var rendererReplayThrough: (epoch: String, seq: Int)?
     #if os(iOS)
     @ObservationIgnored var wantsNativeVT: Bool
     @ObservationIgnored private var nativeVT: TerminalNativeScreen?
@@ -327,6 +328,19 @@ final class TerminalFeed {
         if subscribed, model.isLive { subscribe(model, continuing: false) }
     }
 
+    #if os(iOS)
+    func setWantsNativeVT(_ enabled: Bool, _ model: AppModel) {
+        guard enabled != wantsNativeVT else { return }
+        wantsNativeVT = enabled
+        guard mode == .stream, subscribed, model.isLive(key.group), nativeVTRequested != (nativeVT != nil) else { return }
+        // Request a complete screen so an idle terminal can switch without waiting for new output.
+        if let epoch, rendererReplayThrough?.epoch != epoch || seq > (rendererReplayThrough?.seq ?? 0) {
+            rendererReplayThrough = (epoch, seq)
+        }
+        subscribe(model, continuing: false)
+    }
+    #endif
+
     /// Back to watching the pane at its size: what was kept at the phone's goes.
     private func leaveControl() {
         scrollback = []
@@ -422,9 +436,12 @@ final class TerminalFeed {
         let frame = applyLegacy(data, full: full, cols: cols, rows: rows)
         #endif
 
+        // A renderer change replays frames the phone has already accounted for in its scrollback.
+        let replaysHistory = rendererReplayThrough.map { $0.epoch == epoch && seq <= $0.seq } ?? false
+        if !replaysHistory { rendererReplayThrough = nil }
         // Only compare two screens from the same engine and size. Alternate screens redraw in place.
         var scrollbackChanged = false
-        if let before, (control == .active || control == .starting), cols == phoneGrid?.cols,
+        if !replaysHistory, let before, (control == .active || control == .starting), cols == phoneGrid?.cols,
            before.cols == frame.cols, before.lines.count == frame.lines.count,
            (before.damage == nil) == (frame.damage == nil), !before.isAltScreen, !frame.isAltScreen {
             let k = TerminalGrid.scrolled(from: before.lines, to: frame.lines)

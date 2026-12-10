@@ -160,7 +160,9 @@ struct TerminalPanel: View {
         }
         .onChange(of: sizeMode) { _, mode in feed.setWantsControl(mode == "phone", model) }
         #if os(iOS)
-        .onChange(of: nativeVT) { _, enabled in feed.wantsNativeVT = TerminalPrefs.nativeVTRequested(stored: enabled) }
+        .onChange(of: nativeVT) { _, enabled in
+            feed.setWantsNativeVT(TerminalPrefs.nativeVTRequested(stored: enabled), model)
+        }
         #endif
         .photosPicker(isPresented: $pickingPhotos, selection: $photoPicks, maxSelectionCount: 10,
                       matching: .any(of: [.images, .videos]), photoLibrary: .shared())
