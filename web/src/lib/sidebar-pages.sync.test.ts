@@ -1,9 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+// Loaded once while the file is collected, outside the test timeout (docs/lessons/testing.md, #4955); each case still
+// resets the modules and imports its own copy.
+import "./start-page";
 
-// start-page registers its hello/PUT wiring on the mocked store and keeps module-level sync counters. Each case gets a
-// fresh module graph (vi.resetModules below) so the two parameterized hub shapes cannot share that wiring or a late
-// PUT response from the previous case. The map is hoisted and shared; the fresh module re-registers its handler.
+// start-page registers its hello and navigation listeners on the mocked store and connects its PUT sends through
+// sidebar-pages' onSidebarPrefsSaved; it also keeps module-level sync counters. Each row gets a fresh module graph
+// (vi.resetModules below) so the rows do not share counters or cached prefs. A PUT echo from the previous row's
+// instance can still arrive late and adopt into the shared localStorage, so afterEach flushes that promise chain and
+// beforeEach clears localStorage. The hubEvents map is hoisted and shared; beforeEach clears it and the fresh module
+// re-registers its listeners.
 const hubEvents = vi.hoisted(() => new Map<string, (msg: Record<string, unknown>) => void>());
 vi.mock("./store", () => ({
   onHubEvent: (type: string, handler: (msg: Record<string, unknown>) => void) => hubEvents.set(type, handler),
@@ -47,8 +53,7 @@ it.each([false, true])("round-trips pages.more=%s and fields this browser does n
   }));
 
   hubEvents.get("hello")!({ type: "hello", features: [] });
-  // Wait for THIS case's read, keyed on the field the case varies. `order` is identical in both rows and, with shared
-  // module state, could already be satisfied by the previous row's late PUT echo before this GET is adopted.
+  // Wait for this row's GET to be adopted, keyed on `more` (different per row) rather than `order` (identical in both).
   await vi.waitFor(() => expect(getSidebarPrefs().more).toBe(more));
   setPageShown("kb", true);
 
