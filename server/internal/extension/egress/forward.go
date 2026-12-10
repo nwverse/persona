@@ -36,9 +36,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, ext string, dial
 	if h := p.farHost(out.URL.Host, ""); h != "" {
 		out.URL.Host, out.Host = h, h
 	}
-	// out shares r's body: Go's HTTP/1 server would close it as the answer starts, while the transport may still
-	// read it: docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
-	_ = http.NewResponseController(w).EnableFullDuplex()
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
 		http.Error(w, "persona: "+err.Error(), http.StatusBadGateway)
