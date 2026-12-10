@@ -32,6 +32,8 @@ final class ForwardOrderUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-pairURL", "persona://pair?url=\(url)&token=mock", "-tab", tab, "-ui.scheme", scheme,
                                "-openChatsFresh", "YES", "-openDraftsFresh", "YES"] + extra
+            // the list, not the chat a run before left open
+            + (extra.contains("-openSession") ? [] : ["-dev.openChat", ""])
         app.launchPinned()
         return app
     }
@@ -110,18 +112,26 @@ final class ForwardOrderUITests: XCTestCase {
 
     /// The screens for review (PERSONA_SHOTS): the Persona drawer, the Agents page and Forward To, each read from the top
     /// down a screen at a time, in each of PERSONA_SCHEMES ("light dark") and PERSONA_SIZES ("default xxxl"), grouped by
-    /// PERSONA_GROUPING (machine), in the Tab Bar layout an iPhone starts in.
+    /// PERSONA_GROUPING (machine).
     @MainActor func testShots() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["PERSONA_SHOTS"] != nil else { throw XCTSkip("PERSONA_SHOTS names no folder") }
         let grouping = env["PERSONA_GROUPING"] ?? "machine"
         for scheme in (env["PERSONA_SCHEMES"] ?? "light dark").split(separator: " ").map(String.init) {
             for size in (env["PERSONA_SIZES"] ?? "default xxxl").split(separator: " ").map(String.init) {
-                let look = ["-dev.grouping", grouping, "-app.navigation", "tabs"]
+                // the targets an earlier version listed first (Recent, gone since #28723): read only by a build before it
+                let recents = #"("session:studio/a1f3c2d4-0000-4000-8000-000000000003", "persona", "session:macbook/a1f3c2d4-0000-4000-8000-000000000002")"#
+                let look = ["-dev.grouping", grouping, "-forward.recentTargets", recents]
                     + (size == "xxxl" ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] : [])
                 let tag = "\(scheme)-\(size)"
-                let drawer = launch(look + ["-openAssistantSidebar", "YES"], tab: "assistant", scheme: scheme)
-                XCTAssertTrue(drawer.buttons.matching(identifier: "sidebar-conversation").firstMatch.waitForExistence(timeout: 30), "the drawer did not open")
+                // the sidebar as AssistantArchiveTests opens it, in the layout the runs pin (`launchPinned`)
+                let drawer = launch(look + ["-app.tab", "assistant"], tab: "assistant", scheme: scheme)
+                let menu = drawer.buttons["assistant-sidebar-button"].firstMatch
+                XCTAssertTrue(menu.waitForExistence(timeout: 30), "no sidebar button")
+                sleep(2)
+                menu.tapCenter()
+                XCTAssertTrue(drawer.buttons.matching(identifier: "sidebar-conversation").firstMatch.waitForExistence(timeout: 10),
+                              "the sidebar did not open:\n\(drawer.debugDescription)")
                 sleep(2)
                 screens(drawer, at: 0.4, "1-side-\(tag)")
                 let agents = launch(look, scheme: scheme)
