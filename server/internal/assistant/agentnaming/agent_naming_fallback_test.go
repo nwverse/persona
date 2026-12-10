@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package agentnaming
 
 import (
 	"context"
