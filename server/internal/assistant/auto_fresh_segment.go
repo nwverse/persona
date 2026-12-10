@@ -310,7 +310,7 @@ func (s *Service) startAutoFreshSegment(ctx context.Context, st logicalSwitchSto
 }
 
 // autoFreshSegmentsLocked records cooldown/backoff once an automatic fresh_segment batch settles,
-// and prunes old settled batches. Called with the book held (lockConversationSwitches).
+// and prunes old settled batches. Called with the book held (convswitch's Lock).
 func (s *Service) autoFreshSegmentsLocked(state *convswitch.ConversationSwitchState, now time.Time) bool {
 	afBook := s.convswitch().Rotations()
 	if afBook.HasCustomClock() {
