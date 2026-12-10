@@ -1704,7 +1704,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`server/scripts/assistant_extract/externalsources.map` has the replay command and the hand edits). The component
   holds no state, so the root makes it at each use through `s.externalSources()` (`externalsources_wire.go`, with its
   `Host` over `platform.Base` and `platform.Request`) and the move adds no `Service` field. The `Host` asks in narrow
-  words (a direction's existence and project, the leaders and the main conversation's computer rather than the
+  words (a direction's name and existence, the leaders and the main conversation's computer rather than the
   settings, a to-do's or a tracked item's title rather than the books, the owner's verified turns, the tools by name,
   the card's wait), so no root type is in its signatures. The root keeps the Inbox's delivery of a watch's matches
   (`inbox_external_watch.go`), the watches' change event (the hub's broadcast check reads the root's calls) and
