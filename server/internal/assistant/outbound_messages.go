@@ -181,8 +181,8 @@ type sentDraftKey struct{} // the model's draft a reply with the default sender 
 func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
 	a, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt)
 	if _, automatic := ctx.Value(outboundApprovalKey{}).(outboundApproval); automatic || a == nil || a.Proposal == nil {
-		d, _ := ctx.Value(sentDraftKey{}).(*assistantwire.InboxDraftSent) // an automatic send never comes with one
-		return d
+		d, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft) // an automatic send never comes with one
+		return d.Sent()
 	}
 	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, proto.ToneCardRef{}, a.Proposal.Owner)
 }

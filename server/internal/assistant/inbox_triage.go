@@ -654,7 +654,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 }
 
 // sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305).
-func (s *Service) sentDraft(ctx context.Context, id, card, text string) *assistantwire.InboxDraftSent {
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *outboundvoice.SentDraft {
 	if card != "" {
 		var body MessageCard
 		if c, err := s.feedItem(ctx, card); err == nil && c != nil && c.Ref == id && json.Unmarshal(c.Body, &body) == nil {
@@ -665,9 +665,18 @@ func (s *Service) sentDraft(ctx context.Context, id, card, text string) *assista
 	s.inbox.mu.Lock()
 	defer s.inbox.mu.Unlock()
 	if it := s.inbox.items[id]; it != nil {
-		return outboundvoice.ReplyDraft(false, "", it.HandedDrafts, text)
+		return outboundvoice.ReplyDraft(false, "", replyModelDrafts(it), text)
 	}
 	return nil
+}
+
+// replyModelDrafts are the model's texts a plain reply to it may send (#28305): its reply suggestion as the reply box
+// shows it (old clients' agent.draft too), then the drafts POST /draft handed the composer. Under b.mu.
+func replyModelDrafts(it *InboxItem) []outboundvoice.ModelDraft {
+	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback {
+		return outboundvoice.ReplyBoxDrafts(g.Text, g.Owner, it.HandedDrafts)
+	}
+	return outboundvoice.ReplyBoxDrafts("", nil, it.HandedDrafts)
 }
 
 // finishOnDemandDraft keeps the legacy transient result only while the item remains outside reply-policy scope. Inside
@@ -1159,28 +1168,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 				legacyMirrorVersion, legacyMirrorText = g.Version, g.Text
 			}
 		}
-		c = *it
-		if it.Lark != nil { // collection rewrites these fields while the reply is out
-			l := *it.Lark
-			c.Lark = &l
-		}
-		if it.Mail != nil {
-			m := *it.Mail
-			m.UIDs = append([]uint32(nil), it.Mail.UIDs...)
-			c.Mail = &m
-		}
-		if it.Doc != nil {
-			d := *it.Doc
-			c.Doc = &d
-		}
-		if it.Moment != nil {
-			m := *it.Moment
-			c.Moment = &m
-		}
-		if it.Connector != nil {
-			k := *it.Connector
-			c.Connector = &k
-		}
+		c = it.sourceCopy() // collection rewrites the source fields while the reply is out
 	}
 	b.mu.Unlock()
 	if !ok {

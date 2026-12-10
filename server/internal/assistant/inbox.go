@@ -182,8 +182,8 @@ type InboxItem struct {
 	// ReplyInstruction preserves an outstanding owner rewrite instruction even when merge resequences and trims the
 	// display chain. RejectedReplyDraft is the legacy last-rejected value; RejectedReplyDrafts retains every exact
 	// rejected on-demand text so rejecting a replacement cannot make an older card sendable. HandedDrafts are the last
-	// drafts POST /draft handed the composer outside reply-policy scope (outboundvoice.HandDraft): a "Send" of one, as
-	// it was or edited, is kept in the sent-as-user ledger as the model's (#28305). None is listed.
+	// drafts POST /draft handed the composer outside reply-policy scope since the item's last send (HandDraft, noteSent):
+	// the next "Send" of one, as it was or edited, is kept in the sent-as-user ledger as the model's (#28305). Not listed.
 	ReplyInstruction     *InboxChainEntry `json:"reply_instruction,omitempty"`
 	RejectedReplyDraft   string           `json:"rejected_reply_draft,omitempty"`
 	RejectedReplyDrafts  []string         `json:"rejected_reply_drafts,omitempty"`
@@ -298,6 +298,26 @@ func (it *InboxItem) shown() InboxItem {
 	c := it.listed()
 	c.Context, c.MailBodyTruncated = it.Context, it.shownMailBodyTruncated()
 	return c
+}
+
+// sourceCopy is a copy of it whose source fields (Lark, Mail with its UIDs, Doc, Moment, Connector) are its own, for a
+// reply to read while collection rewrites them. Under b.mu.
+func (it *InboxItem) sourceCopy() InboxItem {
+	c := *it
+	c.Lark, c.Doc, c.Moment, c.Connector = ownCopy(it.Lark), ownCopy(it.Doc), ownCopy(it.Moment), ownCopy(it.Connector)
+	if c.Mail = ownCopy(it.Mail); c.Mail != nil {
+		c.Mail.UIDs = slices.Clone(it.Mail.UIDs)
+	}
+	return c
+}
+
+// ownCopy is a copy of *p of its own; nil for nil.
+func ownCopy[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
 }
 
 // listed is the item as the list shows it (no context).

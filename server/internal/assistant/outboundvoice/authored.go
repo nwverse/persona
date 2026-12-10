@@ -25,7 +25,7 @@ const (
 // AuthoredBy says who wrote an outward write's text: the owner for a direct send from a surface they type on
 // (SurfaceComposer, SurfaceInboxReply) with no model draft behind it, else the model; model_edited when draft, the
 // model's text the owner saw, is given and differs from sent (DraftEdited). A draft given on a surface the owner types
-// on is one the composer was handed (HandedDraft): its send is the model's.
+// on is one the reply box was handed (MadeFrom): its send is the model's.
 func AuthoredBy(kind, surface, draft, sent string) proto.SentAuthored {
 	if kind == "user_direct" && (surface == SurfaceComposer || surface == SurfaceInboxReply) && strings.TrimSpace(draft) == "" {
 		return proto.SentAuthoredOwner
@@ -122,16 +122,44 @@ func HandDraft(drafts []string, text string) []string {
 	return out[max(0, len(out)-HandedDraftsMost):]
 }
 
-// HandedDraft is the draft of drafts (latest first) that sent was made from (#28305): the same text, line endings and
-// the space around it aside, or one the owner edited and kept at least half of (DraftKept). false: sent is the owner's
-// own, even if a draft was handed the composer before.
-func HandedDraft(drafts []string, sent string) (string, bool) {
+// ModelDraft is a model's text an Inbox reply box was handed (#28305): where it came from (Surface), the text, and the
+// conversation that wrote it (Author; nil: not known).
+type ModelDraft struct {
+	Surface assistantwire.InboxDraftSurface
+	Text    string
+	Author  *assistantwire.SessionRef
+}
+
+// ReplyBoxDrafts are the model's texts an Inbox item's reply box was handed, latest last: its reply suggestion
+// (suggestion, by author; "" for none), which old clients show as agent.draft too, then the drafts POST /draft handed
+// the composer (handed, HandDraft).
+func ReplyBoxDrafts(suggestion string, author *assistantwire.SessionRef, handed []string) []ModelDraft {
+	var out []ModelDraft
+	if strings.TrimSpace(suggestion) != "" {
+		out = append(out, ModelDraft{Surface: assistantwire.InboxDraftSuggestion, Text: suggestion, Author: author})
+	}
+	for _, d := range handed {
+		out = append(out, ModelDraft{Surface: assistantwire.InboxDraftOnDemand, Text: d})
+	}
+	return out
+}
+
+// MadeFrom is the one of drafts (latest last) that sent was made from (#28305): the latest that sent is as it was,
+// line endings and the space around it aside, else the latest the owner edited and kept at least half of
+// (DraftKept). The zero ModelDraft (Text "") when there is none: sent is the owner's own, whatever the reply box was
+// handed before.
+func MadeFrom(drafts []ModelDraft, sent string) ModelDraft {
 	for i := len(drafts) - 1; i >= 0; i-- {
-		if !DraftEdited(drafts[i], sent) && strings.TrimSpace(drafts[i]) != "" || DraftKept(drafts[i], sent) {
-			return drafts[i], true
+		if strings.TrimSpace(drafts[i].Text) != "" && !DraftEdited(drafts[i].Text, sent) {
+			return drafts[i]
 		}
 	}
-	return "", false
+	for i := len(drafts) - 1; i >= 0; i-- {
+		if DraftKept(drafts[i].Text, sent) {
+			return drafts[i]
+		}
+	}
+	return ModelDraft{}
 }
 
 // DraftKept says whether sent keeps at least half of draft: the Dice coefficient of the two texts' pairs of
@@ -172,8 +200,8 @@ func charPairs(s string) map[[2]rune]int {
 }
 
 // HandedDraftSent is the draft an audited send's authorship (StampSentAuthorship) is told of for a send from the reply
-// box: handed, the draft POST /draft handed the composer that sent (the request's text) was made from, when the owner
-// changed it; audited, the text as the ledger keeps it, when they did not (the model's, as it was); "" for none.
+// box: handed, the model's draft the box was handed that sent (the request's text) was made from (MadeFrom), when the
+// owner changed it; audited, the text as the ledger keeps it, when they did not (the model's, as it was); "" for none.
 func HandedDraftSent(handed, sent, audited string) string {
 	switch {
 	case handed == "":
@@ -184,14 +212,40 @@ func HandedDraftSent(handed, sent, audited string) string {
 	return audited
 }
 
-// ReplyDraft is what a reply with the default sender tells the hub of the model's draft it sends (#28305): a message
-// card's (fromCard: cardDraft, as it was or edited), else the one of handed, the drafts POST /draft handed the
-// composer, that text was made from (HandedDraft); nil for the owner's own words.
-func ReplyDraft(fromCard bool, cardDraft string, handed []string, text string) *assistantwire.InboxDraftSent {
-	if fromCard && strings.TrimSpace(cardDraft) != "" {
-		return InboxDraftSent(assistantwire.InboxDraftTaskCard, cardDraft, text, proto.ToneCardRef{}, nil)
-	} else if d, ok := HandedDraft(handed, text); ok && !fromCard {
-		return InboxDraftSent(assistantwire.InboxDraftOnDemand, d, text, proto.ToneCardRef{}, nil)
+// SentDraft is the model's draft a reply sends (ReplyDraft): what the hub is told of it for its ledger row (Sent),
+// and the draft as the owner saw it (Text), which a send with a chosen sender is told as the text it was made from.
+// A nil SentDraft is none.
+type SentDraft struct {
+	sent *assistantwire.InboxDraftSent
+	text string
+}
+
+// Sent is what the hub is told of the draft (inbox.reply's draft); nil for none.
+func (d *SentDraft) Sent() *assistantwire.InboxDraftSent {
+	if d == nil {
+		return nil
 	}
-	return nil
+	return d.sent
+}
+
+// Text is the draft as the owner saw it; "" for none.
+func (d *SentDraft) Text() string {
+	if d == nil {
+		return ""
+	}
+	return d.text
+}
+
+// ReplyDraft is the model's draft a reply sends (#28305): a message card's (fromCard: cardDraft, as it was or
+// edited), else the one of drafts, the model's texts the item's reply box was handed (ReplyBoxDrafts), that text was
+// made from (MadeFrom); nil for the owner's own words.
+func ReplyDraft(fromCard bool, cardDraft string, drafts []ModelDraft, text string) *SentDraft {
+	d := ModelDraft{Surface: assistantwire.InboxDraftTaskCard, Text: cardDraft}
+	if !fromCard {
+		d = MadeFrom(drafts, text)
+	}
+	if strings.TrimSpace(d.Text) == "" {
+		return nil
+	}
+	return &SentDraft{sent: InboxDraftSent(d.Surface, d.Text, text, proto.ToneCardRef{}, d.Author), text: d.Text}
 }

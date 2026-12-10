@@ -117,12 +117,12 @@ func TestHandedDrafts(t *testing.T) {
 		{"Two.", "Two.", true},
 		{"", "", false},
 	} {
-		if got, ok := HandedDraft(drafts, c.sent); got != c.want || ok != c.ok {
-			t.Errorf("%q: got %q %v, want %q %v", c.sent, got, ok, c.want, c.ok)
+		if got := MadeFrom(ReplyBoxDrafts("", nil, drafts), c.sent); got.Text != c.want || (got.Surface == assistantwire.InboxDraftOnDemand) != c.ok {
+			t.Errorf("%q: got %+v, want %q %v", c.sent, got, c.want, c.ok)
 		}
 	}
-	if _, ok := HandedDraft(nil, "anything"); ok {
-		t.Error("a draft found with none handed")
+	if got := MadeFrom(nil, "anything"); got != (ModelDraft{}) {
+		t.Errorf("a draft found with none handed: %+v", got)
 	}
 	// On a surface the owner types on, a handed draft makes the send the model's; without one it is the owner's.
 	if AuthoredBy("user_direct", SurfaceInboxReply, "", "Typed.") != proto.SentAuthoredOwner ||
@@ -130,15 +130,55 @@ func TestHandedDrafts(t *testing.T) {
 		AuthoredBy("user_direct", SurfaceInboxReply, "Draft.", "Draft, edited.") != proto.SentAuthoredModelEdited {
 		t.Fatal("AuthoredBy with a handed draft")
 	}
-	if d := ReplyDraft(true, "From the card.", nil, "From the card, edited."); d == nil || d.Surface != assistantwire.InboxDraftTaskCard || d.Authored != proto.SentAuthoredModelEdited ||
-		ReplyDraft(true, " ", drafts, "Two.") != nil || ReplyDraft(false, "", drafts, "Something else entirely.") != nil {
+	box := ReplyBoxDrafts("", nil, drafts)
+	if d := ReplyDraft(true, "From the card.", nil, "From the card, edited."); d.Sent() == nil || d.Sent().Surface != assistantwire.InboxDraftTaskCard ||
+		d.Sent().Authored != proto.SentAuthoredModelEdited || d.Text() != "From the card." ||
+		ReplyDraft(true, " ", box, "Two.") != nil || ReplyDraft(false, "", box, "Something else entirely.") != nil {
 		t.Fatal("ReplyDraft: a card's")
 	}
-	if d := ReplyDraft(false, "", drafts, "Two."); d == nil || d.Surface != assistantwire.InboxDraftOnDemand || d.Authored != proto.SentAuthoredModel {
-		t.Fatalf("ReplyDraft: a handed one: %+v", d)
+	if d := ReplyDraft(false, "", box, "Two."); d.Sent() == nil || d.Sent().Surface != assistantwire.InboxDraftOnDemand || d.Sent().Authored != proto.SentAuthoredModel {
+		t.Fatalf("ReplyDraft: a handed one: %+v", d.Sent())
+	}
+	var none *SentDraft
+	if none.Sent() != nil || none.Text() != "" {
+		t.Fatal("a nil SentDraft is none")
 	}
 	var r connectorwire.SentAsUser
 	if StampSentAuthorship(&r, "user", "user_direct", SurfaceInboxReply, "Draft.", proto.ToneCardRef{}, "", "Draft."); r.Authored != proto.SentAuthoredModel {
 		t.Fatalf("the first draft given counts: %+v", r)
+	}
+}
+
+// The item's reply suggestion is a draft the reply box was handed, as POST /draft's are (#28305): a plain reply that
+// sends one as it was, or edited keeping half of it, is the model's (the suggestion's by the conversation that wrote
+// it); a draft sent as it was is that one, before a newer draft it only resembles; anything else is the owner's.
+func TestReplyBoxDrafts(t *testing.T) {
+	author := &assistantwire.SessionRef{MachineID: "mac", SessionID: "inbox-1"}
+	suggestion := "Thanks for the report, I will send the updated invoice tomorrow morning."
+	box := ReplyBoxDrafts(suggestion, author, []string{"Thanks for the report, I will send the updated invoice tomorrow.", "Sounds good, see you at the Monday meeting."})
+	if len(box) != 3 || box[0].Surface != assistantwire.InboxDraftSuggestion || box[2].Surface != assistantwire.InboxDraftOnDemand ||
+		len(ReplyBoxDrafts(" ", author, nil)) != 0 {
+		t.Fatalf("box %+v", box)
+	}
+	for _, c := range []struct {
+		sent     string
+		surface  assistantwire.InboxDraftSurface
+		authored proto.SentAuthored
+	}{
+		{suggestion, assistantwire.InboxDraftSuggestion, proto.SentAuthoredModel},
+		{"Sounds good, see you at the Monday meeting.\n", assistantwire.InboxDraftOnDemand, proto.SentAuthoredModel},
+		{"Sounds good! See you at Monday's meeting.", assistantwire.InboxDraftOnDemand, proto.SentAuthoredModelEdited},
+		{"I'll look at it after lunch.", "", ""},
+	} {
+		d := ReplyDraft(false, "", box, c.sent)
+		if got := d.Sent(); c.surface == "" && got != nil || c.surface != "" && (got == nil || got.Surface != c.surface || got.Authored != c.authored) {
+			t.Errorf("%q: %+v", c.sent, got)
+		}
+	}
+	// An edited suggestion with no draft beside it is the suggestion's, by its author.
+	d := ReplyDraft(false, "", box[:1], "Thanks for the report! I'll send the updated invoice tomorrow.")
+	if got := d.Sent(); got == nil || got.Surface != assistantwire.InboxDraftSuggestion || got.Authored != proto.SentAuthoredModelEdited ||
+		got.SessionID != "inbox-1" || d.Text() != suggestion {
+		t.Fatalf("an edited suggestion: %+v", got)
 	}
 }

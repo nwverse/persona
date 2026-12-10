@@ -24,21 +24,18 @@ import (
 func TestInboxMailReplyTargetConflict(t *testing.T) {
 	h := newInboxHub(t)
 	mux := h.routes()
-	item := &InboxItem{ID: "mail-item", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "original@example.com", From: MailAddress{Email: "sender@example.com"}}, HandedDrafts: []string{"Can we talk on Friday?", "legacy."}}
+	item := &InboxItem{ID: "mail-item", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "original@example.com", From: MailAddress{Email: "sender@example.com"}}, HandedDrafts: []string{"Can we talk on Friday?"}}
 	if err := h.Service.inboxReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
 	h.Service.inbox.items[item.ID] = item
-	get := httptest.NewRecorder()
-	mux.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/v1/inbox/mail-item", nil))
-	var detail struct {
-		ReplyTarget inboxMailTarget `json:"reply_target"`
+	code, out := inboxCall(t, mux, http.MethodGet, "/api/v1/inbox/mail-item", "")
+	target, _ := out["reply_target"].(map[string]any)
+	version, _ := target["version"].(string)
+	if code != http.StatusOK || target["uid"] != float64(7) || version == "" {
+		t.Fatalf("target: %d %v", code, out)
 	}
-	if err := json.Unmarshal(get.Body.Bytes(), &detail); err != nil || detail.ReplyTarget.UID != 7 || detail.ReplyTarget.Version == "" {
-		t.Fatalf("target: %s %v", get.Body, err)
-	}
-	version := detail.ReplyTarget.Version
 	item.Mail.UIDs = append(item.Mail.UIDs, 8)
 	for _, body := range []string{
 		`{"text":"reply","expected_uid":7}`,
@@ -57,15 +54,21 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	h.in.mail = &fakeMail{} // the hub's mail sends the reply (inbox.reply_mail)
 	current := mailTarget(*item)
 	body, _ := json.Marshal(map[string]any{"text": "reply", "expected_uid": current.UID, "expected_version": current.Version})
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", string(body)); code != http.StatusOK || len(h.in.mail.sent) != 1 || item.DoneBy != "replied" {
-		t.Fatalf("confirmed reply: %d %v, sends=%d", code, out, len(h.in.mail.sent))
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", string(body)); code != http.StatusOK || len(h.in.mail.sent) != 1 || item.DoneBy != "replied" || item.HandedDrafts != nil {
+		t.Fatalf("confirmed reply: %d %v, sends=%d, handed drafts kept past the send %q", code, out, len(h.in.mail.sent), item.HandedDrafts)
 	}
 	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" || s["draft"] != nil {
 		t.Fatalf("the reply asked of the hub: %v", s)
 	}
-	// Legacy callers continue to send without target validation; a draft POST /draft handed the composer, sent edited, is the model's (#28305).
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", `{"text":"legacy"}`); code != http.StatusOK || len(h.in.mail.sent) != 2 || fmt.Sprint(h.in.mail.sent[1]["draft"]) != "map[authored:model_edited surface:inbox_draft]" {
-		t.Fatalf("legacy reply: %d %v, sent %v", code, out, h.in.mail.sent)
+	// Legacy callers continue to send without target validation. With no reply policy, a plain /reply of the reply
+	// suggestion (old clients' agent.draft), as it was or edited, or of a draft POST /draft handed the composer since the
+	// last send, goes out directly and is still the model's (#28305); other words are the owner's.
+	for i, c := range [][2]string{{"AI draft reply.", "map[authored:model surface:inbox_suggestion]"}, {"AI draft reply, edited", "map[authored:model_edited surface:inbox_suggestion]"},
+		{"legacy", "map[authored:model_edited surface:inbox_draft]"}, {"Something else entirely.", "<nil>"}} {
+		item.Suggestion, item.Agent, item.HandedDrafts = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "AI draft reply."}, &InboxAgent{State: AgentDrafted, Draft: "AI draft reply."}, []string{"legacy."}
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", `{"text":"`+c[0]+`"}`); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
+			t.Fatalf("legacy reply %q: %d %v, sent %v", c[0], code, out, h.in.mail.sent[i+1:])
+		}
 	}
 }
 
