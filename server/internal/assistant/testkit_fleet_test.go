@@ -2286,9 +2286,7 @@ func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed st
 	waitFor(t, "the finished session-review card", func() bool {
 		for _, ix := range sessionReviewCards(fx.ft.s) {
 			if strings.Contains(ix.ReviewReport, displayed) {
-				fx.ft.s.sessionReviews.mu.Lock()
-				defer fx.ft.s.sessionReviews.mu.Unlock()
-				return len(fx.ft.s.sessionReviews.taking) == 0 // sessionReviewTurnEnded took this run before its card
+				return fx.ft.s.sessionReviewTakingCount() == 0 // sessionReviewTurnEnded took this run before its card
 			}
 		}
 		return false

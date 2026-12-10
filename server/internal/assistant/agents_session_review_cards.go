@@ -103,22 +103,10 @@ func (s *Service) sessionReviewTurnEnded(ctx context.Context, machine, sid strin
 	if run.ID == "" {
 		return
 	}
-	b := &s.sessionReviews
-	b.mu.Lock()
-	if b.taking == nil {
-		b.taking = map[string]bool{}
-	}
-	if b.taking[run.ID] {
-		b.mu.Unlock()
+	if !s.sessionReviews.take(run.ID) {
 		return
 	}
-	b.taking[run.ID] = true
-	b.mu.Unlock()
-	defer func() {
-		b.mu.Lock()
-		delete(b.taking, run.ID)
-		b.mu.Unlock()
-	}()
+	defer s.sessionReviews.release(run.ID)
 	coord := s.codeReviewCoord()
 	if res, done := coord.FlightResult(run.ID); done {
 		s.applySessionReviewResult(ctx, run, res)

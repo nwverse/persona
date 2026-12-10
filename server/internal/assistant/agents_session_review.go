@@ -87,6 +87,27 @@ type sessionReviewBook struct {
 	taking map[string]bool
 }
 
+// take marks run id as being finished by one turn end; false when another turn end already holds it.
+func (b *sessionReviewBook) take(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.taking == nil {
+		b.taking = map[string]bool{}
+	}
+	if b.taking[id] {
+		return false
+	}
+	b.taking[id] = true
+	return true
+}
+
+// release lets the next turn end take run id.
+func (b *sessionReviewBook) release(id string) {
+	b.mu.Lock()
+	delete(b.taking, id)
+	b.mu.Unlock()
+}
+
 var (
 	errSessionReviewRunning  = errors.New("an independent review is already running")
 	errSessionReviewConflict = errors.New("the independent review book changed concurrently")

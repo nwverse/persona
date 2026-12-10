@@ -462,9 +462,7 @@ func TestSessionReviewReadFailureKeepsPendingCard(t *testing.T) {
 	_, reviewer := fx.start(t)
 	finished := fx.finish(t, reviewer, sessionReviewRawReport, sessionReviewDisplayReport)
 	store.setFail(sessionReviewSetting)
-	fx.ft.s.sessionReviews.mu.Lock()
-	fx.ft.s.sessionReviews.loaded = false
-	fx.ft.s.sessionReviews.mu.Unlock()
+	fx.ft.s.sessionReviewForgetLoaded()
 	fx.ft.s.FleetUp(t.Context())
 	still := sessionReviewOneCard(t, fx.ft.s)
 	if still.ID != finished.ID || still.ReviewReport != sessionReviewDisplayReport {
