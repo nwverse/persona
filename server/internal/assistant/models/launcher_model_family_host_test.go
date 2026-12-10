@@ -107,7 +107,7 @@ func TestFitStartModelOnAChannelAlias(t *testing.T) {
 // a2a_send's new Agent on a tier: the stored run carries the concrete model, so the start that goes out later does.
 func TestAgentStartTierFitsAFamilyNameForA2A(t *testing.T) {
 	s, _ := familyModelFixture(t, agyFamilyList)
-	putTierProfilesL2(t, s, "economy", map[string]ModelTier{"dev": {Launcher: "agy", Model: "gemini"}}, nil)
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{"dev": {Launcher: "agy", Model: "gemini"}}, nil)
 	m, ok := s.host.Device(context.Background(), "server")
 	if !ok {
 		t.Fatal("no server device")
@@ -211,7 +211,7 @@ func TestTierPickAndKeepHonorAGYQuotaAfterModelResolution(t *testing.T) {
 					{Launcher: "codex", Model: "gpt"},
 				},
 			}
-			putTierProfilesL2(t, s, "economy", map[string]ModelTier{"dev": tier}, nil)
+			putTierProfilesL3(t, s, "economy", map[string]ModelTier{"dev": tier}, nil)
 			pick, err := s.PickTierCandidate(ctx, "dev", TierFacts{Machine: "server", Keep: tc.keep})
 			if err != nil {
 				t.Fatalf("PickTierCandidate: %v", err)

@@ -20,17 +20,18 @@ import (
 // The host's parts and the root's test helpers that the models' launcher health, launcher list cache and candidate
 // policy tests use (launcher_health, launcher_list_cache, launcher_health_record_rules, candidate_policy,
 // capacity_routing_gaps, launcher_health_runtime, launcher_model_capacity and launcher_model_family, moved from the
-// root package for #7891). What the move of the models' device tests added is used as it is (host_t5_test.go: the
-// device layer setDevsT5 gives and its fleetDevsT5, the session row, the turn errors, the placement notes and
-// waitForT5). Names that another move may add too carry the suffix L2. None is a method of serviceHost: what the
-// root's host answers and serviceHost does not is rootHostL2's, the nil Host's stand-in.
+// root package for #7891). What earlier moves added to the package is used as it is: from the device tests'
+// (host_t5_test.go) the device layer setDevsT5 gives and its fleetDevsT5, the session row, the turn errors, the
+// placement notes and waitForT5; from the profile tests' (host_l3_test.go) the gateway quota pool, the logical
+// devices' live target and putTierProfilesL3. Names that another move may add too carry the suffix L2. None is a
+// method of serviceHost: what the root's host answers and serviceHost does not is rootHostL2's, the nil Host's
+// stand-in.
 
 // rootHostL2 is the nil Host with the root's answers (models_wire.go's modelsHost) to what these tests reach and
-// serviceHost leaves to the nil Host: the settle delay, a launcher's gateway quota pool, the logical devices' live
-// target, which start failures are the connection's and how long a start waits for a launcher list. It wraps the
-// stand-in setDevsT5 gives the nil Host (deviceSessionsHostT5, the root's nodeSessionsWhere), so a host has both
-// whichever of withRootHostL2 and setDevsT5 a test calls first. serviceHost's own methods come first, so these
-// answer only where it has none.
+// serviceHost leaves to the nil Host: the settle delay, which start failures are the connection's and how long a
+// start waits for a launcher list. It wraps the stand-in setDevsT5 gives the nil Host (deviceSessionsHostT5, the
+// root's nodeSessionsWhere), so a host has both whichever of withRootHostL2 and setDevsT5 a test calls first.
+// serviceHost's own methods come first, so these answer only where it has none.
 type rootHostL2 struct {
 	Host
 	h *serviceHost
@@ -50,23 +51,6 @@ func withRootHostL2(f *serviceHost) {
 		f.serviceHostStub.Host = rootHostL2{Host: inner, h: f}
 	}
 }
-
-// GatewayPool is the root's gatewayPool (gateway_quota_wait.go): none when the admission setting as saved turns the
-// gate off, else an admission group's own valid pool for launcher, else its channel's.
-func (r rootHostL2) GatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool) {
-	groups, on := r.h.AdmissionLauncherGroups(ctx)
-	if !on {
-		return GatewayQuotaPool{}, false
-	}
-	if group, ok := LauncherGroupOf(groups, launcher); ok && group.QuotaPool != nil && group.QuotaPool.Valid() {
-		return *group.QuotaPool, true // an admission group's own pool wins over its channel's
-	}
-	return r.h.c.ChannelQuotaOf(ctx, launcher)
-}
-
-// LogicalLiveTarget is the root's logicalLiveTarget (logical_devices.go): these tests' device layer is a fake, never
-// the root's logical devices, so no machine is redirected to another.
-func (r rootHostL2) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
 // TransientStartErr is the root's transientStartErr (tasks_start.go): a start that failed on the connection, not on
 // the launcher (the node's link closed, the machine offline, its terminal not ready yet).
@@ -321,25 +305,8 @@ func pickerServiceL2(t *testing.T, tiers map[string]ModelTier) (*Component, *ser
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
 	withRootHostL2(f)
 	s := newTestService(t, f)
-	putTierProfilesL2(t, s, "economy", tiers, nil)
+	putTierProfilesL3(t, s, "economy", tiers, nil)
 	return s, f
-}
-
-// putTierProfilesL2 is the root's putTierProfiles (testkit_models): two profiles (economy in use, unless active says
-// otherwise) stored as a hub that has used them has.
-func putTierProfilesL2(t *testing.T, s *Component, active string, economy, performance map[string]ModelTier) {
-	t.Helper()
-	ctx := context.Background()
-	ps := ModelProfiles{Revision: 1, Profiles: []ModelProfile{
-		{ID: "economy", Name: "Economy", Tiers: economy},
-		{ID: "performance", Name: "Performance", Tiers: performance},
-	}}
-	if err := s.host.Store().PutSetting(ctx, ModelProfilesKey, ps); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.host.Store().PutSetting(ctx, ModelProfileStateKey, ModelProfileState{Active: active}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // testResolveL2 is the root's Service.testResolve (testkit_models): in resolved as agent_start's draft, on any

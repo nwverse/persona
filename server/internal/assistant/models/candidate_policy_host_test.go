@@ -39,7 +39,7 @@ func policyService(t *testing.T) (*Component, *fleetDevsT5, *serviceHost) {
 	f.setDevsT5(d)
 	s.RecordHealth(context.Background(), "server", "claude", HealthResult{Ok: true, Agent: "claude", Source: HealthSourceCheck})
 	s.RecordHealth(context.Background(), "server", "codex", HealthResult{Ok: true, Agent: "codex", Source: HealthSourceCheck})
-	putTierProfilesL2(t, s, "economy", map[string]ModelTier{
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{
 		"ordered": policyTier(CandidatePolicyOrdered),
 		"pace":    policyTier(""),
 	}, nil)
