@@ -256,12 +256,13 @@ requests are unavailable. The manager withdraws `module.weekly-review` from its 
 
 ## Clients
 
-- **Web** (`web/src/modules/weekly-review`): Settings › Weekly review holds the switch,
-  the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
-  at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
+- **Web** (`web/src/modules/weekly-review`): **Settings › Integrations › Weekly review** holds the switch for the feature,
+  the schedule and sources, **Review my week**, and the saved reviews. The feature switch applies live on supporting
+  Managers. `/reviews/<id>` presents the review named in the notification one page at a time ("Presenting a weekly
+  review" in `docs/design/DESIGN_SYSTEM.md`). `/reviews` and the presenter's back button open the integration detail.
   It has no sidebar entry. The meeting bar under the pages says what came of the booked time's call (Persona calling,
   on the call, missed with a time to pick, held) and offers **Call Me Now** while no call rings or is on, reading the
-  review again every 5 seconds while one does; Settings › Weekly review › Review Meeting offers Persona Calls You or
+  review again every 5 seconds while one does. **Review Meeting** in the integration detail offers Persona Calls You or
   Notification Only only when the hub's settings carry `call` (#19127). A review call rings the web too where the
   owner lets urgent calls ring computers (`docs/assistant/urgent-call.md` "Who rings").
 - **iPhone and iPad** (`apple/Modules/WeeklyReview`): Settings › Advanced › Weekly
