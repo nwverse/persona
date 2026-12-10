@@ -242,8 +242,8 @@ before still reads the stored value after a rollback.
 
 | Route | Body |
 | --- | --- |
-| `GET /api/v1/weekly-reviews` | `WeeklyReviewList`: the kept reviews, newest first, without their pages |
-| `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview`; 404 for an id that is none |
+| `GET /api/v1/weekly-reviews` | `WeeklyReviewList` with the kept reviews, newest first, without their pages. Available with the module off. |
+| `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview` with the stored pages and live meeting options when the module is on. An unknown id returns 404. |
 | `POST /api/v1/weekly-reviews` | 202 with the `WeeklyReview` being prepared; 403 for a read-only device |
 | `POST /api/v1/weekly-reviews/{id}/meeting` | `WeeklyReviewMeetingPick`; the `WeeklyReview` with its meeting; 404 for no such review, 409 for one not ready or a time no longer free, 400 for anything else, 403 for a read-only device. `choice: "call"` (Call me now): 409 when no meeting is booked, a call rings or is on, or it is inside quiet hours; 503 when no iPhone took it |
 | `GET /api/v1/weekly-review/settings` | `WeeklyReviewSettings` in force |

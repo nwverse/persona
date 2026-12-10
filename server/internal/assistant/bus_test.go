@@ -44,9 +44,9 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
 		})
 	}
-	if !s.moduleRuntime.Current().Kernel().Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
+	if !s.moduleRuntime.Current().Kernel().Loaded("weekly-review") {
 		want = slices.DeleteFunc(want, func(r string) bool {
-			return strings.Contains(r, " /api/v1/weekly-review")
+			return strings.Contains(r, " /api/v1/weekly-review") && r != assistantwire.WeeklyReviewsRoute && r != assistantwire.WeeklyReviewRoute
 		})
 	}
 	if !s.moduleRuntime.Current().Kernel().Loaded("personal-todos") {

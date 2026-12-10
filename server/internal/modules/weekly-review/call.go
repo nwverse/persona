@@ -67,7 +67,7 @@ func (s *service) meetingLoop(ctx context.Context) error {
 	}
 	t := time.NewTicker(clockTick)
 	defer t.Stop()
-	for {
+	for ctx.Err() == nil {
 		s.meetingClock(ctx)
 		select {
 		case <-ctx.Done():
@@ -75,6 +75,7 @@ func (s *service) meetingLoop(ctx context.Context) error {
 		case <-t.C:
 		}
 	}
+	return nil
 }
 
 // booked is the newest review while its meeting is booked, with the meeting's to-do as it is now (it may be done
@@ -118,6 +119,9 @@ func (s *service) recordFor(ctx context.Context, r assistantwire.WeeklyReview, a
 func (s *service) meetingClock(ctx context.Context) {
 	s.callMu.Lock()
 	defer s.callMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	r, t, ok, err := s.booked(ctx)
 	if err != nil {
 		s.logf("meeting: %v", err)
@@ -146,7 +150,10 @@ func (s *service) meetingClock(ctx context.Context) {
 		s.remind(ctx, r, &rec)
 	}
 	if rec != before {
-		if err := s.records().putMeeting(ctx, rec); err != nil {
+		// Keep the receipt of an in-flight ring so re-enabling does not ring the same meeting again.
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		defer cancel()
+		if err := s.records().putMeeting(writeCtx, rec); err != nil {
 			s.logf("meeting: keep its record: %v", err)
 		}
 	}
@@ -203,13 +210,14 @@ func (s *service) ringMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 	}
 	res, err := s.call(ctx, r)
 	switch {
+	case res.ID != "":
+		rec.Call, rec.State = res.ID, assistantwire.WeeklyReviewMeetingCallRinging
+	case ctx.Err() != nil:
 	case err != nil:
 		s.logf("meeting: call for %s: %v", r.ID, err)
 		s.timeHasCome(ctx, r, rec, true)
-	case res.ID == "":
-		s.timeHasCome(ctx, r, rec, !res.Quiet)
 	default:
-		rec.Call, rec.State = res.ID, assistantwire.WeeklyReviewMeetingCallRinging
+		s.timeHasCome(ctx, r, rec, !res.Quiet)
 	}
 }
 
