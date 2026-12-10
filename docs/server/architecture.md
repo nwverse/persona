@@ -1888,6 +1888,35 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `settings_tool.go` compile unchanged through one-line forwarders in the wire file. The root's integration tests run
   the passes through a whole `Service` and reach them through `hooks.go`; the tests that need no root production code
   are the component's, on a `platformtest.FakeBase`.
+- **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
+  cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
+  classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
+  verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
+  has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`
+  (`convattention_wire.go`, with its `Host` over `platform.Base` and `platform.SessionLookup`), which makes it on first
+  use in the `Service`'s own `convAttention` field, now an atomic pointer, so the move adds no field. The settings come
+  in as the two values the cache reads (the main conversation and its route's machine). `supervise_owner_result.go`
+  (#19908's lane) compiles unchanged through a one-line forwarder of the scan's page bound. The fan-out of
+  `conversation_fanout.go` stays in the root: it reaches the relay book's types. The root's tests that run the scan
+  through the session lists stay in the root and read a revision's verdict through `hooks.go`; the cache's, the
+  scan's and the row decoration's own tests, which need no root production code, are the component's.
+- **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
+  the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
+  turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
+  automatic `conversations_switch` batch that moves it onto a clean empty physical segment under the same logical
+  conversation, what a settled batch leaves (cooldown, backoff, pruning) and the last rotation's receipt the logical
+  switch's view shows. `auto_fresh_segment.go` moved with the codemod (`server/scripts/assistant_extract/autofresh.map`
+  has the replay command and the hand edits). It holds no state (its cooldowns are the conversation switch book's
+  `Rotations`), so the root makes it at each use through `s.autoFresh()` (`autofresh_wire.go`, with its `Host` over
+  `platform.Base`) and the `Service` gains no field; the component is the rotation book's `segmentrotate.Host`
+  itself. Its `Host` asks in narrow words: the policy in force, the owner's roles (the main conversation, its route's
+  machine and the leaders, as a value rather than the settings), a target's machine (none for an outside or ended
+  direction, rather than the directions), whether the settings rotate a conversation, and a conversation's busy
+  states. The policy stays in the root, read from the owner's saved settings and the manager's own config
+  (`autoFreshSegmentPolicy` in the wire file, and `auto_fresh_segment_settings.go`, which the settings files call), and
+  `service_run.go` starts the loop through a one-line forwarder. The root's integration tests of the policy and the
+  switch stay in the root and read the persisted cooldown through `hooks.go`; the component's own tests run on a
+  `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
