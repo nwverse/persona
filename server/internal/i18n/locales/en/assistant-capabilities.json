@@ -1,5 +1,6 @@
 {
   "duplicate_pin": "Each capability can be changed only once per scene in an update.",
+  "invalid_mcp_server": "Check the server name, connection details, and loading option.",
   "invalid_pin": "Choose a valid capability, scene, and loading option.",
   "invalid_scene": "Choose all, main, leader, ordinary, or space.",
   "invalid_update": "Send one capability change, a batch of changes, or a reset to defaults.",

@@ -12,7 +12,79 @@ const (
 	DeviceCLICapabilities = "assistant.cli_capabilities"
 )
 
-func init() { Routes = append(Routes, RouteCLICapabilities) }
+const (
+	CapabilityMCPServersPath    = "/api/v1/assistant/capabilities/mcp-servers"
+	RouteCapabilityMCPServers   = "GET " + CapabilityMCPServersPath
+	RouteSetCapabilityMCPServer = "PUT " + CapabilityMCPServersPath
+	PluginsMCPServers           = "plugins.mcp_servers"
+)
+
+func init() {
+	Routes = append(Routes, RouteCLICapabilities, RouteCapabilityMCPServers, RouteSetCapabilityMCPServer)
+}
+
+type MCPServerSource string
+
+const (
+	MCPServerCustom    MCPServerSource = "custom"
+	MCPServerExtension MCPServerSource = "extension"
+)
+
+// ManagedMCPServer is the public view, distinct from the launch configuration that contains secrets.
+type ManagedMCPServer struct {
+	Name        string            `json:"name"`
+	Source      MCPServerSource   `json:"source"`
+	ExtensionID string            `json:"extension_id,omitempty"`
+	Transport   MCPTransport      `json:"transport"`
+	Command     string            `json:"command,omitempty"`
+	URLHost     string            `json:"url_host,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	PinMode     CapabilityPinMode `json:"pin_mode"`
+	EnvKeys     []string          `json:"env_keys"`
+	HasSecrets  bool              `json:"has_secrets"`
+}
+
+type ManagedMCPServers struct {
+	Servers             []ManagedMCPServer `json:"mcp_servers"`
+	ExtensionsAvailable bool               `json:"extensions_available"`
+}
+
+// MCPServerUpdate patches a single entry. A missing field preserves the saved value, and a null env value deletes
+// that key. Extension entries accept a pin choice only, addressed by their contribution name and extension ID.
+type MCPServerUpdate struct {
+	Name        string             `json:"name"`
+	Source      MCPServerSource    `json:"source"`
+	ExtensionID string             `json:"extension_id,omitempty"`
+	Transport   MCPTransport       `json:"transport,omitempty"`
+	Command     *string            `json:"command,omitempty"`
+	Args        []string           `json:"args,omitempty"`
+	URL         *string            `json:"url,omitempty"`
+	Env         map[string]*string `json:"env,omitempty"`
+	Enabled     *bool              `json:"enabled,omitempty"`
+	PinMode     CapabilityPinMode  `json:"pin_mode,omitempty"`
+	Delete      bool               `json:"delete,omitempty"`
+}
+
+type ExtensionMCPPin struct {
+	ExtensionID string            `json:"extension_id"`
+	Name        string            `json:"name"`
+	Mode        CapabilityPinMode `json:"mode"`
+}
+
+// MCPServerMount is private to Manager -> Node preparation. The node gives Env only to the stdio server.
+type MCPServerMount struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+type AssistantMCPMounts struct {
+	Revision      string            `json:"revision,omitempty"`
+	Servers       []MCPServerMount  `json:"servers,omitempty"`
+	ExtensionPins []ExtensionMCPPin `json:"extension_pins,omitempty"`
+}
 
 type CLICapabilitiesRequest struct {
 	Launcher string `json:"launcher"`

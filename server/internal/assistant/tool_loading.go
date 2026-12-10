@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -50,6 +51,11 @@ func (s *Service) capabilityRoutes() {
 		s.mcpChanges.Notify()
 		s.settingsChanged(ctx)
 	})
+	s.fleet.telemetry.MCPServerRoutes(s.handle, func(ctx context.Context) ([]proto.AssistantMCPServer, error) {
+		var out []proto.AssistantMCPServer
+		err := s.appCall(ctx, AppPlugins, assistantwire.PluginsMCPServers, nil, &out)
+		return out, err
+	}, s.models().SealKey, s.models().OpenKey)
 }
 func (s *Service) toolFoldingScene(ctx context.Context, machine, session string, assistant, guest bool, tools []proto.Tool) toolfold.Scene {
 	role := ""

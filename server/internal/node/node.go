@@ -3846,12 +3846,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
-			Dir               string                      `json:"dir"`
-			ClaudeMD          string                      `json:"claude_md"`
-			WorkGuideMD       string                      `json:"work_guide_md"`
-			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
-			ViewsGuideMD      string                      `json:"views_guide_md"`
-			SettingsV2        bool                        `json:"settings_v2"`
+			Dir               string                           `json:"dir"`
+			MCPMounts         assistantwire.AssistantMCPMounts `json:"mcp_mounts"`
+			ClaudeMD          string                           `json:"claude_md"`
+			WorkGuideMD       string                           `json:"work_guide_md"`
+			WorkGuideFeatures nodeproto.WorkGuideFeatures      `json:"work_guide_features"`
+			ViewsGuideMD      string                           `json:"views_guide_md"`
+			SettingsV2        bool                             `json:"settings_v2"`
 			// NonClaude carries runtime-neutral instructions.
 			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// ExtensionInstructionsIndex carries opt-in indexed extension instructions and managed reference files.
@@ -3930,7 +3931,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown}
+			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts}
 		n.mu.Unlock()
 		var need []string
 		if a.PluginSkills != nil {

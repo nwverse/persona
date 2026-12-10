@@ -12,11 +12,7 @@ import (
 
 // CLIInventoryRoute exposes the node's redacted scan after the manager resolves the target from owned sessions.
 func CLIInventoryRoute(handle func(string, http.HandlerFunc), inventory func(context.Context, string, string, string) assistantwire.CLICapabilities) {
-	handle(assistantwire.RouteCLICapabilities, ownerOnly(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(assistantwire.ExtensionHeader) != "" {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-capabilities.owner_only"))
-			return
-		}
+	handle(assistantwire.RouteCLICapabilities, fullCapabilityOnly(func(w http.ResponseWriter, r *http.Request) {
 		ctx, query := r.Context(), r.URL.Query()
 		launcher := strings.TrimSpace(query.Get("launcher"))
 		if len(launcher) > 255 || strings.ContainsAny(launcher, "\x00\r\n") {
