@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -20,12 +21,23 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testhome"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The naming tests that left the root (#7891) ran on a root Service over the root's fake hub, built by namingFixture
 // (the root's testkit_fleet_test.go): one machine "server" listing one Claude Code session, three lines of dialogue,
 // and a hello whose models send the naming's inbox.triage purpose to the test's model server. Here they run on
 // hostAN1, which answers what the naming asks of that Service the way the Service answered it there.
+
+// TestMain gives every test here what the root package's TestMain gave the moved ones: a throw-away HOME (testhome),
+// so nothing may write the default ~/.persona, and the root's five minutes per test, so a moved test that hangs still
+// fails by name (#24464). The rest of the root's TestMain (its database, the inbox memo check and its shortened waits)
+// is about code these tests do not reach.
+func TestMain(m *testing.M) {
+	testkit.LimitEachTest(5 * time.Minute)
+	os.Exit(testhome.Main(m.Run))
+}
 
 // fakeHubAN1 is the part of the root's fake hub (fake_test.go) these tests reach: its hello, each machine's sessions,
 // the dialogue items every session.items read gets, and every node call made.
