@@ -28,7 +28,9 @@ Lines left out:
   whose sender the node could not look for everywhere (`unverified`). What Persona's conversations send Agents
   themselves carries its source, so the node marks it (#26538): `agent_send` and `agent_interrupt`'s next instruction
   a message-source block (`prompts.SentSource`: another conversation's, or a side conversation's), as do the words a
-  task card routes to its Agent (the owner said them in the app, where they are kept once); a task's first prompt and
+  task card routes to its Agent (the owner said them in the app, where they are kept once) and what the manager sends
+  on a task's own route (a rework round, an auto-review's rework, an event or a topic follow-up:
+  `prompts.TaskInputSource`, #28883; a text that already says who it is from keeps its own); a task's first prompt and
   an `agent_send` resume go with a client message id and a `message_source`, as an A2A start does, their text
   unchanged. A slash command goes bare. A script outside Persona that types into Agents can put the same block in
   front of its words, naming itself (kind `scheduled_task`);
@@ -138,8 +140,14 @@ input, never a rule.
   triage off, scheduled and progress-triggered rounds skip the lease, model and task creation. The queue keeps its
   pending lines under the existing retention rules.
 - When enabled, the loop checks the queue every minute. A round starts when 20 lines are pending, or when any line is
-  pending and the last round was 5 minutes ago. A round holds the manager's background lease `owner-words-triage`
-  (`manager_background_leases`), so no two rounds sort the same lines.
+  pending and the last round was the owner's interval ago: the module setting
+  `assistant.owner_words_triage_every_minutes`, whole minutes from 5 to 240, 15 by default (#28876; it was a fixed 5
+  minutes), changed through `persona_settings` with the owner's approval, `null` restoring the default. Each round is a
+  model call that carries the open tasks whatever the number of lines, so a longer wait sorts more lines a call: on one
+  owner's real arrival times (576 and 429 lines a day), 5 minutes made about 139 calls a day at 3.4 lines each, 15
+  minutes about 62 with a line waiting 7 minutes typically (13 at the 90th percentile), 30 minutes about 44. A round
+  holds the manager's background lease `owner-words-triage` (`manager_background_leases`), so no two rounds sort the
+  same lines.
 - **What a round takes**: the newest pending lines that arrived in the last 48 hours and that the owner has not sorted
   themselves, in at most 3 batches of 20, one model call each. Older lines stay pending. Turning automatic triage on
   sorts the last two days' backlog, newest first, 60 lines a round.

@@ -13,6 +13,16 @@ token, so the owner's phone on the same address was refused as well.
 - `httputil.ReverseProxy` writes a 101 straight to the hijacked connection with the writer's headers and never calls
   `WriteHeader`, so a wrapper that strips or rewrites headers in `WriteHeader` misses every upgrade. Change a 101's
   headers in the proxy's `ModifyResponse` (`finishUpgrade`).
+- A client may name any header in `Connection`, and `httputil.ReverseProxy` drops what it names: a check made on the
+  request as it came in (a credential is there) can disagree with what reaches the upstream. Decide on the request as
+  it will be sent, or take the headers that matter out of `Connection` first (`keepCredentials`).
+
+## A finished turn can still have a terminal picker (2026-12-10, #28855)
+
+Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
+resting-screen probe and the ordinary screen-card revision guard. Keep model/reminder choices with the user.
+A rejected `wait_until` wake stays pending under its original message ID; report the dialog once, and do not count
+a queued response as delivery. The existing transcript correlator confirms it without a second message.
 
 ## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
 
