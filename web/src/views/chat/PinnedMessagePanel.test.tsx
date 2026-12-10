@@ -382,14 +382,15 @@ describe("PinnedMessagePanel", () => {
       }));
 
       // Re-selecting and clicking Share as image invokes ChatActions.shareSelection with a normalized snapshot.
-      selectTextIn(body, "keep UI feedback");
       act(() => {
+        selectTextIn(body, "keep UI feedback");
         document.dispatchEvent(new Event("selectionchange"));
       });
       await flushSelection();
-      const shareBtn = document.querySelector<HTMLButtonElement>(`[data-comment-bar] button[aria-label="${t("chat-comments.share_image")}"]`)!;
+      const shareButton = () => document.querySelector<HTMLButtonElement>(`[data-comment-bar] button[aria-label="${t("chat-comments.share_image")}"]`);
+      await vi.waitFor(() => expect(shareButton()).not.toBeNull());
       await act(async () => {
-        shareBtn.click();
+        shareButton()!.click();
         await vi.dynamicImportSettled();
       });
       await vi.waitFor(() => expect(shareSelection).toHaveBeenCalledTimes(1));
