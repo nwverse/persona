@@ -7,70 +7,44 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The root's side of the durable prepared approvals (approval_durable.go, #21461): the narrow questions they ask the
-// rest of the root, the parts of a restored card that are the fleet's (its pending card, the journal's entry), and the
-// families whose code is the root's: the executors of a repository's binding and of one of the assistant's own
-// settings, and a message send's whole family (its descriptor, which outbound_messages.go builds, and its executor).
+// The root's side of the durable prepared approvals (internal/assistant/approvaldurable, #21461): the component on
+// first use and its Host, which answers its narrow questions from the rest of the root; the parts of a restored card
+// that are the fleet's (its pending card, the journal's entry); and the families whose code is the root's: the
+// executors of a repository's binding and of one of the assistant's own settings, and a message send's whole family
+// (its descriptor, which outbound_messages.go builds, and its executor).
 
-// durableHistoryTimeout is historyTimeout now (tests shorten it): how long one read or write of a durable card's rows
-// may take.
-func (s *Service) durableHistoryTimeout() time.Duration { return historyTimeout }
+// approvalDurableRef is the Service field that holds the component (Service.durables), made on first use.
+type approvalDurableRef = atomic.Pointer[approvaldurable.Component]
 
-// durableWaitingWindow is approvalWaitingWindow now (tests shorten it): how long a prepared card waits for its answer
-// once the call that asked stopped waiting.
-func (s *Service) durableWaitingWindow() time.Duration { return approvalWaitingWindow }
-
-// executeDurableExternalSources executes the external sources' family (internal/assistant/externalsources).
-func (s *Service) executeDurableExternalSources(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
-	return s.externalSources().ExecuteDurable(ctx, d, r)
-}
-
-// livePreparedCreatedAt is when the card id, which this manager holds with a durable prepared approval, was created;
-// false when it holds no such card.
-func (s *Service) livePreparedCreatedAt(id string) (time.Time, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id]
-	if p == nil || p.prepared == nil || p.prepared.durable == nil {
-		return time.Time{}, false
+// approvalDurable is the Service's durable prepared approvals. A Service gets them at their first use, a Service a
+// test builds as a literal too.
+func (s *Service) approvalDurable() *approvaldurable.Component {
+	if c := s.durables.Load(); c != nil {
+		return c
 	}
-	return p.ix.CreatedAt, true
-}
-
-// durableRestoresItself says whether card ix comes back after a restart through code of its own rather than as a
-// durable prepared approval: an outbound settings card (outbound_settings_approval.go) or an owner action proposal
-// (owner_action_cards.go).
-func (s *Service) durableRestoresItself(ix proto.Interaction) bool {
-	return outboundSettingsCard(ix) || ownerActionProposal(ix)
-}
-
-// hasApprovalJournal says whether card ix has an approval journal entry.
-func (s *Service) hasApprovalJournal(ctx context.Context, ix proto.Interaction) (bool, error) {
-	_, found, err := s.approvalJournalRecord(ctx, ix)
-	return found, err
-}
-
-// finishDurableJournal ends the journal entry of durable card ix, which ended without its answer being executed
-// (approvalJournalFinished).
-func (s *Service) finishDurableJournal(ctx context.Context, ix proto.Interaction, status, text string, finalized bool) {
-	s.approvalJournalFinished(ctx, ix, status, text, finalized)
+	s.durables.CompareAndSwap(nil, approvaldurable.New(approvaldurableHost{s, s}))
+	return s.durables.Load()
 }
 
 // updatePreparedApprovalExpiry moves the deadline of pending card p's durable prepared approval, in its stored row
-// (savePreparedApprovalExpiry) and then in the card. It does nothing for a card without one.
+// (the component's SaveExpiry) and then in the card. It does nothing for a card without one.
 func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, deadline time.Time) error {
 	s.fleet.mu.Lock()
 	if p == nil || p.prepared == nil || p.prepared.durable == nil {
@@ -81,7 +55,7 @@ func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, 
 	ix := p.ix
 	s.fleet.mu.Unlock()
 
-	updated, err := s.savePreparedApprovalExpiry(ctx, ix, d, deadline)
+	updated, err := s.approvalDurable().SaveExpiry(ctx, ix, d, deadline)
 	if updated == nil || err != nil {
 		return err
 	}
@@ -101,16 +75,16 @@ func (s *Service) ownsDurableWaiting(entry approvalJournalEntry) bool {
 }
 
 // retainDurableWaiting says whether the journal's waiting durable card entry is still to be kept after a restart
-// (retainStoredDurable).
+// (the component's RetainWaiting).
 func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJournalEntry) (bool, error) {
-	return s.retainStoredDurable(ctx, entry.ID, entry.CreatedAt, func() bool { return s.ownsDurableWaiting(entry) })
+	return s.approvalDurable().RetainWaiting(ctx, entry.ID, entry.CreatedAt, func() bool { return s.ownsDurableWaiting(entry) })
 }
 
-// prepareRestoredDurableLocked rehydrates a pending durable prepared card under s.fleet.mu (restoreDurableLocked
-// decides): the card p gets the operation that executes the owner's answer and its deadline, and waits for the answer
-// again. It returns (keep, promotePreDetachDeadline, needsCleanup).
-func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interaction, snap durableRestoreSnapshot) (bool, time.Time, string) {
-	return s.restoreDurableLocked(stored, snap, func(op approvalops.Operation, deadline time.Time) {
+// prepareRestoredDurableLocked rehydrates a pending durable prepared card under s.fleet.mu (the component's
+// RestoreLocked decides): the card p gets the operation that executes the owner's answer and its deadline, and waits
+// for the answer again. It returns (keep, promotePreDetachDeadline, needsCleanup).
+func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interaction, snap approvaldurable.RestoreSnapshot) (bool, time.Time, string) {
+	return s.approvalDurable().RestoreLocked(stored, snap, func(op approvalops.Operation, deadline time.Time) {
 		runCtx := s.runCtx()
 		p.ix.CanClarify = true
 		p.ix.ExpiresAt = deadline
@@ -136,42 +110,9 @@ func (s *Service) prepareRestoredDurableLocked(p *pending, stored proto.Interact
 	})
 }
 
-// buildAssistantSettingDurable is assistantSettingDurable under the name settings_tool.go calls it by.
+// buildAssistantSettingDurable is approvaldurable.BuildAssistantSetting under the name settings_tool.go calls it by.
 func (s *Service) buildAssistantSettingDurable(call ToolCall, toolName, action, key string, value json.RawMessage, lang i18n.Lang, proposal, expectedDigest string, sensitive, applyChecksProposal bool, card proto.Interaction, replacement, denied, unanswered string) *approvalops.Durable {
-	return assistantSettingDurable(call, toolName, action, key, value, lang, proposal, expectedDigest, sensitive, applyChecksProposal, card, replacement, denied, unanswered)
-}
-
-// applyDurableOwnSetting applies a durable persona_settings card's change to one of the assistant's own settings (key)
-// once the owner allowed it: only from where such a change may be asked (call), and only while the change still reads
-// as the card proposed it (proposal, worded in lang, else in the owner's language) with the same effect
-// (expectedDigest); approvalops.ErrStale when it no longer does.
-func (s *Service) applyDurableOwnSetting(ctx context.Context, call ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
-	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value}); err != nil {
-		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
-	}
-	o, found, err := s.lookupManagedOwnSetting(ctx, key)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
-	}
-	if !found {
-		return "", approvalops.ErrStale
-	}
-	fresh, err := s.prepareOwnSettingAction(ctx, o, action, value)
-	if err != nil {
-		return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
-	}
-	if fresh == nil || fresh.apply == nil {
-		return "", approvalops.ErrStale
-	}
-	l := i18n.Lang(lang)
-	if l == "" {
-		l = s.lang(ctx)
-	}
-	freshProposal := fresh.card(l)
-	if freshProposal != proposal || fresh.effectiveDigest(o.Key, action, freshProposal) != expectedDigest {
-		return "", approvalops.ErrStale
-	}
-	return fresh.apply(ctx)
+	return approvaldurable.BuildAssistantSetting(call, toolName, action, key, value, lang, proposal, expectedDigest, sensitive, applyChecksProposal, card, replacement, denied, unanswered)
 }
 
 type repositoryAddDurableMeta struct {
@@ -202,28 +143,6 @@ func buildRepositoryAddDurable(
 		WithOccurrence(card.ID, card.CreatedAt, card.ExpiresAt).
 		WithOutcomeText(replacement, denied, unanswered)
 	return &d
-}
-
-func (s *Service) executeDurableRepositoryAdd(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
-	if !r.UserAllowed() || (d.Private() && r.Remembered) {
-		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
-	}
-	var meta repositoryAddDurableMeta
-	if err := json.Unmarshal(d.Meta(), &meta); err != nil {
-		return "", fmt.Errorf("%w: invalid repository durable metadata: %v", approvalops.ErrNotApplied, err)
-	}
-	saved, err := s.saveRepository(ctx, "", meta.Binding)
-	if errors.Is(err, repositoryProblem("duplicate")) {
-		return "", approvalops.ErrStale
-	}
-	if err != nil {
-		return "", s.repositoryToolError(ctx, err)
-	}
-	out, err := json.Marshal(struct {
-		repositoryBindingView
-		RepoID repository.RepositoryID `json:"repo_id"`
-	}{saved.view(), repository.RepositoryID(saved.ID)})
-	return string(out), err
 }
 
 type messageSendInput struct {
@@ -584,3 +503,119 @@ func messageSendReplacementScope(machine, session string, in messageSendInput) s
 	}
 	return replacement
 }
+
+// approvaldurableHost is the durable approvals' Host: the Service it forwards to, held in a field (platform_host.go
+// says why).
+type approvaldurableHost struct {
+	platform.Base
+	s *Service
+}
+
+var _ approvaldurable.Host = approvaldurableHost{}
+
+func (h approvaldurableHost) ApplyOwnSetting(ctx context.Context, call ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
+	s := h.s
+	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value}); err != nil {
+		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
+	}
+	o, found, err := s.lookupManagedOwnSetting(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
+	}
+	if !found {
+		return "", approvalops.ErrStale
+	}
+	fresh, err := s.prepareOwnSettingAction(ctx, o, action, value)
+	if err != nil {
+		return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
+	}
+	if fresh == nil || fresh.apply == nil {
+		return "", approvalops.ErrStale
+	}
+	l := i18n.Lang(lang)
+	if l == "" {
+		l = s.lang(ctx)
+	}
+	freshProposal := fresh.card(l)
+	if freshProposal != proposal || fresh.effectiveDigest(o.Key, action, freshProposal) != expectedDigest {
+		return "", approvalops.ErrStale
+	}
+	return fresh.apply(ctx)
+}
+
+func (h approvaldurableHost) ApprovalWaitingWindow() time.Duration { return approvalWaitingWindow }
+
+func (h approvaldurableHost) BatchSettingsHooks(call ToolCall) settings.BatchHooks {
+	return h.s.batchSettingsHooks(call)
+}
+
+func (h approvaldurableHost) DiscardMessageSend(ctx context.Context, d approvalops.Durable, status string) {
+	h.s.discardDurableMessageSend(ctx, d, status)
+}
+
+func (h approvaldurableHost) ExecuteExternalSources(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
+	return h.s.externalSources().ExecuteDurable(ctx, d, r)
+}
+
+func (h approvaldurableHost) ExecuteMessageSend(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
+	return h.s.executeDurableMessageSend(ctx, d, r)
+}
+
+func (h approvaldurableHost) ExecuteRepositoryAdd(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
+	if !r.UserAllowed() || (d.Private() && r.Remembered) {
+		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
+	}
+	var meta repositoryAddDurableMeta
+	if err := json.Unmarshal(d.Meta(), &meta); err != nil {
+		return "", fmt.Errorf("%w: invalid repository durable metadata: %v", approvalops.ErrNotApplied, err)
+	}
+	saved, err := h.s.saveRepository(ctx, "", meta.Binding)
+	if errors.Is(err, repositoryProblem("duplicate")) {
+		return "", approvalops.ErrStale
+	}
+	if err != nil {
+		return "", h.s.repositoryToolError(ctx, err)
+	}
+	out, err := json.Marshal(struct {
+		repositoryBindingView
+		RepoID repository.RepositoryID `json:"repo_id"`
+	}{saved.view(), repository.RepositoryID(saved.ID)})
+	return string(out), err
+}
+
+func (h approvaldurableHost) FinishJournal(ctx context.Context, ix proto.Interaction, status, text string, finalized bool) {
+	h.s.approvalJournalFinished(ctx, ix, status, text, finalized)
+}
+
+func (h approvaldurableHost) HasApprovalJournal(ctx context.Context, ix proto.Interaction) (bool, error) {
+	_, found, err := h.s.approvalJournalRecord(ctx, ix)
+	return found, err
+}
+
+func (h approvaldurableHost) HistoryTimeout() time.Duration { return historyTimeout }
+
+func (h approvaldurableHost) Hub() Hub { return h.s.hub }
+
+func (h approvaldurableHost) LivePreparedCreatedAt(id string) (time.Time, bool) {
+	h.s.fleet.mu.Lock()
+	defer h.s.fleet.mu.Unlock()
+	p := h.s.fleet.interactions[id]
+	if p == nil || p.prepared == nil || p.prepared.durable == nil {
+		return time.Time{}, false
+	}
+	return p.ix.CreatedAt, true
+}
+
+func (h approvaldurableHost) RecordEnd(ix proto.Interaction, status string, r *proto.Resolution) error {
+	return h.s.recordEndOccurrenceStrict(ix, status, r)
+}
+
+func (h approvaldurableHost) RecordEndBy(ix proto.Interaction, status, by string, r *proto.Resolution) error {
+	return h.s.recordEndOccurrenceStrictBy(ix, status, by, r)
+}
+
+func (h approvaldurableHost) RestoresItself(ix proto.Interaction) bool {
+	return outboundSettingsCard(ix) || ownerActionProposal(ix)
+}
+
+func (h approvaldurableHost) TellResolved(done assistantwire.FleetResolved) { h.s.tellResolved(done) }

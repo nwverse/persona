@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -154,7 +155,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	}
 	s.transcriptionReadinessReset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
-	s.setExtensionPreparedExecutor(e)
+	s.approvalDurable().SetExtensions(e)
 }
 
 // AskCard is askHub for the extensions in this process: a card of theirs (a mail send, Cua's apps, persona_settings),
@@ -173,7 +174,7 @@ func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op 
 
 // ApplyPreparedHub executes the setting the hub keeps for prepared card interactionID once the owner answered r
 // (fleet.approval_apply); approvalops.ErrStale when the hub finds it stale. The durable prepared approvals reach it
-// after a manager restart (approval_durable.go's hubPreparedBridge).
+// after a manager restart (internal/assistant/approvaldurable's hubPreparedBridge).
 func (b *BusHub) ApplyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
 	out, err := buswire.Call(ctx, b.client, assistantwire.FleetApprovalApplyMethod,
 		assistantwire.FleetApprovalApply{
@@ -213,7 +214,7 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 		Replacement: replacement,
 		Denied:      deniedText,
 		Unanswered:  unansweredText,
-		Durable:     buildHubSettingDurable(ix, replacement, deniedText, unansweredText),
+		Durable:     approvaldurable.BuildHubSetting(ix, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
 			return b.ApplyPreparedHub(ctx, ix.ID, r)
 		},
