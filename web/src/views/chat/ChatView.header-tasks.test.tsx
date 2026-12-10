@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// Conversation tasks on a phone (#11511): under 640 px the header's button gives way, so the title keeps its room, and
-// ⋯ offers the panel instead; from 640 px the button is there and ⋯ is as it was. The "Loading earlier messages" row
+// Conversation tasks (#11511): when the header is under 640 px, ⋯ offers the panel so the title keeps its room.
+// At 640 px the button appears. The "Loading earlier messages" row
 // is drawn over the chat's top padding, out of the flow: an older page starting or landing moves nothing on screen.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -10,7 +10,7 @@ import { REVIEW_FEATURE, type Item, type Session } from "../../lib/types";
 
 // a phone (under 640 px, touch) or a desktop (a mouse), as the test says
 const media = vi.hoisted(() => {
-  const state = { phone: false };
+  const state = { phone: false, headerWidth: 0 };
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = (query: string) => ({
     media: query,
@@ -56,6 +56,11 @@ const openHeaderMenu = async () => {
 
 beforeEach(async () => {
   await initI18n("zh-Hans");
+  media.headerWidth = 0;
+  const offsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")!.get!;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.tagName === "HEADER" ? media.headerWidth || (media.phone ? 390 : 640) : offsetWidth.call(this);
+  });
   localStorage.clear();
   Object.assign(transcript, { items: [reply], hasMore: false, loadingEarlier: false });
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
@@ -69,6 +74,7 @@ afterEach(() => {
   act(() => closePanel());
   host.remove();
   reset();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -151,8 +157,7 @@ describe("conversation tasks in the header", () => {
     upsertSession(agent);
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
-    expect(tasksButton()!.className).toMatch(/(^| )hidden( |$)/);
-    expect(tasksButton()!.className).toContain("sm:flex");
+    expect(tasksButton()).toBeNull();
     await openHeaderMenu();
     openAgentMore();
     const row = tasksRow()!;
@@ -167,7 +172,7 @@ describe("conversation tasks in the header", () => {
     upsertSession(main);
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant mainCache={{ scope: "test" }} onToggleSidebar={() => {}} />));
     await flush();
-    expect(tasksButton()!.className).toContain("sm:flex");
+    expect(tasksButton()).toBeNull();
     act(() => header().querySelector<HTMLButtonElement>("[data-assistant-name-menu]")!.click());
     await flush();
     act(() => tasksRow()!.click());
@@ -179,7 +184,7 @@ describe("conversation tasks in the header", () => {
     media.phone = true;
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
-    expect(tasksButton()!.className).toContain("sm:flex");
+    expect(tasksButton()).toBeNull();
     await openHeaderMenu();
     expect(menuRows().map((r) => r.textContent)).toEqual([TASKS]);
     act(() => tasksRow()!.click());

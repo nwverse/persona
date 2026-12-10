@@ -9,3 +9,8 @@
 export const HEADER_SLOT = "flex shrink-0 items-center gap-2 max-lg:min-w-16";
 export const HEADER_SLOT_START = "justify-start";
 export const HEADER_SLOT_END = "justify-end";
+
+/** Keep the original 640 px breakpoint, measured on the chat header before transforms. */
+export function isCompactChatHeader(logicalWidth: number): boolean {
+  return logicalWidth > 0 && logicalWidth < 640;
+}
