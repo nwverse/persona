@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
@@ -57,8 +58,29 @@
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [published-pages-owner-device-enrollment](#published-pages-owner-device-enrollment) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `n/a` | `gap` |
+| [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### quiet-relay-deliver-now
+
+**Title:** Deliver kept quiet conversation messages now · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer an owner-controlled Deliver now action for quiet and deferred relays without a throwaway message.
+   - Parse both quiet and deferred sender labels and distinguish queue admission from execution.
+2. **Impact**: Owners can release quiet relays while preserving sender provenance and non-interrupting delivery.
+3. **Rollout**: Web action beside the existing queue summary; existing wake defaults stay unchanged. Native queue-strip controls remain follow-up work under issue 28393.
+4. **Client status**:
+   - **Server** (`experiment`): Owner-only endpoint atomically promotes kept rows and cancels deadlines; race-tested admission, rollback, reservations, and restart recovery pass. Not deployed.
+   - **Web** (`experiment`): Guarded queue action and three-language feedback; 217 focused tests, production build, first-screen budget, and isolated light/dark narrow-screen checks pass. Two unrelated full-suite failures reproduce on the base.
+   - **iOS** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+   - **Android** (`gap`): Add the queue-strip action using the shared relays/deliver endpoint; tracked by issue 28393.
+   - **Harmony** (`gap`): No corresponding queue-strip action yet; the shared owner endpoint is available.
+5. **Exit bar**: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
+6. **Evidence**:
+   - Issues: [#28393](https://github.com/nwverse/persona/issues/28393)
+   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`
 
 ### park-watch-auto-approve
 
@@ -214,7 +236,7 @@
 3. **Rollout**: Server and Web graduated `tasks_kernel` and `todos_v2` together (#27236). `personal-todos` and `task-workspace` are off on fresh databases. On the first GA startup of an unseeded database, eligible legacy usage enables the matching optional modules once. Explicit module choices take priority.
 4. **Client status**:
    - **Server** (`shipped`): `GET /api/v1/assistant` always reports `tasks_kernel: true`, and attempts to disable it return `409 tasks_kernel_graduated`. Stored `false` is preserved for binary rollback. Core Tasks and `/api/v1/todos*` share one ledger through Phase 5.
-   - **Web** (`shipped`): Both Labs switches and the writable `features/todos/` shell have been retired. Saved `/todos*` links normalize against the target Manager and preserve link scope. Confirmed legacy Managers use a thin read-only adapter. The sidebar shows Personal To-dos when the module is loaded and visible, and explicit calendar links offer setup while it is off. Settings › Modules controls the selected Manager's modules, including save, restart and reload. Settings › Automation has six task attention controls.
+   - **Web** (`shipped`): Both Labs switches and the writable `features/todos/` shell have been retired. Saved `/todos*` links normalize against the target Manager and preserve link scope. Confirmed legacy Managers use a thin read-only adapter. The sidebar shows Personal To-dos when the module is loaded and visible, and explicit calendar links offer setup while it is off. The module's detail in Settings › Integrations controls the selected Manager's switch. Settings › Automation has six task attention controls.
    - **iOS** (`experiment`): On supporting hubs, Tasks replaces To-dos by default in the sidebar, More, and Sidebar Pages (#25201). Personal To-dos joins once its module loads. Item links and the calendar can open setup while the module is off (#24893). Labs can return to standard To-dos, which older hubs without `tasks_contracts_v1` also use. The split views use manager-scoped `TasksDiscovery`, server-ordered Core Tasks cursor/ETag/revision reads, and Personal To-dos CRUD, calendar (#24892), and delegation to Core `TaskAddress`. The native Task Workspace board and reorganization use the module contracts (#27130).
    - **Android** (`shipped`): Defaults directly to Core Tasks via per-manager `tasks_contracts_v1` / `tasks_write_routes_v1` / `tasks_search_v1` discovery with no `tasks_kernel` Labs switch or legacy `TodosScreen` fallback (#27128). When `module.personal-todos` is active on the target manager, the sidebar and task surface expose both Core Tasks and Personal To-dos (list with server due buckets, Day/Week/Month calendar, Someday/Restore, checklist, delegation to Core Tasks, and AI handoff); when `module.personal-todos` is off, Personal To-dos is hidden and all to-dos route single-home to Core Tasks. Unsupported older hubs show a read-only upgrade notice and unknown capabilities forbid blind writes. Core Tasks details render timeline, actions, and blocker/dependent relationships by task title.
    - **Harmony** (`experiment`): With `tasks_kernel` on, Core Tasks uses `tasks_contracts_v1` and has every to-do until the selected manager announces `module.personal-todos`. The Personal To-dos tab then uses manager-scoped `/api/v1/modules/personal-todos` for items, due groups, Someday, restore, calendar and delegation to a Core Task. The client also supports the handoff offers and receipts contract (#27129). Opt-out or an older hub returns to standard `/todos` (#25612). Core Tasks includes `CoreTaskIdle` and localized idle reasons, "Waiting on you for" and "Decisions made", Agent handoff, read-only criterion expiry and observations, progress `entry_count`, and `directDetailOnly` routing. Task dependencies show linked task titles and follow the single-home routing rule (#26775).
@@ -255,15 +277,15 @@
 2. **Impact**: When an older app omits the assistant selector, the request uses the default assistant. If it omits `expected_revision`, the manager checks for changes after a request-time snapshot. A stale draft can still overwrite earlier edits to the same fields.
 3. **Rollout**: Server and Web GA and retirement of the four legacy Web pages are tracked in [#22476](https://github.com/nwverse/persona/issues/22476). Web uses the selected assistant's projection where available and falls back to that assistant's domain APIs. The native migration proceeds independently in [#18024](https://github.com/nwverse/persona/issues/18024). Released Android versions with the Labs switch receive `409 integrations_v2_graduated` when turning it off on a GA manager and show their standard save-failure message. Harmony builds with the Labs switch receive the same refusal.
 4. **Client status**:
-   - **Server** (`shipped`): Per-assistant `integrations_projection_v1` reads and `expected_revision` writes. GA managers apply saved channel routing and report `integrations_v2` as true. The stored Labs preference is retained for rollback.
+   - **Server** (`shipped`): Per-assistant `integrations_projection_v1` reads and `expected_revision` writes. The negotiated `capabilities_catalog_v1` API adds open categories, canonical hosts and built-in module lifecycle. [Issue #28451](https://github.com/nwverse/persona/issues/28451) tracks client adoption. GA managers apply saved channel routing and report `integrations_v2` as true. The stored Labs preference is retained for rollback.
    - **Web** (`shipped`): Unified Integrations & Extensions is on by default with per-assistant isolation, projection reads, and revision-checked writes. Web GA and page retirement follow the server change.
    - **iOS** (`shipped`): `PersonaIntegrations` (`IntegrationsClient`, `IntegrationsStore`) and `Features/Integrations/` ship the unified GA Settings › Integrations entry without a Labs switch, consuming per-assistant `integrations_projection_v1` with server counts, capability-composed details, `expected_revision` channel routing and full extension configuration editors with 409 `settings_moved` draft preservation and merge recovery, and seamless legacy domain fallback.
    - **Android** (`gap`): Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
    - **Harmony** (`shipped`): `IntegrationsV2.ts`, `IntegrationsV2Page.ets`, `ManagementModel.ets`, `SettingsPage.ets`, and `LabsSettingsPage.ets` consume per-assistant `integrations_projection_v1`, wire the `expected_integrations_v2` Labs toggle, and enforce `expected_revision` optimistic locking with draft-preserving conflict recovery and legacy fallback.
 5. **Exit bar**: Native clients scope integration reads and writes to the assistant, preserve drafts on `expected_revision` conflicts, and consume the Server projection contract.
 6. **Evidence**:
-   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#22476](https://github.com/nwverse/persona/issues/22476), [#18024](https://github.com/nwverse/persona/issues/18024)
-   - Paths: `server/internal/assistant/integrations_compat.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift`, `apple/Persona/Features/Integrations/IntegrationsAdapter.swift`, `apple/Persona/Features/Integrations/IntegrationsView.swift`, `apple/Persona/Features/Integrations/IntegrationDetailView.swift`, `apple/Persona/Features/Integrations/IntegrationEditorSheet.swift`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
+   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#22476](https://github.com/nwverse/persona/issues/22476), [#18024](https://github.com/nwverse/persona/issues/18024), [#28451](https://github.com/nwverse/persona/issues/28451)
+   - Paths: `server/internal/assistant/integrations_compat.go`, `server/internal/assistant/capability_routes.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsStore.swift`, `apple/Persona/Features/Integrations/IntegrationsAdapter.swift`, `apple/Persona/Features/Integrations/IntegrationsView.swift`, `apple/Persona/Features/Integrations/IntegrationDetailView.swift`, `apple/Persona/Features/Integrations/IntegrationEditorSheet.swift`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/main/ets/components/LabsSettingsPage.ets`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
 
 ### counts-view
 
@@ -838,3 +860,23 @@
 6. **Evidence**:
    - Issues: [#27892](https://github.com/nwverse/persona/issues/27892), [#27909](https://github.com/nwverse/persona/issues/27909)
    - Paths: `server/internal/db/owner_subjects.go`, `server/internal/hub/artifacts_http.go`, `web/src/views/artifacts/PublishedPages.tsx`, `web/src/views/artifacts/ArtifactSignIn.tsx`, `docs/server/web-publishing.md`, `harmony/entry/src/main/ets/core/WebPublish.ts`
+
+### meeting-bot-attendance-switch
+
+**Title:** Switch Persona between Participant and Listener on a live meeting-bot recording · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show Persona's role (Participant / Listener) in a meeting-bot recording's facts, kept current by `GET /api/v1/recordings/{id}/live?parts=room` (`attendance`, `can_speak`) and `meeting_live` with `room`.
+   - While the meeting runs and `can_speak` is true, offer the switch through `PUT /api/v1/recordings/{id}/attendance`, shown at once and rolled back with the hub's reason on failure; otherwise show the role only.
+2. **Impact**: Without it, the owner can't let Persona speak, or silence it, from that client during an online meeting the hub's meeting bot attends.
+3. **Rollout**: The hub exposes `can_speak` only while a live server-hosted capture negotiated speaking support; clients show the switch only then, so older extensions and ended meetings keep a read-only role.
+4. **Client status**:
+   - **Server** (`shipped`): `PUT /api/v1/recordings/{id}/attendance`, `can_speak` on `…/live`, and the Feishu DM card's switch (#27632).
+   - **Web** (`shipped`): `MeetingAttendance` on the meeting page with optimistic switch, inline rollback and `meeting_live` sync (#27632).
+   - **iOS** (`shipped`): `KBRecordingMetaSection` Persona row with a menu picker while switchable; `HubMeetingAttendance` follows `meeting_live`, reconnects and foreground (#28480).
+   - **Android** (`gap`): No role row or switch on a meeting-bot recording yet (#28521).
+   - **Harmony** (`gap`): No role row or switch on a meeting-bot recording yet (#28522).
+5. **Exit bar**: Every client that opens a meeting-bot recording shows Persona's role and offers the switch exactly while the meeting runs and the hub reports `can_speak`.
+6. **Evidence**:
+   - Issues: [#27480](https://github.com/nwverse/persona/issues/27480), [#28480](https://github.com/nwverse/persona/issues/28480), [#28521](https://github.com/nwverse/persona/issues/28521), [#28522](https://github.com/nwverse/persona/issues/28522)
+   - Paths: `server/internal/modules/recording/meeting_conversation.go`, `web/src/modules/recording/RecordingConversation.tsx`, `apple/Persona/Recording/HubMeetingAttendance.swift`, `apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift`

@@ -417,7 +417,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			return nil, rerr
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
-		foldVia := false
+		var via string
 		var foldSchema []byte
 		if route := routeFoldCall(ctx, p.Name, p.Arguments); route.matched {
 			if route.rpcErr != nil {
@@ -431,7 +431,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			// object was validated by routeFoldCall).
 			p.Name = compat.MCPToolIdentity(route.inner)
 			p.Arguments = route.args
-			foldVia = route.via
+			via = route.via
 			foldSchema = route.schema
 		} else if p.Name == workSearchName && isAssistant() && !isGuest() && toolSet() == "" {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
@@ -459,10 +459,8 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
 			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv),
 			"op_id": newOpID()}
-		if foldVia {
-			// Optional fold-hit statistics marker (#23568 §4.4); older nodes ignore the extra envelope field, and
-			// hub usage/statistics already record the call under the original name.
-			call["via"] = "fold"
+		if via != "" {
+			call["via"] = via
 		}
 		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
 			call["codex_thread_id"] = thread
@@ -713,7 +711,11 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		if isAssistant() && !t.DeferLoading {
 			// Claude Code keeps these loaded up front (#5838); the tools the manager deferred and other MCP servers'
 			// stay behind ToolSearch (#7317).
-			tool["_meta"] = map[string]any{"anthropic/alwaysLoad": true}
+			meta := map[string]any{"anthropic/alwaysLoad": true}
+			if t.PinnedLoading {
+				meta[pinnedLoadingMeta] = true
+			}
+			tool["_meta"] = meta
 		}
 		tools = append(tools, tool)
 	}

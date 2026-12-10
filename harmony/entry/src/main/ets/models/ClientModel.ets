@@ -1,4 +1,6 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import type { HarmonyManagerCapabilitiesEntry } from '../core/IntegrationsV2';
+import { extractHarmonyManagerCapabilitiesEntry, supportsHarmonyCapabilitiesCatalog } from '../core/IntegrationsV2';
 import {
   TURN_CHANGES_SETTINGS_PATH,
   buildTurnChangesSettingsPayload,
@@ -2710,6 +2712,43 @@ export class ClientModel {
   listedManagers(): ResourceRow[] {
     return this.managers.filter((row: ResourceRow) => !!row.id && !Wire.bool(row.data(), 'hidden'));
   }
+  managerCapabilitiesRoster(): HarmonyManagerCapabilitiesEntry[] {
+    return this.managers.map((row: ResourceRow): HarmonyManagerCapabilitiesEntry =>
+      extractHarmonyManagerCapabilitiesEntry(row.id, row.data())
+    );
+  }
+  managerSupportsCapabilitiesCatalog(managerId?: string): boolean {
+    const target = ((managerId !== undefined ? managerId : '') || this.profile.manager || this.rosterDefaultId || '').trim();
+    return supportsHarmonyCapabilitiesCatalog(this.managerCapabilitiesRoster(), target);
+  }
+  managerDisplayName(managerId?: string): string {
+    const target = ((managerId !== undefined ? managerId : '') || this.profile.manager || this.rosterDefaultId || '').trim();
+    const row = this.managers.find((item: ResourceRow) => item.id.trim() === target);
+    if (row) {
+      const title = (row.title || Wire.text(row.data(), 'name')).trim();
+      if (title) return title;
+    }
+    return target;
+  }
+  async refreshManagerRoster(): Promise<void> {
+    if (!this.connected && !this.demo) return;
+    const generation = this.generation;
+    const scope = this.scope();
+    const repo = this.repo();
+    let rosterDefault = this.rosterDefaultId;
+    try {
+      const managers = await repo.list('/api/v1/managers', 'managers', 'manager', false, (roster: Record<string, Object>) => {
+        const def = Wire.text(roster, 'default');
+        if (def) rosterDefault = def;
+      });
+      if (!this.owns(generation, scope)) return;
+      this.managers = ResourceRow.reconcile(this.managers, managers);
+      this.rosterDefaultId = rosterDefault;
+      this.applyCountsRosterReconcile(this.activeHubKey());
+    } catch (_) {
+      // Older hubs without /api/v1/managers keep existing roster state.
+    }
+  }
   async selectListedManager(id: string, sourceScope: string): Promise<void> {
     if (sourceScope !== this.scope() || this.profile.manager === id) return;
     const row = this.listedManagers().find((item: ResourceRow) => item.id === id);
@@ -5121,7 +5160,7 @@ export class ClientModel {
       const historyLegs = this.selected.kind === 'session' ? Wire.rows(this.sessionRow().data(), 'engine_history') : [];
       const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(rawVisible, historyLegs, liveSid) : rawVisible;
       const isMain = this.isMainActivityRow(this.selected);
-      const projection = isMain ? splitBackgroundRounds(activeItems, running) : undefined;
+      const projection = isMain ? splitBackgroundRounds(activeItems, running, collaborationRoles) : undefined;
       this.activityOwner = isMain ? this.target() : '';
       this.activityRounds = projection?.rounds || [];
       this.renderedMessages = this.projectMessages(projection?.timeline || activeItems, running);
@@ -5486,6 +5525,11 @@ export class ClientModel {
           if (itemVer) meta['imageVersion'] = itemVer;
           message.imageMeta[item.id] = meta;
         }
+      } else if (row.supervisionActivity) {
+        message.role = 'event';
+        message.event = item;
+        message.supervisionActivity = row.supervisionActivity;
+        message.userTextClipped = Number(item.full_size) > 0;
       } else if (row.kind === 'event' || (row.kind === 'input' && isAgentInput(item) &&
         !(collaborationRoles && item.text?.includes('handoff_id="') && messageDisplay(item.text, true).engineSwitch?.handoffId))) {
         message.role = 'event'; message.event = item;
@@ -5646,13 +5690,15 @@ export class ClientModel {
     const history = owner?.historyKey || '';
     const partial = this.revisionItems.find(item => item.id === message.itemId);
     const admitted = (): boolean => !!repo && this.repository === repo && !!owner && owner === this.transcript && (owner.historyKey || '') === history &&
-      message.role === 'user' && message.ownerTarget === target && this.target() === target && !!message.itemId &&
+      (message.role === 'user' || (!!message.supervisionActivity && this.chatCollaborationRolesEnabled())) &&
+      message.ownerTarget === target && this.target() === target && !!message.itemId &&
       this.revisionItems.some(item => item.id === message.itemId && item.role === 'user' && item.kind === 'text' && this.itemTime(item) === message.at && item.seq === partial?.seq && item.text === partial?.text);
     if (!repo || !admitted()) throw new Error('request_updated');
     const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/items/' + segment(message.itemId) + '/full';
     const data = await repo.call(path, 'GET', {}, '', admitted);
     const item = data as Object as TranscriptItem;
     if (!admitted() || item.id !== message.itemId || item.role !== 'user' || item.kind !== 'text' || !item.text) throw new Error('request_updated');
+    if (message.supervisionActivity) return item.text;
     const content = parseMessageContent(messageDisplay(displayQuestionReply(item).text || '').text, false, !message.taskBrief);
     if (partial && (content.images.length || content.files.length)) {
       this.expandedAttachments.set(partial.id, { attachmentOnly:!content.text, history, seq:partial.seq, at:message.at, preview:displayQuestionReply(partial).text || '',
@@ -7286,7 +7332,7 @@ export class ClientModel {
     };
     this.labsSeen = demo.labsSeenIds();
     this.rosterDefaultId = this.profile.manager;
-    this.managers = [ResourceRow.from(Wire.payload(['id', 'name'], ['demo', tr('local_demo')]), 'manager')];
+    this.managers = [ResourceRow.from(Wire.payload(['id', 'name', 'online', 'capabilities_catalog_v1'], ['demo', tr('local_demo'), true, true]), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
     else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
     this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.directoryUnavailableHubs = []; this.publishDirectory(); this.syncSideViews();

@@ -1,5 +1,41 @@
 # Lessons: hub / node and networking
 
+## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
+
+CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill
+directory as its root. A link on `SKILL.md` can lead to another directory, so deriving the root from that resolved file
+would widen which references inspection may read. Resolve each inspection file against the skill directory and open it
+through `os.Root` so a link changed during the lookup still cannot escape.
+
+## A reverse proxy behind an HTTP/1 server enables full duplex (2026-12-10, #28352)
+
+`httputil.ReverseProxy` over an HTTP/1 `http.Transport` reads a request body twice: up to its `Content-Length`, then
+once more to see it end (`net/http` `transferWriter.writeBody`). The upstream may answer in between, and Go's HTTP/1
+server closes a request's unread body as the answer's first bytes go out. The second read then fails with
+`http: invalid Read on closed Body`, the transport drops the upstream connection, and the answer being copied stops
+partway (an HTTP/2 hop in front reports `INTERNAL_ERROR`). The window between the two reads is short, so it only shows
+on a busy machine: a voice extension's streamed `/speak` was cut off this way behind the manager's relay server
+(`relayServer`).
+
+- A handler that proxies a body it has not read into memory calls `http.NewResponseController(w).EnableFullDuplex()`
+  first; every wrapper between it and the server needs `Unwrap() http.ResponseWriter`, or the call silently does nothing.
+  It changes nothing for requests without a body (GET, WebSocket upgrades, event streams) or on HTTP/2, which is always
+  full duplex.
+- A body already read into memory (`bytes.Reader`) is safe: the second read is the reader's own EOF. The hub's relay to a
+  manager keeps bodies up to 1 MiB this way, but a larger one, or one with an idempotency key, streams.
+- To test it, serve the handler the server really serves (the whole chain of wrappers) with `testkit.HoldBodyEnd`: it
+  holds any read after the body's last byte until the answer has started on the connection, so the order a busy machine
+  may hit becomes certain, and a wrapper that hides full duplex turns the test red.
+- An answer kept in a buffer until the proxy is done (`extmgr`'s `bufferedAnswer`, the hub's `bufferedWriter`) needs no
+  full duplex: nothing reaches the connection while the proxy still reads the body.
+
+## Count an MCP execution after operation deduplication (2026-12-10, #28440)
+
+The local fold router already marked validated dispatches with `via: "fold"`, but the node rebuilt `mcp.call`
+without that field. The Manager counts the inner tool inside the operation's execution callback, where a replayed
+receipt adds no call. The in-process `Service.Tool` entry shares that timing scope when the same MCP call delegates
+to it. The optional marker supplies attribution without affecting the operation digest or permission checks.
+
 ## "One at a time" held by one loop does not hold for the other paths that start the same thing (2026-12-10, #28256)
 
 The fleet update after the hub's own updated computers one by one: it started an update and waited while that machine
@@ -968,6 +1004,12 @@ synchronizes the observation without fixed sleeps or a shared request counter.
 Even inside `synctest`, new `time.Sleep` calls fail the repository's sleep ratchet;
 run `scripts/ci/guards.sh` as well as the server build and race checks.
 
+## Read development update metadata from the pinned commit (#28705)
+
+A shallow `blob:none` fetch still downloads the commit's trees. Fetch the SHA captured by `ls-remote` with `tree:0`
+and read its committer date with `git log -1 --format=%cI <sha>`. Even `git show -s` can ask the promisor remote for a
+missing tree. Check the metadata repository's object store after the timestamp read to catch either source of tree downloads.
+
 ## Model connection tests must match the runtime (#1732)
 
 A successful connection probe can still hide a request the model server will reject: exercise the same output-token field and its narrowly scoped fallback as the runtime. Parse SSE events rather than individual `data:` lines, including multiline events and CRLF, and test empty, truncated, refused, and errored replies separately.
@@ -1250,6 +1292,10 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
 Revocation ended pairing codes with `expires_at = now()` (Postgres's clock) while the hub judged them by its own `time.Now()`: with Postgres in a VM whose clock runs ahead (a macOS hub with Docker Desktop or colima), a revoked code kept working for the difference. When a time is written on one side and compared on the other, make it past by both (`LEAST(expires_at, now(), $hub_now)`, `endedNow`). A time the hub hands out has the same problem even when every check is in SQL: a voided manager install code still showed a future expiry in the roster (#6553). Tests that compare a database-written time with `time.Now()` fail on such a machine, while Linux CI, with Postgres on the same kernel clock, never shows it.
+
+## Compare approved settings under the row lock (#28451)
+
+A single-item edit can commit between rebuilding an approval and saving its full replacement. Compare the card's expected value in the same row-locked update that writes the replacement. Keep the edit callback free of I/O, then publish the committed value in the Manager's write order after the transaction returns. A repeated write can leave the saved row alone and still retry publication.
 
 ## Failed settings loads must remain retryable (#5827)
 
@@ -3727,3 +3773,20 @@ replace the codesign runs, stayed unchanged.
   `Do` flattens to text stays in the default language. Pin "word for word" with a test that compares
   `i18n.Localize(err, "")` and zh-Hans against the old literal, and run it once against the old file: only the en
   and ja cases may fail.
+
+## Live manager status belongs to its connection (#28451)
+
+Check that the connection still owns the manager ID while holding the roster lock, since another handshake can
+replace it after event dispatch checks it. Release the lock before invalidating the apps' roster. Feature reads
+can reacquire that lock through `busRoster()`. Clients reread the affected manager's entry, and client hello and
+initial Node configuration take their module flags from the default manager.
+
+
+## Verify each part of resident node recovery separately (#28492)
+
+- A manager reconnect test should keep a registered runtime stream open and verify the socket bindings through
+  transport resume, session replacement and standby. A repeated ping can succeed after a rebind, so compare the
+  original bindings and count filesystem mutations when checking ownership.
+- With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
+  request independently. For exec, also check runner identity and the applied cursor across both images. A probe
+  that accepts a connection during descriptor validation can consume a real client from the inherited backlog.

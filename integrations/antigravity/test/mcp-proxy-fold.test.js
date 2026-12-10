@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-// ST2 (#23568): the Antigravity proxy must go pure passthrough once the upstream `personad mcp` already advertises
+// Folded upstream (#23568): the Antigravity proxy must go pure passthrough once the upstream `personad mcp` already advertises
 // persona_tool_call (server-side folding), while keeping the legacy byte-budget + persona_call dispatch for an
 // unfolder upstream (older manager / folding off).
 
@@ -53,7 +53,7 @@ const bigTool = (name, extra = {}) => ({
   ...extra,
 });
 
-describe('MCP proxy ST2 folded-upstream passthrough (#23568)', { timeout: 15_000 }, () => {
+describe('MCP proxy folded-upstream passthrough (#23568)', { timeout: 15_000 }, () => {
   it('passes the folded tool list through in order with only schema cleaning, no persona_call append or budget trim', async (t) => {
     const upstream = [
       bigTool('ask_user', { _meta: { 'anthropic/alwaysLoad': true } }),
@@ -329,6 +329,18 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
     { name: 'task_retry', group: 'tasks', description: 'Retry a failed supervised task.', inputSchema: { type: 'object', properties: { todo_id: { type: 'string' } } } },
     { name: 'phone_call', group: 'phone', description: 'Check recent phone calls.', inputSchema: { type: 'object', properties: {} } },
   ];
+
+  it('keeps an explicit pin ahead of default eager tools within the declaration budget', async (t) => {
+    const defaultEager = bigTool('kb_search', { description: 'Default schema '.repeat(1200), _meta: { 'anthropic/alwaysLoad': true } });
+    const pinned = bigTool('example_lookup', { description: 'Pinned schema '.repeat(1000), _meta: { 'persona/pinned': true, 'anthropic/alwaysLoad': true } });
+    const smallPin = { name: 'small_pin', inputSchema: { type: 'object' }, _meta: { 'persona/pinned': true } };
+    const upstream = [defaultEager, pinned, smallPin, META_SEARCH, META_CALL];
+    const { call } = proxied(t, upstream);
+    const { result: { tools } } = await call('tools/list', {});
+    assert.deepEqual(tools.map(({ name }) => name), [pinned.name, META_SEARCH.name, META_CALL.name]);
+    assert.ok(tools.reduce((sum, tool) => sum + toolBytes(tool) + 256, 0) <= 26_000);
+    assert.ok(toolBytes(pinned) > Math.max(toolBytes(META_SEARCH), toolBytes(META_CALL)));
+  });
 
   it('keeps task_plan declared in an oversized main conversation without leader tools (#28225)', async (t) => {
     // A large send definition competes with the real planning schema for the declaration budget.

@@ -17,6 +17,8 @@ const (
 	DiscoveredOptInKey      = "execution.discovered_opt_in"
 	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
 	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
+	CapabilityPinningKey    = "assistant.capability_pinning"
+	CapabilityUsageKey      = "assistant.capability_usage"
 )
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
@@ -77,6 +79,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
 			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
 			Value: "true or false",
+		},
+		ExtensionInstructionsModeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_extension_instructions_mode"),
+			About: "inline (the default): keep every extension's instructions inline in CLAUDE.md and AGENTS.md, byte-for-byte unchanged. " +
+				"indexed (opt-in): keep extension blocks up to 512 UTF-8 bytes inline, materialize larger blocks to 1-hop managed skill reference files " +
+				"(.claude/skills/persona-ext-guides/references/ and .agents/skills/persona-ext-guides/references/), and leave compact index lines in CLAUDE.md and AGENTS.md. " +
+				"Older nodes and write/conflict errors fall back automatically to full inline instructions; switching back to inline removes the managed reference directory",
+			Value: `"inline" (default) or "indexed"`,
 		},
 		"assistant.conversation_topics_context": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
@@ -216,6 +226,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"settings and bound project directories for tasks.trust, then submit the owner's chosen subset in one atomic changes " +
 				"batch card. Switching down to model_led or guided takes effect immediately",
 			Value: "guided, model_led, or autonomous (persona_settings may only set guided or model_led)",
+		},
+		CapabilityPinningKey: {
+			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
+			About: "show or change which Persona tools, external MCP servers and skills stay loaded; writes require owner approval and return the exact undo update",
+			Value: `{kind: "tool"|"mcp_server"|"skill", name, mode: "default"|"pinned"|"folded", scene?: "*"|"main"|"leader"|"ordinary"|"space"}; or {updates: [...]}; or {reset_all: true}`,
+		},
+		CapabilityUsageKey: {
+			Title: "Tool and skill usage",
+			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
+			Value: "read-only (get)",
 		},
 		ModelLedBundleKey: {
 			Title: "Model-led recommended enablement bundle",
@@ -908,6 +928,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
 	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	ExtensionInstructionsModeKey:                    "title_extension_instructions_mode",
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",

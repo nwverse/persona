@@ -46,6 +46,10 @@ data class ExtensionManifest(
      */
     val icon: String? = null,
     /**
+     * Open category ids for the capability catalog, in primary-first order. Omit to classify by contributions.
+     */
+    val categories: List<String>? = null,
+    /**
      * What the market shows and searches (docs "Extension market"): at most 16, each 1 to 24 characters. Packages and
      * indexes carry the manifest without them (hubs before tags refuse an unknown field); the index entry carries
      * them instead.
@@ -2580,7 +2584,8 @@ object ExtensionHubCapability {
     const val MEMORY_APPLICABILITY = "memory_applicability"
     const val MEMORY_APPLICABILITY_REINCLUDED = "memory_applicability_reincluded"
     const val ASSISTANT_SESSION_PLACES = "assistant_session_places"
-    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places")
+    const val STYLE_CARDS = "style_cards"
+    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards")
 }
 
 /**
