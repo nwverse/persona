@@ -306,9 +306,9 @@ func TestStoresTouchTheirOwnTables(t *testing.T) {
 		{[]string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule",
 			"../assistant/agentnaming", "../assistant/convswitch", "../assistant/durablehistory", "../assistant/feed",
 			"../assistant/knowledge", "../assistant/logicalhistory", "../assistant/northstar", "../assistant/notifylog",
-			"../assistant/ports", "../assistant/readiness", "../assistant/rulebooks", "../assistant/searchindex",
-			"../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall", "../devices", "../extmgr",
-			"../extension", "../mail", "../agents"}, managerTables, "manager"},
+			"../assistant/platform", "../assistant/ports", "../assistant/readiness", "../assistant/rulebooks",
+			"../assistant/searchindex", "../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall",
+			"../devices", "../extmgr", "../extension", "../mail", "../agents"}, managerTables, "manager"},
 	} {
 		for _, dir := range side.dirs {
 			for _, m := range storeMethods(t, dir) {
@@ -401,9 +401,9 @@ func TestSettingsKeysAreOneSidesOwn(t *testing.T) {
 	for _, dir := range []string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule",
 		"../assistant/agentnaming", "../assistant/convswitch", "../assistant/durablehistory", "../assistant/feed",
 		"../assistant/knowledge", "../assistant/logicalhistory", "../assistant/northstar", "../assistant/notifylog",
-		"../assistant/ports", "../assistant/readiness", "../assistant/rulebooks", "../assistant/searchindex",
-		"../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall", "../devices",
-		"../extmgr", "../extension", "../mail", "../agents"} {
+		"../assistant/platform", "../assistant/ports", "../assistant/readiness", "../assistant/rulebooks",
+		"../assistant/searchindex", "../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall",
+		"../devices", "../extmgr", "../extension", "../mail", "../agents"} {
 		for k, where := range settingKeys(t, dir) {
 			if at, ok := hub[k]; ok {
 				t.Errorf("setting %q is used by the hub (%s) and by internal/%s (%s): a key is one side's; hand the value "+
