@@ -242,6 +242,8 @@ describe("default palette contrast", () => {
 });
 
 // How far a pending comment's fill stands from the page (luminance contrast), in every tone and theme color (#28581).
+// Chosen thresholds, not derived ones: the worst cases measure 1.18 (light) and 1.98 (dark), so there is little room.
+// A different fill is designed together with its text color (styles.css, --comment-pending).
 const PENDING_APART = { light: 1.15, dark: 1.9 };
 
 // Tones (#19395, src/ui/tone.ts): five neutral palettes for each scheme, each held to the default palette's floors.
