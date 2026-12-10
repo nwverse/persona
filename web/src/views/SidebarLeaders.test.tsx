@@ -443,6 +443,48 @@ describe("the leader conversations in the sidebar", () => {
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
     });
 
+    // 等你回复 (#28535): a question or an approval waiting on you, or a reply that asked you something, in a subgroup above Recent
+    const needsYou = { state: "needs_you", status: "done", pending_interactions: 1 } as const;
+    const asksYou = { state: "idle", status: "idle", awaits_reply: true } as const;
+    const subheadings = () => [...host.querySelectorAll('[role="heading"][aria-level="3"]')].map((h) => h.textContent);
+    const waitingIds = () => [...host.querySelectorAll<HTMLAnchorElement>('[data-waiting-chats] a[href^="/persona/"]')].map((a) => a.getAttribute("href")!.slice("/persona/".length));
+
+    it("lists every chat waiting on you under 等你回复 above Recent, taking none of Recent's places (#28535)", async () => {
+      withStates({ mine: asksYou, c15: needsYou, c05: asksYou, c18: working });
+      await renderSidebar();
+      expect(waitingIds()).toEqual(["mine", "c15", "c05"]);
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "mine", "c15", "c05", "twin", "newest", "wx", "c20", "c19", "c18"]);
+      // after the pinned directions (and any pinned tag groups), before Recent
+      expect(subheadings()).toEqual([t("sidebar.directions"), t("sidebar.waiting_chats"), t("sidebar.recent_chats")]);
+      // where a waiting row is drawn follows its state: a press and hold does not move it
+      expect(row("c15").hasAttribute("data-arrange-row")).toBe(false);
+      expect(row("c19").getAttribute("data-arrange-row")).toBe("c19");
+    });
+
+    it("draws no 等你回复 while nothing waits on you, and drops a chat from it once answered (#28535)", async () => {
+      await renderSidebar();
+      expect(waitingIds()).toEqual([]);
+      expect(subheadings()).not.toContain(t("sidebar.waiting_chats"));
+      withStates({ c12: needsYou });
+      act(() => upsertSession(conversations.find((c) => c.session_id === "c12")!));
+      await flush();
+      expect(waitingIds()).toEqual(["c12"]);
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "c12", ...own.slice(0, 5)]);
+      act(() => upsertSession({ ...conversations.find((c) => c.session_id === "c12")!, state: "idle", status: "idle", pending_interactions: 0 }));
+      await flush();
+      expect(waitingIds()).toEqual([]);
+      expect(subheadings()).not.toContain(t("sidebar.waiting_chats"));
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
+    });
+
+    it("lists the open chat that waits on you once, under 等你回复 (#28535)", async () => {
+      withStates({ c09: needsYou });
+      await renderSidebar({ name: "persona", sid: "c09" });
+      expect(waitingIds()).toEqual(["c09"]);
+      expect(rowIds().filter((id) => id === "c09")).toHaveLength(1);
+      expect(rowIds()).toEqual(["lead-a", "lead-b", "c09", ...own.slice(0, 5)]);
+    });
+
     it("has no Show more when the count covers every Recent chat", async () => {
       conversations = [...base, ...older.slice(0, 13)];
       setRecentCount(25);

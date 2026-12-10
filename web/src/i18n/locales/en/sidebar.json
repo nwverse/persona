@@ -30,6 +30,7 @@
   "all_chats": "All Persona chats",
   "view_all_chats": "View all chats",
   "recent_chats_help": "Recently active chats, excluding main, pinned, archived, scheduled, and background chats.",
+  "waiting_chats": "Waiting for you",
   "recent_chats": "Recent",
   "code_project_other": "Other conversations",
   "code_project_other_help": "Chats not linked to a single loaded repository. Also shown in All Persona chats; pinned directions and tag groups keep their own sections.",

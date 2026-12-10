@@ -30,7 +30,7 @@ import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, fil
 import type { AgentDimensionFilters, AgentFacetCounts } from "../lib/agent-chatlist-filter";
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../lib/agent-list-filters";
 import { activeFilterCount, agentFilterItem, agentFilterLit, AgentFilterMenuHost, chatListParts, filterChipsShown, type AgentFilterMenuControl, useAgentFilterMenu } from "./agents/AgentFilterEntry";
-import { agentGrouping, AGENT_GROUPINGS, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../lib/agent-groups";
+import { agentGrouping, AGENT_GROUPINGS, awaitsReply, HIGHLIGHTS_GROUPING, type AgentGrouping, type AgentMutes, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../lib/agent-groups";
 import { onCredentialChange } from "../lib/api";
 import { isMuted } from "../lib/session-actions";
 import { engineName } from "../lib/engine-names";
@@ -197,6 +197,10 @@ const NO_CONVERSATIONS: Session[] = [];
 // Recent's chats that take none of its count's places (#28535): one at work (its row's arc) or holding a reply nobody
 // has read (its row's Unread dot). The rows are the store's, which the seen outbox already holds seen (lib/store.ts).
 const alwaysInRecent = (c: Session) => activityOf(c) === "working" || unreadShown(c);
+// 等你回复 (#28535): a chat with a question or an approval waiting on you (Needs you), or whose reply asked you something
+// you have not answered (Awaiting your reply). Such chats are what needs a hand, not just a look: a subgroup of their own
+// above Recent, all of them, taking none of Recent's places.
+const waitsOnYou = (c: Session, mutes: AgentMutes) => activityOf(c) === "needs_you" || awaitsReply(c, mutes);
 type SidebarGrouping = AgentGrouping | typeof CODE_PROJECTS_GROUPING | "pending";
 type ChooseSidebarGrouping = (g: SidebarGrouping) => void;
 const CODE_PROJECTS_GROUPING_ITEM = {
@@ -331,15 +335,21 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const lensInSidebar = !agentsPageInDrawer;
   const codeProjectsSelected = codeProjectsLabs && codeProjectsView && lensInSidebar;
   const codeProjects = codeProjectsSelected && !chatList;
-  const topRecent = useMemo(() => codeProjects ? NO_CONVERSATIONS : recentRows(ungroupedChats, recentCount, alwaysInRecent), [codeProjects, ungroupedChats, recentCount]);
+  const mutes = useStore((s) => s.mutes);
+  const waitingChats = useMemo(() => codeProjects ? NO_CONVERSATIONS : ungroupedChats.filter((c) => waitsOnYou(c, mutes)), [codeProjects, ungroupedChats, mutes]);
+  const topRecent = useMemo(
+    () => codeProjects ? NO_CONVERSATIONS : recentRows(waitingChats.length ? ungroupedChats.filter((c) => !waitingChats.includes(c)) : ungroupedChats, recentCount, alwaysInRecent),
+    [codeProjects, ungroupedChats, waitingChats, recentCount],
+  );
   const activeChatId = activeKey.startsWith("j:") && activeKey !== "j:new" ? activeKey.slice(2) : undefined;
   const activeInDirections = directions.some((d) => d.id === activeChatId);
   const activeInTags = pinnedTagGroups.some((g) => g.items.some((c) => c.session_id === activeChatId));
   const activeInRecent = topRecent.some((c) => c.session_id === activeChatId);
+  const activeInWaiting = waitingChats.some((c) => c.session_id === activeChatId);
   // Code projects draws the complete ungrouped list, with its active row held even in a windowed group.
   const activeInProjects = codeProjects && ungroupedChats.some((c) => c.session_id === activeChatId);
   const activeOffWindow = useStore(() => {
-    if (!activeChatId || activeChatId === assistant?.main || activeInDirections || activeInTags || activeInRecent || activeInProjects) return;
+    if (!activeChatId || activeChatId === assistant?.main || activeInDirections || activeInTags || activeInWaiting || activeInRecent || activeInProjects) return;
     const listed = conversationOf(activeChatId);
     if (listed) return listed;
     const mid = (route.name === "persona" && route.mid) || assistantMachine;
@@ -350,7 +360,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const recent = activeOffWindow ? [activeOffWindow, ...topRecent] : topRecent;
   const activeOffWindowId = activeOffWindow?.session_id;
   const holdsRecent = activeOffWindow ? activeKey : activeInRecent;
-  const hasSubgroups = directions.length > 0 || hasPinnedTags;
+  const hasSubgroups = directions.length > 0 || hasPinnedTags || waitingChats.length > 0;
   const hasRecentGroup = hasSubgroups && (!codeProjects || Boolean(activeOffWindow));
   const [agentBrowser, setAgentBrowser] = useState(false);
   const showPending = workBrowserReady && (!agentBrowser || !codeProjectsLabs || agentsPageInDrawer) && !codeProjectsSelected;
@@ -389,8 +399,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const [personaFolded, togglePersona] = useFolded("persona", false, {
     holds: revealKey === "history"
       || revealKey === "j:new"
-      || activeInDirections || activeInTags || holdsRecent
-      || (locate.request !== null && (directions.some((d) => revealKey === `j:${d.id}`) || pinnedTagGroups.some((g) => g.items.some((c) => revealKey === `j:${c.session_id}`)) || recent.some((c) => revealKey === `j:${c.session_id}`))),
+      || activeInDirections || activeInTags || activeInWaiting || holdsRecent
+      || (locate.request !== null && (directions.some((d) => revealKey === `j:${d.id}`) || pinnedTagGroups.some((g) => g.items.some((c) => revealKey === `j:${c.session_id}`)) || waitingChats.some((c) => revealKey === `j:${c.session_id}`) || recent.some((c) => revealKey === `j:${c.session_id}`))),
     locateGen: locate.locateGen,
   });
   // Recent reveals the current conversation or history without replacing the user's saved fold preference.
@@ -405,9 +415,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const unreadPinned = directions.filter((d) => d.conversation !== undefined && unreadShown(d.conversation)).length;
   const unreadPinnedTags = pinnedTagGroups.reduce((n, g) => n + g.items.filter(unreadShown).length, 0);
   const unreadRecent = recent.filter(unreadShown).length;
-  const unreadDrawn = unreadPinned + unreadPinnedTags + unreadRecent;
+  const unreadDrawn = unreadPinned + unreadPinnedTags + waitingChats.filter(unreadShown).length + unreadRecent;
   const visibleChatIds = [
     ...pinnedTagGroups.flatMap((g) => (isTagGroupFolded(g.tag) ? [] : g.items.map((c) => c.session_id))),
+    ...waitingChats.map((c) => c.session_id),
     ...(hasRecentGroup && recentFolded ? [] : recent.map((c) => c.session_id)),
   ];
   const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), visibleChatIds);
@@ -453,6 +464,12 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     const hint = directionHint(counts.get(c.session_id), t) || undefined;
     const temporary = c.session_id === activeOffWindowId;
     return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={conversationPage(c.session_id, c.machine_id, c.manager, undefined, temporary && c.machine_id !== assistantMachine)} go={go} label={conversationTitle(c)} arrangeId={temporary ? undefined : c.session_id} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} />;
+  };
+
+  // 等你回复's rows: where they are drawn follows their state, so a press and hold does not move them (no arrangeId)
+  const waitingRow = (c: Session) => {
+    const hint = directionHint(counts.get(c.session_id), t) || undefined;
+    return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={conversationTitle(c)} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} />;
   };
 
   const historyRoute: Route = { name: "history" };
@@ -615,6 +632,12 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     />
                   </Suspense>
                 ) : null}
+                {waitingChats.length > 0 && (
+                  <div data-waiting-chats>
+                    <SubHeading label={t("sidebar.waiting_chats")} />
+                    <div className="sidebar-indent">{waitingChats.map(waitingRow)}</div>
+                  </div>
+                )}
                 {hasRecentGroup ? (
                   <>
                     <div data-arrange-group-head={hasPinnedTags && canGroup ? "" : undefined} className="rounded-control">

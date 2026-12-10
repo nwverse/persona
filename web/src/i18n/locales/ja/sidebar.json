@@ -29,6 +29,7 @@
   "all_chats": "Personaのすべてのチャット",
   "view_all_chats": "すべてのチャットを表示",
   "recent_chats_help": "最近使った順。メイン、固定、アーカイブ済み、定期・バックグラウンドのチャットは除きます。",
+  "waiting_chats": "あなたの対応待ち",
   "recent_chats": "最近",
   "code_project_other": "その他の会話",
   "code_project_other_help": "読み込み済みの単一リポジトリに紐づかない会話です。「Personaのすべてのチャット」にも表示されます。固定した方向とタググループは各自のセクションに残ります。",
