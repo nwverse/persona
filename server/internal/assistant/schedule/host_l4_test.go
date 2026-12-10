@@ -252,24 +252,41 @@ func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 // The root's answers with no main conversation, space, mute, relay, supervised to-do or session work saved or set,
 // as none of these tests has: nothing is redacted, muted or denied; a failure notice goes to the owner's push
 // (scheduleFailureTarget); no owner is present (ownersPresent of an empty relay); transient-error triage is on (its
-// default); no session has work recorded or a transient turn error.
+// default); no session has work recorded or a transient turn error. Each is fixed: a test moved here later that saves
+// or sets what the root method reads must give this host the root's logic for it.
 
+// ExitRedact is the root's exitRedact (the exit policy of the conversation's track); no track is set.
 func (h *hostL4) ExitRedact(context.Context, string, string, string) bool { return false }
 
+// Muted is the root's muted (the user's mutes); nothing is muted.
 func (h *hostL4) Muted(string, string) bool { return false }
 
+// CrossSpaceDenied is the root's crossSpaceDenied (a target space's track policy); no track is set.
 func (h *hostL4) CrossSpaceDenied(context.Context, string, string) bool { return false }
 
+// ScheduleFailureTarget is the root's scheduleFailureTarget (the settings' main and leader conversations, a supervised
+// to-do of the task's conversation); none is set.
 func (h *hostL4) ScheduleFailureTarget(context.Context, Task) (string, bool) { return "", false }
 
+// OwnersPresent is the root's ownersPresent (the relay's owners); the relay is empty.
 func (h *hostL4) OwnersPresent(time.Time) map[string]time.Time { return map[string]time.Time{} }
 
+// TransientTriageOn is the root's transientTriageOn (the triage switches); none is saved, so its default.
 func (h *hostL4) TransientTriageOn(context.Context) bool { return true }
 
+// WorkEntry is the root's workEntry (the Service's session work); none is recorded.
 func (h *hostL4) WorkEntry([2]string) (db.SessionWork, bool) { return db.SessionWork{}, false }
 
-func (h *hostL4) TurnErrorTransient(proto.Session) bool { return false }
+// TurnErrorTransient is the root's turnErrorTransient, which answers false for a session with no turn error. It reads
+// only the session, so a session with a turn error panics here instead of getting an answer the root might not give.
+func (h *hostL4) TurnErrorTransient(c proto.Session) bool {
+	if c.TurnError != "" || c.TurnErrorKind != "" || c.TurnErrorCode != "" {
+		panic(fmt.Sprintf("hostL4: no answer for the turn error of %s (the root's turnErrorTransient)", c.SessionID))
+	}
+	return false
+}
 
+// IsStopping is the root's isStopping; no Service here is stopped.
 func (h *hostL4) IsStopping() bool { return false }
 
 // What the root did with these is the Service's own (its snapshot, a report's turn, a lost writer lease, which a memory
