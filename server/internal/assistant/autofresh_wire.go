@@ -5,16 +5,29 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autofresh"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The idle fresh_segment rotation's side of the root package: the policy it runs under, read from the owner's saved
-// settings and the manager's own config (auto_fresh_segment_settings.go, ownconfig.go), and the narrow reads the
-// rotation (auto_fresh_segment.go) asks of the rest of the root.
+// The idle fresh_segment rotation's side of the root package (internal/assistant/autofresh): the component on each use
+// and its Host, the policy it runs under, read from the owner's saved settings and the manager's own config
+// (auto_fresh_segment_settings.go, ownconfig.go), and the root's name for the loop service_run.go starts.
+
+// autoFresh is the idle fresh_segment rotation (internal/assistant/autofresh). It holds no state (its book is the
+// conversation switch book's Rotations), so each use makes it on the Service, a Service a test builds as a literal
+// too, and the Service gains no field.
+func (s *Service) autoFresh() *autofresh.Component { return autofresh.New(autofreshHost{s, s}) }
+
+// autoFreshSegmentLoop is the rotation's minute loop, which service_run.go starts.
+func (s *Service) autoFreshSegmentLoop(ctx context.Context) { s.autoFresh().Loop(ctx) }
 
 func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {
 	if file == "" {
@@ -50,36 +63,75 @@ func (s *Service) autoFreshSegmentPolicy() segmentrotate.Policy {
 	return policy
 }
 
-// autoFreshRolesNow is the owner's settings as the rotation reads them: the main conversation, the machine its route
-// runs on, and the direction leaders.
-func (s *Service) autoFreshRolesNow(ctx context.Context) autoFreshRoles {
-	cfg := s.settings(ctx)
-	return newAutoFreshRoles(cfg.Main, cfg.mainRouteMachine(), cfg.Leaders)
+// autofreshHost is the rotation's Host: the Service it forwards to, held in a field (platform_host.go says why).
+type autofreshHost struct {
+	platform.Base
+	s *Service
 }
 
-// autoFreshTargetMachine is the machine conversation sid runs on (directionMachine), or "" when sid is an outside
-// direction's or one that has ended, which the rotation leaves alone.
-func (s *Service) autoFreshTargetMachine(ctx context.Context, sid string) string {
-	if d := s.directionOf(sid); d != nil && (d.Outside != nil || d.EndedAt != nil) {
-		return ""
-	}
-	return s.directionMachineNow(ctx, sid)
+var _ autofresh.Host = autofreshHost{}
+
+func (h autofreshHost) ConversationSwitchBusy(machine string, id string, row proto.Session) bool {
+	return h.s.conversationSwitchBusy(machine, id, row)
 }
 
-// autoFreshRotates says whether the owner's settings, with the manager's config, rotate conversation sid on machine.
-func (s *Service) autoFreshRotates(ctx context.Context, machine, sid string) bool {
-	v := s.settings(ctx)
-	policy, err := s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
+func (h autofreshHost) Convswitch() *convswitch.Component { return h.s.convswitch() }
+
+func (h autofreshHost) ExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
+	return conversationExecutionNow(machine, row, c)
+}
+
+func (h autofreshHost) HasPendingMainInteraction(machine string, sid string) bool {
+	return h.s.hasPendingMainInteraction(machine, sid)
+}
+
+func (autofreshHost) HistoryTimeout() time.Duration { return historyTimeout }
+
+func (h autofreshHost) IsGuest(ctx context.Context, machine string, session string) bool {
+	return h.s.isGuest(ctx, machine, session)
+}
+
+func (h autofreshHost) IsStopping() bool { return h.s.isStopping() }
+
+func (h autofreshHost) IsZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	return h.s.isZeroTurnPreparedSegment(ctx, c, seg)
+}
+
+func (h autofreshHost) LogicalHistory() *logicalhistory.Component { return h.s.logicalHistory() }
+
+func (h autofreshHost) MainAutoCompact() *maincompact.Book { return &h.s.mainAutoCompact }
+
+func (h autofreshHost) MeetingTurnNow(machine string, session string) bool {
+	return h.s.meetingTurnNow(machine, session)
+}
+
+func (h autofreshHost) Models() *models.Component { return h.s.models() }
+
+func (h autofreshHost) Policy() segmentrotate.Policy { return h.s.autoFreshSegmentPolicy() }
+
+func (h autofreshHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
+
+// Roles reads the main conversation, its route's machine and the leaders from the settings.
+func (h autofreshHost) Roles(ctx context.Context) autofresh.Roles {
+	cfg := h.s.settings(ctx)
+	return autofresh.NewRoles(cfg.Main, cfg.mainRouteMachine(), cfg.Leaders)
+}
+
+// Rotates reads the policy from the settings as they are now, without the tests' override autoFreshSegmentPolicy
+// honours, as the receipt always has.
+func (h autofreshHost) Rotates(ctx context.Context, machine string, sid string) bool {
+	v := h.s.settings(ctx)
+	policy, err := h.s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
 	return err == nil && policy.Enabled() && policy.AllowsSession(sid, isMainSession(v, machine, sid), slices.Contains(v.Leaders, sid))
 }
 
-// autoFreshMainCompact is the main conversation's automatic compaction book (main_auto_compact.go).
-func (s *Service) autoFreshMainCompact() *maincompact.Book { return &s.mainAutoCompact }
+func (h autofreshHost) SegmentsEnabled(ctx context.Context) bool { return h.s.segmentsEnabled(ctx) }
 
-// autoFreshHistoryTimeout is the root's historyTimeout now (tests shorten it).
-func (s *Service) autoFreshHistoryTimeout() time.Duration { return historyTimeout }
-
-// autoFreshExecutionNow is what a conversation runs on now (conversationExecutionNow, logical_switch.go).
-func (s *Service) autoFreshExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
-	return conversationExecutionNow(machine, row, c)
+// TargetMachine leaves out an outside or ended direction (directionOf), else asks directionMachine, which answers the
+// main conversation's route machine for the main conversation.
+func (h autofreshHost) TargetMachine(ctx context.Context, sid string) string {
+	if d := h.s.directionOf(sid); d != nil && (d.Outside != nil || d.EndedAt != nil) {
+		return ""
+	}
+	return h.s.directionMachineNow(ctx, sid)
 }
