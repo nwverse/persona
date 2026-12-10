@@ -356,3 +356,11 @@ and `MeetingGet` keep working. Reading it as "meeting not found" in a shared cla
 thousands of times a meeting and let the extension ask once a second. Classify a Feishu code per endpoint, never
 once for all of them, and give a refusal that will not change on retry its own slow schedule and a typed reason the
 owner sees.
+
+## Message search: the last page is not the end (#28799)
+
+`POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
+`has_more: false` as if that were all, or repeats hits and refuses page 5 with `1278001 invalid param`. A cursor moved to
+the window's end after the last page skips messages without an error. Treat an answer that reaches the limit as cut off,
+split the window, and save progress per window (`server/internal/modules/lark/larksync/search_messages.go`). A test fake
+that pages through everything it holds hides this: give it the platform's limit.

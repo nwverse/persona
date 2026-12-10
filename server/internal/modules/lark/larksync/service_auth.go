@@ -455,6 +455,12 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 		// A new grant ends the prior authentication incident. Its first successful read is still due.
 		b.FullSync = b.FullSync.AfterReconnect()
 		b.IncrementalSync = b.IncrementalSync.AfterReconnect()
+		if !b.FullSync.ActiveFailure() {
+			b.FullFailed = nil
+		}
+		if !b.IncrementalSync.ActiveFailure() {
+			b.IncrementalFailed = nil
+		}
 		b.NextRunAt = now
 		b.NextIMRunAt = now
 		st.clearDegradedIfVerified(botID)
