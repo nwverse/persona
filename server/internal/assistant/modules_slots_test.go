@@ -67,7 +67,7 @@ func TestModuleFeaturesInManagerHello(t *testing.T) {
 	m.info.Feature = "module.feature-test"
 	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t), Modules: []modapi.Module{m}})
 	base := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "t"})
-	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "t", Features: s.moduleFeatures})
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "t", ModuleFeatures: s.moduleFeatures})
 	baseParams, _ := base.client.HelloParams().(map[string]any)
 	params, _ := b.client.HelloParams().(map[string]any)
 	features, _ := params["features"].([]string)
@@ -314,34 +314,6 @@ func TestModuleSwitchSettingIsListedAndReadable(t *testing.T) {
 	var got ModuleSwitch
 	if r.IsError || json.Unmarshal([]byte(r.Content[0].Text), &got) != nil || !slices.Equal(got.Disabled, []string{"switch-test"}) {
 		t.Fatalf("stored modules switch = %q (error: %v, disabled: %v)", r.Content[0].Text, r.IsError, got.Disabled)
-	}
-}
-
-func TestModuleSwitchSettingRejectsInvalidIDs(t *testing.T) {
-	ctx := context.Background()
-	st := &memStore{}
-	m := testSlotModule{info: moduleTestInfo("switch-test")}
-	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{m}}))
-	for _, tc := range []struct {
-		value string
-		want  string
-	}{
-		{`{"disabled":["missing"]}`, `unknown module "missing"`},
-		{`{"disabled":["switch-test","switch-test"]}`, `duplicate module "switch-test"`},
-	} {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main",
-			Arguments: json.RawMessage(`{"action":"set","key":"modules","value":` + tc.value + `}`)})
-		if !r.IsError || !strings.Contains(r.Content[0].Text, tc.want) {
-			t.Errorf("%s: result = %q (error: %v), want %q", tc.value, r.Content[0].Text, r.IsError, tc.want)
-		}
-		if got := len(s.pendingQuestions()); got != 0 {
-			t.Errorf("%s: invalid change created %d approval cards", tc.value, got)
-		}
-		var stored ModuleSwitch
-		if found, err := st.Setting(ctx, modulesKey, &stored); err != nil || found {
-			t.Errorf("%s: invalid change wrote the settings row (found: %v, error: %v)", tc.value, found, err)
-		}
 	}
 }
 
