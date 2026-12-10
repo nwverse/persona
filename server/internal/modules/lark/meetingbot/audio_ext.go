@@ -613,7 +613,7 @@ func (sess *session) runAudioAttempt(
 					refusedNow = bothRefused && sess.pastRealtimeJoinGrace()
 				} else {
 					resp.URL = ep.WebSocketURL()
-					sess.setSpeakUnavailable("")
+					sess.clearSpeakUnavailable(recordingwire.SpeakRealtimeRefused)
 				}
 			}
 			wctx, cancelW := context.WithTimeout(context.Background(), audioWriteTimeout)

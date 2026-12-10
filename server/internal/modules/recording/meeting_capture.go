@@ -125,7 +125,9 @@ func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) e
 	if !c.s.meetingWritable(ctx, e) {
 		return kbwire.ErrReadOnly
 	}
-	_, err = writersOf(e).SetAttendance(id, attendance)
+	if _, err = writersOf(e).SetAttendance(id, attendance); err == nil {
+		c.s.meetingKick(id) // the room is told its new role (roomRole)
+	}
 	return err
 }
 
@@ -850,6 +852,7 @@ func (f *captureFeed) SetCanSpeak(canSpeak bool) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 
@@ -868,6 +871,7 @@ func (f *captureFeed) SetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
 			"recording_id": rid,
 			"changed":      []string{recordingwire.PartRoom},
 		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
 	}
 }
 

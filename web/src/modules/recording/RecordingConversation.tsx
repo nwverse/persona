@@ -78,7 +78,7 @@ export interface MeetingState {
   /** True only while a live online meeting bot supports bidirectional voice switching. */
   canSpeak: boolean;
   /** Why Persona can only listen in this live meeting, while it can't speak and the hub says (`speak_unavailable`, an
-   *  open set: `realtime_refused` today). */
+   *  open set: `realtime_refused`, `voice_outdated`). */
   speakUnavailable?: string;
   /** `asks` of `GET …/live`, once read. */
   asks?: RecordingAsk[];
@@ -510,7 +510,7 @@ export function MeetingAttendance({ detail, rec, meeting }: { detail: KBDetail; 
   const why = !listenOnly ? ""
     : meeting.speakUnavailable === "realtime_refused"
       ? t(stored === "participant" ? "recording.attendance_captions_answering" : "recording.attendance_unavailable_realtime_refused")
-      : t("recording.attendance_unavailable");
+    : meeting.speakUnavailable === "voice_outdated" ? t("recording.attendance_unavailable_voice_outdated") : t("recording.attendance_unavailable");
   const change = async (next: boolean) => {
     const target: "listener" | "participant" = next ? "participant" : "listener";
     setBusy(true); setError(""); setShown(target);
