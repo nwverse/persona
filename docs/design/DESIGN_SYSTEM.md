@@ -1745,6 +1745,13 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 ### 3.6 Sheets
 
 - **Icon-only viewer and toolbar actions** use `ToolbarIcon` (in `ViewerChrome.swift`). Styled symbols fit a 20 pt envelope with optical sizes for compact marks and ellipses. The viewer adds the 44 pt target and a round surface for its outer buttons. Split menus explicitly use the primary foreground tint. Confirm and destructive actions keep their semantic colors.
+- **Workspace on iPhone and iPad.** The Workspace row appears under Pages when the paired hub supplies a workspace
+  manifest. It serves people who manage agent sessions and execution pools. An alert can open a tab or rise directly
+  to the session details. The page picker uses the hub's enabled tabs and opens its default tab on entry. Customize
+  Layout uses a separate edit sheet for visibility and order. Save applies the layout to the hub, and the default tab
+  stays available. The details sheet groups the breadcrumb, file changes and actions. Swipe actions also appear in
+  the row's Actions menu. The user confirms each server action, in a dialog for a single action or in a form when
+  it needs input. Workspace content uses native controls. An explicit web link opens in Safari's in-app browser.
 
 - **Live recording sheet** (#4240, `RecordingLiveSheet`; full screen and dark while it records since #8731, "The meeting room" below): a screen with its own navigation stack for something that keeps running when it is dismissed. It opens by itself when the activity starts, **Hide** or a swipe leaves it, and a one-row card on the page is the way back. After the activity ends the same sheet cross-fades to a wrap-up of what happens next, so the user is not dropped on a list. Reason: a recording is the one task whose controls must stay under the thumb while the user looks at what is being heard, and whose end needs visible follow-through (saved, transcribed, synced, minutes) instead of a word in a list row. A room meeting's sheet (#3862, a phone meeting recording started while the hub listed `meeting_conversation`) shows the meeting page in place of the live view, and after Stop the same page goes on as the meeting's thread in place of the wrap-up ("Meeting page (#3862)" below); ordinary recordings and #3746 meetings keep this sheet's look.
 - **Consent sheet** (#4741, `RecordingDayConsentView`): before something that records other people or sends their words to a model starts for the first time. A large-detent sheet with an inline title: the mode's mark, a heading that says what is about to happen, then one row per point (a `ThemedIcon` in the accent beside the words, read as one element), what the user can do later in a caption, and **Agree** (prominent, the one solid button) over **Not Now** (borderless) pinned at the bottom in a safe-area inset, so both stay in reach at every text size while the points scroll. Agree is the only way to agree; Not Now and a swipe down change nothing. The agreement is stored with the sheet's version, and a new version asks again. The points come from one list (`RecordingDayConsentPoint`) the tests count, not from the view.
@@ -5967,10 +5974,15 @@ own model). The everyday answer is the first page; each later page is one step m
   `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
   `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
 - **Collaboration roles (#26447)** sit in By purpose between the everyday model overview and model profiles. The
-  list leads with each role's name, handle and purpose, with execution details in a separate column when the card
-  has room and below the role on narrow screens. The existing Settings dialog opens on request with identity,
-  description, execution and an optional instruction. Backup choices stay collapsed until opened. The built-in
-  supervision role shares its settings with the background supervision purpose.
+  card separates dispatch roles from automatically triggered system roles. Each row shows its name, handle, purpose,
+  execution setup, and any ordered fallbacks. The default badge and Add role action belong to the dispatch section.
+  The existing Settings dialog keeps fallback fields behind a disclosure. A dispatch role shows a quiet suggestion when
+  an online computer lacks its only setup. The supervision editor shows how the system triggers the role and shares its
+  execution settings with the background supervision purpose.
+- **Supervision activity in web chat** uses the worker dispatch card surface and binding chip when Collaboration roles
+  is enabled. The header shows a status mark, a short task summary, and a vertical chevron. The chevron opens the structured
+  input in place and keeps the answer and interactive cards in the timeline. A folded background round uses the same status
+  mark and binding chip in its compact outcome row. Both disclosures open on request and work without motion.
 
 ## Integrations & Extensions in web Settings
 
