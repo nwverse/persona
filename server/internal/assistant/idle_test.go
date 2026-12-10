@@ -189,3 +189,68 @@ func TestManagerIdleReportsUnreachableMachineAndKeepsChecking(t *testing.T) {
 type fakeServing struct{ n atomic.Int64 }
 
 func (f *fakeServing) Serving() int64 { return f.n.Load() }
+
+// An explicit compaction is reported under both codes when the conversation is also on a turn: a node sends
+// StatusWorking and CompactionRunning together, so the two checks must not exclude each other.
+func TestManagerIdleCountsWorkingAndCompactingConversationUnderBothCodes(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	f.mu.Lock()
+	f.sessions = map[string][]proto.Session{"server": {{
+		SessionID: "a1", Title: "Trip", Assistant: true, Status: proto.StatusWorking,
+		Compaction: &proto.Compaction{State: proto.CompactionRunning},
+	}}}
+	f.mu.Unlock()
+	r := managerIdle(context.Background(), &BusHub{}, s, nil)
+	if len(r.Blockers) != 2 || r.Blockers[0].Code != BlockerConversationTurn || r.Blockers[1].Code != BlockerConversationCompaction {
+		t.Fatalf("blockers = %+v, want conversation_turn then conversation_compaction", r.Blockers)
+	}
+	for _, b := range r.Blockers {
+		if b.Count != 1 || len(b.Refs) != 1 || b.Refs[0].ID != "a1" {
+			t.Fatalf("blocker %+v, want one ref a1", b)
+		}
+	}
+}
+
+// conversation_compaction keeps the count whole and caps the refs at MaxBlockerRefs, at the boundary too.
+func TestConversationCompactionRefsBoundary(t *testing.T) {
+	for _, n := range []int{1, MaxBlockerRefs, MaxBlockerRefs + 1} {
+		f := newFakeHub().withMachine()
+		s := newTestService(t, f)
+		var list []proto.Session
+		for i := range n {
+			list = append(list, proto.Session{SessionID: fmt.Sprintf("k%02d", i), Assistant: true,
+				Compaction: &proto.Compaction{State: proto.CompactionRunning}})
+		}
+		f.mu.Lock()
+		f.sessions = map[string][]proto.Session{"server": list}
+		f.mu.Unlock()
+		r := managerIdle(context.Background(), &BusHub{}, s, nil)
+		if len(r.Blockers) != 1 || r.Blockers[0].Code != BlockerConversationCompaction {
+			t.Fatalf("n=%d: blockers = %+v", n, r.Blockers)
+		}
+		wantRefs := min(n, MaxBlockerRefs)
+		if r.Blockers[0].Count != n || len(r.Blockers[0].Refs) != wantRefs {
+			t.Fatalf("n=%d: count=%d refs=%d, want count %d refs %d", n, r.Blockers[0].Count, len(r.Blockers[0].Refs), n, wantRefs)
+		}
+	}
+}
+
+// Known limit, not a fix: the hub-request counter is sampled before the settings and the conversation list are read.
+// A request that starts while the list is being read is not in the report, so the report can be empty and the
+// update may go ahead. This test pins that window so a change to it shows up here.
+func TestManagerIdleKnownWindowRequestStartedDuringListRead(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	b := &BusHub{}
+	f.mu.Lock()
+	f.onList = func(*fakeHub, string) { b.answering.Add(1) }
+	f.mu.Unlock()
+	r := managerIdle(context.Background(), b, s, nil)
+	if !r.Idle() {
+		t.Fatalf("the window closed: a request started during the list read is now reported: %+v", r.Blockers)
+	}
+	if b.answering.Load() != 1 {
+		t.Fatal("the request did start")
+	}
+}

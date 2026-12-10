@@ -91,13 +91,17 @@ type extServing interface{ Serving() int64 }
 // stream of the extensions' going (a voice call), and its service idle. A computer's card or question waits on a
 // person, and is taken up again after a restart: it holds nothing back. Every blocker is reported, not only the first.
 func managerIdle(ctx context.Context, b *BusHub, s *Service, ext extServing) IdleReport {
+	// Each counter is read once: the count and the sentence built from it must agree.
 	var r IdleReport
-	r.add(BlockerHubRequest, int(b.answering.Load()),
-		fmt.Sprintf("answering %d request(s) of the hub's (an app's call, an extension's)", b.answering.Load()))
-	r.add(BlockerNodeRequest, int(s.nodeAnswering.Load()),
-		fmt.Sprintf("answering %d request(s) of the computers' (an agent's tool call)", s.nodeAnswering.Load()))
-	r.add(BlockerHubEventBacklog, int(b.pending.Load()),
-		fmt.Sprintf("%d event(s) of the hub's not handled yet", b.pending.Load()))
+	answering := b.answering.Load()
+	r.add(BlockerHubRequest, int(answering),
+		fmt.Sprintf("answering %d request(s) of the hub's (an app's call, an extension's)", answering))
+	nodeAnswering := s.nodeAnswering.Load()
+	r.add(BlockerNodeRequest, int(nodeAnswering),
+		fmt.Sprintf("answering %d request(s) of the computers' (an agent's tool call)", nodeAnswering))
+	pending := b.pending.Load()
+	r.add(BlockerHubEventBacklog, int(pending),
+		fmt.Sprintf("%d event(s) of the hub's not handled yet", pending))
 	if ext != nil {
 		n := ext.Serving()
 		r.add(BlockerExtensionRequest, int(n),
@@ -117,7 +121,8 @@ func waitsOnPerson(method string) bool {
 // out, and no task agent being started (including its failure bookkeeping).
 func (s *Service) idle(ctx context.Context) IdleReport {
 	var r IdleReport
-	r.add(BlockerTaskStarting, int(s.taskStarting.Load()), "a task's agent is starting")
+	starting := s.taskStarting.Load()
+	r.add(BlockerTaskStarting, int(starting), "a task's agent is starting")
 	sending := s.schedule().SendingCount()
 	r.add(BlockerScheduleSending, sending, "a scheduled task's message is going out")
 	s.chans.mu.Lock()
@@ -137,17 +142,22 @@ func (s *Service) idle(ctx context.Context) IdleReport {
 		r.add(BlockerMachineUnreachable, 1, "its conversations' machine does not answer: "+err.Error())
 		return r
 	}
+	// A conversation can be on a turn and compacting at once (a node reports both for an explicit compaction), so the
+	// two checks are independent: it is counted under each code it holds.
 	var turns, compacting []BlockerRef
 	var nTurns, nCompacting int
 	for _, c := range all {
+		if !c.Assistant {
+			continue
+		}
 		ref := BlockerRef{Kind: "conversation", ID: c.SessionID, Title: c.Title}
-		switch {
-		case c.Assistant && working(c):
+		if working(c) {
 			nTurns++
 			if len(turns) < MaxBlockerRefs {
 				turns = append(turns, ref)
 			}
-		case c.Assistant && c.Compaction != nil && c.Compaction.State == proto.CompactionRunning:
+		}
+		if c.Compaction != nil && c.Compaction.State == proto.CompactionRunning {
 			nCompacting++
 			if len(compacting) < MaxBlockerRefs {
 				compacting = append(compacting, ref)
