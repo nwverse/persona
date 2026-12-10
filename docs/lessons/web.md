@@ -2126,6 +2126,11 @@ matches the selection that picked it (`::highlight(persona-comment-draft)`, and 
 jump clears a selection lying on the words it flashes (`clearSelectionOver` in `lib/comment-highlights.ts`).
 `ui/theme-contrast.test.ts` paints every state alone and under the selection with this layer rule.
 
+`--accent-tint` is the accent mixed over the white `--surface`, so on the gray `--page` of a light tone it can be as
+light as the page itself (1.03:1 for coral on graphite): a fill meant to mark words there is mixed over `--page`
+(`--comment-pending`). A darker fill eats the margin of every text color tuned to just 4.5:1 on the page (links,
+status colors), so it also sets the text color, and the dark mix is at its edge (`--ink` at 4.79:1).
+
 A Playwright spec that measures words before dragging across them must wait for the shipped faces
 (`ui/font-startup.ts` imports `font-assets/faces.css` after the first paint). `document.fonts.ready` resolves before
 those faces are registered, Inter then widens the words by a few pixels, and the drag ends a letter short; on a busy
