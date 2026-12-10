@@ -5,7 +5,10 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -73,6 +76,16 @@ func (r *fleetRound) letLinkGo() {
 	clear(r.cards)
 }
 
+// linkAndCounts is linkAttention and the counts view of the same agents and cards, decided on one fill of the fleet:
+// liveLoop's round. The view carries the Agents badge and Persona cards (which also take quiet agents), and todos
+// as the manager last worked them out (countsTodos.kept). tellCounts adds the epoch, rev, as_of and build.
+func (r *fleetRound) linkAndCounts(l i18n.Lang, agents []fleetInput, ixs []proto.Interaction, told map[string]bool, quiet []fleetInput, todos opt.Option[assistantwire.TodoCounts]) (link.Attention, assistantwire.CountsView) {
+	r.fillLink(agents, ixs, told, quiet)
+	defer r.letLinkGo()
+	needsYou := fleetcount.AgentsNeedsYou(fleetcount.SurfaceBadge(), r.link.Agents(), r.link.Cards())
+	return r.link.Link(string(l), sessionTitle), r.link.View(needsYou, todos)
+}
+
 // linkCovers is whether card ix, told, is what Persona Link's summary (linkAttention, as liveLoop works it out next)
 // shows for its agent and rings for: the card that stands for the agent, notifying, among the listed items, not in
 // More. Only such a card's push may a Persona Link desktop take over from the phone (hub: notifyInteraction): another
@@ -81,9 +94,9 @@ func (r *fleetRound) letLinkGo() {
 func (s *Service) linkCovers(ix proto.Interaction) bool {
 	agents, ixs, told := s.fleetInputs()
 	l := s.lang(context.Background())
-	s.fleet.live.roundMu.Lock()
-	summary := s.fleet.live.round.linkAttention(l, agents, ixs, told)
-	s.fleet.live.roundMu.Unlock()
+	s.fleet.live.book.roundMu.Lock()
+	summary := s.fleet.live.book.round.linkAttention(l, agents, ixs, told)
+	s.fleet.live.book.roundMu.Unlock()
 	for _, it := range summary.Items {
 		if it.InteractionID == ix.ID && it.MachineID == ix.MachineID && it.SessionID == ix.SessionID {
 			return it.Notify

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -120,7 +121,7 @@ func TestBuildFleetBackground(t *testing.T) {
 		{Machine: "box", Session: &proto.Session{MachineID: "m", SessionID: "busy", State: proto.StateWorking}},
 	}
 	st := buildFleetIn("zh-Hans", agents, nil)
-	got := map[string]FleetItem{}
+	got := map[string]assistantwire.FleetItem{}
 	for _, it := range st.Items {
 		got[string(it.ID)] = it
 	}
@@ -128,7 +129,7 @@ func TestBuildFleetBackground(t *testing.T) {
 		t.Errorf("workflow: %+v", it)
 	}
 	// The bar under it (#3437): the same counts as the line.
-	if p := got["m/wf"].Progress; p == nil || *p != (FleetProgress{Done: 169, Started: 185}) {
+	if p := got["m/wf"].Progress; p == nil || *p != (assistantwire.FleetProgress{Done: 169, Started: 185}) {
 		t.Errorf("workflow progress: %+v", p)
 	}
 	if it := got["m/sh"]; !it.Background || it.Detail != "后台 2 个任务在跑" || it.Progress != nil {
@@ -151,9 +152,9 @@ func TestBuildFleetBackgroundProgress(t *testing.T) {
 		background bool
 		runs       []proto.Workflow
 		detail     string
-		want       *FleetProgress
+		want       *assistantwire.FleetProgress
 	}{
-		{"the first running one", true, []proto.Workflow{ended, newer, older}, "review · Verify · 1/3", &FleetProgress{Done: 1, Started: 3}},
+		{"the first running one", true, []proto.Workflow{ended, newer, older}, "review · Verify · 1/3", &assistantwire.FleetProgress{Done: 1, Started: 3}},
 		{"no agent started yet", true, []proto.Workflow{fresh, older}, "fresh · 0/0", nil},
 		{"only ended runs", true, []proto.Workflow{ended}, "后台 0 个任务在跑", nil},
 		{"foreground turn", false, []proto.Workflow{older}, "", nil},
@@ -252,7 +253,7 @@ func TestBuildFleetBackgroundDetailKeepsCounts(t *testing.T) {
 	if want := name[:50] + "… · 169/185"; it.Detail != want {
 		t.Errorf("detail = %q, want %q", it.Detail, want)
 	}
-	if p := it.Progress; p == nil || *p != (FleetProgress{Done: 169, Started: 185}) {
+	if p := it.Progress; p == nil || *p != (assistantwire.FleetProgress{Done: 169, Started: 185}) {
 		t.Errorf("progress = %+v", p)
 	}
 }
@@ -348,7 +349,7 @@ func TestBuildFleetOffersNoAllowForACardWithFields(t *testing.T) {
 	if len(st.Items) != 3 || st.NeedsYou != 3 {
 		t.Fatalf("items %+v", st.Items)
 	}
-	byID := map[string]FleetItem{}
+	byID := map[string]assistantwire.FleetItem{}
 	for _, it := range st.Items {
 		byID[string(it.ID)] = it
 	}

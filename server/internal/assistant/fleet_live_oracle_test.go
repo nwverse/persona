@@ -75,15 +75,15 @@ func oracleNeedsYou(agents []oracleInput, ixs []proto.Interaction, counts func(o
 
 func oracleLiveCounts(a oracleInput) bool { return !a.Session.IsCodexSubagent() && !a.Muted }
 
-func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interaction) FleetState {
-	var st FleetState
-	var needs, working, unread []FleetItem
+func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interaction) assistantwire.FleetState {
+	var st assistantwire.FleetState
+	var needs, working, unread []assistantwire.FleetItem
 	asked := map[string]bool{}
 	for _, n := range oracleNeedsYou(agents, ixs, oracleLiveCounts, cardStands) {
 		sess := n.agent.Session
 		key := sess.MachineID + "/" + sess.SessionID
 		asked[key] = true
-		item := FleetItem{
+		item := assistantwire.FleetItem{
 			ID:     assistantwire.FleetItemID(key),
 			Title:  agentTitle(&sess, fleetTitleMax),
 			Place:  agentPlace(n.agent.Machine, &sess, fleetPlaceMax),
@@ -133,7 +133,7 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 			if since.IsZero() {
 				since = sess.UpdatedAt
 			}
-			it := FleetItem{
+			it := assistantwire.FleetItem{
 				ID:    assistantwire.FleetItemID(key),
 				Title: agentTitle(&sess, fleetTitleMax),
 				Place: agentPlace(a.Machine, &sess, fleetPlaceMax),
@@ -149,7 +149,7 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 			if sess.Assistant || sess.Loop != nil {
 				continue
 			}
-			unread = append(unread, FleetItem{
+			unread = append(unread, assistantwire.FleetItem{
 				ID:     assistantwire.FleetItemID(key),
 				Title:  agentTitle(&sess, fleetTitleMax),
 				Place:  agentPlace(a.Machine, &sess, fleetPlaceMax),
@@ -173,7 +173,7 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 	if len(working) > 0 {
 		st.WorkingSince = working[0].Since
 	}
-	st.Items = append(append(append([]FleetItem{}, needs...), working...), unread...)
+	st.Items = append(append(append([]assistantwire.FleetItem{}, needs...), working...), unread...)
 	if len(st.Items) > fleetMaxItems {
 		st.Items = st.Items[:fleetMaxItems]
 	}

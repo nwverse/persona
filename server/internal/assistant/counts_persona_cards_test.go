@@ -73,7 +73,7 @@ func TestPersonaCardsLiveRoundIsolatesQuietAgents(t *testing.T) {
 		t.Fatalf("the worker should be the sole Persona Link item: %+v", attention)
 	}
 	live := s.fleetSnapshot()
-	if live.Working != 1 || !slices.ContainsFunc(live.Items, func(item FleetItem) bool { return item.ID == "mac/visible-side" }) {
+	if live.Working != 1 || !slices.ContainsFunc(live.Items, func(item assistantwire.FleetItem) bool { return item.ID == "mac/visible-side" }) {
 		t.Fatalf("the visible side of a quiet parent should remain a working row of its own: %+v", live)
 	}
 

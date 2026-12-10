@@ -179,7 +179,7 @@ type fleetBook struct {
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told (fleet_live.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
 
 	started  sync.Once
 	loops    sync.WaitGroup // expireLoop and liveLoop (fleetStart)

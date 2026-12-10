@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	// Named apart: the package's tests declare a helper called outcome.
-	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,14 +34,6 @@ import (
 // tells the hub when it changes (fleet.live); the hub pushes it to each device's activity token at the pace Apple
 // allows and gives each device its own part (its island's sides, its lock screen details, its persona).
 
-type (
-	FleetState    = assistantwire.FleetState
-	FleetStats    = assistantwire.FleetStats
-	FleetLoad     = assistantwire.FleetLoad
-	FleetItem     = assistantwire.FleetItem
-	FleetProgress = assistantwire.FleetProgress
-)
-
 // fleetMaxItems is how many agents the Live Activity lists; fleetDetailMax, fleetTitleMax and fleetPlaceMax how long
 // an item's line, title and place get (fleetview, which the needs-you rows are written with too).
 const (
@@ -52,21 +43,18 @@ const (
 	fleetPlaceMax  = fleetview.PlaceMax
 )
 
-// liveState is what was told the hub last, and the needs-you arrays fleetSnapshot and linkCovers reuse (liveLoop
-// keeps its own).
-type liveState struct {
-	mu         sync.Mutex
-	sent       string
-	countsTold bool // the hub has the counts view liveLoop made last (counts_view.go)
-	signal     chan struct{}
+// liveBook is what was told the hub last, and the needs-you arrays fleetSnapshot and linkCovers reuse (liveLoop
+// keeps its own). Whether the hub has the counts view is the counts view's (counts_view.go).
+type liveBook struct {
+	mu     sync.Mutex
+	sent   string
+	signal chan struct{}
 
 	roundMu sync.Mutex
 	round   fleetRound
-	counts  countsTeller    // liveLoop's own
-	trays   traytell.Teller // the conversations' trays (counts_view.go tellTrays, #25810)
 }
 
-func (l *liveState) ch() chan struct{} {
+func (l *liveBook) ch() chan struct{} {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.signal == nil {
@@ -82,12 +70,13 @@ func (s *Service) liveChanged(force bool) {
 		return
 	}
 	if force {
-		s.fleet.live.mu.Lock()
-		s.fleet.live.sent, s.fleet.live.countsTold = "", false
-		s.fleet.live.mu.Unlock()
+		s.fleet.live.book.mu.Lock()
+		s.fleet.live.book.sent = ""
+		s.fleet.live.book.mu.Unlock()
+		s.forgetLiveCountsTold()
 	}
 	select {
-	case s.fleet.live.ch() <- struct{}{}:
+	case s.fleet.live.book.ch() <- struct{}{}:
 	default:
 	}
 }
@@ -97,7 +86,7 @@ func (s *Service) liveChanged(force bool) {
 func (s *Service) liveLoop(ctx context.Context) {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
-	sig := s.fleet.live.ch()
+	sig := s.fleet.live.book.ch()
 	// Each machine's list as the last round decorated it. While the fleet keeps changing, the next round copies the
 	// rows over them instead of into new arrays: a copy of every machine's list up to ten times a second was half of
 	// what the manager allocated under churn (#3197). The 15 s look takes new arrays and gives these back, so a
@@ -121,7 +110,7 @@ func (s *Service) liveLoop(ctx context.Context) {
 		agents, ixs, told := s.fleetInputsForRound(lists, &quiet)
 		round.hideAgentIntroducedUnread = s.hideAgentIntroducedUnread(context.Background())
 		s.tellLive(round.buildFleet(l, agents, ixs))
-		attention, counts := round.linkAndCounts(l, agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
+		attention, counts := round.linkAndCounts(l, agents, ixs, told, quiet, s.liveTodoCounts())
 		s.devs.SetAttention(attention) // sent on only when it changed
 		s.tellCounts(counts)
 		s.tellTrays(agents, quiet, ixs)
@@ -130,10 +119,10 @@ func (s *Service) liveLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) tellLive(st FleetState) {
+func (s *Service) tellLive(st assistantwire.FleetState) {
 	msg := assistantwire.FleetLive{State: st, Stats: s.fleetStats()}
 	b, _ := json.Marshal(msg)
-	l := &s.fleet.live
+	l := &s.fleet.live.book
 	l.mu.Lock()
 	same := l.sent == string(b)
 	l.mu.Unlock()
@@ -148,12 +137,12 @@ func (s *Service) tellLive(st FleetState) {
 }
 
 // fleetSnapshot computes the fleet from every machine's sessions and the pending interactions.
-func (s *Service) fleetSnapshot() FleetState {
+func (s *Service) fleetSnapshot() assistantwire.FleetState {
 	agents, ixs, _ := s.fleetInputs()
 	l := s.lang(context.Background())
-	s.fleet.live.roundMu.Lock()
-	defer s.fleet.live.roundMu.Unlock()
-	return s.fleet.live.round.buildFleet(l, agents, ixs)
+	s.fleet.live.book.roundMu.Lock()
+	defer s.fleet.live.book.roundMu.Unlock()
+	return s.fleet.live.book.round.buildFleet(l, agents, ixs)
 }
 
 // fleetInputs is every machine's agents as the fleet sees them, the pending interactions (oldest first), and which of
@@ -176,27 +165,27 @@ func (s *Service) fleetInputsInto(kept map[string][]proto.Session) ([]fleetInput
 // fleetInputsForRound also appends quiet tasks' agents to quiet when supplied, for Persona's card count. Keeping them
 // outside agents preserves the Live Activity's side folds and the Agents badge's keys and held rows.
 func (s *Service) fleetInputsForRound(kept map[string][]proto.Session, quiet *[]fleetInput) ([]fleetInput, []proto.Interaction, map[string]bool) {
-	machines := s.fleetMachines()
+	machines := s.liveMachines()
 	lists := make([][]proto.Session, len(machines))
 	n := 0
 	for i, m := range machines {
 		// A machine listed twice would decorate into the same array twice: only its first list is kept.
-		if kept == nil || slices.ContainsFunc(machines[:i], func(o fleetMachine) bool { return o.ID == m.ID }) {
-			lists[i] = s.decoratedInto(m.ID, nil)
+		if kept == nil || slices.ContainsFunc(machines[:i], func(o liveMachine) bool { return o.id == m.id }) {
+			lists[i] = s.decoratedInto(m.id, nil)
 		} else {
-			lists[i] = s.decoratedInto(m.ID, kept[m.ID])
-			keepList(kept, m.ID, lists[i])
+			lists[i] = s.decoratedInto(m.id, kept[m.id])
+			keepList(kept, m.id, lists[i])
 		}
 		n += len(lists[i])
 	}
 	if len(kept) > 0 {
 		maps.DeleteFunc(kept, func(id string, _ []proto.Session) bool { // the machines that went
-			return !slices.ContainsFunc(machines, func(m fleetMachine) bool { return m.ID == id })
+			return !slices.ContainsFunc(machines, func(m liveMachine) bool { return m.id == id })
 		})
 	}
 	s.pruneRemovedFoldMachines()
 	agents := make([]fleetInput, 0, n)
-	turns := s.turnsBook()
+	turnStart := s.liveTurnStarts()
 	for i, m := range machines {
 		list := lists[i]
 		for j := range list {
@@ -204,20 +193,26 @@ func (s *Service) fleetInputsForRound(kept map[string][]proto.Session, quiet *[]
 			visibility := fleetcountadapt.Visibility(sess)
 			if visibility.LeftOut() {
 				if quiet != nil && visibility == fleetcount.VisibilityQuiet() {
-					*quiet = append(*quiet, fleetInput{Session: sess, Muted: s.mutedAs(m.ID, sess.SessionID, sess.SpaceName)})
+					*quiet = append(*quiet, fleetInput{Session: sess, Muted: s.mutedAs(m.id, sess.SessionID, sess.SpaceName)})
 				}
 				continue
 			}
 			agents = append(agents, fleetInput{
 				// Its own space, not muted's lookup of the node's row: that scanned the machine's list once per session.
-				Machine: m.Name, Session: sess, Muted: s.mutedAs(m.ID, sess.SessionID, sess.SpaceName),
-				TurnStart: turns.startOf(m.ID + "/" + sess.SessionID),
+				Machine: m.name, Session: sess, Muted: s.mutedAs(m.id, sess.SessionID, sess.SpaceName),
+				TurnStart: turnStart(m.id + "/" + sess.SessionID),
 			})
 		}
 	}
 	ixs, told := s.visiblePendingCards()
 	return agents, ixs, told
 }
+
+// liveMachine is one of the fleet's machines as a round lists them: its id, and the name people see.
+type liveMachine struct{ id, name string }
+
+// newLiveMachine is machine id, which people see as name.
+func newLiveMachine(id, name string) liveMachine { return liveMachine{id, name} }
 
 // keepList keeps list as the machine's for the next round. A list shorter than the last one is in the same array
 // (it did not outgrow it): the rows it left behind are cleared, so they hold nothing of the node's older lists.
@@ -242,14 +237,14 @@ func round2(n int64) int64 {
 }
 
 // fleetStats turns the usage summary into the island's numbers.
-func (s *Service) fleetStats() FleetStats {
+func (s *Service) fleetStats() assistantwire.FleetStats {
 	if s.devs == nil {
-		return FleetStats{}
+		return assistantwire.FleetStats{}
 	}
 	u := s.devs.Usage()
-	st := FleetStats{TPM: round2(u.TPM), Tokens: round2(u.Tokens), Requests: int(round2(int64(u.Requests)))}
+	st := assistantwire.FleetStats{TPM: round2(u.TPM), Tokens: round2(u.Tokens), Requests: int(round2(int64(u.Requests)))}
 	for _, m := range u.Machines {
-		st.Loads = append(st.Loads, FleetLoad{
+		st.Loads = append(st.Loads, assistantwire.FleetLoad{
 			ID:      assistantwire.FleetLoadID(m.ID),
 			Name:    s.machineName(string(m.ID)),
 			Percent: loadPercent(m.Load),
@@ -278,7 +273,7 @@ type fleetInput struct {
 // working (longest first), then finished unseen. Muted agents, idle / offline ones, and /loop agents waiting for
 // their next tick are left out; the assistant only counts when it asks something. Which agents need you, and by which
 // card, is fleetcount's (fleetcount.AgentsNeedsYou, the Live Activity's surface).
-func buildFleet(agents []fleetInput, ixs []proto.Interaction) FleetState {
+func buildFleet(agents []fleetInput, ixs []proto.Interaction) assistantwire.FleetState {
 	return buildFleetIn(i18n.Default, agents, ixs)
 }
 
@@ -469,15 +464,15 @@ type shownAgent struct {
 }
 
 // buildFleetIn is buildFleet with the texts for people in l (the user's language), over arrays of its own.
-func buildFleetIn(l i18n.Lang, agents []fleetInput, ixs []proto.Interaction) FleetState {
+func buildFleetIn(l i18n.Lang, agents []fleetInput, ixs []proto.Interaction) assistantwire.FleetState {
 	var r fleetRound
 	return r.buildFleet(l, agents, ixs)
 }
 
 // buildFleet is buildFleetIn over the arrays the last round kept. Every agent is counted, but only the items shown
 // (fleetMaxItems) are written out: their titles, places and lines are most of what a fleet costs.
-func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.Interaction) FleetState {
-	var st FleetState
+func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.Interaction) assistantwire.FleetState {
+	var st assistantwire.FleetState
 	agents, ixs = foldSidesIn(agents, ixs)
 	r.fill(&r.live, agents, ixs, nil, nil)
 	r.waiting = r.waiting[:0]
@@ -525,14 +520,14 @@ func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.In
 	// The round's lists are let go until the next one.
 	r.live.Reset()
 	if st.Items == nil { // none needs you: LiveActivity made no room for its rows
-		st.Items = make([]FleetItem, 0, min(fleetMaxItems, len(working)+len(unread)))
+		st.Items = make([]assistantwire.FleetItem, 0, min(fleetMaxItems, len(working)+len(unread)))
 	}
 	for _, w := range working[:min(len(working), fleetMaxItems-len(st.Items))] {
 		st.Items = append(st.Items, workingItem(l, w))
 	}
 	for _, u := range unread[:min(len(unread), fleetMaxItems-len(st.Items))] {
 		sess := u.agent.Session
-		st.Items = append(st.Items, FleetItem{
+		st.Items = append(st.Items, assistantwire.FleetItem{
 			ID:     assistantwire.FleetItemID(sess.MachineID + "/" + sess.SessionID),
 			Title:  fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
 			Place:  fleetview.AgentPlace(u.agent.Machine, sess, fleetPlaceMax),
@@ -567,9 +562,9 @@ func workingSince(a *fleetInput) time.Time {
 }
 
 // workingItem is the item of a working agent.
-func workingItem(l i18n.Lang, w shownAgent) FleetItem {
+func workingItem(l i18n.Lang, w shownAgent) assistantwire.FleetItem {
 	sess := w.agent.Session
-	it := FleetItem{
+	it := assistantwire.FleetItem{
 		ID:    assistantwire.FleetItemID(sess.MachineID + "/" + sess.SessionID),
 		Title: fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
 		Place: fleetview.AgentPlace(w.agent.Machine, sess, fleetPlaceMax),
@@ -630,10 +625,10 @@ func backgroundDetail(l i18n.Lang, sess *proto.Session) string {
 // clipping never cuts), of the same workflow, so the bar and the line beside it agree and the bar never changes the
 // content by itself (the push budget, docs/live-activity.md). Nil without a running workflow, or before it started an
 // agent.
-func backgroundProgress(sess *proto.Session) *FleetProgress {
+func backgroundProgress(sess *proto.Session) *assistantwire.FleetProgress {
 	w, ok := shownWorkflow(sess)
 	if !ok || w.AgentsStarted <= 0 {
 		return nil
 	}
-	return &FleetProgress{Done: min(max(w.AgentsDone, 0), w.AgentsStarted), Started: w.AgentsStarted}
+	return &assistantwire.FleetProgress{Done: min(max(w.AgentsDone, 0), w.AgentsStarted), Started: w.AgentsStarted}
 }
