@@ -2114,3 +2114,19 @@ Markdown must keep its line breaks (devices `shareRecentSnippet`): run onto one 
 The public viewer imports `src/ui/share-tokens.css`, so the dialog's `.share-footer` / `.share-footer-note` rules laid out
 the viewer's own footer (a stray dot pushed to the far end). Give an isolated page's elements class names the shared
 stylesheet does not use (`public-share/render.test.ts` checks the footer's against it).
+
+## A selection that sets no text color shows the highlight's under it; shipped faces load after `fonts.ready` (#28581)
+
+`::selection` paints above every CSS custom highlight, and a highlight layer without `color` takes the text color of the
+layer below it. The global `::selection` sets only a background, so the open comment draft, painted with the flash's
+`--accent-ink` fill and `--page` words, came out as white words on the selection's pale `--accent-tint` while the bar was
+open (dark on dark in the dark theme). WebKit draws the selection fill translucently instead, which gives a muddy
+mid-tone. A highlight that can lie under the live selection must read under the selection's fill too: the draft now
+matches the selection that picked it (`::highlight(persona-comment-draft)`, and the quote's own colors in quotes), and a
+jump clears a selection lying on the words it flashes (`clearSelectionOver` in `lib/comment-highlights.ts`).
+`ui/theme-contrast.test.ts` paints every state alone and under the selection with this layer rule.
+
+A Playwright spec that measures words before dragging across them must wait for the shipped faces
+(`ui/font-startup.ts` imports `font-assets/faces.css` after the first paint). `document.fonts.ready` resolves before
+those faces are registered, Inter then widens the words by a few pixels, and the drag ends a letter short; on a busy
+machine this failed 2 of 12 runs on `main`. Wait until an `Inter` face in `document.fonts` reports `loaded`.
