@@ -143,7 +143,11 @@ input, never a rule.
 - **What a round takes**: the newest pending lines that arrived in the last 48 hours and that the owner has not sorted
   themselves, in at most 3 batches of 20, one model call each. Older lines stay pending. Turning automatic triage on
   sorts the last two days' backlog, newest first, 60 lines a round.
-- **The model**: the purpose `owner_words.triage` under Sorting (`inbox.triage`), whose model it follows. The prompt is
+- **The model**: the purpose `owner_words.triage` under Sorting (`inbox.triage`), whose model it follows until it is
+  given its own (#28773): it keeps a record of its own, `model_config.owner_words.triage` (`models.OwnModelRecord`),
+  which Settings › Models offers with provider, model and effort fields and a reset, as Meeting minutes under
+  Information processing. A batch reads about 50k tokens and makes a judgment the owner relies on, which a model fit
+  for Sorting's short calls may not answer (#28731); setting it moves none of Sorting's other uses. The prompt is
   `server/internal/prompts/assistant/owner_words_triage.md` (English, its reasons and titles in the owner's language);
   the user message is JSON data (`prompts.OwnerWordsTriageInput`): the lines oldest first with their time, channel,
   tab, directory, conversation and words (cut to 1,500 characters), for a Persona conversation's line the turn before
@@ -186,6 +190,14 @@ input, never a rule.
   a batch of 20 lines in seconds. A call that fails as the same call may not (`ai.Transient`: a stream that
   stopped partway, a reset connection, an upstream's 5xx) is made again, three times at most, 5 and then 10 seconds
   apart (#24292). A failed call (no answer) leaves the batch pending for the next round.
+- **A bound on each call's input** (#28875): a batch whose user message would be over 160 KiB (`inputMax`) is sorted
+  in halves instead, the earlier lines first, each half its own call with the same tasks and split again while it is
+  over; a batch under the bound is one call as before. A Persona conversation's lines bring the turns around them: on
+  one hub a day of long replies gave 20-line batches a median of 174 KB and at most 252 KB, the 80 tasks about 62 KB of
+  it, while a later stretch of 64 batches stayed under 155 KB. A provider may cut a long message without an error (the
+  Antigravity CLI keeps about its first 192 KB), and the model then never sees what came after the cut: in a dry run of
+  that day's hour it named the cut in 12 of 17 reasons and left those lines not sure. A half whose call fails ends the
+  batch: its lines and those of the half after it stay pending (the dry run says how many).
 - **New work is a suggestion** (#25296): the triage never creates a task. A line the model calls new work keeps
   `suggest:<title>`, and a line about the same matter `joins:<the suggesting line>`; neither is on any task. A pending
   suggestion (of the last 7 days, or of a window run's window) is offered to later batches as a task with
@@ -232,10 +244,28 @@ measured as rounds sort them (#28732: 552 of a real hub's 1,268 rows in two and 
 queue's, for matching a row of `--rows` to the table. A database without the queue's table is refused. `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
 only what the database holds, so a matter spanning two batches opens two tasks and the session hints start empty.
 
-A command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
+With the manager's model (#28779):
+
+```sh
+personad assistant owner-utterances triage --since 2026-12-08T00:00:00Z --until 2026-12-10T12:00:00Z --dry-run \
+  --manager-model [--manager ID] [--rows]
+```
+
+the running manager makes the measurement instead, with the triage's own model whatever it is: a launcher it runs on
+a computer (`model.run`: Claude Code, Codex, Antigravity), or a key from a secret provider, neither of which a command
+can call. It is a window run asked with `dry_run: true` (`POST …/triage/window`, `modapi.OwnerUtteranceWindow.DryRun`;
+"Sorting a past window" for the route and how the command follows it), and differs from a real one in three ways: it
+sorts every line that arrived in the window, whatever its state and the owner's corrections, as rounds would find them
+pending; it writes nothing (no verdict, link, task or lease; the batches go through the dry run's in-memory ground,
+`dryGround`, so a later batch is offered what an earlier one would suggest); and a failed model call leaves its batch
+unsorted and the run goes on, until 3 calls in a row failed. One batch at a time, so it takes one of a computer's two
+`model.run` slots. Only one window run, real or dry, runs at a time. Its rows and counts come back as a window run's;
+"left pending" counts the lines a failed call left unsorted. Code: `triage/drywindow.go`.
+
+Otherwise a command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
 names one: `{"provider", "model", "api", "base_url", "api_key_file", "bearer"}`. It must be the triage's: the provider
-and model Sorting's record stores (`model_config.inbox.triage`; the provider's default model when the record names
-none). The command prints both and refuses to run when they differ, or when nothing is stored, unless
+and model its own record stores (`model_config.owner_words.triage`, #28773) when that names a provider, else Sorting's
+(`model_config.inbox.triage`); the provider's default model when the record names none. The command prints both and refuses to run when they differ, or when nothing is stored, unless
 `--allow-other-model`. The key is read from `api_key_file` and never printed.
 
 ## Backfill and measurement
