@@ -29,14 +29,14 @@ type readinessTarget struct {
 }
 
 // readinessProbeTarget is the main conversation's next turn on machine as a message would run it (sendModel, or a new
-// main conversation's start when there is none yet). It only reads: nothing is kept, started or switched, and a pick
-// that can't run there is the refusal the message would get.
-func (s *Service) readinessProbeTarget(ctx context.Context, machine string, v Settings) (readinessTarget, error) {
+// main conversation's start when there is none yet: conversation ""). It only reads: nothing is kept, started or
+// switched, and a pick that can't run there is the refusal the message would get.
+func (s *Service) readinessProbeTarget(ctx context.Context, machine, conversation string) (readinessTarget, error) {
 	ctx, cancel := context.WithTimeout(models.WithLauncherPurpose(ctx, "assistant"), readinessTargetWait)
 	defer cancel()
 	p := map[string]any{}
-	if v.Main != "" {
-		if err := s.sendModel(ctx, machine, v.Main, p, s.models().RequestCtxLang(ctx)); err != nil {
+	if conversation != "" {
+		if err := s.sendModel(ctx, machine, conversation, p, s.models().RequestCtxLang(ctx)); err != nil {
 			if other := (*models.LauncherOtherKind)(nil); errors.As(err, &other) {
 				return readinessTarget{}, other.Message()
 			}
@@ -51,7 +51,7 @@ func (s *Service) readinessProbeTarget(ctx context.Context, machine string, v Se
 		}
 	}
 	s.models().WithNewConversationProfile(ctx, machine, p)
-	t := readinessTarget{conversation: v.Main}
+	t := readinessTarget{conversation: conversation}
 	t.launcher, _ = p["launcher"].(string)
 	t.model, _ = p["model"].(string)
 	t.effort, _ = p["effort"].(string)
@@ -116,7 +116,7 @@ func (s *Service) readinessCheckShaped(ctx context.Context, machine, launcher, a
 // them, not the one the conversation last ran. A pick on an external adapter's launcher, which no probe tries, leaves
 // mainLauncher.
 func (s *Service) readinessTurnLauncher(ctx context.Context, machine, mainLauncher string) string {
-	if main := s.settings(ctx).Main; main != "" {
+	if _, main, _ := s.readinessMainChat(ctx); main != "" {
 		if pick, ok := s.models().ModelPickOf(ctx, machine, main); ok && pick.Launcher != "" && !proto.IsExternalLauncher(pick.Launcher) {
 			return pick.Launcher
 		}
@@ -129,7 +129,7 @@ func (s *Service) readinessTurnLauncher(ctx context.Context, machine, mainLaunch
 // launcher, else Model configuration › Main chat's model when that is launcher's (binding, readinessModelScope); "" the
 // launcher's default. ok is false when the kept pick runs on another launcher: no probe of launcher speaks for it.
 func (s *Service) readinessTurnModel(ctx context.Context, machine, launcher string, binding ModelBinding) (string, bool) {
-	if main := s.settings(ctx).Main; main != "" {
+	if _, main, _ := s.readinessMainChat(ctx); main != "" {
 		if pick, ok := s.models().ModelPickOf(ctx, machine, main); ok {
 			if pick.Launcher != launcher {
 				return "", false

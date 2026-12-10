@@ -95,7 +95,7 @@ func TestMainExecutionSettingsUseIndependentRevisionAndReset(t *testing.T) {
 func TestMainReadinessAndExplicitConversationPickStayIndependent(t *testing.T) {
 	s, _ := pickFixture(t)
 	setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.claude", Model: "opus", Effort: "high"})
-	target, err := s.readinessProbeTarget(t.Context(), "server", Settings{})
+	target, err := s.readinessProbeTarget(t.Context(), "server", "")
 	if err != nil || target.launcher != "claude" || target.model != "opus" || target.effort != "high" {
 		t.Fatalf("main-start readiness probes another default: %+v %v", target, err)
 	}

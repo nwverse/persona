@@ -356,13 +356,13 @@ type readinessEvidence struct {
 // the last readinessProbeReuse); wait bounds how long it waits for the node's self-check.
 func (s *Service) readiness(ctx context.Context, probe bool, wait time.Duration) Readiness {
 	lang := s.models().RequestCtxLang(ctx)
-	v := s.settings(ctx)
+	machine, conversation, replaced := s.readinessMainChat(ctx)
 	launcher := s.mainLauncherNow(ctx)
 	out := Readiness{Version: 1, Launcher: launcher, CheckedAt: time.Now().UTC().Truncate(time.Second)}
 
-	d, has := s.device(ctx, v.MachineID)
+	d, has := s.device(ctx, machine)
 	pending := false
-	if !has || v.MachineID == "" {
+	if !has || machine == "" {
 		d, pending = s.pendingAssistantMachine(ctx)
 		has = pending
 	}
@@ -391,17 +391,17 @@ func (s *Service) readiness(ctx context.Context, probe bool, wait time.Duration)
 		// The steps after the computer are of the launcher the main conversation's next turn runs: its kept pick's
 		// when that is on another launcher than Main chat's, which "Try it" checks too (readinessTurnLauncher).
 		turn := s.readinessTurnLauncher(ctx, d.ID, launcher)
-		authTarget := s.readinessAuthTarget(ctx, d.ID, turn, v.Main)
+		authTarget := s.readinessAuthTarget(ctx, d.ID, turn, conversation)
 		s.askAhead(d.ID, authTarget)
 		if probe {
-			out.Probe = s.readinessProbe(ctx, d.ID, v)
+			out.Probe = s.readinessProbe(ctx, d.ID, conversation)
 		}
 		deadline := time.Now().Add(wait) // the node's two answers are waited for together, not one after the other
 		rec := s.readinessRecordNow(ctx)
-		main, hasMain := s.readinessMain(ctx, d.ID, v.Main)
+		main, hasMain := s.readinessMain(ctx, d.ID, conversation)
 		auth, _ := s.claudeAuthStatus(ctx, authTarget, time.Until(deadline))
 		model, modelOK := s.readinessModel(ctx, lang, d, launcher, turn, rec, main, hasMain, auth)
-		first := s.readinessFirst(ctx, lang, d, rec, v, main, hasMain)
+		first := s.readinessFirst(ctx, lang, d, rec, replaced, main, hasMain)
 		// One button for the try: the first message's step offers it, and every client shows the try's spinner and
 		// answer there, so an unverified model step that would offer the same leaves it to that step (#6317). Once the
 		// first message is ok, the model step keeps its own.
@@ -495,37 +495,6 @@ func (s *Service) readinessKeep(ctx context.Context, r Readiness, last *Readines
 	}
 }
 
-// readinessMain is the main conversation as its machine lists it (decorated: its turn error read off its last words).
-func (s *Service) readinessMain(ctx context.Context, machine, main string) (proto.Session, bool) {
-	if main == "" {
-		return proto.Session{}, false
-	}
-	var list []proto.Session
-	if s.fleetOn() {
-		if m, ok := s.fleetMachine(machine); ok {
-			if sess, found := s.nodeSession(m.ID, main); found && m.isAssistant(sess) {
-				// Readiness needs one headless conversation, not a decorated
-				// and serialized copy of every coding session on the machine.
-				list = s.decorateInventory(m.ID, []proto.Session{sess}, false)
-			}
-		}
-	}
-	if list == nil {
-		list, _ = s.sessions(ctx, machine)
-	}
-	for _, sess := range list {
-		if sess.SessionID == main {
-			if text, kind := turnError(sess); text != "" && sess.TurnError == "" {
-				sess.TurnError, sess.TurnErrorKind = text, kind
-			}
-			sess.TurnErrorCode = sessionTurnErrorCode(sess)
-			putUpstreamTurn(&sess, s.upstreamMarks(machine))
-			return sess, true
-		}
-	}
-	return proto.Session{}, false
-}
-
 // answeredWell: the session's latest turn ended with an answer, not an error.
 func answeredWell(sess proto.Session) bool {
 	return (sess.State == proto.StateIdle || sess.State == proto.StateUnread) && sess.TurnError == "" &&
@@ -556,7 +525,7 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 	if hasMain {
 		switch {
 		case main.TurnError != "":
-			ev = append(ev, readinessEvidence{at: main.UpdatedAt, text: main.TurnError, code: sessionTurnErrorCode(main)})
+			ev = append(ev, readinessEvidence{at: main.UpdatedAt, text: main.TurnError, code: s.readinessSessionCode(main)})
 		case s.readinessReplySucceeded(ctx, d.ID, launcher, main, binding, fingerprint, rec.Success):
 			ev = append(ev, readinessEvidence{at: main.UpdatedAt, ok: true})
 			s.keepReadinessSuccess(ctx, readinessSuccess{Machine: d.ID, Launcher: launcher,
@@ -603,7 +572,7 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 			ev = append(ev, readinessEvidence{at: auth.at, code: proto.TurnErrorNotLoggedIn})
 		case auth.st.State == proto.ClaudeLoggedIn && auth.st.AuthMethod == "claude.ai":
 			if n := newestOf(); n == nil || n.code == proto.TurnErrorNotLoggedIn ||
-				n.code == "" && turnErrorCode(n.text) == proto.TurnErrorNotLoggedIn {
+				n.code == "" && s.readinessTurnCode(n.text) == proto.TurnErrorNotLoggedIn {
 				ev = append(ev, readinessEvidence{at: auth.at, ok: true})
 			}
 		case auth.st.State == proto.ClaudeLoggedIn:
@@ -620,7 +589,7 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 			code = "" // the runtime cancelled its own tool steps: nothing about the model's setup (#18239)
 		}
 		if code == "" {
-			code = turnErrorCode(newest.text)
+			code = s.readinessTurnCode(newest.text)
 		}
 		if code != "" {
 			action, alt := "connect_model", ""
@@ -766,9 +735,9 @@ func (s *Service) readinessClaude(ctx context.Context, lang i18n.Lang, d Device,
 
 // readinessFirst is the first_message step: the main conversation answered once (a main conversation was replaced:
 // it did long ago), a probe check succeeded, or its one turn failed.
-func (s *Service) readinessFirst(ctx context.Context, lang i18n.Lang, d Device, rec readinessRecord, v Settings,
+func (s *Service) readinessFirst(ctx context.Context, lang i18n.Lang, d Device, rec readinessRecord, replaced bool,
 	main proto.Session, hasMain bool) ReadinessStep {
-	if rec.AnsweredAt != nil || len(v.Former) > 0 {
+	if rec.AnsweredAt != nil || replaced {
 		return ReadinessStep{ID: StepFirstMessage, State: StepOK}
 	}
 	if (hasMain && answeredWell(main)) || (rec.Probe != nil && rec.Probe.Check.OK) {
@@ -797,7 +766,7 @@ func (s *Service) toolSearchWords(lang i18n.Lang, d Device, st ReadinessStep) Re
 	if st.Code != proto.TurnErrorToolSearchUnsupported {
 		return st
 	}
-	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && nodes.NodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
+	if s.readinessNodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
 		st.Detail = i18n.T(lang, "assistant-readiness.tool_search_unsupported_fallback_detail")
 	}
 	return st
@@ -846,8 +815,8 @@ func readinessSuggestions(lang i18n.Lang, mode string) []ReadinessSuggestion {
 // readinessProbe runs the one-word check of the main conversation's next turn on machine (launchers.check shaped as
 // that turn, readiness_probe_target.go), or answers the last one's result when it checked the same launcher and model
 // there within readinessProbeReuse; one at a time. A turn that would be refused is the answer, with nothing run.
-func (s *Service) readinessProbe(ctx context.Context, machine string, v Settings) *proto.LauncherCheck {
-	t, err := s.readinessProbeTarget(ctx, machine, v)
+func (s *Service) readinessProbe(ctx context.Context, machine, conversation string) *proto.LauncherCheck {
+	t, err := s.readinessProbeTarget(ctx, machine, conversation)
 	if err != nil {
 		return &proto.LauncherCheck{Error: i18n.Localize(err, s.models().RequestCtxLang(ctx))} // the message's refusal: said, not kept
 	}
@@ -899,7 +868,7 @@ func (s *Service) readinessProbe(ctx context.Context, machine string, v Settings
 	models.CleanCheck(&res) // an un-updated node still sends the terminal's escapes and startup noise
 	// Detached from the client, the save needs its own deadline: one the database does not answer would hold the
 	// readiness lock, and every readiness request behind it, for good.
-	wctx, wcancel := context.WithTimeout(ctx, historyTimeout)
+	wctx, wcancel := context.WithTimeout(ctx, s.readinessHistoryTimeout())
 	defer wcancel()
 	if err := s.readinessUpdate(wctx, func(r *readinessRecord) {
 		now := time.Now().UTC()

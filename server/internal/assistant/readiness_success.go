@@ -26,14 +26,14 @@ func (s *Service) readinessModelScope(ctx context.Context, launcher string) (Mod
 	return binding, s.models().ModelBindingFingerprint(ctx, binding)
 }
 
-func readinessSucceeded(sess proto.Session, binding ModelBinding, fingerprint string, previous *readinessSuccess) bool {
+func (s *Service) readinessSucceeded(sess proto.Session, binding ModelBinding, fingerprint string, previous *readinessSuccess) bool {
 	if fingerprint == "" || sess.UpdatedAt.IsZero() || sess.Starting || !answeredWell(sess) {
 		return false
 	}
 	if sess.Status != "" && sess.Status != proto.StatusDone && sess.Status != proto.StatusIdle {
 		return false
 	}
-	if err, _ := latestTurnError(sess); err != "" || sessionTurnErrorCode(sess) != "" {
+	if err, _ := s.readinessLatestTurnError(sess); err != "" || s.readinessSessionCode(sess) != "" {
 		return false
 	}
 	if previous != nil && previous.Fingerprint != fingerprint && !sess.UpdatedAt.After(previous.At) {
@@ -48,7 +48,7 @@ func readinessSucceeded(sess proto.Session, binding ModelBinding, fingerprint st
 // execution model; two different models offered by the same launcher are not.
 func (s *Service) readinessReplySucceeded(ctx context.Context, machine, launcher string, sess proto.Session,
 	binding ModelBinding, fingerprint string, previous *readinessSuccess) bool {
-	if !readinessSucceeded(sess, binding, fingerprint, previous) {
+	if !s.readinessSucceeded(sess, binding, fingerprint, previous) {
 		return false
 	}
 	if sess.Model == "" {
@@ -80,8 +80,8 @@ func (s *Service) readinessReplySucceeded(ctx context.Context, machine, launcher
 
 // Capture completion without requiring an open client to poll readiness before the process exits.
 func (s *Service) rememberMainReadinessSuccess(ctx context.Context, machine string, sess proto.Session) {
-	v := s.settings(ctx)
-	if machine != v.MachineID || sess.SessionID == "" || sess.SessionID != v.Main {
+	mainMachine, main, _ := s.readinessMainChat(ctx)
+	if machine != mainMachine || sess.SessionID == "" || sess.SessionID != main {
 		return
 	}
 	launcher := s.mainLauncherNow(ctx)
@@ -118,7 +118,7 @@ func (s *Service) keepReadinessSuccess(ctx context.Context, success readinessSuc
 		next.AnsweredAt = &at
 	}
 	if st != nil {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.readinessHistoryTimeout())
 		err := st.PutSetting(wctx, readinessKey, next)
 		cancel()
 		if err != nil {
