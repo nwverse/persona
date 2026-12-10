@@ -459,7 +459,16 @@ func TestDistBudget(t *testing.T) {
 	// Keeping a transient node/hub or runtime-update failure distinct from a dismissed permission ask, and answering
 	// ACP with an error instead of a cancellation (`integrations/runtime-sdk/lib/runtime.js`,
 	// `integrations/antigravity/lib/runtime.js`, #28359) adds 375 B packed (497,650 B -> 498,025 B).
-	const budget = 498_025
+	// Settling an Antigravity /compact turn's compaction at its exported checkpoint, and steering queued and new
+	// messages into a /compact turn agy keeps working in afterwards (`integrations/antigravity/lib/runtime.js`,
+	// #28400), adds 705 B packed (498,025 B -> 498,730 B, measured at 2f23e692a9).
+	// Writing that code in the file's compact style, with its explanation moved to docs/integrations/runtimes.md, and
+	// removing two functions nothing calls (`extractPermissionPaths` in `lib/inbox-policy.js`, `stepsPrefixMatches` in
+	// `lib/map.js`) take 391 B back (498,730 B -> 498,339 B, measured at 7428bff835).
+	// Guarding concurrent refreshWaiting asks/clearWaiting races in `integrations/antigravity/lib/desktop.js` and
+	// `createCompatProbe` observe/reset generation races in `integrations/antigravity/lib/probe.js` (#28498)
+	// adds 254 B packed (498,339 B -> 498,593 B).
+	const budget = 498_593
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

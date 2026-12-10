@@ -570,7 +570,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		stopForRestart = stop
 	}
 	bh = NewBusHub(BusOptions{ID: o.ID, Hub: hub, Token: token, HTTPClient: httpClient, Version: version, Deploy: deploy,
-		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database, Features: func() []string { return svc.moduleFeatures() },
+		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database, ModuleFeatures: func() []string { return svc.moduleFeatures() },
 		Logf: logf, Devices: devs, Extensions: ext, StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.TokenFirst,
 		StopForRestart: stopForRestart})
 	if o.PendingRestart != nil {
@@ -597,8 +597,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	svc.running.Store(&ctx)
 	svc.setWriterLeaseLostHandler(stop)
 	svc.SetExtensions(ext) // the connectors', Cua's and ego's tools, in this process (fleet_tools.go)
-	// When the north star's recording began (north_star.go).
-	go svc.northStarStarted(ctx)
+	// When the north star's recording began (northstar/north_star.go).
+	go svc.northStar().RecordingStarted(ctx)
 	if o.Ready != nil {
 		o.Ready(func(ctx context.Context) (bool, string) { return managerIdle(ctx, bh, svc, ext) })
 	}
