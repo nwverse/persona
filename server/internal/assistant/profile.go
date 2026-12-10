@@ -1586,7 +1586,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	out.Conversations = s.viewConversations(ctx, v, withArchived, sp)
 	if sp == "" {
-		out.Sidebar = new(sidebar.Count(out.Conversations, s.managerIdentity()))
+		out.Sidebar = sidebar.CountPtr(out.Conversations, s.managerIdentity())
 	}
 	var (
 		topicsAvailable bool

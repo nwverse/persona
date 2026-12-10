@@ -40,3 +40,9 @@ func Count(rows []proto.Session, manager string) assistantwire.Sidebar {
 	}
 	return assistantwire.Sidebar{UnarchivedChatCount: len(seen)}
 }
+
+// CountPtr supplies the optional snapshot field without omitting an explicit zero.
+func CountPtr(rows []proto.Session, manager string) *assistantwire.Sidebar {
+	count := Count(rows, manager)
+	return &count
+}

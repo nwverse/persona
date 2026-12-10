@@ -25,6 +25,19 @@ func TestCount(t *testing.T) {
 	}
 }
 
+func TestCountPtr(t *testing.T) {
+	for _, rows := range [][]proto.Session{nil, {chat("main")}} {
+		got := sidebar.CountPtr(rows, "manager")
+		if got == nil || *got != sidebar.Count(rows, "manager") {
+			t.Fatalf("count pointer for %d rows: %+v", len(rows), got)
+		}
+		b, err := json.Marshal(got)
+		if len(rows) == 0 && (err != nil || string(b) != `{"unarchived_chat_count":0}`) {
+			t.Fatalf("zero: %s, %v", b, err)
+		}
+	}
+}
+
 func TestAppendKeepsScopeAndHistory(t *testing.T) {
 	archived, deleted := chat("archived"), chat("deleted")
 	archived.Archived = true
