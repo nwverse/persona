@@ -166,13 +166,12 @@ func TestTTSBargeInEchoAtPlaybackStart(t *testing.T) {
 	})
 
 	t.Run("a caption past bargeConfirm after the held voice does not cut", func(t *testing.T) {
-		setVar(t, &bargeConfirm, 100*time.Millisecond)
+		setVar(t, &bargeConfirm, time.Nanosecond) // any caption comes later than that after the voice
 		e := openEchoSettleCall(t, false)
 		e.playing()
 		e.a.speak(600*time.Millisecond, true)
 		e.a.speak(200*time.Millisecond, false)
 		e.notCut("voice before the service heard it")
-		time.Sleep(300 * time.Millisecond)
 		e.up.send(e.c, map[string]any{"type": "session.input_transcript.delta", "delta": "a line said later"})
 		e.a.until(func(f map[string]any) bool {
 			return f["type"] == "transcript" && f["role"] == "user" && strings.Contains(fmt.Sprint(f["text"]), "a line said later")
@@ -198,10 +197,9 @@ func TestTTSBargeInEchoAtPlaybackStart(t *testing.T) {
 	})
 
 	t.Run("voice past the speech's first seconds cuts at bargeMin", func(t *testing.T) {
-		setVar(t, &ttsEchoSettle, 300*time.Millisecond)
+		setVar(t, &ttsEchoSettle, time.Nanosecond) // the voice below begins later than that after the speech
 		e := openEchoSettleCall(t, false)
 		e.playing()
-		time.Sleep(400 * time.Millisecond)
 		e.a.speak(600*time.Millisecond, true)
 		e.a.until(ofType("clear"))
 		e.logs.wait("the user cut in on the model (500ms of voice, ", " into its speech): TTS speech is dropped")
