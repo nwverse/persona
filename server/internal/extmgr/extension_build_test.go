@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -124,9 +125,9 @@ func TestPackCategoryCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		args []string
-		want []extension.CategorySlug
+		want []assistantwire.IntegrationCategoryID
 	}{
-		{"current", []string{"pack", dir}, []extension.CategorySlug{"sample_tools"}},
+		{"current", []string{"pack", dir}, []assistantwire.IntegrationCategoryID{"sample_tools"}},
 		{"legacy", []string{"pack", "--legacy-manifest", dir}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,7 +156,7 @@ func TestPackCategoryCompatibility(t *testing.T) {
 			}
 			want := tc.want
 			if want == nil {
-				want = []extension.CategorySlug{"skills_tools"}
+				want = []assistantwire.IntegrationCategoryID{"skills_tools"}
 			}
 			if got := m.CatalogCategories(); !slices.Equal(got, want) {
 				t.Fatalf("package catalog categories = %v, want %v", got, want)

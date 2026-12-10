@@ -41,8 +41,8 @@ func (m *Manifest) Validate() error {
 		bad("tags: %v", err)
 	}
 	for _, category := range m.Categories {
-		if !categorySlugPattern.MatchString(string(category)) {
-			errs = append(errs, i18n.Err("extension-catalog.invalid_slug", i18n.Args{"slug": string(category)}))
+		if slug := category.String(); !categorySlugPattern.MatchString(slug) {
+			errs = append(errs, i18n.Err("extension-catalog.invalid_slug", i18n.Args{"slug": slug}))
 		}
 	}
 	if err := m.Clients.check(wire.Platforms); err != nil {

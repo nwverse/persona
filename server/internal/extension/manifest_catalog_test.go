@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -33,7 +34,7 @@ func TestCatalogClassificationUsesStableOrder(t *testing.T) {
 	m := &Manifest{Contributes: map[string]json.RawMessage{
 		"voice": nil, "ui": nil, "channel": nil, "messaging": nil, "api": nil,
 	}}
-	want := []CategorySlug{"channels", "apps", "skills_tools", "voice_media"}
+	want := []assistantwire.IntegrationCategoryID{"channels", "apps", "skills_tools", "voice_media"}
 	if got := m.CatalogCategories(); !slices.Equal(got, want) {
 		t.Fatalf("inferred categories = %v, want %v", got, want)
 	}
@@ -47,7 +48,7 @@ func TestManifestCategories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []CategorySlug{"custom-tools", "data", "a0", CategorySlug("a" + strings.Repeat("x", 31))}
+	want := []assistantwire.IntegrationCategoryID{"custom-tools", "data", "a0", assistantwire.IntegrationCategoryID("a" + strings.Repeat("x", 31))}
 	if got := m.CatalogCategories(); !slices.Equal(got, want) {
 		t.Fatalf("explicit categories = %v, want %v", got, want)
 	}
@@ -63,13 +64,13 @@ func TestManifestCategories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pack.CatalogCategories(); !slices.Equal(got, []CategorySlug{"skills_tools"}) {
+	if got := pack.CatalogCategories(); !slices.Equal(got, []assistantwire.IntegrationCategoryID{"skills_tools"}) {
 		t.Fatalf("pack categories = %v, want skills_tools", got)
 	}
 }
 
 func TestStandardCatalogCategoriesAreLocalized(t *testing.T) {
-	want := []CategorySlug{"channels", "data", "apps", "skills_tools", "voice_media", "models_engines", "appearance", "devices_infra", "governance_ops"}
+	want := []assistantwire.IntegrationCategoryID{"channels", "data", "apps", "skills_tools", "voice_media", "models_engines", "appearance", "devices_infra", "governance_ops"}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		categories := StandardCatalogCategories(lang)
 		if len(categories) != len(want) {

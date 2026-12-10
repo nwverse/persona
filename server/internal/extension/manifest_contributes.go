@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -312,22 +313,11 @@ func (m *Manifest) Kind() string {
 	return ""
 }
 
-// CategorySlug is an open catalog category id declared by an extension or assigned by the host.
-type CategorySlug string
-
-// CatalogCategory holds the host's display metadata for a standard category.
-type CatalogCategory struct {
-	ID    CategorySlug
-	Label string
-	Icon  string
-	Order int
-}
-
-const skillsToolsCategory CategorySlug = "skills_tools"
+const skillsToolsCategory assistantwire.IntegrationCategoryID = "skills_tools"
 
 // This order serves the category picker and decides the primary category for inferred multi-category extensions.
 var catalogCategoryRules = []struct {
-	id     CategorySlug
+	id     assistantwire.IntegrationCategoryID
 	icon   string
 	points []string
 }{
@@ -347,12 +337,12 @@ var catalogCategoryRules = []struct {
 	{"governance_ops", "diagnostics", []string{"error_reports", "quota", "usage"}},
 }
 
-// StandardCatalogCategories returns the host's localized category labels and display order.
-func StandardCatalogCategories(lang i18n.Lang) []CatalogCategory {
-	categories := make([]CatalogCategory, 0, len(catalogCategoryRules))
+// StandardCatalogCategories returns the host's localized categories with zero counts for a new catalog.
+func StandardCatalogCategories(lang i18n.Lang) []assistantwire.IntegrationCategoryMeta {
+	categories := make([]assistantwire.IntegrationCategoryMeta, 0, len(catalogCategoryRules))
 	for order, rule := range catalogCategoryRules {
-		categories = append(categories, CatalogCategory{
-			ID: rule.id, Label: i18n.T(lang, "extension-catalog."+string(rule.id)), Icon: rule.icon, Order: order,
+		categories = append(categories, assistantwire.IntegrationCategoryMeta{
+			ID: rule.id, Label: i18n.T(lang, "extension-catalog."+rule.id.String()), Icon: rule.icon, Order: order,
 		})
 	}
 	return categories
@@ -360,10 +350,10 @@ func StandardCatalogCategories(lang i18n.Lang) []CatalogCategory {
 
 // CatalogCategories returns declared categories in primary-first order, or infers them from the manifest's
 // declared contribution points. A pack with no mapped contributions is filed under Skills & Tools.
-func (m *Manifest) CatalogCategories() []CategorySlug {
+func (m *Manifest) CatalogCategories() []assistantwire.IntegrationCategoryID {
 	if len(m.Categories) > 0 {
-		categories := make([]CategorySlug, 0, len(m.Categories))
-		seen := make(map[CategorySlug]bool, len(m.Categories))
+		categories := make([]assistantwire.IntegrationCategoryID, 0, len(m.Categories))
+		seen := make(map[assistantwire.IntegrationCategoryID]bool, len(m.Categories))
 		for _, category := range m.Categories {
 			if !seen[category] {
 				categories = append(categories, category)
@@ -372,7 +362,7 @@ func (m *Manifest) CatalogCategories() []CategorySlug {
 		}
 		return categories
 	}
-	var categories []CategorySlug
+	var categories []assistantwire.IntegrationCategoryID
 	for _, rule := range catalogCategoryRules {
 		for _, point := range rule.points {
 			if _, declared := m.Contributes[point]; declared {
@@ -382,7 +372,7 @@ func (m *Manifest) CatalogCategories() []CategorySlug {
 		}
 	}
 	if len(categories) == 0 {
-		return []CategorySlug{skillsToolsCategory}
+		return []assistantwire.IntegrationCategoryID{skillsToolsCategory}
 	}
 	return categories
 }

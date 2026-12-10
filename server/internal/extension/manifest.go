@@ -10,6 +10,7 @@ import (
 	"sort"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
@@ -48,7 +49,7 @@ type Manifest struct {
 	// manifest without them (PackagedManifest): hubs before tags read manifests strictly and would refuse it.
 	Tags []string `json:"tags,omitempty"`
 	// Categories are explicit capability catalog slugs, with the primary category first.
-	Categories []CategorySlug `json:"categories,omitempty"`
+	Categories []assistantwire.IntegrationCategoryID `json:"categories,omitempty"`
 	// Clients describes where the extension's UI can be drawn. Omitted means all client platforms.
 	Clients          clientPlatforms            `json:"clients,omitempty"`
 	Engines          Engines                    `json:"engines,omitzero"`
