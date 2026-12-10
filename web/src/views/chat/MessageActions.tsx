@@ -31,7 +31,7 @@ import { useChatActions, type ChatActions } from "./chat-actions";
 import { pickParts } from "./picking-parts";
 import { LatestReplyId, useIsLatestMessage } from "./latest-message-time";
 import { offersTranslation, useReplyTranslation, type ReplyTranslationSource } from "../../lib/reply-translation";
-import { loadTranslationView, ReplyTranslationButton } from "./ReplyTranslationButton";
+import { loadTranslationView } from "./reply-translation-view";
 import { MarkdownOverride } from "../../ui/markdown-context";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 
@@ -41,8 +41,7 @@ const replyBar = () => import("./ReplyBar").then((module) => (replyControls = mo
 const StarAvailability = lazy(() => replyBar().then((m) => ({ default: m.StarAvailability })));
 const MessageMarks = lazy(() => replyBar().then((m) => ({ default: m.MessageMarks })));
 const ReplyBar = lazy(() => replyBar().then((m) => ({ default: m.ReplyBar })));
-// What the exchange cost, at the end of a touch screen's row or the desktop reply bar.
-const TurnUsage = lazy(() => replyBar().then((m) => ({ default: m.TurnUsage })));
+const TouchReplyBar = lazy(() => replyBar().then((m) => ({ default: m.TouchReplyBar })));
 const SelectMessageText = lazyDialog(() => replyBar().then((m) => m.SelectMessageText));
 const MessageMenu = lazyOverlay(() => replyBar().then((m) => m.MessageMenu));
 // A reply's translation in place of it, and what is said under it, with the translation code: loaded once one is
@@ -432,29 +431,10 @@ export function MessageActions({
       </div>
       )}
       {interactive && touch && bar && !picking && (
-        <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
-          <button type="button" aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={copyShown} className="touch-hit flex size-6 items-center justify-center rounded-[6px] text-ink-3">
-            <Icon name="copy" size={14} />
-          </button>
-          {translateButton && <ReplyTranslationButton translation={translation} touch />}
-          <button
-            type="button"
-            aria-label={t("chat-messageactions.more")}
-            title={t("chat-messageactions.more")}
-            aria-haspopup="menu"
-            aria-expanded={Boolean(menu)}
-            onClick={(e) => (menu ? close() : setMenu({ anchor: e.currentTarget }))}
-            className="touch-hit flex size-6 items-center justify-center rounded-[6px] text-ink-3"
-          >
-            <Icon name="more" size={14} />
-          </button>
-          {pinned && ts && <span data-latest-time className="-ml-3 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
-          {usage && (
-            <Suspense fallback={null}>
-              <TurnUsage usage={usage} ms={usageMs} ttftMs={ttftMs} persona={chat?.assistant} touch />
-            </Suspense>
-          )}
-        </div>
+        <Suspense fallback={<div className="mt-1 h-6" />}>
+          <TouchReplyBar copy={copyShown} menuOpen={Boolean(menu)} onMore={(anchor) => setMenu(menu ? null : { anchor })}
+            ts={pinned ? ts : undefined} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} translation={translateButton ? translation : undefined} />
+        </Suspense>
       )}
       {interactive && menu && !picking && <MessageMenu
         anchor={menu.anchor} onClose={close} primary={actions} more={menu.more}

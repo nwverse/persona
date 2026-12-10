@@ -12,6 +12,7 @@
 // MessageActions' menus and text selection share this chunk when opened.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { clock } from "../../lib/format";
 import { exactTime, relativeTime } from "../../lib/relative-time";
 import { Button, copyText, cx, Dialog, Menu, Spinner, toast } from "../../ui/atoms";
 import { copyMarkdown } from "../../ui/copyMarkdown";
@@ -34,8 +35,6 @@ import type { RewindRestore } from "../../lib/rewind";
 import { rewindBlockReasonText } from "../../lib/rewind-edit";
 import { addQuote } from "../../lib/drafts";
 import { whenComposer } from "../../lib/links";
-
-export { TurnUsage };
 
 /** The left edge of what shows `el`: the nearest box that clips it sideways (the chat's scroller), or the window's. */
 function shownLeft(el: HTMLElement): number {
@@ -429,6 +428,36 @@ const BUTTON = "flex size-6 shrink-0 items-center justify-center rounded-full tr
 export function copyMessage(value: string | Promise<string>, plain = false, quiet = false): Promise<boolean> {
   if (!plain) return copyMarkdown(value, quiet);
   return typeof value === "string" ? copyText(value) : value.then((text) => copyText(text));
+}
+
+/** The touch controls load with the reply's copy handler, with a reserved row in MessageActions. */
+export function TouchReplyBar({ copy, menuOpen, onMore, ts, usage, usageMs, ttftMs, persona, translation }: {
+  copy: () => Promise<boolean>;
+  menuOpen: boolean;
+  onMore: (anchor: HTMLElement) => void;
+  ts?: string;
+  usage?: string;
+  usageMs?: number;
+  ttftMs?: number;
+  persona?: boolean;
+  translation?: ReplyTranslation;
+}) {
+  const button = "touch-hit flex size-6 items-center justify-center rounded-[6px] text-ink-3";
+  return (
+    <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
+      <button type="button" aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={copy} className={button}>
+        <Icon name="copy" size={14} />
+      </button>
+      {translation && <ReplyTranslationButton translation={translation} touch />}
+      <button type="button" aria-label={t("chat-messageactions.more")} title={t("chat-messageactions.more")}
+        aria-haspopup="menu" aria-expanded={menuOpen} onClick={(event) => onMore(event.currentTarget)} className={button}
+      >
+        <Icon name="more" size={14} />
+      </button>
+      {ts && <span data-latest-time className="-ml-3 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
+      {usage && <TurnUsage usage={usage} ms={usageMs} ttftMs={ttftMs} persona={persona} touch />}
+    </div>
+  );
 }
 
 /** `itemId`: where "Start a new session" branches, when the conversation can. `more`: the message's actions (Copy and
