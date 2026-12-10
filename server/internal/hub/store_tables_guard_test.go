@@ -303,7 +303,11 @@ func TestStoresTouchTheirOwnTables(t *testing.T) {
 		set    string
 	}{
 		{[]string{"."}, hubTables, "hub"},
-		{[]string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule", "../devices", "../extmgr",
+		{[]string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule",
+			"../assistant/agentnaming", "../assistant/convswitch", "../assistant/durablehistory", "../assistant/feed",
+			"../assistant/knowledge", "../assistant/logicalhistory", "../assistant/northstar", "../assistant/notifylog",
+			"../assistant/ports", "../assistant/readiness", "../assistant/rulebooks", "../assistant/searchindex",
+			"../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall", "../devices", "../extmgr",
 			"../extension", "../mail", "../agents"}, managerTables, "manager"},
 	} {
 		for _, dir := range side.dirs {
@@ -394,7 +398,11 @@ func TestSettingsKeysAreOneSidesOwn(t *testing.T) {
 	if len(hub) < 10 {
 		t.Fatalf("found only %d of the hub's setting keys: the scan is broken", len(hub))
 	}
-	for _, dir := range []string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule", "../devices",
+	for _, dir := range []string{"../assistant", "../assistant/models", "../assistant/views", "../assistant/schedule",
+		"../assistant/agentnaming", "../assistant/convswitch", "../assistant/durablehistory", "../assistant/feed",
+		"../assistant/knowledge", "../assistant/logicalhistory", "../assistant/northstar", "../assistant/notifylog",
+		"../assistant/ports", "../assistant/readiness", "../assistant/rulebooks", "../assistant/searchindex",
+		"../assistant/topics", "../assistant/undelivered", "../assistant/urgentcall", "../devices",
 		"../extmgr", "../extension", "../mail", "../agents"} {
 		for k, where := range settingKeys(t, dir) {
 			if at, ok := hub[k]; ok {
