@@ -100,6 +100,158 @@ type todoVisualScreenshot struct {
 	Caption    string `json:"caption,omitempty"`
 	ImgKey     string `json:"img_key,omitempty"`
 	PreviewURL string `json:"preview_url,omitempty"`
+	// Unavailable marks a screenshot whose bytes are deterministically rejected (path outside the
+	// allowed roots, unreadable, too large or wrong type): clients render an "image unavailable"
+	// marker instead of an empty image slot. It never carries a path or machine id.
+	Unavailable bool `json:"unavailable,omitempty"`
+}
+
+// visualEvidenceRejectCodes are the per-screenshot read rejections reported by
+// readVisualScreenshotBytes (#28548): the path is outside every allowed root, the file cannot be
+// read, it exceeds the size cap, or its bytes are not a supported image. The card marks each such
+// item "image unavailable" and the task_review result names it. timeout and upload_failed are
+// deliberately absent: those are transient and keep the existing retry/preview fallback.
+// The codes are stable machine tokens; user-facing wording goes through i18n/English sentences
+// that never include the raw path or machine id.
+var visualEvidenceRejectCodes = map[string]bool{
+	"invalid_path":           true,
+	"invalid_format":         true,
+	"too_large":              true,
+	"read_failed":            true,
+	"todo_image_unavailable": true,
+}
+
+// visualScreenshotRejectCode returns the deterministic rejection code for a screenshot that never
+// produced an img_key, or "" when it is usable, already uploaded, or failed transiently.
+func visualScreenshotRejectCode(ss visualScreenshot) string {
+	if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
+		return ""
+	}
+	code := strings.TrimSpace(ss.UploadError)
+	if visualEvidenceRejectCodes[code] {
+		return code
+	}
+	return ""
+}
+
+// visualRejectReasonEnglish is the Agent-facing explanation of a rejection code. It is deliberately
+// generic: the label names the item, the code names the class, and no filesystem path is echoed.
+func visualRejectReasonEnglish(code string) string {
+	switch code {
+	case "invalid_path":
+		return "its path is outside the task agent's working directory and the hub artifact root"
+	case "invalid_format":
+		return "the file is not a supported PNG, JPEG, WebP or GIF image"
+	case "too_large":
+		return "the image exceeds the size limit"
+	case "read_failed":
+		return "the image file could not be read"
+	case "todo_image_unavailable":
+		return "the to-do image could not be read"
+	default:
+		return "the image could not be prepared"
+	}
+}
+
+// visualEvidenceRejectionNotice builds the task_review tool-result warning listing every
+// deterministically rejected screenshot by label and reason. It returns "" when none was rejected;
+// it never contains paths or machine ids. The wording states the marker the card carries without
+// claiming the card was already sent (a can_wait hold or an unavailable bot sends it later).
+func visualEvidenceRejectionNotice(ve *visualEvidence) string {
+	if ve == nil {
+		return ""
+	}
+	var items []string
+	for i, ss := range ve.Screenshots {
+		if i >= visualEvidenceMaxScreenshots {
+			break
+		}
+		code := visualScreenshotRejectCode(ss)
+		if code == "" {
+			continue
+		}
+		label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
+		if label == "" {
+			label = fmt.Sprintf("screenshot %d", i+1)
+		}
+		items = append(items, fmt.Sprintf("%q — %s", label, visualRejectReasonEnglish(code)))
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n\nVisual evidence warning: %d screenshot(s) could not be attached to the decision card: %s. "+
+		"Each dropped item is marked \"Image unavailable\" next to its label; the decision itself is unaffected. "+
+		"To show the image, write it under the task agent's working directory or the hub artifact root "+
+		"(or pass a valid img_key/preview_url) and call task_review again.",
+		len(items), strings.Join(items, "; "))
+}
+
+// taskReviewVisualRejectionNotice builds the task_review tool-result warning for a needs_user review.
+// After askConclusion the acceptance book holds the prepared evidence with per-screenshot rejection
+// codes (the normal card path). When the card was not prepared yet (a can_wait hold or the bot being
+// unavailable), classify the still-unresolved path screenshots with the same read-only checks the
+// upload path uses, so the Agent is told at review time instead of discovering an empty card later.
+// It never returns a notice when the privacy/isolation gate blocks the evidence.
+func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, fallback *visualEvidence) string {
+	var prepared *acceptAsk
+	if a, ok := s.askCopy(t.ID); ok {
+		prepared = &a
+	}
+	ve := fallback
+	if prepared != nil && prepared.VisualEvidence != nil {
+		ve = prepared.VisualEvidence
+	}
+	if ve == nil {
+		return ""
+	}
+	if n := visualEvidenceRejectionNotice(ve); n != "" {
+		return n
+	}
+	// Nothing rejected in the prepared copy. Prepare already touched every path screenshot it
+	// handled (img_key set or UploadError set, including transient timeout/upload_failed); only a
+	// path screenshot with no outcome at all was never prepared (can_wait hold, bot unavailable),
+	// so classify those read-only now without uploading or mutating the stored ask.
+	unresolved := false
+	for i, ss := range ve.Screenshots {
+		if i >= visualEvidenceMaxScreenshots {
+			break
+		}
+		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && strings.TrimSpace(ss.Path) != "" &&
+			strings.TrimSpace(ss.UploadError) == "" {
+			unresolved = true
+			break
+		}
+	}
+	if !unresolved {
+		return ""
+	}
+	gateAsk := prepared
+	if gateAsk == nil {
+		gateAsk = &acceptAsk{VisualEvidence: ve}
+	}
+	if s.askPolicyBlocked(ctx, t, gateAsk) {
+		return ""
+	}
+	// The probe is read-only classification for the tool result; bound it like the card preparation.
+	probeCtx, cancel := context.WithTimeout(ctx, visualEvidenceTotalTimeout)
+	defer cancel()
+	probe := ve.Clone()
+	for i := range probe.Screenshots {
+		if i >= visualEvidenceMaxScreenshots {
+			break
+		}
+		ss := &probe.Screenshots[i]
+		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || strings.TrimSpace(ss.Path) == "" {
+			continue
+		}
+		imgCtx, imgCancel := context.WithTimeout(probeCtx, visualEvidencePerImageTimeout)
+		_, _, code, err := s.readVisualScreenshotBytes(imgCtx, t, *ss)
+		imgCancel()
+		if err != nil && code != "" {
+			ss.UploadError = code
+		}
+	}
+	return visualEvidenceRejectionNotice(probe)
 }
 
 // HasAny reports whether ve carries at least one screenshot, metric comparison row, or valid link.
@@ -179,10 +331,14 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			item.PreviewURL = u
 		}
-		if ss.Path != "" {
+		if code := visualScreenshotRejectCode(ss); code != "" {
+			// Deterministically rejected bytes (#28548): tell clients the image is unavailable
+			// instead of handing them an image_url that can only 404 and vanishing silently.
+			item.Unavailable = true
+		} else if ss.Path != "" {
 			item.FileIndex = i + 1
 		}
-		if item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
+		if item.Unavailable || item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
 			out.Screenshots = append(out.Screenshots, item)
 		}
 	}
@@ -1120,10 +1276,16 @@ func visualScreenshotElements(l i18n.Lang, ve *visualEvidence, withHeading bool)
 		if caption != "" {
 			line += " — " + botcard.EscapeMarkdownSafe(caption)
 		}
+		if visualScreenshotRejectCode(ss) != "" {
+			// Deterministically rejected bytes (#28548): a short "Image unavailable" marker next
+			// to the label, never a path or machine id. A valid preview link still offers a way
+			// to inspect the capture.
+			line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable_badge"))
+		}
 		if hasPreview {
 			linkMD := "[" + botcard.EscapeMarkdownSafe(label) + "](" + safePreview + ")"
 			line += " · " + i18n.T(l, "assistant-reports.decision_visual_screenshot_fallback_link", i18n.Args{"link": linkMD})
-		} else {
+		} else if visualScreenshotRejectCode(ss) == "" {
 			line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable"))
 		}
 		pendingLines = append(pendingLines, line)
@@ -1326,6 +1488,9 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 		line := "- " + label
 		if capText := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
 			line += ": " + capText
+		}
+		if visualScreenshotRejectCode(ss) != "" {
+			line += " — " + i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable_badge")
 		}
 		if safeURL, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			line += " (" + safeURL + ")"
