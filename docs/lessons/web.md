@@ -1,5 +1,14 @@
 # Lessons: web UI and interactions
 
+## A suffix Range on an empty file is a malformed 206, not a failure (#28980)
+
+The hub serves files through Go's `http.ServeContent`. For a 0-byte file and `Range: bytes=-N` it answers `206` with
+`Content-Range: bytes 0--1/0`, `Content-Length: 0` and no body. Background tasks read a command's output that way and
+showed "Couldn't load output" for every command that had printed nothing yet. Accept exactly that answer, with no
+body, as empty output; a server that ignores Range and every other malformed range still fail. The mock hub
+answered such a file with `416`, so screenshots and UI tests could not show the bug: make a mock answer what the hub
+answers, not what a range handler ought to.
+
 ## Resolve source references before sending file paths to a node (#28699)
 
 Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
@@ -848,6 +857,10 @@ A background wake can reopen an exchange before its recap. Find the live exchang
 ## Optional sidebar entries need both setup and list results (#2934)
 
 A paged list can publish rows before its independent source-status request completes. Gate the optional Personal agents section on both results, not merely a loaded count, and keep its subscription mounted while hidden. An `agents` event that says the list changed (`session_ids: []`, which the hub sends when a source is added or removed, when its listing starts or stops failing, and for an extension's keyless `agentsrc.updated`) must reread source status as well as sessions in bounded mode; otherwise enabling a source leaves the entry hidden until a reload. An event naming sessions rereads only the sessions, and the status with them once it is a minute old (#7681): the status read asks every source's extension in turn, and a session's new message does not change it. Cold failures with no conversations stay hidden, while refresh errors for existing conversations retain their retry UI. Regress both result orders and live empty/setup transitions under StrictMode.
+
+## Edit the saved sidebar arrangement by group ID (#28869)
+
+An assistant switch changes the visible groups. Merge its group edits into the saved order by ID so other assistants' groups keep their titles, positions, and assignments. Legacy navigation replaces the whole `pages` object on a write. Carry along unedited fields, including another client's `more: false`, even when the Web sidebar does not use them to render.
 
 ## Report evidence is separate from report prose (#2554)
 
