@@ -130,7 +130,9 @@ describe("quiet supervision rendering", () => {
       });
       const card = host.querySelector("[data-role-activity-card]")!;
       const button = card.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-      expect(card.className).toContain("rounded-card bg-surface shadow-card");
+      expect(card.className).toContain("overflow-hidden rounded-card bg-surface shadow-card");
+      expect(button.classList.contains("bg-transparent")).toBe(true);
+      expect(button.className).not.toMatch(/\brounded-/);
       expect(button.textContent).toContain(t("chat-supervision.activity_review", { title: "Release notes" }));
       expect(button.querySelector(`[data-state="${state}"]`)).not.toBeNull();
       expect(card.querySelector("[data-supervision-task]")).toBeNull();
@@ -141,7 +143,15 @@ describe("quiet supervision rendering", () => {
       await act(async () => { await vi.dynamicImportSettled(); });
       expect(button.getAttribute("aria-expanded")).toBe("true");
       expect(button.querySelector("svg.rotate-180 path")).not.toBeNull();
-      expect(card.querySelector('[data-supervision-task] a')?.getAttribute("href")).toContain("todo_example");
+      const drawer = document.getElementById(button.getAttribute("aria-controls")!)!;
+      const task = drawer.querySelector("[data-supervision-task]")!;
+      expect(drawer.className).toContain("border-t border-line");
+      expect(task.className).not.toMatch(/rounded-card|bg-inset|shadow-hairline/);
+      expect(task.querySelector("header")?.classList.contains("border-b")).toBe(false);
+      expect(task.querySelector("h3 .rounded-full")).toBeNull();
+      expect(task.querySelector("a")?.getAttribute("href")).toContain("todo_example");
+      expect(task.querySelector('[data-supervision-section="report"]')?.classList.contains("border-t")).toBe(false);
+      expect(task.querySelector('[data-supervision-section="evidence"]')?.classList.contains("border-t")).toBe(true);
       expect(card.textContent).toContain("Checks passed");
       expect(host.querySelector("[data-answer]")?.textContent).toContain(answer.text);
       act(() => button.click());
@@ -278,6 +288,8 @@ describe("quiet supervision rendering", () => {
     await openTrace();
 
     const summary = host.querySelector("[data-supervision-summary]")!;
+    expect(summary.querySelector("[data-supervision-task]")?.className).toContain("rounded-card bg-inset");
+    expect(summary.querySelector("header")?.classList.contains("border-b")).toBe(true);
     expect(summary.textContent).toContain("Estimated check-in reached (6 min)");
     expect(summary.textContent).toContain("Example computer");
     const trace = host.querySelector("[data-supervision-input]")!;

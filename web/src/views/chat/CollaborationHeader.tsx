@@ -35,7 +35,7 @@ export function CollaborationHeader({
       <button type="button" aria-expanded={open} aria-controls={controls} onClick={onToggle}
         data-testid={title ? "role-activity-card-toggle" : undefined}
         className={cx("flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left text-label text-ink-2 hover:bg-hover focus-visible:outline-accent",
-          title ? "rounded-card" : "rounded-control")}>
+          title ? "bg-transparent focus-visible:-outline-offset-2" : "rounded-control")}>
         <span className="flex size-5 shrink-0 items-center justify-center"><StatusMark state={state} size="sm" label={false} /></span>
         {title ? <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
           <span title={title} className="w-full min-w-0 truncate text-meta leading-5 font-medium text-ink">{title}</span>

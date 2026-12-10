@@ -37,7 +37,6 @@ export const FADE = "[mask-image:linear-gradient(to_bottom,black_70%,transparent
 const ScheduledTaskMessage = lazy(() => import("./ScheduledTaskMessage"));
 const SystemEventSummaryText = lazy(() => import("./SystemEventSummaryCard"));
 const SupervisionInput = lazy(() => import("./SupervisionInput"));
-const SupervisionTasks = lazy(() => import("./SupervisionInput").then((module) => ({ default: module.SupervisionTasks })));
 
 /** Opens the conversation a relayed message came from (#23779). The lookup happens on press, not on every store
  *  change: first a session row with that id on any computer (the page names its machine), then the assistant's own
@@ -91,14 +90,14 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
     setOpen(true);
     return () => setOpen(false);
   });
-  return <section className="min-w-0 rounded-card bg-surface shadow-card" data-role-activity-card data-message-source="supervision" data-items={ids.join(" ")}>
+  return <section className="min-w-0 overflow-hidden rounded-card bg-surface shadow-card" data-role-activity-card data-message-source="supervision" data-items={ids.join(" ")}>
     <CollaborationHeader kind="role" roleActivity name={name} title={title} running={activity.live} failed={activity.failed}
       binding={roleActivityBinding(activity.launcher, activity.model)} open={open} controls={detail} onToggle={() => setOpen((value) => !value)} />
-    <div id={detail} hidden={!open} className="flex min-w-0 flex-col gap-2 border-t border-line px-3.5 py-2">
+    <div id={detail} hidden={!open} className="flex min-w-0 flex-col gap-2 border-t border-line px-3.5 py-2.5">
       {open && <>
         <Suspense fallback={null}>
-          {tasks && !msg.rawInput?.some((item) => item.full_size) ? <div data-supervision-input><SupervisionTasks tasks={tasks} sid={sid} /></div>
-            : msg.rawInput?.length ? <SupervisionInput items={msg.rawInput} mid={mid} sid={sid} />
+          {tasks || msg.rawInput?.length ? <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
+            tasks={msg.rawInput?.some((item) => item.full_size) ? undefined : tasks} />
             : <MarkdownOnDemand text={keepLineBreaks(input || msg.injected?.line || "")} mid={mid} small />}
         </Suspense>
         {conversation && <button type="button" className="self-start text-label text-accent-ink hover:underline"

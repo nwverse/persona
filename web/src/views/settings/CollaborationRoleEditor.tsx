@@ -170,6 +170,7 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
               )}
               {!inherit && <>
                 {uncovered && <p className="mb-2 text-label text-ink-2" data-role-fallback-hint>{t(bindings.length === 1 ? "settings-collaborationroles.fallback_hint" : "settings-collaborationroles.fallback_hint_ordered")}</p>}
+                {bindings.length > 1 && <p className={groupTitle}>{t("settings-collaborationroles.primary_setup")}</p>}
                 <RoleBinding manager={manager} role={role} binding={bindings[0]} providers={providers} busy={busy}
                   onChange={(patch) => patchBinding(bindings[0].key, patch)} />
                 {bindings.length > 1 && (

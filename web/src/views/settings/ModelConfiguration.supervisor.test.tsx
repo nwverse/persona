@@ -210,7 +210,9 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(editor.querySelector('input[type="checkbox"]')).toBeNull();
     expect(editor.textContent).toContain("Persona starts this role automatically");
     expect(editor.closest('[role="dialog"]')?.textContent).not.toContain("Delete role");
-    await act(async () => editor.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    const inherit = editor.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(inherit.getAttribute("aria-label")).toBe("Inherit main chat settings");
+    await act(async () => inherit.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
     expect(roleWrites).toEqual([{ revision: 6, launcher: "", inherit: true, display_name: "Supervise" }]);
@@ -238,9 +240,11 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await act(async () => { worker.click(); await vi.dynamicImportSettled(); });
     const editor = document.querySelector('[data-testid="collaboration-role-editor"]')!;
     expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("Add a fallback");
+    expect(editor.textContent).not.toContain("Primary setup");
     const add = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes("Add fallback"))!;
     await act(async () => add.click());
     expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("in order");
+    expect(editor.textContent).toContain("Primary setup");
     expect(editor.textContent).toContain("Fallback 1");
   });
 
