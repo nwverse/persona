@@ -352,7 +352,9 @@ func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus
 	if current.sameStatus(next) {
 		return false
 	}
-	c.presence = next
+	c.presence.PendingRestart = next.PendingRestart
+	c.presence.Capabilities = next.Capabilities
+	c.presence.Features = next.Features
 	return true
 }
 
