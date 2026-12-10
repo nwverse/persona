@@ -114,6 +114,8 @@ type busState struct {
 	live                   map[*busConn]struct{} // every open connection, handshake or not
 	current                map[string]*busConn   // the roster: identity id -> the connection whose handshake went through last
 	componentPrefixes      map[string]string     // prefix -> owning component identity id, sticky across reconnects until revoked
+	hangUpSeq              uint64
+	lastHangUp             map[string]uint64
 	stopping               bool
 	settingsCopyAdmissions sync.Map // settingsCopyAdmissionKey -> *settingsCopyAdmission
 	// Tests shorten these; zero is the protocol's (internal/bus).
@@ -208,9 +210,9 @@ type busPresence struct {
 	Deploy         string `json:"deploy,omitempty"`
 	Version        string `json:"version,omitempty"`
 	PendingRestart bool   `json:"pending_restart,omitempty"`
-	// Capabilities are what its manager.hello names (assistantwire.Capability*).
+	// Capabilities are the latest names from manager.hello or manager.status (assistantwire.Capability*).
 	Capabilities []string `json:"capabilities,omitempty"`
-	// Features are the loaded built-in modules' flags to expose through the hub hello.
+	// Features are the hello's flags, with the module subset updated by manager.status.
 	Features []string  `json:"features,omitempty"`
 	Since    time.Time `json:"since"`
 	// component is the immutable declaration from a component's latest hello.
@@ -305,6 +307,9 @@ func (h *Hub) busCaller(w http.ResponseWriter, r *http.Request, roles ...string)
 }
 
 func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
+	h.bus.mu.Lock()
+	beforeAuth := h.bus.hangUpSeq
+	h.bus.mu.Unlock()
 	ident, ok := h.busCaller(w, r, bus.RoleManager, bus.RoleComponent)
 	if !ok {
 		return
@@ -343,8 +348,8 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 		return h.busRequest(ctx, c, method, params)
 	}
 	c.peer.OnEvent = func(event string, params json.RawMessage) { h.busEvent(c, event, params) }
-	if !h.busAdd(c) {
-		_ = ws.Close(websocket.StatusGoingAway, "hub stopping")
+	if code, reason := h.busAdd(c, beforeAuth); code != 0 {
+		_ = ws.Close(code, reason)
 		return
 	}
 	defer h.busEnded(c)
@@ -453,6 +458,7 @@ type busHelloReply struct {
 	Managers []busManagerBrief `json:"managers"`
 	assistantwire.Hello
 	assistantwire.BusLanesHello
+	assistantwire.ManagerStatusHello
 	// Devices: hub.json's machines and what the manager that carries them needs (devices_handover.go); only to it.
 	Devices *devicewire.Config `json:"devices,omitempty"`
 }
@@ -521,7 +527,7 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 	devices := h.devicesHelloForConn(c.ident.ID, c, helloPending)
 	helloPending = false
 	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Hello: h.assistantHelloFor(ctx, c.ident.ID),
-		Devices: devices}
+		ManagerStatusHello: assistantwire.ManagerStatusHello{LiveManagerStatus: c.ident.Role == bus.RoleManager}, Devices: devices}
 	if c.ident.ID == assistantwire.AssistantID && p.Deploy != "child" { // elsewhere, or a service of its own
 		reply.LegacyConfig = h.legacyConfig()
 	}
@@ -554,6 +560,19 @@ func capabilityList(in []string) (out, cut []string) {
 // busAccept makes c its identity's current connection, and hangs up the one it replaces.
 func (p busPresence) where() *db.BusIdentity {
 	return &db.BusIdentity{Host: p.Host, MachineUID: p.MachineUID, OS: p.OS, Arch: p.Arch, Deploy: p.Deploy, Version: p.Version}
+}
+
+func (p busPresence) sameStatus(other busPresence) bool {
+	return p.PendingRestart == other.PendingRestart &&
+		sameFeatureNames(p.Capabilities, other.Capabilities) && sameFeatureNames(p.Features, other.Features)
+}
+
+// sameFeatureNames compares the distinct names in two announcements. Their order carries no meaning.
+func sameFeatureNames(a, b []string) bool {
+	if slices.Equal(a, b) {
+		return true
+	}
+	return len(a) == len(b) && !slices.ContainsFunc(a, func(name string) bool { return !slices.Contains(b, name) })
 }
 
 func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
@@ -602,7 +621,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 		if prevPresence.Host != p.Host || prevPresence.MachineUID != p.MachineUID || prevPresence.OS != p.OS ||
 			prevPresence.Arch != p.Arch || prevPresence.Deploy != p.Deploy || prevPresence.Version != p.Version {
 			h.busSeen(ctx, c.ident.ID, p.where())
-		} else if prevPresence.PendingRestart != p.PendingRestart || !slices.Equal(prevPresence.Capabilities, p.Capabilities) {
+		} else if !prevPresence.sameStatus(p) {
 			h.tellManagers()
 		}
 		return nil // a second handshake on the same connection
@@ -630,14 +649,19 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	return nil
 }
 
-func (h *Hub) busAdd(c *busConn) bool {
+func (h *Hub) busAdd(c *busConn, beforeAuth uint64) (websocket.StatusCode, string) {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	if h.bus.stopping {
-		return false
+		return websocket.StatusGoingAway, "hub stopping"
+	}
+	// A token looked up just before rotation must not connect after the
+	// rotation has already taken its snapshot of live connections.
+	if h.bus.lastHangUp[c.ident.ID] > beforeAuth {
+		return bus.CloseRevoked, "its token was replaced or revoked"
 	}
 	putEntry(&h.bus.live, c, struct{}{})
-	return true
+	return 0, ""
 }
 
 func (h *Hub) busEnded(c *busConn) {
@@ -681,7 +705,11 @@ func (h *Hub) busCurrent(c *busConn) bool {
 func (h *Hub) busConnOf(id string) *busConn {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
-	return h.bus.current[id]
+	c := h.bus.current[id]
+	if c != nil && c.replaced {
+		return nil
+	}
+	return c
 }
 
 // busRoster is who is connected now, by id.
@@ -855,9 +883,12 @@ func (h *Hub) notifyBusContext(ctx context.Context, id, event string, params any
 func (h *Hub) busHangUp(id string, code websocket.StatusCode, reason string) {
 	defer h.cutRelays(id, "")
 	h.bus.mu.Lock()
+	h.bus.hangUpSeq++
+	putEntry(&h.bus.lastHangUp, id, h.bus.hangUpSeq)
 	var cut []*busConn
 	for c := range h.bus.live {
 		if c.ident.ID == id {
+			c.replaced = true
 			cut = append(cut, c)
 		}
 	}

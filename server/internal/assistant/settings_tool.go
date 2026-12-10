@@ -71,8 +71,8 @@ type ownChange struct {
 	modelProfileWrite bool
 	profileAfter      map[string]models.ModelProfile
 	// applyChecksProposal marks an apply that re-reads current state and
-	// atomically checks the exact card revision itself. Rebuilding such an
-	// operation would move its revision baseline forward and hide a conflict.
+	// atomically checks the approved state itself. Rebuilding such an
+	// operation would move its comparison baseline forward and hide a conflict.
 	applyChecksProposal bool
 	// reversible is present only on the audited, exactly restorable settings. Its raw before-image distinguishes an
 	// unset pointer from an explicitly saved default; applyAutomatic checks it again under the settings write lock.
@@ -178,10 +178,11 @@ func (c *ownChange) card(l i18n.Lang) string {
 	return c.summary
 }
 
-func (s *Service) ownSettings() []ownSetting {
+func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	// A module's setting is listed only while its module is loaded (modules.go): its value stays stored, hidden.
+	modules := s.moduleKernel(ctx)
 	return slices.DeleteFunc(s.allOwnSettings(), func(o ownSetting) bool {
-		_, loaded := s.modules.Setting(o.Key)
+		_, loaded := modules.Setting(o.Key)
 		return moduleSettingKeys[o.Key] && !loaded
 	})
 }
@@ -191,6 +192,26 @@ var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weekly
 func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
 		get: s.moduleSettingGet(key), set: s.moduleSettingSet(key, cardKey, applied)}
+}
+
+func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	st := s.store()
+	replacement, err := settings.PrepareModuleReplacement(ctx, st, s.moduleKernel(ctx), raw)
+	if err != nil {
+		return nil, err
+	}
+	if replacement.Unchanged() && s.moduleRuntime.For(ctx).HotMatchesSwitch(replacement.SavedSwitch()) {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.modules_unchanged")}, nil
+	}
+	if st == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{applyChecksProposal: true, cardText: replacement.CardText, apply: func(ctx context.Context) (string, error) {
+		if err := s.moduleChanges.Replace(ctx, s.store(), replacement); err != nil {
+			return "", err
+		}
+		return replacement.SavedText(s.lang(ctx), s.moduleRuntime.Current().RestartRequired(replacement.SavedSwitch())), nil
+	}}, nil
 }
 
 func (s *Service) allOwnSettings() []ownSetting {
@@ -224,6 +245,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 			func(v *Settings) **bool { return &v.WaitUntil }),
 		s.offByDefaultBoolSetting("assistant.prompt_runtime_slim", "assistant-settings_tool.change_prompt_runtime_slim", getSet,
 			func(v *Settings) **bool { return &v.PromptRuntimeSlim }),
+		{Setting: settings.ManagerEntry(settings.ExtensionInstructionsModeKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode), nil
+			},
+			set: s.setExtensionInstructionsMode},
 		s.offByDefaultBoolSetting("assistant.conversation_topics_context", "assistant-settings_tool.change_conversation_topics_context", getSet,
 			func(v *Settings) **bool { return &v.ConversationTopicsContext }),
 		s.offByDefaultBoolSetting("assistant.conversation_topics_auto", "assistant-settings_tool.change_conversation_topics_auto", getSet,
@@ -561,7 +587,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
-	own := append(s.ownSettings(), s.modelGroupOwnSettings()...)
+	own := append(s.ownSettings(ctx), s.modelGroupOwnSettings()...)
 	return append(own, s.directionOwnSettings(ctx)...)
 }
 
@@ -1268,6 +1294,32 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
 		"assistant.supervised_tasks_quiet_unread is %v now.")
+}
+
+func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	mode, err := settings.ParseExtensionInstructionsModeSetting(raw)
+	if err != nil {
+		return nil, err
+	}
+	before := settings.NormalizeExtensionInstructionsMode(s.settings(ctx).ExtensionInstructionsMode)
+	if mode == before {
+		return &ownChange{summary: settings.ExtensionInstructionsModeKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, fmt.Errorf("no database on this manager")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_extension_instructions_mode", i18n.Args{"before": before, "after": mode})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.ExtensionInstructionsMode = mode; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return settings.ExtensionInstructionsModeKey + " is " + mode, nil
+		},
+	}, nil
 }
 
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
