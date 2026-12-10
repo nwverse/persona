@@ -1014,8 +1014,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	}
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(id)
 	if p == nil {
-		// An alias still owns this slot; only a genuine removal forgets its preferences.
-		if ps.reg.Get(id) == nil {
+		// An alias or dormant module still owns this slot.
+		if ps.reg.Get(id) == nil && !ps.reg.ModuleHeld(id) {
 			ps.forgetSandbox(ctx, id)
 		}
 		return nil, nil

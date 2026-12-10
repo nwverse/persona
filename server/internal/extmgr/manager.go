@@ -251,6 +251,7 @@ type Manager struct {
 	mapTiles         *mapTiles            // the map tiles routes' (map_tiles.go)
 	recalls          recallLocks
 	extensions       *extensions
+	moduleUpdates    sync.Mutex // orders module reconciliation with extension startup
 	moduleSwitch     atomic.Pointer[moduleswitch.Set]
 	hostCLIMu        sync.Mutex
 	hostCLIState     *hostCLIState
@@ -688,5 +689,12 @@ func (h *Manager) modules() moduleswitch.Set {
 
 // SyncModules applies the Assistant's published module choices, in the order of its settings writes.
 func (h *Manager) SyncModules(modules moduleswitch.Set) {
+	h.moduleUpdates.Lock()
+	defer h.moduleUpdates.Unlock()
 	h.moduleSwitch.Store(&modules)
+	select {
+	case <-h.started:
+		h.syncCacheMonitor()
+	default:
+	}
 }

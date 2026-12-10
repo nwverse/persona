@@ -121,9 +121,11 @@ func (s *Snapshot) SwitchView(sw settings.ModuleSwitch) assistantwire.ModuleSwit
 		loaded = append(loaded, mod.ID)
 	}
 	slices.Sort(loaded)
+	hot := s.kernel.HotModules()
+	slices.Sort(hot)
 	return assistantwire.ModuleSwitchView{
 		Enabled: append([]string{}, sw.Enabled...), Disabled: sw.Disabled, OptIn: settings.ModuleOptIns(s.kernel.OptIn()), Loaded: loaded,
-		RestartRequired: s.RestartRequired(sw),
+		RestartRequired: s.RestartRequired(sw), HotReload: hot,
 	}
 }
 
