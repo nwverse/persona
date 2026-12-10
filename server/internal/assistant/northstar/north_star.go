@@ -200,6 +200,8 @@ func (c *Component) RecordManagerSend(machine string, p map[string]any, res []by
 	c.RecordSendAsync(machine, id, op, originManager, main, outcome, code, msg)
 }
 
+// RecordSendAsync keeps a start or resume in the background (StartEventWrite), so the send it follows does not wait
+// for the record.
 func (c *Component) RecordSendAsync(machine, session, op, origin string, main bool, outcome, code, msg string) {
 	c.host.StartEventWrite(func() {
 		// Role lookup and the final write are one accepted unit: teardown must not cut it in half at a second scheduling gate.
@@ -864,6 +866,7 @@ type Brief struct {
 	YesterdayOK bool `json:"-"`
 }
 
+// BriefAt is the briefing's opening at now in loc: today until now, and yesterday until the same time.
 func (c *Component) BriefAt(ctx context.Context, now time.Time, loc *time.Location) Brief {
 	var b Brief
 	since := feedwindow.DayStart(now.In(loc))
@@ -1008,6 +1011,7 @@ func reasonText(l i18n.Lang, reason string) string {
 	return i18n.T(l, "assistant-north_star.reason_other", i18n.Args{"code": reason})
 }
 
+// Percent is a rate as the briefing and the self-check say it: 0.957 is "95.7%", 1 is "100%".
 func Percent(r float64) string {
 	return strings.TrimSuffix(strings.TrimSuffix(strconv.FormatFloat(r*100, 'f', 1, 64), "0"), ".") + "%"
 }
