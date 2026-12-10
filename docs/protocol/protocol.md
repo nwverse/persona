@@ -2792,6 +2792,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | POST | `/api/v1/assistant/directions` | Create an outside reporting direction (#8236), without a Persona conversation: `{"name","project","machine_id"?,"session_id"?}` → `{"leader"}` in the same shape as `GET /api/v1/assistant/leaders`. Both name and an existing knowledge-base project are required. Machine and session must be supplied together and name an existing coding Agent on this manager, not an assistant conversation; omit both for a targetless direction. The server generates an opaque `dir_…` id and commits the ordinary direction record, current membership and outside binding atomically. At most 20 current directions; an existing active binding for the same Agent is 409. Creation starts no model turn, conversation or to-do and does not aggregate the Agent's linked to-dos. Full devices or extensions granted `leaders.write`; a read-only role or missing scope 403; invalid input 400; unavailable storage 503. The external Agent does not become the leader or supervisor |
 | POST | `/api/v1/assistant/directions/{id}/progress` | Replace a current direction's progress, conversation-backed or outside: `{"reached"?,"doing"?,"needs_you"?,"links"?}` → `{"leader"}`. At least one text field must be non-empty; links alone are not a report. Omitted text fields become empty, and all sources share `leader_progress` normalization (one-line text, bounded parts, trimmed/deduplicated links, at most five). A durable report appears in `GET /api/v1/assistant/leaders` and emits `leader.report` kind `progress`; a failed save changes no cache and emits no event. Unknown or ended direction 404, invalid input 400, persistence failure 503. Full devices or extensions granted `leaders.write`; read-only roles and `leaders.read` alone 403. `leaders.write` does not imply `leaders.read`, which remains required for GET and leader events |
 | POST | `/api/v1/assistant/conversations/{id}/quiet-messages` | Leave a quiet bookkeeping note in a managed assistant conversation (`{id}`, or `"main"` for the main conversation) without waking the model (#22439, feature `quiet_external_messages`): `{"text","from_title"?,"from_session"?{"machine_id","session_id"},"idempotency_key"?}` (32 KiB body limit; `text` trimmed non-empty ≤4000 runes with terminal control chars stripped; `from_title` single-line ≤100 runes; `from_session` read-only reference pair; `idempotency_key` 1–128 chars `[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}`) → 202 Accepted (or 200 OK when `deduplicated: true`) `{"kept":true,"deduplicated","conversation_id","queued_count","expires_at"?}`. Stored in `relayState.Later` (`external_quiet_note`) with an external sub-quota of 10 inside the 20-item cap so internal `conversation_send` and `DeferredWake` entries are never crowded out, strict external provenance (never owner authorship), sliding-window rate limits (15 per `(caller, target)` / 30 per caller per 10 minutes), and immediate composer queue-strip publication. Full devices, or extensions / scoped devices explicitly granted `conversations.quiet_write` (protected-space isolation: targets in a protected space or whose space cannot be verified answer 404). Errors: 400 `invalid_params`, 403 `full_access_required` / `permission_denied`, 404 `conversation_not_found`, 409 `side_chat_readonly` / `direction_no_conversation` / `conversation_unavailable`, 429 `rate_limited` (with `Retry-After` and `retry_after`), 503 `relay_unavailable` |
+| POST | `/api/v1/assistant/conversations/{id}/relays/deliver` | Owner-only (full access, no extension) delivery of kept quiet/deferred relays. No body. Returns 200 `{"queued_count":N}`: N kept messages atomically admitted to the durable relay queue, not completed model turns. Idle receivers wake; busy receivers wait for their current turn. Cancels the promoted `wake_by` waits and publishes session state. Empty/repeated requests return zero. 403 for restricted credentials, 404 for unavailable/non-assistant/archived targets, 409 for in-flight/reserved delivery or revision conflicts. Persistence failures retain the messages. |
 | GET | `/api/v1/assistant/dispatch-policy` | The assistant's dispatch policy: `{"dispatch_policy":{"rules":[{"conversation_class","deny":["task_plan"|"agent_start"|"start_conversation"|"send_to_main"|"send_to_leader"],"message"?}],"expires_at"?}}`. A conversation class is `main`, `leader`, `background_supervisor`, `scheduled` (a scheduled task's own conversation) or `other`; with no policy in force the answer is `{"dispatch_policy":{"rules":[]}}`. Full credentials, or an extension token granted `assistant.dispatch_policy`. See "Dispatch policy" below |
 | PUT | `/api/v1/assistant/dispatch-policy` | Replace the dispatch policy with `{"dispatch_policy":{…}}`; empty `rules` clears it (`{"rules":[]}`). A full-credential write may omit `expires_at`; an extension write must name an `expires_at` no more than one hour ahead (a past or later one is 400), so a stopped or uninstalled extension leaves nothing in force. An unknown class or action, a repeated class, an empty `deny` or an over-long `message` is 400; read-only devices are 403. The same field may be written with `PUT /api/v1/assistant` (full credentials, expiry optional). Full credentials, or an extension token granted `assistant.dispatch_policy`; see "Dispatch policy" below |
 | GET / PUT | `/api/v1/assistant/dispatch-guard` | The explicit-target dispatch guard: `{"dispatch_guard":{"enabled","expires_at"?,"targets":[{"machine_id","session_id","deny"}]}}`, where `deny` may contain only `task_plan`, `agent_start`, `conversation_new` and `conversation_send`. Empty `targets` clears it; `enabled:false` or an expired policy is inert. Full credentials, or an extension token granted `dispatch.guard`. An extension-written enabled policy must expire within one hour; read-only devices and unscoped extensions are 403. See "Explicit dispatch guard" below |
@@ -3363,6 +3364,7 @@ by `X-Persona-Manager` or `manager`. Older Hubs and Managers answer 404 for rout
 
 | Method | Route | Contract |
 | --- | --- | --- |
+| GET | `/api/v1/assistant/capabilities/inspect` | On-demand inspection of one `kind=tool` or `kind=skill` by `name`. |
 | GET | `/api/v1/assistant/capabilities/usage` | `window=7d` (default) or `30d`. `scene=all` (default), `main`, `leader`, `ordinary`, or `space`. Returns `items`, `totals`, the inclusive UTC date range, `eager_context_bytes`, and `recommended_budget_bytes`. |
 | GET | `/api/v1/assistant/capabilities/pinning` | Returns `overrides` with the saved choices in this Manager. |
 | PUT | `/api/v1/assistant/capabilities/pinning` | Accepts `{kind,name,scene?,mode}`, `{updates:[...]}`, or `{reset_all:true}`. Commits the complete change and returns `overrides`. |
@@ -3386,15 +3388,44 @@ name, description, and input schema, in the same units as the scene budget. Both
 can be `eager`, `folded`, or `excluded`. `default_state` applies the `loading_scene` policy before any
 `assistant.capability_pinning` overrides. Rows with no execution have no `last_used_at`. Rates are fractions of total
 calls, with zero for an empty row.
-Persona tool rows carry a compact `description` when their current definition supplies one. `visibility_disabled`
-reports whether the owner visibility policy for `loading_scene` denies the tool or leaves it out of an allowlist.
-Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this field. An unreadable
-policy leaves the field absent.
+Persona tool rows carry a compact `description` when their current definition supplies one. `visibility` is `allowed`
+when the owner visibility policy for `loading_scene` permits the tool, or `disabled` when it denies the tool or leaves
+it out of an allowlist. Space uses the Ordinary role. Session-specific rules and S2 exclusions are independent of this
+field. During rolling upgrades, known decisions also emit `visibility_disabled: false` for `allowed` and
+`visibility_disabled: true` for `disabled`. Readers prefer `visibility` when present and fall back to the legacy
+boolean only when it is absent. An unreadable policy leaves both fields absent, as do non-Persona-tool rows.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available
 budget. An eager tool with zero calls can be suggested for folding once the window has at least five calls overall.
 High-sensitivity tools and unavailable tools receive no suggestion.
+
+#### Inspect a tool or skill
+
+Tool inspection accepts the usage endpoint's `scene` values. Omitted `scene` and `all` use `loading_scene: "main"`.
+The response carries `kind`, `name`, `source`, the loading states, `pin_override`, `sensitive_locked`, the complete
+`description` and `input_schema` as an indented JSON string. An unknown tool returns `404 capability_tool_unknown`.
+In `breakdown`, `total_bytes` uses the same compact tool-definition size as Usage, including the name and JSON framing.
+`description_bytes` counts the top-level description's UTF-8 bytes. `schema_bytes` counts the compact `inputSchema`
+value. `schema_description_bytes` counts the UTF-8 bytes of nested description strings, including the schema's own
+description, and `schema_structure_bytes` is the rest of `schema_bytes`. `properties` reports top-level property
+`name`, `type`, `required`, `description`, and approximate compact `bytes` including its JSON key. Properties are
+ordered by size descending, then by name.
+
+Skill inspection defaults to `scope=shared` on the selected Manager's Assistant computer. It uses the shared inventory's
+precedence and reports `source` as `builtin`, `extension`, or `user`. Built-ins show their embedded source files.
+`scope=cli` requires `machine_id` and `launcher` and uses the same discovery as `GET /api/v1/assistant/skills` for that
+launcher. It reports `source: "cli"`. An ambiguous CLI skill name returns `unavailable`.
+
+`file` defaults to `SKILL.md`. It may name that file or a visible file under `references/`, using a clean slash-separated
+path with up to eight components beneath `references`. The Node confines reads to the discovered skill directory.
+The response includes `files` with `{path,size_bytes}` and `total_bytes` for the listed files. The list has up to 100
+readable text files, with `SKILL.md` first and the remaining paths in lexical order. The scan visits at most 512
+reference entries. `active_file` identifies the returned UTF-8 `content`, bounded to 256 KiB and ending on a character boundary.
+For larger files, the returned prefix determines whether the file is text, `content_bytes` carries the original size,
+and `truncated` is true. Skill lookups return HTTP 200 with `status` set to `ready`, `not_found`, `offline`, or
+`unavailable`. `status_text` explains unsuccessful lookups in the request language. An older Node is `unavailable`.
+Invalid parameters return HTTP 400. Both inspection variants carry `Cache-Control: no-store`.
 
 ## External source bindings
 
@@ -5558,8 +5589,9 @@ the video shows as a card above the input box (reading → compressing if needed
 ### Continuity of items
 
 Assistant history pages can come from the manager's durable store (#11936). A database response preserves the
-source `history` and source sequence numbers; top-level `partial:true` means coverage, payload completeness or offline freshness is
-uncertain. An incomplete stored item carries `stored:{complete:false,source_bytes,machine_id,session_id,history,item_id}`.
+source `history` and source sequence numbers; top-level `partial:true` means coverage is missing or the end is uncertain
+(including offline freshness). Truncated payloads alone do not make a page partial: each incomplete stored item carries
+`stored:{complete:false,source_bytes,machine_id,session_id,history,item_id}`.
 The tuple is a runtime source reference for the existing full-item/image routes, not a file path or a guarantee
 of offline retrieval. `source_bytes` counts the normalized JSON received; it may itself be a runtime preview.
 `full_size` and lazy-image metadata retain their existing meanings. Strict exports and user-input projections
@@ -6262,6 +6294,7 @@ hub → node requests:
 | event `launchers.changed` | node → manager `{}`: an opted-in local adapter's sanitized inventory or stale status changed. The manager invalidates that machine's model cache and refreshes its existing launcher snapshot in the background; this event grants no execution authority and does not restart conversations. |
 | `session.skills` | Manager-owned `{session_id,skill_owner}` → the versioned ordinary Agent catalog above. Derives live Claude terminal launcher/cwd/profile, or the uniquely owning Codex app-server and its actual home/cwd/connection. Reads do not join or resume threads. `session.send` validates explicit leading skill contexts before delivery; Claude receives exact-file instructions, Codex native typed skill input. Plain text requires no catalog. Unsupported nodes must not receive selected references as literal text. |
 | `skills.list` | `{cwd?}` → `{skills: [{name, description, source}]}`: the legacy prepared inventory, unchanged. Optional manager-owned catalog mode `{catalog:true,skill_owner,machine_id,cwd,session_id?,launcher?,runtime?,config_dir?}` → `{catalog_version:1,skills:[{id,name,description?,source}],complete}` resolves the actual supported execution environment; paths stay on the node. The new manager requires `catalog_version:1` so an old node's legacy inventory is not mistaken for a complete runtime catalog. See `docs/assistant/assistant.md` ("Explicit skill mentions"). |
+| `skills.inspect` | `{scope,name,file,cwd,launcher?,config_dir?,skill_owner?,machine_id?}` → one skill's inspection manifest and selected text. The Manager supplies the Assistant directory and resolved launcher configuration. The Node looks up `name` in the requested catalog and keeps physical paths local. |
 | `skills.import` | Manager-only `{dir,scope,op,archive?:base64,reference?}` → skill import result (REST above). `dir` is the server-derived assistant state directory; `scope` binds assistant and machine. Strict fields and directory/scope agreement are required. The node resolves the existing user skills directory, validates/stages in isolation and atomically adds a new safe name; preview/cancel/install/unchanged-new-only Undo/status use bounded ten-minute in-memory receipts. The original preview key remains an alias for the installed/undone outcome until expiry or node restart. No arbitrary-path management, script execution or runtime/model call. |
 | `dirs.list` | `{path}` → same as REST |
 | `workspaces.list` | `{}` → `{workspaces:[Workspace],errors?:[{source,error}]}`; Workspace is the same as in "Workspace board"; the node omits machine_id, and id/source_id are host-local IDs. Includes spaces with no running Agent, saved Codex projects and Claude Desktop folders without a terminal engine, but not the computer's home space, the workspace of the user's own shells (the one `panes.list` marks `role: "home"`; herdr's own `~` workspace is an ordinary row, [terminal.md](../integrations/terminal.md) "Home space"). Scoped nodes do not enumerate desktop projects. Each source reports errors separately; if all fail it returns an RPC error and must not pretend to be an empty success. Sources not running on this computer (`host.ErrNotRunning`: Orca not open, botmux has no daemon or is too old to have `observe`) count as having no workspaces, not an error; if only non-running sources exist, it returns an empty list. An engine runtime that keeps workspaces (Paseo, `caps.workspaces`, #6295) is a source too: its `runtime.workspaces` rows, with the runtime id as `source`, `project_id` / `project_name` its space, `project_path` the repository's main checkout, `is_main` true for a main checkout, `workspace_kind` `git` or `folder`, and `owned` true on a worktree the runtime made (the only rows Delete worktree is offered for, #6297); while it is not connected it lists none |
