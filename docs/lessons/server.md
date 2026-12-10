@@ -997,6 +997,12 @@ synchronizes the observation without fixed sleeps or a shared request counter.
 Even inside `synctest`, new `time.Sleep` calls fail the repository's sleep ratchet;
 run `scripts/ci/guards.sh` as well as the server build and race checks.
 
+## Read development update metadata from the pinned commit (#28705)
+
+A shallow `blob:none` fetch still downloads the commit's trees. Fetch the SHA captured by `ls-remote` with `tree:0`
+and read its committer date with `git log -1 --format=%cI <sha>`. Even `git show -s` can ask the promisor remote for a
+missing tree. Check the metadata repository's object store after the timestamp read to catch either source of tree downloads.
+
 ## Model connection tests must match the runtime (#1732)
 
 A successful connection probe can still hide a request the model server will reject: exercise the same output-token field and its narrowly scoped fallback as the runtime. Parse SSE events rather than individual `data:` lines, including multiline events and CRLF, and test empty, truncated, refused, and errored replies separately.
@@ -3767,3 +3773,13 @@ Check that the connection still owns the manager ID while holding the roster loc
 replace it after event dispatch checks it. Release the lock before invalidating the apps' roster. Feature reads
 can reacquire that lock through `busRoster()`. Clients reread the affected manager's entry, and client hello and
 initial Node configuration take their module flags from the default manager.
+
+
+## Verify each part of resident node recovery separately (#28492)
+
+- A manager reconnect test should keep a registered runtime stream open and verify the socket bindings through
+  transport resume, session replacement and standby. A repeated ping can succeed after a rebind, so compare the
+  original bindings and count filesystem mutations when checking ownership.
+- With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
+  request independently. For exec, also check runner identity and the applied cursor across both images. A probe
+  that accepts a connection during descriptor validation can consume a real client from the inherited backlog.

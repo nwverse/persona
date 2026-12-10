@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/idleness"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -201,7 +202,7 @@ func TestManagerRunFollowsRedeployWhenIdle(t *testing.T) {
 	out, runs, err := runBoundInTest(
 		t, dir,
 		map[string]string{"PERSONA_ASSISTANT_DEPLOY": assistant.DeployService},
-		func(context.Context) assistant.IdleReport { return idleOf(true, "") },
+		func(context.Context) idleness.Report { return idleOf(true, "") },
 		func(bool) { pendingCalls.Add(1) },
 		func(int) { write(goodBinary+"# v2\n", 0o755) },
 		nil,
@@ -259,7 +260,7 @@ func TestManagerRunBusyReportsPendingRestartThenExitsOnIdle(t *testing.T) {
 		}
 	}
 	var lastIdle atomic.Bool // what the manager was last told: it exits only after an idle answer
-	idle := func(context.Context) assistant.IdleReport {
+	idle := func(context.Context) idleness.Report {
 		if busy.Load() {
 			lastIdle.Store(false)
 			if busyChecks.Add(1) >= 6 {
@@ -315,7 +316,7 @@ func TestManagerRunBusyRevertedClearsPendingRestart(t *testing.T) {
 	out, runs, err := runBoundInTest(
 		t, dir,
 		map[string]string{"PERSONA_ASSISTANT_DEPLOY": assistant.DeployService},
-		func(context.Context) assistant.IdleReport { return idleOf(false, "busy") },
+		func(context.Context) idleness.Report { return idleOf(false, "busy") },
 		func(v bool) { pendingCh <- v },
 		func(int) {
 			write(goodBinary+"# v2\n", 0o755)
@@ -372,7 +373,7 @@ func TestManagerRunRejectsInvalidReplacementBinary(t *testing.T) {
 	out, runs, err := runBoundInTest(
 		t, dir,
 		map[string]string{"PERSONA_ASSISTANT_DEPLOY": assistant.DeployService},
-		func(context.Context) assistant.IdleReport { return idleOf(true, "") },
+		func(context.Context) idleness.Report { return idleOf(true, "") },
 		func(bool) { pendingCalls.Add(1) },
 		func(int) {
 			write(goodBinary+"# non-exec\n", 0o644)
@@ -443,7 +444,7 @@ func TestManagerRunRestartLoopGuard(t *testing.T) {
 			h.PendingRestart(func(bool) { pendingCalls.Add(1) })
 		}
 		if h.Ready != nil {
-			h.Ready(func(context.Context) assistant.IdleReport { return idleOf(true, "") })
+			h.Ready(func(context.Context) idleness.Report { return idleOf(true, "") })
 		}
 		go func() {
 			ticker := time.NewTicker(5 * time.Millisecond)
@@ -506,7 +507,7 @@ func TestManagerRunUnsupervisedReexecsWhenIdle(t *testing.T) {
 	out, runs, err := runBoundInTest(
 		t, dir,
 		map[string]string{}, // PERSONA_ASSISTANT_DEPLOY unset
-		func(context.Context) assistant.IdleReport { return idleOf(true, "") },
+		func(context.Context) idleness.Report { return idleOf(true, "") },
 		nil,
 		func(run int) {
 			if run == 1 {
@@ -533,7 +534,7 @@ func TestManagerRunReverifyFailureAfterStopResumes(t *testing.T) {
 	out, runs, err := runBoundInTest(
 		t, dir,
 		map[string]string{"PERSONA_ASSISTANT_DEPLOY": assistant.DeployService},
-		func(context.Context) assistant.IdleReport {
+		func(context.Context) idleness.Report {
 			if swapped.CompareAndSwap(false, true) {
 				// Corrupt the binary right before signaling idle, so post-stop re-verification fails.
 				write("#!/bin/sh\nexit 3\n", 0o755)

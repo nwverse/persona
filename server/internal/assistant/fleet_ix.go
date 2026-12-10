@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -1576,7 +1577,7 @@ func (s *Service) resolveApproved(ctx context.Context, id string, r proto.Resolu
 }
 
 func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Resolution, approver *assistantwire.HandoffApprover, expected *time.Time) error {
-	if strings.HasPrefix(id, outboundSettingsCardPrefix) {
+	if ownerSettingsCardID(id) {
 		return s.resolveOutboundSettingsCard(ctx, id, r)
 	}
 	if mine, err := s.sessionReviewResolve(ctx, id, r, approver); mine {
@@ -1625,7 +1626,7 @@ func (s *Service) resolveAnswer(ctx context.Context, id string, r proto.Resoluti
 
 func (s *Service) resolveAnswerAt(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
 	approver *assistantwire.HandoffApprover, expected *interactionExpectation) error {
-	if strings.HasPrefix(id, outboundSettingsCardPrefix) {
+	if ownerSettingsCardID(id) {
 		return errOutboundOwnerAnswer
 	}
 	return s.logicalInteractionAnswer(ctx, id, r, func() error {
@@ -2419,7 +2420,7 @@ var errReservedCard = errors.New("the tool names " + proto.SecretRunTool + ", " 
 func reservedCard(ix proto.Interaction) bool {
 	return ix.ToolName == proto.SecretRunTool || ix.ToolName == proto.SecretHandoffTool || ix.ToolName == proto.CommandInputTool ||
 		strings.HasPrefix(ix.ID, proto.ApprovalMirrorIDPrefix) ||
-		strings.HasPrefix(ix.ID, outboundSettingsCardPrefix)
+		ownerSettingsCardID(ix.ID)
 }
 
 // askHub is fleet.ask: a card one of the hub's own features asks (a mail send, Cua's apps, persona_settings),
@@ -2480,10 +2481,10 @@ const maxAlwaysKeys = 32
 // card for one of Persona's own MCP tools (personaToolTitle).
 func nodeCard(ix proto.Interaction, remembers, confirms, assistant bool) proto.Interaction {
 	ix.AlwaysHonored, ix.ToolTitle, ix.ToolNameTitle = nil, "", ""
-	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && !confirms && !assistant) {
+	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && len(ix.FamilyKeys) == 0 && !confirms && !assistant) {
 		return ix
 	}
-	kept := remembers && !confirms && alwaysCard(ix)
+	kept := remembers && !confirms && larkfamily.Rememberable(ix, alwaysCard(ix))
 	ix.AlwaysHonored = &kept
 	return ix
 }
@@ -2707,31 +2708,30 @@ func (s *Service) isInboxWholeBashAlways(ctx context.Context, ix proto.Interacti
 		s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, true)
 }
 
-// alwaysAllowed: every key ix names was granted with "Always allow in this session" in its conversation.
+// alwaysAllowed answers a permission card from the session Always scope or the global command-family scope; the
+// Lark send backstop and both-store resolution live in larkfamily (#28424).
 func (s *Service) alwaysAllowed(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool) {
-	st := s.fleetStore()
-	if st == nil || !alwaysCard(ix) || s.isInboxWholeBashAlways(ctx, ix) {
+	if s.isInboxWholeBashAlways(ctx, ix) {
 		return proto.Resolution{}, false
 	}
-	ok, err := st.AlwaysAllowed(ctx, ix.SessionID, ix.AlwaysKeys)
+	scope, err := larkfamily.Resolve(ctx, s.fleetStore(), larkfamily.FamilyStoreOf(s.store()), ix, alwaysCard(ix))
 	if err != nil {
-		s.logf("[%s] 本会话总是允许: %v", ix.MachineID, err)
+		s.logf("[%s] always allowed: %v", ix.MachineID, err)
 		return proto.Resolution{}, false
 	}
-	if !ok {
+	if scope == "" {
 		return proto.Resolution{}, false
 	}
-	s.logf("[%s] %s allowed: 本会话总是允许 in this conversation", ix.MachineID, ix.ToolName)
+	s.logf("[%s] %s allowed: %s", ix.MachineID, ix.ToolName, scope)
 	yes := true
 	return proto.Resolution{Allow: &yes, Always: true, Remembered: true}, true
 }
 
-// keepAlways keeps what a card answered with "Always allow in this session" grants, then answers the conversation's other cards
+// keepAlways keeps what a card answered with "Always allow" grants, then answers the conversation's other cards
 // waiting meanwhile that it covers now (parallel tool calls ask at once). It runs before the hook hears the answer,
 // so each database call is bounded by historyTimeout: a grant that cannot be kept is only logged.
 func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
-	st := s.fleetStore()
-	if st == nil || !alwaysCard(ix) || r.Allow == nil || !*r.Allow || !r.Always {
+	if r.Allow == nil || !*r.Allow || !r.Always || !larkfamily.Rememberable(ix, alwaysCard(ix)) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
@@ -2739,17 +2739,15 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 		cancel()
 		return
 	}
-	err := st.AllowAlways(ctx, ix.SessionID, ix.ToolName, ix.AlwaysKeys)
-	cancel()
-	if err != nil {
-		s.logf("[%s] keep 本会话总是允许: %v", ix.MachineID, err)
-		return
+	if err := larkfamily.PersistKeep(ctx, s.fleetStore(), larkfamily.FamilyStoreOf(s.store()), ix, alwaysCard(ix)); err != nil {
+		s.logf("[%s] keep always: %v", ix.MachineID, err)
 	}
+	cancel()
 	s.fleet.mu.Lock()
 	var waiting []proto.Interaction
 	for _, p := range s.fleet.interactions {
 		if p.ix.ID != ix.ID && p.ix.SessionID == ix.SessionID && p.ix.MachineID == ix.MachineID &&
-			p.local == nil && !p.codex && !p.claimed && alwaysCard(p.ix) && (p.ix.AlwaysHonored == nil || *p.ix.AlwaysHonored) {
+			p.local == nil && !p.codex && !p.claimed && larkfamily.Rememberable(p.ix, alwaysCard(p.ix)) && (p.ix.AlwaysHonored == nil || *p.ix.AlwaysHonored) {
 			waiting = append(waiting, p.ix)
 		}
 	}
