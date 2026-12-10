@@ -286,3 +286,69 @@ func agyAPIErrorItems(items []proto.Item) int {
 	}
 	return count
 }
+
+func TestAgyTurnScreenErrorVersionAdvancesPastRetentionCap(t *testing.T) {
+	old := agyScreenErrorReadFn
+	t.Cleanup(func() { agyScreenErrorReadFn = old })
+	now := time.Date(2026, 12, 9, 5, 49, 22, 0, time.UTC)
+	n := &Node{}
+	bound := func() bool { return true }
+	var prevRev int64
+	for i := range agyScreenErrorsKept + 2 {
+		inputSeq := (i + 1) * 4
+		errIndex := inputSeq // step.seq = errIndex + 1 = inputSeq + 1
+		agyScreenErrorReadFn = func(*Node, context.Context, string, int) (string, error) {
+			return agyErrorScreen(agyTestID, errIndex), nil
+		}
+		turn := agyTurnEvidence{inputSeq: inputSeq, lastSeq: inputSeq, inputAt: now}
+		if !n.agyScreenErrorOf("wJ:p1", agyTestID, proto.StatusIdle, turn, true, now.Add(time.Minute), bound) {
+			t.Fatalf("error %d was not kept", i+1)
+		}
+		got, rev := n.agyTurnScreenError(agyTestID, turn)
+		if got.turnErrorKind != proto.TurnErrorUsageLimit {
+			t.Fatalf("error %d: turnErrorKind = %q", i+1, got.turnErrorKind)
+		}
+		if rev <= prevRev || rev != int64(i+1) {
+			t.Fatalf("error %d: screen-error rev = %d (prev %d), want %d", i+1, rev, prevRev, i+1)
+		}
+		prevRev = rev
+	}
+	steps, version := n.agyScreenErrorSteps(agyTestID)
+	if len(steps) != agyScreenErrorsKept || version != agyScreenErrorsKept+2 {
+		t.Fatalf("kept %d steps at version %d, want %d steps at version %d", len(steps), version, agyScreenErrorsKept, agyScreenErrorsKept+2)
+	}
+}
+
+func TestAgyTurnWithScreenErrorGapAndSystemWakeActivity(t *testing.T) {
+	at := time.Date(2026, 12, 9, 5, 49, 22, 0, time.UTC)
+	t.Run("gap_bound", func(t *testing.T) {
+		turn := agySilentTurn(at) // inputSeq = 3, lastSeq = 3
+		// Exactly at the gap limit (seq = 3 + agyScreenErrorGap) still attaches.
+		atLimit := turn.withScreenError(agyScreenErrorStep(agyTestID, turn.inputSeq+agyScreenErrorGap-1, agyScreenQuota, at))
+		if atLimit.turnErrorKind != proto.TurnErrorUsageLimit {
+			t.Fatalf("error at gap limit was ignored: %+v", atLimit)
+		}
+		// Beyond the gap limit (e.g. retained error from before a rewind) must not attach.
+		tooFar := turn.withScreenError(agyScreenErrorStep(agyTestID, turn.inputSeq+agyScreenErrorGap, agyScreenQuota, at))
+		if tooFar.turnError != "" {
+			t.Fatalf("error beyond agyScreenErrorGap attached to earlier turn: %+v", tooFar)
+		}
+	})
+
+	t.Run("system_wake_clears_activity", func(t *testing.T) {
+		// Non-explicit USER_INPUT (e.g. SYSTEM_WAKE) starts a new turn and must clear previous turn's activity.
+		created := at.UTC().Format(time.RFC3339Nano)
+		zero, one, two := 0, 1, 2
+		ev := summarizeAgyTurn([]agyStep{
+			{Index: &zero, seq: 1, Type: "USER_INPUT", Source: "USER_EXPLICIT", Content: "check repo", CreatedAt: created},
+			{
+				Index: &one, seq: 2, Type: "PLANNER_RESPONSE", Status: "DONE", CreatedAt: created,
+				ToolCalls: []*agyToolCall{{Name: "run_command", Args: []byte(`{"CommandLine":"git status"}`)}},
+			},
+			{Index: &two, seq: 3, Type: "USER_INPUT", Source: "SYSTEM_WAKE", Content: "timer fired", CreatedAt: created},
+		})
+		if ev.activity != "" || ev.activityWords != "" {
+			t.Fatalf("SYSTEM_WAKE leaked previous turn activity: activity=%q words=%q", ev.activity, ev.activityWords)
+		}
+	})
+}
