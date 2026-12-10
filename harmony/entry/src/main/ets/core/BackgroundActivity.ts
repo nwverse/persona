@@ -83,7 +83,8 @@ function answerBullets(text: string): string[] {
 
 /** Recognize the complete owner answer receipt in a trusted Persona notice from an older hub. */
 function historicalCardAnswer(item: TranscriptItem, persisted: JsonObject | null | undefined): boolean {
-  if (item.from || persisted === null || (item.client_msg_id && !relayID.test(item.client_msg_id))) return false;
+  const clientId = item.client_msg_id;
+  if (item.from || persisted === null || (clientId && (typeof clientId !== 'string' || !relayID.test(clientId)))) return false;
   let body = item.text || '';
   for (let prefix = leadingContext.exec(body); prefix; prefix = leadingContext.exec(body)) {
     body = body.slice(prefix[0].length);
@@ -105,7 +106,8 @@ function backgroundInput(item: TranscriptItem): boolean {
   const body = item.text || '';
   const explicit = object(item.source);
   const persisted = persistedSource(body);
-  const hasRelayID = !!item.client_msg_id && relayID.test(item.client_msg_id);
+  const clientId = item.client_msg_id;
+  const hasRelayID = typeof clientId === 'string' && relayID.test(clientId);
   const source = explicit || ((!item.client_msg_id || hasRelayID) && !item.from ? persisted : undefined);
   const injected = object(item.injected);
   if (source?.owner_subscribed === true || source?.owner_quoted === true) return false;

@@ -25,6 +25,13 @@ import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
 import { Disclosure, DisclosureChevron } from './Disclosure';
 
+const VERDICT_LABELS = new Map<string, string>([
+  ['accepted', 'phone_todo_row_accepted'],
+  ['rework', 'phone_todo_review_rework'],
+  ['needs_user', 'phone_todo_review_needs_user'],
+  ['cancelled', 'phone_todo_row_cancelled']
+]);
+
 @ComponentV2
 export struct PhoneBackgroundActivity {
   @Require @Param model: ClientModel;
@@ -445,14 +452,10 @@ export struct PhoneBackgroundActivity {
   }
 
   private recordLabel(round: BackgroundRound): string {
-    const labels: Record<string, string> = {
-      accepted: 'phone_todo_row_accepted', rework: 'phone_todo_review_rework',
-      needs_user: 'phone_todo_review_needs_user', cancelled: 'phone_todo_row_cancelled'
-    };
     const summary = round.summary;
     if (!summary) return round.sourceTitle || tr('activity_record');
     const verdict = summary.verdict === 'rework' && !summary.round ? 'todo_wait_blocker_changes_requested'
-      : summary.verdict ? labels[summary.verdict] : '';
+      : VERDICT_LABELS.get(summary.verdict || '');
     const outcome = verdict ? tr(verdict).replace('{round}', String(summary.round || '')) + ' · ' + summary.text : summary.text;
     const source = round.sourceTitle || (round.sourceKind === 'notice' ? tr('activity_task_notice') : '');
     const label = round.sourceKind === 'supervision'
