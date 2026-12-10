@@ -1,3 +1,5 @@
+import { supervisionInput, supervisionRun } from './SupervisionActivity.ts';
+import type { SupervisionActivity } from './SupervisionActivity.ts';
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
 import { legacyContextTag, legacyProduct } from './WireCompatibility.ts';
 import { sanitizeMarkdownForSpeech } from './ReplySpeechText.ts';
@@ -8,6 +10,7 @@ export interface BackgroundRound {
   readonly until: number;
   readonly items: readonly TranscriptItem[];
   readonly summary?: BackgroundSummary;
+  readonly supervisionActivity?: SupervisionActivity;
   readonly sourceKind?: string;
   readonly sourceTitle?: string;
 }
@@ -207,7 +210,9 @@ function backgroundSummary(items: readonly TranscriptItem[], results: ReadonlyMa
 }
 
 /** Only a completed, unpromoted round leaves Main. Results may arrive on a later history page. */
-export function splitBackgroundRounds(items: readonly TranscriptItem[], running: boolean): BackgroundProjection {
+export function splitBackgroundRounds(
+  items: readonly TranscriptItem[], running: boolean, collaborationRoles: boolean = false
+): BackgroundProjection {
   const results = new Map<string, TranscriptItem>();
   for (const item of items) {
     const id = item.tool_use_id || item.toolUseId;
@@ -220,14 +225,16 @@ export function splitBackgroundRounds(items: readonly TranscriptItem[], running:
     if (end <= start) return;
     const input = items[start];
     const group = items.slice(start, end);
-    if ((!running || end < items.length) && backgroundInput(input) && completedSilent(group, results)) {
+    const supervision = supervisionInput(input, collaborationRoles);
+    if ((!running || end < items.length) && (supervision || backgroundInput(input)) && completedSilent(group, results)) {
       const source = object(input.source) || persistedSource(input.text || '');
       const injected = object(input.injected);
       const rawTitle = summaryText(source?.title ?? injected?.title);
       const sourceTitle = rawTitle && !['Persona', 'Supervision'].includes(rawTitle) ? rawTitle : undefined;
       const sourceKind = typeof source?.kind === 'string' ? source.kind : injected?.state === 'supervise' ? 'supervision' : undefined;
       rounds.push({ id: input.id, start: timeOf(input), until: end < items.length ? timeOf(items[end]) : NaN,
-        items: group, sourceKind, sourceTitle, summary: backgroundSummary(group, results, sourceTitle) });
+        items: group, sourceKind, sourceTitle, summary: backgroundSummary(group, results, sourceTitle),
+        ...(supervision ? { supervisionActivity: { ...supervision, ...supervisionRun(group, false) } } : {}) });
     } else {
       for (const item of group) timeline.push(item);
     }
