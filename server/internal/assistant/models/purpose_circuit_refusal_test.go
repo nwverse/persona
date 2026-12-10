@@ -32,6 +32,7 @@ func TestPurposeCircuitRefusedNotCountedInNormalPath(t *testing.T) {
 	}
 	for _, err := range []error{
 		ai.ErrRefused,
+		&ai.RefusalError{StopReason: "refusal"},
 		fmt.Errorf("synthetic refusal wrapper: %w", ai.ErrRefused),
 	} {
 		if !purposeCircuitExcluded(err) {
@@ -49,14 +50,15 @@ func TestPurposeCircuitRefusedNotCountedInNormalPath(t *testing.T) {
 		}
 	}
 
-	// More than enough refusals to trip the circuit if any were counted. Half are wrapped, as refusal errors are in
-	// the client.
+	// More than enough refusals to trip the circuit if any were counted. Use the structured refusal the client
+	// actually returns, the bare sentinel and a wrapped sentinel.
+	refusals := []error{
+		&ai.RefusalError{StopReason: "refusal"},
+		ai.ErrRefused,
+		fmt.Errorf("synthetic refusal wrapper: %w", ai.ErrRefused),
+	}
 	for i := range 15 {
-		err := ai.ErrRefused
-		if i%2 == 1 {
-			err = fmt.Errorf("synthetic refusal wrapper: %w", ai.ErrRefused)
-		}
-		book.Record(key, err, false, 0, false, nil)
+		book.Record(key, refusals[i%len(refusals)], false, 0, false, nil)
 	}
 	if len(book.Entries) != 0 {
 		t.Fatalf("refusals created health entries: %+v", book.Entries)
