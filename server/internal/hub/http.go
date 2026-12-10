@@ -218,6 +218,16 @@ func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool
 
 func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == extwire.ComponentNotifyPath &&
+			strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+busTokenPrefix) {
+			ident, ok := h.busCaller(w, r, bus.RoleComponent)
+			if ok {
+				w.Header().Set("Cache-Control", "no-store")
+				p := principal{ID: ident.ID, Name: ident.Name, Role: ident.Role}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+			}
+			return
+		}
 		public := h.sourceOf(r) == sourcePublic
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		wsSubTok, r2, hasWSSubTok := extractWSSubprotocolToken(r)
@@ -2447,7 +2457,13 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	upgrade := &wsUpgrade{ResponseWriter: w}
-	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
+	// Independent deflate per message (RFC 7692) shrinks JSON broadcasts like sessions and task_plan
+	// without keeping per-socket compression windows in memory; clients that do not advertise it fall back to plain frames.
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{wsAuthSubprotocol},
+		CompressionMode:    websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}

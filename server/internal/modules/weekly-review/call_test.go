@@ -2,6 +2,7 @@ package weeklyreview
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,43 @@ func callOf(t *testing.T, s *service) assistantwire.WeeklyReviewMeetingCall {
 		t.Fatalf("meeting %+v", m)
 	}
 	return m.Call
+}
+
+type cancelledRingPort struct {
+	*fakePort
+	cancel context.CancelFunc
+}
+
+func (p cancelledRingPort) CallMeeting(ctx context.Context, call modapi.WeeklyReviewCall) (modapi.WeeklyReviewCallResult, error) {
+	res, err := p.fakePort.CallMeeting(ctx, call)
+	p.cancel()
+	if ctx.Err() != nil {
+		return modapi.WeeklyReviewCallResult{}, ctx.Err()
+	}
+	return res, err
+}
+
+func (p cancelledRingPort) Save(ctx context.Context, key string, raw json.RawMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return p.fakePort.Save(ctx, key, raw)
+}
+
+func TestCancelledMeetingClockKeepsAnAcknowledgedRing(t *testing.T) {
+	s, port, at := bookedWeek(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.port = cancelledRingPort{port, cancel}
+	at(5, 10, 0)
+	s.meetingClock(ctx)
+	if got := callOf(t, s); got != assistantwire.WeeklyReviewMeetingCallRinging {
+		t.Fatalf("call receipt after cancellation = %q", got)
+	}
+	s.meetingClock(t.Context())
+	if len(port.callAsks) != 1 {
+		t.Fatalf("resuming the clock rang for the same meeting again: %d calls", len(port.callAsks))
+	}
 }
 
 // TestMeetingCall: five minutes before the booked time a quiet push says Persona will call; at the time the call rings
@@ -290,7 +328,7 @@ func TestMeetingBrief(t *testing.T) {
 		}}
 	s, _ := serviceAt(t, time.Date(2026, 12, 5, 10, 0, 0, 0, loc))
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		got := s.brief(i18n.Resolve(lang), loc, r)
+		got := s.brief(i18n.Resolve(lang), "", loc, r)
 		file := filepath.Join("testdata", "brief."+lang+".golden")
 		if os.Getenv("UPDATE_GOLDEN") != "" {
 			if err := os.WriteFile(file, []byte(got), 0o644); err != nil {
@@ -311,7 +349,17 @@ func TestMeetingBrief(t *testing.T) {
 	for range 40 {
 		long.Pages = append(long.Pages, assistantwire.WeeklyReviewPage{Title: "Page", Script: strings.Repeat("x", 1000)})
 	}
-	if got := s.brief(i18n.Resolve("en"), loc, long); len(got) > briefMax+2000 || !strings.Contains(got, "## Page") {
+	if got := s.brief(i18n.Resolve("en"), "", loc, long); len(got) > briefMax+2000 || !strings.Contains(got, "## Page") {
 		t.Fatalf("long brief: %d bytes", len(got))
+	}
+	// The assistant's name, when the owner gave it one, is who walks through the review and who narrates it.
+	if got := s.brief(i18n.Resolve("en"), "Nova", loc, r); !strings.Contains(got, "Nova is on a phone call") || strings.Contains(got, "Persona is") {
+		t.Fatalf("named brief:\n%s", got)
+	}
+	named, port := serviceAt(t, time.Date(2026, 12, 5, 10, 0, 0, 0, loc))
+	port.name = "Nova"
+	named.narrate(context.Background(), i18n.Resolve("en"), r.Pages, nil)
+	if len(port.summarized) != 1 || !strings.Contains(port.summarized[0].system, "You write what Nova says") {
+		t.Fatalf("the narrative's system prompt does not name the assistant: %+v", port.summarized)
 	}
 }

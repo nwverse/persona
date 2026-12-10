@@ -233,6 +233,7 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant/calls
 -                    GET /api/v1/assistant/calls/{id}
 assistant.ask        GET /api/v1/assistant/capabilities
+-                    GET /api/v1/assistant/capabilities/inspect
 -                    GET /api/v1/assistant/capabilities/mcp-servers
 -                    GET /api/v1/assistant/capabilities/pinning
 -                    GET /api/v1/assistant/capabilities/usage
@@ -615,6 +616,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/settings/web-fonts
 -                    GET /api/v1/sharing/site
 -                    GET /api/v1/skills
+style.read           GET /api/v1/style/resolve
 -                    GET /api/v1/subscriptions
 -                    GET /api/v1/subscriptions/-/graph
 -                    GET /api/v1/subscriptions/catalog
@@ -773,6 +775,7 @@ assistant.ask        POST /api/v1/assistant/conversations
 -                    POST /api/v1/assistant/conversations/{id}/inputs/resolve
 -                    POST /api/v1/assistant/conversations/{id}/model/restore
 conversations.quiet_write POST /api/v1/assistant/conversations/{id}/quiet-messages
+-                    POST /api/v1/assistant/conversations/{id}/relays/deliver
 -                    POST /api/v1/assistant/conversations/{id}/route
 assistant.ask        POST /api/v1/assistant/conversations/{id}/stop
 -                    POST /api/v1/assistant/conversations/{id}/switch

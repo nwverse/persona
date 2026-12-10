@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -307,8 +309,9 @@ type todoBook struct {
 	reportMu  sync.Mutex
 	reporting map[string]time.Time
 	// reportWaits are the longest answer waits found for todos still waiting (todo_source_answer.go).
-	reportWaits map[string]time.Duration
-	runMu       sync.Mutex // one report step at a time (sourceReportNow)
+	reportWaits         map[string]time.Duration
+	confirmedPlacements placementrank.ConfirmedCache
+	runMu               sync.Mutex // one report step at a time (sourceReportNow)
 
 	// importing is held across a batch of imported reminders, and imports are their links when there is no store
 	// (todo_imports.go).
@@ -2859,24 +2862,15 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 	open := false
 	edit := db.TodoEdit{Done: &open}
 	if userCheck {
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		bumpAfter := func(at time.Time) {
-			if at.IsZero() {
-				return
-			}
-			floor := at.UTC().Truncate(time.Microsecond)
-			if !now.After(floor) {
-				now = floor.Add(time.Microsecond)
-			}
-		}
-		bumpAfter(cur.Supervision.UpdatedAt)
+		anchors := []time.Time{cur.Supervision.UpdatedAt}
 		if userCheckAsked(cur) {
-			bumpAfter(cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1].At)
+			anchors = append(anchors, cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1].At)
 		}
 		if ask, ok := s.askCopy(id); ok {
-			bumpAfter(ask.AskedAt)
+			anchors = append(anchors, ask.AskedAt)
 		}
-		edit.RestartWorkAt = &now
+		restart := taskapp.RestartWorkTime(time.Now().UTC(), anchors...)
+		edit.RestartWorkAt = &restart
 	}
 	_, err := s.editTodo(ctx, id, edit)
 	return err
