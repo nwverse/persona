@@ -260,6 +260,33 @@ func TestFoldAdvertisesSortedCoreAndMetaToolsStably(t *testing.T) {
 	}
 }
 
+func TestPinnedLoadingChangesDiscoveryWithoutChangingMembership(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	tools := foldMainLikeTools()
+	installFoldRecorder(t, foldReplyBody(t, "r1", true, tools), nil)
+	before, err := listToolsOnce(t.Context(), toolSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range tools {
+		tools[i].PinnedLoading = tools[i].Name == "kb_search"
+	}
+	installFoldRecorder(t, foldReplyBody(t, "r2", true, tools), nil)
+	after, err := listToolsOnce(t.Context(), before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range after.Tools {
+		meta, _ := tool["_meta"].(map[string]any)
+		if (meta[pinnedLoadingMeta] == true) != (tool["name"] == "kb_search") {
+			t.Fatalf("incorrect pin marker for %v", tool["name"])
+		}
+	}
+	if before.fingerprint(false) == after.fingerprint(false) || len(before.Tools) != len(after.Tools) {
+		t.Fatal("pinning an already direct tool must notify discovery without adding or removing declarations")
+	}
+}
+
 func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 
 // The deterministic group classifier must only emit the stable vocabulary advertised in the search prompt, and the
