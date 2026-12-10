@@ -20,17 +20,17 @@ struct UnpairForgetsSnapshotTests {
         let saved = AppModel.DevSnapshot(machines: [Machine(id: "studio", name: "Studio", kind: "agent", online: true)],
                                          sessions: [], interactions: [], assistant: nil)
         await Task.detached { for name in names { StateCache.saveNow(name, saved, in: folder) } }.value
-        let file = { (name: String) in folder.appending(path: name + ".json") }
-        #expect(names.allSatisfy { FileManager.default.fileExists(atPath: file($0).path) })
+        let kept = { (name: String) in StateCache.load(name, as: AppModel.DevSnapshot.self, in: folder) != nil }
+        #expect(names.allSatisfy(kept), "the lists were not saved to begin with")
 
         model.unpair()
 
         // The files go off the main actor: wait for them to go, a moment at most.
-        for _ in 0..<50 where names.contains(where: { FileManager.default.fileExists(atPath: file($0).path) }) {
+        for _ in 0..<50 where names.contains(where: kept) {
             try await Task.sleep(for: .milliseconds(40))
         }
         for name in names {
-            #expect(!FileManager.default.fileExists(atPath: file(name).path), "\(name) outlived Disconnect and Forget Hub")
+            #expect(!kept(name), "\(name) outlived Disconnect and Forget Hub")
         }
     }
 }

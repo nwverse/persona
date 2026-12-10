@@ -5,8 +5,8 @@ import XCTest
 /// (its Agents listed, the lists written as the app goes to the background), disconnects it in Settings, then goes on
 /// as a person might, and the app is killed before it writes anything again (as a crash would).
 ///
-/// Against two mock hubs: PERSONA_UNPAIR_HUB with `MOCK_AGENTS=1`, whose Agents ("platform 任务 1"…) are what a
-/// leftover shows, and PERSONA_UNPAIR_OTHER_HUB plain, which has none of them; its `/mock/down` keeps it unreachable over
+/// Against two mock hubs: PERSONA_UNPAIR_HUB with `MOCK_AGENTS=1`, whose Agents (the "platform" project's, among
+/// others) are what a leftover shows, and PERSONA_UNPAIR_OTHER_HUB plain, which has none of them; its `/mock/down` keeps it unreachable over
 /// the relaunch, so what the list shows then is only what the app saved.
 final class UnpairForgetsListsTests: XCTestCase {
     private var first = ""
@@ -24,8 +24,8 @@ final class UnpairForgetsListsTests: XCTestCase {
 
     private static let agents = ["-app.tab", "chats", "-dev.openChat", "", "-tab", "dev", "-openAgentsFresh", "YES"]
 
-    /// One of the first hub's Agents in the Agents list ("platform 任务 3 · Mac Studio" waits for a reply, near the top):
-    /// only `MOCK_AGENTS` has them.
+    /// One of the first hub's Agents in the Agents list (the "platform" project's third waits for a reply, near the
+    /// top): only `MOCK_AGENTS` has them.
     private func leftover(_ app: XCUIApplication) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "platform 任务")).firstMatch
     }
