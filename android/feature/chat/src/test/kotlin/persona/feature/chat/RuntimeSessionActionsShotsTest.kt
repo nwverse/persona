@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +16,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
@@ -23,12 +25,17 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -38,12 +45,23 @@ import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCapabilities
+import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.api.ChatAction
 import persona.core.contracts.api.ChatActionResult
 import persona.core.contracts.api.ChatActions
+import persona.core.contracts.generated.UIPlacementBinding
+import persona.core.contracts.generated.UIPlacementBucket
+import persona.core.contracts.generated.UIPlacementEntry
+import persona.core.contracts.generated.UIPlacementID
+import persona.core.contracts.generated.UIPlacementLayout
+import persona.core.contracts.generated.UIPlacementRecommendation
+import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.SessionRenamer
+import persona.core.moduleapi.LocalUIPlacementSnapshots
 import java.io.File
 
 /**
@@ -141,5 +159,79 @@ class RuntimeSessionActionsShotsTest {
             rule.onNodeWithText("Cancel").performClick()
             settle()
         }
+    }
+
+    @Test fun nativeSearchUsesTheExistingMenuAndCallbackUntilAnAndroidPlacementIsAccepted() {
+        val placements = MutableStateFlow<UIPlacementSnapshot?>(null)
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        var round by mutableIntStateOf(0)
+        var fontScale by mutableStateOf(1f)
+        var searched = 0
+        rule.setContent {
+            PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                val scope = rememberCoroutineScope()
+                val resources = androidx.compose.ui.platform.LocalResources.current
+                val chrome = remember { ChatChromeState(resources, actions, scope, {}, {}, renamer) }
+                CompositionLocalProvider(
+                    LocalUIPlacementSnapshots provides placements,
+                    LocalDensity provides Density(LocalDensity.current.density, fontScale),
+                ) {
+                    key(round) {
+                        Box(Modifier.fillMaxWidth().height(100.dp).background(PersonaTheme.palette.background).testTag("header")) {
+                            ChatHeader(session, machine, listOf(session), chrome, null, false,
+                                onBack = {}, onOpenSession = {}, onConnectionDetails = {}, onOverlay = {},
+                                onSearch = { searched++ })
+                        }
+                    }
+                }
+            }
+        }
+        val find = UIPlacementEntry(UIPlacementID("core/conversation.find"), UIPlacementBinding(hosts = listOf("android")))
+        val region = UIPlacementRegionID("core/conversation.header")
+        val recommendation = UIPlacementRecommendation(baseline = listOf(UIPlacementBucket(
+            UIPlacementScope("global"), region, listOf(find.copy(visibility = UIPlacementVisibility.More)),
+        )))
+        fun accepted(visibility: UIPlacementVisibility, limit: Int? = null) = UIPlacementSnapshot(
+            UIPlacementLayout(baseline = listOf(UIPlacementBucket(
+                UIPlacementScope("android:compact"), region, listOf(find.copy(visibility = visibility)), limit = limit,
+            ))),
+            recommendation,
+        )
+
+        for (s in AppStyle.entries) for (d in listOf(false, true)) for (scale in listOf(1f, 2f)) {
+            val before = searched
+            rule.runOnIdle {
+                style = s; dark = d; fontScale = scale; round++
+                placements.value = if (scale == 1f) null else UIPlacementSnapshot(UIPlacementLayout(), recommendation)
+            }
+            settle()
+            val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale.toInt()}x"
+            rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
+            openMenu()
+            save(rule.onNode(isDialog()).captureToImage().asAndroidBitmap(), "search-menu-$look")
+            rule.onNodeWithText("Search").performClick()
+            settle()
+
+            rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Pinned) }
+            settle()
+            save(rule.onNodeWithTag("header").captureToImage().asAndroidBitmap(), "search-pinned-$look")
+            rule.onNodeWithContentDescription("Search").performClick()
+            rule.runOnIdle { assertEquals(before + 2, searched) }
+        }
+
+        rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Pinned, limit = 0) }
+        settle()
+        rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
+        openMenu()
+        rule.onNodeWithText("Search").performClick()
+        settle()
+
+        rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Hidden) }
+        settle()
+        rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
+        openMenu()
+        rule.onAllNodesWithText("Search").assertCountEquals(0)
+        rule.onNodeWithText("Close agent").assertHasClickAction()
     }
 }

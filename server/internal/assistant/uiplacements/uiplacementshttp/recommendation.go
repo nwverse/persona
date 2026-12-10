@@ -14,16 +14,24 @@ const ConversationHeader assistantwire.UIPlacementRegionID = "core/conversation.
 // ConversationTasks is the stable ID shared with the Web header.
 const ConversationTasks assistantwire.UIPlacementID = "core/conversation.tasks"
 
+const conversationFind assistantwire.UIPlacementID = "core/conversation.find"
+
 const privateComposer assistantwire.UIPlacementRegionID = "core/composer.saved-prompts"
 
 func publicRecommendation() assistantwire.UIPlacementRecommendation {
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader,
-			Entries: []assistantwire.UIPlacementEntry{{
-				ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
-				Visibility: assistantwire.UIPlacementVisibilityPinned,
-			}},
+			Entries: []assistantwire.UIPlacementEntry{
+				{
+					ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+					Visibility: assistantwire.UIPlacementVisibilityPinned,
+				},
+				{
+					ID: conversationFind, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"android"}},
+					Visibility: assistantwire.UIPlacementVisibilityMore,
+				},
+			},
 		},
 		{
 			Scope: "compact", RegionID: ConversationHeader,
