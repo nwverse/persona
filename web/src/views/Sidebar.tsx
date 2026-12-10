@@ -377,7 +377,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const recent = activeOffWindow ? [activeOffWindow, ...topRecent] : topRecent;
   const activeOffWindowId = activeOffWindow?.session_id;
   const holdsRecent = activeOffWindow ? activeKey : activeInRecent;
-  const hasSubgroups = directions.length > 0 || hasPinnedTags || waitingChats.length > 0;
+  // Pinned directions and tag groups set the section a level in, as they always have. 等你回复 only adds its subheading
+  // and Recent's (#28535): its rows and Recent's start where a flat list's do, so a narrow sidebar keeps the titles' room.
+  const indented = directions.length > 0 || hasPinnedTags;
+  const hasSubgroups = indented || waitingChats.length > 0;
   const hasRecentGroup = hasSubgroups && (!codeProjects || Boolean(activeOffWindow));
   const [agentBrowser, setAgentBrowser] = useState(false);
   const showPending = workBrowserReady && (!agentBrowser || !codeProjectsLabs || agentsPageInDrawer) && !codeProjectsSelected;
@@ -640,8 +643,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               </>
             }
           >
-            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in. */}
-            <div className={hasSubgroups ? "sidebar-indent" : undefined}>
+            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in. */}
+            <div className={indented ? "sidebar-indent" : undefined}>
               <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} onReorder={onReorderDirections} />
               <div {...arrange}>
                 {hasPinnedTags ? (
@@ -662,7 +665,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 {waitingChats.length > 0 && (
                   <div data-waiting-chats>
                     <SubHeading label={t("sidebar.waiting_chats")} />
-                    <div className="sidebar-indent">
+                    <div className={indented ? "sidebar-indent" : undefined}>
                       {waitingChats.map(waitingRow)}
                       {plan.foldAt === "waiting" && alwaysFold}
                     </div>
@@ -680,7 +683,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                       />
                     </div>
                     <Collapse open={!recentFolded} sidebarFold>
-                      <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
+                      <div className={indented ? "sidebar-indent" : undefined} inert={recentFolded || undefined} data-arrange-group="">
                         {recentContent}
                       </div>
                     </Collapse>

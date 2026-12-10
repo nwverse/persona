@@ -461,6 +461,21 @@ describe("the leader conversations in the sidebar", () => {
       expect(row("c19").getAttribute("data-arrange-row")).toBe("c19");
     });
 
+    it("moves no row in for 等你回复: without pinned directions its rows and Recent's start where a flat list's do (#28535)", async () => {
+      leaders = [];
+      withStates({ c15: needsYou });
+      await renderSidebar();
+      expect(subheadings()).toEqual([t("sidebar.waiting_chats"), t("sidebar.recent_chats")]);
+      expect(row("c15").closest(".sidebar-indent")).toBeNull();
+      expect(row("twin").closest(".sidebar-indent")).toBeNull();
+      // pinned directions still set the section a level in, as before
+      act(() => root.unmount());
+      root = createRoot(host);
+      leaders = ["lead-a", "lead-b"];
+      await renderSidebar();
+      expect(row("c15").closest(".sidebar-indent")).not.toBeNull();
+    });
+
     it("draws no 等你回复 while nothing waits on you, and drops a chat from it once answered (#28535)", async () => {
       await renderSidebar();
       expect(waitingIds()).toEqual([]);
