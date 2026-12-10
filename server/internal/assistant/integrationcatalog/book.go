@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -44,6 +45,8 @@ type integrationNode struct {
 	externalSources     bool
 	storesData          bool
 	serviceHasChannel   bool
+	module              assistantwire.CapabilityModuleID
+	catalogOnly         bool
 }
 
 // All keys in the book belong to one assistant. Producer ids have meaning only with their resource kind.
@@ -56,12 +59,17 @@ type Book struct {
 	serviceConnector       map[Key]Key
 	availability           []assistantwire.IntegrationSourceAvailability
 	readFailed             map[assistantwire.IntegrationSource]bool
+	strictOwnership        bool // the capability catalog requires recorded ownership
 	usesExtensionOwnership bool // a projected attachment depends on the extension snapshot
 }
 
 func NewBook(manager assistantwire.IntegrationManagerID, input Input) *Book {
+	return newBook(manager, input, false)
+}
+
+func newBook(manager assistantwire.IntegrationManagerID, input Input, strictOwnership bool) *Book {
 	b := &Book{
-		manager: manager, nodes: make(map[Key]*integrationNode), owners: make(map[Key]Key),
+		manager: manager, strictOwnership: strictOwnership, nodes: make(map[Key]*integrationNode), owners: make(map[Key]Key),
 		declared: make(map[Key][]Key), declaresKind: make(map[Key]map[assistantwire.IntegrationKind]bool),
 		serviceConnector: make(map[Key]Key), readFailed: make(map[assistantwire.IntegrationSource]bool),
 	}
@@ -187,6 +195,7 @@ func (b *Book) addService(v assistantwire.IntegrationServiceRead) {
 	key := integrationResource(assistantwire.IntegrationKindService, v.ID)
 	n := b.add(key, v.Name, assistantwire.IntegrationOriginBuiltinService, v.Availability, v.Capability)
 	n.credentialsReadOnly = v.CredentialsReadOnly
+	n.module = assistantwire.CapabilityModuleID(strings.TrimPrefix(v.ModuleFeature, "module."))
 	n.storesData, n.externalSources = v.InboxAndSync, v.ExternalSources
 	b.availability = append(b.availability, assistantwire.IntegrationSourceAvailability{
 		Source: assistantwire.IntegrationSourceService, Ref: &n.item.Ref, ModuleFeature: v.ModuleFeature, Availability: v.Availability,
@@ -212,6 +221,7 @@ func (b *Book) addExtension(v assistantwire.IntegrationExtensionRead) {
 	key := integrationResource(assistantwire.IntegrationKindExtension, v.ID)
 	n := b.add(key, v.Name, v.Origin, v.Availability)
 	n.readOnly = v.ReadOnly
+	n.module, n.catalogOnly = v.Provider.Module, v.Dormant
 	if v.ReadOnly && n.item.Availability.State == assistantwire.IntegrationStateAvailable {
 		n.item.Availability = integrationReadOnly()
 	}
@@ -291,6 +301,9 @@ func (b *Book) addConnector(v assistantwire.IntegrationConnectorRead) {
 	}
 	service, serviceOwned := b.serviceConnector[key]
 	serviceOwned = serviceOwned && v.Builtin && v.OwnerExtension == ""
+	if serviceOwned && b.strictOwnership {
+		serviceOwned = v.Module != "" && b.nodes[service].module == v.Module
+	}
 	if serviceOwned && b.nodes[service].item.Availability.State == assistantwire.IntegrationStateModuleOff {
 		return
 	}
@@ -303,7 +316,7 @@ func (b *Book) addConnector(v assistantwire.IntegrationConnectorRead) {
 		capability = assistantwire.IntegrationFilterCapabilityData
 	}
 	n := b.add(key, v.Name, origin, v.Availability, capability)
-	n.storesData = v.StoresData
+	n.storesData, n.module = v.StoresData, v.Module
 	n.externalSources = true
 	if v.OwnerExtension != "" || !v.Builtin {
 		b.attachExtension(n, key, v.OwnerExtension)
@@ -364,6 +377,10 @@ func (b *Book) attachExtension(n *integrationNode, resource Key, registered assi
 	}
 	switch candidates := b.declared[resource]; len(candidates) {
 	case 0:
+		if b.strictOwnership {
+			n.item.RelationshipIssue = assistantwire.IntegrationRelationshipIssueOwnerMissing
+			return
+		}
 		// Older producers used the extension id for a resource of the same type. Any declaration
 		// for that type takes the producer out of the legacy fallback.
 		legacy := Key{Kind: assistantwire.IntegrationKindExtension, ID: resource.ID}
@@ -371,6 +388,10 @@ func (b *Book) attachExtension(n *integrationNode, resource Key, registered assi
 			b.attach(n, legacy)
 		}
 	case 1:
+		if b.strictOwnership {
+			n.item.RelationshipIssue = assistantwire.IntegrationRelationshipIssueOwnerMissing
+			return
+		}
 		b.attach(n, candidates[0])
 	default:
 		n.item.RelationshipIssue = assistantwire.IntegrationRelationshipIssueAmbiguousOwner
