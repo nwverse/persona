@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Count an MCP execution after operation deduplication (2026-12-10, #28440)
+
+The local fold router already marked validated dispatches with `via: "fold"`, but the node rebuilt `mcp.call`
+without that field. The Manager counts the inner tool inside the operation's execution callback, where a replayed
+receipt adds no call. The in-process `Service.Tool` entry shares that timing scope when the same MCP call delegates
+to it. The optional marker supplies attribution without affecting the operation digest or permission checks.
+
 ## "One at a time" held by one loop does not hold for the other paths that start the same thing (2026-12-10, #28256)
 
 The fleet update after the hub's own updated computers one by one: it started an update and waited while that machine
@@ -1250,6 +1257,10 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
 Revocation ended pairing codes with `expires_at = now()` (Postgres's clock) while the hub judged them by its own `time.Now()`: with Postgres in a VM whose clock runs ahead (a macOS hub with Docker Desktop or colima), a revoked code kept working for the difference. When a time is written on one side and compared on the other, make it past by both (`LEAST(expires_at, now(), $hub_now)`, `endedNow`). A time the hub hands out has the same problem even when every check is in SQL: a voided manager install code still showed a future expiry in the roster (#6553). Tests that compare a database-written time with `time.Now()` fail on such a machine, while Linux CI, with Postgres on the same kernel clock, never shows it.
+
+## Compare approved settings under the row lock (#28451)
+
+A single-item edit can commit between rebuilding an approval and saving its full replacement. Compare the card's expected value in the same row-locked update that writes the replacement. Keep the edit callback free of I/O, then publish the committed value in the Manager's write order after the transaction returns. A repeated write can leave the saved row alone and still retry publication.
 
 ## Failed settings loads must remain retryable (#5827)
 
@@ -3727,3 +3738,10 @@ replace the codesign runs, stayed unchanged.
   `Do` flattens to text stays in the default language. Pin "word for word" with a test that compares
   `i18n.Localize(err, "")` and zh-Hans against the old literal, and run it once against the old file: only the en
   and ja cases may fail.
+
+## Live manager status belongs to its connection (#28451)
+
+Check that the connection still owns the manager ID while holding the roster lock, since another handshake can
+replace it after event dispatch checks it. Release the lock before invalidating the apps' roster. Feature reads
+can reacquire that lock through `busRoster()`. Clients reread the affected manager's entry, and client hello and
+initial Node configuration take their module flags from the default manager.
