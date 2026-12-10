@@ -40,6 +40,9 @@ private struct RouteAttachmentPrompt: Equatable {
 
 struct ChatView: View {
     @Environment(AppModel.self) private var model
+    #if DEBUG
+    @Environment(\.streamScrollFixture) private var streamScrollFixture
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.inHorizontalShellPager) private var inHorizontalShellPager
@@ -1125,6 +1128,7 @@ struct ChatView: View {
                                        quietAgents: quietSubagents, workflowCalls: workflowCalls,
                                        day: style == .assistant ? Calendar.current.startOfDay(for: .now) : nil,
                                        supervision: openSupervision, active: branchView?.viewingHistory == true ? false : shownRoundActive, background: foldsBackground,
+                                       compactBackgroundSources: style == .assistant && shownKey == model.assistantMain && !backgroundActivity,
                                        foldRoutineRelayReplies: foldRoutineRelayReplies, latestReplyNeedsAttention: latestReplyNeedsAttention,
                                        closeout: branchView?.viewingHistory == true ? false : (shownCloseout != nil), children: childStamp, modes: modes.map { "\($0.kind)@\($0.at.timeIntervalSince1970)" },
                                        turnChanges: showsTurnChanges, cwd: showsTurnChanges ? (session?.cwd ?? "") : "",
@@ -1211,10 +1215,11 @@ struct ChatView: View {
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
                 // of hiding them as though a full task card still rendered them (#3711).
-                lines = ChatLines.daySections(ChatLines.quickResults(ChatLines.mergeFeed(lines, feed, earliest: feedEarliest)))
+                lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
+                lines = ChatLines.daySections(ChatLines.quickResults(lines))
             }
         }
-        lines = ChatLines.sourceRuns(lines)
+        lines = ChatLines.sourceRuns(lines, compactBackgroundSources: key.compactBackgroundSources)
         // The card in the header says the closeout (#3612): the reply that carried the raw block shows without it.
         if key.closeout { lines = ChatLines.hidingCloseout(lines) }
         if key.minimalReplies, frozen == nil, !historyActive, !scratch.lines.isEmpty,
@@ -1860,7 +1865,8 @@ struct ChatView: View {
                     .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
                                          && (scratch.revealingReply?.until ?? .distantPast) > .now))
             } else {
-                rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt)
+                rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
+                        compactSourceLabel: line.compactSourceLabel)
             }
         case .answerPart(let item, let part, let index, let count):
             VStack(alignment: .leading, spacing: 0) {
@@ -2526,6 +2532,9 @@ struct ChatView: View {
     }
 
     private func savedReadPosition() -> String? {
+        #if DEBUG
+        if streamScrollFixture != nil { return nil }
+        #endif
         if store.clearFloorSeq == nil { return UserDefaults.standard.string(forKey: readKey) }
         let saved = UserDefaults.standard.dictionary(forKey: readKey)
         return ChatStore.restoreReadingLine(history: store.history, savedHistory: saved?["history"] as? String,
@@ -2534,6 +2543,9 @@ struct ChatView: View {
 
     /// Remembers the top line on screen when leaving (nothing when at the newest: open at the newest again).
     private func rememberReadPosition() {
+        #if DEBUG
+        if streamScrollFixture != nil { return }
+        #endif
         guard viewing == nil, !store.showingEarlierHistory else { return }
         // Still on the way to the saved place (an older page loading): what is on screen is not where you read.
         if case .line = entry { return }
@@ -2581,9 +2593,9 @@ struct ChatView: View {
         #if DEBUG
         scratch.endJumps += 1
         #endif
-        // Already there, and the stored position says so: setting it again only re-evaluated the whole page (a
-        // streaming reply asks every 40 characters; the flipped list stays at its newest end by itself).
-        if !animated, scratch.atNewest, position.edge == .top { return }
+        // Reissuing the same SwiftUI edge is a no-op. Layout can move UIKit before its geometry callback, so
+        // read and restore the actual offset if an existing edge request is already in place.
+        if !animated, position.edge == .top, pin.restoreNewestEdge() { return }
         if animated {
             // On the list itself, as ↓ (`ChatJumpRun`): SwiftUI's animated scroll drew every text it passed again on
             // every frame (#5076). Its stored position is forgotten first, as ↓ does (#4788).
@@ -2748,14 +2760,17 @@ struct ChatView: View {
     }
 
     /// Streamed words are drawn after the lines (`ChatLiveText`'s rule: not once the message is in the rows).
-    private var liveShown: Bool { ChatLiveText.shows(store) }
+    private var liveShown: Bool { store.hasLiveText }
     /// The chat draws live text: the assistant's in the main chat, and an agent's as Claude shows it in any chat of it
     /// (docs/integrations/claude-integration.md "Live replies (MessageDisplay)"), the same way.
     private var drawsLive: Bool { !minimalReplies && !backgroundActivity && (style == .assistant || store.liveIsAgents) }
 
     private var minimalReplies: Bool {
         #if os(iOS)
-        style == .assistant && !backgroundActivity && horizontalSizeClass == .compact
+        #if DEBUG
+        if streamScrollFixture != nil { return false }
+        #endif
+        return style == .assistant && !backgroundActivity && horizontalSizeClass == .compact
             && UIDevice.current.userInterfaceIdiom == .phone && prefersMinimalReplies
         #else
         false
@@ -2768,7 +2783,7 @@ struct ChatView: View {
     }
 
     private var hasLiveTail: Bool {
-        showsMinimalReplyProgress || (drawsLive && !(frozen?.text ?? store.liveText).isEmpty)
+        showsMinimalReplyProgress || (drawsLive && (frozen.map { !$0.text.isEmpty } ?? store.hasLiveText))
     }
 
     /// Local feedback is per conversation, never a speculative change to the runtime's session state.
@@ -2997,7 +3012,7 @@ struct ChatView: View {
                     }
                     .overlay(alignment: .bottomTrailing) { arrowLayer.padding(.bottom, under) }
                     #if DEBUG
-                    .overlay(alignment: .topLeading) { if Self.scrollProbe { scrollState } }
+                    .overlay(alignment: .topLeading) { if Self.scrollProbe || streamScrollFixture != nil { scrollState } }
                     .screenProbe("chat", page: style == .assistant ? "assistant" : "agents",
                                  ChatShown(key: shownKey.machineID + "/" + shownKey.sessionID, appeared: appearCount, highlighted: quoteFlash?.line))
                     .overlay(alignment: .topLeading) {
@@ -3632,7 +3647,8 @@ struct ChatView: View {
             let newest = lines.last?.id ?? ""
             let shown = Set(scratch.visibleLines)
             let lastShown = lines.lastIndex { shown.contains($0.id) }.map { lines.count - 1 - $0 } ?? -1
-            Text("bottom=\(follow.near ? 1 : 0) follows=\(follow.follows ? 1 : 0) mode=\(follow.mode) frozen=\(frozen == nil ? 0 : 1) arrow=\(arrowShows ? 1 : 0) newestShown=\(shown.contains(newest) ? 1 : 0) behind=\(lastShown) items=\(store.items.count) withheld=\(store.items.count - (frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? store.items.count)) key=\(key.machineID)/\(key.sessionID)")
+            let handoff = streamScrollFixture?.handoff.summary.label ?? ""
+            Text("bottom=\(follow.near ? 1 : 0) follows=\(follow.follows ? 1 : 0) mode=\(follow.mode) frozen=\(frozen == nil ? 0 : 1) arrow=\(arrowShows ? 1 : 0) newestShown=\(shown.contains(newest) ? 1 : 0) behind=\(lastShown) items=\(store.items.count) withheld=\(store.items.count - (frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? store.items.count)) \(handoff)key=\(key.machineID)/\(key.sessionID)")
                 .font(Theme.Font.label).opacity(Self.scrollProbeVisible ? 1 : 0.01).allowsHitTesting(false)
                 .accessibilityIdentifier("chat.scrollState")
         }
@@ -4060,47 +4076,19 @@ struct ChatView: View {
             if let err = store.error, !store.shouldShowItemsLoadError {
                 Label(err, systemImage: Theme.Icon.error).font(Theme.Font.label).foregroundStyle(Theme.danger).flippedBack()
             }
-            // Streamed text, the typing line and unsent messages sit at the newest end too: while you read
-            // history they wait with the rest, as they were drawn then (`Frozen`).
-            if !editBranches.viewingHistory, !ChatLines.hidesLiveSupervision(lines, open: openSupervision, openAll: Self.debugOpenSupervision) {
-                if showsMinimalReplyProgress {
-                    TypingIndicator(text: String(localized: "Working…"), compact: true)
-                        .accessibilityIdentifier("assistant-reply-progress")
-                        .id("live")
-                        .flippedBack()
-                } else if drawsLive {
-                    ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
-                }
-            }
-            // Sent, and the agent not on it yet: the line the new-conversation page showed under the first message
-            // (`FirstMessagePending`), where the turn's work line comes in. Without it the chat that took over showed
-            // the message a line lower, then pushed it up when the turn began (#1911).
-            if !editBranches.viewingHistory, frozen == nil, let phase = sendPhase, phase == .sending || liveTurnID == nil {
-                TypingIndicator(text: phase.label)
-                    .flippedBack()
-                    .id("send-feedback")
-                    #if DEBUG
-                    .onAppear { store.traceSendFeedback(phase) }
-                    .onChange(of: phase) { _, phase in store.traceSendFeedback(phase) }
-                    #endif
-            } else if !editBranches.viewingHistory, frozen == nil, startingTurn(pending) {
-                TypingIndicator(text: String(localized: "\(style == .assistant ? model.assistantShownName : (session?.agentLabel ?? "Claude")) is getting ready…"))
-                    .flippedBack()
-                    .id("starting-turn")
-            }
             // Sent from here, not in the transcript yet (ones Claude queued show in the queue strip instead). One that
             // failed with messages sent after it sits before the first of them, among the lines below (#6023). While
             // history is read (`Frozen`) each stays where it was drawn when the freeze began: nothing moves under the
-            // reader then (#1243). Pending, undelivered, and transcript rows share one flat `ForEach` keyed by matching
-            // `String` scroll-target IDs so inserting a queued bubble above a long reply does not shift separate `ForEach`
-            // containers or mix UUID and String identities inside the flipped `LazyVStack` (#22618).
+            // reader then (#1243). Live, pending, undelivered, and saved rows share one flat `ForEach` and String IDs.
+            // A reply can replace live text with several saved parts while the sentinel and the rest of the stack
+            // keep their identities. An unsent bubble can enter the same stack above a long reply (#22618).
             let activePending = editBranches.viewingHistory ? [] : pending
             let placed = frozen.map { f in
                 ChatLines.placeFrozen(lines, activePending.filter { f.pending.contains(ChatLines.frozenKey($0)) }, at: f.failedAt)
             }
                 ?? ChatLines.placeFailed(lines, activePending, writtenAt: store.writtenAt)
             let kept = editBranches.viewingHistory ? [] : keptUndelivered
-            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept)
+            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept, leading: transientRows(lines: lines, pending: pending))
             let beforeNewestID = ChatLines.rowBeforeNewestID(in: stackRows, newestLineID: newestID)
             let _ = {
                 scratch.stackRows = stackRows
@@ -4195,6 +4183,23 @@ struct ChatView: View {
         .background { ChatPin.Finder(pin: pin) }
     }
 
+    private func transientRows(lines: [ChatLine], pending: [PendingMessage]) -> [ChatStackRow] {
+        guard !editBranches.viewingHistory else { return [] }
+        var rows: [ChatStackRow] = []
+        if hasLiveTail, !ChatLines.hidesLiveSupervision(lines, open: openSupervision, openAll: Self.debugOpenSupervision) {
+            rows.append(.live)
+        }
+        // Before the turn is running, keep feedback in the same list as the work line that will replace it.
+        if frozen == nil {
+            if let phase = sendPhase, phase == .sending || liveTurnID == nil {
+                rows.append(.sendFeedback(phase))
+            } else if startingTurn(pending) {
+                rows.append(.startingTurn)
+            }
+        }
+        return rows
+    }
+
     /// One direct row inside the flipped transcript `LazyVStack`. Split out of `chatRows` to keep `chatRows` small
     /// for Swift type-checking and Debug stack depth (`MainPagesStackTests`).
     @ViewBuilder private func stackRowView(
@@ -4205,6 +4210,24 @@ struct ChatView: View {
         questionLayout: ChatQuestionReadLayout?
     ) -> some View {
         switch row {
+        case .live:
+            if showsMinimalReplyProgress {
+                TypingIndicator(text: String(localized: "Working…"), compact: true)
+                    .accessibilityIdentifier("assistant-reply-progress")
+                    .flippedBack()
+            } else {
+                ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
+            }
+        case .sendFeedback(let phase):
+            TypingIndicator(text: phase.label)
+                .flippedBack()
+                #if DEBUG
+                .onAppear { store.traceSendFeedback(phase) }
+                .onChange(of: phase) { _, phase in store.traceSendFeedback(phase) }
+                #endif
+        case .startingTurn:
+            TypingIndicator(text: String(localized: "\(style == .assistant ? model.assistantShownName : (session?.agentLabel ?? "Claude")) is getting ready…"))
+                .flippedBack()
         case .pending(let msg):
             pendingBubble(msg)
                 #if os(iOS)
@@ -4235,6 +4258,11 @@ struct ChatView: View {
                 .background { if let flash = quoteFlash, flash.line == line.id { QuoteFlash(hold: flash.hold).id(flash.id) } }
                 .flippedBack()
                 .debugLineY(line.id, scratch)
+                #if DEBUG
+                .background {
+                    if let fixture = streamScrollFixture { ScrollTrace.RowProbe(handoff: fixture.handoff, id: line.id) }
+                }
+                #endif
                 // In the list's content, which scrolling does not change: reported only on the newest line when laid out.
                 .background {
                     if line.id == newestID {
@@ -4354,6 +4382,13 @@ struct ChatView: View {
         // iOS 26's soft edge blur works out its region on the unflipped view and fogged the whole list.
         .scrollEdgeEffectHiddenWhenSupported(true, for: .all)
         .scrollPosition($position)
+        .transaction { transaction in
+            // The flipped list already has an exact edge to follow. Keeping a replaced row by its estimated
+            // height lets SwiftUI offset that edge when a live reply becomes several measured transcript rows.
+            if follow.follows, position.edge == .top, !pin.holding, !jumpRun.running {
+                transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+            }
+        }
         // The part over the footer: what the page shows of the list, as the follow, the landings and the navigator take it.
         .onGeometryChange(for: ListFrame.self, of: { g in
             let whole = g.frame(in: .global)
@@ -4487,12 +4522,14 @@ struct ChatView: View {
         }
         #if DEBUG
         .onAppear {
+            if let fixture = streamScrollFixture { startHandoffTrace(fixture) }
             guard ScrollTrace.enabled else { return }
             ScrollTrace.shared.start(list: { [pin] in pin.list }) { [store, scratch, pin, follow = $follow, frozen = $frozen, position = $position] in
                 Self.traceLine(follow: follow.wrappedValue, frozen: frozen.wrappedValue, scratch: scratch, store: store,
                                position: position.wrappedValue) + " sv \(pin.traceFrame) pin \(pin.traceHeld)"
             }
         }
+        .onDisappear { streamScrollFixture?.handoff.stop() }
         #endif
         // The sheets and the rest of the chain start from an erased list (#9709, `MainPagesStackTests`): as one type,
         // the list's chain with its scroll view and rows was about a hundred levels deep, and the chat pane's first
@@ -4623,6 +4660,64 @@ struct ChatView: View {
     #if DEBUG
     /// Posted (Darwin notification) when a flick of the user's starts to glide, with `-probes YES`.
     static let glideNote = "dev.persona.test.chat-glide"
+
+    private func startHandoffTrace(_ fixture: StreamScrollFixture.Model) {
+        fixture.handoff.start { [weak fixture] now in
+            guard let fixture else { return false }
+            let trace = fixture.handoff
+            trace.list = pin.list
+            guard fixture.phase == .streaming || fixture.phase == .finishing || fixture.phase == .finished else { return true }
+            return traceHandoffFrame(fixture, now: now)
+        }
+    }
+
+    private func traceHandoffFrame(_ fixture: StreamScrollFixture.Model, now: CFTimeInterval) -> Bool {
+        let trace = fixture.handoff
+        let viewport = scratch.listFrame
+        func visible(_ frame: CGRect?) -> Bool {
+            guard let frame else { return false }
+            return frame.intersection(viewport).height > 1
+        }
+        var parts = 0
+        var finalReplyVisible = false
+        var workLive = false
+        var hasWork = false
+        for line in scratch.lines {
+            switch line.content {
+            case .answerPart(let item, _, _, let count) where item.id == fixture.replyID:
+                parts = count
+                finalReplyVisible = finalReplyVisible || visible(trace.frame(line.id))
+            case .row(.assistant(let item)) where item.id == fixture.replyID:
+                finalReplyVisible = visible(trace.frame(line.id))
+            case .work(let id, _, let live, _, _) where id == fixture.workID:
+                hasWork = true
+                workLive = live
+            default: break
+            }
+        }
+        let reading = follow.mode == .reading
+        let liveVisible = visible(trace.liveFrame)
+        // A reader may have frozen the projection before the turn started. Its saved transcript can finish the
+        // work while the reading snapshot continues to render the same rows.
+        let finishedWorkBehindAnchor = reading && fixture.scenario == .work
+            && store.items.contains { $0.kind == .toolUse } && liveTurnID == nil
+        let anchor = reading ? trace.anchor(in: viewport, locking: fixture.phase != .streaming) : (nil, false)
+        let gap = pin.list.map { list in
+            let offset = list.layer.presentation()?.bounds.minY ?? list.contentOffset.y
+            let inset = list.adjustedContentInset.top
+            let measured = list.contentOffset.y + inset
+            let drawn = offset + inset
+            return abs(drawn) > abs(measured) ? drawn : measured
+        }
+        let frame = ScrollTrace.HandoffFrame(
+            newestGap: gap, following: follow.follows, reading: reading, replyVisible: liveVisible || finalReplyVisible,
+            finalReplyVisible: finalReplyVisible, waitingForItem: store.liveDone && store.rows.last?.id != fixture.replyID,
+            anchorY: anchor.0, anchorIsLive: anchor.1, startMends: scratch.startMends, splitParts: parts,
+            workLive: workLive || (reading && fixture.scenario == .work && liveTurnID != nil),
+            workFinished: (hasWork && liveTurnID == nil) || finishedWorkBehindAnchor
+        )
+        return trace.record(frame, now: now, measuring: fixture.phase != .streaming, finished: fixture.phase == .finished)
+    }
 
     /// One `ScrollTrace` state line. Out of the modifier chain: inline, its interpolation helped the chain time out (#2963).
     private static func traceLine(follow: ChatFollow, frozen: Frozen?, scratch: ChatScratch, store: ChatStore,
@@ -6837,11 +6932,12 @@ struct ChatView: View {
     }
 
     /// A user's line: a bubble, or what stands for it (a message from a source, one Persona injected, a loop's tick, a peer's).
-    @ViewBuilder private func userRow(_ i: Item, showsSource: Bool, hidesPrompt: Bool) -> some View {
+    @ViewBuilder private func userRow(_ i: Item, showsSource: Bool, hidesPrompt: Bool, compactSourceLabel: String?) -> some View {
         if botmuxMode == .decoded, i.botmux?.isInbound == true {
             BotmuxMessagesView(item: i).equatable()
         } else if let source = MessageSource.of(i) {
-            SourceMessage(item: i, source: source, showsSource: showsSource, hidesPrompt: hidesPrompt).equatable()
+            SourceMessage(item: i, source: source, showsSource: showsSource, hidesPrompt: hidesPrompt,
+                          compactLabel: compactSourceLabel).equatable()
         } else if let n = Injected.of(i) {
             // Persona's message for the model: one line in its place, never its words (docs/protocol/protocol.md「Messages injected by Persona」).
             InjectedLine(item: i, injected: n, conversation: style == .assistant ? shownKey.sessionID : nil)
@@ -6898,9 +6994,12 @@ struct ChatView: View {
         }
     }
 
-    @ViewBuilder private func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true, hidesPrompt: Bool = false) -> some View {
+    @ViewBuilder private func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true,
+                                     hidesPrompt: Bool = false, compactSourceLabel: String? = nil) -> some View {
         switch row {
-        case .user(let i): userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt).chatMark("chat.user." + i.id)
+        case .user(let i):
+            userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt, compactSourceLabel: compactSourceLabel)
+                .chatMark("chat.user." + i.id)
         case .assistant(let i):
             VStack(alignment: .leading, spacing: 0) {
                 if botmuxMode == .decoded, i.botmux?.kind == "reply" {
@@ -8902,6 +9001,7 @@ struct ChatLine: Identifiable {
     let content: Content
     /// Computed after the final row ordering, not in a lazy view's appearance callbacks.
     var showsSource = true
+    var compactSourceLabel: String?
     /// A scheduled task's or a follow-up's input in the main conversation while background rounds fold: its source
     /// block shows the one-line notice, never the prompt (`ChatLines.hidesPrompt`).
     var hidesPrompt = false
@@ -9818,13 +9918,16 @@ private struct ChatLiveText: View {
     var hidesBotmuxSentinel = false
     /// The new conversation layout: the answer streams in the box it settles in (#1666).
     @Environment(\.chatLayout) private var layout
+    #if DEBUG
+    @Environment(\.streamScrollFixture) private var streamScrollFixture
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ChatLiveText")
         #endif
         // Held: the store is not read, so the deltas do not draw this again.
-        let text = held ?? (Self.shows(store) ? store.liveText : "")
+        let text = held ?? store.liveText
         // Held, or the stream over: the words whole, not revealed further (#6651).
         let done = held != nil || store.liveDone
         if !text.isEmpty, !hidesBotmuxSentinel || !BotmuxDisplay.hidesSentinel(text, role: "assistant", mode: .decoded) {
@@ -9833,23 +9936,26 @@ private struct ChatLiveText: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .chatBoxed(Theme.ChatBox.persona)
                     .chatMark("chat.live")
-                    .id("live")
                     .flippedBack()
+                    #if DEBUG
+                    .background { liveProbe }
+                    #endif
             } else {
-                StreamingText(text: text, done: done).chatMark("chat.live").id("live").flippedBack()
+                StreamingText(text: text, done: done).chatMark("chat.live").flippedBack()
+                    #if DEBUG
+                    .background { liveProbe }
+                    #endif
             }
         }
     }
 
-    /// There is streamed text, and its message is not the last row yet. An agent's is already what its newest items
-    /// lack (`ChatStore.agentStreamed`): its words may begin like the row before them.
-    static func shows(_ store: ChatStore) -> Bool {
-        let live = store.liveText
-        guard !live.isEmpty else { return false }
-        if store.liveIsAgents { return true }
-        if case .assistant(let item) = store.rows.last, let text = item.text { return !(text.hasPrefix(live) || live == text) }
-        return true
+    #if DEBUG
+    @ViewBuilder private var liveProbe: some View {
+        if let fixture = streamScrollFixture {
+            ScrollTrace.RowProbe(handoff: fixture.handoff, id: ScrollTrace.Handoff.liveID)
+        }
     }
+    #endif
 }
 
 private struct ChatStreamFollow: ViewModifier {
@@ -9858,9 +9964,14 @@ private struct ChatStreamFollow: ViewModifier {
     let follow: () -> Void
 
     func body(content: Content) -> some View {
-        content.onChange(of: enabled ? store.liveText.count / 40 : 0) { _, _ in
-            if enabled { follow() }
-        }
+        let signal = enabled ? Signal(sizeBand: store.liveText.count / 40, populated: store.hasLiveText, finishing: store.liveDone) : nil
+        return content.onChange(of: signal) { _, _ in if enabled { follow() } }
+    }
+
+    private struct Signal: Equatable {
+        let sizeBand: Int
+        let populated: Bool
+        let finishing: Bool
     }
 }
 
@@ -10096,6 +10207,7 @@ final class ChatScratch {
         var active = false
         /// Background rounds fold (`ChatLines.foldBackground`): the main conversation with the hub's switch on.
         var background = false
+        var compactBackgroundSources = false
         var foldRoutineRelayReplies = false
         var latestReplyNeedsAttention = false
         /// The header shows the session's closeout card: its raw block is left out of the last reply.
