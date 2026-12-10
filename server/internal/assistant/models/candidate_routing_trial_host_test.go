@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,9 +14,9 @@ import (
 
 // Defect 1: an rc-file or companion launcher names its agent; one named after an agent runs it.
 func TestLauncherProviderReadsRcFileLaunchers(t *testing.T) {
-	s, _ := routingRig(t)
+	s, _ := routingRigL2(t)
 	ctx := context.Background()
-	putRcLaunchers(t, s, map[string][]proto.Launcher{
+	putRcLaunchersL2(t, s, map[string][]proto.Launcher{
 		"m1": {{Name: "agy", Source: "agy", Agent: "agy"}, {Name: "codex"}, {Name: "relay-claude"}},
 		"m2": {{Name: "agy"}},
 	})
@@ -36,30 +34,30 @@ func TestLauncherProviderReadsRcFileLaunchers(t *testing.T) {
 		// another machine's list is not this one's
 		{"m3", "agy", ""},
 	} {
-		if got := s.models().LauncherProvider(ctx, c.machine, c.launcher); got != c.want {
+		if got := s.LauncherProvider(ctx, c.machine, c.launcher); got != c.want {
 			t.Errorf("%s/%s: %q, want %q", c.machine, c.launcher, got, c.want)
 		}
 	}
 	// The health record still comes first.
-	s.models().RecordHealth(ctx, "m1", "relay-claude", models.HealthResult{Agent: "claude", Ok: true, Source: models.HealthSourceCheck})
-	if got := s.models().LauncherProvider(ctx, "m1", "relay-claude"); got != "claude" {
+	s.RecordHealth(ctx, "m1", "relay-claude", HealthResult{Agent: "claude", Ok: true, Source: HealthSourceCheck})
+	if got := s.LauncherProvider(ctx, "m1", "relay-claude"); got != "claude" {
 		t.Fatalf("health record: %q", got)
 	}
 }
 
 // Defect 1 end to end: an rc-file agy launcher reads the antigravity account's windows.
 func TestAgyCandidateReadsAntigravityHeadroom(t *testing.T) {
-	s, d := routingRig(t)
+	s, d := routingRigL2(t)
 	ctx := context.Background()
 	now := time.Date(2026, 11, 26, 7, 35, 0, 0, time.UTC)
-	putRcLaunchers(t, s, map[string][]proto.Launcher{"m1": {{Name: "agy", Source: "agy", Agent: "agy"}}})
+	putRcLaunchersL2(t, s, map[string][]proto.Launcher{"m1": {{Name: "agy", Source: "agy", Agent: "agy"}}})
 	d.accounts = []proto.UsageAccount{antigravityAccount(now)}
-	got := s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "agy", "gemini", now)
+	got := s.CandidateHeadroomAt(ctx, d.accounts, "m1", "agy", "gemini", now)
 	if !got.Known || math.Abs(got.Percent-gemini7dHeadroom) > 0.01 {
 		t.Fatalf("agy/gemini headroom = %+v, want known %.2f%%", got, gemini7dHeadroom)
 	}
 	// 2: the Claude and GPT pool has not started its clock: the weekly window's start share binds.
-	got = s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "agy", "claude", now)
+	got = s.CandidateHeadroomAt(ctx, d.accounts, "m1", "agy", "claude", now)
 	if !got.Known || math.Abs(got.H-0.9/7) > 1e-9 {
 		t.Fatalf("agy/claude headroom = %+v, want known %.4f", got, 0.9/7)
 	}
@@ -81,29 +79,29 @@ var gemini7dHeadroom = 5.0/7*90 - 54
 
 // Defect 3: a launcher with no pool whose provider has no window reading is judged from the provider's capacity.
 func TestHeadroomFallsBackToCapacity(t *testing.T) {
-	s, d := routingRig(t)
+	s, d := routingRigL2(t)
 	ctx := context.Background()
 	now := time.Date(2026, 11, 26, 7, 35, 0, 0, time.UTC)
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-claude", Agent: "claude", BaseURL: "https://gw.example", Model: "m"}})
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-claude", Agent: "claude", BaseURL: "https://gw.example", Model: "m"}})
 	// windows of another provider only
 	d.accounts = []proto.UsageAccount{antigravityAccount(now)}
 	d.capacity = proto.CapacitySnapshot{CheckedAt: now, Providers: []proto.ProviderCapacity{{Provider: "claude", Accounts: 3, Available: 2}}}
-	got := s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now)
+	got := s.CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now)
 	if !got.Known || math.Abs(got.H-0.34) > 1e-9 {
 		t.Fatalf("capacity headroom = %+v, want 0.34", got)
 	}
 	recovery := now.Add(time.Hour)
-	d.capacity = saturated("claude", recovery, false)
-	got = s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now)
+	d.capacity = saturatedT5("claude", recovery, false)
+	got = s.CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now)
 	if !got.Known || got.H != 0 || got.RecoversAt == nil || !got.RecoversAt.Equal(recovery) {
 		t.Fatalf("saturated provider = %+v", got)
 	}
-	d.capacity = saturated("claude", recovery, true)
-	if got := s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now); got.Known || !got.Stale {
+	d.capacity = saturatedT5("claude", recovery, true)
+	if got := s.CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now); got.Known || !got.Stale {
 		t.Fatalf("stale capacity = %+v", got)
 	}
 	d.capacity = proto.CapacitySnapshot{}
-	if got := s.models().CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now); got.Known || got.Stale {
+	if got := s.CandidateHeadroomAt(ctx, d.accounts, "m1", "gw-claude", "claude-opus-5-5", now); got.Known || got.Stale {
 		t.Fatalf("nothing known = %+v", got)
 	}
 }
@@ -126,19 +124,19 @@ var trialDispatches = []trialDispatch{
 
 // replayTrial scores the dev candidates (agy/gemini, gw-claude/claude-opus-5-5, agy/claude) for each dispatch
 // with the headroom the manager reads now, and checks the gateway candidate's score against the expected one.
-func replayTrial(t *testing.T, s *Service, d *fleetDevs, now time.Time) []models.CandidateChoice {
+func replayTrial(t *testing.T, s *Component, d *fleetDevsT5, now time.Time) []CandidateChoice {
 	t.Helper()
 	list := []struct{ launcher, model string }{{"agy", "gemini"}, {"gw-claude", "claude-opus-5-5"}, {"agy", "claude"}}
-	var out []models.CandidateChoice
+	var out []CandidateChoice
 	for i, dispatch := range trialDispatches {
 		stats := trialStats(dispatch.samples)
-		in := make([]models.ScoreInput, len(list))
+		in := make([]ScoreInput, len(list))
 		for j, c := range list {
-			in[j] = models.ScoreInput{Index: j, Launcher: c.launcher, Model: c.model, Usable: true,
-				Headroom: s.models().CandidateHeadroomAt(context.Background(), d.accounts, dispatch.machine, c.launcher, c.model, now),
-				Stats:    stats.By[models.CandidateStatsKey{Launcher: c.launcher, Model: c.model}]}
+			in[j] = ScoreInput{Index: j, Launcher: c.launcher, Model: c.model, Usable: true,
+				Headroom: s.CandidateHeadroomAt(context.Background(), d.accounts, dispatch.machine, c.launcher, c.model, now),
+				Stats:    stats.By[CandidateStatsKey{Launcher: c.launcher, Model: c.model}]}
 		}
-		got := models.ScoreCandidates(in, stats.Prior, models.CandidatePolicyPace)
+		got := ScoreCandidates(in, stats.Prior, CandidatePolicyPace)
 		// The gateway candidate's κ term is unchanged, so with unknown headroom it scores the expected value.
 		if dispatch.recorded != 0 && !in[1].Headroom.Known && *got.Scores[1].Score != dispatch.recorded {
 			t.Fatalf("dispatch %d: gateway score %v, want %v", i+1, *got.Scores[1].Score, dispatch.recorded)
@@ -155,21 +153,21 @@ func TestReplayRoutingTrialDevDispatches(t *testing.T) {
 	now := time.Date(2026, 11, 26, 7, 35, 0, 0, time.UTC)
 
 	t.Run("headroom unknown everywhere", func(t *testing.T) {
-		s, d := routingRig(t)
+		s, d := routingRigL2(t)
 		for i, c := range replayTrial(t, s, d, now) {
-			if c.Index != 0 || c.Reason != models.DispatchFirst {
+			if c.Index != 0 || c.Reason != DispatchFirst {
 				t.Errorf("dispatch %d: chose %d (%s), want the untried first candidate: %+v", i+1, c.Index, c.Reason, c.Scores)
 			}
 		}
 	})
 
 	t.Run("all four fixes", func(t *testing.T) {
-		s, d := routingRig(t)
-		putRcLaunchers(t, s, map[string][]proto.Launcher{
+		s, d := routingRigL2(t)
+		putRcLaunchersL2(t, s, map[string][]proto.Launcher{
 			"m1": {{Name: "agy", Source: "agy", Agent: "agy"}},
 			"m2": {{Name: "agy", Source: "agy", Agent: "agy"}},
 		})
-		putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-claude", Agent: "claude", BaseURL: "https://gw.example", Model: "claude-opus-5-5"}})
+		putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-claude", Agent: "claude", BaseURL: "https://gw.example", Model: "claude-opus-5-5"}})
 		d.accounts = []proto.UsageAccount{antigravityAccount(now)}
 		d.capacity = proto.CapacitySnapshot{CheckedAt: now, Providers: []proto.ProviderCapacity{{Provider: "claude", Accounts: 3, Available: 2}}}
 		choices := replayTrial(t, s, d, now)

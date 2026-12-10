@@ -1,13 +1,9 @@
 package models
 
 import (
-	"context"
-	"encoding/json"
-	"slices"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,38 +16,38 @@ func TestLauncherInsteadPrefersAgyThenClaudeThenCodex(t *testing.T) {
 
 	cases := []struct {
 		name string
-		dev  Device
+		dev  assistantwire.Device
 		list []proto.Launcher
 		want string
 	}{
 		{
 			name: "all three available picks agy first",
-			dev:  Device{ClaudeVersion: "2.1.300"},
+			dev:  assistantwire.Device{ClaudeVersion: "2.1.300"},
 			list: []proto.Launcher{codex, claude, agy},
 			want: "agy",
 		},
 		{
 			name: "no agy falls back to claude instead of codex",
-			dev:  Device{ClaudeVersion: "2.1.300"},
+			dev:  assistantwire.Device{ClaudeVersion: "2.1.300"},
 			list: []proto.Launcher{codex, wrapper},
 			want: "claude",
 		},
 		{
 			name: "no agy and no plain claude picks claude wrapper before codex",
-			dev:  Device{},
+			dev:  assistantwire.Device{},
 			list: []proto.Launcher{codex, wrapper},
 			want: "gw-claude",
 		},
 		{
 			name: "only codex available uses codex as last resort",
-			dev:  Device{},
+			dev:  assistantwire.Device{},
 			list: []proto.Launcher{codexApp, codex},
 			want: "codex",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := models.LauncherInstead(tc.dev, tc.list); got != tc.want {
+			if got := LauncherInstead(tc.dev, tc.list); got != tc.want {
 				t.Fatalf("launcherInstead = %q, want %q", got, tc.want)
 			}
 		})

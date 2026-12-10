@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,8 +31,8 @@ func TestAssistantLauncherModelsAreScopedAndCachedSeparately(t *testing.T) {
 		if r.Code != 200 || !strings.Contains(r.Body.String(), want) {
 			t.Fatalf("%s: %d %s", purpose, r.Code, r.Body.String())
 		}
-		ctx := models.WithLauncherPurpose(context.Background(), purpose)
-		set := s.models().LauncherModelSet(ctx, "server", "claude")
+		ctx := WithLauncherPurpose(context.Background(), purpose)
+		set := s.LauncherModelSet(ctx, "server", "claude")
 		if !set[want] || len(set) != 1 {
 			t.Fatalf("%s cached models: %v", purpose, set)
 		}
@@ -111,9 +109,9 @@ func TestAssistantLauncherResolutionUsesScopedCatalog(t *testing.T) {
 				return proto.LauncherModels{Agent: "claude", Models: []proto.AgentModel{{ID: "default", Resolved: model, Default: true}}}, nil
 			})
 			if primeAgent {
-				s.models().LauncherModelSet(context.Background(), "server", "shared")
+				s.LauncherModelSet(context.Background(), "server", "shared")
 			}
-			aliases, model := s.models().LauncherModelResolution(models.WithLauncherPurpose(context.Background(), "assistant"), "server", "shared")
+			aliases, model := s.LauncherModelResolution(WithLauncherPurpose(context.Background(), "assistant"), "server", "shared")
 			if model != "shell-model" || aliases["default"] != "shell-model" {
 				t.Fatalf("assistant resolution reused another purpose: aliases=%v default=%q", aliases, model)
 			}

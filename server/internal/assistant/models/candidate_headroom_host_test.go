@@ -1,14 +1,11 @@
 package models
 
 import (
-	"context"
 	"math"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestHeadroomPace(t *testing.T) {
@@ -78,7 +75,7 @@ func TestHeadroomPace(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := models.HeadroomOf(c.accounts, c.provider, c.model, now)
+			got := HeadroomOf(c.accounts, c.provider, c.model, now)
 			if got.Known != c.known || got.Stale != c.stale || got.Accounts != c.nAccounts {
 				t.Fatalf("known/stale/accounts = %v/%v/%d, want %v/%v/%d (%+v)", got.Known, got.Stale, got.Accounts, c.known, c.stale, c.nAccounts, got)
 			}

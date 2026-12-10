@@ -1,15 +1,12 @@
 package models
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +22,7 @@ func TestAssistantLauncherPickerUsesTargetMachine(t *testing.T) {
 		t.Fatalf("target machine picker: %d %s", r.Code, r.Body.String())
 	}
 	var out struct {
-		Launchers []ConfiguredLauncher `json:"launchers"`
+		Launchers []assistantwire.ConfiguredLauncher `json:"launchers"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -44,7 +41,7 @@ func TestAssistantLauncherPickerUsesTargetMachine(t *testing.T) {
 func TestAssistantPickerDefaultSaysWhenItFollowsTheLauncher(t *testing.T) {
 	s, f, _ := modelService(t)
 	f.launcherList = []proto.Launcher{{Name: "claude", Source: "zshrc"}}
-	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gate", BaseURL: "https://gate.example.com", Model: "claude-opus-5-5"}})
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gate", BaseURL: "https://gate.example.com", Model: "claude-opus-5-5"}})
 	read := func() map[string]any {
 		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers?purpose=assistant", "")
 		if r.Code != http.StatusOK {
@@ -58,11 +55,11 @@ func TestAssistantPickerDefaultSaysWhenItFollowsTheLauncher(t *testing.T) {
 		}
 		return out.Default
 	}
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate"})
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gate"})
 	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != "launcher" {
 		t.Fatalf("a launcher's own default = %v", d)
 	}
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate", Model: "claude-opus-5-5"})
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gate", Model: "claude-opus-5-5"})
 	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != nil {
 		t.Fatalf("a purpose naming its model = %v", d)
 	}

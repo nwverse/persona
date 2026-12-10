@@ -1,11 +1,9 @@
 package models
 
 import (
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,9 +21,9 @@ func TestAGYQuotaCooldownAndManualResetRecovery(t *testing.T) {
 			if futureReset {
 				reset = time.Now().Add(48 * time.Hour)
 			}
-			s.models().RecordHealth(t.Context(), "l4", "agy", models.HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: models.ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: models.HealthSourceSession})
+			s.RecordHealth(t.Context(), "l4", "agy", HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: HealthSourceSession})
 			f.checks["l4/agy"] = proto.LauncherCheck{OK: true, Agent: "agy", Model: "gemini-4-carbon"}
-			s.models().HealthRound(t.Context(), true)
+			s.HealthRound(t.Context(), true)
 			if n := checkedCount(f, "l4/agy"); n != 0 {
 				t.Fatalf("probe during cooldown: %d", n)
 			}
@@ -33,16 +31,16 @@ func TestAGYQuotaCooldownAndManualResetRecovery(t *testing.T) {
 			if _, blocked := h.AgyModelQuota("gemini-4-carbon"); !blocked {
 				t.Fatal("estimate alone cleared quota")
 			}
-			editHealth(s, "l4", "agy", func(h *models.LauncherHealth) {
+			editHealth(s, "l4", "agy", func(h *LauncherHealth) {
 				c := h.ModelCooldowns["model:gemini-4-carbon"]
-				c.CheckedAt = time.Now().Add(-models.AgyQuotaCooldownInitial - time.Second)
+				c.CheckedAt = time.Now().Add(-AgyQuotaCooldownInitial - time.Second)
 				h.ModelCooldowns["model:gemini-4-carbon"] = c
 			})
-			s.models().HealthRound(t.Context(), true)
+			s.HealthRound(t.Context(), true)
 			if n := checkedCount(f, "l4/agy"); n != 1 {
 				t.Fatalf("due cooldown probe count: %d", n)
 			}
-			if h = healthState(s, "l4", "agy"); h.State != models.HealthOK || len(h.ModelCooldowns) != 0 {
+			if h = healthState(s, "l4", "agy"); h.State != HealthOK || len(h.ModelCooldowns) != 0 {
 				t.Fatalf("successful call before estimated reset did not recover: %+v", h)
 			}
 		})
@@ -53,9 +51,9 @@ func TestAGYQuotaCooldownBackoffIsBoundedAndModelSpecific(t *testing.T) {
 	s, _ := launcherHealthHub(t)
 	ctx := t.Context()
 	reset := time.Now().Add(48 * time.Hour)
-	fail := models.HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: models.ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: models.HealthSourceCheck}
+	fail := HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: HealthSourceCheck}
 	for _, want := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
-		h := s.models().RecordHealth(ctx, "l4", "agy", fail)
+		h := s.RecordHealth(ctx, "l4", "agy", fail)
 		c := h.ModelCooldowns["model:gemini-4-carbon"]
 		if c.Delay() != want {
 			t.Fatalf("cooldown %s, want %s", c.Delay(), want)
@@ -68,14 +66,14 @@ func TestAGYQuotaCooldownBackoffIsBoundedAndModelSpecific(t *testing.T) {
 		}
 	}
 	before := healthState(s, "l4", "agy").ModelCooldowns["model:gemini-4-carbon"]
-	s.models().RecordHealth(ctx, "l4", "agy", models.HealthResult{Ok: true, Agent: "agy", Model: "gemini-4-neon-high", Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "agy", HealthResult{Ok: true, Agent: "agy", Model: "gemini-4-neon-high", Source: HealthSourceSession})
 	after := healthState(s, "l4", "agy").ModelCooldowns["model:gemini-4-carbon"]
 	if after != before {
 		t.Fatal("healthy model postponed another model's cooldown")
 	}
-	s.models().RecordHealth(ctx, "l4", "agy", models.HealthResult{Ok: true, Agent: "agy", Model: "gemini-4-carbon", Source: models.HealthSourceSession})
+	s.RecordHealth(ctx, "l4", "agy", HealthResult{Ok: true, Agent: "agy", Model: "gemini-4-carbon", Source: HealthSourceSession})
 	h := healthState(s, "l4", "agy")
-	if _, blocked := h.AgyModelQuota("gemini-4-carbon"); blocked || h.State != models.HealthOK {
+	if _, blocked := h.AgyModelQuota("gemini-4-carbon"); blocked || h.State != HealthOK {
 		t.Fatal("successful call during cooldown did not recover")
 	}
 }
@@ -84,7 +82,7 @@ func TestAGYSessionQuotaPastEstimateIsNotDiscarded(t *testing.T) {
 	s, _ := launcherHealthHub(t)
 	reset := time.Now().Add(-time.Hour)
 	sess := proto.Session{Launcher: "agy", Agent: "agy", Model: "carbon", UpdatedAt: time.Now().Add(-time.Hour), TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "usage limit reached", TurnErrorResetsAt: &reset}
-	s.models().RecordLauncherSessionLimit(t.Context(), "l4", sess)
+	s.RecordLauncherSessionLimit(t.Context(), "l4", sess)
 	h := healthState(s, "l4", "agy")
 	if _, blocked := h.AgyModelQuota("carbon"); !blocked {
 		t.Fatal("past estimate discarded actual failure")
@@ -98,13 +96,13 @@ func TestAGYQuotaCooldownWakesAtBoundaryInsteadOfNextGeneralTick(t *testing.T) {
 	s, _ := launcherHealthHub(t)
 	now := time.Now()
 	reset := now.Add(48 * time.Hour)
-	s.models().RecordHealth(t.Context(), "l4", "agy", models.HealthResult{Agent: "agy", Model: "carbon", Kind: models.ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset})
-	editHealth(s, "l4", "agy", func(h *models.LauncherHealth) {
+	s.RecordHealth(t.Context(), "l4", "agy", HealthResult{Agent: "agy", Model: "carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset})
+	editHealth(s, "l4", "agy", func(h *LauncherHealth) {
 		c := h.ModelCooldowns["model:carbon"]
-		c.CheckedAt = now.Add(-models.AgyQuotaCooldownInitial + 20*time.Second)
+		c.CheckedAt = now.Add(-AgyQuotaCooldownInitial + 20*time.Second)
 		h.ModelCooldowns["model:carbon"] = c
 	})
-	if wait := s.models().HealthRoundDelay(now, models.DefaultHealthInterval); wait != 20*time.Second {
+	if wait := s.HealthRoundDelay(now, DefaultHealthInterval); wait != 20*time.Second {
 		t.Fatalf("wake delay %s, want cooldown boundary in 20s", wait)
 	}
 }

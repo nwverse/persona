@@ -2,8 +2,6 @@ package models
 
 import (
 	"context"
-	"errors"
-	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -12,6 +10,7 @@ import (
 
 func TestFitStartModelMapsFamiliesAndRefusesMismatches(t *testing.T) {
 	s, f := mainChatFixture(t)
+	withRootHostL2(f) // a start waits for its machine's list as long as the root's does
 	ctx := context.Background()
 	f.launcherList = []proto.Launcher{
 		{Name: "agy-rt", Agent: "agy", Source: "zshrc"},
@@ -41,7 +40,7 @@ func TestFitStartModelMapsFamiliesAndRefusesMismatches(t *testing.T) {
 		{"unknown-list model ID", "cx", "gemini-9-pro", "gemini-9-pro", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, err := s.testResolve(ctx, assistantwire.LaunchDraftInput{Machine: "server", Launcher: tc.launcher, Model: tc.model}, true)
+			r, _, err := testResolveL2(s, ctx, assistantwire.LaunchDraftInput{Machine: "server", Launcher: tc.launcher, Model: tc.model}, true)
 			if tc.refused {
 				if err == nil {
 					t.Fatalf("expected refusal, got %+v", r)
@@ -52,7 +51,7 @@ func TestFitStartModelMapsFamiliesAndRefusesMismatches(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			params := map[string]any{}
-			s.models().ApplyResolvedToParams(ctx, r, params)
+			s.ApplyResolvedToParams(ctx, r, params)
 			if tc.want != "" && (params["model"] != tc.want || params["explicit_model"] != tc.want) {
 				t.Fatalf("params = %v; want model %q", params, tc.want)
 			}
