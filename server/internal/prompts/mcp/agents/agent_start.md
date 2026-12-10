@@ -52,6 +52,7 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     "prompt": {
       "type": "string"
     },
+    "agent_notes": {{template "shared/agent_notes_schema" .}},
     "skip_project_memory": {
       "type": "boolean",
       "description": "default false; true skips project/direction memory in prompt"

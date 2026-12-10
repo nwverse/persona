@@ -2,13 +2,12 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var agentKnowledgeToolNames = []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead}
@@ -28,37 +27,19 @@ func (s *Service) agentKnowledgeAllowed(ctx context.Context, machine, session st
 	return linked
 }
 
-func (s *Service) agentKnowledgeCall(ctx context.Context, name string, args json.RawMessage) proto.ToolResult {
-	if name == assistantwire.KBAgentSearch {
-		var a struct {
-			Query string `json:"query"`
-			Scope string `json:"scope"`
-		}
-		if err := json.Unmarshal(args, &a); err != nil {
-			return proto.TextResult("invalid knowledge search arguments", true)
-		}
-		paths, truncated, err := kb.SearchAgentNotes(ctx, s.knowledge.Dir(), a.Scope, a.Query)
-		if err != nil {
-			return proto.TextResult(err.Error(), true)
-		}
-		raw, err := json.Marshal(struct {
-			Paths     []string `json:"paths"`
-			Truncated bool     `json:"truncated"`
-		}{Paths: paths, Truncated: truncated})
-		if err != nil {
-			return proto.TextResult("knowledge search unavailable", true)
-		}
-		return proto.TextResult(string(raw), false)
+func (s *Service) agentNotesDispatchOn(ctx context.Context) bool {
+	return settings.BoolOn(s.settings(ctx).AgentNotesDispatch)
+}
+
+func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string) bool {
+	// Current hubs have one fleet. Older peers can still name legacy work destinations.
+	return machine != "" && s.knowledge.On(ctx) && !s.machinePending(ctx, machine) &&
+		!slices.ContainsFunc(s.hello(ctx).Assistant.WorkMachines, func(work string) bool { return s.sameMachine(machine, work) })
+}
+
+func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd string, named []string, prompt string) string {
+	if !s.agentKnowledgeDestination(ctx, m.ID) {
+		return prompt
 	}
-	var a struct {
-		Path string `json:"path"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return proto.TextResult("invalid knowledge read arguments", true)
-	}
-	note, err := kb.ReadAgentNote(s.knowledge.Dir(), a.Path)
-	if err != nil {
-		return proto.TextResult(err.Error(), true)
-	}
-	return proto.TextResult(note, false)
+	return agentprompt.AppendSection(prompt, s.knowledge.AgentNotesBlock(ctx, m, cwd, named, repoLookup))
 }

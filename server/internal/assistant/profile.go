@@ -231,7 +231,9 @@ type Settings struct {
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
 	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
-	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
+	PromptRuntimeSlim     *bool `json:"prompt_runtime_slim,omitempty"`
+	AgentNotesDispatch    *bool `json:"agent_notes_dispatch,omitempty"`
+	AgentBackgroundSearch *bool `json:"agent_background_search,omitempty"`
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
@@ -1330,6 +1332,8 @@ type assistantView struct {
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
 	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
+	AgentNotesDispatch           bool     `json:"agent_notes_dispatch"`
+	AgentBackgroundSearch        bool     `json:"agent_background_search"`
 	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
@@ -1512,6 +1516,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.prompt_runtime_slim", v.PromptRuntimeSlim),
+		AgentNotesDispatch:              settings.BoolOn(v.AgentNotesDispatch),
+		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     true,

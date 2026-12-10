@@ -42,6 +42,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "type": "string",
             "description": "goal, bounds, facts"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
             "description": "default false; true: no project/direction memory in prompt"

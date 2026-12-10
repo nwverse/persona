@@ -13,12 +13,14 @@ import (
 )
 
 const (
-	AutoFreshSegmentKey     = "assistant.auto_fresh_segment"
-	DiscoveredOptInKey      = "execution.discovered_opt_in"
-	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
-	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
-	CapabilityPinningKey    = "assistant.capability_pinning"
-	CapabilityUsageKey      = "assistant.capability_usage"
+	AutoFreshSegmentKey      = "assistant.auto_fresh_segment"
+	DiscoveredOptInKey       = "execution.discovered_opt_in"
+	PromptWorkerSlimKey      = "assistant.prompt_worker_slim"
+	ParkWatchAutoApproveKey  = "assistant.park_watch_auto_approve"
+	CapabilityPinningKey     = "assistant.capability_pinning"
+	CapabilityUsageKey       = "assistant.capability_usage"
+	AgentNotesDispatchKey    = "assistant.agent_notes_dispatch"
+	AgentBackgroundSearchKey = "assistant.agent_background_search"
 )
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
@@ -38,6 +40,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
 		},
+		AgentNotesDispatchKey:    LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
+		AgentBackgroundSearchKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
 		"assistant.agent_communication": {
 			Title: "Agent communication",
 			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
@@ -931,6 +935,8 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
+	AgentBackgroundSearchKey:                        "title_agent_background_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
@@ -1030,4 +1036,20 @@ var CardTitleKeys = map[string]string{
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",
+}
+
+func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) assistantwire.Setting {
+	const prefix = "assistant-settings_tool."
+	switch entry.Key {
+	case AgentNotesDispatchKey:
+		entry.Title = i18n.T(lang, prefix+"title_agent_notes_dispatch")
+		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch")
+	case AgentBackgroundSearchKey:
+		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
+		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	default:
+		return entry
+	}
+	entry.Value = i18n.T(lang, prefix+"agent_knowledge_boolean")
+	return entry
 }

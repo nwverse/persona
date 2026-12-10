@@ -1,0 +1,1 @@
+{"type": "array", "items": {"type": "string"}, "description": "{{if eq .Lang "zh-Hans"}}已发布规矩的项目或主题短标识。开启派活附带规矩后，点名的规矩可随首条消息发送。{{else if eq .Lang "ja"}}公開ルールのプロジェクトまたはトピックのスラッグ。ルールの送信がオンの場合、指定したルールを最初の依頼に含められます。{{else}}Project or topic slugs of published rules to include in the first message when dispatching working rules is enabled.{{end}}"}
