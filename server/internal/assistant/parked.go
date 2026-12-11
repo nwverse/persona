@@ -268,7 +268,7 @@ func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed boo
 		activity = "Agent replies do not satisfy the watched condition; the command watch continues until its condition, stop, deadline or a new review."
 	}
 	watchHint := ""
-	if p.WaitingOn == parkExternalEvent && !p.Evidence.isScheduledRecheck() && (p.Evidence == nil || p.Evidence.Watch == nil) {
+	if p.WaitingOn == parkExternalEvent && !p.Evidence.isScheduledRecheck() && (p.Evidence == nil || p.Evidence.Watch == nil && p.Evidence.InteractionID == "") {
 		watchHint = " If the status is queryable, add evidence.watch to wake you as soon as a change is detected."
 	} else if p.Evidence != nil && p.Evidence.WakeOn != nil {
 		watchHint = schedule.WakeOnParkAnswer(p.Evidence.WakeOn)
