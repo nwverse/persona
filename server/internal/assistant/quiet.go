@@ -285,7 +285,7 @@ func (s *Service) replaceQueuedNotice(to string, msg relayMsg) bool {
 	for i := range q {
 		// The first one may be going in right now (drainRelays takes it off once delivered): leave it.
 		if q[i].Tool == noticeTool && q[i].State != "" && q[i].From == msg.From && (i > 0 || !b.draining[to]) {
-			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_presence.go)
+			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
 			s.saveRelayBestEffortLocked()
 			return true
 		}

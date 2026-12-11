@@ -19,6 +19,16 @@ export const CONVERSATION_ASK_ON_SIDE = "core/conversation.ask-on-side" satisfie
 export const CONVERSATION_RENAME = "core/conversation.rename" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_EXPORT = "core/conversation.export" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_ARCHIVE = "core/conversation.archive" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_TERMINAL = "core/conversation.terminal" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_COMPACT = "core/conversation.compact" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_CLEAR = "core/conversation.clear" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_NEW_MAIN = "core/conversation.new-main" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_PIN = "core/conversation.pin" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_MUTE = "core/conversation.mute" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_GIT = "core/conversation.git" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_REVIEW_CHANGES = "core/conversation.review-changes" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_COPY_SESSION_ID = "core/conversation.copy-session-id" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_DELETE = "core/conversation.delete" satisfies WebUIPlacementEntryID;
 
 export const conversationHeaderPlacementBinding = {
   region: CONVERSATION_HEADER_REGION,
@@ -35,6 +45,16 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_RENAME]: { label: () => t("chat-chatview.rename"), icon: "pencil" },
     [CONVERSATION_EXPORT]: { label: () => t("chat-chatview.export"), icon: "download" },
     [CONVERSATION_ARCHIVE]: { label: () => t("conversation-menu.archive"), icon: "archive" },
+    [CONVERSATION_TERMINAL]: { label: () => t("lib-terminals.terminal"), icon: "terminal" },
+    [CONVERSATION_COMPACT]: { label: () => t("assistant-assistantchat.compact"), icon: "layers" },
+    [CONVERSATION_CLEAR]: { label: () => t("assistant-assistantchat.clear"), icon: "retry" },
+    [CONVERSATION_NEW_MAIN]: { label: () => t("assistant-assistantchat.new_main_ellipsis"), icon: "compose" },
+    [CONVERSATION_PIN]: { label: () => t("chat-chatview.pin"), icon: "pin" },
+    [CONVERSATION_MUTE]: { label: () => t("chat-chatview.mute"), icon: "bellOff" },
+    [CONVERSATION_GIT]: { label: () => "Git", icon: "git" },
+    [CONVERSATION_REVIEW_CHANGES]: { label: () => t("chat-chatview.review_changes"), icon: "pullRequest" },
+    [CONVERSATION_COPY_SESSION_ID]: { label: () => t("chat-chatview.copy_session_id"), icon: "copy" },
+    [CONVERSATION_DELETE]: { label: () => t("chat-chatview.delete_chat"), icon: "trash" },
   },
 } as const;
 
@@ -55,6 +75,16 @@ const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
   CONVERSATION_RENAME,
   CONVERSATION_EXPORT,
   CONVERSATION_ARCHIVE,
+  CONVERSATION_TERMINAL,
+  CONVERSATION_COMPACT,
+  CONVERSATION_CLEAR,
+  CONVERSATION_NEW_MAIN,
+  CONVERSATION_PIN,
+  CONVERSATION_MUTE,
+  CONVERSATION_GIT,
+  CONVERSATION_REVIEW_CHANGES,
+  CONVERSATION_COPY_SESSION_ID,
+  CONVERSATION_DELETE,
 ];
 
 function isPlacementID(id: string): id is PlacementID {
@@ -86,6 +116,16 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
     case CONVERSATION_RENAME:
     case CONVERSATION_EXPORT:
     case CONVERSATION_ARCHIVE:
+    case CONVERSATION_TERMINAL:
+    case CONVERSATION_COMPACT:
+    case CONVERSATION_CLEAR:
+    case CONVERSATION_NEW_MAIN:
+    case CONVERSATION_PIN:
+    case CONVERSATION_MUTE:
+    case CONVERSATION_GIT:
+    case CONVERSATION_REVIEW_CHANGES:
+    case CONVERSATION_COPY_SESSION_ID:
+    case CONVERSATION_DELETE:
       return "more";
   }
 }
@@ -115,9 +155,11 @@ export interface ChatHeaderAction {
   /** Kept for backwards compatibility with MenuItem `checked` and existing preview callers. */
   checked?: boolean;
   disabled?: boolean;
+  danger?: boolean;
   detail?: string;
   testId?: string;
   tooltip?: { text: string; testId?: string };
+  attentionDot?: { title?: string; terminalWaits?: boolean };
   className?: string;
   overviewTrigger?: boolean;
   ariaDescription?: string;
@@ -138,9 +180,11 @@ export interface ChatHeaderOfferedAction {
   active?: boolean;
   checked?: boolean;
   disabled?: boolean;
+  danger?: boolean;
   detail?: string;
   testId?: string;
   tooltip?: { text: string; testId?: string };
+  attentionDot?: { title?: string; terminalWaits?: boolean };
   className?: string;
   overviewTrigger?: boolean;
   ariaDescription?: string;
@@ -208,9 +252,11 @@ function toHeaderAction(offered: ChatHeaderOfferedAction): ChatHeaderAction {
     active: offered.active,
     checked: offered.checked,
     disabled: offered.disabled,
+    danger: offered.danger,
     detail: offered.detail,
     testId: offered.testId,
     tooltip: offered.tooltip,
+    attentionDot: offered.attentionDot,
     className: offered.className,
     overviewTrigger: offered.overviewTrigger,
     ariaDescription: offered.ariaDescription,
