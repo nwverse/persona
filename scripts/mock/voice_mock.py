@@ -882,8 +882,10 @@ class Media:
             self.call.say({"type": "reply", "state": "end"})
 
     def view(self, on):
+        """avatar_view: on starts a new run at a keyframe; off drops the video still queued for the socket."""
         with self.lock:
             self.viewing = on
+            self.stale = []
             if on:
                 self.need_key = True
 
@@ -891,7 +893,7 @@ class Media:
         """A newer video socket closes the older one (1000, replaced)."""
         with self.lock:
             old, self.socket = self.socket, sock
-            self.need_key = True
+            self.need_key, self.stale = True, []
         if old is not None:
             old.close(b"replaced")
 
