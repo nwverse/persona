@@ -33,7 +33,17 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	}
 	r.mu.Lock()
 	if !r.got && !r.seedComplete {
-		r.sessions, r.seedComplete = seeded, !partial
+		// A partial snapshot may already have given the cache provisional session views (fleetKeepSnapshot, "An
+		// empty cache can use provisional views until the first complete report"); merge the durable metadata into
+		// them instead of replacing the cache outright, or a seed that runs after that partial snapshot (as a sidebar
+		// read during the same publish does) would erase sessions a running node already reported (#29441).
+		if r.sessions == nil {
+			r.sessions = make(map[string]SessionView, len(seeded))
+		}
+		for id, v := range seeded {
+			r.sessions[id] = v // an earlier, partial seed's view is updated by the next one
+		}
+		r.seedComplete = !partial
 	}
 	r.mu.Unlock()
 }
