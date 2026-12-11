@@ -107,6 +107,7 @@ type Triage struct {
 	running atomic.Bool
 	round   sync.Mutex    // one round at a time in this process; the lease keeps others out
 	renew   time.Duration // how often a round renews its lease (renewEvery; shorter in tests)
+	tick    time.Duration // how often the loop looks at the queue (tick; shorter in tests)
 	// wmu guards loop (the running loop's context, nil while it does not run: a window run lives in it) and win (the
 	// latest window run, window.go).
 	wmu  sync.Mutex
@@ -121,7 +122,7 @@ type Triage struct {
 func New(host Host) *Triage {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery, now: time.Now}
+	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery, tick: tick, now: time.Now}
 }
 
 // Run sorts the lines when enabled until ctx ends: at once when 20 are pending, else once the owner's interval has
@@ -140,7 +141,7 @@ func (t *Triage) Run(ctx context.Context) error {
 		t.loop = nil
 		t.wmu.Unlock()
 	}()
-	tk := time.NewTicker(tick)
+	tk := time.NewTicker(t.tick)
 	defer tk.Stop()
 	var last time.Time
 	for {

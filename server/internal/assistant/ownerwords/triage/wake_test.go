@@ -3,6 +3,7 @@ package triage_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,14 +30,15 @@ func byTitle(in prompts.OwnerWordsTriageInput) string {
 
 // newWakeWorld is a world whose open tasks wait on the owner or not, with their supervisors: "Ship the release" waits on
 // the owner's decision and "Renew the cert" on the owner's action, both supervised by lead-1; "Tidy the docs" waits on
-// nothing; "Plan the trip" waits on the owner but nobody supervises it. The owner's time is UTC+8.
+// someone else (external); "Plan the trip" waits on the owner but nobody supervises it. The owner's time is UTC+8.
 func newWakeWorld(t *testing.T) *world {
 	t.Helper()
 	w := newWorld(t, byTitle)
 	now := time.Now()
 	w.st.Tasks = []db.TriageTask{{ID: "todo_ship", Title: "Ship the release", UpdatedAt: now}, {ID: "todo_cert", Title: "Renew the cert", UpdatedAt: now},
 		{ID: "todo_docs", Title: "Tidy the docs", UpdatedAt: now}, {ID: "todo_trip", Title: "Plan the trip", UpdatedAt: now}}
-	w.st.Waiting = map[string]string{"todo_ship": db.WaitingKindOwnerDecision, "todo_cert": db.WaitingKindOwnerAction, "todo_trip": db.WaitingKindOwnerDecision}
+	w.st.Waiting = map[string]string{"todo_ship": db.WaitingKindOwnerDecision, "todo_cert": db.WaitingKindOwnerAction, "todo_docs": db.WaitingKindExternal,
+		"todo_trip": db.WaitingKindOwnerDecision}
 	w.host.Supervisors = map[string]string{"todo_ship": "lead-1", "todo_cert": "lead-1", "todo_docs": "lead-1"}
 	w.host.SetLocation(time.FixedZone("UTC+8", 8*3600))
 	return w
@@ -56,7 +58,7 @@ func (w *world) at(id int64) string {
 
 // A round that attaches the owner's new words to a task waiting on the owner (a decision or an action) tells the task's
 // supervisor, once per task, with the words, when and where they were written; the task is left as it was. A task that
-// waits on nothing, or that nobody supervises, wakes nobody, and a line written in the supervisor's own conversation is
+// waits on someone else, or that nobody supervises, wakes nobody, and a line written in the supervisor's own conversation is
 // not told (it was read there).
 func TestARoundWakesTheSupervisorOfATaskWaitingOnTheOwner(t *testing.T) {
 	w := newWakeWorld(t)
@@ -224,5 +226,37 @@ func TestTheWakeGolden(t *testing.T) {
 				t.Errorf("%s differs (UPDATE_GOLDEN=1 rewrites it):\n%s", path, got)
 			}
 		})
+	}
+}
+
+// The loop sends what is held once 15 minutes have passed since the supervisor was told, without another round.
+func TestTheLoopSendsWhatIsHeld(t *testing.T) {
+	w := newWakeWorld(t)
+	var clock atomic.Int64
+	start := time.Now()
+	triage.SetNow(w.t, func() time.Time { return start.Add(time.Duration(clock.Load())) })
+	triage.Tick(w.t, 5*time.Millisecond)
+	w.run(t)
+	woken := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); len(w.host.Woken()) != n; {
+			if time.Now().After(deadline) {
+				t.Fatalf("woken = %+v, want %d wakes", w.host.Woken(), n)
+			}
+			runtime.Gosched()
+		}
+	}
+	w.put(2*time.Minute, "chat-1", "Ship the release: go ahead", chat)
+	woken(1) // the loop's own round: none ran before
+	clock.Store(int64(5 * time.Minute))
+	w.put(time.Minute, "chat-2", "Ship the release: not on Friday", chat)
+	w.round(t)
+	if got := w.host.Woken(); len(got) != 1 {
+		t.Fatalf("woken = %+v, want the second line held", got)
+	}
+	clock.Store(int64(16 * time.Minute))
+	woken(2)
+	if got := w.host.Woken()[1].Detail; !strings.Contains(got, "not on Friday") {
+		t.Errorf("the held wake = %q, want the second line", got)
 	}
 }
