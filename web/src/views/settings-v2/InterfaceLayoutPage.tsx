@@ -6,12 +6,19 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { createPortal } from "react-dom";
 import { enabledNavItems, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
-import { useShownManager } from "../../lib/manager-choice";
+import { useLoadedArtifactsEnabled } from "../../lib/artifacts-availability";
+import { useLoadedExtensionSlot } from "../../lib/extension-slots";
+import { colorOf, type UIColor } from "../../lib/extension-ui-colors";
+import { useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { currentRoster, managerOf, onRoster } from "../../lib/managers";
+import { useMessagesHome } from "../../lib/messages-home";
 import { getOverviewPrefs, saveOverview, useOverviewPrefs } from "../../lib/overview-cards";
+import { extensionNavKey, NAV_PAGES } from "../../lib/persona-nav";
 import { parse } from "../../lib/router";
 import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { SettingsV2Route } from "../../lib/settings/compat-routes";
+import { isProtectedNavPage, useHiddenNavPages } from "../../lib/sidebar-display";
+import { BUILTIN_PAGE_COLORS, useSidebarIconMode } from "../../lib/sidebar-icons";
 import {
   addPageGroup,
   arrangeSections,
@@ -22,6 +29,10 @@ import {
   resetSidebarPrefs,
   useSidebarPrefs,
 } from "../../lib/sidebar-pages";
+import { useLoadedStarredCount, useStarredSetting } from "../../lib/starred-summary";
+import { useStore } from "../../lib/store";
+import { PERSONAL_TODOS_PAGE, useTodosSplitReadOnly } from "../../lib/todos-split";
+import { useLoadedWorkspaceBoardEnabled } from "../../lib/workspace-board-setting";
 import {
   patchPrivateUIPlacements,
   patchPublicUIPlacements,
@@ -46,6 +57,7 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { arrangePageList, MORE_GROUP, movePageIn } from "../SidebarPageList";
 import type { NavPage } from "../SidebarParts";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../chat/composer-saved-prompt-placements";
+import { navIcon, pageRoute } from "../extensions/ExtensionSlots";
 import { setTheme, useTheme } from "../theme";
 import {
   DESKTOP_BASE_H,
@@ -157,37 +169,119 @@ function scopeLabelFor(scope: UIPlacementScope): string {
   }
 }
 
-/** Pure, side-effect-free sidebar page catalog (reads only already-loaded module definitions and i18n, zero fetches). */
+/** Pure, side-effect-free sidebar page catalog aligned 1:1 with `SidebarParts.tsx` `useNavPages()` (zero fetches). */
 function usePureSidebarPages(): NavPage[] {
   const moduleStates = useModuleStates();
+  const split = useTodosSplitReadOnly();
+  const todosSupported = useStore((s) => s.todosSupported);
+  const messagesHome = useMessagesHome();
+  const starredSupported = useStore((s) => s.features.includes("starred_messages"));
+  const starredSetting = useStarredSetting();
+  const loadedStars = useLoadedStarredCount(starredSupported);
+  const boardEnabled = useLoadedWorkspaceBoardEnabled();
+  const artifactsEnabled = useLoadedArtifactsEnabled();
+  const slotManager = useChosenManager() ?? undefined;
+  const extensionPages = useLoadedExtensionSlot("nav_page", slotManager);
+  const colored = useSidebarIconMode() === "colored";
+  const hiddenNavPages = useHiddenNavPages();
+
   return useMemo(() => {
     void moduleStates;
-    const builtins: NavPage[] = [
-      { k: "home", to: { name: "home" }, icon: "grid", label: t("sidebar.nav_home") },
-      { k: "inbox", to: { name: "inbox" }, icon: "inbox", label: t("sidebar.nav_inbox") },
-      { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos") },
-      { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines") },
-      { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb") },
-      { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines") },
-      { k: "review-center", to: { name: "review-center" }, icon: "read", label: t("review-sharing.nav_title") },
-      { k: "settings", to: { name: "settings" }, icon: "gear", label: t("sidebar.nav_settings") },
-    ];
-    const moduleEntries: NavPage[] = enabledNavItems().map((m) => ({
-      k: m.key,
-      to: parse(m.path),
-      icon: m.icon,
-      label: m.label(),
-    }));
-    const seen = new Set(builtins.map((p) => p.k));
-    const merged = [...builtins];
-    for (const mod of moduleEntries) {
-      if (seen.has(mod.k)) continue;
-      seen.add(mod.k);
-      // Place enabled module pages right before Settings, matching SidebarParts.
-      merged.splice(merged.length - 1, 0, mod);
-    }
-    return merged;
-  }, [moduleStates]);
+    const tint = (p: NavPage, color: UIColor | undefined): NavPage => (colored && color ? { ...p, color } : p);
+    const starredOn = starredSetting && starredSupported;
+    const page: Record<(typeof NAV_PAGES)[number], NavPage | false> = {
+      home: { k: "home", to: { name: "home" }, icon: "grid", label: t("sidebar.nav_home"), short: t("sidebar.nav_home_short") },
+      inbox: { k: "inbox", to: { name: "inbox" }, icon: "inbox", label: t("sidebar.nav_inbox"), short: t("sidebar.nav_inbox_short") },
+      messages: messagesHome && { k: "messages", to: { name: "messages", path: [] }, icon: "chat", label: t("sidebar.nav_messages"), short: t("sidebar.nav_messages_short") },
+      starred: starredOn && {
+        k: "starred",
+        to: { name: "starred" },
+        icon: "star",
+        label: t("starred.title"),
+        badge: loadedStars || undefined,
+      },
+      "workspace-board": boardEnabled === true && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
+      todos: todosSupported !== false && !split && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos") },
+      tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), top: true },
+      routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
+      kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
+      machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short") },
+      "review-center": {
+        k: "review-center",
+        to: { name: "review-center" },
+        icon: "read",
+        label: t("review-sharing.nav_title"),
+        short: t("review-sharing.nav_title"),
+      },
+      published: artifactsEnabled === true && { k: "published", to: { name: "published" }, icon: "web", label: t("sidebar.nav_published"), short: t("sidebar.nav_published_short") },
+      terminal: false,
+      settings: { k: "settings", to: { name: "settings" }, icon: "gear", label: t("sidebar.nav_settings") },
+    };
+
+    const modulePages = enabledNavItems()
+      .filter((m) => split || m.key !== PERSONAL_TODOS_PAGE)
+      .map((m) => ((NAV_PAGES as readonly string[]).includes(m.after) && m.after !== "settings" ? m : { ...m, after: "terminal" }));
+
+    const all = NAV_PAGES.flatMap((k): NavPage[] => [
+      ...(k === "settings"
+        ? extensionPages.map((u) => {
+            const key = extensionNavKey(u.extension, u.id);
+            return tint(
+              {
+                k: key,
+                to: pageRoute(u.extension, u.id),
+                icon: navIcon(u.icon),
+                label: u.title,
+                group: u.group,
+              },
+              colorOf(u.icon_color),
+            );
+          })
+        : []),
+      ...(page[k]
+        ? [
+            tint(
+              page[k],
+              k === "terminal" || k === "starred" || k === "review-center" || k === "published"
+                ? undefined
+                : BUILTIN_PAGE_COLORS[k],
+            ),
+          ]
+        : []),
+      ...modulePages
+        .filter((m) => m.after === k)
+        .map((m) =>
+          tint(
+            {
+              k: m.key,
+              to: parse(m.path),
+              icon: m.icon,
+              label: m.label(),
+              short: m.short?.(),
+              ...(split && m.key === PERSONAL_TODOS_PAGE && { top: true }),
+            },
+            m.color,
+          ),
+        ),
+    ]);
+
+    return hiddenNavPages.size === 0
+      ? all
+      : all.filter((p) => !hiddenNavPages.has(p.k) || isProtectedNavPage(p.k));
+  }, [
+    artifactsEnabled,
+    boardEnabled,
+    colored,
+    extensionPages,
+    hiddenNavPages,
+    loadedStars,
+    messagesHome,
+    moduleStates,
+    split,
+    starredSetting,
+    starredSupported,
+    todosSupported,
+  ]);
 }
 
 function VariantThumb({ kind }: { kind: WorkbenchVariantDef["thumb"] }) {
