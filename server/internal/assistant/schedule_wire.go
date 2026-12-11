@@ -32,7 +32,7 @@ import (
 // schedule is the Service's schedule component (internal/assistant/schedule). A Service gets it at its first use, a
 // Service a test builds as a literal too, with the empty books the Service's own fields had before the move (#23799).
 func (s *Service) schedule() *schedule.Component {
-	if c := s.scheduleComponent.Load(); c != nil {
+	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
 	c := schedule.New(scheduleHost{s, s, s, s, s})
@@ -45,8 +45,8 @@ func (s *Service) schedule() *schedule.Component {
 			return s.auditFleetAutonomy(ctx, machine, session, toolName, op, setting, summary, before, after, restoreTool, restoreArgs, proto.DecisionDirection, save)
 		},
 	)
-	s.scheduleComponent.CompareAndSwap(nil, c)
-	return s.scheduleComponent.Load()
+	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
+	return s.backgroundComponents.schedule.Load()
 }
 
 // scheduleHost is the schedule component's Host: the Service it forwards to, held in a field (platform_host.go says
@@ -188,7 +188,7 @@ func (h scheduleHost) KeepNoticeLater(to string, src string, title string, text 
 }
 
 func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref SessionRef, replace bool) {
-	h.s.keepTrainingChat(ctx, day, ref, replace)
+	h.s.healthTell().KeepTrainingChat(ctx, day, ref, replace)
 }
 
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
@@ -375,7 +375,7 @@ func (h scheduleHost) TitleFixed(machine string, id string, started time.Time, k
 func (h scheduleHost) TodosLoaded() bool { return h.s.todosLoaded() }
 
 func (h scheduleHost) TrainingChat(ctx context.Context, day string) (SessionRef, bool) {
-	return h.s.trainingChat(ctx, day)
+	return h.s.healthTell().TrainingChat(ctx, day)
 }
 
 func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.s.transientTriageOn(ctx) }

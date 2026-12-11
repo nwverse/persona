@@ -151,10 +151,12 @@ go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
 go server/internal/assistant/devicelist core
+go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
 go server/internal/assistant/durablehistory core
+go server/internal/assistant/entitylinks core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsources core
@@ -178,6 +180,7 @@ go server/internal/assistant/foldadapt core
 go server/internal/assistant/githubdiag core
 go server/internal/assistant/idleness core
 go server/internal/assistant/handoffstats core
+go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
@@ -248,6 +251,7 @@ go server/internal/assistant/outboundscan core
 go server/internal/assistant/outboundtext core
 go server/internal/assistant/outboundvoice core
 go server/internal/assistant/pageroutine core
+go server/internal/assistant/parkconsent core
 # Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
 go server/internal/assistant/placement core
 go server/internal/assistant/placement/integration core
@@ -293,6 +297,8 @@ go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
+go server/internal/assistant/sidebar core
+go server/internal/assistant/sidebar/integration core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
@@ -353,6 +359,7 @@ go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
+go server/internal/assistant/turnrecovery core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/undelivered core
