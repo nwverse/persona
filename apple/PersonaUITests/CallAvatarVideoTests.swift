@@ -184,8 +184,18 @@ final class CallAvatarVideoTests: XCTestCase {
         // Interrupt Voice: the avatar is a button while the voice speaks. The avatar answers the clear 1.5 s later, and
         // its cut reply's pictures come until 300 ms after that (5.13): hidden, while its last idle picture shows.
         try get(hub, "/mock/voice2?avatar_answer=1500")
-        element(app, "call-avatar").tap()
-        let cut = Date.now
+        // It is the button only while the voice plays: in a pause between its words (the mock's 500 ms one, Opus sends
+        // nothing then) the player has nothing and it is not offered. Tapped again until the hub hears it.
+        let interrupts = try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0
+        var cut = Date.now
+        for _ in 0..<6 {
+            element(app, "call-avatar").tap()
+            cut = Date.now
+            Thread.sleep(forTimeInterval: 0.2)
+            if try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0 > interrupts { break }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        XCTAssertGreaterThan(try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0, interrupts, "Interrupt Voice never reached the hub")
         var after: [String] = []
         while Date.now.timeIntervalSince(cut) < 2 {
             let seen = face(app)
