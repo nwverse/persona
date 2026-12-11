@@ -548,6 +548,8 @@
   "platform_web": "Web",
   "platforms_hint": "対象デバイス：{platforms}",
   "popover_close": "閉じる",
+  "popover_full_settings": "詳細設定",
+  "popover_open_inspector": "パネルを開く",
   "private_conflict_refreshed": "{assistant} 専用のショートカットレイアウトが別の端末で変更されたため、最新の状態に更新しました。",
   "private_domain_title": "{assistant} 専用レイアウト",
   "private_empty": "{assistant} には保存済みプロンプトがまだありません。追加すると、入力欄の下書きにワンタップで挿入できるショートカットを配置できます。",

@@ -548,6 +548,8 @@
   "platform_web": "Web",
   "platforms_hint": "Applies to {platforms}",
   "popover_close": "Close",
+  "popover_full_settings": "Full settings",
+  "popover_open_inspector": "Open inspector",
   "private_conflict_refreshed": "{assistant}'s private shortcut layout changed on another device and has been refreshed.",
   "private_domain_title": "Private to {assistant}",
   "private_empty": "No saved prompts for {assistant} yet. Add prompts to pin one-tap draft shortcuts to the composer.",

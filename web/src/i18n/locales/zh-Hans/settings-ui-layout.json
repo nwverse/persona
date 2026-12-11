@@ -548,6 +548,8 @@
   "platform_web": "Web",
   "platforms_hint": "此区域设置适用于 {platforms}",
   "popover_close": "关闭",
+  "popover_full_settings": "完整配置",
+  "popover_open_inspector": "展开面板",
   "private_conflict_refreshed": "{assistant} 的私有快捷布局已在其他设备上变更，现已刷新为最新状态。",
   "private_domain_title": "{assistant} 私有布局",
   "private_empty": "{assistant} 暂无常用提示词。添加后即可按需置顶为输入框的一键填草稿快捷入口。",

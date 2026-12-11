@@ -71,7 +71,7 @@ export interface InterfaceLayoutPreviewProps {
   showHidden: boolean;
   /** Currently pinned assistant-private Saved Prompts for the composer shortcut strip preview (empty by default). */
   pinnedSavedPrompts?: readonly { id: string; name: string }[];
-  onSelectZone: (regionId: string) => void;
+  onSelectZone: (regionId: string, anchor: HTMLElement | null) => void;
   onSelectItem: (regionId: string, itemId: string, anchor: HTMLElement | null) => void;
 }
 
@@ -89,7 +89,7 @@ function PreviewZone({
   className?: string;
   /** Currently pinned assistant-private Saved Prompts for the composer shortcut strip preview (empty by default). */
   pinnedSavedPrompts?: readonly { id: string; name: string }[];
-  onSelectZone: (regionId: string) => void;
+  onSelectZone: (regionId: string, anchor: HTMLElement | null) => void;
   children: ReactNode;
 }) {
   const isActive = activeRegionId === regionId;
@@ -104,7 +104,7 @@ function PreviewZone({
       onClick={(e) => {
         if ((e.target as HTMLElement | null)?.closest("[data-ui-placement]")) return;
         e.stopPropagation();
-        onSelectZone(regionId);
+        onSelectZone(regionId, e.currentTarget);
       }}
     >
       {children}
@@ -529,7 +529,7 @@ export function InterfaceLayoutPreview({
                     title={t("settings-ui-layout.slot_sidebar_conv_menu")}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onSelectZone("core/navigation.sidebar-conversation-menu");
+                      onSelectZone("core/navigation.sidebar-conversation-menu", e.currentTarget);
                     }}
                   >
                     <Icon name="more" size={12} />
@@ -614,7 +614,7 @@ export function InterfaceLayoutPreview({
               active={Boolean(headerMoreMenu.anchor)}
               onClick={(e) => {
                 e.stopPropagation();
-                onSelectZone("core/conversation.header");
+                onSelectZone("core/conversation.header", null);
                 headerMoreMenu.open(e);
               }}
             />
@@ -758,7 +758,7 @@ export function InterfaceLayoutPreview({
                   active={Boolean(replyMoreMenu.anchor)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onSelectZone("core/message.footer");
+                    onSelectZone("core/message.footer", null);
                     replyMoreMenu.open(e);
                   }}
                 />
@@ -864,7 +864,7 @@ export function InterfaceLayoutPreview({
                 data-testid="uil-preview-saved-prompts"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/composer.saved-prompts");
+                  onSelectZone("core/composer.saved-prompts", e.currentTarget);
                 }}
               >
                 {pinnedSavedPrompts.map((prompt) => (
@@ -893,7 +893,7 @@ export function InterfaceLayoutPreview({
                       active={Boolean(composerPlusMenu.anchor)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSelectZone("core/composer.actions");
+                        onSelectZone("core/composer.actions", null);
                         composerPlusMenu.open(e);
                       }}
                     />
@@ -1011,7 +1011,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(workspaceTabsMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/files.workspace-tabs");
+                  onSelectZone("core/files.workspace-tabs", null);
                   workspaceTabsMoreMenu.open(e);
                 }}
               />
@@ -1055,7 +1055,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(fileBrowserMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/files.browser-toolbar");
+                  onSelectZone("core/files.browser-toolbar", null);
                   fileBrowserMoreMenu.open(e);
                 }}
               />
@@ -1108,7 +1108,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(fileMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/files.preview-toolbar");
+                  onSelectZone("core/files.preview-toolbar", null);
                   fileMoreMenu.open(e);
                 }}
               />
@@ -1281,7 +1281,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(terminalMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/terminal.history-and-pane-actions");
+                  onSelectZone("core/terminal.history-and-pane-actions", null);
                   terminalMoreMenu.open(e);
                 }}
               />
@@ -1390,7 +1390,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(inboxDetailMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/inbox.detail-toolbar");
+                  onSelectZone("core/inbox.detail-toolbar", null);
                   inboxDetailMoreMenu.open(e);
                 }}
               />
@@ -1667,7 +1667,7 @@ export function InterfaceLayoutPreview({
                 active={Boolean(tasksDetailMoreMenu.anchor)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectZone("core/tasks.detail-toolbar");
+                  onSelectZone("core/tasks.detail-toolbar", null);
                   tasksDetailMoreMenu.open(e);
                 }}
               />
@@ -1843,7 +1843,7 @@ export function InterfaceLayoutPreview({
             e.stopPropagation();
             const link = (e.target as HTMLElement | null)?.closest("a");
             if (!link) {
-              onSelectZone("core/navigation.mobile-tab-bar");
+              onSelectZone("core/navigation.mobile-tab-bar", e.currentTarget);
               return;
             }
             const hrefVal = link.getAttribute("href") ?? "";
