@@ -262,9 +262,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/conversation.sharing-and-review"),
   ],
   "devices.actions-and-status": [
-    items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
-      "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
-      managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+    {
+      ...items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
+        "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
+        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+      migratedHosts: [
+        "web/src/views/Machines.tsx",
+        "web/src/views/machines/AddComputer.tsx",
+        "web/src/views/machines/AddComputerEntry.tsx",
+        "web/src/views/settings/Devices.tsx",
+        "web/src/views/ConnectionPill.tsx",
+      ],
+    },
     protectedSurface("core/devices.status"),
   ],
   "devices.screen-sharing-toolbar": [
@@ -367,9 +376,15 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/media.live-call-and-recording"),
   ],
   "messages.workspace-toolbar": [
-    items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
-      managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-      "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+    {
+      ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
+        managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+      migratedHosts: [
+        "web/src/views/messages/Messages.tsx",
+        "web/src/views/messages/CollabThread.tsx",
+      ],
+    },
     surface("core/messages.thread"),
   ],
   "navigation.mobile-tab-bar": [
@@ -453,9 +468,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/overview.arrangement-editor"),
   ],
   "projects-and-spaces.actions": [
-    items("core/projects.spaces-actions", "core/projects.space-history", "core/projects.space-new-chat",
-      "core/projects.space-refresh", "core/projects.space-pin", "core/projects.space-mute", "core/projects.space-edit-readme",
-      "core/projects.space-archive", "core/projects.space-link-todo", "core/projects.space-unlink-todo"),
+    {
+      ...items("core/projects.spaces-actions", "core/projects.space-history", "core/projects.space-new-chat",
+        "core/projects.space-refresh", "core/projects.space-pin", "core/projects.space-mute", "core/projects.space-edit-readme",
+        "core/projects.space-archive", "core/projects.space-link-todo", "core/projects.space-unlink-todo"),
+      migratedHosts: [
+        "web/src/views/SpacePage.tsx",
+        "web/src/views/spaces/Space.tsx",
+        "web/src/views/SpaceMenu.tsx",
+      ],
+    },
     surface("core/projects.space-entries"),
   ],
   "reviews.center-and-weekly-review": [
@@ -464,9 +486,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/reviews.live-call"),
   ],
   "schedules.automation-toolbar": [
-    items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
-      "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
-      "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+    {
+      ...items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
+        "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
+        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+      migratedHosts: [
+        "web/src/views/assistant/Routines.tsx",
+        "web/src/views/assistant/ExternalWatches.tsx",
+        "web/src/views/subscriptions/SubscriptionsPage.tsx",
+        "web/src/views/subscriptions/SourcesGraph.tsx",
+      ],
+    },
   ],
   "settings.directory-and-extension-placements": [
     protectedSurface("core/settings.directory"),
@@ -532,10 +562,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/todos.list-board-calendar-content"),
   ],
   "web-and-document-preview.toolbar": [
-    items("core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link",
-      "core/web-and-document-preview.reload", "core/web-and-document-preview.outline",
-      "core/web-and-document-preview.open-tab", "core/web-and-document-preview.summarize",
-      "core/web-and-document-preview.comments"),
+    {
+      ...items("core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link",
+        "core/web-and-document-preview.open-tab"),
+      migratedHosts: ["web/src/views/link/LinkPanel.tsx"],
+      pendingEntries: [
+        "core/web-and-document-preview.reload",
+        "core/web-and-document-preview.outline",
+        "core/web-and-document-preview.summarize",
+        "core/web-and-document-preview.comments",
+      ],
+    },
     surface("core/web-and-document-preview.content"),
   ],
 } as const satisfies Record<string, readonly [Region, ...Region[]]>;

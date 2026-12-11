@@ -192,32 +192,33 @@ type ManagerStatus struct {
 	Switch *SwitchStatus `json:"switch,omitempty"`
 }
 
-// SwitchState is one of the switch states below, as the status layers carry it (update_layers.go). The states stay
-// untyped constants, so SwitchStatus.State, a plain string, takes them as well.
+// SwitchState is one of the switch states below: a manager's in its switch object, and an item's in the status layers
+// (update_layers.go). A state outside them, from a newer manager, is read as it came; the layers show it as blocked.
 type SwitchState string
 
 // The switch states: the closed set of manager-handover.md §11 ("State"). A new state is added there first.
 const (
-	SwitchNotNeeded  = "not_needed"
-	SwitchPending    = "pending"
-	SwitchPreparing  = "preparing"
-	SwitchWaiting    = "waiting"
-	SwitchDraining   = "draining"
-	SwitchSwitching  = "switching"
-	SwitchConfirming = "confirming"
-	SwitchSwitched   = "switched"
-	SwitchRolledBack = "rolled_back"
-	SwitchFailed     = "failed"
-	SwitchBlocked    = "blocked"
+	SwitchNotNeeded  SwitchState = "not_needed"
+	SwitchPending    SwitchState = "pending"
+	SwitchPreparing  SwitchState = "preparing"
+	SwitchWaiting    SwitchState = "waiting"
+	SwitchDraining   SwitchState = "draining"
+	SwitchSwitching  SwitchState = "switching"
+	SwitchConfirming SwitchState = "confirming"
+	SwitchSwitched   SwitchState = "switched"
+	SwitchRolledBack SwitchState = "rolled_back"
+	SwitchFailed     SwitchState = "failed"
+	SwitchBlocked    SwitchState = "blocked"
 )
 
 // SwitchStatus is a manager's switch object: where its replacement stands. Blockers carry the codes and counts of
-// its idle report; Refs (with titles) travel to the hub and leave it only through the authorized detail.
+// its idle report; Refs (with titles) travel to the hub and leave it only through the authorized detail. A zero
+// Deadline is none, and is left out.
 type SwitchStatus struct {
-	State    string        `json:"state"`
+	State    SwitchState   `json:"state"`
 	Epoch    string        `json:"epoch,omitempty"`
 	Since    time.Time     `json:"since"`
-	Deadline *time.Time    `json:"deadline,omitempty"`
+	Deadline time.Time     `json:"deadline,omitzero"`
 	Target   SwitchVersion `json:"target"`
 	Blockers []SwitchBlock `json:"blockers,omitempty"`
 	Degraded []string      `json:"degraded,omitempty"`
@@ -238,10 +239,17 @@ type SwitchBlock struct {
 
 // SwitchRef points at one thing that holds a manager back.
 type SwitchRef struct {
-	Kind  string      `json:"kind"`
-	ID    SwitchRefID `json:"id"`
-	Title string      `json:"title,omitempty"`
+	Kind  SwitchRefKind `json:"kind"`
+	ID    SwitchRefID   `json:"id"`
+	Title string        `json:"title,omitempty"`
 }
+
+// SwitchRefKind says what a SwitchRef points at, and so what its id names. A kind this side does not know is read as
+// it came.
+type SwitchRefKind string
+
+// SwitchRefConversation is a conversation; its ref's id is the conversation's session id.
+const SwitchRefConversation SwitchRefKind = "conversation"
 
 // SwitchRefID is the id of what a SwitchRef points at; its Kind says what the id names (a conversation's session id,
 // for "conversation").
