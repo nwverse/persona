@@ -7,6 +7,7 @@
 import { t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
 import { readPersonaToolCall } from "./persona-tool-call";
+import type { PlanSnapshot } from "./plan-snapshot-wire";
 import { toolLabel, type Step } from "./turns";
 import type { Item } from "./types";
 
@@ -54,8 +55,8 @@ const HISTORY_GAP_MS = 30 * 60 * 1000;
 
 const AGENT_TOOLS = new Set(["Task", "Agent"]);
 const PLAN_TOOLS = new Set(["TodoWrite"]);
-/** Claude Code's task tools: each call adds or edits one item, or reads them all back; lib/task-plan.ts folds them into
- *  the list a TodoWrite would hold. */
+/** Claude Code's task tools: each call adds or edits one item, or reads them all back. No call holds the list: the hub
+ *  sends it with each result that changed it (Item.plan_snapshot, #29553). */
 const TASK_TOOLS = new Set(["TaskCreate", "TaskUpdate", "TaskList"]);
 
 export function collaborationHandle(use: Item): string | undefined {
@@ -74,8 +75,8 @@ function roleHandle(value: unknown): string | undefined {
 export const isCollaborationStep = (s: Step): s is ToolStep => s.kind === "tool" && collaborationHandle(s.use) !== undefined;
 export const isAgentStep = (s: Step): boolean => s.kind === "tool" && AGENT_TOOLS.has(s.use.tool_name ?? "");
 const isTodoWriteStep = (s: Step): s is ToolStep => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
-export const isTaskStep = (s: Step): boolean => s.kind === "tool" && TASK_TOOLS.has(s.use.tool_name ?? "");
-/** A call that writes the agent's plan: a TodoWrite, or a task call (its list is folded across the chat, lib/task-plan.ts). */
+export const isTaskStep = (s: Step): s is ToolStep => s.kind === "tool" && TASK_TOOLS.has(s.use.tool_name ?? "");
+/** A call that writes the agent's plan: a TodoWrite, or a task call. */
 export const isPlanStep = (s: Step): boolean => isTodoWriteStep(s) || isTaskStep(s);
 /** Claude Code's Workflow call (#3434): its run's card where the hub lists the run, else the row it always was. */
 export const isWorkflowStep = (s: Step): s is ToolStep => s.kind === "tool" && s.use.tool_name === "Workflow";
@@ -278,27 +279,59 @@ export function workBlocks(steps: Step[], opts: WorkGroupOptions): WorkNode[] {
   return out;
 }
 
-/** A TodoWrite that can be its exchange's plan card: the tool took it (a refused one did not change the plan, #5602)
- *  and it lists two or more items (cindy draws no card for a list of one). The one rule for the card and the pill. */
-export const isPlanList = (s: Step): s is ToolStep => isTodoWriteStep(s) && !s.result?.is_error && planTodos(s).length >= 2;
+/** A plan as the chat's card and pill draw it: its items, and how far along it is (`done` of `total`). `step`: the
+ *  number of the step it is on, when only the counts say (an older node's Session.plan); else the pill counts it from
+ *  the items (planProgress). */
+export interface PlanList {
+  todos: Todo[];
+  done: number;
+  total: number;
+  step?: number;
+}
 
-/** A task call that can be its exchange's plan card: it changed the task list folded across the chat (`tasks`,
- *  lib/task-plan.ts taskPlans) and left two or more items, the same rule as a TodoWrite's. */
-export const isTaskList = (s: Step, tasks: ReadonlyMap<string, Todo[]>): boolean => isTaskStep(s) && (tasks.get(s.id)?.length ?? 0) >= 2;
+/** The plan as the hub counted it right after this step's call changed it (Item.plan_snapshot, #29553): a TodoWrite's and a
+ *  task call's alike, from the whole transcript, the same list and counts as Session.plan. Undefined for a call that
+ *  changed nothing (refused, failed, an unknown task, no result yet), and from an older hub. */
+export const hubPlan = (s: Step): PlanSnapshot | undefined => (s.kind === "tool" && isPlanStep(s) ? s.result?.plan_snapshot : undefined);
+
+/** The hub's plan as the chat draws it, with the hub's counts: an item shows its subject, else its active form. */
+export function hubPlanList(plan: PlanSnapshot): PlanList {
+  const todos = plan.items.flatMap((it): Todo[] => {
+    const content = it.subject || it.active_form || "";
+    const status = it.status === "completed" || it.status === "in_progress" ? it.status : "pending";
+    return content ? [{ content, status, ...(it.active_form ? { activeForm: it.active_form } : {}) }] : [];
+  });
+  return { todos, done: plan.done, total: plan.total };
+}
+
+/** The plan a step's call left: the hub's (hubPlan); from an older hub, a TodoWrite's own list, which the tool took (a
+ *  refused one did not change the plan, #5602). A task call holds one item, not the list, so from an older hub it has
+ *  none and stays a row: the client does not fold the calls into a list (docs/architecture/evolution-guide.md, "A
+ *  strongly typed core"). */
+export function stepPlan(s: Step): PlanList | undefined {
+  const hub = hubPlan(s);
+  if (hub) return hubPlanList(hub);
+  if (!isTodoWriteStep(s) || s.result?.is_error) return undefined;
+  const todos = planTodos(s);
+  return { todos, done: todos.filter((todo) => todo.status === "completed").length, total: todos.length };
+}
+
+/** A plan of two or more items, which draws a card and the pill (cindy draws none for a list of one). */
+export const isPlanOfTwo = (plan: PlanList | undefined): plan is PlanList => !!plan && plan.total >= 2 && plan.todos.length > 0;
+
+/** A plan call that can be its exchange's plan card: its plan (stepPlan) has two or more items. The one rule for the
+ *  card and the pill. */
+export const isPlanList = (s: Step): s is ToolStep => s.kind === "tool" && isPlanOfTwo(stepPlan(s));
 
 /** The step of an exchange that draws its plan card: its latest plan list, "" for none (cindy draws one card per plan,
  *  where its latest list was written). Its other plan updates stay in the summary as ordinary rows, each inspectable
- *  (super rule 2; cindy drops them). `tasks`: the chat's folded task lists (lib/task-plan.ts taskPlans). Only the
- *  exchange's latest task call that changed the list can draw a task card: an earlier one shows a list it has changed
- *  since. */
-export function planCardStep(steps: Step[], tasks: ReadonlyMap<string, Todo[]> = new Map()): string {
-  let taskSeen = false;
+ *  (super rule 2; cindy drops them). The hub's list is the whole plan as it stands, so the exchange's latest one decides:
+ *  of fewer than two items it is no plan, and an earlier list of the exchange is a state the plan has left. A
+ *  TodoWrite's own list from an older hub keeps the rule it had: a later list of one gives way to an earlier one. */
+export function planCardStep(steps: Step[]): string {
   for (let i = steps.length - 1; i >= 0; i--) {
     if (isPlanList(steps[i])) return steps[i].id;
-    const s = steps[i];
-    if (taskSeen || !isTaskStep(s) || !tasks.has(s.id)) continue;
-    if (isTaskList(s, tasks)) return s.id;
-    taskSeen = true;
+    if (hubPlan(steps[i])) return "";
   }
   return "";
 }

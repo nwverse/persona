@@ -1,3 +1,5 @@
+import { compactWorkspaceMenu, WorkspacePlacementTabs } from '../components/WorkspacePlacementTabs';
+import { compactWorkspacePlacementID, secondaryPlacementLayout } from '../core/SecondaryPlacements';
 import { PhoneBackgroundActivity } from '../components/PhoneBackgroundActivity';
 import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { smoothstepLinearColors } from '../components/EdgeFade';
@@ -677,7 +679,7 @@ struct Index {
   }
   @Builder backgroundActivitySheet() {
     if (this.activityRow) {
-      PhoneBackgroundActivity({ model: this.model, row: this.activityRow,
+      PhoneBackgroundActivity({ model: this.model, placementFormFactor: this.placementFormFactor(), row: this.activityRow,
         onClose: () => { this.activityVisible = false; },
         onOpen: (row: ResourceRow) => {
           if (row.kind === 'session' && this.model.section !== 0) this.changeSection(0);
@@ -1157,9 +1159,9 @@ struct Index {
             if (this.model.profile.id) {
               this.quickPaletteButton(this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar)
             }
-            if (this.model.section !== 0 || this.newChatInTitle()) {
+            if (this.startActionInTitle()) {
               PhoneIconButton({symbol: this.phonePeer() || this.model.section === 0 ? Symbols.edit : Symbols.plus, label: tr(this.model.section === 0 ? 'new_chat' : 'new_agent'), identity:'shell.new', controlDiameter:this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar, action:() => {
-                if (this.model.section !== 0 || this.newChatInTitle()) this.startFromPlace();
+                if (this.startActionInTitle()) this.startFromPlace();
               }})
                 .responseRegion(ButtonStyles.touchRegion(this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar))
             }
@@ -1995,7 +1997,7 @@ struct Index {
   @Builder archivedSheetContent() {
     LookSheetScope({ model: this.model, look: this.look, env: this.environment }) {
       ArchivedConversationsSheet({
-        model: this.model,
+        model: this.model, placementFormFactor: this.placementFormFactor(),
         onOpen: (row: ResourceRow) => {
           this.archivedSheetShown = false;
           this.openPickedChat(row);
@@ -3689,7 +3691,7 @@ struct Index {
         this.quickPaletteButton(36, true)
       }
       if (!this.rail()) ForEach(this.menus(), (item: NavigationMenuItem, index: number) => {
-        if (index !== 0 || this.peer() === 1 || this.newChatInTitle()) {
+        if (index !== 0 || this.startActionInTitle()) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(index === 0 ? Symbols.plus : Symbols.spaces).fontSize('16vp').fontColor([Colors.ink]) }
           .width(36).height(36).padding(0).flexShrink(0)
           .backgroundColor(Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface)
@@ -3698,7 +3700,7 @@ struct Index {
           .shadow(PhoneStyle.floatingElevation(this.environment.dark))
           .responseRegion(ButtonStyles.touchRegion(36))
           .accessibilityText(item.value as string).onClick(() => {
-            if (index !== 0 || this.peer() === 1 || this.newChatInTitle()) { Haptics.tap(); item.action?.(); }
+            if (index !== 0 || this.startActionInTitle()) { Haptics.tap(); item.action?.(); }
           }).id(index === 0 ? 'shell.new' : 'shell.spaces')
         }
       })
@@ -4433,6 +4435,11 @@ struct Index {
   @Computed get chatHeaderLayout(): ConversationHeaderLayout {
     return conversationHeaderLayout(this.detailModel.publicPlacementRead, this.placementFormFactor());
   }
+  private startActionInTitle(): boolean {
+    if (this.model.section === 0) return this.newChatInTitle();
+    if (this.model.section !== 1) return true;
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor(), 'agentDirectory').visibility.get('core/agents.directory-new-agent') === 'pinned';
+  }
   private newChatInTitle(): boolean {
     return conversationHeaderLayout(this.model.publicPlacementRead, this.placementFormFactor())
       .visibility.get(NEW_CHAT_PLACEMENT) === 'pinned';
@@ -4452,7 +4459,8 @@ struct Index {
       canRun: (menuID: string) => this.pinnedChatActions(name, param).some((action: ChatActionEntry) => action.identity === menuID) })
   }
   @Computed get placedChatMenuActions(): ChatActionEntry[] {
-    return overflowConversationActions(this.chatMenuActions, this.chatHeaderLayout, this.pinnedChatActions(this.shownName, this.shownParam));
+    return compactWorkspaceMenu(this.detailModel, this.placementFormFactor(),
+      overflowConversationActions(this.chatMenuActions, this.chatHeaderLayout, this.pinnedChatActions(this.shownName, this.shownParam)));
   }
   private placementFormFactor(): UIPlacementFormFactor { return this.wide() ? 'regular' : 'compact'; }
   @Builder chatActionsMenu() {
@@ -4513,8 +4521,11 @@ struct Index {
       const symbols: Map<string, Resource> = new Map<string, Resource>([['terminal', $r('sys.symbol.code')],
         ['git', $r('sys.symbol.arrow_triangle_merge')], ['files', Symbols.folder], ['preview', $r('sys.symbol.eye')]]);
       tabs.forEach((pick: number, label: string) => {
-        sheets.push({title: tr(label), identity:'session.mode.' + label, group:'workspace', symbol:symbols.get(label), action: () => {
-          if (!valid()) return;
+        const identity = (label === 'git' || label === 'files' && name === 'tools' ? 'workspace.mode.' : 'session.mode.') + label;
+        sheets.push({title: tr(label), identity, group:'workspace', symbol:symbols.get(label), action: () => {
+          const id = compactWorkspacePlacementID(identity);
+          if (!valid() || (id && secondaryPlacementLayout(owner.publicPlacementRead, this.placementFormFactor(), 'workspaceTabs')
+            .visibility.get(id) !== 'more')) return;
           if (name === 'tools') owner.selectWorkspaceTab(pick);
           else this.openTools('', pick);
         }});
@@ -4787,7 +4798,7 @@ struct Index {
     }
   }
   @Builder agentsList() {
-    AgentListPage({ projectCatalog:this.projectCatalog,
+    AgentListPage({ projectCatalog:this.projectCatalog, placementFormFactor:this.placementFormFactor(), showsNewAgent:true, onNewAgent:() => { this.openSheet('newagent'); },
       forwardState:this.chatForward, onForwardNewAgent:():void => { void this.prepareAgent(undefined,undefined,true); },
       onRepositoryOpen:(kind:string,key:string) => this.openAgentRepositoryRoute(kind,key),
       onRepositoryChanged:(tree:ProjectWorktree,change:WorktreeChange) => { this.worktreeChanged(tree,change,'agent_repositories',():boolean => this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo' && (this.wide() || !this.stack.size())).catch((err:Error) => this.model.reportError(err)); },
@@ -4797,7 +4808,7 @@ struct Index {
       } })
   }
   @Builder inboxList() {
-    InboxWorkspacePage({ model: this.model, visible: this.model.section === 2, phoneList:!this.wide(), refreshRevision: this.inboxRefreshRevision, toolbarActions:!this.wide() && this.rootModuleMenuKind()==='inbox', composeRevision:this.inboxComposeRevision, keyboardCommand: this.model.section === 2 ? this.listKeyboardCommand : '', keyboardSeq: this.model.section === 2 ? this.listKeyboardSeq : 0, requestedTab: this.inboxTabRequest, tabRequestSeq: this.inboxTabRequestSeq, historyFocusId: this.inboxHistoryFocusId, onTabChanged: (tab: InboxWorkspaceTab) => { this.inboxActiveTab = tab; }, onComposeAvailability:(enabled:boolean) => { if (this.model.section===2 && !this.phoneTop) { this.inboxComposeScope=this.inboxPermissionOwner();this.inboxComposeAvailable=enabled; } }, onChanged: () => this.inboxRefreshRevision++, onOpen: (row: ResourceRow) => this.openRow(row), onOpenResource: (row: ResourceRow) => this.openLinkedResource(row), onOpenHistoryTodo: (todoId: string) => { const todo = this.model.todos.find((r: ResourceRow) => r.id === todoId); if (todo) this.openLinkedResource(todo); else if (this.model.todosPageVisible()) this.openSpace('todo'); }, onOpenHistoryTaskRun: (_taskId: string, _runId?: string) => { this.openSpace('schedules'); }, onOpenHistorySettings: () => { this.openSettings('notifications'); }, onOpenWeeklyReview: (reviewId?: string) => { this.openWeeklyReviewSheet(reviewId || ''); }, onLink: (address: string) => this.openReader(address),
+    InboxWorkspacePage({ placementFormFactor: this.placementFormFactor(), model: this.model, visible: this.model.section === 2, phoneList:!this.wide(), refreshRevision: this.inboxRefreshRevision, toolbarActions:!this.wide() && this.rootModuleMenuKind()==='inbox', composeRevision:this.inboxComposeRevision, keyboardCommand: this.model.section === 2 ? this.listKeyboardCommand : '', keyboardSeq: this.model.section === 2 ? this.listKeyboardSeq : 0, requestedTab: this.inboxTabRequest, tabRequestSeq: this.inboxTabRequestSeq, historyFocusId: this.inboxHistoryFocusId, onTabChanged: (tab: InboxWorkspaceTab) => { this.inboxActiveTab = tab; }, onComposeAvailability:(enabled:boolean) => { if (this.model.section===2 && !this.phoneTop) { this.inboxComposeScope=this.inboxPermissionOwner();this.inboxComposeAvailable=enabled; } }, onChanged: () => this.inboxRefreshRevision++, onOpen: (row: ResourceRow) => this.openRow(row), onOpenResource: (row: ResourceRow) => this.openLinkedResource(row), onOpenHistoryTodo: (todoId: string) => { const todo = this.model.todos.find((r: ResourceRow) => r.id === todoId); if (todo) this.openLinkedResource(todo); else if (this.model.todosPageVisible()) this.openSpace('todo'); }, onOpenHistoryTaskRun: (_taskId: string, _runId?: string) => { this.openSpace('schedules'); }, onOpenHistorySettings: () => { this.openSettings('notifications'); }, onOpenWeeklyReview: (reviewId?: string) => { this.openWeeklyReviewSheet(reviewId || ''); }, onLink: (address: string) => this.openReader(address),
       onHandoff: (row: ResourceRow) => this.openLinkedResource(row), onBatchHandoffPrompt: (snippet: string, count: number) => this.handleBatchHandoffPrompt(snippet, count), onOpenTriageSettings: () => { this.openSettings('triage', false); } })
   }
   private openFromPhoneSettings(page: string): void {
@@ -5102,7 +5113,7 @@ struct Index {
     return '';
   }
   @Builder projectPage(name: string, param: string) {
-    ProjectsPage({ model: this.model, catalog: this.projectCatalog, searchWorkspace: this.agentWorkspace, page: name, target: param as string,
+    ProjectsPage({ model: this.model, placementFormFactor: this.placementFormFactor(), catalog: this.projectCatalog, searchWorkspace: this.agentWorkspace, page: name, target: param as string,
           groupedSearchRows:(workspace:AgentWorkspace,tasks:AgentTaskGrouping,decisions:AgentDecisionQueue):void => this.projectAgentMatches(workspace,tasks,decisions),
           compact: !this.wide(), adjacentItem: this.adjacentProjectItem, onBack: () => this.phoneBack(), onSearchMode: (active: boolean) => { this.projectSearching = active; }, dismissSearchRevision: this.dismissSearchRevision,
           isMuted: (row: ResourceRow): boolean => this.agentWorkspace.isMuted(row),
@@ -5117,7 +5128,7 @@ struct Index {
           onRefresh: () => this.projectCatalog.refresh(this.model) })
   }
   @Builder projectAgentMatches(workspace:AgentWorkspace,tasks:AgentTaskGrouping,decisions:AgentDecisionQueue) {
-    AgentListPage({model:this.model,workspace:workspace,taskGrouping:tasks,decisions:decisions,projectCatalog:this.projectCatalog,externalSearchControls:true,onDropPayloadOnAgent:(row: ResourceRow, payload: CrossPaneDropPayload) => this.handleDropPayloadOnAgent(row, payload),
+    AgentListPage({model:this.model,placementFormFactor:this.placementFormFactor(),workspace:workspace,taskGrouping:tasks,decisions:decisions,projectCatalog:this.projectCatalog,externalSearchControls:true,onDropPayloadOnAgent:(row: ResourceRow, payload: CrossPaneDropPayload) => this.handleDropPayloadOnAgent(row, payload),
       compactRoot:true,retainWorkspace:true,active:this.projectPlace(),selectedRow:this.detailModel.selected,
       onOpen:(row:ResourceRow) => this.openLinkedResource(row),onOpenUnreadSide:(parentRow:ResourceRow,sideKey:string) => this.openUnreadSideSession(parentRow,sideKey),onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row)})
   }
@@ -6652,7 +6663,7 @@ struct Index {
         if (this.targetReady(name, param)) InteractionHistoryPage({ model: this.detailModel, active: this.activeChild === this.childKey(name, param), onLink: (address: string) => this.openReader(address), onScopedLink: (address: string, manager: string) => this.openReader(address, manager) })
         else this.targetLoading(name, param)
       } else if (name === 'tools') {
-        if (this.targetReady(name, param)) SessionTools({ model: this.detailModel, phoneSheetHeight:this.compactFormHeight(), initialTab:Wire.number(Wire.parse(param as string),'entry_tab'), onOpenLink: (address: string) => this.openReader(address), initialFile: Wire.text(Wire.parse(param as string), 'open_file'), onWorkspaceReady: (workspace: SessionWorkspace | undefined) => this.detailModel.setWorkspace(workspace) })
+        if (this.targetReady(name, param)) SessionTools({ model: this.detailModel, placementFormFactor: this.placementFormFactor(), phoneSheetHeight:this.compactFormHeight(), initialTab:Wire.number(Wire.parse(param as string),'entry_tab'), onOpenLink: (address: string) => this.openReader(address), initialFile: Wire.text(Wire.parse(param as string), 'open_file'), onWorkspaceReady: (workspace: SessionWorkspace | undefined) => this.detailModel.setWorkspace(workspace) })
         else this.targetLoading(name, param)
       } else if (name === 'applications') {
         ExtensionNavigationPage({ directory: this.applications, onOpen: (entry: ExtensionNavigationEntry): void => { if (this.activeChild === this.childKey(name, param)) this.openApplication(entry); } })
@@ -6705,14 +6716,14 @@ struct Index {
           }, onClose: () => { if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); } } })
         else this.targetLoading(name, param)
       } else if (name === 'file') {
-        if (this.targetReady(name, param)) RemoteDocumentPage({ model: this.detailModel, row: this.routeRow(param), active: this.activeChild === this.childKey(name, param), onLink: (address: string) => this.openReader(address) })
+        if (this.targetReady(name, param)) RemoteDocumentPage({ model: this.detailModel, placementFormFactor: this.placementFormFactor(), row: this.routeRow(param), active: this.activeChild === this.childKey(name, param), onLink: (address: string) => this.openReader(address) })
         else this.targetLoading(name, param)
       } else if (name === 'inbox' || name === 'todo_source' || name === 'todo_thread' || name === 'resources' && param === 'inbox') {
-        if (name === 'resources' || this.targetReady(name, param)) InboxWorkspacePage({ model: name === 'resources' ? this.model : this.detailModel, row: name === 'resources' ? undefined : this.routeRow(param), list: name === 'resources', phoneList: !this.wide() && name === 'resources', visible: this.activeChild === this.childKey(name, param), refreshRevision: this.inboxRefreshRevision, toolbarActions:!this.wide() && this.rootModuleMenuKind()==='inbox', composeRevision:this.inboxComposeRevision, keyboardCommand: name === 'resources' ? this.listKeyboardCommand : '', keyboardSeq: name === 'resources' ? this.listKeyboardSeq : 0, requestedTab: this.inboxTabRequest, tabRequestSeq: this.inboxTabRequestSeq, historyFocusId: this.inboxHistoryFocusId, onTabChanged: (tab: InboxWorkspaceTab) => { this.inboxActiveTab = tab; }, onComposeAvailability:(enabled:boolean) => { if (this.activeChild===this.childKey(name,param) && this.rootModuleMenuKind()==='inbox') { this.inboxComposeScope=this.inboxPermissionOwner();this.inboxComposeAvailable=enabled; } }, handoffRequested: this.pendingInboxHandoff === this.childKey(name, param), onHandoffConsumed: () => { if (this.pendingInboxHandoff === this.childKey(name, param)) this.pendingInboxHandoff = ''; },
+        if (name === 'resources' || this.targetReady(name, param)) InboxWorkspacePage({ placementFormFactor: this.placementFormFactor(), model: name === 'resources' ? this.model : this.detailModel, row: name === 'resources' ? undefined : this.routeRow(param), list: name === 'resources', phoneList: !this.wide() && name === 'resources', visible: this.activeChild === this.childKey(name, param), refreshRevision: this.inboxRefreshRevision, toolbarActions:!this.wide() && this.rootModuleMenuKind()==='inbox', composeRevision:this.inboxComposeRevision, keyboardCommand: name === 'resources' ? this.listKeyboardCommand : '', keyboardSeq: name === 'resources' ? this.listKeyboardSeq : 0, requestedTab: this.inboxTabRequest, tabRequestSeq: this.inboxTabRequestSeq, historyFocusId: this.inboxHistoryFocusId, onTabChanged: (tab: InboxWorkspaceTab) => { this.inboxActiveTab = tab; }, onComposeAvailability:(enabled:boolean) => { if (this.activeChild===this.childKey(name,param) && this.rootModuleMenuKind()==='inbox') { this.inboxComposeScope=this.inboxPermissionOwner();this.inboxComposeAvailable=enabled; } }, handoffRequested: this.pendingInboxHandoff === this.childKey(name, param), onHandoffConsumed: () => { if (this.pendingInboxHandoff === this.childKey(name, param)) this.pendingInboxHandoff = ''; },
           onChanged: () => { if (this.activeChild === this.childKey(name, param)) this.inboxRefreshRevision++; }, onOpen: (row: ResourceRow) => this.openFrom(name, param, row), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onOpenHistoryTodo: (todoId: string) => { const todo = this.model.todos.find((r: ResourceRow) => r.id === todoId); if (todo) this.openLinkedResource(todo); else if (this.model.todosPageVisible()) this.openSpace('todo'); }, onOpenHistoryTaskRun: (_taskId: string, _runId?: string) => { this.openSpace('schedules'); }, onOpenHistorySettings: () => { this.openSettings('notifications'); }, onOpenWeeklyReview: (reviewId?: string) => { this.openWeeklyReviewSheet(reviewId || ''); }, onHandoff: (row: ResourceRow) => this.openFrom(name, param, row), onBatchHandoffPrompt: (snippet: string, count: number) => this.handleBatchHandoffPrompt(snippet, count), onLink: (address: string) => this.openReader(address), onOpenTriageSettings: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', false); } })
         else this.targetLoading(name, param)
       } else if (name === 'todo' || name === 'resources' && param === 'todo') {
-        if (name === 'resources' || this.targetReady(name, param)) TodoWorkspacePage({ model: name === 'resources' ? this.model : this.detailModel, row: name === 'todo' ? this.routeRow(param) : undefined, list: name === 'resources', visible: this.activeChild === this.childKey(name, param),
+        if (name === 'resources' || this.targetReady(name, param)) TodoWorkspacePage({ placementFormFactor: this.placementFormFactor(), model: name === 'resources' ? this.model : this.detailModel, row: name === 'todo' ? this.routeRow(param) : undefined, list: name === 'resources', visible: this.activeChild === this.childKey(name, param),
           phoneList:!this.wide() && name==='resources' && param==='todo', phoneDetail:!this.wide() && name==='todo', createRevision:this.todoCreateRevision, keyboardCommand: name === 'resources' ? this.listKeyboardCommand : '', keyboardSeq: name === 'resources' ? this.listKeyboardSeq : 0,
           onTitle: (title: string) => { if (name === 'todo' && this.activeChild === this.childKey(name, param)) this.todoTitle = title; }, onOpen: (row: ResourceRow) => this.openFrom(name, param, row), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), onScopedLink: (address: string, manager: string) => this.openReader(address, manager), onCreateAgent: (todo: ResourceRow) => this.createAgentFrom(name, param, todo), onBatchHandoffPrompt: (snippet: string, count: number) => this.handleBatchHandoffPrompt(snippet, count) })
         else this.targetLoading(name, param)
@@ -6823,27 +6834,8 @@ struct Index {
     Column({ space: 0 }) {
       Divider().strokeWidth(Tokens.divider).color(Colors.divider)
       Row({ space: Tokens.spaceS }) {
-        ForEach([0, 1, 2], (tab: number) => {
-          Button({ type: ButtonType.Capsule }) {
-            Text(tr(tab === 0 ? 'files' : tab === 1 ? 'git' : 'terminal'))
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontWeight(this.detachedCodeTab === tab ? 600 : FontWeight.Medium)
-              .fontColor(this.detachedCodeTab === tab ? Colors.link : Colors.secondary)
-              .maxLines(1)
-          }
-          .constraintSize({ minHeight: 30 })
-          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-          .responseRegion(ButtonStyles.barTouchRegion(30))
-          .backgroundColor(this.detachedCodeTab === tab ? Colors.selection : Colors.control)
-          .onClick(() => {
-            Haptics.selection();
-            this.detachedCodeTab = tab;
-            this.detachedCodeWorkspace?.selectTab(tab);
-          })
-          .id('workstation.code.tab.' + String(tab))
-        }, (tab: number) => 'detached:' + String(tab) + ':' + (this.detachedCodeTab === tab ? '1' : '0'))
+        WorkspacePlacementTabs({ model: this.detailModel, formFactor: 'regular', selectedTab: this.detachedCodeTab,
+          compact: this.environment.isCompactSlab, style: 'detached', onSelect: (tab: number) => { this.detachedCodeTab = tab; this.detachedCodeWorkspace?.selectTab(tab); } })
         Blank().layoutWeight(1)
         Button({ type: ButtonType.Capsule }) {
           Row({ space: Tokens.spaceXs }) {
@@ -6875,7 +6867,7 @@ struct Index {
 
       Column() {
         SessionTools({
-          model: this.detailModel,
+          model: this.detailModel, placementFormFactor: 'regular',
           initialTab: this.detachedCodeTab,
           compactHeader: true,
           onWorkspaceReady: (ws: SessionWorkspace | undefined) => {
