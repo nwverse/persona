@@ -178,8 +178,9 @@ func TestMustWakeAsksTheModelForTheRest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newFakeHost(t, tc.model)
 			h.todos["todo-long"] = [2]string{longTitle + "\nsecond line", "normal"}
-			a := &notice{kind: "check", report: "deploy", todo: "todo-long", detail: "line one\nline two", minutes: 12}
-			b := &notice{kind: "stalled", todo: "todo-normal", ask: "Waiting for the build"}
+			a := &notice{kind: "check", report: "deploy", todo: "todo-long", detail: "line one\nline two " + strings.Repeat("d", 300),
+				minutes: 12}
+			b := &notice{kind: "stalled", todo: "todo-normal", ask: "Waiting for\nthe build " + strings.Repeat("w", 300)}
 			known := &notice{kind: "no_progress", routine: true}
 			if got := New(h).MustWake(context.Background(), notices(a, known, b)); got != tc.wake {
 				t.Fatalf("MustWake = %v, want %v", got, tc.wake)
@@ -194,9 +195,11 @@ func TestMustWakeAsksTheModelForTheRest(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.model.user), &items); err != nil {
 				t.Fatalf("the model's input is not the items: %v", err)
 			}
+			// The title is clipped at 120 runes, the detail (or the ask when there is none) at 240, each on one line.
 			want := []supervisionTriageItem{
-				{Number: 1, Signal: "check:deploy", Title: strings.Repeat("t", 120) + "…", Detail: "line one line two", Minutes: 12},
-				{Number: 2, Signal: "stalled", Title: "Tidy the notes", Detail: "Waiting for the build"},
+				{Number: 1, Signal: "check:deploy", Title: strings.Repeat("t", 120) + "…",
+					Detail: "line one line two " + strings.Repeat("d", 240-18) + "…", Minutes: 12},
+				{Number: 2, Signal: "stalled", Title: "Tidy the notes", Detail: "Waiting for the build " + strings.Repeat("w", 240-22) + "…"},
 			}
 			if len(items) != len(want) {
 				t.Fatalf("items = %+v, want %+v", items, want)
@@ -230,14 +233,16 @@ func TestMarkPriorityPromotesOnlyPendingP0Todos(t *testing.T) {
 	normal := &notice{kind: "stalled", todo: "todo-normal", urgency: UrgencyRoutine}
 	none := &notice{kind: "stalled"}
 	immediate := &notice{kind: "decide", todo: "todo-p0", immediate: true}
+	already := &notice{kind: "stalled", todo: "todo-p0", urgency: UrgencyImmediate}
 	missing := &notice{kind: "stalled", todo: "todo-gone"}
-	New(h).MarkPriority(notices(p0, normal, none, immediate, missing))
+	New(h).MarkPriority(notices(p0, normal, none, immediate, already, missing))
 	if p0.urgency != UrgencyImmediate {
 		t.Fatalf("a P0 to-do's routine notice stayed %q", p0.urgency)
 	}
-	if normal.urgency != UrgencyRoutine || none.urgency != "" || immediate.urgency != "" || missing.urgency != "" {
-		t.Fatalf("other urgencies changed: normal %q, none %q, immediate %q, missing %q",
-			normal.urgency, none.urgency, immediate.urgency, missing.urgency)
+	if normal.urgency != UrgencyRoutine || none.urgency != "" || immediate.urgency != "" ||
+		already.urgency != UrgencyImmediate || missing.urgency != "" {
+		t.Fatalf("other urgencies changed: normal %q, none %q, immediate %q, already immediate %q, missing %q",
+			normal.urgency, none.urgency, immediate.urgency, already.urgency, missing.urgency)
 	}
 	if strings.Join(h.reads, ",") != "todo-p0,todo-normal,todo-gone" {
 		t.Fatalf("to-do reads = %v, want only the notices that could still be promoted", h.reads)
