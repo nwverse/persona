@@ -7,6 +7,7 @@ import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolba
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
+import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
 import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
@@ -28,18 +29,32 @@ const allRegistryEntryIDs = new Set(
 const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Record<string, unknown>> }>> = {
   "core/composer.actions:web/src/views/chat/Composer.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
+  "core/composer.actions:web/src/views/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
   "core/conversation.header:web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
   "core/files.preview-toolbar:web/src/views/session/files/FileView.tsx": filePreviewToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/Inbox.tsx": inboxListToolbarPlacementBinding,
+  "core/inbox.list-toolbar:web/src/views/inbox/InboxFolders.tsx": inboxListToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/InboxList.tsx": inboxListToolbarPlacementBinding,
+  "core/inbox.list-toolbar:web/src/views/inbox/InboxScopes.tsx": inboxListToolbarPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageActions.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/ReplyBar.tsx": messageFooterPlacementBinding,
+  "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
+  "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
   "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/Sidebar.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarRail.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/AssistantSwitcherMenu.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/Sidebar.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/SidebarDerived.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/SidebarFullscreenButton.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/SidebarRail.tsx": sidebarHeaderPlacementBinding,
 };
 
 describe("Web placement composition root", () => {
@@ -60,6 +75,7 @@ describe("Web placement composition root", () => {
     for (const region of regions) {
       verify(region.id, regionIDPattern);
       if ("entries" in region) region.entries.forEach((entry) => verify(entryID(entry), entryIDPattern));
+      if ("pendingEntries" in region) region.pendingEntries.forEach((id) => verify(id, entryIDPattern));
     }
   });
 

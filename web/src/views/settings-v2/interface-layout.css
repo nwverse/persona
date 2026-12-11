@@ -547,6 +547,7 @@
 
 /* Desktop 1:1 Shell (1280×760 base, proportionally scaled via outer wrapper) */
 .uil-real-desktop-shell {
+  position: relative;
   display: flex;
   width: 100%;
   height: 100%;
@@ -747,8 +748,155 @@
   background: var(--surface);
 }
 
+/* Sidebar conversation menu preview overlay */
+.uil-preview-row-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.uil-preview-row-more:hover,
+.uil-preview-row-more[data-active="true"] {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.uil-governed-zone.uil-conv-menu-preview {
+  position: absolute;
+  left: 268px;
+  top: 296px;
+  z-index: 48;
+  width: 212px;
+}
+
+.uil-governed-zone.uil-conv-menu-preview-rail {
+  left: 66px;
+  top: 180px;
+}
+
+.uil-governed-zone.uil-conv-menu-preview-phone {
+  left: auto;
+  right: 16px;
+  top: auto;
+  bottom: 76px;
+}
+
+.uil-conv-menu-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-overlay);
+}
+
+.uil-conv-menu-preview-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.uil-conv-menu-preview-row:hover {
+  background: var(--hover);
+}
+
+.uil-conv-menu-preview-danger {
+  color: var(--red);
+}
+
+.uil-conv-menu-preview-div {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--line);
+}
+
+.uil-conv-menu-preview-empty {
+  padding: 10px 8px;
+  font-size: var(--text-submeta);
+  color: var(--ink-3);
+  text-align: center;
+}
+
+/* Overview real layout preview */
+.uil-real-overview-pane {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 24px;
+  gap: 14px;
+  overflow-y: auto;
+  background: var(--page);
+}
+
+.uil-real-overview-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.uil-overview-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 4px;
+}
+
+.uil-phone-frame .uil-overview-cards-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.uil-overview-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  text-align: left;
+  cursor: pointer;
+}
+
+.uil-overview-preview-card:hover {
+  background: var(--hover);
+}
+
+.uil-overview-preview-empty {
+  grid-column: 1 / -1;
+  padding: 18px 14px;
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--line-strong);
+  color: var(--ink-3);
+  font-size: var(--text-label);
+  text-align: center;
+}
+
 /* Phone 1:1 Shell (390×844 base) */
 .uil-phone-frame {
+  position: relative;
   width: 100%;
   height: 100%;
   background: var(--page);

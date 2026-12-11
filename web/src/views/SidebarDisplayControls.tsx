@@ -25,6 +25,7 @@ export const SidebarRowDisplayButton = memo(function SidebarRowDisplayButton({ c
 
   return (
     <>
+      {/* ui-placement-ok: renders the projected conversation display action */}
       <button
         type="button"
         data-sidebar-row-display-btn=""

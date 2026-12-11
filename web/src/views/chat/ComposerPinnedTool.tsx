@@ -75,6 +75,7 @@ export function ComposerPinnedTool({
   }
 
   return (
+    // ui-placement-ok: renders the projected composer shortcut
     <button
       type="button"
       data-ui-placement={id}
