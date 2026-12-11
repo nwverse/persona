@@ -36,7 +36,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Project or topic slugs of published rules to include in the first message when dispatching working rules is enabled."
+                "description": "Rule slugs to include in full"
               },
               "role": {
                 "type": "string",

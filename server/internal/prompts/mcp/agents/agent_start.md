@@ -1,16 +1,16 @@
 Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.
 
-Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).
+Send to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from.
 
-{{if .CollaborationRoles}}Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{else}}Pick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.{{end}}
+{{if .CollaborationRoles}}Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{else}}Pick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.{{end}}
 
-For parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.
+For parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.
 
 Claude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.
 
-Give `ultracode: true` for a large task: one that spans many files or needs checking from several angles (design, tests, review). Claude Code then runs every substantial step as a multi-agent workflow: slower and costlier: off for small work. Do not write the word "ultracode" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms it, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.{{template "shared/mcp_language" .}}
+Give `ultracode: true` for a large task (many files, or checks from several angles: design/tests/review): Claude Code then runs every substantial step as a multi-agent workflow, slower and costlier; off for small work. Never write "ultracode" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.{{template "shared/mcp_language" .}}
 
-`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.
+`wait_seconds` observes up to 50s after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout/cancelled/unavailable/interrupted/failed`, with known input/session ids. Never answers questions, accepts tasks, resends or cancels work; `task_review` supervision applies. Older nodes may time out rather than return an unrelated reply.
 
 ```json
 {
@@ -39,15 +39,15 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "pool": {
       "type": "string",
-      "description": "pool id or alias; it picks the computer, and a named machine must be in it"
+      "description": "id or alias; picks the computer; a named machine must be in it"
     },
     "machine": {
       "type": "string",
-      "description": "required unless pool is given"
+      "description": "required without pool"
     },
     "cwd": {
       "type": "string",
-      "description": "absolute path or ~/…; with worktree, a directory of the repository to branch from"
+      "description": "abs path or ~/…; with worktree, a directory of the repo to branch from"
     },
     "prompt": {
       "type": "string"
@@ -65,7 +65,7 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
 {{if not .CollaborationRoles}}    "runtime": {
       "type": "string",
-      "description": "runtime (claude, codex, agy, etc.)"
+      "description": "claude, codex, agy, etc."
     },
 {{end}}{{if not .CollaborationRoles}}    "channel": {
       "type": "string"
@@ -93,7 +93,7 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "worktree": {
       "type": "object",
-      "description": "engine-made worktree of cwd's repository",
+      "description": "engine-made worktree of cwd's repo",
       "required": [
         "branch"
       ],
@@ -106,7 +106,7 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "tier": {
       "type": "string",
-      "description": "{{if .CollaborationRoles}}{{if eq .Lang "ja"}}派遣する協力ロールのハンドル。省略すると既定のロールを使う。{{else if eq .Lang "en"}}Worker collaboration role handle. Omit to use the default role.{{else}}派发角色的句柄，省略时使用默认角色。{{end}}{{else}}optional preset shortcut; explicit launcher/model/effort/speed override{{end}}"
+      "description": "{{if .CollaborationRoles}}{{if eq .Lang "ja"}}派遣する協力ロールのハンドル。省略すると既定のロールを使う。{{else if eq .Lang "en"}}Worker collaboration role handle. Omit to use the default role.{{else}}派发角色的句柄，省略时使用默认角色。{{end}}{{else}}preset shortcut; explicit launcher/model/effort/speed override{{end}}"
     },
     "host": {
       "type": "string",
