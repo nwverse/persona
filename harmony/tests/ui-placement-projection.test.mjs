@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { registerHooks } from 'node:module';
 import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
@@ -10,12 +10,6 @@ registerHooks({
       return resolveArkTSImport(specifier, context.parentURL);
     }
     return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url.endsWith('/UIPlacementsWire.ets')) {
-      return { format: 'module', source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8')), shortCircuit: true };
-    }
-    return next(url, context);
   }
 });
 
