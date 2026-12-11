@@ -647,6 +647,19 @@ func (r *reading) localRunActive() bool {
 	})
 }
 
+// canonicalLocalRunActive reads the current sessions directly: canonical facts deliberately do not precompute the
+// legacy run kind, so an older review must not hide a genuinely active later run.
+func (r *reading) canonicalLocalRunActive() bool {
+	return slices.ContainsFunc(r.runs, func(rn run) bool {
+		switch runReading(rn, r.now) {
+		case runRunning, runPersona, runStarting, runBackground:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
 // ---- row 5: someone works on it ----
 
 // working: Persona or an Agent works on it now, else a run starts, else one works in the background or the hub
@@ -804,6 +817,13 @@ func (r *reading) finish() (time.Time, *assistantwire.TodoLine, bool) {
 	}
 	if a := openAsk(f); a != nil && (a.Outcome == "" || a.Outcome == outcomeDone) {
 		return a.AskedAt, line(assistantwire.TodoLineKeyFinished), true
+	}
+	if reviewState(f) == reviewUserCheck && f.Supervision != nil {
+		at := f.Supervision.UpdatedAt
+		if review := latestReview(f.Supervision); review != nil && review.Verdict == reviewAccepted {
+			at = review.At
+		}
+		return at, line(assistantwire.TodoLineKeyFinished), true
 	}
 	return time.Time{}, nil, false
 }
