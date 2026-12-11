@@ -196,7 +196,7 @@ func (c *conversation) onTTSFrame(gen uint64, pcm []byte) {
 		if t.replyID == "" || t.replyID == c.reply {
 			c.replyVoiced = true
 		}
-		c.speakOut(now, len(pcm))
+		c.speakOut(now, len(pcm), !now.Before(c.pace.playEnd))
 		select {
 		case c.out <- outFrame{audio: pcm}:
 			c.mu.Unlock()

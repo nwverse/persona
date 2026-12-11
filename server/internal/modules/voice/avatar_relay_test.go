@@ -91,6 +91,18 @@ func TestH264AccessUnits(t *testing.T) {
 	if !key || !ok || !bytes.Equal(au, four(sps, pps, idr)) {
 		t.Fatalf("keyframe without its parameters: % x", au)
 	}
+	// An access unit delimiter or an SEI first: the keyframe still begins with its SPS and PPS (the delimiter, which
+	// nothing may come before, is left out).
+	aud, sei := []byte{0x09, 0xf0}, []byte{0x06, 0x05, 0x01}
+	if au, _, _ := p.accessUnit(annexB(aud, sps, pps, idr)); !bytes.Equal(au, four(sps, pps, idr)) {
+		t.Fatalf("keyframe after a delimiter: % x", au)
+	}
+	if au, _, _ := p.accessUnit(annexB(aud, sei, idr)); !bytes.Equal(au, four(sps, pps, sei, idr)) {
+		t.Fatalf("keyframe with an SEI and no parameter sets: % x", au)
+	}
+	if au, key, _ := p.accessUnit(annexB(aud, slice)); key || !bytes.Equal(au, four(slice)) {
+		t.Fatalf("delta after a delimiter: % x", au)
+	}
 	newSPS := []byte{0x67, 0x64, 0x00, 0x28}
 	au, _, _ = p.accessUnit(annexB(newSPS, idr))
 	if !bytes.Equal(au, four(newSPS, pps, idr)) {

@@ -19,7 +19,7 @@ type avatarEvents struct {
 	video    func(au []byte, key bool, pts time.Duration)         // one H.264 access unit (accessUnit's form), at pts
 	gone     func(why string)                                     // the avatar or the room went away
 	pushed   func(t *avatarTurn, audio, took time.Duration)       // a reply's stream was written and closed: how much in how long
-	cleared  func(t *avatarTurn, took time.Duration, failed bool) // lk.clear_buffer was answered (or failed) for the cut up to t
+	cleared  func(t *avatarTurn, took time.Duration, failed bool) // lk.clear_buffer was sent (or could not be) for the cut up to t
 }
 
 // avatarLink is one avatar session in its room. Its calls may block on the network: the stage makes them only from
@@ -27,7 +27,8 @@ type avatarEvents struct {
 type avatarLink interface {
 	// openStream begins one reply's lk.audio_stream to the avatar: PCM16LE mono at rate.
 	openStream(rate int) (avatarStream, error)
-	// clearBuffer is the RPC lk.clear_buffer: it returns once the avatar answered it (or the RPC failed).
+	// clearBuffer sends the RPC lk.clear_buffer, in order with the streams, and returns without waiting for its answer
+	// (the avatar acknowledges a clear with lk.playback_finished{interrupted: true}).
 	clearBuffer() error
 	// requestKeyframe asks the avatar's video track for a keyframe (PLI).
 	requestKeyframe()
@@ -77,13 +78,12 @@ const (
 	opWrite        // write pcm to it
 	opEnd          // close it
 	opClear        // lk.clear_buffer, for the cut of turn.gen
-	opKey          // a keyframe
-	opClose        // end the session (the last op)
+	opClose        // end the session (the last op; what was queued before it is dropped)
 )
 
 // avatarSender does a session's network work in order, off conversation.mu: a reply's stream opened, written and
 // closed, an interrupt's lk.clear_buffer (in order with the streams: a reply pushed after a clear reaches the avatar
-// after it), a keyframe request, the session's end. Its queue is unbounded: what goes in is a reply's PCM, made as
+// after it; sent without waiting for its answer), the session's end. Its queue is unbounded: what goes in is a reply's PCM, made as
 // fast as the TTS makes it, and the stream writes do not wait for the avatar (avatar_livekit.go "F1").
 type avatarSender struct {
 	link avatarLink
@@ -110,7 +110,10 @@ func (s *avatarSender) add(op avatarOp) {
 		return
 	}
 	if op.kind == opClose {
+		// The session ends: what waits (a reply's PCM, a clear) has no one to go to. Only the close is left, so a slow
+		// write or a long queue never holds back the room's deletion.
 		s.shut = true
+		s.ops = s.ops[:0]
 	}
 	s.ops = append(s.ops, op)
 	s.mu.Unlock()
@@ -133,6 +136,9 @@ func (s *avatarSender) run() {
 			continue
 		}
 		for _, op := range ops {
+			if op.kind != opClose && s.closing() {
+				continue // the session ends: the rest of this batch has no one to go to
+			}
 			switch op.kind {
 			case opOpen:
 				st, err := s.link.openStream(op.rate)
@@ -168,8 +174,6 @@ func (s *avatarSender) run() {
 				if s.ev.cleared != nil {
 					s.ev.cleared(op.turn, time.Since(began), err != nil)
 				}
-			case opKey:
-				s.link.requestKeyframe()
 			case opClose:
 				for t, st := range streams {
 					if st.s != nil {
@@ -182,6 +186,13 @@ func (s *avatarSender) run() {
 			}
 		}
 	}
+}
+
+// closing: the session's end was asked for.
+func (s *avatarSender) closing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shut
 }
 
 // sentStream is one reply's stream as the sender writes it.

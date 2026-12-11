@@ -1,0 +1,337 @@
+package voice
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/livekit/protocol/livekit"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
+)
+
+// The LiveKit side of an avatar session without a LiveKit server: the video relay over hand-made RTP, the clear's
+// request, the session's end, the dialect's HTTP.
+
+// h264Pkt is one RTP packet carrying payload (a single NAL unit, or a fragment).
+func h264Pkt(seq uint16, ts uint32, marker bool, payload ...byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: ts, Marker: marker},
+		Payload: append([]byte(nil), payload...)}
+}
+
+var (
+	nalIDR   = []byte{0x65, 0x88, 0x84}
+	nalSlice = []byte{0x41, 0x9a, 0x02}
+)
+
+// relayed is what a video relay handed on.
+type relayed struct {
+	au  []byte
+	key bool
+	pts time.Duration
+}
+
+// videoRelay is a relay whose pts is the RTP timestamp at 90 kHz (calls records the timestamps it was asked, in
+// order), and which counts its keyframe requests.
+type videoRelay struct {
+	r     *avatarVideoRelay
+	out   []relayed
+	calls []uint32
+	keys  int
+	now   time.Time
+	seq   uint16
+}
+
+func newVideoRelay(pts func(ts uint32) time.Duration) *videoRelay {
+	v := &videoRelay{now: time.Unix(1000, 0), seq: 1000}
+	if pts == nil {
+		pts = func(ts uint32) time.Duration { return time.Duration(ts) * time.Second / 90000 }
+	}
+	v.r = newAvatarVideoRelay(90000, func(pkt *rtp.Packet, _ time.Time) (time.Duration, error) {
+		v.calls = append(v.calls, pkt.Timestamp)
+		return pts(pkt.Timestamp), nil
+	}, func(au []byte, key bool, pts time.Duration) {
+		v.out = append(v.out, relayed{bytes.Clone(au), key, pts})
+	}, func() { v.keys++ })
+	return v
+}
+
+// push sends packets 40 ms apart (a 25 fps frame each).
+func (v *videoRelay) push(pkts ...*rtp.Packet) {
+	for _, p := range pkts {
+		v.now = v.now.Add(40 * time.Millisecond)
+		v.r.push(p, v.now)
+	}
+}
+
+// key sends a keyframe (SPS, PPS and IDR as single-NAL packets, the IDR marked) at frame f, and delta one slice.
+func (v *videoRelay) key(f uint32) {
+	v.push(h264Pkt(v.next(), f*3600, false, testSPS...), h264Pkt(v.next(), f*3600, false, testPPS...),
+		h264Pkt(v.next(), f*3600, true, nalIDR...))
+}
+
+func (v *videoRelay) delta(f uint32) { v.push(h264Pkt(v.next(), f*3600, true, nalSlice...)) }
+
+func (v *videoRelay) next() uint16 { v.seq++; return v.seq - 1 }
+
+// The relay hands on whole access units: an SPS, a PPS and an IDR sent as three packets are one keyframe, which the
+// app decodes as such.
+func TestAvatarVideoRelayAccessUnits(t *testing.T) {
+	v := newVideoRelay(nil)
+	v.key(0)
+	v.delta(1)
+	if len(v.out) != 2 || !v.out[0].key || v.out[1].key || v.out[1].pts != 40*time.Millisecond {
+		t.Fatalf("relayed %+v", v.out)
+	}
+	if want := append(append(append([]byte{0, 0, 0, 1}, testSPS...), append([]byte{0, 0, 0, 1}, testPPS...)...), append([]byte{0, 0, 0, 1}, nalIDR...)...); !bytes.Equal(v.out[0].au, want) {
+		t.Fatalf("keyframe % x", v.out[0].au)
+	}
+}
+
+// B1: a loss on the way ends the run there: nothing more is relayed until the next keyframe, which is asked for at
+// once and again while it does not come. A whole frame lost (a gap the sample builder skips without a word) counts as
+// much as one it drops.
+func TestAvatarVideoRelayLoss(t *testing.T) {
+	t.Run("a whole frame lost", func(t *testing.T) {
+		v := newVideoRelay(nil)
+		v.key(0)
+		v.delta(1)
+		v.next() // frame 2's one packet never comes
+		for f := uint32(3); f < 3+avatarVideoMaxLate+40; f++ {
+			v.delta(f) // the builder lets the gap go once it is maxLate packets old
+		}
+		if len(v.out) != 2 {
+			t.Fatalf("%d access units after the loss, want none (the decoder cannot use them)", len(v.out)-2)
+		}
+		if v.keys < 2 {
+			t.Fatalf("%d keyframe requests while the run waited for one", v.keys)
+		}
+		v.key(400)
+		v.delta(401)
+		if len(v.out) != 4 || !v.out[2].key || v.out[3].key {
+			t.Fatalf("after the keyframe: %+v", v.out[2:])
+		}
+	})
+	t.Run("a frame the builder drops", func(t *testing.T) {
+		v := newVideoRelay(nil)
+		// A fragmented IDR whose middle never comes, first of all (no sequence to compare with): only the builder's
+		// drop says it.
+		v.push(h264Pkt(v.next(), 0, false, 0x7c, 0x85, 1, 2))
+		v.next()
+		v.push(h264Pkt(v.next(), 0, true, 0x7c, 0x45, 5, 6))
+		for f := uint32(1); f < 2*avatarVideoMaxLate+20; f++ {
+			v.delta(f)
+		}
+		if len(v.out) != 0 || v.keys == 0 {
+			t.Fatalf("relayed %d after a dropped frame, %d keyframe requests", len(v.out), v.keys)
+		}
+		v.key(1000)
+		if len(v.out) != 1 || !v.out[0].key {
+			t.Fatalf("relayed %+v", v.out)
+		}
+	})
+}
+
+// S6: an access unit's pts is read once it is complete and in order, never before an earlier one's; and a pts the
+// synchronizer moves back does not go back on the wire.
+func TestAvatarVideoRelayPTSOrder(t *testing.T) {
+	v := newVideoRelay(nil)
+	v.key(0)
+	late, early := h264Pkt(v.seq+1, 2*3600, true, nalSlice...), h264Pkt(v.seq, 3600, true, nalSlice...)
+	v.seq += 2
+	v.push(late, early) // frame 2 arrives before frame 1
+	if want := []uint32{0, 3600, 7200}; len(v.calls) != 3 || v.calls[1] != want[1] || v.calls[2] != want[2] {
+		t.Fatalf("pts read for %v, want %v", v.calls, want)
+	}
+	back := newVideoRelay(func(ts uint32) time.Duration {
+		if ts == 2*3600 {
+			return 10 * time.Millisecond // a sender report moved the mapping back
+		}
+		return time.Duration(ts) * time.Second / 90000
+	})
+	back.key(0)
+	back.delta(1)
+	back.delta(2)
+	if len(back.out) != 3 || back.out[2].pts < back.out[1].pts {
+		t.Fatalf("pts went back: %+v", back.out)
+	}
+}
+
+// S6: only H.264 video and Opus audio are relayed.
+func TestAvatarTrackCodecs(t *testing.T) {
+	for _, tc := range []struct {
+		kind webrtc.RTPCodecType
+		mime string
+		ok   bool
+	}{
+		{webrtc.RTPCodecTypeVideo, "video/H264", true},
+		{webrtc.RTPCodecTypeVideo, "video/h264", true},
+		{webrtc.RTPCodecTypeVideo, "video/VP8", false},
+		{webrtc.RTPCodecTypeAudio, "audio/opus", true},
+		{webrtc.RTPCodecTypeAudio, "audio/PCMU", false},
+		{webrtc.RTPCodecTypeVideo, "audio/opus", false},
+	} {
+		if got := avatarTrackOK(tc.kind, tc.mime); got != tc.ok {
+			t.Errorf("%s %s: %v", tc.kind, tc.mime, got)
+		}
+	}
+}
+
+// packetLog records what a session publishes.
+type packetLog struct {
+	mu   sync.Mutex
+	pkts []*livekit.DataPacket
+}
+
+func (p *packetLog) PublishDataPacket(pck lksdk.DataPacket, _ ...lksdk.DataPublishOption) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pkts = append(p.pkts, pck.ToProto())
+	return nil
+}
+
+// S1: lk.clear_buffer goes in order with the streams and returns at once: nothing waits for the avatar's answer (the
+// SDK's PerformRpc would wait at least 8 s, and every reply after it with it).
+func TestAvatarClearDoesNotWaitForTheAnswer(t *testing.T) {
+	log := &packetLog{}
+	l := &lkLink{avatar: "persona-avatar-x", pub: log}
+	st, err := l.openStream(24000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if err := l.clearBuffer(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 100*time.Millisecond {
+		t.Fatalf("the clear waited %v", took)
+	}
+	if err := st.write([]byte{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if len(log.pkts) != 3 {
+		t.Fatalf("%d packets", len(log.pkts))
+	}
+	rpc := log.pkts[1].GetRpcRequest()
+	if log.pkts[0].GetStreamHeader() == nil || rpc == nil || rpc.GetMethod() != lkClearBuffer || rpc.GetVersion() != 1 ||
+		rpc.GetId() == "" || len(log.pkts[1].GetDestinationIdentities()) != 1 || log.pkts[2].GetStreamChunk() == nil {
+		t.Fatalf("packets %v", log.pkts)
+	}
+}
+
+// blockingLink is an avatarLink whose first write waits for release.
+type blockingLink struct {
+	release chan struct{}
+	writing chan struct{}
+	writes  atomic.Int32
+	closed  chan struct{}
+	once    sync.Once
+}
+
+type blockingStream struct{ l *blockingLink }
+
+func (l *blockingLink) openStream(int) (avatarStream, error) { return blockingStream{l}, nil }
+func (l *blockingLink) clearBuffer() error                   { return nil }
+func (l *blockingLink) requestKeyframe()                     {}
+func (l *blockingLink) close()                               { close(l.closed) }
+
+func (s blockingStream) write([]byte) error {
+	if s.l.writes.Add(1) == 1 {
+		close(s.l.writing)
+		<-s.l.release
+	}
+	return nil
+}
+func (s blockingStream) close() error { return nil }
+
+// S1: a session's end drops what is still queued for it: a stalled write and a long queue never hold back the room's
+// deletion with work that has no one to go to.
+func TestAvatarSenderCloseDropsTheQueue(t *testing.T) {
+	l := &blockingLink{release: make(chan struct{}), writing: make(chan struct{}), closed: make(chan struct{})}
+	s := newAvatarSender(l, avatarEvents{}, t.Logf)
+	turn := &avatarTurn{gen: 1}
+	s.add(avatarOp{kind: opOpen, turn: turn, rate: 24000})
+	s.add(avatarOp{kind: opWrite, turn: turn, pcm: []byte{1}})
+	<-l.writing
+	for range 100 {
+		s.add(avatarOp{kind: opWrite, turn: turn, pcm: []byte{1}})
+	}
+	s.add(avatarOp{kind: opClose})
+	close(l.release)
+	select {
+	case <-l.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session never closed")
+	}
+	if n := l.writes.Load(); n != 1 {
+		t.Fatalf("%d writes after the close was asked for", n-1)
+	}
+}
+
+// fakeRooms is a RoomService that records when its calls came and whether their context was still live.
+type fakeRooms struct {
+	mu      sync.Mutex
+	deleted time.Time
+	live    bool
+}
+
+func (f *fakeRooms) CreateRoom(context.Context, *livekit.CreateRoomRequest) (*livekit.Room, error) {
+	return &livekit.Room{}, nil
+}
+func (f *fakeRooms) RemoveParticipant(context.Context, *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error) {
+	return &livekit.RemoveParticipantResponse{}, nil
+}
+func (f *fakeRooms) DeleteRoom(ctx context.Context, _ *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted, f.live = time.Now(), ctx.Err() == nil
+	return &livekit.DeleteRoomResponse{}, nil
+}
+
+// hangingDialect never answers the session's end.
+type hangingDialect struct{}
+
+func (hangingDialect) start(context.Context, avatarStart) (string, error) { return "s1", nil }
+func (hangingDialect) end(ctx context.Context, _ string)                  { <-ctx.Done() }
+
+// S2: a hung avatar service does not keep the room alive: the room is deleted at once, with its own time, while the
+// dialect's end waits out its shorter limit beside it.
+func TestAvatarCloseDeletesTheRoomWhateverTheService(t *testing.T) {
+	setVar(t, &avatarEndMost, 300*time.Millisecond)
+	setVar(t, &avatarCloseMost, 2*time.Second)
+	rooms := &fakeRooms{}
+	l := &lkLink{room: "persona-call-x", avatar: "persona-avatar-x", session: "s1", dialect: hangingDialect{}, rooms: rooms}
+	began := time.Now()
+	l.close()
+	rooms.mu.Lock()
+	defer rooms.mu.Unlock()
+	if rooms.deleted.IsZero() || !rooms.live || rooms.deleted.Sub(began) > 200*time.Millisecond {
+		t.Fatalf("the room was deleted %v after the close began, its request live: %v", rooms.deleted.Sub(began), rooms.live)
+	}
+}
+
+// The dialect's key goes to avatar_url only: a redirect is not followed.
+func TestAvatarDialectFollowsNoRedirect(t *testing.T) {
+	var elsewhere atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /launch", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/elsewhere", func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	d := newAvatarDialect(AvatarEndpoint{url: srv.URL + "/launch", key: "av-key", dialect: AvatarDialectGeneric}, avatarHTTP)
+	_, err := d.start(context.Background(), avatarStart{room: "r", sampleRate: 24000})
+	if err == nil || err.Error() != "HTTP 307" || elsewhere.Load() != 0 {
+		t.Fatalf("start: %v, the redirect's target hit %d times", err, elsewhere.Load())
+	}
+}

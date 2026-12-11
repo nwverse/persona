@@ -466,11 +466,25 @@ func TestAvatarBargeInClearsAndWatermarks(t *testing.T) {
 }
 
 // openVideo opens the call's video socket.
-func (ac *avatarCall) openVideo(t *testing.T) *websocket.Conn {
+func (ac *avatarCall) openVideo(t *testing.T) *websocket.Conn { return openAvatarVideo(t, ac.pl) }
+
+// openAvatarVideo opens the video socket of pl's one call.
+func openAvatarVideo(t *testing.T, pl *Plugin) *websocket.Conn {
 	t.Helper()
-	srv := httptest.NewServer(ac.pl.Handler())
+	srv := httptest.NewServer(pl.Handler())
 	t.Cleanup(srv.Close)
-	c := ac.conv()
+	var c *conversation
+	deadline := time.After(5 * time.Second)
+	for c == nil {
+		pl.open.Range(func(k, _ any) bool { c = k.(*conversation); return false })
+		if c == nil {
+			select {
+			case <-deadline:
+				t.Fatal("no call")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
 	c.mu.Lock()
 	token := c.av.token
 	c.mu.Unlock()

@@ -36,6 +36,10 @@ func TestAvatarConfig(t *testing.T) {
 		{"bad id", func(c *Config) { good(c); c.AvatarID = "bad id!" }, true, []string{WarnAvatarID}},
 		{"bad video", func(c *Config) { good(c); c.AvatarVideo = "4000@25" }, true, []string{WarnAvatarVideo}},
 		{"video", func(c *Config) { good(c); c.AvatarVideo = "512@30" }, true, nil},
+		{"upper-case schemes", func(c *Config) {
+			good(c)
+			c.AvatarURL, c.AvatarRoomURL = "HTTPS://avatar.example.com/launch", "WSS://rooms.example.com"
+		}, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := Config{Providers: []Provider{{ID: "p", URL: "wss://live.example.com/v1/live", Key: "k"}}}
@@ -64,6 +68,10 @@ func TestAvatarConfig(t *testing.T) {
 			}
 			if tc.on && tc.name == "bad video" && (ep.maxSide != avatarDefaultMaxSide || ep.fps != avatarDefaultFPS) {
 				t.Fatalf("bad video kept: %d@%d", ep.maxSide, ep.fps)
+			}
+			if tc.on && tc.name == "upper-case schemes" && (ep.roomURL != "wss://rooms.example.com" ||
+				ep.roomAPIURL() != "https://rooms.example.com" || ep.url != "https://avatar.example.com/launch") {
+				t.Fatalf("schemes: %s, %s, %s", ep.url, ep.roomURL, ep.roomAPIURL())
 			}
 		})
 	}

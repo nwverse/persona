@@ -134,12 +134,13 @@ type h264Params struct{ sps, pps []byte }
 
 // accessUnit makes one access unit as the app gets it from a depacketized one: its NAL units each after a 4-byte
 // start code, and whether it is a keyframe (it holds an IDR slice, NAL type 5). A keyframe always begins with an SPS and
-// a PPS: the ones it carries, else the last ones the track sent. A keyframe with none known yet is not one the app can
-// start at (ok false; its run waits for the next). Empty NAL units are dropped.
+// a PPS (its own, else the last ones the track sent), then the rest in order; access unit delimiters (NAL type 9) are
+// left out, since nothing may come before one. A keyframe with no SPS and PPS known yet is not one the app can start at
+// (ok false; its run waits for the next). Empty NAL units are dropped.
 func (p *h264Params) accessUnit(raw []byte) (au []byte, key, ok bool) {
-	nalus := splitAnnexB(raw)
-	var hasSPS, hasPPS bool
-	for _, n := range nalus {
+	var nalus [][]byte
+	var sps, pps []byte
+	for _, n := range splitAnnexB(raw) {
 		if len(n) == 0 {
 			continue
 		}
@@ -147,30 +148,37 @@ func (p *h264Params) accessUnit(raw []byte) (au []byte, key, ok bool) {
 		case 5:
 			key = true
 		case 7:
-			hasSPS = true
+			sps = n
 			p.sps = bytes.Clone(n)
+			continue
 		case 8:
-			hasPPS = true
+			pps = n
 			p.pps = bytes.Clone(n)
-		}
-	}
-	var out bytes.Buffer
-	if key && (!hasSPS || !hasPPS) {
-		if p.sps == nil || p.pps == nil {
-			return nil, true, false
-		}
-		out.Write(annexBStart)
-		out.Write(p.sps)
-		out.Write(annexBStart)
-		out.Write(p.pps)
-	}
-	for _, n := range nalus {
-		if len(n) == 0 {
+			continue
+		case 9:
 			continue
 		}
-		if key && (!hasSPS || !hasPPS) && (n[0]&0x1f == 7 || n[0]&0x1f == 8) {
-			continue // one of the pair it had: the pair went in front
+		nalus = append(nalus, n)
+	}
+	var out bytes.Buffer
+	if key {
+		sps, pps = firstNonEmptyBytes(sps, p.sps), firstNonEmptyBytes(pps, p.pps)
+		if sps == nil || pps == nil {
+			return nil, true, false
 		}
+		nalus = append([][]byte{sps, pps}, nalus...)
+	} else {
+		// A delta keeps parameter sets it carries, where they were (ahead of its slices).
+		var ps [][]byte
+		if sps != nil {
+			ps = append(ps, sps)
+		}
+		if pps != nil {
+			ps = append(ps, pps)
+		}
+		nalus = append(ps, nalus...)
+	}
+	for _, n := range nalus {
 		out.Write(annexBStart)
 		out.Write(n)
 	}
@@ -178,6 +186,16 @@ func (p *h264Params) accessUnit(raw []byte) (au []byte, key, ok bool) {
 		return nil, key, false
 	}
 	return out.Bytes(), key, true
+}
+
+func firstNonEmptyBytes(a, b []byte) []byte {
+	if len(a) > 0 {
+		return a
+	}
+	if len(b) > 0 {
+		return b
+	}
+	return nil
 }
 
 // The video socket's queue (docs/assistant/voice.md "Avatar", "Bounded queue"): about avatarVideoQueue of video waits

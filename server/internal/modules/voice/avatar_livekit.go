@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/livekit/server-sdk-go/v2/pkg/samplebuilder"
 	"github.com/livekit/server-sdk-go/v2/pkg/synchronizer"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
@@ -40,6 +42,13 @@ import (
 // its avatar (the voice goes on).
 var avatarRoomHold = 4 * time.Hour
 
+// How long a session's end waits: the dialect's end (the avatar service, which may hang), and each of the room's
+// calls on its own, so a hung service never keeps the room from being deleted.
+var (
+	avatarEndMost   = 2 * time.Second
+	avatarCloseMost = 5 * time.Second
+)
+
 // The avatar participant protocol's names.
 const (
 	lkAudioTopic        = "lk.audio_stream"
@@ -48,32 +57,38 @@ const (
 	lkPlaybackFinished  = "lk.playback_finished"
 	lkPublishOnBehalf   = "lk.publish_on_behalf"
 	lkStreamMime        = "application/octet-stream"
-	avatarRPCTimeout    = 2 * time.Second // the SDK raises it to its own floor (8 s)
-	avatarCloseMost     = 5 * time.Second
-	avatarVideoMaxLate  = 256 // packets the video's sample builder waits for a late one
-	avatarVideoPTSKept  = 64  // RTP timestamps whose pts is kept until their access unit is complete
-	avatarTrackAudio    = "avatar_audio"
-	avatarTrackVideo    = "avatar_video"
+	avatarRPCTimeout    = 2 * time.Second // what the clear's request says it waits; nothing waits on it here
+	avatarVideoMaxLate  = 256             // packets the video's sample builder waits for a late one
 	avatarRoomPrefix    = "persona-call-"
 	avatarAgentPrefix   = "persona-voice-"
 	avatarServicePrefix = "persona-avatar-"
 )
 
-// avatarHTTP sends the dialect's requests.
-var avatarHTTP = &http.Client{Timeout: avatarCreateMost}
+// avatarHTTP sends the dialect's requests. It follows no redirect: the key goes to avatar_url only.
+var avatarHTTP = &http.Client{Timeout: avatarCreateMost, CheckRedirect: func(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}}
 
 // lkQuiet is the SDK's logger: its lines would carry addresses and are not the call log's words.
 var lkQuiet = protoLogger.GetDiscardLogger()
 
 var lkQuietOnce sync.Once
 
+// roomService is the LiveKit server's RoomService as a session uses it (the SDK's RoomServiceClient; tests put a fake
+// in its place).
+type roomService interface {
+	CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error)
+	RemoveParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error)
+	DeleteRoom(ctx context.Context, req *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error)
+}
+
 // dialLiveKitAvatar opens an avatar session (avatarDialer).
 func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avatarEvents, logf func(string, ...any)) (avatarLink, error) {
 	lkQuietOnce.Do(func() { lksdk.SetLogger(lkQuiet) })
 	suffix := randomHex(6)
 	l := &lkLink{room: avatarRoomPrefix + suffix, agent: avatarAgentPrefix + suffix, avatar: avatarServicePrefix + suffix,
-		ev: ev, logf: logf, dialect: newAvatarDialect(ep, avatarHTTP), sync: synchronizer.NewSynchronizer(nil)}
-	l.rooms = lksdk.NewRoomServiceClient(ep.roomAPIURL(), ep.apiKey, ep.apiSecret)
+		ev: ev, logf: logf, dialect: newAvatarDialect(ep, avatarHTTP), sync: synchronizer.NewSynchronizer(nil),
+		rooms: lksdk.NewRoomServiceClient(ep.roomAPIURL(), ep.apiKey, ep.apiSecret)}
 	secs := uint32(avatarRoomHold / time.Second)
 	if _, err := l.rooms.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: l.room, EmptyTimeout: secs, DepartureTimeout: secs}); err != nil {
 		return nil, &avatarDialError{step: avatarStepRoom, err: avatarRequestError(err)}
@@ -81,16 +96,19 @@ func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avat
 	agentToken, err1 := avatarToken(ep, l.room, l.agent, nil)
 	avatarTok, err2 := avatarToken(ep, l.room, l.avatar, map[string]string{lkPublishOnBehalf: l.agent})
 	if err := errors.Join(err1, err2); err != nil {
-		l.deleteRoom()
+		l.close()
 		return nil, &avatarDialError{step: avatarStepRoom, err: errors.New("could not sign the room's tokens")}
 	}
-	l.r = lksdk.NewRoom(l.callback())
-	_ = l.r.RegisterRpcMethod(lkPlaybackStarted, l.onStarted)
-	_ = l.r.RegisterRpcMethod(lkPlaybackFinished, l.onFinished)
+	r := lksdk.NewRoom(l.callback())
+	_ = r.RegisterRpcMethod(lkPlaybackStarted, l.onStarted)
+	_ = r.RegisterRpcMethod(lkPlaybackFinished, l.onFinished)
+	l.mu.Lock()
+	l.r, l.pub = r, r.LocalParticipant
+	l.mu.Unlock()
 	// The join and the dialect's start go in parallel: the avatar's join waits for nothing of the extension's.
 	joined := make(chan error, 1)
 	go func() {
-		joined <- l.r.JoinWithContextAndToken(ctx, ep.roomURL, agentToken, lksdk.WithAutoSubscribe(true), lksdk.WithLogger(lkQuiet))
+		joined <- r.JoinWithContextAndToken(ctx, ep.roomURL, agentToken, lksdk.WithAutoSubscribe(true), lksdk.WithLogger(lkQuiet))
 	}()
 	session, cerr := l.dialect.start(ctx, avatarStart{room: l.room, roomURL: ep.roomURL, token: avatarTok,
 		agentIdentity: l.agent, avatarID: ep.avatarID, sampleRate: rate, maxSide: ep.maxSide, fps: ep.fps})
@@ -127,12 +145,26 @@ type lkLink struct {
 	ev                  avatarEvents
 	logf                func(string, ...any)
 	dialect             avatarDialect
-	rooms               *lksdk.RoomServiceClient
-	r                   *lksdk.Room
+	rooms               roomService
 	sync                *synchronizer.Synchronizer
 	mu                  sync.Mutex
+	r                   *lksdk.Room   // nil until the room is made (and in tests)
+	pub                 dataPublisher // r's local participant
 	videoSSRC           webrtc.SSRC
 	once                sync.Once
+}
+
+// avatarTrackOK: a track of kind whose codec is mime is one the relay takes (H.264 video, Opus audio); docs/assistant/voice.md
+// "Avatar" has the app decode only those. A service that publishes another codec shows no video, and the call goes on
+// with voice once the first frame does not come.
+func avatarTrackOK(kind webrtc.RTPCodecType, mime string) bool {
+	switch kind {
+	case webrtc.RTPCodecTypeAudio:
+		return strings.EqualFold(mime, webrtc.MimeTypeOpus)
+	case webrtc.RTPCodecTypeVideo:
+		return strings.EqualFold(mime, webrtc.MimeTypeH264)
+	}
+	return false
 }
 
 func (l *lkLink) callback() *lksdk.RoomCallback {
@@ -142,16 +174,21 @@ func (l *lkLink) callback() *lksdk.RoomCallback {
 				if rp.Identity() != l.avatar {
 					return
 				}
+				if !avatarTrackOK(track.Kind(), track.Codec().MimeType) {
+					l.logf("avatar: its %s track is not one the app decodes (H.264, Opus): not relayed", track.Kind())
+					return
+				}
 				ts := l.sync.AddTrack(track, rp.Identity())
 				pub.OnRTCP(func(p rtcp.Packet) { l.sync.OnRTCP(p) })
+				pts := trackPTS(ts)
 				switch track.Kind() {
 				case webrtc.RTPCodecTypeAudio:
-					go l.readAudio(track, ts)
+					go l.readAudio(track, pts)
 				case webrtc.RTPCodecTypeVideo:
 					l.mu.Lock()
 					l.videoSSRC = track.SSRC()
 					l.mu.Unlock()
-					go l.readVideo(track, ts)
+					go l.readVideo(track, pts)
 				}
 			},
 		},
@@ -185,9 +222,39 @@ func (l *lkLink) onFinished(d lksdk.RpcInvocationData) (string, error) {
 	return "", nil
 }
 
-// readAudio relays the avatar's Opus packets with their pts.
-func (l *lkLink) readAudio(track *webrtc.TrackRemote, ts *synchronizer.TrackSynchronizer) {
+// ptsSource maps a packet that arrived at at onto the session's timeline (the SDK's synchronizer).
+type ptsSource func(pkt *rtp.Packet, at time.Time) (time.Duration, error)
+
+// trackPTS is a track's ptsSource: its synchronizer starts at the first packet it is given.
+func trackPTS(ts *synchronizer.TrackSynchronizer) ptsSource {
 	started := false
+	return func(pkt *rtp.Packet, at time.Time) (time.Duration, error) {
+		if !started {
+			ts.Initialize(pkt)
+			started = true
+		}
+		return ts.GetPTS(jitter.ExtPacket{ReceivedAt: at, Packet: pkt})
+	}
+}
+
+// monotonicPTS keeps a track's pts from going back (docs/assistant/voice.md "Avatar": pts only grows): a sender
+// report can move the synchronizer's mapping a little.
+type monotonicPTS struct {
+	last  time.Duration
+	valid bool
+}
+
+func (m *monotonicPTS) next(pts time.Duration) time.Duration {
+	if m.valid && pts < m.last {
+		pts = m.last
+	}
+	m.last, m.valid = pts, true
+	return pts
+}
+
+// readAudio relays the avatar's Opus packets with their pts.
+func (l *lkLink) readAudio(track *webrtc.TrackRemote, pts ptsSource) {
+	var mono monotonicPTS
 	for {
 		pkt, _, err := track.ReadRTP()
 		if err != nil {
@@ -196,115 +263,208 @@ func (l *lkLink) readAudio(track *webrtc.TrackRemote, ts *synchronizer.TrackSync
 		if len(pkt.Payload) == 0 {
 			continue
 		}
-		now := time.Now()
-		if !started {
-			ts.Initialize(pkt)
-			started = true
-		}
-		pts, err := ts.GetPTS(jitter.ExtPacket{ReceivedAt: now, Packet: pkt})
+		p, err := pts(pkt, time.Now())
 		if err != nil {
 			continue
 		}
-		l.ev.audio(pkt.Payload, pts, opusDuration(pkt.Payload))
+		l.ev.audio(pkt.Payload, mono.next(p), opusDuration(pkt.Payload))
 	}
 }
 
-// readVideo assembles the avatar's H.264 into access units (the SDK's sample builder with pion's depacketizer) and
-// relays each with the pts of its RTP timestamp. After a loss on the way it relays nothing until the next keyframe,
-// which it asks for: the app's decoder only ever gets what it can decode.
-func (l *lkLink) readVideo(track *webrtc.TrackRemote, ts *synchronizer.TrackSynchronizer) {
-	sb := samplebuilder.New(avatarVideoMaxLate, &codecs.H264Packet{}, track.Codec().ClockRate)
-	var params h264Params
-	ptsOf := map[uint32]time.Duration{}
-	var order []uint32
-	started, broken := false, false
+// readVideo relays the avatar's H.264 as access units (avatarVideoRelay).
+func (l *lkLink) readVideo(track *webrtc.TrackRemote, pts ptsSource) {
+	r := newAvatarVideoRelay(track.Codec().ClockRate, pts, l.ev.video, l.requestKeyframe)
 	for {
 		pkt, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
-		now := time.Now()
-		if !started {
-			ts.Initialize(pkt)
-			started = true
+		r.push(pkt, time.Now())
+	}
+}
+
+// avatarVideoRelay assembles the avatar's H.264 RTP into access units in sequence order (the SDK's sample builder,
+// whose samples are partitions: an SPS, a PPS and an IDR sent as single packets come out one by one, so they are put
+// back together up to the packet with the RTP marker bit, RFC 6184's end of an access unit), maps each onto the
+// timeline once it is complete and in order (its first packet and when that came), and hands on only what the app can
+// decode: after a loss on the way (a packet the builder dropped, or a gap in the sequence between two samples, which it
+// skips without a word) it relays nothing until the next keyframe, asking for one at once and again every
+// avatarKeyEvery while it waits.
+type avatarVideoRelay struct {
+	sb       *samplebuilder.SampleBuilder
+	params   h264Params
+	pts      ptsSource
+	mono     monotonicPTS
+	emit     func(au []byte, key bool, pts time.Duration)
+	keyframe func()
+	arrived  map[uint32]time.Time // when each RTP timestamp's first packet came
+	order    []uint32
+	dropped  bool          // the builder dropped a packet since the last sample
+	pending  []*rtp.Packet // the access unit being put together
+	lastSeq  uint16
+	seqValid bool
+	broken   bool
+	lastKey  time.Time
+}
+
+func newAvatarVideoRelay(clockRate uint32, pts ptsSource, emit func([]byte, bool, time.Duration), keyframe func()) *avatarVideoRelay {
+	r := &avatarVideoRelay{pts: pts, emit: emit, keyframe: keyframe, arrived: map[uint32]time.Time{}}
+	r.sb = samplebuilder.New(avatarVideoMaxLate, &codecs.H264Packet{}, clockRate,
+		samplebuilder.WithPacketDroppedHandler(func() { r.dropped = true }))
+	return r
+}
+
+// push takes one RTP packet that arrived at now.
+func (r *avatarVideoRelay) push(pkt *rtp.Packet, now time.Time) {
+	if _, ok := r.arrived[pkt.Timestamp]; !ok {
+		r.arrived[pkt.Timestamp] = now
+		if r.order = append(r.order, pkt.Timestamp); len(r.order) > 4*avatarVideoMaxLate {
+			delete(r.arrived, r.order[0])
+			r.order = r.order[1:]
 		}
-		if _, ok := ptsOf[pkt.Timestamp]; !ok {
-			if pts, err := ts.GetPTS(jitter.ExtPacket{ReceivedAt: now, Packet: pkt}); err == nil {
-				ptsOf[pkt.Timestamp] = pts
-				if order = append(order, pkt.Timestamp); len(order) > avatarVideoPTSKept {
-					delete(ptsOf, order[0])
-					order = order[1:]
-				}
-			}
+	}
+	r.sb.Push(pkt)
+	for {
+		pkts := r.sb.PopPackets()
+		if len(pkts) == 0 {
+			return
 		}
-		sb.Push(pkt)
-		for {
-			s, rtpTS := sb.PopWithTimestamp()
-			if s == nil {
-				break
-			}
-			pts, ok := ptsOf[rtpTS]
-			if s.PrevDroppedPackets > 0 && !broken {
-				broken = true
-				l.requestKeyframe()
-			}
-			au, key, auOK := params.accessUnit(s.Data)
-			if !ok || !auOK || (broken && !key) {
-				continue
-			}
-			broken = false
-			l.ev.video(au, key, pts)
+		first, last := pkts[0], pkts[len(pkts)-1]
+		if r.dropped || (r.seqValid && first.SequenceNumber != r.lastSeq+1) {
+			r.pending, r.broken = nil, true // an access unit missing a part is not decodable
+			r.askKey(now)
+		}
+		r.dropped = false
+		r.lastSeq, r.seqValid = last.SequenceNumber, true
+		if len(r.pending) > 0 && r.pending[0].Timestamp != first.Timestamp {
+			r.flush(now) // a sender that marks no end: the next frame ends it
+		}
+		r.pending = append(r.pending, pkts...)
+		if last.Marker {
+			r.flush(now)
 		}
 	}
 }
 
+// flush hands on the access unit put together so far.
+func (r *avatarVideoRelay) flush(now time.Time) {
+	pkts := r.pending
+	r.pending = nil
+	if len(pkts) == 0 {
+		return
+	}
+	first := pkts[0]
+	at, known := r.arrived[first.Timestamp]
+	if !known {
+		at = now
+	}
+	delete(r.arrived, first.Timestamp)
+	raw, derr := depacketizeH264(pkts)
+	pts, perr := r.pts(first, at)
+	au, key, ok := r.params.accessUnit(raw)
+	bad := derr != nil || perr != nil || !ok
+	if bad {
+		r.broken = true
+	}
+	if r.broken && (bad || !key) {
+		r.askKey(now)
+		return
+	}
+	r.broken = false
+	r.emit(au, key, r.mono.next(pts))
+}
+
+// askKey asks for a keyframe, at most every avatarKeyEvery.
+func (r *avatarVideoRelay) askKey(now time.Time) {
+	if !r.lastKey.IsZero() && now.Sub(r.lastKey) < avatarKeyEvery {
+		return
+	}
+	r.lastKey = now
+	r.keyframe()
+}
+
+// depacketizeH264 is one access unit's RTP packets as Annex-B.
+func depacketizeH264(pkts []*rtp.Packet) ([]byte, error) {
+	var d codecs.H264Packet
+	var out []byte
+	for _, p := range pkts {
+		b, err := d.Unmarshal(p.Payload)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b...)
+	}
+	return out, nil
+}
+
+func (l *lkLink) publisher() dataPublisher {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pub
+}
+
 func (l *lkLink) openStream(rate int) (avatarStream, error) {
-	s := &lkStream{pub: l.r.LocalParticipant, id: randomHex(16), dest: []string{l.avatar}}
+	s := &lkStream{pub: l.publisher(), id: randomHex(16), dest: []string{l.avatar}}
 	return s, s.open(rate)
 }
 
+// clearBuffer sends the RPC lk.clear_buffer to the avatar and does not wait for its answer: the request goes in order
+// with the streams (a reply pushed after it reaches the avatar after it), and the clear's acknowledgement is the
+// avatar's lk.playback_finished{interrupted: true}. The SDK's PerformRpc would wait at least 8 s for the answer, and a
+// session's sender would wait with it. The avatar's ack and answer then reach the SDK as answers to a request it did
+// not make: it notes them in its log, which is discarded.
 func (l *lkLink) clearBuffer() error {
-	timeout := avatarRPCTimeout
-	_, err := l.r.LocalParticipant.PerformRpc(lksdk.PerformRpcParams{DestinationIdentity: l.avatar, Method: lkClearBuffer,
-		ResponseTimeout: &timeout})
-	return err
+	pub := l.publisher()
+	if pub == nil {
+		return errors.New("not in the room")
+	}
+	return pub.PublishDataPacket(lkPacket{&livekit.DataPacket{DestinationIdentities: []string{l.avatar},
+		Value: &livekit.DataPacket_RpcRequest{RpcRequest: &livekit.RpcRequest{Id: randomHex(16), Method: lkClearBuffer,
+			ResponseTimeoutMs: uint32(avatarRPCTimeout / time.Millisecond), Version: 1}}}},
+		lksdk.WithDataPublishReliable(true), lksdk.WithDataPublishDestination([]string{l.avatar}))
 }
 
 func (l *lkLink) requestKeyframe() {
 	l.mu.Lock()
-	ssrc := l.videoSSRC
+	ssrc, r := l.videoSSRC, l.r
 	l.mu.Unlock()
-	if ssrc == 0 {
+	if ssrc == 0 || r == nil {
 		return
 	}
-	if rp := l.r.GetParticipantByIdentity(l.avatar); rp != nil {
+	if rp := r.GetParticipantByIdentity(l.avatar); rp != nil {
 		rp.WritePLI(ssrc)
 	}
 }
 
-// close ends the session: the dialect's end, the avatar removed, the room deleted, the extension out of it.
+// close ends the session: the dialect's end (in parallel, with its own shorter limit), the avatar removed and the
+// room deleted (each with its own limit, so a hung avatar service never keeps the room alive), the extension out of
+// it.
 func (l *lkLink) close() {
 	l.once.Do(func() {
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			ctx, cancel := context.WithTimeout(context.Background(), avatarEndMost)
+			defer cancel()
+			l.dialect.end(ctx, l.session)
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), avatarCloseMost)
-		defer cancel()
-		l.dialect.end(ctx, l.session)
 		_, _ = l.rooms.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{Room: l.room, Identity: l.avatar})
-		l.deleteRoomCtx(ctx)
-		if l.r != nil {
-			l.r.Disconnect()
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), avatarCloseMost)
+		_, _ = l.rooms.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: l.room})
+		cancel()
+		l.mu.Lock()
+		r := l.r
+		l.mu.Unlock()
+		if r != nil {
+			r.Disconnect()
 		}
-		l.sync.End()
+		if l.sync != nil {
+			l.sync.End()
+		}
+		<-ended
 	})
-}
-
-func (l *lkLink) deleteRoom() {
-	ctx, cancel := context.WithTimeout(context.Background(), avatarCloseMost)
-	defer cancel()
-	l.deleteRoomCtx(ctx)
-}
-
-func (l *lkLink) deleteRoomCtx(ctx context.Context) {
-	_, _ = l.rooms.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: l.room})
 }
 
 // dataPublisher sends a data packet into the room: the SDK's LocalParticipant (tests put a data channel of their own

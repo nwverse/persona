@@ -87,6 +87,14 @@ func avatarURLOK(raw string, schemes ...string) bool {
 	return false
 }
 
+// lowerScheme is raw with its scheme in lower case (raw is a URL avatarURLOK took).
+func lowerScheme(raw string) string {
+	if i := strings.Index(raw, "://"); i > 0 {
+		return strings.ToLower(raw[:i]) + raw[i:]
+	}
+	return raw
+}
+
 // parseAvatarVideo reads avatar_video, "<max side>@<fps>" (128–1920 and 1–60).
 func parseAvatarVideo(s string) (maxSide, fps int, ok bool) {
 	side, rate, found := strings.Cut(s, "@")
@@ -152,5 +160,6 @@ func (c *Config) validateAvatar() {
 		c.AvatarKey, c.AvatarRoomAPIKey, c.AvatarRoomAPISecret = "", "", ""
 		return
 	}
+	ep.url, ep.roomURL = lowerScheme(ep.url), lowerScheme(ep.roomURL) // WSS://… is wss://… (roomAPIURL, the SDK)
 	c.avatar = ep
 }

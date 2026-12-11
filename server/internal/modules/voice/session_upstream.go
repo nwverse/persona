@@ -661,18 +661,13 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		if c.dropAudio {
 			return nil // the rest of an answer cut off: the user never hears it, so it answers nothing (nudge.go)
 		}
-		if c.av != nil && !c.av.upDirect {
-			if c.av.up != nil && !c.turnsEnd && now.Sub(c.av.upLast) > 1500*time.Millisecond {
-				c.avatarEnd(0) // no turn-end signal: a quiet gap ends the reply
-			}
-			if c.avatarPush(0, e.audio, now) {
-				return nil // only to the avatar: it counts as played as the avatar's audio comes back
-			}
+		if c.av != nil && c.avatarUpAudio(now, e.audio) {
+			return nil // only to the avatar: it counts as played as the avatar's audio comes back
 		}
 		if !c.turnsEnd && c.replyAudio.chunks > 0 && now.Sub(c.replyAudio.lastAt) > 1500*time.Millisecond {
 			c.finishReplyAudio(false) // upstream sends no turn-end signal: flush the earlier reply after a quiet gap
 		}
-		c.speakOut(now, len(e.audio))
+		c.speakOut(now, len(e.audio), !now.Before(c.pace.playEnd))
 		if c.outSpace == nil || cap(c.out) <= 64 || cap(c.out)-len(c.out) > 32 {
 			select {
 			case c.out <- outFrame{audio: e.audio}:
@@ -725,9 +720,8 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			c.ttsCurReply = e.id
 			c.ttsCurStart = time.Now()
 			c.ttsFedText = ""
-		} else if c.avatarOwnsReplies() {
-			c.avatarEnd(0) // the reply before it is all pushed; this one's frames follow the avatar's playback
-			c.av.upDirect = false
+		} else if c.av != nil {
+			c.avatarUpReply(time.Now()) // spoken by the avatar or as PCM, decided now for the whole reply
 		} else {
 			c.openReply(time.Now())
 		}
@@ -760,14 +754,13 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			if !wasSilenced && e.id != "" && e.id == c.reply && !c.replyVoiced {
 				c.markSilentLocked(e.id)
 			}
-			switch {
-			case c.av != nil && c.av.upDirect: // the avatar did not answer it: it was spoken as before
-				c.av.upDirect = false
-				c.closeReply(false)
-			case c.avatarOwnsReplies():
+			if c.av != nil && c.av.upRoute == avatarRouteAvatar {
 				c.avatarEnd(0) // its end follows the avatar's playback
-			default:
+			} else {
 				c.closeReply(false)
+			}
+			if c.av != nil {
+				c.av.upRoute = "" // the next reply decides again
 			}
 		}
 		c.closeAsst()
