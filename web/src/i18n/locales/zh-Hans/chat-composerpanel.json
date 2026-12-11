@@ -28,5 +28,6 @@
   "repo_context_url": "地址：{url}",
   "repo_context_purpose": "用途：{purpose}",
   "search_skills": "搜索技能、文件和会话",
-  "roles": "协作角色"
+  "roles": "协作角色",
+  "more_type_to_filter": "还有 {count} 个，输入筛选"
 }

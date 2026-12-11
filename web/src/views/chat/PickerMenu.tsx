@@ -1,4 +1,4 @@
-import { Fragment, useId, useLayoutEffect, useReducer, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { EASE } from "../../ui/atoms";
 import { placePickerCard } from "../../ui/overlay";
 
@@ -10,6 +10,7 @@ export type PickerButton = ComponentProps<"button">;
 /** Presentation only. Callers own their selection, IME, and what confirming a row does. */
 export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow, onHover, onPick,
   title, detail, hasDetails, describedBy, header, footer, empty, root, mode, wide = true, onBlur,
+  listId, onActiveOptionChange, onKeyDown,
 }: {
   items: T[]; current: number; label: string; itemKey: (item: T) => string;
   group?: (item: T) => string; renderRow: (item: T, props: PickerButton) => ReactNode;
@@ -18,8 +19,21 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
   header?: ReactNode; footer?: ReactNode; empty?: ReactNode;
   root?: RefObject<HTMLDivElement | null>; mode: "at" | "plus" | "slash"; wide?: boolean;
   onBlur?: ComponentProps<"div">["onBlur"];
+  listId?: string;
+  onActiveOptionChange?: (optionId: string | undefined) => void;
+  onKeyDown?: ComponentProps<"div">["onKeyDown"];
 }) {
   const detailId = useId();
+  const fallbackListId = useId();
+  const resolvedListId = listId ?? fallbackListId;
+  const activeOptionId = items.length > 0 && current >= 0 && current < items.length
+    ? `${resolvedListId}-opt-${current}` : undefined;
+  const reportActive = useRef(onActiveOptionChange);
+  reportActive.current = onActiveOptionChange;
+  useEffect(() => {
+    reportActive.current?.(activeOptionId);
+  }, [activeOptionId]);
+  useEffect(() => () => reportActive.current?.(undefined), []);
   const panel = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const active = useRef<HTMLButtonElement>(null);
@@ -40,8 +54,10 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     // and visible keyboard viewport, including when an ancestor scrolls.
     const clipEdges = (node: Element): { top: number; bottom: number } | null => {
       const cs = getComputedStyle(node);
-      const clips = cs.overflowX !== "visible" || cs.overflowY !== "visible"
-        || cs.clipPath !== "none" || cs.contain.includes("paint");
+      const clips = (Boolean(cs.overflowX) && cs.overflowX !== "visible")
+        || (Boolean(cs.overflowY) && cs.overflowY !== "visible")
+        || (Boolean(cs.clipPath) && cs.clipPath !== "none")
+        || cs.contain.includes("paint");
       if (!clips) return null;
       const rect = node.getBoundingClientRect();
       // overflow clips at the padding box, so exclude the border widths.
@@ -70,6 +86,10 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
         }
         node = node.parentElement;
       }
+      const headerEl = document.querySelector("header")?.getBoundingClientRect();
+      if (headerEl && headerEl.height > 0 && headerEl.bottom <= box.top && headerEl.right > box.left && headerEl.left < box.right) {
+        ceiling = Math.max(ceiling, headerEl.bottom);
+      }
       const above = (mode === "plus" ? box.bottom : box.top - EDGE) - ceiling - EDGE;
       const below = floor - box.bottom - 2 * EDGE;
       const flip = mode !== "plus" && above < 144 && below > above;
@@ -91,11 +111,13 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     }
     window.addEventListener("resize", fit);
     window.visualViewport?.addEventListener("resize", fit);
+    window.visualViewport?.addEventListener("scroll", fit);
     window.addEventListener("scroll", scroll, true);
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", fit);
       window.visualViewport?.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("scroll", fit);
       window.removeEventListener("scroll", scroll, true);
     };
   }, [mode]);
@@ -134,12 +156,14 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     <div ref={root} data-composer-panel={mode === "slash" ? undefined : mode} data-slash-palette={mode === "slash" || undefined}
       className={`absolute left-0 z-20 max-w-full ${mode === "plus" ? "bottom-0" : "bottom-full mb-2"}`}
       style={{ width, animation: `fade-in 150ms ${EASE} both` }}
-      onBlur={onBlur} onMouseDown={e => { if (!(e.target as Element).closest("input")) e.preventDefault(); }}>
+      onBlur={onBlur} onKeyDown={onKeyDown} onMouseDown={e => { if (!(e.target as Element).closest("input")) e.preventDefault(); }}>
       {/* the card's corner (14 px) less its hairline and padding (7 px) is about the rows' 8 px, so a lit row follows it */}
-      <div ref={panel} className="relative flex max-h-[min(400px,calc(var(--kb-h)*0.5),var(--picker-room,400px))] flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay">
+      <div ref={panel} className={mode === "at"
+        ? "relative flex max-h-[min(268px,calc(var(--kb-h)*0.4),calc(var(--picker-room,670px)*0.4))] flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay [@media(pointer:coarse)]:max-h-[min(296px,calc(var(--kb-h)*0.4),calc(var(--picker-room,740px)*0.4))]"
+        : "relative flex max-h-[min(400px,calc(var(--kb-h)*0.5),var(--picker-room,400px))] flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay"}>
         {header}
         {items.length > 0 && (
-          <div ref={list} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className="relative min-h-0 overflow-y-auto overscroll-contain">
+          <div ref={list} id={resolvedListId} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className="relative min-h-0 overflow-y-auto overscroll-contain">
             <span ref={glide} aria-hidden className="pointer-events-none absolute inset-x-0 top-0 rounded-control bg-hover transition-transform motion-reduce:transition-none"
               style={{ transitionDuration: "160ms", transitionTimingFunction: EASE }} />
             {items.map((item, i) => {
@@ -150,6 +174,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
                   <div data-picker-group className="flex h-6 items-center px-2.5 text-xs font-medium text-ink-3">{heading}</div>
                 )}
                 {renderRow(item, {
+                  id: `${resolvedListId}-opt-${i}`,
                   ref: i === current ? active : undefined, type: "button", role: "option",
                   "aria-selected": i === current, "aria-describedby": describedBy?.(item, i) ?? (detail && i === current ? detailId : undefined),
                   onMouseMove: event => hover(event, i, key), onClick: () => onPick(item),

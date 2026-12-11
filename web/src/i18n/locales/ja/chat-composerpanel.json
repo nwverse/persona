@@ -28,5 +28,6 @@
   "repo_context_url": "URL：{url}",
   "repo_context_purpose": "用途：{purpose}",
   "search_skills": "スキル、ファイル、セッションを検索",
-  "roles": "協力ロール"
+  "roles": "協力ロール",
+  "more_type_to_filter": "ほか {count} 件、入力して絞り込み"
 }

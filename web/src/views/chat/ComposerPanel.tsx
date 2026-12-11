@@ -5,7 +5,7 @@
 // PromptComposer.swift): files this chat's tools touched and the session's folder (a query with a slash browses that folder
 // on the session's computer: `src/` lists src), the hub's workspaces in the Persona assistant, other sessions. Picking a
 // folder keeps browsing, a file types `@path `, a workspace or a session becomes a context chip (Composer.tsx).
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { api, enc } from "../../lib/api";
 import { stampedHeaders } from "../../lib/manager-choice";
 import { PickerMenu, type PickerButton } from "./PickerMenu";
@@ -13,14 +13,17 @@ import { useSkillCatalog, type CatalogMemory, type SkillCatalogState } from "./u
 import { SkillDetail, SkillRow } from "./SkillRow";
 import { SkillCatalogStatus } from "./SkillCatalogStatus";
 import type { FsListing } from "../../lib/files";
+import { stateOf } from "../../lib/format";
 import { displayTitle } from "../../lib/mentions";
-import { browseTarget, byPrefix, nameMatches, otherSessions, pageSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
+import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, nameMatches, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
+import { machineWithHub } from "../../lib/mesh";
 import type { ContextRef } from "../../lib/links";
 import type { RepositoryMentionRow } from "../../lib/mentions-repositories";
 import type { ModelRoles } from "../../lib/model-profiles";
 import { permissionModeLook } from "../../lib/header-mode";
 import { modeTitle } from "../../lib/session-actions";
-import type { Session } from "../../lib/types";
+import type { Todo } from "../../lib/todos";
+import type { Machine, Session } from "../../lib/types";
 import type { Workspace } from "../../lib/workspace-board";
 import { useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -28,6 +31,7 @@ import { useCloseOnBack } from "../../lib/back-close";
 import { hasFinePointer, NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
 import { Icon, type IconName } from "../../ui/icons";
+import { StatusMark } from "../../ui/StatusMark";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
 import {
@@ -54,6 +58,10 @@ export type MentionDirectoryLoader = (
 export interface MentionRowsOptions {
   /** Explicit session candidates; skips reading `useStore` when supplied via `ComposerPanel`. */
   sessions?: readonly Session[];
+  /** Explicit todos for bound-agent ranking and finished-task detection. */
+  todos?: readonly Todo[];
+  /** Explicit machine list for machine-name filtering and secondary labels. */
+  machines?: readonly Machine[];
   /** Static directory listings keyed by folder path; skips fetching for provided paths (and skips default `api` when `loadDirectory` is absent). */
   directoryListings?: Readonly<Record<string, FsListing | null>>;
   /** Custom directory listing loader replacing `GET /machines/:mid/fs`. */
@@ -82,6 +90,14 @@ export interface ComposerPanelProps {
   loading?: boolean;
   /** Explicit session candidates; skips reading `useStore` when supplied. */
   sessions?: readonly Session[];
+  /** Explicit todos for bound-agent ranking and finished-task detection. */
+  todos?: readonly Todo[];
+  /** Explicit machines for session machine-name filtering and labels in controlled mode. */
+  sessionMachines?: readonly Machine[];
+  /** Listbox element ID wired to the controlling input's `aria-controls`. */
+  listId?: string;
+  /** Called when the active option's DOM ID changes (for `aria-activedescendant` on the composer input). */
+  onActiveOptionChange?: (optionId: string | undefined) => void;
   /** Static directory listings keyed by folder path; skips `/fs` reads when supplied. */
   directoryListings?: Readonly<Record<string, FsListing | null>>;
   /** Custom directory listing loader replacing `GET /machines/:mid/fs` when `rows` is omitted. */
@@ -152,15 +168,26 @@ type Entry = { kind: "action"; action: PanelAction; label: string; icon: IconNam
 
 const NO_SESSIONS: Record<string, Session[]> = {};
 const NO_ROWS: Session[] = [];
+const NO_TASK_ROWS: Record<string, Session> = {};
+const NO_TODOS: Todo[] = [];
+const NO_MACHINES: Machine[] = [];
 const EMPTY_CATALOG: SkillCatalogState = {};
 const MAX_ROWS = 40;
-/** An empty query shows this many of each resource (cindy's EMPTY_QUERY_CONTEXT_SECTION_LIMIT); typing finds the rest. */
+/** An empty query shows this many of each non-session resource (cindy's EMPTY_QUERY_CONTEXT_SECTION_LIMIT); typing finds the rest. */
 const EMPTY_PER_GROUP = 3;
 
 export interface AssistantMentions {
   rows: (query: string) => MentionRow[];
   browsingRows?: (query: string) => MentionRow[];
+  machineName?: (machineId: string) => string;
   loading: boolean;
+}
+
+function makeMachineResolver(machines: readonly Machine[], override?: (id: string) => string): (id: string) => string {
+  if (override) return override;
+  if (!machines.length) return () => "";
+  const list = machines as Machine[];
+  return (id: string) => (list.some((m) => m.id === id) ? machineWithHub(id, list) : "");
 }
 
 function useMentionRowsCore(
@@ -170,8 +197,8 @@ function useMentionRowsCore(
   candidateSessions: readonly Session[],
   skills?: MentionSkill[],
   assistant?: AssistantMentions,
-  options?: Pick<MentionRowsOptions, "directoryListings" | "loadDirectory">,
-): { rows: MentionRow[]; loading: boolean } {
+  options?: Pick<MentionRowsOptions, "directoryListings" | "loadDirectory" | "todos" | "machines">,
+): { rows: MentionRow[]; loading: boolean; hiddenCount: number } {
   // Composer remounts this panel when the execution environment changes.
   const cache = useRef(new Map<string, FsListing | null>());
   const [, setTick] = useState(0);
@@ -247,8 +274,14 @@ function useMentionRowsCore(
   }, [skipFetch, cacheKey, dir, machineId, cwd, taskFiles, fileManager, hasLoadDirectory]);
 
   const listing = hasStaticDir ? staticListing : cacheKey ? cache.current.get(cacheKey) : undefined;
-  const rows = useMemo<MentionRow[]>(() => {
-    if (!source) return [];
+  const todos = options?.todos;
+  const machines = options?.machines ?? NO_MACHINES;
+  const resolveMachineName = useMemo(
+    () => makeMachineResolver(machines, assistant?.machineName),
+    [machines, assistant?.machineName],
+  );
+  const { rows, hiddenCount } = useMemo<{ rows: MentionRow[]; hiddenCount: number }>(() => {
+    if (!source) return { rows: [], hiddenCount: 0 };
     if (target) {
       const entries = (listing?.entries ?? []).filter((e) => nameMatches(e.name, target.filter));
       const ordered = [...byPrefix(entries.filter((e) => e.dir), (e) => e.name, target.filter), ...byPrefix(entries.filter((e) => !e.dir), (e) => e.name, target.filter)];
@@ -261,38 +294,48 @@ function useMentionRowsCore(
         dir: e.dir,
       }));
       const repoRows = assistant?.browsingRows ? assistant.browsingRows(query) : [];
-      return [...fileRows, ...repoRows].slice(0, MAX_ROWS);
+      const combined = [...fileRows, ...repoRows];
+      const shown = combined.slice(0, MAX_ROWS);
+      const hidden = Math.max(0, ordered.length - fileRows.length) + (combined.length - shown.length);
+      return { rows: shown, hiddenCount: hidden };
     }
-    const q = query.toLowerCase();
+    const q = foldSearch(query);
     const out: MentionRow[] = [];
     const used = new Set<string>();
     for (const p of files) {
       const rel = relPath(p, cwd);
-      if (q && !rel.toLowerCase().includes(q)) continue;
+      if (q && !foldSearch(rel).includes(q)) continue;
       used.add(rel);
       const slash = rel.lastIndexOf("/");
       out.push({ kind: "file", id: `used:${p}`, name: rel.slice(slash + 1), detail: slash > 0 ? rel.slice(0, slash) : t("chat-composerpanel.used_files"), insert: `@${rel} `, dir: false });
     }
     const top = (listing?.entries ?? []).filter((e) => nameMatches(e.name, q) && !used.has(e.name));
-    for (const e of [...byPrefix(top.filter((x) => x.dir), (x) => x.name, q), ...byPrefix(top.filter((x) => !x.dir), (x) => x.name, q)].slice(0, 12)) {
+    const orderedTop = [...byPrefix(top.filter((x) => x.dir), (x) => x.name, q), ...byPrefix(top.filter((x) => !x.dir), (x) => x.name, q)];
+    for (const e of orderedTop.slice(0, 12)) {
       out.push({ kind: "file", id: `top:${e.name}`, name: e.dir ? `${e.name}/` : e.name, detail: e.dir ? t("chat-composerpanel.folder") : t("chat-composerpanel.session_dir"), insert: `@${e.name}${e.dir ? "/" : " "}`, dir: e.dir });
     }
     if (assistant) {
       out.push(...assistant.rows(query));
     }
-    for (const s of source.sessions === false ? [] : otherSessions([...candidateSessions], source.self, q)) {
-      out.push({ kind: "session", id: `session:${s.machine_id}/${s.session_id}`, name: displayTitle(s), detail: sessionDetail(s), session: s, toContext: () => ({ kind: "context", ...sessionQuote(s) }) });
+    const rankedSessions = source.sessions === false
+      ? { sessions: [], remaining: 0, total: 0 }
+      : rankMentionSessions(candidateSessions, query, { except: source.self, todos, machineName: resolveMachineName });
+    for (const s of rankedSessions.sessions) {
+      out.push({ kind: "session", id: `session:${s.machine_id}/${s.session_id}`, name: displayTitle(s), detail: sessionDetail(s, resolveMachineName), session: s, toContext: () => ({ kind: "context", ...sessionQuote(s) }) });
     }
     // A large skill inventory must not crowd the existing resource groups out of the empty panel.
     const matches: MentionRow[] = matchingSkills(skills ?? [], q).map(skill => ({ kind: "skill", id: `skill:${skill.id}`, skill }));
     const roleRows = out.filter((row) => row.kind === "role");
     const resources = out.filter((row) => row.kind !== "role");
-    return [...roleRows, ...matches, ...(q.trim() ? resources : firstOfEach(resources)).slice(0, MAX_ROWS)];
+    const limited = q.trim() ? resources : firstOfEach(resources);
+    const capped = limited.slice(0, MAX_ROWS);
+    const hidden = rankedSessions.remaining + Math.max(0, orderedTop.length - 12) + (resources.length - limited.length) + (limited.length - capped.length);
+    return { rows: [...roleRows, ...matches, ...capped], hiddenCount: hidden };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, source, listing, candidateSessions, cwd, files, assistant, skills]);
+  }, [query, source, listing, candidateSessions, cwd, files, assistant, skills, todos, resolveMachineName]);
 
   const loading = Boolean(cacheKey && loadingReq?.key === cacheKey && !listing);
-  return { rows, loading: Boolean(loading || assistant?.loading) };
+  return { rows, loading: Boolean(loading || assistant?.loading), hiddenCount };
 }
 
 /** The rows for what is typed; the folder listings come from the session's computer (`/fs`), read once per folder while
@@ -304,26 +347,34 @@ export function useMentionRows(
   skills?: MentionSkill[],
   assistant?: AssistantMentions,
   options?: MentionRowsOptions,
-): { rows: MentionRow[]; loading: boolean } {
+): { rows: MentionRow[]; loading: boolean; hiddenCount: number } {
   const wantStore = options?.sessions === undefined && Boolean(source && source.sessions !== false);
   const sessions = useStore((s) => (wantStore ? s.sessions : NO_SESSIONS));
   // A paging hub keeps unopened Agents in the list's rows.
   const listed = useStore((s) => (wantStore ? s.sessionSummaries : NO_ROWS));
+  const taskRows = useStore((s) => (wantStore ? s.taskRows : NO_TASK_ROWS)) ?? NO_TASK_ROWS;
+  const storeTodos = useStore((s) => (wantStore && options?.todos === undefined ? s.todos : NO_TODOS)) ?? NO_TODOS;
+  const storeMachines = useStore((s) => (wantStore && options?.machines === undefined ? s.machines : NO_MACHINES)) ?? NO_MACHINES;
   const candidateSessions = useMemo(
-    () => (options?.sessions !== undefined ? options.sessions : wantStore ? pageSessions(sessions, listed) : NO_ROWS),
-    [options?.sessions, wantStore, sessions, listed],
+    () => (options?.sessions !== undefined ? options.sessions : wantStore ? pageSessions(sessions, listed, Object.values(taskRows)) : NO_ROWS),
+    [options?.sessions, wantStore, sessions, listed, taskRows],
   );
-  return useMentionRowsCore(query, source, machineId, candidateSessions, skills, assistant, options);
+  return useMentionRowsCore(query, source, machineId, candidateSessions, skills, assistant, {
+    ...options,
+    todos: options?.todos ?? storeTodos,
+    machines: options?.machines ?? storeMachines,
+  });
 }
 
-/** With an empty query, a few of each resource: the files used here, the folder's first entries, workspaces, sessions. */
+/** With an empty query, a few of each resource: files, workspaces, directions, repositories, and top-ranked sessions. */
 function firstOfEach(rows: MentionRow[]): MentionRow[] {
   const seen = new Map<string, number>();
   return rows.filter((r) => {
     const group = r.id.split(":", 1)[0];
+    const cap = group === "session" ? EMPTY_SESSION_LIMIT : EMPTY_PER_GROUP;
     const n = seen.get(group) ?? 0;
     seen.set(group, n + 1);
-    return n < EMPTY_PER_GROUP;
+    return n < cap;
   });
 }
 
@@ -348,14 +399,14 @@ function RoleMentionRows({ manager, assistant: surrounding, ...props }: Composer
   const assistant = useMemo<AssistantMentions>(() => ({
     ...surrounding,
     rows: (query) => {
-      const key = query.trim().toLowerCase();
+      const key = foldSearch(query.trim());
       const roles: MentionRow[] = [];
       const purposeMatches: MentionRow[] = [];
       for (const [handle, role] of Object.entries(active?.data?.roles ?? {})) {
         const display = role.display_name?.replace(/^@/, "");
         const purpose = role.description?.trim();
-        const identityMatches = !key || handle.includes(key) || display?.toLowerCase().includes(key);
-        if (!identityMatches && !purpose?.toLowerCase().includes(key)) continue;
+        const identityMatches = !key || foldSearch(handle).includes(key) || (Boolean(display) && foldSearch(display!).includes(key));
+        if (!identityMatches && !(Boolean(purpose) && foldSearch(purpose!).includes(key))) continue;
         const resolved = role.effective_resolved;
         (identityMatches ? roles : purposeMatches).push({
           kind: "role", id: `role:${handle}`, handle, name: `@${display || handle}`,
@@ -412,6 +463,7 @@ function ComposerPanelWithCatalog(props: ComposerPanelWithCatalogProps) {
         updateSearch={updateSearch}
         resolvedRows={props.rows}
         resolvedLoading={Boolean(props.loading)}
+        hiddenCount={0}
         skillStatus={skillStatus}
       />
     );
@@ -424,6 +476,8 @@ function ComposerPanelWithCatalog(props: ComposerPanelWithCatalogProps) {
         currentSearch={currentSearch}
         updateSearch={updateSearch}
         candidateSessions={props.sessions ?? NO_ROWS}
+        candidateTodos={props.todos ?? NO_TODOS}
+        candidateMachines={props.sessionMachines ?? NO_MACHINES}
         skillStatus={skillStatus}
       />
     );
@@ -449,28 +503,53 @@ interface MentionRowsBridgeProps extends ComposerPanelWithCatalogProps {
 function StoreMentionRowsBridge(props: MentionRowsBridgeProps) {
   const sessions = useStore((s) => s.sessions);
   const listed = useStore((s) => s.sessionSummaries);
-  const candidateSessions = useMemo(() => pageSessions(sessions, listed), [sessions, listed]);
-  return <ControlledMentionRowsBridge {...props} candidateSessions={candidateSessions} />;
+  const taskRows = useStore((s) => s.taskRows) ?? NO_TASK_ROWS;
+  const storeTodos = useStore((s) => s.todos) ?? NO_TODOS;
+  const storeMachines = useStore((s) => s.machines) ?? NO_MACHINES;
+  const candidateSessions = useMemo(
+    () => pageSessions(sessions, listed, Object.values(taskRows)),
+    [sessions, listed, taskRows],
+  );
+  return (
+    <ControlledMentionRowsBridge
+      {...props}
+      candidateSessions={candidateSessions}
+      candidateTodos={props.todos ?? storeTodos}
+      candidateMachines={props.sessionMachines ?? storeMachines}
+    />
+  );
 }
 
 function ControlledMentionRowsBridge({
   candidateSessions,
+  candidateTodos,
+  candidateMachines,
   ...props
-}: MentionRowsBridgeProps & { candidateSessions: readonly Session[] }) {
-  const { rows, loading } = useMentionRowsCore(
+}: MentionRowsBridgeProps & {
+  candidateSessions: readonly Session[];
+  candidateTodos: readonly Todo[];
+  candidateMachines: readonly Machine[];
+}) {
+  const { rows, loading, hiddenCount } = useMentionRowsCore(
     props.q,
     props.source,
     props.machineId,
     candidateSessions,
     props.resolvedCatalog.catalog?.skills,
     props.assistant,
-    { directoryListings: props.directoryListings, loadDirectory: props.loadDirectory },
+    {
+      directoryListings: props.directoryListings,
+      loadDirectory: props.loadDirectory,
+      todos: candidateTodos,
+      machines: candidateMachines,
+    },
   );
   return (
     <ComposerPanelView
       {...props}
       resolvedRows={rows}
       resolvedLoading={Boolean(loading || props.loading)}
+      hiddenCount={hiddenCount}
     />
   );
 }
@@ -478,6 +557,7 @@ function ControlledMentionRowsBridge({
 interface ComposerPanelViewProps extends MentionRowsBridgeProps {
   resolvedRows: MentionRow[];
   resolvedLoading: boolean;
+  hiddenCount: number;
 }
 
 function ComposerPanelView({
@@ -488,6 +568,8 @@ function ComposerPanelView({
   onPick,
   onClose,
   handle,
+  listId,
+  onActiveOptionChange,
   closeOnBack = true,
   menuPlacements,
   overflowControls,
@@ -497,6 +579,7 @@ function ComposerPanelView({
   updateSearch,
   resolvedRows: rows,
   resolvedLoading: loading,
+  hiddenCount,
   skillStatus,
 }: ComposerPanelViewProps) {
   const publicPlacements = usePublicUIPlacements();
@@ -573,13 +656,21 @@ function ComposerPanelView({
     if (empty) return [...actions, ...resources];
     // a typed query is a resource first: an Add row comes after them, and only when a word of it starts with the query,
     // so `@a` + Enter picks api.ts rather than opening the file picker
-    const lq = q.trim().toLowerCase();
+    const lq = foldSearch(q.trim());
     const starts = (label: string) => {
-      const l = label.toLowerCase();
+      const l = foldSearch(label);
       return l.startsWith(lq) || l.split(/[\s…]+/).some((w) => w.startsWith(lq));
     };
     return [...resources, ...actions.filter((a) => starts(a.label))];
   }, [attach, plan, rows, empty, browsing, q, rolesFirst, plusPlacements]);
+
+  const fallbackListId = useId();
+  const resolvedListId = listId ?? fallbackListId;
+  const [plusActiveId, setPlusActiveId] = useState<string | undefined>();
+  const handleActiveOptionChange = (optionId: string | undefined) => {
+    if (from === "plus") setPlusActiveId(optionId);
+    onActiveOptionChange?.(optionId);
+  };
 
   const itemKey = (e: Entry) => e.kind === "action" ? e.action : e.row.id;
   const [selection, setSelection] = useState<{ query: string; id: string }>();
@@ -617,18 +708,22 @@ function ComposerPanelView({
   };
   useImperativeHandle(handle, () => ({ key }));
 
-  // from the +: a press anywhere else closes it (the + itself toggles it). pointerdown, so a touch closes it too: it covers
-  // the composer, and a phone's tap sends no mousedown when the page handles the touch
+  // A press outside closes the panel in both + and @ modes (capture phase so stopping propagation on an outer container
+  // cannot keep the popover stuck open; pointerdown covers touch taps as well as mouse clicks).
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (from !== "plus") return;
     const down = (e: Event) => {
       const target = e.target as Element | null;
-      if (root.current?.contains(target) || target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"],[role="dialog"],[role="menu"]')) return;
+      if (root.current?.contains(target)) return;
+      if (from === "plus") {
+        if (target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"],[role="dialog"],[role="menu"]')) return;
+      } else if (target?.closest?.("[data-composer-input]")) {
+        return;
+      }
       onClose(false);
     };
-    document.addEventListener("pointerdown", down);
-    return () => document.removeEventListener("pointerdown", down);
+    document.addEventListener("pointerdown", down, true);
+    return () => document.removeEventListener("pointerdown", down, true);
   }, [from, onClose]);
   // on a narrow screen Back closes it too, staying in the chat
   const narrow = useMedia(NARROW);
@@ -677,6 +772,8 @@ function ComposerPanelView({
       );
     }
     const folder = r.kind === "file" && r.dir;
+    const sessionPhase = r.kind === "session" ? stateOf(r.session) : undefined;
+    const activeStatus = sessionPhase === "needs_you" || sessionPhase === "working" ? sessionPhase : undefined;
     return (
       // ui-placement-ok: picks a resource within the composer picker
       <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
@@ -685,7 +782,13 @@ function ComposerPanelView({
           if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
           else common.onClick?.(event);
         }}>
-        <Icon name={r.kind === "session" || r.kind === "direction" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+        {activeStatus ? (
+          <span className="flex size-4 shrink-0 items-center justify-center">
+            <StatusMark state={activeStatus} size="sm" label={false} />
+          </span>
+        ) : (
+          <Icon name={r.kind === "session" || r.kind === "direction" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+        )}
         <span className="min-w-0 flex-1 truncate">{r.name}</span>
         {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-[12px] text-ink-3">{r.detail}</span>}
         {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
@@ -695,12 +798,24 @@ function ComposerPanelView({
 
   return (
     <PickerMenu root={root} mode={from} label={t("chat-composerpanel.label")}
+      listId={resolvedListId} onActiveOptionChange={handleActiveOptionChange}
       items={entries} current={current} itemKey={itemKey} group={group} onHover={setActive} onPick={choose}
       renderRow={row} title={skill?.name} detail={skill && <SkillDetail skill={skill} />}
       hasDetails={rows.some(row => row.kind === "skill")}
+      onKeyDown={from === "at" ? (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose(true);
+        }
+      } : undefined}
       onBlur={(e) => {
         const related = e.relatedTarget as Element | null;
-        if (from === "plus" && !root.current?.contains(related) && !related?.closest?.('[role="dialog"],[role="menu"]')) onClose(false);
+        if (from === "plus") {
+          if (!root.current?.contains(related) && !related?.closest?.('[role="dialog"],[role="menu"]')) onClose(false);
+        } else if (!root.current?.contains(related) && !related?.closest?.("[data-composer-input]")) {
+          onClose(false);
+        }
       }}
       header={from === "plus" && (
         <div className="relative shrink-0 px-1 pb-1.5">
@@ -708,6 +823,11 @@ function ComposerPanelView({
           <input
             ref={searchBox}
             type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={true}
+            aria-controls={resolvedListId}
+            aria-activedescendant={plusActiveId}
             value={currentSearch}
             data-composer-panel-search
             aria-label={searchLabel}
@@ -734,7 +854,7 @@ function ComposerPanelView({
           />
         </div>
       )}
-      empty={!entries.length && !(from === "plus" && empty && overflowControls) && skillStatus !== "loading" && (
+      empty={!entries.length && !(from === "plus" && empty && overflowControls) && !(empty && hiddenCount > 0) && skillStatus !== "loading" && (
         <div className="flex h-9 items-center justify-center text-meta text-ink-3">
           {loading ? t("chat-composerpanel.reading_folder") :
             browsing ? t("chat-composerpanel.no_match_in_folder") : t("chat-composerpanel.no_match")}
@@ -747,7 +867,13 @@ function ComposerPanelView({
           </div>
         )}
         <SkillCatalogStatus status={skillStatus} />
-        {from === "at" && empty && !rolesFirst && entries.length > 0 && <div className="mt-1 shrink-0 border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>}
+        {hiddenCount > 0 ? (
+          <div data-picker-more-hint role="status" className="mt-1 shrink-0 truncate border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">
+            {t("chat-composerpanel.more_type_to_filter", { count: hiddenCount })}
+          </div>
+        ) : from === "at" && empty && !rolesFirst && entries.length > 0 ? (
+          <div className="mt-1 shrink-0 truncate border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>
+        ) : null}
       </>} />
   );
 }
