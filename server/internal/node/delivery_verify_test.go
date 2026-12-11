@@ -52,7 +52,7 @@ func TestDeliveryGateRequiresFullSHAAndConfiguration(t *testing.T) {
 	_, err := n.deliveryGateStatus(context.Background(), repositorywire.DeliveryEvidenceParams{
 		Repository: "example/project", Commit: repositorywire.CommitOID(testDeliverySHA),
 	})
-	if err == nil || !strings.Contains(err.Error(), "not configured") {
+	if err == nil || !strings.Contains(err.Error(), "no delivery gate verifier") {
 		t.Fatalf("unconfigured gate error = %v", err)
 	}
 }

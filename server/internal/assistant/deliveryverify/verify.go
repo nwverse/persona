@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
+
 // PRHost is the existing read-only code-host contract.
 type PRHost interface {
 	Name() string
@@ -33,7 +34,7 @@ type PRHostFunc func(context.Context, string) (PRHost, string)
 type NodeCall func(ctx context.Context, machine, method string, params, out any) error
 
 const (
-	overallBudget = 12 * time.Second
+	overallBudget  = 12 * time.Second
 	nodeCallBudget = 6 * time.Second
 	maxPRs         = 3
 	maxCommits     = 3
@@ -49,10 +50,11 @@ var (
 )
 
 type claims struct {
-	prURLs     []string
-	commits    []string
-	mergedYes  bool
-	mergedNo   bool
+	prURLs    []string
+	commits   []string
+	mergedYes bool
+	mergedNo  bool
+	claimPR   string
 }
 
 type commitObservation struct {
@@ -88,13 +90,13 @@ func Check(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary strin
 	ctx, cancel := context.WithTimeout(ctx, overallBudget)
 	defer cancel()
 	report := assistantwire.DeliveryVerification{SchemaVersion: assistantwire.DeliveryVerificationSchemaVersion, CheckedAt: now}
-	repoPath, repoURL := repositoryOf(firstNonEmpty(c.prURLs))
+	repoPath, repoURL := repositoryOf(firstNonEmpty(c.prURLs...))
 
 	commitFacts := verifyCommits(ctx, call, c.commits, repoPath, repoURL, agents, now)
-	prChecks, revisions := verifyPRs(ctx, hostFor, c, now)
+	prChecks := verifyPRs(ctx, hostFor, c, now)
 	report.Checks = append(report.Checks, prChecks...)
 	report.Checks = append(report.Checks, verifyGate(ctx, call, c, commitFacts, prChecks, repoPath, repoURL, agents, now))
-	report.Checks = append(report.Checks, commitChecks(c, commitFacts, revisions, now)...)
+	report.Checks = append(report.Checks, commitChecks(c, commitFacts, prChecks, now)...)
 	return report
 }
 
@@ -124,10 +126,8 @@ func extractClaims(primary string, earlier []string, text string) claims {
 		}
 		c.commits = append(c.commits, raw)
 	}
-	addPR(primary)
-	for _, u := range earlier {
-		addPR(u)
-	}
+	// Current closeout links come first: t.PRs can contain up to twenty historical URLs and must not crowd out the
+	// result being reviewed.
 	if closeout, artifacts, ok := closeout.Parse(text); ok {
 		switch closeout.Merged {
 		case "yes":
@@ -138,7 +138,11 @@ func extractClaims(primary string, earlier []string, text string) claims {
 		for _, artifact := range artifacts {
 			switch artifact.Kind {
 			case proto.WorkArtifactPR:
+				before := len(c.prURLs)
 				addPR(artifact.Ref)
+				if c.claimPR == "" && len(c.prURLs) > before {
+					c.claimPR = c.prURLs[before]
+				}
 			case proto.WorkArtifactCommit:
 				for _, match := range fullSHA.FindAllStringSubmatch(artifact.Ref, -1) {
 					addCommit(match[2])
@@ -155,18 +159,24 @@ func extractClaims(primary string, earlier []string, text string) claims {
 	for _, raw := range prURLText.FindAllString(text, -1) {
 		addPR(raw)
 	}
+	addPR(primary)
+	for _, u := range earlier {
+		addPR(u)
+	}
+	if c.claimPR == "" && len(c.prURLs) > 0 {
+		c.claimPR = c.prURLs[0]
+	}
 	return c
 }
 
-func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time) ([]assistantwire.DeliveryCheck, []string) {
+func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time) []assistantwire.DeliveryCheck {
 	if len(c.prURLs) == 0 {
 		return []assistantwire.DeliveryCheck{{
 			Kind: assistantwire.DeliveryCheckPR, Status: assistantwire.DeliveryUnverified, Reason: "no_linked_pr",
 			Summary: "No pull request was linked to this result.", ObservedAt: now,
-		}}, nil
+		}}
 	}
 	out := make([]assistantwire.DeliveryCheck, 0, len(c.prURLs))
-	var revisions []string
 	for _, prURL := range c.prURLs {
 		check := assistantwire.DeliveryCheck{Kind: assistantwire.DeliveryCheckPR, Subject: prURL, URL: prURL, ObservedAt: now}
 		if hostFor == nil {
@@ -203,12 +213,16 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 		check.PRState, check.HeadSHA, check.MergeCommit = state, st.HeadSHA, st.MergeCommit
 		repoPath, _ := repositoryOf(prURL)
 		check.Repository, check.Source = repoPath, hostName
-		check.Claim = mergedClaim(c)
+		check.Claim = ""
+		claimedPR := strings.EqualFold(prURL, c.claimPR)
+		if claimedPR {
+			check.Claim = mergedClaim(c)
+		}
 		switch {
-		case c.mergedYes && state != assistantwire.DeliveryPRMerged:
+		case claimedPR && c.mergedYes && state != assistantwire.DeliveryPRMerged:
 			check.Status, check.Reason = assistantwire.DeliveryMismatch, "pr_not_merged"
 			check.Summary = "The closeout says merged=yes, but the PR is " + string(state) + "."
-		case c.mergedNo && state == assistantwire.DeliveryPRMerged:
+		case claimedPR && c.mergedNo && state == assistantwire.DeliveryPRMerged:
 			check.Status, check.Reason = assistantwire.DeliveryMismatch, "pr_unexpectedly_merged"
 			check.Summary = "The closeout says merged=no, but the PR is merged."
 		default:
@@ -218,15 +232,9 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 				check.Summary += " It is not merged."
 			}
 		}
-		if st.HeadSHA != "" {
-			revisions = append(revisions, st.HeadSHA)
-		}
-		if st.MergeCommit != "" {
-			revisions = append(revisions, st.MergeCommit)
-		}
 		out = append(out, check)
 	}
-	return out, revisions
+	return out
 }
 
 func prState(st repository.ReviewStatus) (assistantwire.DeliveryPRState, bool) {
@@ -294,13 +302,38 @@ func verifyCommits(ctx context.Context, call NodeCall, commits []string, repoPat
 	return out
 }
 
-func commitChecks(c claims, observations []commitObservation, revisions []string, now time.Time) []assistantwire.DeliveryCheck {
+func commitChecks(c claims, observations []commitObservation, prs []assistantwire.DeliveryCheck, now time.Time) []assistantwire.DeliveryCheck {
 	if len(c.commits) == 0 {
 		return []assistantwire.DeliveryCheck{{
 			Kind: assistantwire.DeliveryCheckCommit, Status: assistantwire.DeliveryUnverified, Reason: "no_commit_claim",
 			Summary: "No commit SHA was claimed in this result.", ObservedAt: now,
 		}}
 	}
+	var pr *assistantwire.DeliveryCheck
+	for i := range prs {
+		if prs[i].Kind != assistantwire.DeliveryCheckPR {
+			continue
+		}
+		if pr == nil {
+			pr = &prs[i]
+		}
+		if strings.EqualFold(prs[i].URL, c.claimPR) {
+			pr = &prs[i]
+			break
+		}
+	}
+	var heads, merges []string
+	prKnown := false
+	if pr != nil {
+		prKnown = pr.Status != assistantwire.DeliveryUnverified
+		if pr.HeadSHA != "" {
+			heads = append(heads, pr.HeadSHA)
+		}
+		if pr.MergeCommit != "" {
+			merges = append(merges, pr.MergeCommit)
+		}
+	}
+	revisions := append(append([]string{}, heads...), merges...)
 	out := make([]assistantwire.DeliveryCheck, 0, len(observations))
 	for _, ob := range observations {
 		check := assistantwire.DeliveryCheck{Kind: assistantwire.DeliveryCheckCommit, Subject: ob.claim, Commit: ob.claim,
@@ -321,18 +354,23 @@ func commitChecks(c claims, observations []commitObservation, revisions []string
 			out = append(out, check)
 			continue
 		}
-		if len(revisions) > 0 && !matchesRevision(ob.full, ob.claim, revisions) {
+		matched := matchesRevision(ob.full, ob.claim, revisions)
+		switch {
+		case matched:
+			check.Status, check.Reason = assistantwire.DeliveryVerified, "commit_exists"
+			check.Summary = "Commit " + short(ob.full) + " exists and matches the relevant PR head or merge commit."
+		case len(heads) > 0:
 			check.Status, check.Reason = assistantwire.DeliveryMismatch, "commit_not_pr_revision"
-			check.Summary = "Commit " + short(ob.full) + " exists, but it is not the observed PR head or merge commit."
-			out = append(out, check)
-			continue
-		}
-		check.Status, check.Reason = assistantwire.DeliveryVerified, "commit_exists"
-		check.Summary = "Commit " + short(ob.full) + " exists"
-		if len(revisions) > 0 {
-			check.Summary += " and matches an observed PR revision."
-		} else {
-			check.Summary += "; the PR revision was not available for comparison."
+			check.Summary = "Commit " + short(ob.full) + " exists, but it is not the relevant PR head or merge commit."
+		case len(c.prURLs) > 0 && prKnown:
+			check.Status, check.Reason = assistantwire.DeliveryUnverified, "commit_pr_head_unavailable"
+			check.Summary = "Commit " + short(ob.full) + " exists, but the PR head was not observed, so its revision agreement could not be verified."
+		case len(c.prURLs) > 0:
+			check.Status, check.Reason = assistantwire.DeliveryUnverified, "commit_pr_unavailable"
+			check.Summary = "Commit " + short(ob.full) + " exists, but the PR revision could not be read for comparison."
+		default:
+			check.Status, check.Reason = assistantwire.DeliveryVerified, "commit_exists"
+			check.Summary = "Commit " + short(ob.full) + " exists; no associated PR revision was available for comparison."
 		}
 		out = append(out, check)
 	}
@@ -442,7 +480,11 @@ func RenderSummary(report assistantwire.DeliveryVerification) string {
 		b.WriteString(": ")
 		b.WriteString(string(check.Status))
 		b.WriteString(" — ")
-		b.WriteString(clipText(check.Summary, 360))
+		summary := check.Summary
+		if check.Kind == assistantwire.DeliveryCheckGate && check.GateState != "" {
+			summary = "untrusted verifier summary " + strconv.Quote(clipText(summary, 300))
+		}
+		b.WriteString(clipText(summary, 420))
 		if source := firstNonEmpty(check.URL, check.Source); source != "" {
 			b.WriteString(" [source: ")
 			b.WriteString(clipText(source, 240))
@@ -488,7 +530,9 @@ var errRepositoryMismatch = &repositoryMismatchError{}
 
 type repositoryMismatchError struct{}
 
-func (*repositoryMismatchError) Error() string { return "the checkout belongs to a different repository" }
+func (*repositoryMismatchError) Error() string {
+	return "the checkout belongs to a different repository"
+}
 
 func originMatches(origin, repoPath string) bool {
 	origin = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(origin), ".git"))
@@ -534,7 +578,7 @@ func nodeFailureReason(err error, fallback string) string {
 		return "verifier_not_configured"
 	case strings.Contains(text, "repository_mismatch"), strings.Contains(text, "different repository"):
 		return "repository_mismatch"
-	case strings.Contains(text, "deadline"), strings.Contains(text, "timeout"):
+	case strings.Contains(text, "deadline"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
 		return "node_timeout"
 	case strings.Contains(text, "offline"), strings.Contains(text, "not connected"), strings.Contains(text, "node_closed"):
 		return "node_offline"

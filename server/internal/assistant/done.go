@@ -350,7 +350,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 	}
 	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
 	for _, reply := range replies {
-		c.claimText += reply.Text + "\n"
+		c.claimText += reply.Text + "\n" + reply.Earlier + "\n"
 	}
 	return c, err
 }

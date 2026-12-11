@@ -208,7 +208,7 @@ func TestMissingVerifierAndTimeoutAreUnverified(t *testing.T) {
 		want string
 	}{
 		"not configured": {errors.New("no delivery gate verifier is configured for this repository"), "verifier_not_configured"},
-		"timeout":        {context.DeadlineExceeded, "node_timeout"},
+		"timeout":        {errors.New("delivery gate verifier timed out"), "node_timeout"},
 		"offline":        {errors.New("machine_offline: node is not connected"), "node_offline"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -268,6 +268,20 @@ func TestClaimedMergedNoAgainstMergedPRIsMismatch(t *testing.T) {
 	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
 	if pr.Status != assistantwire.DeliveryMismatch || pr.Reason != "pr_unexpectedly_merged" || pr.Claim != "no" {
 		t.Fatalf("PR = %+v", pr)
+	}
+}
+
+func TestMergeOnlyPRDoesNotTurnAnExistingHeadIntoMismatch(t *testing.T) {
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA},
+		gate:   repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed},
+	}
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{
+		State: repository.ReviewMerged, MergeCommit: mergeSHA,
+	}, nil, node)
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryUnverified || commit.Reason != "commit_pr_head_unavailable" {
+		t.Fatalf("commit = %+v, want unverified head-unavailable, not mismatch", commit)
 	}
 }
 
