@@ -39,13 +39,16 @@ import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspa
 import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
-const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
-const readJSON = (name: string) => JSON.parse(readFileSync(repoFile(name), "utf8"));
+// The files outside web/ are named as literal URLs so scripts/ci/paths.py sees what this test reads; a path built
+// from a variable under the repository root would make the web lane own every file.
+const repoRoot = new URL("../../../", import.meta.url);
+const repoFile = (name: string) => new URL(name, repoRoot);
+const readJSON = (url: URL) => JSON.parse(readFileSync(url, "utf8"));
 const inventory: Record<string, { status: "pending" | "migrated"; hosts: { web?: string[] } }> =
-  readJSON("scripts/ci/ui_placement_regions.json");
+  readJSON(new URL("../../../scripts/ci/ui_placement_regions.json", import.meta.url));
 const webAreas = Object.entries(inventory).filter(([, area]) => area.hosts.web?.length);
 const regions: WebUIPlacementRegion[] = Object.values(WEB_UI_PLACEMENT_REGISTRY).flat();
-const schema = readJSON("schema/wire/ui-placements.schema.json").$defs;
+const schema = readJSON(new URL("../../../schema/wire/ui-placements.schema.json", import.meta.url)).$defs;
 const regionIDPattern = new RegExp(schema.UIPlacementRegionID.pattern);
 const entryIDPattern = new RegExp(schema.UIPlacementID.pattern);
 const entryID = (entry: string | { id: string }) => typeof entry === "string" ? entry : entry.id;
