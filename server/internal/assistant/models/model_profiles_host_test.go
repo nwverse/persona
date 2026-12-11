@@ -203,6 +203,41 @@ func TestModelProfileSwitchAllowsMessagesEffort(t *testing.T) {
 	}
 }
 
+func TestModelProfileEmptyTranslationUsesProspectiveHaiku(t *testing.T) {
+	s, _, st := modelServiceL3(t)
+	ctx := context.Background()
+	key, err := s.SealKey("translation-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
+		Name: "screening", API: "messages", BaseURL: "https://example.invalid", Model: "claude-sonnet-5-5",
+		HaikuModel: "live-haiku", Effort: "high",
+	}, KeySealed: key})
+	setModel(t, s, "inbox.triage", assistantwire.ModelBinding{Provider: "launcher.screening"})
+	storeProfiles(t, st, ModelProfile{ID: "economy", Name: "Economy",
+		Purposes:  map[string]assistantwire.ModelBinding{"translate": {}},
+		Launchers: map[string]LauncherModels{"screening": {HaikuModel: ProfileValue("profile-haiku")}},
+	})
+	if live, err := s.ResolveModel(ctx, "translate"); err != nil || live.Model != "live-haiku" || live.Effort != "off" {
+		t.Fatalf("live translation = %+v, %v", live, err)
+	}
+	preview := managedProfileM8(t, s, "economy").PurposesResolved["translate"]
+	if preview.Provider != "launcher.screening" || preview.Model != "profile-haiku" || preview.Effort != "off" {
+		t.Errorf("translation preview = %+v, want profile-haiku with effort off", preview)
+	}
+	if _, err := s.ApplyModelProfile(ctx, "economy", ProfileActor{}); err != nil {
+		t.Fatal(err)
+	}
+	want := assistantwire.ModelBinding{Provider: preview.Provider, Model: preview.Model, Effort: preview.Effort}
+	if got, err := s.ResolveModel(ctx, "translate"); err != nil || got != want {
+		t.Errorf("applied translation = %+v, %v; preview was %+v", got, err, want)
+	}
+	if got := purposeOf(t, s, "translate").EffectiveResolved; !reflect.DeepEqual(got, &preview) {
+		t.Errorf("applied translation detail = %+v, preview was %+v", got, preview)
+	}
+}
+
 func TestModelProfileUnrelatedDefaultsStayIntact(t *testing.T) {
 	s, f, st := modelServiceL3(t)
 	ctx := context.Background()
