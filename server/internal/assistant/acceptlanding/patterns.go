@@ -115,3 +115,17 @@ func ProposalSignal(goal, note, reason, report string, codeContext bool) (bool, 
 func HandoffPhrase(text string) string {
 	return strings.TrimSpace(CrossConversationHandoffPattern.FindString(text))
 }
+
+// CodeContext decides whether a task is code work for G2's proposal branch:
+// a code-like goal/criterion, PR bindings, or repository delivery links.
+func CodeContext(goal string, criteria []string, prURL string, prs []string, repoPRCount int) bool {
+	if CodeWorkPattern.MatchString(goal) || strings.TrimSpace(prURL) != "" || len(prs) > 0 || repoPRCount > 0 {
+		return true
+	}
+	for _, c := range criteria {
+		if CodeWorkPattern.MatchString(c) {
+			return true
+		}
+	}
+	return false
+}
