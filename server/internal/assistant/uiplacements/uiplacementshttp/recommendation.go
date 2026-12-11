@@ -149,8 +149,8 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/conversation.review-changes", more),
 				web("core/conversation.copy-session-id", more),
 				web("core/conversation.delete", more),
-				web("core/conversation.move-direction", pinned),
-				web("core/conversation.background-activity", pinned),
+				web("core/conversation.move-direction", more),
+				web("core/conversation.background-activity", more),
 			},
 		},
 		{
@@ -204,10 +204,11 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{
 			Scope: "global", RegionID: "core/message.process-blocks",
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/message.thinking-block", pinned),
-				web("core/message.work-steps", pinned),
+				hostedPlacement("core/message.thinking-block", pinned, "web", "ios"),
+				hostedPlacement("core/message.work-steps", pinned, "web", "ios"),
+				hostedPlacement("core/message.answer-body", pinned, "web", "ios", "macos"),
 				web("core/message.turn-sources", pinned),
-				web("core/message.turn-changes", pinned),
+				hostedPlacement("core/message.turn-changes", pinned, "web", "ios"),
 			},
 		},
 		{

@@ -556,6 +556,7 @@ class RegistryTests(unittest.TestCase):
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
     "task_plans_mock": ("#29669", ("TASKPLANS", "mock_task_plans")),  # MOCK_TASK_PLANS
+    "machine_resources_mock": ("#29746", ("machine_resources",)),  # MOCK_RESOURCES
     "voice_extension_mock": ("#29133", ("VOICE_EXTENSION", "MOCK_VOICE_EXTENSION", "_VOICE_FORM", "_VOICE_SECRETS",
                                       "_VOICE_KEY_URL", "_voice_extension_setup", "_voice_extension_needs")),
     "dev_device_mock": ("#26553", ("DEV_DEVICE", "G16_OLD", "G16_NEW")),  # MOCK_DEV_DEVICE
