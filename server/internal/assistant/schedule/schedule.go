@@ -3270,8 +3270,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			if err == nil {
 				c.NoteRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot) // before it is sent: its turn may plan at once (schedule_grant.go)
 				c.host.ClearConversationOriginDevice(t.SessionID)
-				before, beforeOK := c.lastItemID(ctx, t.MachineID, t.SessionID)
-				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
+				dispatch.baseline = c.scheduledRunBaseline(ctx, t.MachineID, t.SessionID)
 				if err = c.host.Call(ctx, m.ID, assistantwire.DeviceAssistantSend, params, nil); err != nil {
 					c.EndRound(m.ID, t.SessionID, t.ID)
 				}
@@ -3367,8 +3366,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
 				c.NoteRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot)
-				before, beforeOK := c.lastItemID(ctx, t.RunMachineID, t.RunSessionID)
-				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
+				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
 				if err = c.ResumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections); err != nil {
 					c.EndRound(m.ID, t.RunSessionID, t.ID)
 				}
@@ -3686,7 +3684,7 @@ func (c *Component) startScheduledRunTracked(run ScheduleRun, t Task, m *assista
 		if dispatch.waitID != "" {
 			dispatch.watching = true
 			wctx, cancel := context.WithTimeout(db.Background(context.Background()), 5*time.Second)
-			if err := c.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.QuietOK, t.StateRunKey, t.StateNote.Rev()); err != nil {
+			if err := c.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.QuietOK, t.StateRunKey, t.StateNote.Rev(), dispatch.baseline); err != nil {
 				c.host.Logf("mark scheduled dispatch %s watching: %v", dispatch.waitID, err)
 			}
 			cancel()
@@ -4217,6 +4215,19 @@ func (c *Component) lastItem(ctx context.Context, machine, sid string) (proto.It
 func (c *Component) lastItemID(ctx context.Context, machine, sid string) (string, bool) {
 	it, ok := c.lastItem(ctx, machine, sid)
 	return it.ID, ok
+}
+
+// scheduledRunBaseline fingerprints both transcript position and retained error before the prompt is sent. The error
+// evidence travels with the durable dispatch so a rebuilt watch does not have to guess whether the first error it sees
+// is old or a fast failure of the new turn.
+func (c *Component) scheduledRunBaseline(ctx context.Context, machine, sid string) scheduledrun.Baseline {
+	before, beforeOK := c.lastItemID(ctx, machine, sid)
+	var beforeError *string
+	if session, ok := c.ownSession(ctx, machine, sid); ok {
+		beforeError = new(string)
+		*beforeError = session.TurnError
+	}
+	return scheduledrun.NewBaseline(before, beforeOK, beforeError)
 }
 
 // stillEnded: the turn read as items is still where the conversation stands, idle with the same last item. Asked

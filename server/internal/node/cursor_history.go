@@ -23,7 +23,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
@@ -56,7 +56,7 @@ const (
 // cursorWatchEvery is how often a watched Cursor transcript is read for new records (a var for tests).
 var cursorWatchEvery = 2 * time.Second
 
-var cursorUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
+var cursorUUID = lazyre.New(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
 
 // cursorRoot is Cursor's data directory: PERSONA_CURSOR_HOME when set (as for the companion), else <home>/.cursor.
 func cursorRoot(home string) string {
@@ -414,8 +414,8 @@ func cursorToolInput(raw json.RawMessage) json.RawMessage {
 }
 
 var (
-	cursorPromptRe = regexp.MustCompile(`(?s)^(?:<timestamp>([^<\r\n]+)</timestamp>\s*)?<user_query>(?:\r?\n)?(.*?)(?:\r?\n)?</user_query>\s*$`)
-	cursorStampRe  = regexp.MustCompile(`^(.*?) \(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)$`)
+	cursorPromptRe = lazyre.New(`(?s)^(?:<timestamp>([^<\r\n]+)</timestamp>\s*)?<user_query>(?:\r?\n)?(.*?)(?:\r?\n)?</user_query>\s*$`)
+	cursorStampRe  = lazyre.New(`^(.*?) \(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)$`)
 )
 
 // cursorPrompt strips the timestamp and user_query envelope Cursor wraps interactive prompts in, and returns the
