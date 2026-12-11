@@ -82,7 +82,7 @@ var (
 	// seedPlanMarkers find the calls of the plan tools Meta.trackPlan follows (planTools), in a Claude transcript only.
 	// Unlike PlanMarkers none starts with a quote, which nearly every few bytes of a transcript hold: a search stops
 	// at each byte that starts its marker, and these start with rarer ones (a quoted marker cost the 96 MB benchmark's
-	// cold scan 40–60 ms each). The scan checks the quote before a name, and "Task" counts only before the rest of a
+	// cold scan 30–65 ms each). The scan checks the quote before a name, and "Task" counts only before the rest of a
 	// task tool's name (seedTaskTools).
 	seedPlanMarkers = [][]byte{seedTaskTool, []byte(`TodoWrite"`), []byte(`__update_plan"`)}
 	seedTaskTool    = []byte("Task")
