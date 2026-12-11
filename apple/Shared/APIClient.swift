@@ -2296,12 +2296,11 @@ nonisolated struct APIClient: Sendable {
         }
         return out
     }
-    /// The direction tree (#4352, docs/protocol/protocol.md, `DirectionTree`): the directions with their open to-dos
-    /// and Agents, the secretary group last. nil from a hub before it (404): the caller keeps what `leaders()` gave it,
-    /// the sidebar keeps its flat rows and the lists offer no grouping by it.
-    func directionsTree() async throws -> DirectionTree? {
+    /// Nil from a hub before the direction tree (404). Opt-in clients can display work under ordinary conversations.
+    func directionsTree(conversationHomes: Bool = false) async throws -> DirectionTree? {
+        let query = conversationHomes ? ["conversation_homes": "1"] : [:]
         do {
-            return try await getDecodedOffMain("/api/v1/assistant/directions/tree", as: DirectionTree.self)
+            return try await getDecodedOffMain("/api/v1/assistant/directions/tree", query: query, as: DirectionTree.self)
         } catch let e as APIError where e.status == 404 {
             return nil
         }

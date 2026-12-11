@@ -5,6 +5,7 @@ import SwiftUI
 import UIKit
 import WebKit
 import PersonaWire
+import PersonaModuleAPI
 
 // Links open inside the app, Telegram-style (CLAUDE.md): a sheet that rises to 60%, drags up to full screen and down
 // to close, with the chat behind it still usable. Feishu docs open in the native reader and company-feed links as the
@@ -357,6 +358,14 @@ struct LinkSheet: View {
     }
     #endif
 
+    private var layoutLink: HubLink? {
+        if let key { return model.link(key.group) }
+        return model.hub
+    }
+
+    private var webLayout: SecondaryLayout<WebPreviewPlacement> { SecondaryLayout(layoutLink) }
+    private var fileLayout: SecondaryLayout<FilePreviewPlacement> { SecondaryLayout(layoutLink) }
+
     private var header: some View {
         HStack(spacing: Theme.Space.m) {
             // The way out first, as on every presented page (#9653); the page's own actions after the title.
@@ -366,7 +375,7 @@ struct LinkSheet: View {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Text(title.isEmpty ? (isFeishuDoc ? String(localized: "Lark Doc") : feishuRoute != nil ? String(localized: "Moments") : (target.forwarded != nil ? nil : target.url.host) ?? String(localized: "Web Pages")) : title)
                     .font(Theme.Font.secondaryStrong).lineLimit(1)
-                if canChoose {
+                if canChoose, fileLayout.shows(.previewPort) {
                     Button { Haptics.tap(); choosing = true } label: {
                         HStack(spacing: Theme.Space.xxs) {
                             Text(target.forwarded ?? "").lineLimit(1)
@@ -409,28 +418,26 @@ struct LinkSheet: View {
                     .accessibilityLabel("Refresh")
                     .accessibilityIdentifier("link-reload")
             }
-            Menu {
-                Button {
+            if webLayout.choice(.copyLink) == .pinned { copyLinkButton.labelStyle(.iconOnly) }
+            if target.forwarded == nil, webLayout.choice(.openTab) == .pinned { openBrowserButton.labelStyle(.iconOnly) }
+            if target.forwarded == nil || webLayout.shows(.copyLink, at: .more, native: .more) || canPreviewMode
+                || (canChoose && fileLayout.choice(.previewPort) == .more) {
+                Menu {
+                    if webLayout.shows(.copyLink, at: .more, native: .more) { copyLinkButton }
                     #if os(iOS)
-                    if previewMode.mode == .stream, let copy = streamCopyURL {
-                        UIPasteboard.general.string = copy
-                    } else {
-                        UIPasteboard.general.url = activeURL
-                    }
-                    #else
-                    UIPasteboard.general.url = activeURL
+                    if canPreviewMode { previewModeMenuItems }
                     #endif
-                    Haptics.success()
-                } label: { Label("Copy Link", systemImage: Theme.Icon.link) }
-                #if os(iOS)
-                if key != nil, target.forwarded != nil, hubHasPreview {
-                    previewModeMenuItems
-                }
-                #endif
-                if target.forwarded == nil { browserItems } // the phone's loopback means nothing to another app
-            } label: { ThemedIcon(Theme.Icon.moreMenu) }
-                .accessibilityLabel("More")
-                .accessibilityIdentifier("link-more")
+                    if canChoose, fileLayout.choice(.previewPort) == .more {
+                        Button { choosing = true } label: { Label("Preview Port", systemImage: Theme.Icon.servedPage) }
+                    }
+                    if target.forwarded == nil {
+                        if webLayout.shows(.openTab, at: .more, native: .more) { openBrowserButton }
+                        ShareLink(item: target.url) { Label("Share", systemImage: Theme.Icon.share) }
+                    }
+                } label: { ThemedIcon(Theme.Icon.moreMenu) }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("link-more")
+            }
         }
         .font(Theme.Font.title)
         .padding(.horizontal, Theme.Space.l)
@@ -442,9 +449,31 @@ struct LinkSheet: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    @ViewBuilder private var browserItems: some View {
+    private var canPreviewMode: Bool {
+        #if os(iOS)
+        key != nil && target.forwarded != nil && hubHasPreview
+        #else
+        false
+        #endif
+    }
+
+    private var copyLinkButton: some View {
+        Button {
+            #if os(iOS)
+            if previewMode.mode == .stream, let copy = streamCopyURL {
+                UIPasteboard.general.string = copy
+            } else {
+                UIPasteboard.general.url = activeURL
+            }
+            #else
+            UIPasteboard.general.url = activeURL
+            #endif
+            Haptics.success()
+        } label: { Label("Copy Link", systemImage: Theme.Icon.link) }
+    }
+
+    private var openBrowserButton: some View {
         Button { UIApplication.shared.open(target.url) } label: { Label("Open in Safari", systemImage: Theme.Icon.safari) }
-        ShareLink(item: target.url) { Label("Share", systemImage: Theme.Icon.share) }
     }
 
     #if os(iOS)
