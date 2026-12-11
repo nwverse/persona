@@ -67,8 +67,11 @@ const (
 
 // ground is what a batch reads and writes: the manager's database (liveGround), or the dry run's copy of it.
 type ground interface {
-	// openTasks are the tasks open while lines written from from to to were (db.TriageTasks).
-	openTasks(ctx context.Context, from, to time.Time) ([]db.TriageTask, error)
+	// openTasks are the tasks open while lines written from from to to were (db.TriageTasks): the taskOffer most
+	// recently updated, or with direction set, that direction's directionOffer (#29256).
+	openTasks(ctx context.Context, from, to time.Time, direction string) ([]db.TriageTask, error)
+	// directions are which direction each filed session is under, and the directions' names (#29256).
+	directions(ctx context.Context) (directionBook, error)
 	latest(ctx context.Context, tasks []string) ([]db.TaskWordsLine, error)
 	hints(ctx context.Context, since time.Time) ([]db.SessionTaskWords, error)
 	corrections(ctx context.Context) ([]db.OwnerUtteranceRow, error)
@@ -183,8 +186,9 @@ type batch struct {
 }
 
 // newBatch reads what the model is shown about lines: the lines oldest first with their place, the turns around a
-// Persona conversation's line, their lane and their session's hint; the open tasks with their latest lines and
-// sessions; the projects; and the owner's latest corrections.
+// Persona conversation's line, their lane, their session's hint and the direction it is filed under; the open tasks
+// with their latest lines, sessions and direction, and each line's direction's own besides (#29256); the projects;
+// and the owner's latest corrections.
 func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*batch, error) {
 	b := &batch{offer: &sortingadapt.Batch{}, lines: map[string]db.OwnerUtteranceRow{}, lanes: map[string][2]string{},
 		laneOf: map[string]string{}, tasks: map[string]string{}, taskOf: map[string]string{}}
@@ -196,9 +200,37 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 		from, to = minTime(from, l.At), maxTime(to, l.At)
 	}
 	b.in.SortedAt = clock().UTC().Format(time.RFC3339)
-	tasks, err := g.openTasks(ctx, from, to)
+	ordered := slices.Clone(lines)
+	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
+	book, err := g.directions(ctx)
+	if err != nil { // only a hint: the batch is sorted without it
+		g.logf("assistant: owner words triage: the directions: %v", err)
+	}
+	var directions []string // the lines' directions, in the order of the lines
+	for _, r := range ordered {
+		if d := book.of(r.MachineID, r.SessionID); d != "" && !slices.Contains(directions, d) {
+			directions = append(directions, d)
+		}
+	}
+	tasks, err := g.openTasks(ctx, from, to, "")
 	if err != nil {
 		return nil, err
+	}
+	offered := map[string]bool{}
+	for _, t := range tasks {
+		offered[t.ID] = true
+	}
+	for _, d := range directions {
+		more, err := g.openTasks(ctx, from, to, d)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range more {
+			if !offered[t.ID] {
+				offered[t.ID] = true
+				tasks = append(tasks, t)
+			}
+		}
 	}
 	ids := make([]string, len(tasks))
 	titles := map[string]string{}
@@ -213,7 +245,8 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 		short := taskIDPrefix + strconv.Itoa(i+1)
 		b.tasks[short], b.taskOf[t.ID] = t.ID, short
 		task := prompts.OwnerWordsTriageTask{ID: short, Title: textfmt.OneLine(t.Title),
-			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Created: day(t.CreatedAt), Done: day(t.Finished)}
+			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Direction: book.names[t.DirectionID],
+			Created: day(t.CreatedAt), Done: day(t.Finished)}
 		for _, l := range latest {
 			if l.TaskID == t.ID {
 				task.Latest = append(task.Latest, textfmt.Clip(textfmt.OneLine(l.Text), latestMax))
@@ -252,10 +285,9 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 	if err != nil {
 		return nil, err
 	}
-	ordered := slices.Clone(lines)
-	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
 	for _, r := range ordered {
 		line := b.line(ctx, g, r, hints, titles)
+		line.Direction = book.names[book.of(r.MachineID, r.SessionID)]
 		b.in.Lines = append(b.in.Lines, line)
 		b.offer.Line(line.ID)
 	}
@@ -642,12 +674,26 @@ type liveGround struct {
 }
 
 // openTasks are a round's: the tasks open now or done since the batch's earliest line.
-func (g liveGround) openTasks(ctx context.Context, from, _ time.Time) ([]db.TriageTask, error) {
-	return g.tasksOf(ctx, db.TriageTaskSpan{From: from, To: clock()})
+func (g liveGround) openTasks(ctx context.Context, from, _ time.Time, direction string) ([]db.TriageTask, error) {
+	return g.tasksOf(ctx, db.TriageTaskSpan{From: from, To: clock(), Direction: direction})
 }
 
 func (g liveGround) tasksOf(ctx context.Context, span db.TriageTaskSpan) ([]db.TriageTask, error) {
-	return withTimeout(ctx, func(ctx context.Context) ([]db.TriageTask, error) { return g.st.TriageTasks(ctx, span, taskOffer) })
+	return withTimeout(ctx, func(ctx context.Context) ([]db.TriageTask, error) {
+		return g.st.TriageTasks(ctx, span, offerOf(span.Direction))
+	})
+}
+
+// offerOf is how many tasks a batch is offered: the most recently updated, or one direction's (direction set).
+func offerOf(direction string) int {
+	if direction != "" {
+		return directionOffer
+	}
+	return taskOffer
+}
+
+func (g liveGround) directions(ctx context.Context) (directionBook, error) {
+	return withTimeout(ctx, func(ctx context.Context) (directionBook, error) { return readDirections(ctx, g.st) })
 }
 
 // taskMadeAfter is how long after a line the task it made then and there may have been made (a to-do the reply
