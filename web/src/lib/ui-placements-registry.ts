@@ -112,7 +112,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
-    // Remaining host-owned header controls; the 12 core/conversation.header entries live in the migrated region below.
+    // Remaining host-owned header controls; the 22 core/conversation.header entries live in the migrated region below.
     items("core/conversation.header-actions", "core/conversation.team", "core/conversation.screen", "core/conversation.open-spatial"),
     surface("core/conversation.header-title"),
   ],
@@ -120,19 +120,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     items("core/conversation.header-overflow", "core/conversation.panel-open-window", "core/conversation.panel-remove-task",
       "core/conversation.mark-read", "core/conversation.space-agents",
       "core/conversation.assistant-profile",
-      "core/conversation.assistant-info-copy", "core/conversation.compact", "core/conversation.clear",
-      "core/conversation.new-main", "core/conversation.manage-reviews",
+      "core/conversation.assistant-info-copy", "core/conversation.manage-reviews",
       "core/conversation.todo-detail", "core/conversation.link-todo", "core/conversation.relink-todo",
       "core/conversation.unlink-todo", "core/conversation.move-direction", "core/conversation.attach-live",
-      "core/conversation.side-sessions", "core/conversation.terminal",
+      "core/conversation.side-sessions",
       "core/conversation.resume-terminal", "core/conversation.take-over", "core/conversation.continue-takeover",
-      "core/conversation.git", "core/conversation.review-changes", "core/conversation.review-session",
+      "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
       "core/conversation.open-in-lark", "core/conversation.background-activity",
       "core/conversation.important-turns", "core/conversation.session-info",
-      "core/conversation.rename-space", "core/conversation.mute", "core/conversation.pin",
-      "core/conversation.copy-session-id", "core/conversation.copy-folder", "core/conversation.copy-resume-command",
-      "core/conversation.restore", "core/conversation.close", "core/conversation.delete"),
+      "core/conversation.rename-space",
+      "core/conversation.copy-folder", "core/conversation.copy-resume-command",
+      "core/conversation.restore", "core/conversation.close"),
   ],
   "conversation.header-tasks-placement": [
     {
@@ -150,6 +149,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.rename",
         "core/conversation.export",
         "core/conversation.archive",
+        "core/conversation.terminal",
+        "core/conversation.compact",
+        "core/conversation.clear",
+        "core/conversation.new-main",
+        "core/conversation.pin",
+        "core/conversation.mute",
+        "core/conversation.git",
+        "core/conversation.review-changes",
+        "core/conversation.copy-session-id",
+        "core/conversation.delete",
       ),
       migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
     },
@@ -161,7 +170,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/message.footer", "core/message.copy", "core/message.fork", "core/message.quote",
         "core/message.translate", "core/message.turn-usage", "core/message.pin", "core/message.forward",
-        "core/message.share-image", "core/message.star", "core/message.save-as-prompt"),
+        "core/message.share-image", "core/message.star", "core/message.save-as-prompt",
+        "core/message.edit", "core/message.select-text", "core/message.scroll-to-top",
+        "core/message.use-as-context", "core/message.rewind-conversation", "core/message.rewind-code",
+        "core/message.delete"),
       migratedHosts: [
         "web/src/views/chat/MessageActions.tsx",
         "web/src/views/chat/ReplyBar.tsx",
@@ -170,11 +182,11 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "conversation.message-overflow": [
-    items("core/message.more", "core/message.edit", "core/message.select-text", "core/message.use-as-context",
+    items("core/message.more",
       "core/message.send-to-parent", "core/message.promote-side-question", "core/message.read-side-threads",
       "core/message.publish-review",
-      "core/message.pick-for-forward", "core/message.rewind-conversation", "core/message.rewind-code",
-      "core/message.delete", "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
+      "core/message.pick-for-forward",
+      "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
   ],
   "conversation.message-selection": [
     {
