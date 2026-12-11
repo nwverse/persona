@@ -240,6 +240,11 @@ var movedClusters = []struct {
 	// rule for hiding a session, and the forwarders service.go and bus.go call) matches no prefix; the root's
 	// integration tests keep their file's name.
 	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
+	// The Task Workspace board's projection (#7891; step 2 of the move plan on #19908): the status groups with goal
+	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
+	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
+	// calls) and todo_board_contract.go stay in the root and match no prefix.
+	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
