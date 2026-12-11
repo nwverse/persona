@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -128,8 +129,12 @@ type InboxAgent struct {
 	SentOf           string      `json:"sent_of,omitempty"`
 	Lost             []string    `json:"lost,omitempty"`
 	RecoveryAttempts int         `json:"recovery_attempts,omitempty"`
-	// ProcessingTurn identifies the latest prompt issued to this processing conversation.
-	ProcessingTurn string `json:"processing_turn,omitempty"`
+	// SpawnedTodoIDs records tracked to-dos created by agent_start from this item's processing conversation
+	// so exclusive prep to-dos can be settled once the owner replies or archives the item; persisted, not listed.
+	SpawnedTodoIDs []string `json:"spawned_todo_ids,omitempty"`
+	// ProcessingTurn identifies the latest prompt issued to this processing conversation; ToneCard, its first message's card (#28985).
+	ProcessingTurn string            `json:"processing_turn,omitempty"`
+	ToneCard       proto.ToneCardRef `json:"tone_card,omitzero"`
 	// DeferredAt is when this item's oldest held programmatic wake joined the eligibility queue. WakeSlot reserves
 	// the processing conversation's admitted slot while HandlingAgent (or another non-looking state) hides it from
 	// the ordinary running count. Both are persisted internal bookkeeping and are stripped from listed items.
@@ -485,7 +490,8 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		todoID      string
 		chat        string
 		styleTarget ownerstyle.Target
-		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, ownerstyle.Guidance, []prompts.InboxSuggestedTask) string
+		richSnap    inboxcontext.ItemSnapshot
+		prompt      func(*prompts.KBContext, *prompts.InboxAgentRichContext, bool, []prompts.InboxHandoffTarget, ownerstyle.Guidance, []prompts.InboxSuggestedTask) string
 		carried     int // the agent's told count when the first message was made: it carries the notes queued up to it
 		// Reservation fields let a per-start policy veto return this item to queued without consuming an outward start.
 		turn, previousTurn, previousState string
@@ -591,9 +597,12 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				j.chat = b.kbChatOf(j.it)
 				j.styleTarget = b.ownerStyleTargetLocked(j.it)
 				j.styleTarget.TargetLang = outboundvoice.InferTargetLang(j.it.Context, j.it.Summary, j.it.Title, a.Task)
+				if allowKBContext {
+					j.richSnap = b.richContextSnapshotLocked(j.it, j.chat)
+				}
 				j.carried = a.told
 				j.contentVersion = replyPolicyContentVersion(j.it)
-				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask) string {
+				j.prompt = func(kbc *prompts.KBContext, richCtx *prompts.InboxAgentRichContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask) string {
 					if allowKBContext {
 						promptAgent.KnowledgeDir = s.knowledge.Dir()
 						if len(style.Samples) > 0 {
@@ -604,6 +613,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 							promptAgent.OwnerStyleProfile = style.Profile
 							promptAgent.OwnerStyleProfileTag = ownerstyle.NewProfileTag(promptAgent.OwnerStyleTag, style.Samples, style.Profile)
 						}
+						promptAgent.RichContext = richCtx
 					}
 					promptAgent.KB, promptAgent.ToneCard = kbc, style.Card
 					promptAgent.HandoffTargets = targets
@@ -627,6 +637,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			continue
 		}
 		var kbc *prompts.KBContext
+		var richCtx *prompts.InboxAgentRichContext
 		var style ownerstyle.Guidance
 		if allowKBContext {
 			if j.chat != "" {
@@ -635,13 +646,14 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			if !j.styleTarget.Empty() {
 				style = s.ownerstyle().GuidanceWithVisibility(ctx, j.styleTarget, jobCfg.Visibility)
 			}
+			richCtx = inboxAgentRichContext(ctx, s, j.richSnap, kbc, owner, language, loc, now)
 		}
 		targets := s.inboxPromptHandoffTargets(ctx, j.todoID)
 		suggested := s.inboxSuggestedTasks(ctx, j.it.ID, j.todoID, linked)
 		cctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		promptCfg := cfg
 		promptCfg.ReadProfile = jobCfg.Agent.ReadProfile // the profile that actually governed this rebuilt prompt
-		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, style, suggested), j.contentVersion, j.turn)
+		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, richCtx, allowKBContext, targets, style, suggested), j.contentVersion, j.turn)
 		cancel()
 		if errors.Is(err, errInboxStartAuthorization) {
 			// No outward session was created. Return the reservation to queued without consuming its attempt budget.
@@ -663,7 +675,8 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				}
 				s.logf("inbox: agent for %s: %v", j.it.ID, err)
 			} else {
-				a.State, a.MachineID, a.SessionID = AgentRunning, machineID, sessionID
+				a.State, a.MachineID, a.SessionID, a.ToneCard = AgentRunning, machineID, sessionID, style.Tone // its first message's card
+				s.tonecards().Spoke(sessionID, style.Tone)
 				a.deliveryFails, a.deliveryAfter = 0, time.Time{}
 				// The first message carried the notes pending when it was made; those told since still go.
 				a.keepToldSince(j.carried)
@@ -973,17 +986,17 @@ func (b *inboxBook) inboxAgentForIn(it *InboxItem, owner string, linked *prompts
 	return a
 }
 
-// twinPlace is the tone-card place the AI twin in conversation sessionID writes at (its item's target) when twin; busy
-// while the book is held (TryLock: a send made under b.mu must not wait for it), known false for an unknown item.
-func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePlace, known, busy bool) {
+// twinPlace is the tone-card place the AI twin in conversation sessionID writes at (its item's target) when twin, with its
+// first message's card; busy while the book is held (TryLock: a send made under b.mu must not wait), known false for an unknown item.
+func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePlace, first proto.ToneCardRef, known, busy bool) {
 	if !twin || !s.inbox.mu.TryLock() {
-		return p, false, twin
+		return p, first, false, twin
 	}
 	defer s.inbox.mu.Unlock()
 	if it := s.inbox.itemOfAgent(sessionID); it != nil {
-		return ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(it)), true, false
+		return ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(it)), it.Agent.ToneCard, true, false
 	}
-	return p, false, false
+	return p, first, false, false
 }
 
 // itemOfAgent is the item whose agent runs in conversation sessionID. Under b.mu.

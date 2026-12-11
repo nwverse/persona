@@ -599,7 +599,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 			break
 		}
 		ss := a.VisualEvidence.Screenshots[i]
-		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && visualScreenshotNeedsUpload(ss) {
+		if !botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) && visualevidence.NeedsUpload(ss.Path, ss.TodoImage, ss.EvidenceID) {
 			needsWork = true
 			break
 		}
@@ -616,7 +616,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 	limit := min(len(ve.Screenshots), visualEvidenceMaxScreenshots)
 	for i := 0; i < limit; i++ {
 		ss := &ve.Screenshots[i]
-		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || !visualScreenshotNeedsUpload(*ss) {
+		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) || !visualevidence.NeedsUpload(ss.Path, ss.TodoImage, ss.EvidenceID) {
 			continue
 		}
 		if totalCtx.Err() != nil {
@@ -669,11 +669,6 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 		a.VisualEvidence = ve
 	}
 	return changed
-}
-
-// visualScreenshotNeedsUpload reports whether ss still has bytes the manager must read and upload.
-func visualScreenshotNeedsUpload(ss visualScreenshot) bool {
-	return strings.TrimSpace(ss.Path) != "" || strings.TrimSpace(ss.TodoImage) != "" || strings.TrimSpace(ss.EvidenceID) != ""
 }
 
 // readTodoImageScreenshot reads one image attached to the same to-do. The id must be in the

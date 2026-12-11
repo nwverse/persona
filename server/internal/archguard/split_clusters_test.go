@@ -216,6 +216,24 @@ var movedClusters = []struct {
 	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
 	// names.
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
+	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
+	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
+	// calls) is the root's side and matches no prefix; the rest of the Core Task's reads, writes, links and stages
+	// (task_reads.go, task_writes.go, task_links.go, task_stages.go, task_stage_kind.go) stays in the root.
+	{"assistant", "assistant/task/records", []string{"task_tool_records"}, nil},
+	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
+	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
+	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
+	// adapter) stay in the root; the root's integration tests keep their files' names.
+	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
+	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
+	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
+	{"assistant", "assistant/devupdate", []string{"development_update"}, nil},
+	// The entity graph (#7891): the peer resources and links with the parent links' cycle check, the routes under
+	// /api/v1/entities/ and the links a session start asks for. entitylinks_wire.go (the Host, with the session lists'
+	// rule for hiding a session, and the forwarders service.go and bus.go call) matches no prefix; the root's
+	// integration tests keep their file's name.
+	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

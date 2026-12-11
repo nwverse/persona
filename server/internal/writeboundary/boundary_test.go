@@ -91,6 +91,34 @@ func TestShellBoundary(t *testing.T) {
 		"sort -t: -k2,2n file.txt",
 		"sort -t , -k 2 file.txt",
 		"sort -rnk2,2 file.txt",
+		"cp -r " + f.repo + "/dir " + f.assistant + "/copy-dir",
+		"cp -R " + f.repo + "/dir " + f.assistant + "/copy-dir",
+		"cp -a " + f.repo + "/dir " + f.assistant + "/copy-dir",
+		"cp -p " + f.repo + "/input.md " + f.assistant + "/copy.md",
+		"cp --recursive " + f.repo + "/dir " + f.assistant + "/copy-dir",
+		"cp --archive " + f.repo + "/dir " + f.assistant + "/copy-dir",
+		"env -u http_proxy -u https_proxy gh pr view 123",
+		"env -uFOO git status",
+		"env --unset http_proxy --unset=https_proxy git log -n 5",
+		"uniq -D file.txt",
+		"uniq -f 1 -s 2 -w 5 file.txt",
+		"uniq -f1 -s2 -w5 file.txt",
+		"uniq --skip-fields=1 --skip-chars 2 --check-chars=5 --all-repeated=separate file.txt",
+		"date -I",
+		"date -Is",
+		"date --iso-8601=seconds",
+		"date --universal",
+		"date --rfc-3339=seconds",
+		"date --rfc-3339 date",
+		"sha1sum file.txt",
+		"sha512sum file.txt",
+		"cksum file.txt",
+		"md5 file.txt",
+		"paste a.txt b.txt",
+		"hexdump -C file.bin",
+		"od -tx1 file.bin",
+		"nproc",
+		"whereis git",
 	}
 	for _, command := range allowed {
 		t.Run("allow/"+command, func(t *testing.T) {
@@ -141,6 +169,23 @@ func TestShellBoundary(t *testing.T) {
 		"gh pr edit 1 --title test",
 		"gh pr view --web",
 		"cp " + f.repo + "/notes.md " + f.extra,
+		"cp -r " + f.repo + "/dir " + f.repo + "/copy-dir",
+		"cp -r " + f.repo + "/dir " + f.assistant + "/outside",
+		"cp -r " + f.repo + "/outside " + f.assistant,
+		"cp -r " + f.repo + "/dir/. " + f.assistant,
+		"cp -r " + f.repo + "/dir/ " + f.extra,
+		"cp -t " + f.assistant + " " + f.repo + "/notes.md",
+		"env -u",
+		"env -u http_proxy git push",
+		"env -u HOME sh -c 'echo x > ~/notes.md'",
+		"env --unset=bad-name git status",
+		"uniq -f 1 input.txt " + f.repo + "/out.txt",
+		"uniq -f",
+		"uniq --skip-fields",
+		"date -s '2026-01-01'",
+		"date -Ibad",
+		"date --iso-8601=bad",
+		"date --rfc-3339 invalid",
 		"mv " + f.repo + "/notes.md " + f.assistant,
 		"rm -rf " + f.repo,
 		"sed -i 's/a/b/g' " + f.repo + "/notes.md",
@@ -255,6 +300,39 @@ func TestPowerShellBoundaryAllowsPlainReadsAndStopsWrites(t *testing.T) {
 		}
 		if result := check(ModeOff, command); result.Action() != Pass {
 			t.Fatalf("disabled policy changed %q: %+v", command, result)
+		}
+	}
+}
+
+func TestRecursiveCopyDestinationTreeHardlink(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	cleanDir := filepath.Join(f.memory, "clean-dest")
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanDir, "normal.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hardlinkDir := filepath.Join(f.memory, "hardlink-dest")
+	if err := os.MkdirAll(hardlinkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(f.repo, "hardlink-target"), filepath.Join(hardlinkDir, "linked.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := b.CheckCommand(f.repo, "cp -r "+f.repo+"/dir/. "+cleanDir); got.Action() != Pass {
+		t.Fatalf("clean existing destination tree should pass, got %+v", got)
+	}
+	for _, cmd := range []string{
+		"cp -r " + f.repo + "/dir/. " + hardlinkDir,
+		"cp -a " + f.repo + "/dir/ " + hardlinkDir,
+	} {
+		if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+			t.Errorf("%q should be denied when destination tree contains hardlinked file, got %+v", cmd, got)
 		}
 	}
 }
