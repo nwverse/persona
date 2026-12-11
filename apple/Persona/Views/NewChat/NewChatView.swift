@@ -1682,8 +1682,8 @@ struct LauncherPicker: View {
             if allowDefault, l.name == selection { Chip(text: String(localized: "Just Once"), look: .tint(Theme.accent)) }
             if l.isCodex { Chip(text: "Codex", look: look) }
             if l.runtimeAgent == "agy" || l.name == "agy" || l.name.hasPrefix("agy@") {
-                if let pid = l.profileID?.nilIfEmpty { Chip(text: String(localized: "Profile: \(pid)"), look: look) }
-                if let mode = l.isolationMode?.nilIfEmpty {
+                if let pid = l.profileID, !pid.isEmpty { Chip(text: String(localized: "Profile: \(pid)"), look: look) }
+                if let mode = l.isolationMode, !mode.isEmpty {
                     Chip(text: mode.isolationModeLabel, look: mode.isolationModeChipLook)
                 }
             }

@@ -9,7 +9,7 @@ struct AgySchedulingSection: View {
     @State private var saving = false
     @State private var failure: String?
 
-    private var path: String { "/api/v1/machines/\(machine.id)/agy-profiles" }
+    private var path: String { "/api/v1/machines/\(TodosLogic.pathComponent(machine.id))/agy-profiles" }
     private var mode: AgyPoolMode { profiles?.poolMode ?? .explicit }
     private var canChangeMode: Bool {
         profiles?.profiles.contains { $0.launcher?.hasPrefix("agy@") == true } == true || mode.crossAccount

@@ -388,13 +388,15 @@ extension LauncherModelPicker {
     /// When New Agent runs on an Antigravity launcher, surface the bound profile plus pool_mode context under the model list.
     /// Antigravity's pool mode is a scheduling hint, not storage isolation — the wording keeps that distinction explicit.
     @ViewBuilder private func agyFooter(_ launcher: Launcher) -> some View {
-        let profile = launcher.profileID?.nilIfEmpty
-        let isolation = launcher.isolationMode?.nilIfEmpty
         let active = launcher.activeSessions ?? 0
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
-                if let profile { Chip(text: String(localized: "Profile: \(profile)"), look: .neutral) }
-                if let isolation { Chip(text: isolation.isolationModeLabel, look: isolation.isolationModeChipLook) }
+                if let profile = launcher.profileID, !profile.isEmpty {
+                    Chip(text: String(localized: "Profile: \(profile)"), look: .neutral)
+                }
+                if let isolation = launcher.isolationMode, !isolation.isEmpty {
+                    Chip(text: isolation.isolationModeLabel, look: isolation.isolationModeChipLook)
+                }
                 if active > 0 {
                     Chip(text: active == 1
                          ? String(localized: "\(active) active session")
