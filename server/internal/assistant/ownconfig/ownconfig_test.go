@@ -135,3 +135,23 @@ func TestProjectReviewRejectsInvalidConfig(t *testing.T) {
 		t.Fatalf("disabled configuration: %v", err)
 	}
 }
+
+// Read checks the project_review section it reads: an enabled one with an invalid project fails the whole read, and a
+// valid one reads as written.
+func TestOwnConfigReadChecksTheProjectReview(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "manager.json")
+	for _, c := range []struct {
+		project string
+		ok      bool
+	}{{"alpha project", false}, {"alpha", true}} {
+		section := `{"project_review":{"enabled":true,"target":{"machine_id":"box","session_id":"review"},` +
+			`"model":"gpt-6.2-sol","projects":["` + c.project + `"]}}`
+		if err := os.WriteFile(file, []byte(section), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Read(file, maxBatch)
+		if (err == nil) != c.ok || c.ok && (!got.ProjectReview.Enabled || len(got.ProjectReview.Projects) != 1) {
+			t.Fatalf("project %q: %+v, %v", c.project, got.ProjectReview, err)
+		}
+	}
+}
