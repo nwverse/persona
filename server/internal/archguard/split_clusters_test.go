@@ -290,6 +290,18 @@ var movedClusters = []struct {
 	// The rest of step 5 (the gate, the batch, the signals, the dedup, the duplicates, the queue and the review
 	// delivery) stays in the root.
 	{"assistant", "assistant/task/supervision", []string{"supervise_digest_policy"}, nil},
+	// Smart Categories (#7891, #21001; step 8 of the move plan on #19908, its first PR): the to-do categories'
+	// catalog, the rules that file a to-do after each committed change, the opt-in model queue and the owner's
+	// category routes. The component exports Todo, the to-do as its rules read it, and the root keeps its own Todo,
+	// so the row lists the cluster's names. todocategories_wire.go (the Host, the signals a to-do's rules match, the
+	// categories the to-do lists show and the forwarders the files of #19908's lane call) matches neither prefix; the
+	// root's integration tests keep their file's name. The Personal To-dos port and the Reminders import stay in the
+	// root.
+	{"assistant", "assistant/todo/categories", []string{"todo_categories", "todo_category_"}, []string{
+		"todoCategoryBook", "todoCategoryJob", "todoCategoryStore", "todoCategorySettings", "todoCategorySignals",
+		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
+		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
+		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

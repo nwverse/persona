@@ -2139,6 +2139,27 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   read the to-do book and the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898.
   The root's integration tests run the policy through a whole `Service` and stay in the root; the component's own tests
   run on a `platformtest.FakeBase` with fake notices.
+- **Smart Categories** are `assistant/todo/categories` (#7891, #21001; step 8 of the move plan on #19908, its first
+  PR): the manager's catalog of to-do categories, the rules that file a to-do after each committed change, the opt-in
+  model queue for a to-do no rule matched, and the owner's routes that read and save the catalog, correct a to-do's
+  category and learn a rule from the correction (`docs/assistant/todos.md` "Smart Categories"). `todo_categories.go`,
+  `todo_category_model.go` and `todo_category_routes.go` moved with the codemod
+  (`server/scripts/assistant_extract/todocategories.map` has the replay command, which runs only after the two commits
+  that taught the codemod a target under `assistant/todo`, which holds no Go package, and prepared the root's side; and
+  the hand edits, so an open branch of #19908 can replay the move). The category book is the component's; the root
+  reaches it through `s.todoCategories()` (`todocategories_wire.go`, with its `Host` over `platform.Base` and
+  `platform.Routes`), which makes it on first use in the `Service` field that held the book, so the `Service` gains no
+  field. Its `Host` asks in its own words, so no root type is in its signatures: a to-do as its rules read it
+  (`categories.Todo`, whether it is a concern and its signals) rather than the root's `Todo`, the to-do book loaded, the
+  models, and a change to tell the lists. The to-do's side stays in the wire file: the signals read from the to-do,
+  the Inbox item it came from and its repositories, and the categories the to-do lists and details show. The files of
+  #19908's lane compile unchanged through one-line forwarders in the wire file. The rest of step 8 stays in the root
+  for now: the Personal To-dos port (`modules_personal_todos.go`, `modules_personal_todo_delegate.go`,
+  `modules_personal_todo_handoff.go`) reads and writes the to-do book's rows under its locks, and the Reminders import
+  (`todo_imports.go`) keeps its batch lock and its storeless links in `todos.go`'s book. The root's integration tests
+  (`todo_categories_test.go`) run the categories through the to-do routes and the stores and reach the classifier and
+  the queue through `hooks.go`; the rule precedence test and the component's own tests, on a
+  `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

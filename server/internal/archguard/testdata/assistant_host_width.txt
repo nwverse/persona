@@ -60,6 +60,7 @@ inboxvisibility       4    # embeds platform.Base
 launcherlist          4    # embeds nothing
 ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
+todo/categories       4    # embeds platform.Base, platform.Routes
 closedtasks           3    # embeds platform.Base
 convattention         3    # embeds platform.Base, platform.SessionLookup
 ownerwords            2    # embeds nothing
