@@ -106,3 +106,65 @@ test('repeated unchanged reconciliations reuse the index for a 2,000-row timelin
   assert.equal(reconcileTimelineRows(rows, []), true);
   assert.equal(index.get(rows, ++revision, 'message', 'display-0'), -1);
 });
+
+test('reversing retained rows reads a linear number of IDs and keeps the original row objects', () => {
+  function reverse(count) {
+    let idReads = 0, sameCalls = 0;
+    const tracked = value => ({ get id() { idReads++; return 'row-' + value; }, value });
+    const original = Array.from({ length: count }, (_, i) => tracked(i));
+    const current = original.slice();
+    const next = Array.from({ length: count }, (_, i) => tracked(count - i - 1));
+    assert.equal(reconcileTimelineRows(current, next, (old, row) => {
+      sameCalls++;
+      return old.value === row.value;
+    }), true);
+    for (let i = 0; i < count; i++) assert.equal(current[i], original[count - i - 1]);
+    assert.ok(idReads <= count * 6, 'ID reads: ' + idReads);
+    assert.ok(sameCalls <= count * 2, 'row comparisons: ' + sameCalls);
+    return idReads;
+  }
+  assert.ok(reverse(2000) <= 2 * reverse(1000) + 4);
+});
+
+test('reordered duplicate IDs consume matching occurrences in original display order', () => {
+  const first = { id: 'dup', body: 'same' }, second = { ...first };
+  const middle = { id: 'm', body: 'm' }, tail = { id: 't', body: 't' };
+  const current = [first, middle, second, tail];
+  const same = (old, row) => old.body === row.body;
+  reconcileTimelineRows(current, [tail, { ...first }, { ...second }, middle], same);
+  assert.equal(current[1], first);
+  assert.equal(current[2], second);
+
+  // Removing one occurrence still keeps the first old duplicate, even when the last IDs match.
+  const partial = [first, middle, second];
+  reconcileTimelineRows(partial, [tail, { ...first }], same);
+  assert.equal(partial[1], first);
+});
+
+test('a 135,000-row reversal with mixed insertion and removal preserves identity and bounds native mutations', () => {
+  const count = 135000;
+  const original = Array.from({ length: count }, (_, i) => ({ id: 'key-' + i }));
+  const current = original.slice(), splices = [];
+  const observed = new Proxy(current, {
+    get(target, key, receiver) {
+      if (key !== 'splice') return Reflect.get(target, key, receiver);
+      return (at, remove, ...insert) => {
+        splices.push({ shifted: target.length - at - remove, insert: insert.length });
+        return target.splice(at, remove, ...insert);
+      };
+    }
+  });
+  const reversed = original.slice().reverse();
+  assert.equal(reconcileTimelineRows(observed, reversed), true);
+  assert.equal(current.length, count);
+  assert.equal(splices.length, 0);
+  for (let i = 0; i < count; i++) assert.equal(current[i], original[count - 1 - i]);
+
+  const extra = Array.from({ length: 6000 }, (_, i) => ({ id: 'new-' + i }));
+  const mixed = [extra[0], ...original.slice(0, 80000), ...extra.slice(1), ...original.slice(82000)];
+  assert.equal(reconcileTimelineRows(observed, mixed), true);
+  assert.ok(splices.length > 0);
+  assert.ok(splices.every(s => s.insert <= 2048 && s.shifted === 0));
+  assert.equal(current.length, mixed.length);
+  for (let i = 0; i < mixed.length; i++) assert.equal(current[i], mixed[i]);
+});
