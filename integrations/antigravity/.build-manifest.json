@@ -9,9 +9,9 @@
   },
   "files": {
     "src/acp.js": {
-      "srcSha256": "d6e610afbd76fe588232d40d7200b968c83b3ded82a4bb3006b79bf68b4b3bbd",
+      "srcSha256": "5431bfc3965ba8350c5caa6c96dfb23ee97a6ca26504a5e8a75970b7571ecef5",
       "out": "lib/acp.js",
-      "outSha256": "2ea10662aeaaffa028761bd7bc018e94c7fc46d6b3aa973213e95e0679ec8c8e"
+      "outSha256": "05b52d54f8d2fb8f79925e0c51a4df25f1723d2dd8f5425ffc6b8097bb6140db"
     },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
@@ -44,9 +44,9 @@
       "outSha256": "33d57ade278e867377805adbe0b4f7495c618ec5caf4126690cae429cbadf8db"
     },
     "src/prompt-session.ts": {
-      "srcSha256": "343c6623bf4aef15d047c5aa1fc848ab2b950ca4eedf4f4956e4f54ba63fa7de",
+      "srcSha256": "0e441ff41e2dd2082ef2e7f808c7500693fe5e6331b97f1ec4a4b217568dbd59",
       "out": "lib/prompt-session.js",
-      "outSha256": "71201974795248bc2a0ac575fe9fba1f6844208e0c38310f23ccfb3809ee50f8"
+      "outSha256": "0f002655191345e7797464c6e65a360ba89d3f42794876affdd01d720dbc6d22"
     },
     "src/remote-agent.ts": {
       "srcSha256": "c16dcc5704ff0d644d4df5e2d116923fdcdd71ff420337e06cbb8bf59ac6dcfa",

@@ -3851,21 +3851,24 @@ async function runQueue(rawId, pid, runner, entry) {
           followUp = { params: refusalFollowUpParams(rawId, pid, followUps, { isAsst: entry.isAsst, params: entry.params, acp: runner.acp }), cwd: entry.cwd, isAsst: entry.isAsst, hasPolicy: false, prevPolicy: entry.nextPolicy, nextPolicy: entry.nextPolicy, preserveLatest: true, policyFollowUpCount: usedPolicy + (canPolicy ? 1 : 0), queueText: "", images: [] };
         }
       }
-      const head = () => followUp ?? queuedTurns.get(pid)?.[0];
+      const head = () => (!done?.cancelled && followUp) || queuedTurns.get(pid)?.[0];
       const native = runner.nativePrompt;
-      runner.waiting = native?.open;
-      entry = runner.waiting ? await native.next(head, {
-        abandoned,
-        ready: () => !runner.finishPending || done.bgSettledIndex !== undefined || done.cancelled || !runner.acp.proc,
-        compatible: head => handoffEligible(rawId, runner, head),
-        timeoutMs: interruptSettleMs,
-        expired: head => markUndeliveredHead(rawId, head),
-      }) : head();
+      runner.waiting = !!(native?.open || runner.finishPending);
+      do {
+        entry = runner.waiting ? await native.next(head, {
+          abandoned,
+          ready: () => !runner.finishPending || done.bgSettledIndex !== undefined || done.cancelled || !runner.acp.proc,
+          compatible: head => handoffEligible(rawId, runner, head),
+          timeoutMs: interruptSettleMs,
+          expired: head => markUndeliveredHead(rawId, head),
+        }) : head();
+        // Queue edits can arrive while the scheduler awaits the native request.
+      } while (!abandoned() && entry !== head());
       runner.waiting = false;
       const finish = runner.finishPending;
       runner.finishPending = undefined;
       finish?.();
-      if (!entry) break;
+      if (!entry || abandoned()) break;
       entry.continuation = native?.open ? native : undefined;
       entry.fromQueue = entry !== followUp;
       if (entry.fromQueue && !entry.continuation) shiftQueue(pid);
@@ -3949,9 +3952,16 @@ if(!continuation){prepare();readyResolve?.();}
 runner.activeModel=sessionModels.get(rawId)||runner.activeModel;runner.activeMode=effectiveModeOf(rawId);runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";
 if(!continuation)runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator);
 const nativePrompt = runner.nativePrompt = continuation ?? new PromptSession(acp, rawId);
+const onInactive = error => {
+  if (runner.turn !== turn || turn.bgSettledIndex === undefined || stopped || archived.has(rawId)) return;
+  turn.inactive = true;
+  acp.stalledSequence = acp.sequence;
+  promptFailures.set(rawId, { input: inputKey(rawId), fields: { turn_error: error.message, turn_error_after_work: true } });
+};
 const { result: nativeResult, failure, semantic } = await nativePrompt.run(blocks, {
     cancelled,
     continuing: !!continuation,
+    onInactive,
     beforeSend: continuation ? () => {
       // Capture the input cursor before agy can append the native input.
       if (!turn.startedIso) prepareLiveTurn(rawId, turn);
@@ -4030,7 +4040,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   let result = nativeResult;
   const retry = steered || continuation ? undefined : await retryPrompt(rawId, turn, {
     result, failure, cancelled, allowAuthRetry: attempt === 0, closeError: () => acp.closeError,
-    send: () => nativePrompt.run(blocks, { cancelled, continuing: false, stopSteering() {}, drain: () => false }),
+    send: () => nativePrompt.run(blocks, { cancelled, continuing: false, onInactive, stopSteering() {}, drain: () => false }),
   });
   if (retry?.semantic || turn.bgSettledIndex !== undefined) {
     keepForeground = nativePrompt.open;

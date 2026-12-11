@@ -65,6 +65,7 @@ export class PromptSession {
     continuing: boolean;
     beforeSend?: () => void;
     onSent?: () => void;
+    onInactive?: (error: PromptError) => void;
     startSteering?: (send: (blocks: readonly unknown[], options: SteerOptions) => void) => void;
     stopSteering: () => void;
     drain: (pending: Promise<unknown>, failure: unknown) => Promise<boolean>;
@@ -83,6 +84,8 @@ export class PromptSession {
         pending.delete(request);
         if (this.#observer === request) {
           this.#observer = undefined;
+          const error = failure as PromptError | undefined;
+          if (error?.promptInactive && this.acp.proc === this.#child) options.onInactive?.(error);
           this.wake();
         }
         if (request.detached) return;
@@ -232,6 +235,7 @@ interface RetryMarker {
 
 interface PromptError extends Error {
   code?: string;
+  promptInactive?: boolean;
   noPromptReplay?: boolean;
   signInReplaced?: boolean;
 }

@@ -190,7 +190,11 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
 
   const pid = toPersonaId(SESSION)
   const calls = () => readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
-  const pushUpdate = (u) => appendJsonLine(join(dir, 'updates.jsonl'), u)
+  const pushUpdate = (update) => {
+    const rawId = update.sessionId ?? SESSION
+    const request = calls().findLast(call => call.method === 'session/prompt' && call.params.sessionId === rawId)
+    appendJsonLine(join(dir, 'updates.jsonl'), { worker_pid: request?.worker_pid, ...update })
+  }
   const setControl = (c) => writeFileSync(join(dir, 'control.json'), JSON.stringify(c))
   const row = (id = pid) => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === id)
   const pushedItems = () => n.all('session.items').flatMap((ev) => ev?.items ?? [])
