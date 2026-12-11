@@ -464,3 +464,33 @@ not when the PR opens: `main` moved twice between the first measurement and the 
   the string-typed fake stores; typed constants would have broken the fakes. Type-check the package's test files too
   (`go vet ./internal/assistant`, about 20 s here): a test calling `strings.Contains` on the field compiled only after a
   conversion, and the first run that found it was on the test machine.
+
+## What a removal or a new package leaves to whole-tree checks (2026-12-09, #27870)
+
+Four merges in one day passed their own tests and turned `main` red in checks that read the whole repository. None of
+these checks is run by `scripts/hooks/merge-pr.sh`, so the merge saw nothing:
+
+- A new Go package needs a line in `schema/module-classification.txt` (`scripts/test/test_module_classification.py`):
+  #27357 added `server/internal/shellread` without one. Classify it the way its importers and its nearest neighbours
+  are; the file is a core path, so the line goes through core review.
+- A deleted file is still cited by docs and specs (`scripts/test/test_doc_paths.py`): #27813 deleted three web files
+  that `docs/`, `spec/cross-client-tracking.yaml` and `spec/fixtures/tasks-ga/README.md` named. `merge_docs_checks.py`
+  runs only for a PR that changes a doc, so `git grep` a deleted path before merging. A generated doc
+  (`docs/cross-client-tracking.md`) is fixed in its source and regenerated.
+- Removing the last code that reads a hub string leaves the string in the catalogs (`internal/i18n`
+  `TestEveryKeyIsUsed`): #27786 removed dead To-dos v2 branches and kept their two strings. Delete such a key from
+  `en`, `zh-Hans` and `ja` in the same PR.
+- Changing what a writer gives a model breaks tests of the whole flow in other packages: #27653 put Persona's spoken
+  lines into the minutes input, and `internal/assistant` `TestHubTranscriptionEndToEnd` still asserted that the
+  sentence stayed out. `git grep` the behaviour's texts and helpers outside the changed package, and update an
+  expectation the change makes out of date in the same PR, saying why.
+
+## A baseline lowered on an older `main` turns `main` red once it merges (2026-12-10, #28023)
+
+A branch whose last commit lowered `server/internal/archguard/testdata/assistant_root.txt` to its own counts was
+checked against a `main` that had grown the root package since, without touching that file. The merge held `main`'s
+larger count to the branch's lower baseline, 20 test lines over, and `merge_assistant_root.py` passed it: no count was
+above the merge base's, so it took the failure for `main`'s own, though `main` passed by itself. It now has the base's
+ratchet count the base alone and refuses a failure the base does not have. Lower a baseline as the last commit, on the
+current `main`; when `main` moves before the merge, drop the lowering commit, rebase and run
+`python3 scripts/ci/lower_baselines.py --only assistant-root` again.

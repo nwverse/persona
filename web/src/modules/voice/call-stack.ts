@@ -7,11 +7,13 @@ import { BASE } from "../../lib/base";
 import { extRoot } from "../../lib/extension-api";
 import { itemHeaders } from "../../lib/manager-choice";
 import { getSession } from "../../lib/store";
+import { openSignedSocket } from "../../lib/url-sign";
 import { BrowserVoiceAudio } from "./audio";
 import type { VoiceContexts } from "./audio-contexts";
+import { probeAvatarCodecs } from "./avatar-probe";
 import type { VoiceDeps } from "./conversation";
 import { chosenVoice, resolveModel } from "./support";
-import { voiceSocketURL } from "./frames";
+import { avatarVideoSocketURL, voiceSocketURL } from "./frames";
 
 export { endedByUser, VoiceConversation } from "./conversation";
 
@@ -22,9 +24,9 @@ export function browserDeps(mid: string, sid: string, extensionID: string, conte
   return {
     socketURL: () => {
       const token = getToken();
-      return token ? voiceSocketURL(location, BASE, extRoot(), extensionID, token, manager) : null;
+      return token ? voiceSocketURL(location, BASE, extRoot(), extensionID, manager) : null;
     },
-    openSocket: (url) => new WebSocket(url) as unknown as ReturnType<VoiceDeps["openSocket"]>,
+    openSocket: (url) => openSignedSocket(url) as unknown as ReturnType<VoiceDeps["openSocket"]>,
     audio: (outputRate) => {
       // Continue and Retry make their own, inside their click
       const click = made;
@@ -48,5 +50,12 @@ export function browserDeps(mid: string, sid: string, extensionID: string, conte
     now: () => Date.now(),
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+    probeAvatar: () => probeAvatarCodecs(),
+    avatarSocketURL: (callToken) => {
+      const token = getToken();
+      return token ? avatarVideoSocketURL(location, BASE, extRoot(), extensionID, callToken, manager) : null;
+    },
+    openAvatarSocket: (url) => openSignedSocket(url) as unknown as ReturnType<NonNullable<VoiceDeps["openAvatarSocket"]>>,
+    avatarNow: () => performance.now(),
   };
 }

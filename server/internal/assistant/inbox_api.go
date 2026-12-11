@@ -14,7 +14,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -46,7 +48,7 @@ func (s *Service) inboxRoutes() {
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
-	s.translateRoutes()
+	s.inboxtranslate().Routes()
 	s.inboxScopeRoutes()
 	s.inboxSourceRoutes()
 	// Items of connectors (GitHub…) only go to apps that draw them (?sources=all): an older app would show a PR as
@@ -222,7 +224,7 @@ func (s *Service) inboxRoutes() {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
 				return
 			}
-			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > maxOutboundMessageBytes {
+			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > outboundtext.MaxMessageBytes {
 				apierr.WriteBody(w, http.StatusBadRequest, map[string]any{
 					"code":      "invalid_sender_selection",
 					"error":     i18n.T(i18n.OfWriter(w), "assistant-outbound.invalid_sender_selection"),
@@ -247,6 +249,7 @@ func (s *Service) inboxRoutes() {
 			}
 			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
 		}
+		ctx = context.WithValue(ctx, sentDraftKey{}, s.sentDraft(ctx, r.PathValue("id"), in.Card, strings.TrimSpace(in.Text))) // to the ledger (#28305)
 		send := func() (InboxItem, error) {
 			return s.replyInboxCheckedRole(ctx, r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
 		}
@@ -541,6 +544,9 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 	failed := s.saveInboxFilings(ctx, []*inboxFiling{w})
 	if failed[id] {
 		return InboxItem{}, errInboxNotPersisted
+	}
+	if done {
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
 	b.mu.Lock()
 	out := it.listed()

@@ -27,7 +27,7 @@ func resumeToolBatch(items []proto.Item, names ...string) []proto.Item {
 func TestAssessTurnResumePureModelRequest(t *testing.T) {
 	items := resumeOwnerItems()
 	boundary, reason := AssessTurnResume(items, false, "owner-1")
-	if reason != TurnResumeEligible || boundary.ToolCalls != 0 || boundary.LastSeq != 10 {
+	if reason != TurnResumeEligible || boundary.ToolCalls() != 0 || boundary.LastSeq() != 10 {
 		t.Fatalf("pure model interruption: reason=%q boundary=%+v", reason, boundary)
 	}
 }
@@ -35,7 +35,7 @@ func TestAssessTurnResumePureModelRequest(t *testing.T) {
 func TestAssessTurnResumeCompleteReadOnlyBatch(t *testing.T) {
 	items := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search", "Read")
 	boundary, reason := AssessTurnResume(items, false, "owner-1")
-	if reason != TurnResumeEligible || boundary.ToolCalls != 2 || !boundary.ReadOnly {
+	if reason != TurnResumeEligible || boundary.ToolCalls() != 2 || !boundary.ReadOnly() {
 		t.Fatalf("complete read-only batch: reason=%q boundary=%+v", reason, boundary)
 	}
 }
@@ -109,7 +109,7 @@ func TestAssessTurnResumeSettledAcceptsOneContinuationThenAnswer(t *testing.T) {
 		proto.Item{ID: "answer#0", Seq: checkpoint + 2, Role: "assistant", Kind: proto.KindText, Text: "Final answer."},
 	)
 	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
-	if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer {
+	if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 		t.Fatalf("settled continuation: reason=%q boundary=%+v", reason, boundary)
 	}
 }

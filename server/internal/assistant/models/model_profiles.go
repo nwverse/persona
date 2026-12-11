@@ -77,6 +77,29 @@ type LauncherField struct {
 
 func ProfileValue(v string) *string { return &v }
 
+func launcherWithModels(l StoredLauncher, models LauncherModels) StoredLauncher {
+	for _, field := range LauncherModelFields(&models, &l.ManagedLauncher) {
+		if *field.Set != nil {
+			*field.Launcher = **field.Set
+		}
+	}
+	return l
+}
+
+// profileLauncherSnapshot overlays a profile's model fields on the managed providers that it can edit.
+func profileLauncherSnapshot(stored []StoredLauncher, fields map[string]LauncherModels) []StoredLauncher {
+	if len(fields) == 0 {
+		return stored
+	}
+	next := slices.Clone(stored)
+	for i, l := range stored {
+		if models, ok := fields[l.Name]; ok && l.ChannelAlias == "" {
+			next[i] = launcherWithModels(l, models)
+		}
+	}
+	return next
+}
+
 // ProfileActor is who switched or edited a profile: a device (its name, from the hub), the hub's own token, the
 // assistant (a conversation's tool call), or the manager itself (system: the templates' first use).
 type ProfileActor struct {
@@ -298,92 +321,42 @@ func (c *Component) migratableProvider(ctx context.Context, provider string) str
 	return provider
 }
 
-// resolveLegacyModelProvider resolves the predictable provider for a legacy model-only binding (Provider == "" and
-// Model != "") on category id, preferring overlay (the profile's own bindings) over live records and reusing any
-// already-loaded records without extra store reads.
-func (c *Component) resolveLegacyModelProvider(ctx context.Context, id string, overlay map[string]assistantwire.ModelBinding, records map[string]ModelRecord, stored []StoredLauncher) (string, error) {
-	switch id {
-	case "assistant":
-		return LauncherProvider(c.host.AssistantDefaultLauncher(ctx)), nil
-	case "agent.new":
-		return "launcher.claude", nil
-	case "kb", "inbox.triage":
-		legacy := "legacy.kb"
-		if id == "inbox.triage" {
-			legacy = "legacy.triage"
-		}
-		if c.legacyModelConfig(ctx, legacy).BaseURL != "" {
-			return legacy, nil
-		}
-		if name := FallbackAPIProviderFrom(stored, c.HiddenLaunchers(ctx)); name != "" {
-			return LauncherProvider(name), nil
-		}
-		return "", nil
-	case "agent.delegate", "translate":
-		if overlay != nil {
-			if triage, ok := overlay["inbox.triage"]; ok {
-				if triage.Provider != "" {
-					return c.migratableProvider(ctx, triage.Provider), nil
-				}
-				return c.resolveLegacyModelProvider(ctx, "inbox.triage", nil, records, stored)
-			}
-		}
-		if records != nil {
-			if r, ok := records["inbox.triage"]; ok {
-				if r.Binding.Provider != "" {
-					return c.migratableProvider(ctx, r.Binding.Provider), nil
-				}
-				return c.resolveLegacyModelProvider(ctx, "inbox.triage", nil, records, stored)
-			}
-		}
-		r, err := c.ModelRecord(ctx, "inbox.triage")
-		if err != nil {
-			return "", err
-		}
-		if records != nil {
-			records["inbox.triage"] = r
-		}
-		if r.Binding.Provider != "" {
-			return c.migratableProvider(ctx, r.Binding.Provider), nil
-		}
-		return c.resolveLegacyModelProvider(ctx, "inbox.triage", nil, records, stored)
-	default:
-		return "", nil
+// normalizeLegacyBinding keeps the legacy profile contract for model-only bindings. The provider is pinned
+// to the evaluated baseline when it is configured.
+func (e modelEvaluator) normalizeLegacyBinding(id string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	if b.Provider != "" || b.Model == "" {
+		return b, nil
 	}
+	provider, err := e.inheritedProvider(id)
+	if err != nil {
+		return b, err
+	}
+	b.Provider = e.c.migratableProvider(e.ctx, provider)
+	return b, nil
 }
 
-// normalizeProfilePurposes migrates legacy model-only category bindings (Provider == "" && Model != "") to include
-// their resolved Provider so they are displayed, diffed, and applied predictably. Empty bindings ("follow the default")
-// and effort-only bindings are left untouched.
-func (c *Component) normalizeProfilePurposes(ctx context.Context, purposes map[string]assistantwire.ModelBinding, records map[string]ModelRecord, stored []StoredLauncher) (map[string]assistantwire.ModelBinding, error) {
-	if len(purposes) == 0 {
-		return purposes, nil
-	}
+// normalizeProfilePurposes preserves absent entries, explicit empty bindings, and effort-only bindings.
+func (e modelEvaluator) normalizeProfilePurposes() (map[string]assistantwire.ModelBinding, error) {
 	var out map[string]assistantwire.ModelBinding
 	for _, id := range ModelCategoryIDs {
-		b, ok := purposes[id]
-		if !ok || b.Provider != "" || b.Model == "" {
+		b, ok := e.overlay[id]
+		if !ok {
 			continue
 		}
-		overlay := purposes
-		if out != nil {
-			overlay = out
-		}
-		provider, err := c.resolveLegacyModelProvider(ctx, id, overlay, records, stored)
+		normalized, err := e.normalizeLegacyBinding(id, b)
 		if err != nil {
 			return nil, err
 		}
-		if provider == "" {
+		if normalized == b {
 			continue
 		}
 		if out == nil {
-			out = maps.Clone(purposes)
+			out = maps.Clone(e.overlay)
 		}
-		b.Provider = provider
-		out[id] = b
+		out[id] = normalized
 	}
 	if out == nil {
-		return purposes, nil
+		return e.overlay, nil
 	}
 	return out, nil
 }
@@ -431,6 +404,7 @@ func (c *Component) ReadModelProfiles(ctx context.Context) (ModelProfiles, bool,
 			}
 		}
 		migrateSeededTiers(p)
+		p.DefaultRole = configuredRole(p.Tiers, p.DefaultRole)
 	}
 	return ps, ok, err
 }
@@ -472,6 +446,9 @@ func migrateSeededTiers(p *ModelProfile) {
 		t.Normalize()
 		tiers[to] = t
 		p.Tiers = tiers
+		if string(p.DefaultRole) == from {
+			p.DefaultRole = assistantwire.CollaborationRoleHandle(to)
+		}
 	}
 }
 
@@ -585,7 +562,7 @@ func (c *Component) captureModelsWithOptions(ctx context.Context, pinResolved bo
 			if proto.IsOrchestratorModelID(b.Model) {
 				b.Effort = ""
 				if p, err := c.ModelPurposeDef(ctx, id); err == nil {
-					if rb := c.resolveBindingFacts(ctx, l, p.ID, p.Name, p.Kind, p.Parent, p.MachineID, b, effective, "", false, providers, stored); rb != nil && rb.Orchestrator != nil {
+					if rb := c.resolveBindingFacts(ctx, l, p.ID, p.Name, p.Kind, p.modelParent, p.MachineID, b, effective, "", false, providers, stored); rb != nil && rb.Orchestrator != nil {
 						b.Orchestrator = rb.Orchestrator.Value()
 					}
 				}

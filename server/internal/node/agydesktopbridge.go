@@ -61,7 +61,7 @@ type agyDesktopBridge struct {
 	done        chan struct{}
 	instance    string
 	pid         int
-	connected   bool // the companion started as instance has said hello on runtime.sock
+	hello       companionHello
 	wakeCh      chan struct{}
 	yieldGrace  time.Duration
 	takeover    sync.Mutex
@@ -89,13 +89,10 @@ func (rh *RuntimeHost) builtinAgyDesktopPID() int {
 
 // noteAgyDesktopHello records that the built-in desktop companion's current instance reached runtime.sock,
 // so its exit is not mistaken for one that never started up.
-func (rh *RuntimeHost) noteAgyDesktopHello(hello runtimeHello) {
-	if hello.Runtime != agyDesktopRuntimeID || hello.Instance == "" {
-		return
-	}
+func (rh *RuntimeHost) noteAgyDesktopHello(instance string) {
 	rh.agyDesktop.mu.Lock()
-	if rh.agyDesktop.instance == hello.Instance {
-		rh.agyDesktop.connected = true
+	if rh.agyDesktop.instance == instance {
+		rh.agyDesktop.hello.receive()
 	}
 	rh.agyDesktop.mu.Unlock()
 }
@@ -272,7 +269,7 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 	if pkg == nil {
 		return nil, errors.New("this personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)")
 	}
-	dir, err := writePackageWithReservation(filepath.Join(filepath.Dir(rh.path), "runtime-packages", agyPackage+"-builtin"), pkg, true)
+	dir, err := writePackageWithReservation(filepath.Join(rh.dataDir, "runtime-packages", agyPackage+"-builtin"), pkg, true)
 	if err != nil {
 		return nil, fmt.Errorf("write Antigravity runtime: %w", err)
 	}
@@ -290,7 +287,7 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 		args = append(args, "--instance", instance)
 	}
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), filepath.Dir(rh.path))
+	cmd.Env = withOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
@@ -430,21 +427,21 @@ func (rh *RuntimeHost) runAgyDesktopBridge(ctx context.Context, hub agyDesktopHu
 	rh.agyDesktop.mu.Lock()
 	rh.agyDesktop.instance = instance
 	rh.agyDesktop.pid = 0
-	rh.agyDesktop.connected = false
+	rh.agyDesktop.hello = companionHello{}
 	rh.agyDesktop.mu.Unlock()
 	defer func() {
 		rh.agyDesktop.mu.Lock()
 		if rh.agyDesktop.instance == instance {
 			rh.agyDesktop.instance = ""
 			rh.agyDesktop.pid = 0
-			rh.agyDesktop.connected = false
+			rh.agyDesktop.hello = companionHello{}
 		}
 		rh.agyDesktop.mu.Unlock()
 	}()
 	connected := func() bool {
 		rh.agyDesktop.mu.Lock()
 		defer rh.agyDesktop.mu.Unlock()
-		return rh.agyDesktop.instance == instance && rh.agyDesktop.connected
+		return rh.agyDesktop.instance == instance && rh.agyDesktop.hello.received
 	}
 
 	cmd, err := agyDesktopBridgeCommand(ctx, rh, hub, instance)
@@ -469,7 +466,9 @@ func (rh *RuntimeHost) runAgyDesktopBridge(ctx context.Context, hub agyDesktopHu
 	if rh.agyDesktop.instance == instance {
 		rh.agyDesktop.pid = cmd.Process.Pid
 	}
+	stopHelloWait := rh.agyDesktop.hello.watch(ctx, rh, nil)
 	rh.agyDesktop.mu.Unlock()
+	defer stopHelloWait()
 	rh.logger.Printf("antigravity-desktop runtime: running (pid %d)", cmd.Process.Pid)
 	logged := make(chan struct{})
 	go func() {
@@ -481,9 +480,12 @@ func (rh *RuntimeHost) runAgyDesktopBridge(ctx context.Context, hub agyDesktopHu
 	exited := make(chan error, 1)
 	go func() {
 		<-logged
-		exited <- cmd.Wait()
+		err := cmd.Wait()
+		stopHelloWait()
+		exited <- err
 	}()
 	stopChild := func() {
+		stopHelloWait()
 		_ = osproc.StopGroup(cmd.Process.Pid, false)
 		select {
 		case <-exited:

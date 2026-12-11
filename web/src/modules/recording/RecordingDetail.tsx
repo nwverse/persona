@@ -19,7 +19,7 @@ import { isRecordingInProgress, useLiveRecordingRunning } from "../../views/know
 import { t } from "../../i18n";
 import { hasMaterial, meetingRunning } from "./meeting-thread";
 import { RecordingAsks } from "./RecordingAsks";
-import { MeetingPrivate, RecordingConversation, useRecordingMeeting } from "./RecordingConversation";
+import { MeetingAttendance, MeetingPrivate, RecordingConversation, useRecordingMeeting } from "./RecordingConversation";
 import { RecordingDayRecap } from "./RecordingDayRecap";
 import { RecordingHandoffDialog, RecordingHandoffRow, useRecordingHandoff, type MeetingHandoff } from "./RecordingHandoff";
 import { RecordingLiveView } from "./RecordingLiveView";
@@ -41,6 +41,8 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(highlightTimer.current), []);
   useEffect(() => {
+    setRenaming(false);
+    setHanding(null);
     setNamingSpeakers(false);
     setDeletingSpeakers(false);
   }, [id]);
@@ -69,7 +71,7 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
   const speakersCtrl = useRecordingSpeakers(d, auth, current, manager, reloadDetail);
   // Hand to Agent (#8852): a meeting or note that is over and has something to hand, for someone with an Agent to take
   // it; its latest hand-off shows at the top of the page whether or not another can be made now.
-  const handoff = useRecordingHandoff(d?.meta, !!d && !!rec && !rec.allDay && !meetingRunning(d.meta, meeting.room) && hasMaterial(d));
+  const handoff = useRecordingHandoff(d?.meta, !!d && !!rec && !rec.allDay && !meetingRunning(d.meta, meeting.room) && hasMaterial(d), id);
   const canHand = handoff.agents.length > 0;
 
   return children({
@@ -99,7 +101,8 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
     ),
     sections: d && rec && (
       <>
-        <RecordingFacts rec={rec} roomMeeting={meeting.roomMeeting} />
+        <RecordingFacts rec={rec} roomMeeting={meeting.roomMeeting} attendance={meeting.attendance ?? rec.attendance} />
+        <MeetingAttendance detail={d} rec={rec} meeting={meeting} />
         <MeetingPrivate meeting={meeting} />
         {/* An all-day recording (#4741) has a recap instead of minutes. */}
         {rec.allDay ? <RecordingDayRecap
@@ -223,7 +226,7 @@ export function RecordingDetail({ kind, id, query, detail: d, entry: e, auth, cu
 
 /** A recording's when, how long, where it was made; and whether its transcript is still coming. A room meeting (#3862) is
  *  attended by its own room, which its Conversation section shows, not by a session named here. */
-function RecordingFacts({ rec, roomMeeting }: { rec: RecordingView; roomMeeting: boolean }) {
+function RecordingFacts({ rec, roomMeeting, attendance }: { rec: RecordingView; roomMeeting: boolean; attendance?: RecordingView["attendance"] }) {
   const rows: [string, string][] = [];
   // An all-day recording says so, with its day (and part, past the first), and its times on its own clock.
   if (rec.allDay) {
@@ -234,7 +237,8 @@ function RecordingFacts({ rec, roomMeeting }: { rec: RecordingView; roomMeeting:
   if (rec.duration) rows.push([t("recording.recording_duration"), rec.duration]);
   rows.push([t("recording.recording_device"), rec.device]);
   if (rec.language) rows.push([t("recording.recording_language"), rec.language]);
-  if (rec.attendance) rows.push([t("recording.recording_persona"), t(rec.attendance === "participant" ? "recording.recording_participant" : "recording.recording_listener")]);
+  const role = attendance ?? rec.attendance;
+  if (role) rows.push([t("recording.recording_persona"), t(role === "participant" ? "recording.recording_participant" : "recording.recording_listener")]);
   return (
     <section>
       <Card>

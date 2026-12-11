@@ -1,8 +1,9 @@
-// Category content renderer for Settings v2 (#23352, #23508, #24153):
-// Routes all 18 Settings v2 categories and in-place subpages to their polished pages
+// Category content renderer for Settings v2 (#23352, #23508, #24153, #28869):
+// Routes all 18 Settings v2 categories and in-place subpages to their pages
 // while preserving lazy boundaries for heavy tabs.
 import { Suspense } from "react";
 import { lazyPage } from "../../lib/lazy-page";
+import type { SettingsV2Route } from "../../lib/settings/compat-routes";
 import type { IntegrationsRoute, IntegrationView } from "../../lib/settings-href";
 import { Loading } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
@@ -21,17 +22,28 @@ import { NotificationsPage } from "./NotificationsPage";
 import { PermissionsPage } from "./PermissionsPage";
 import { RepositoriesPage } from "./RepositoriesPage";
 import { SkillsPage } from "./SkillsPage";
-import { DevicesPage, HubPage, IntegrationsPage, LabsPage, ModulesPage } from "./SystemIntegrationsPages";
-import type { V2CategoryId, V2ModuleSubpageMeta } from "./registry";
+import { DevicesPage, HubPage, IntegrationsPage, LabsPage } from "./SystemIntegrationsPages";
+import type { V2CategoryId } from "./registry";
 
 const AdmissionSettingsPage = lazyPage(() =>
   import("./AdmissionSettingsPage").then((m) => m.AdmissionSettingsPage),
 );
 
+const InterfaceLayoutPage = lazyPage(() =>
+  import("./InterfaceLayoutPage").then((m) => m.InterfaceLayoutPage),
+);
+
+export interface CategoryNavigationOptions {
+  sub?: string | null;
+  view?: ModelsPage;
+  anchor?: string;
+  manager?: string;
+  returnToLayout?: { sourceLabel: string };
+}
+
 export interface CategoryContentProps {
   category: V2CategoryId;
   sub: string | null;
-  activeModuleSub: V2ModuleSubpageMeta | null;
   isRecoverySubpage: boolean;
   isAdmissionSubpage?: boolean;
   modelsPage: ModelsPage;
@@ -43,8 +55,8 @@ export interface CategoryContentProps {
   integration: IntegrationsRoute | undefined;
   integrationsSplit: boolean;
   parentView: IntegrationView | undefined;
-  onNavigate: (cat: V2CategoryId, opts?: { sub?: string | null; view?: ModelsPage; anchor?: string }) => void;
-  onOpenIntegration: (next: IntegrationsRoute, action?: "push" | "replace" | "root", conflictingHref?: string, anchor?: string) => void;
+  onNavigate: (cat: V2CategoryId, opts?: CategoryNavigationOptions) => void;
+  onOpenIntegration: (next: IntegrationsRoute, action?: "push" | "replace" | "root") => void;
   onGoBack: () => void;
   onPageWide: (wide: boolean) => void;
   onOpenSettingsUrl: (url: string, owner?: string) => void;
@@ -53,7 +65,6 @@ export interface CategoryContentProps {
 export function CategoryContent({
   category,
   sub,
-  activeModuleSub,
   isRecoverySubpage,
   isAdmissionSubpage = false,
   modelsPage,
@@ -71,22 +82,41 @@ export function CategoryContent({
   onPageWide,
   onOpenSettingsUrl,
 }: CategoryContentProps) {
+  const navigateForAssistant: CategoryContentProps["onNavigate"] = (cat, opts) =>
+    onNavigate(cat, { ...opts, manager: linkedManager });
+
   switch (category) {
     case "general":
       return <GeneralPage onModel={() => onNavigate("models", { sub: "translate", view: "uses" })} />;
     case "appearance":
-      return <AppearancePage />;
+      return <AppearancePage onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
+    case "interface-layout":
+      return (
+        <PageBoundary page="interface-layout">
+          <Suspense fallback={<Loading />}>
+            <InterfaceLayoutPage
+              onNavigate={(route: SettingsV2Route, opts) =>
+                onNavigate(route.category, {
+                  sub: route.integrationSub,
+                  anchor: route.anchor,
+                  returnToLayout: opts?.returnToLayout,
+                })
+              }
+            />
+          </Suspense>
+        </PageBoundary>
+      );
     case "notifications":
       return <NotificationsPage />;
     case "shortcuts":
       return <ShortcutSettings />;
     case "assistant":
-      return <AssistantPage manager={linkedManager} onIntegrations={() => onNavigate("integrations")} />;
+      return <AssistantPage manager={linkedManager} onIntegrations={() => navigateForAssistant("integrations")} />;
     case "memory":
       return (
         <MemoryPage
           manager={linkedManager}
-          onOpenPermissions={() => onNavigate("safety", { anchor: "safety-approvals" })}
+          onOpenPermissions={() => navigateForAssistant("safety", { anchor: "safety-approvals" })}
         />
       );
     case "knowledge":
@@ -104,9 +134,8 @@ export function CategoryContent({
       return (
         <AutomationPage
           manager={linkedManager}
-          onTriageModel={() => onNavigate("models", { sub: "agent.triage", view: "uses" })}
-          onOpenTaskWorkspace={() => onNavigate("modules", { sub: "task-workspace" })}
-          onOpenAdmission={() => onNavigate("automation", { sub: "admission" })}
+          onTriageModel={() => navigateForAssistant("models", { sub: "agent.triage", view: "uses" })}
+          onOpenAdmission={() => navigateForAssistant("automation", { sub: "admission" })}
         />
       );
     case "safety":
@@ -118,7 +147,7 @@ export function CategoryContent({
           manager={manager}
           linkedManager={linkedManager}
           purpose={sub}
-          onNavigate={onNavigate}
+          onNavigate={navigateForAssistant}
         />
       );
     case "agents":
@@ -126,7 +155,12 @@ export function CategoryContent({
     case "repositories":
       return <RepositoriesPage manager={linkedManager} />;
     case "skills":
-      return <SkillsPage manager={linkedManager} />;
+      return (
+        <SkillsPage
+          manager={linkedManager}
+          onOpenWriteBoundary={() => navigateForAssistant("safety", { anchor: "assistant-write-boundary" })}
+        />
+      );
     case "integrations":
       return (
         <IntegrationsPage
@@ -139,15 +173,6 @@ export function CategoryContent({
           onOpenIntegration={onOpenIntegration}
           onPageWide={onPageWide}
           onOpenSettingsUrl={onOpenSettingsUrl}
-        />
-      );
-    case "modules":
-      return (
-        <ModulesPage
-          activeModuleSub={activeModuleSub}
-          linkedManager={linkedManager}
-          onOpenModule={(modId) => onNavigate("modules", { sub: modId })}
-          onBackToModules={() => onNavigate("modules")}
         />
       );
     case "devices":

@@ -117,6 +117,20 @@ func (c capturePort) Stop(ctx context.Context, id string) (recordingwire.Capture
 	return c.s.stopMeeting(ctx, e, id)
 }
 
+func (c capturePort) SetAttendance(ctx context.Context, id, attendance string) error {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.s.meetingWritable(ctx, e) {
+		return kbwire.ErrReadOnly
+	}
+	if _, err = writersOf(e).SetAttendance(id, attendance); err == nil {
+		c.s.meetingKick(id) // the room is told its new role (roomRole)
+	}
+	return err
+}
+
 func (c capturePort) UpdateCapturePageToken(ctx context.Context, id, pageToken string) error {
 	e, err := c.s.kbGet(ctx)
 	if err != nil {
@@ -157,6 +171,46 @@ func (c capturePort) AppendLive(ctx context.Context, id string, from int, segs [
 	}
 	l, _, err := writersOf(e).LiveAppend(id, from, segs)
 	return len(l.Segments), err
+}
+
+// MarkCaptureOwnerAsked keeps in recording id's capture that its owner was sent the card authorizing hearing the
+// meeting as them (meetingbot owner_identity.go), so a restarted hub sends no second one.
+func (c capturePort) MarkCaptureOwnerAsked(ctx context.Context, id string, at time.Time) error {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.s.meetingWritable(ctx, e) {
+		return kbwire.ErrReadOnly
+	}
+	return writersOf(e).UpdateCaptureOwnerAsked(id, at)
+}
+
+// AskFromCaptions asks recording id's meeting about a caption that named Persona, ending at at (seconds on its
+// timeline): a heard question (as POST …/ask with at, the lines before it its context) that a meeting bot hearing the
+// meeting only through its captions asks (meetingbot captions_ask.go). It is answered only when the caption speaks to
+// Persona itself; a mention of Persona, or a question for the owner or anyone else, ends no_answer. askID (a UUID)
+// makes it once: asking again with it gives the stored question. It waits for the answer until ctx ends and gives the
+// question as it stands then (pending when the answer is still coming).
+func (c capturePort) AskFromCaptions(ctx context.Context, id, askID string, at float64) (recordingwire.LiveAsk, error) {
+	e, err := c.s.kbGet(ctx)
+	if err != nil {
+		return recordingwire.LiveAsk{}, err
+	}
+	a, done, err := c.s.askStart(ctx, e, id, askRequest{ID: askID, At: &at, Captions: true}, string(c.s.lang(ctx)))
+	if err != nil {
+		return a, err
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	if now, ok := c.s.askNow(e, id, a.ID); ok {
+		a = now
+	}
+	return a, nil
 }
 
 func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire.CaptureLiveSnapshot, error) {
@@ -207,9 +261,12 @@ func (c capturePort) LiveSnapshot(ctx context.Context, id string) (recordingwire
 		Artifacts:         arts,
 		ArtifactsRev:      artsRev,
 	}
-	if rec.Conv != nil && rec.Conv.Capture != nil {
-		snap.CardMessageID = rec.Conv.Capture.CardMessageID
-		snap.CardChatID = rec.Conv.Capture.CardChatID
+	if rec.Conv != nil {
+		snap.Room = rec.Conv.RoomView()
+		if rec.Conv.Capture != nil {
+			snap.CardMessageID = rec.Conv.Capture.CardMessageID
+			snap.CardChatID = rec.Conv.Capture.CardChatID
+		}
 	}
 	if rec.MinutesState == recordingwire.MinutesReady {
 		if m, merr := e.Store.ReadMinutes(string(rec.ID)); merr == nil && m != nil {
@@ -333,19 +390,21 @@ const (
 	captureEvProblem
 	captureEvStop
 	captureEvReminder
+	captureEvAttendance
 	captureEvError
 )
 
 type captureEvent struct {
-	kind    uint8
-	ready   recordingwire.CaptureReady
-	at      float64
-	line    recordingwire.CaptureLine
-	text    string
-	code    string
-	reason  string
-	minutes int
-	fatal   bool
+	kind       uint8
+	ready      recordingwire.CaptureReady
+	at         float64
+	line       recordingwire.CaptureLine
+	text       string
+	code       string
+	reason     string
+	attendance string
+	minutes    int
+	fatal      bool
 }
 
 // capturePeer implements audioPeer for an in-process CaptureFeed, delivering server-to-recorder frames in FIFO
@@ -412,6 +471,10 @@ func (p *capturePeer) dispatch(ev captureEvent) {
 	case captureEvReminder:
 		if p.cb.OnReminder != nil {
 			p.cb.OnReminder(ev.reason, ev.minutes)
+		}
+	case captureEvAttendance:
+		if p.cb.OnAttendance != nil {
+			p.cb.OnAttendance(ev.attendance)
 		}
 	case captureEvError:
 		if p.cb.OnError != nil {
@@ -532,6 +595,9 @@ func decodeCaptureEvent(v any) (captureEvent, bool) {
 		reason, _ := m["reason"].(string)
 		minutes, _ := asInt(m["minutes"])
 		return captureEvent{kind: captureEvReminder, reason: reason, minutes: minutes}, true
+	case "attendance":
+		attendance, _ := m["attendance"].(string)
+		return captureEvent{kind: captureEvAttendance, attendance: attendance}, true
 	case "error":
 		code, _ := m["code"].(string)
 		fatal, _ := m["fatal"].(bool)
@@ -770,6 +836,43 @@ func (f *captureFeed) Speaking(on bool, at float64, text string) error {
 		run.speaking(peer, on, at, text)
 	}
 	return nil
+}
+
+func (f *captureFeed) SetCanSpeak(canSpeak bool) {
+	f.mu.Lock()
+	closed := f.closed || f.peer.isClosed()
+	run, peer, s, rid := f.run, f.peer, f.s, f.rid
+	f.mu.Unlock()
+	if closed || run == nil {
+		return
+	}
+	if run.setCanSpeak(peer, canSpeak) {
+		s.event(context.WithoutCancel(s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": rid,
+			"changed":      []string{recordingwire.PartRoom},
+		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
+	}
+}
+
+// SetSpeakUnavailable keeps why the source cannot speak on the run, for the live view's room part (#28501).
+func (f *captureFeed) SetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	f.mu.Lock()
+	closed := f.closed || f.peer.isClosed()
+	run, peer, s, rid := f.run, f.peer, f.s, f.rid
+	f.mu.Unlock()
+	if closed || run == nil {
+		return
+	}
+	if run.setSpeakUnavailable(peer, why) {
+		s.event(context.WithoutCancel(s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": rid,
+			"changed":      []string{recordingwire.PartRoom},
+		})
+		s.meetingKick(rid) // the room is told whether it may be heard (roomRole)
+	}
 }
 
 func (f *captureFeed) End(at float64) error {

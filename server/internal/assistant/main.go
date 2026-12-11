@@ -20,14 +20,17 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/assistant/idleness"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
+	"github.com/nwverse/persona/server/internal/assistant/devupdate"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/nodeupdate"
+	"github.com/nwverse/persona/server/internal/assistant/owndb"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
@@ -157,8 +160,8 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 	if o.HostDataDir == "" {
 		o.HostDataDir = home
 	}
-	// Its own database, its data moved there once (owndb.go); the hub's while that cannot be yet.
-	if o.DatabaseURL, o.OnHubDatabase, err = builtinDatabase(ctx, home, cfg.DatabaseURL, provisionOwn, logger.Printf); err != nil {
+	// Its own database, its data moved there once (internal/assistant/owndb); the hub's while that cannot be yet.
+	if o.DatabaseURL, o.OnHubDatabase, err = owndb.BuiltinDatabase(ctx, home, cfg.DatabaseURL, owndb.ProvisionOwn, logger.Printf); err != nil {
 		return err
 	}
 	return run(ctx, build, o)
@@ -243,7 +246,7 @@ func moveConfig(hubDir, file string, drop []string, logf func(string, ...any)) (
 	if err != nil {
 		return nil, fmt.Errorf("configuration: %w (%s)", err, notStarting)
 	}
-	if _, err := readOwnConfig(file); err != nil { // the hello's sections (owner, Agents, kb, models: ownconfig.go)
+	if _, err := readOwnConfig(file); err != nil { // the hello's sections (owner, Agents, kb, models: ownconfig)
 		return nil, fmt.Errorf("configuration: %s: %w (%s)", file, err, notStarting)
 	}
 	return cfg, nil
@@ -270,7 +273,8 @@ type runOptions struct {
 	ExtConfig   *extmgr.Config
 	DatabaseURL string
 	// OnHubDatabase: DatabaseURL is the database the built-in manager shares with the hub (its data not moved into
-	// its own yet, owndb.go): it holds the move's lock share there while it runs, so another process's move waits.
+	// its own yet, internal/assistant/owndb): it holds the move's lock share there while it runs, so another
+	// process's move waits.
 	OnHubDatabase bool
 	// RotateSecretKey: the built-in manager's, whose secret.key started as a copy of the hub's, rotates it to a key
 	// of its own once it runs on its own database (keyrotate.go). A manager made in the app made its own.
@@ -326,12 +330,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	defer stop()
 	if o.OnHubDatabase {
 		// Still on the hub's database: the share of the move's lock while it runs, on a connection of its own let go
-		// last (after the database closes), so another process's move waits for it (owndb.go).
+		// last (after the database closes), so another process's move waits for it (internal/assistant/owndb).
 		share, err := db.HoldManagerShare(ctx, o.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("database: %w", err)
 		}
-		if movedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
+		if owndb.MovedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
 			share.Release()
 			return errors.New("database: its data moved into its own database meanwhile (or the hub's database cannot tell): the next start runs there")
 		}
@@ -340,7 +344,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		watched := make(chan struct{})
 		go func() {
 			defer close(watched)
-			holdShare(ctx, share, o.DatabaseURL, cancel, logf)
+			owndb.HoldShare(ctx, share, o.DatabaseURL, cancel, logf)
 		}()
 		defer func() { // after the database closed (deferred later): the watcher stopped, then the share goes
 			cancel()
@@ -504,7 +508,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext = extmgr.New(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
-		Store: database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token),
+		Store: database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
 		Logf: log.New(stderr, "extensions: ", log.LstdFlags).Printf,
 		Hub:  lazyHost{c: func() *bus.Client { return bh.Client() }, b: func() *BusHub { return bh }}, Devices: devs,
 		Assistant: func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -563,14 +567,14 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Lang:     func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone: func() string { return svc.userTZ() },
-		Pages:    pages})
+		Pages:    pages, LegacyUIPlaces: legacyUIPlacementFeed})
 	o.Errors.ext.Store(ext)
 	var stopForRestart func()
 	if managerRestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
 	}
 	bh = NewBusHub(BusOptions{ID: o.ID, Hub: hub, Token: token, HTTPClient: httpClient, Version: version, Deploy: deploy,
-		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database, Features: func() []string { return svc.moduleFeatures() },
+		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database,
 		Logf: logf, Devices: devs, Extensions: ext, StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.TokenFirst,
 		StopForRestart: stopForRestart})
 	if o.PendingRestart != nil {
@@ -597,10 +601,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	svc.running.Store(&ctx)
 	svc.setWriterLeaseLostHandler(stop)
 	svc.SetExtensions(ext) // the connectors', Cua's and ego's tools, in this process (fleet_tools.go)
-	// When the north star's recording began (north_star.go).
-	go svc.northStarStarted(ctx)
+	// When the north star's recording began (northstar/north_star.go).
+	go svc.northStar().RecordingStarted(ctx)
 	if o.Ready != nil {
-		o.Ready(func(ctx context.Context) (bool, string) { return managerIdle(ctx, bh, svc, ext) })
+		o.Ready(func(ctx context.Context) idleness.Report { return managerIdle(ctx, bh, svc, ext) })
 	}
 	logf("connecting to %s as %s", hub, o.ID)
 	// Keep devices and extensions alive while bh.Run drains in-flight scheduled tasks and relay handlers on SIGTERM,
@@ -633,7 +637,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				if err := managerupdate.MarkReady(home, build); err != nil {
 					logf("manager update readiness: %v", err)
 				}
-				image = followDevelopment(ctx, updateDir, o.HostDataDir, build, devs, func(ctx context.Context) (bool, string) {
+				image = devupdate.Follow(ctx, updateDir, o.HostDataDir, build, devs, func(ctx context.Context) idleness.Report {
 					return managerIdle(ctx, bh, svc, ext)
 				}, logf, activeDatabase)
 				if image != nil {

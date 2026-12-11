@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const piSID = "01a19a98-f2eb-707e-a8ce-b771b9fd5ed6"
+const piSID = "01a10000-0000-7000-8000-0000000000e1"
 
 // piPaneAgent is a pi in a herdr pane as herdr lists it; with file, as herdr's pi integration reports its session.
 func piPaneAgent(pane, cwd, file string) map[string]any {
@@ -40,15 +40,14 @@ func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *RuntimeHost) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	rh := NewRuntimeHost("test", filepath.Join(dir, "r.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "r.sock"))
 	rh.logger = log.New(io.Discard, "", 0)
 	n.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := rh.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimeSock = rh.path
 	rh.attach(n)
 	return n, f, home, rh
 }

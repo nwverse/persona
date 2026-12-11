@@ -29,6 +29,8 @@ const (
 	// ringLate is how late the clock may still ring (the manager was down at the time); later in the meeting's slot a
 	// push says the time has come instead, and after the slot nothing is sent.
 	ringLate = 10 * time.Minute
+	// ringAttemptTimeout gives an admitted call time to open its conversation and receive the Hub's ring receipt.
+	ringAttemptTimeout = time.Minute
 	// briefMax bounds the review in the call conversation's first message (bytes).
 	briefMax = 16000
 	// briefItemMax bounds one line of a page in it (runes).
@@ -67,7 +69,7 @@ func (s *service) meetingLoop(ctx context.Context) error {
 	}
 	t := time.NewTicker(clockTick)
 	defer t.Stop()
-	for {
+	for ctx.Err() == nil {
 		s.meetingClock(ctx)
 		select {
 		case <-ctx.Done():
@@ -75,6 +77,7 @@ func (s *service) meetingLoop(ctx context.Context) error {
 		case <-t.C:
 		}
 	}
+	return nil
 }
 
 // booked is the newest review while its meeting is booked, with the meeting's to-do as it is now (it may be done
@@ -118,6 +121,9 @@ func (s *service) recordFor(ctx context.Context, r assistantwire.WeeklyReview, a
 func (s *service) meetingClock(ctx context.Context) {
 	s.callMu.Lock()
 	defer s.callMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	r, t, ok, err := s.booked(ctx)
 	if err != nil {
 		s.logf("meeting: %v", err)
@@ -146,7 +152,10 @@ func (s *service) meetingClock(ctx context.Context) {
 		s.remind(ctx, r, &rec)
 	}
 	if rec != before {
-		if err := s.records().putMeeting(ctx, rec); err != nil {
+		// Keep the receipt of an in-flight ring so re-enabling does not ring the same meeting again.
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		defer cancel()
+		if err := s.records().putMeeting(writeCtx, rec); err != nil {
 			s.logf("meeting: keep its record: %v", err)
 		}
 	}
@@ -185,6 +194,9 @@ func (s *service) remind(ctx context.Context, r assistantwire.WeeklyReview, rec 
 // hours.
 func (s *service) timeHasCome(ctx context.Context, r assistantwire.WeeklyReview, rec *meetingRecord, alert bool) {
 	l, loc := s.lang(ctx), s.port.Location(ctx)
+	if alert && s.quietNow(ctx, loc) {
+		alert = false
+	}
 	s.push(ctx, r, "time:"+rec.At, i18n.T(l, "weekly-review.time_push_title", i18n.Args{"week": s.weekOf(r, loc)}),
 		i18n.T(l, "weekly-review.time_push_body"), alert)
 	rec.State = assistantwire.WeeklyReviewMeetingCallNotified
@@ -194,31 +206,45 @@ func (s *service) timeHasCome(ctx context.Context, r assistantwire.WeeklyReview,
 // chose notifications only, it is inside the to-dos' or the calls' quiet hours, another call is on, or no iPhone took
 // it.
 func (s *service) ringMeeting(ctx context.Context, r assistantwire.WeeklyReview, rec *meetingRecord) {
-	if settingsOf(s.port.Setting(ctx)).Call != assistantwire.WeeklyReviewCallModeRing {
+	mode := settingsOf(s.port.Setting(ctx)).Call
+	if ctx.Err() != nil {
+		return
+	}
+	if mode != assistantwire.WeeklyReviewCallModeRing {
 		s.timeHasCome(ctx, r, rec, true)
 		return
 	}
-	res, err := s.call(ctx, r)
+	// The Hub can take a ring before replying. Join the admitted call through its receipt on disable.
+	ringCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ringAttemptTimeout)
+	defer cancel()
+	res, err := s.call(ringCtx, r)
 	switch {
+	case res.ID != "":
+		rec.Call, rec.State = res.ID, assistantwire.WeeklyReviewMeetingCallRinging
+	case ctx.Err() != nil:
 	case err != nil:
 		s.logf("meeting: call for %s: %v", r.ID, err)
 		s.timeHasCome(ctx, r, rec, true)
-	case res.ID == "":
-		s.timeHasCome(ctx, r, rec, !res.Quiet)
 	default:
-		rec.Call, rec.State = res.ID, assistantwire.WeeklyReviewMeetingCallRinging
+		s.timeHasCome(ctx, r, rec, !res.Quiet)
 	}
 }
 
 // call has the core ring for review r now, unless it is inside the to-dos' quiet hours (Quiet).
 func (s *service) call(ctx context.Context, r assistantwire.WeeklyReview) (modapi.WeeklyReviewCallResult, error) {
 	l, loc := s.lang(ctx), s.port.Location(ctx)
-	if start, end, ok := s.port.QuietHours(ctx); ok && inQuiet(s.now().In(loc), start, end) {
+	if s.quietNow(ctx, loc) {
 		return modapi.WeeklyReviewCallResult{Quiet: true}, nil
 	}
 	week := s.weekOf(r, loc)
 	return s.port.CallMeeting(ctx, modapi.WeeklyReviewCall{Review: r.ID, Title: i18n.T(l, "weekly-review.call_title"),
-		Topic: i18n.T(l, "weekly-review.call_topic", i18n.Args{"week": week}), Brief: s.brief(l, loc, r)})
+		Topic: i18n.T(l, "weekly-review.call_topic", i18n.Args{"week": week}), Brief: s.brief(l, s.port.AssistantName(ctx), loc, r)})
+}
+
+// quietNow says whether the current time in loc falls inside the owner's configured quiet hours.
+func (s *service) quietNow(ctx context.Context, loc *time.Location) bool {
+	start, end, ok := s.port.QuietHours(ctx)
+	return ok && inQuiet(s.now().In(loc), start, end)
 }
 
 // inQuiet says whether at falls in the quiet hours [start, end) (minutes after local midnight; start after end spans
@@ -322,15 +348,16 @@ func (s *service) callState(ctx context.Context, r assistantwire.WeeklyReview, a
 	return rec.State
 }
 
-// brief is the call conversation's first message: the review as the call walks through it, in the owner's language.
-func (s *service) brief(l i18n.Lang, loc *time.Location, r assistantwire.WeeklyReview) string {
+// brief is the call conversation's first message: the review as the call walks through it, in the owner's language;
+// name is what the owner calls the assistant ("" is Persona).
+func (s *service) brief(l i18n.Lang, name string, loc *time.Location, r assistantwire.WeeklyReview) string {
 	period := ""
 	from, err1 := time.Parse(time.RFC3339, r.From)
 	to, err2 := time.Parse(time.RFC3339, r.To)
 	if err1 == nil && err2 == nil {
 		period = from.In(loc).Format(time.DateOnly) + " – " + to.Add(-time.Nanosecond).In(loc).Format(time.DateOnly)
 	}
-	in := prompts.WeeklyReviewMeetingBrief{Language: languageName(l), Title: r.Title, Period: period}
+	in := prompts.WeeklyReviewMeetingBrief{Language: languageName(l), Assistant: name, Title: r.Title, Period: period}
 	size := 0
 	for _, p := range r.Pages {
 		page := prompts.WeeklyReviewMeetingBriefPage{Title: p.Title, Lead: p.Lead, Script: p.Script}

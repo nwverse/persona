@@ -49,6 +49,7 @@ const (
 
 type usageWindowsState struct {
 	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	localFileScan      sync.Mutex // a slow filesystem must not leave a new outstanding read on every round
 	restore            sync.Once
 	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
 	mu                 sync.Mutex
@@ -141,6 +142,7 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode usageRefreshMod
 	homes := n.usageWindowCodexHomes()
 	claudeDirs := n.usageWindowClaudeDirs()
 	found := n.collectUsageWindowsWithClaudeDirs(time.Now(), homes, claudeDirs)
+	maps.Copy(found, n.collectLocalUsageFiles(ctx, time.Now()))
 	collectCodexAppUsage(ctx, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, prevAccounts, found, mode)
@@ -184,6 +186,7 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 		view := maps.Clone(st.accounts)
 		at := st.at
 		st.mu.Unlock()
+		n.backfillAgyWrapperLaunchers(view)
 		return formatUsageSnapshot(view, at)
 	}
 	gen := st.scanGen
@@ -210,6 +213,7 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 	if scanned {
 		n.persistUsageWindows()
 	}
+	n.backfillAgyWrapperLaunchers(view)
 	return formatUsageSnapshot(view, at)
 }
 
@@ -224,7 +228,11 @@ func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) p
 	out := proto.UsageSnapshot{Enabled: true, CollectedAt: at, Accounts: []proto.UsageNodeAccount{}}
 	for _, k := range keys {
 		a := view[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && len(a.Windows) == 0 && a.Balance == nil {
+			continue
+		}
 		sanitizeClaudeDetailsAccount(&a)
+		normalizeAgyUsageTitle(&a.UsageAccount)
 		out.Accounts = append(out.Accounts, a)
 	}
 	return out
@@ -241,6 +249,9 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 	}
 	for k, a := range found {
 		previous, hadPrev := out[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && hadPrev && !a.SampledAt.After(previous.SampledAt) {
+			continue
+		}
 		if previous.AccountKey != "" && a.AccountKey == "" && !a.SampledAt.After(previous.SampledAt) {
 			continue
 		}
@@ -251,6 +262,7 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 				continue
 			}
 			a.Name, a.Plan, a.AccountKey = previous.Name, previous.Plan, previous.AccountKey
+			a.AccountLabel = previous.AccountLabel
 		}
 		// Preserve a carried Claude tier on an unnamed status-line drop across repeated refreshes and CLI sample
 		// expiry while its active plan window still identifies the same account. Named drops (Details != nil) own
@@ -262,8 +274,12 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 				a.Name = claudeAccountName(previous.Plan)
 			}
 		}
+		if len(a.Launchers) == 0 && len(previous.Launchers) > 0 {
+			a.Launchers = previous.Launchers
+		}
 		out[k] = a
 	}
+	boundLocalUsageFiles(out)
 	carryClaudeCLIPlansToStatus(out)
 	return out
 }
@@ -292,6 +308,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.Provider = strings.TrimSpace(a.Provider)
 	a.Name = strings.TrimSpace(a.Name)
 	a.Plan = strings.TrimSpace(a.Plan)
+	a.AccountLabel = cleanAgyText(a.AccountLabel, 128)
 	if a.Provider == "" || len(a.Provider) > 64 || a.Name == "" || len(a.Name) > 128 || len(a.Plan) > 128 || len(accountKey) > 128 ||
 		!validUsageSampleTime(a.SampledAt, now) ||
 		a.Windows == nil || len(a.Windows) > 32 {
@@ -321,7 +338,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	n.restoreUsageWindows(now)
 	st := &n.usageWin
 	skipLocalStatus := false
-	if isBuiltinAgy && accountKey == "" && strings.EqualFold(a.Name, "Antigravity") {
+	if isBuiltinAgy && accountKey == "" && agyUsageLabel(a) == "" {
 		st.mu.Lock()
 		if st.off {
 			st.mu.Unlock()
@@ -356,7 +373,7 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 				st.mu.Unlock()
 				return
 			}
-		case accountKey == "" && strings.EqualFold(a.Name, "Antigravity"):
+		case accountKey == "" && agyUsageLabel(a) == "":
 			// Preserve an existing modern verified/named built-in runtime:agy snapshot across transient GetUserStatus
 			// failures (or tier-only placeholder responses) without forging a newer timestamp or duplicate entry.
 			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {

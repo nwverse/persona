@@ -1,4 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { AgentCommunicationScopesCard } from './AgentCommunicationScopesCard';
+import type { ClientModel } from '../models/ClientModel';
 import { PhoneTodoStartSection } from './PhoneTodoStartSection';
 import { TodoWorkspace, TodoWorkspaceItem } from '../models/TodoWorkspace';
 import { PhoneTodoDetailEditor } from '../models/PhoneTodoDetailEditor';
@@ -36,6 +38,11 @@ export struct PhoneTodoDetailForm {
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Local private autoReviewExpanded: boolean = false;
   @Local private autoReviewExpandedKey: string = '';
+
+  @Computed get communicationOwner(): ClientModel | undefined {
+    if (!this.workspace.selected.id || this.workspace.targetGone) return undefined;
+    return this.workspace.captureBatchOwner()?.client;
+  }
 
   private autoReviewScopeKey(): string {
     return [this.workspace.selected.manager, this.workspace.selected.id, this.workspace.selected.autoReview?.id || ''].join('|');
@@ -106,7 +113,8 @@ export struct PhoneTodoDetailForm {
     return extractTodoDetailDeliverables(Wire.parse(this.workspace.selected.raw), this.workspace.selected.ask);
   }
   private canChange(field: string): boolean {
-    return this.workspace.detailEditable() && !this.workspace.saving && !this.editor.unavailable.includes(field);
+    return this.workspace.detailEditable() && !this.workspace.saving && !this.editor.unavailable.includes(field) &&
+      !(field === 'title' && this.workspace.selected.scheduleOnly);
   }
   private created(): string {
     const formatted = phoneWhenText(this.workspace.selected.createdAt, this.now, this.locale);
@@ -747,6 +755,12 @@ export struct PhoneTodoDetailForm {
   build() {
     Column({space:Tokens.spaceL}) {
       this.summary()
+      if (this.communicationOwner) {
+        AgentCommunicationScopesCard({
+          model: this.communicationOwner!, showSwitch: false, collapsible: true, todoId: this.workspace.selected.id,
+          managerOverride: this.workspace.selected.manager || this.workspace.ownerManagerId()
+        })
+      }
       if (this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend || this.deliverableLinks().length > 0) {
         this.conclusionSection()
       }
@@ -771,7 +785,7 @@ export struct PhoneTodoDetailForm {
             .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).padding({left:20,right:20,bottom:8})
         }
         this.rule(60);this.choiceRow('priority')
-        this.rule(60);this.choiceRow('project')
+        if (!this.workspace.usesPersonalTodos()) { this.rule(60);this.choiceRow('project') }
       }.width('100%').backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius})
         .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark)).clip(true)

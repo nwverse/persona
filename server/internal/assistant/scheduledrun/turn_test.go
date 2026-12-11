@@ -10,16 +10,26 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func turnErrorPtr(err string) *string { return &err }
+
+func rebuiltTurnBaseline(err *string) Baseline {
+	return NewRebuiltBaseline(NewBaseline("", true, err).PreviousTurnErrorHash())
+}
+
 type fakeTurnHost struct {
-	mu        sync.Mutex
-	session   proto.Session
-	items     []proto.Item
-	transient bool
+	mu             sync.Mutex
+	session        proto.Session
+	items          []proto.Item
+	transient      bool
+	lastUnreadable bool
 }
 
 func (h *fakeTurnHost) LastItem(context.Context, string, string) (proto.Item, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.lastUnreadable {
+		return proto.Item{}, false
+	}
 	if len(h.items) == 0 {
 		return proto.Item{}, true
 	}
@@ -50,9 +60,19 @@ func (h *fakeTurnHost) set(session proto.Session, transient bool, items ...proto
 	h.mu.Unlock()
 }
 
+func (h *fakeTurnHost) setLastUnreadable(unreadable bool) {
+	h.mu.Lock()
+	h.lastUnreadable = unreadable
+	h.mu.Unlock()
+}
+
 func waitForTurn(t *testing.T, host *fakeTurnHost, baseline Baseline) (ended, ran bool) {
+	return waitForTurnRebuild(t, host, baseline, false)
+}
+
+func waitForTurnRebuild(t *testing.T, host *fakeTurnHost, baseline Baseline, rebuilt bool) (ended, ran bool) {
 	t.Helper()
-	watcher := NewTurnWatcher(host, time.Second, false, baseline, "turn_duration")
+	watcher := NewTurnWatcher(host, time.Second, rebuilt, baseline, "turn_duration")
 	done := make(chan struct{})
 	go func() {
 		ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
@@ -109,7 +129,7 @@ func TestImmediateTerminalItemFollowsPreSendBaseline(t *testing.T) {
 		name     string
 		baseline Baseline
 	}{
-		{name: "existing conversation", baseline: NewBaseline("old", true)},
+		{name: "existing conversation", baseline: NewBaseline("old", true, new(string))},
 		{name: "new conversation", baseline: NewConversationBaseline()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +144,166 @@ func TestImmediateTerminalItemFollowsPreSendBaseline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPreviousTurnErrorDoesNotEndAtNewPrompt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const oldError = "API Error: 503 from the previous turn"
+		oldItem := proto.Item{ID: "old", Role: "assistant", Kind: proto.KindText, Text: oldError}
+		prompt := proto.Item{ID: "prompt", Role: "user", Kind: proto.KindText, Text: "Run now"}
+		host := &fakeTurnHost{session: proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle,
+			Assistant: true, TurnError: oldError}, items: []proto.Item{oldItem}}
+		watcher := NewTurnWatcher(host, time.Second, false, NewBaseline("old", true, turnErrorPtr(oldError)), "turn_duration")
+		done := make(chan struct{})
+		var ended, ran bool
+		go func() {
+			ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(time.Second)
+		// The new prompt is visible, but the session still carries the previous stopped turn's error.
+		host.set(proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle,
+			Assistant: true, TurnError: oldError}, false, oldItem, prompt)
+		<-time.After(2 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("previous turn error settled the new prompt before startup")
+		default:
+		}
+		host.set(proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking,
+			Assistant: true, Starting: true, TurnError: oldError}, false, oldItem, prompt)
+		<-time.After(2 * time.Second)
+		host.set(proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true}, false,
+			oldItem, prompt, proto.Item{ID: "thinking", Role: "assistant", Kind: proto.KindThinking})
+		<-time.After(2 * time.Second)
+		host.set(proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true}, false,
+			oldItem, prompt, proto.Item{ID: "answer", Role: "assistant", Kind: proto.KindText, Text: "Completed"})
+		<-time.After(4 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("real answer did not end the delayed-start turn")
+		}
+		if !ended || !ran {
+			t.Fatalf("Wait = (%v, %v), want (true, true)", ended, ran)
+		}
+	})
+}
+
+func TestFastFailureBeforeFirstPollUsesPreSendError(t *testing.T) {
+	const oldError = "API Error: 503 from the previous turn"
+	const newError = "API Error: 401 from the new turn"
+	for _, tc := range []struct {
+		name     string
+		baseline Baseline
+		rebuilt  bool
+	}{
+		{name: "existing conversation without previous error", baseline: NewBaseline("old", true, new(string))},
+		{name: "existing conversation with different previous error", baseline: NewBaseline("old", true, turnErrorPtr(oldError))},
+		{name: "rebuilt without previous error", baseline: rebuiltTurnBaseline(new(string)), rebuilt: true},
+		{name: "rebuilt with different previous error", baseline: rebuiltTurnBaseline(turnErrorPtr(oldError)), rebuilt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				prompt := proto.Item{ID: "prompt", Role: "user", Kind: proto.KindText, Text: "Run now"}
+				host := &fakeTurnHost{session: proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle,
+					Assistant: true, TurnError: newError}, items: []proto.Item{prompt}}
+				ended, ran := waitForTurnRebuild(t, host, tc.baseline, tc.rebuilt)
+				if !ended || ran {
+					t.Fatalf("Wait = (%v, %v), want (true, false)", ended, ran)
+				}
+			})
+		})
+	}
+}
+
+func TestRebuiltWatchPreviousTurnErrorDoesNotEndAtPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		baseline func(*string) Baseline
+	}{
+		{name: "durable pre-send evidence", baseline: rebuiltTurnBaseline},
+		{name: "legacy watch without error evidence", baseline: func(*string) Baseline { return Baseline{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const oldError = "API Error: 503 from the previous turn"
+				oldItem := proto.Item{ID: "old", Role: "assistant", Kind: proto.KindText, Text: oldError}
+				prompt := proto.Item{ID: "prompt", Role: "user", Kind: proto.KindText, Text: "Run now"}
+				host := &fakeTurnHost{session: proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle,
+					Assistant: true, TurnError: oldError}, items: []proto.Item{oldItem, prompt}}
+				watcher := NewTurnWatcher(host, time.Second, true, tc.baseline(turnErrorPtr(oldError)), "turn_duration")
+				done := make(chan struct{})
+				var ended, ran bool
+				go func() {
+					ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
+					close(done)
+				}()
+				synctest.Wait()
+				<-time.After(3 * time.Second)
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("rebuilt watch settled the visible new prompt before startup")
+				default:
+				}
+				host.set(proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking,
+					Assistant: true, Starting: true, TurnError: oldError}, false, oldItem, prompt)
+				<-time.After(2 * time.Second)
+				host.set(proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true}, false,
+					oldItem, prompt, proto.Item{ID: "thinking", Role: "assistant", Kind: proto.KindThinking})
+				<-time.After(2 * time.Second)
+				host.set(proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true}, false,
+					oldItem, prompt, proto.Item{ID: "answer", Role: "assistant", Kind: proto.KindText, Text: "Completed"})
+				<-time.After(4 * time.Second)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("real answer did not end the rebuilt delayed-start turn")
+				}
+				if !ended || !ran {
+					t.Fatalf("Wait = (%v, %v), want (true, true)", ended, ran)
+				}
+			})
+		})
+	}
+}
+
+func TestRebuiltWatchWithoutPreSendErrorBoundsFastFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prompt := proto.Item{ID: "prompt", Role: "user", Kind: proto.KindText, Text: "Run now"}
+		host := &fakeTurnHost{session: proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle,
+			Assistant: true, TurnError: "API Error: 401 before the first poll"}, items: []proto.Item{prompt}}
+		watcher := NewTurnWatcher(host, time.Second, true, Baseline{}, "turn_duration")
+		done := make(chan struct{})
+		var ended, ran bool
+		go func() {
+			ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(10 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("untracked error did not receive its compatibility grace")
+		default:
+		}
+		<-time.After(52 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("untracked fast failure held the rebuilt watch beyond its bounded grace")
+		}
+		if !ended || ran {
+			t.Fatalf("Wait = (%v, %v), want (true, false)", ended, ran)
+		}
+	})
 }
 
 func TestTransientRecoveryHoldsUntilFinalAnswer(t *testing.T) {
@@ -295,6 +475,119 @@ func TestToolResultMediaKeepsWatchOpen(t *testing.T) {
 		case <-done:
 		default:
 			t.Fatal("final assistant reply did not end the watch")
+		}
+	})
+}
+
+func TestUnreadableNewestItemDoesNotCountAsIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeTurnHost{}
+		working := proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true}
+		idle := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true}
+		host.set(working, false, proto.Item{ID: "p1", Role: "user", Kind: proto.KindText, Text: "Run"})
+
+		watcher := NewTurnWatcher(host, time.Second, false, Baseline{}, "turn_duration")
+		done := make(chan struct{})
+		var ended, ran bool
+		go func() {
+			ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(time.Second)
+		synctest.Wait()
+
+		host.set(idle, false, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done."})
+		host.setLastUnreadable(true)
+		<-time.After(4 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("unreadable newest item was counted as an unchanged idle turn")
+		default:
+		}
+
+		host.setLastUnreadable(false)
+		<-time.After(3 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("readable unchanged idle turn did not end the watch")
+		}
+		if !ended || !ran {
+			t.Fatalf("Wait = (%v, %v), want (true, true)", ended, ran)
+		}
+	})
+}
+
+func TestPersistentUnreadableItemsEndAtTheUnknownBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeTurnHost{}
+		working := proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true}
+		idle := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true}
+		host.set(working, false, proto.Item{ID: "p1", Role: "user", Kind: proto.KindText, Text: "Run"})
+		watcher := NewTurnWatcher(host, time.Second, false, Baseline{}, "turn_duration")
+		done := make(chan struct{})
+		go func() {
+			watcher.Wait(context.Background(), "server", "s1", nil)
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(time.Second)
+		host.set(idle, false, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done."})
+		host.setLastUnreadable(true)
+		<-time.After(8 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("persistent unknown item reads held the watch past its bounded grace")
+		}
+	})
+}
+
+func TestNeedsYouFollowedByNewToolWorkStaysOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := &fakeTurnHost{}
+		working := proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true}
+		blocked := proto.Session{SessionID: "s1", Status: proto.StatusBlocked, State: proto.StateNeedsYou, Assistant: true}
+		idle := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, Assistant: true}
+		host.set(working, false, proto.Item{ID: "p1", Role: "user", Kind: proto.KindText, Text: "Run"})
+
+		watcher := NewTurnWatcher(host, time.Second, false, Baseline{}, "turn_duration")
+		done := make(chan struct{})
+		var ended, ran bool
+		go func() {
+			ended, ran = watcher.Wait(context.Background(), "server", "s1", nil)
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(time.Second)
+		synctest.Wait()
+
+		host.set(blocked, false, proto.Item{ID: "tu1", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c1"})
+		<-time.After(time.Second) // first NeedsYou poll records tu1
+		synctest.Wait()
+		host.set(blocked, false, proto.Item{ID: "tu2", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2"})
+		<-time.After(time.Second) // second NeedsYou poll sees new work instead of ending
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("new tool work after the first NeedsYou poll ended the watch")
+		default:
+		}
+
+		host.set(idle, false, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Finished."})
+		<-time.After(3 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("final answer did not end the watch after work resumed")
+		}
+		if !ended || !ran {
+			t.Fatalf("Wait = (%v, %v), want (true, true)", ended, ran)
 		}
 	})
 }

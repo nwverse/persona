@@ -81,14 +81,34 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
 
     nonisolated struct Dispatch: Decodable, Hashable, Sendable {
         var quotaNote: String?
-        enum CodingKeys: String, CodingKey { case quotaNote = "quota_note" }
+        var tier: String?
+        var launcher: String?
+
+        enum CodingKeys: String, CodingKey {
+            case quotaNote = "quota_note", tier, launcher
+        }
+    }
+
+    /// The hub's launch snapshot, available before the resulting Agent appears. Read-only, like dispatch.
+    nonisolated struct ResolvedLaunch: Decodable, Hashable, Sendable {
+        var preset: String?
+        var presetDisplayName: String?
+        var agent: String?
+        var runtime: String?
+        var launcher: String?
+
+        enum CodingKeys: String, CodingKey {
+            case preset, agent, runtime
+            case presetDisplayName = "preset_display_name", launcher = "legacy_launcher"
+        }
     }
 
     var dispatch: Dispatch?
+    var resolved: ResolvedLaunch?
 
     enum CodingKeys: String, CodingKey {
         case title, prompt, machine, cwd, launcher, model, effort, permission, ultracode, readonly, why, error, queue, brief, schedule, dispatch, skipped
-        case after, prerequisites
+        case after, prerequisites, resolved
         case todoID = "todo_id", scheduleTitle = "schedule_title", tier, continues, errorCode = "error_code", errorArgs = "error_args", retryWith = "retry_with", coveredBy = "covered_by"
     }
 
@@ -150,6 +170,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         skipped = (try? c.decodeIfPresent(Bool.self, forKey: .skipped)) ?? nil
         coveredBy = (try? c.decodeIfPresent(PlanTaskCoveredBy.self, forKey: .coveredBy)) ?? nil
         dispatch = try? c.decodeIfPresent(Dispatch.self, forKey: .dispatch)
+        resolved = try? c.decodeIfPresent(ResolvedLaunch.self, forKey: .resolved)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -429,6 +450,13 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// `resumed` (picked up again). Anything else, or none, reads as created (the web's `feedWake`).
     var wake: String? { string("wake") }
 
+    /// `task`: launch binding recorded by the hub before a directly started Agent has a session.
+    var dispatchPreset: String? { string("preset") }
+    var dispatchPresetDisplayName: String? { string("preset_display_name") }
+    var dispatchAgent: String? { string("agent") }
+    var dispatchRuntime: String? { string("runtime") }
+    var dispatchLauncher: String? { string("launcher") }
+
     /// `answered`: what the card asked and the user's answer, a line each (the collapsed row).
     var question: String? { string("question") }
     var answer: String? { string("answer") }
@@ -525,6 +553,8 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// `routed`: Persona wrote it to the task's agent (agent_send with a task, agent_interrupt's then, a rework; #1542), so
     /// it is drawn folded as Persona's (`AgentSentLine`), never as the user's bubble. What the user sent has no `from`.
     var sentByPersona: Bool { kind == .routed && string("from") == "assistant" }
+    var inboxForwardStatus: String? { sentByPersona ? string("todo_forward_status") : nil }
+    var inboxForwardItemID: String? { string("inbox_item") }
 
     /// `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
     /// reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact

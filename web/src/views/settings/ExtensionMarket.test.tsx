@@ -216,7 +216,7 @@ describe("MarketCatalog header Manage markets entry (#14958)", () => {
 });
 
 describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
-  const reason = "这个扩展需要更新版本的 hub，请先更新 hub（需要 >=300，现在是 100）";
+  const reason = "这个扩展需要更新版本的 Persona 服务器，请先更新 Persona 服务器（需要 >=300，现在是 100）";
   const entry = (extra: Partial<CatalogItem> = {}): CatalogItem => ({
     market: "official",
     market_name: "官方扩展",
@@ -449,5 +449,40 @@ describe("ExtensionMarket unified filter pills and installed Open settings loop 
     act(() => root.render(<MarketItem market="official" id="cua" onBack={() => {}} onInstalled={() => {}} />));
     await flush();
     expect(host.querySelector('[data-testid="market-item-open-settings"]')).toBeNull();
+  });
+});
+
+describe("ExtensionMarket localized tags", () => {
+  it("renders hub-localized tags in both MarketCatalog and MarketItem", async () => {
+    const enItem: CatalogItem = {
+      market: "official",
+      market_name: "Official extensions",
+      id: "disklessly",
+      name: "Disklessly Storage",
+      version: "1.0.0",
+      tags: ["Disklessly", "Disk cleanup", "AI chat", "Cloud drive"],
+    };
+    catalog.value = { markets: [market("official")], extensions: [enItem] } satisfies Catalog;
+
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
+    await flush();
+    for (const tag of enItem.tags!) {
+      expect(host.textContent).toContain(tag);
+    }
+    expect(host.textContent).not.toContain("硬盘清理");
+
+    const jaItem: CatalogItem = {
+      ...enItem,
+      name: "Disklessly ストレージ",
+      tags: ["Disklessly", "ディスク整理", "AI チャット", "クラウドドライブ"],
+    };
+    catalog.value = { markets: [market("official")], extensions: [jaItem] } satisfies Catalog;
+
+    act(() => root.render(<MarketItem market="official" id="disklessly" onBack={() => {}} onInstalled={() => {}} />));
+    await flush();
+    for (const tag of jaItem.tags!) {
+      expect(host.textContent).toContain(tag);
+    }
+    expect(host.textContent).not.toContain("硬盘清理");
   });
 });

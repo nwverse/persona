@@ -9,6 +9,8 @@ import { isHubModuleAllowed, RECORDING_MODULE_FEATURE } from './HubModules.ts';
 
 export type SettingsV2GroupId = 'preferences' | 'intelligence' | 'capabilities' | 'system';
 
+export type SettingsV2AccessMode = 'unpaired' | 'demo' | 'offline' | 'paired';
+
 export type SettingsV2CategoryId =
   | 'general'
   | 'appearance'
@@ -94,7 +96,6 @@ export interface SettingsV2SearchResults {
 }
 
 export interface SettingsV2AssistantSnapshot {
-  settings_v2?: boolean;
   todos_v2?: boolean;
   memory_dreaming?: boolean;
   agents_highlights?: boolean;
@@ -195,7 +196,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'assistant': return ['assistant', '助手', 'アシスタント', 'profile', 'avatar', '头像', 'アバター', 'managers', '多助手'];
     case 'memory': return ['memory', '记忆', 'メモリ', 'about me', 'notes', '关于我', '私について', 'weekly review', '每周回顾'];
     case 'knowledge': return ['knowledge', '知识库', 'ナレッジ', 'topics', 'documents', '主题'];
-    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', 'model-led', '自主'];
+    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
     case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
@@ -233,6 +234,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['light', 'dark', 'scheme', '浅色', '深色', 'ダーク', 'ライト'] },
   { id: 'phone_agent_layout', category: 'appearance', titleKey: 'phone_agent_layout', assistantScoped: false, requiresPairedHub: false,
     searchTerms: ['agents list layout', 'list display', '列表样式', 'レイアウト'] },
+  { id: 'phone_look_conversation_layout', category: 'appearance', titleKey: 'phone_look_conversation_layout', assistantScoped: false,
+    requiresPairedHub: false, searchOnly: true, searchTerms: ['conversation layout', 'topics', 'more menu', '会话布局', '话题', '会話レイアウト', 'トピック'] },
 
   // Preferences > Notifications (single-entry category routing directly to 'notifications')
   { id: 'notifications', category: 'notifications', titleKey: 'notifications', assistantScoped: false, requiresPairedHub: false,
@@ -268,7 +271,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'triage', category: 'automation', titleKey: 'triage', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['triage', 'session triage', '会话分流', 'トリアージ'] },
   { id: 'phone_agent_followup', category: 'automation', titleKey: 'phone_agent_followup', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'model-led', 'manual mark as read', '跟进', '编排', '全自主', '手动标为已读', 'フォローアップ', 'オーケストレーション'] },
+    searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'manual mark as read', '跟进', '编排', '全自主', '手动标为已读', 'フォローアップ', 'オーケストレーション'] },
   { id: 'assistant_watches', category: 'automation', titleKey: 'assistant_watches_title', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['watches', 'watching for you', '盯事', '持续关注', '監視'] },
 
@@ -338,7 +341,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'phone', category: 'devices', titleKey: 'phone', assistantScoped: false, requiresPairedHub: true,
     searchTerms: ['this phone', 'phone data', '本机', 'この端末'] },
   { id: 'phone_pairing', category: 'devices', titleKey: 'phone_pairing', assistantScoped: false, requiresPairedHub: false,
-    searchTerms: ['pairing', 'pair', '配对', 'ペアリング'] },
+    searchTerms: ['pairing', 'pair', 'hub', 'connect', '配对', '连接', 'ペアリング', '接続'] },
   { id: 'diagnostics', category: 'devices', titleKey: 'diagnostics', assistantScoped: false, requiresPairedHub: false,
     searchTerms: ['diagnostics', 'connection diagnostics', '诊断', '診断'] },
   { id: 'node_update', category: 'devices', titleKey: 'admin_node_update', assistantScoped: false, requiresPairedHub: true,
@@ -377,7 +380,6 @@ function readRecordString(raw: Record<string, Object>, key: string): string | un
 export function assistantSnapshotFromRecord(raw?: Record<string, Object> | null): SettingsV2AssistantSnapshot {
   if (!raw) return {};
   return {
-    settings_v2: readRecordBool(raw, 'settings_v2'),
     todos_v2: readRecordBool(raw, 'todos_v2'),
     memory_dreaming: readRecordBool(raw, 'memory_dreaming'),
     agents_highlights: readRecordBool(raw, 'agents_highlights'),
@@ -423,18 +425,20 @@ export function hubUpdatePayloadFromRecord(raw?: Record<string, Object> | null):
 }
 
 /**
- * Returns `true` only when `assistant.settings_v2` is strictly `true`.
- * False, null, or undefined preserves legacy Settings UI unchanged.
+ * Classifies the active Settings connection state into a closed set across all four client states:
+ * - `demo`: local interactive demo workspace
+ * - `unpaired`: no paired Hub profile yet
+ * - `offline`: paired Hub currently unreachable
+ * - `paired`: paired Hub connected
  */
-export function isSettingsV2Enabled(assistantState?: SettingsV2AssistantSnapshot | null): boolean {
-  return assistantState?.settings_v2 === true;
-}
-
-/**
- * Raw record convenience helper matching `LabsSettings.ts` wire payloads.
- */
-export function isSettingsV2RecordEnabled(raw?: Record<string, Object> | null): boolean {
-  return !!raw && raw['settings_v2'] === true;
+export function resolveSettingsV2AccessMode(
+  hasProfile: boolean,
+  isDemo: boolean,
+  connected: boolean
+): SettingsV2AccessMode {
+  if (isDemo) return 'demo';
+  if (!hasProfile) return 'unpaired';
+  return connected ? 'paired' : 'offline';
 }
 
 export function settingsV2Groups(): SettingsV2GroupMeta[] {
@@ -661,7 +665,6 @@ export function modifiedSettingsV2Categories(
   if (ast.start_requested_tasks === false ||
       ast.main_supervises_own_tasks === true ||
       ast.agent_tasks === true ||
-      ast.orchestration_policy === 'model_led' ||
       ast.orchestration_policy === 'autonomous' ||
       ast.next_suggestions === true) {
     result.add('automation');
@@ -678,8 +681,7 @@ export function modifiedSettingsV2Categories(
   if (ast.visual_answers_density && ast.visual_answers_density !== 'auto') {
     result.add('appearance');
   }
-  if (ast.settings_v2 === false ||
-      ast.tasks_kernel === false ||
+  if (ast.tasks_kernel === false ||
       ast.agents_highlights === true ||
       ast.timeline_highlights === true ||
       ast.intelligent_ui_v1 === true ||

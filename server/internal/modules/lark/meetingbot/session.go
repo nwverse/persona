@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -47,6 +48,10 @@ type session struct {
 	cardChatID    string
 	attendees     []string
 	attendeeSet   map[string]struct{}
+	// participants is who the platform says joined (MeetingCapture.Participants), rooms the names of the meeting
+	// rooms in it: never attendees or participants (#28751).
+	participants []string
+	rooms        map[string]struct{}
 
 	// Auto-leave tracking: wall-clock activity timestamps and live non-bot participant presence.
 	sessionOpenedAt       time.Time
@@ -78,8 +83,27 @@ type session struct {
 	feed  recordingwire.CaptureFeed
 	dirty bool
 
+	audioSamples     int64
+	audioHasPos      bool
+	audioUplink      *audioUplink
+	audioDownlinkTap func(pcm []byte)
+	onUplinkChange   func(canSpeak bool)
+	// speakWhy is why the bot cannot speak in the meeting, while it says (#28501): Feishu refused its live audio.
+	speakWhy recordingwire.SpeakUnavailable
+	// realtime is which identity asks for the live audio (owner_identity.go); heard is the captions asked about while
+	// the meeting runs on captions (captions_ask.go).
+	realtime realtimeState
+	heard    captionAsks
+
 	audioCancel context.CancelFunc
 	audioWG     sync.WaitGroup
+
+	voiceMu        sync.Mutex
+	voiceParentCtx context.Context
+	voiceCancel    context.CancelFunc
+	voiceDone      chan struct{}
+	voiceStopping  bool
+	voiceWG        sync.WaitGroup
 
 	cardNotifyCh chan struct{}
 	cardCancel   context.CancelFunc
@@ -99,6 +123,7 @@ func newSession(svc *Service, client meetingClient, capPort recordingwire.Captur
 		meetingNo:             meetingNo,
 		topic:                 topic,
 		attendeeSet:           map[string]struct{}{},
+		rooms:                 map[string]struct{}{},
 		activeHumans:          map[string]struct{}{},
 		leftByEvent:           map[string]time.Time{},
 		knownJoinTime:         map[string]int64{},
@@ -131,11 +156,17 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	if ac.Capture.PageToken != "" {
 		sess.pageToken = ac.Capture.PageToken
 	}
+	for _, name := range ac.Capture.Participants {
+		sess.addParticipantLocked(name)
+	}
 	if ac.Capture.CardMessageID != "" {
 		sess.cardMessageID = string(ac.Capture.CardMessageID)
 	}
 	if ac.Capture.CardChatID != "" {
 		sess.cardChatID = string(ac.Capture.CardChatID)
+	}
+	if !ac.Capture.OwnerAskedAt.IsZero() && sess.recordingID != "" {
+		sess.svc.owners.seed(sess.recordingID) // the owner got this meeting's card before (owner_identity.go)
 	}
 	if ac.Transcription != "" {
 		sess.transcription = ac.Transcription
@@ -192,6 +223,46 @@ func (sess *session) addAttendeeLocked(name string) {
 	sess.attendeeSet[clean] = struct{}{}
 	sess.attendees = append(sess.attendees, clean)
 	sess.dirty = true
+}
+
+// addParticipantLocked records name as someone who joined the meeting.
+func (sess *session) addParticipantLocked(name string) {
+	clean := strings.Join(strings.Fields(name), " ")
+	if clean != "" && !slices.Contains(sess.participants, clean) {
+		sess.participants = append(sess.participants, clean)
+		sess.dirty = true
+	}
+}
+
+// notePersonLocked records p from the platform's list of participants: a meeting room only as a room; anyone else as
+// an attendee, and as a participant once they joined.
+func (sess *session) notePersonLocked(p larkmeetingwire.MeetingParticipant) {
+	if p.UserType == larkmeetingwire.ParticipantUserRoom {
+		if clean := strings.Join(strings.Fields(p.UserName), " "); clean != "" {
+			if _, known := sess.rooms[clean]; !known {
+				sess.rooms[clean] = struct{}{}
+				sess.dirty = true
+			}
+		}
+		return
+	}
+	sess.addAttendeeLocked(p.UserName)
+	if joinedMeeting(p) {
+		sess.addParticipantLocked(p.UserName)
+	}
+}
+
+// joinedMeeting: p is or was in the meeting, not only called or ringing.
+func joinedMeeting(p larkmeetingwire.MeetingParticipant) bool {
+	return p.JoinTime > 0 || p.Status == larkmeetingwire.ParticipantStatusInMeeting || p.Status == larkmeetingwire.ParticipantStatusLeft
+}
+
+// withoutRoomsLocked is names without the meeting rooms known by now (a room can be named before it is known as one).
+func (sess *session) withoutRoomsLocked(names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		_, room := sess.rooms[n]
+		return room
+	})
 }
 
 func participantKey(openID, userName string) string {
@@ -257,6 +328,180 @@ func (sess *session) noteAudioReceived() {
 	sess.mu.Unlock()
 }
 
+func (sess *session) advanceAudioSamples(pcmBytes int) {
+	if pcmBytes <= 0 {
+		return
+	}
+	sess.mu.Lock()
+	sess.audioSamples += int64(pcmBytes / 2)
+	sess.audioHasPos = true
+	sess.mu.Unlock()
+}
+
+func (sess *session) seekAudioPosition(atSec float64) {
+	if atSec < 0 {
+		atSec = 0
+	}
+	sess.mu.Lock()
+	sess.audioSamples = int64(atSec*audioSampleRateHz + 0.5)
+	sess.audioHasPos = true
+	sess.mu.Unlock()
+}
+
+func (sess *session) audioPositionSec() float64 {
+	sess.mu.Lock()
+	hasPos := sess.audioHasPos
+	samples := sess.audioSamples
+	started := sess.startedAt
+	sess.mu.Unlock()
+	if hasPos {
+		return float64(samples) / audioSampleRateHz
+	}
+	if !started.IsZero() {
+		if d := sess.svc.clock().UTC().Sub(started).Seconds(); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func (sess *session) setAudioUplink(u *audioUplink) {
+	sess.mu.Lock()
+	prevCan := sess.audioUplink != nil && sess.audioUplink.SupportsSpeak()
+	sess.audioUplink = u
+	nextCan := u != nil && u.SupportsSpeak()
+	cb := sess.onUplinkChange
+	sess.mu.Unlock()
+	if cb != nil && prevCan != nextCan {
+		cb(nextCan)
+	}
+}
+
+func (sess *session) clearAudioUplink(u *audioUplink) {
+	sess.mu.Lock()
+	if sess.audioUplink != u {
+		sess.mu.Unlock()
+		return
+	}
+	prevCan := u != nil && u.SupportsSpeak()
+	sess.audioUplink = nil
+	cb := sess.onUplinkChange
+	sess.mu.Unlock()
+	if cb != nil && prevCan {
+		cb(false)
+	}
+}
+
+func (sess *session) currentAudioUplink() *audioUplink {
+	sess.mu.Lock()
+	u := sess.audioUplink
+	sess.mu.Unlock()
+	return u
+}
+
+// SupportsSpeak reports whether the active meeting_audio extension negotiated protocol 2 uplink support.
+func (sess *session) SupportsSpeak() bool {
+	u := sess.currentAudioUplink()
+	return u != nil && u.SupportsSpeak()
+}
+
+// setSpeakUnavailable keeps why the bot cannot speak ("" once the reason no longer holds: Feishu grants the realtime
+// endpoint again, the voice extension answers with continuous meeting mode), tells the capture feed (the live view's
+// reason and whether it can speak, and the captions fallback) and refreshes the live card when it changed.
+func (sess *session) setSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	sess.changeSpeakUnavailable(why, true)
+}
+
+// changeSpeakUnavailable is setSpeakUnavailable, saying it in the log only with logIt: a reason cleared because nothing
+// can learn it any more (a Listener makes no voice call) is not news.
+func (sess *session) changeSpeakUnavailable(why recordingwire.SpeakUnavailable, logIt bool) {
+	sess.mu.Lock()
+	was := sess.speakWhy
+	if was == why {
+		sess.mu.Unlock()
+		return
+	}
+	sess.speakWhy = why
+	feed := sess.feed
+	recordingID := sess.recordingID
+	canSpeak := why != recordingwire.SpeakVoiceOutdated && sess.audioUplink != nil && sess.audioUplink.SupportsSpeak()
+	sess.mu.Unlock()
+	if feed != nil {
+		feed.SetSpeakUnavailable(why)
+		if why == recordingwire.SpeakVoiceOutdated || was == recordingwire.SpeakVoiceOutdated {
+			// An outdated voice extension leaves the uplink up, so whether the bot can speak follows that reason too.
+			feed.SetCanSpeak(canSpeak)
+		}
+	}
+	switch {
+	case !logIt:
+	case why != "":
+		sess.svc.logf("meetingbot: meeting can only be listened to recording=%s reason=%s", recordingID, why)
+	case was == recordingwire.SpeakVoiceOutdated:
+		sess.svc.logf("meetingbot: the voice extension can talk in meetings again recording=%s", recordingID)
+	default:
+		sess.svc.logf("meetingbot: realtime audio granted again recording=%s", recordingID)
+	}
+	sess.notifyCardUpdate()
+}
+
+// clearSpeakUnavailable clears why the bot cannot speak only while it is why, saying so in the log: the realtime
+// endpoint granted again does not clear an outdated voice extension, and the reverse.
+func (sess *session) clearSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	if sess.speakUnavailable() == why {
+		sess.changeSpeakUnavailable("", true)
+	}
+}
+
+// forgetSpeakUnavailable is clearSpeakUnavailable without a log line: nothing was learned, the reason only no longer
+// holds what the page shows (a Listener makes no voice call to find the voice extension updated).
+func (sess *session) forgetSpeakUnavailable(why recordingwire.SpeakUnavailable) {
+	if sess.speakUnavailable() == why {
+		sess.changeSpeakUnavailable("", false)
+	}
+}
+
+// canSpeak says whether the bot can speak in the meeting now: its audio extension negotiated the uplink and the voice
+// extension is not too old to talk (it keeps the uplink up but cannot use it).
+func (sess *session) canSpeak() bool {
+	return sess.SupportsSpeak() && sess.speakUnavailable() != recordingwire.SpeakVoiceOutdated
+}
+
+// speakUnavailable is why the bot cannot speak in the meeting ("" when no reason is known).
+func (sess *session) speakUnavailable() recordingwire.SpeakUnavailable {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.speakWhy
+}
+
+// pastRealtimeJoinGrace reports whether this session joined long enough ago that a realtime-endpoint refusal is
+// Feishu's answer for the meeting rather than the join race. Every session starts right after its BotJoin (an invite,
+// a re-invite and a recovery after a restart alike), so the grace counts from when it opened, not from the recording's
+// first join.
+func (sess *session) pastRealtimeJoinGrace() bool {
+	grace := sess.svc.realtimeJoinGrace()
+	sess.mu.Lock()
+	opened := sess.sessionOpenedAt
+	if opened.IsZero() {
+		opened = sess.joinedAt
+	}
+	sess.mu.Unlock()
+	return opened.IsZero() || sess.svc.clock().UTC().Sub(opened) >= grace
+}
+
+func (sess *session) setAudioDownlinkTap(fn func(pcm []byte)) {
+	sess.mu.Lock()
+	sess.audioDownlinkTap = fn
+	sess.mu.Unlock()
+}
+
+func (sess *session) audioTap() func(pcm []byte) {
+	sess.mu.Lock()
+	fn := sess.audioDownlinkTap
+	sess.mu.Unlock()
+	return fn
+}
+
 func (sess *session) applyMeetingInfo(info larkmeetingwire.MeetingInfo) {
 	now := sess.svc.clock().UTC()
 	sess.mu.Lock()
@@ -280,7 +525,7 @@ func (sess *session) applyMeetingInfo(info larkmeetingwire.MeetingInfo) {
 			sawBot = true
 			continue
 		}
-		sess.addAttendeeLocked(p.UserName)
+		sess.notePersonLocked(p)
 		key := participantKey(oid, p.UserName)
 		if key == "" {
 			continue
@@ -382,6 +627,10 @@ func (sess *session) openFeed(ctx context.Context, recordingID, attendance strin
 		OnReminder: func(reason string, minutes int) {
 			sess.svc.logf("meetingbot: recording reminder recording=%s reason=%s minutes=%d", recordingID, reason, minutes)
 		},
+		OnAttendance: func(att string) {
+			sess.setAttendance(att)
+			sess.notifyCardUpdate()
+		},
 		OnError: func(code string, fatal bool) {
 			if fatal && code == "recording_stopped" {
 				sess.requestEnd("recording_stopped")
@@ -401,6 +650,12 @@ func (sess *session) openFeed(ctx context.Context, recordingID, attendance strin
 	}
 	sess.mu.Lock()
 	sess.feed = feed
+	sess.voiceParentCtx = ctx
+	sess.onUplinkChange = func(canSpeak bool) {
+		feed.SetCanSpeak(canSpeak && sess.speakUnavailable() != recordingwire.SpeakVoiceOutdated)
+		sess.reconcileVoice()
+		sess.notifyCardUpdate()
+	}
 	audioCtx, audioCancel := context.WithCancel(ctx)
 	sess.audioCancel = audioCancel
 	sess.mu.Unlock()
@@ -626,6 +881,7 @@ func (sess *session) pollOnce(ctx context.Context) {
 		}
 	}
 
+	sess.askAddressedCaptions(ctx)
 	if ended {
 		sess.requestEnd("events_ended")
 		return
@@ -739,7 +995,12 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) (bool, []pendin
 				}
 				sess.seenParticipantEvents[evKey] = struct{}{}
 			}
-			sess.addAttendeeLocked(p.UserName)
+			if _, room := sess.rooms[strings.Join(strings.Fields(p.UserName), " ")]; !room {
+				sess.addAttendeeLocked(p.UserName)
+				if p.Action == larkmeetingwire.ParticipantJoined {
+					sess.addParticipantLocked(p.UserName)
+				}
+			}
 			if key == "" {
 				continue
 			}
@@ -802,10 +1063,10 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 	}
 
 	var cal *recordingwire.RecordingCalendar
-	if sess.topic != "" || len(sess.attendees) > 0 {
+	if attendees := sess.withoutRoomsLocked(sess.attendees); sess.topic != "" || len(attendees) > 0 {
 		cal = &recordingwire.RecordingCalendar{
 			Title:     sess.topic,
-			Attendees: slices.Clone(sess.attendees),
+			Attendees: attendees,
 		}
 	}
 
@@ -830,6 +1091,7 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 			JoinedAt:      sess.joinedAt,
 			CardMessageID: recordingwire.CaptureCardID(sess.cardMessageID),
 			CardChatID:    recordingwire.CaptureChatID(sess.cardChatID),
+			Participants:  sess.withoutRoomsLocked(sess.participants),
 		},
 	}
 	if complete {
@@ -947,6 +1209,7 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 	defer cancel()
 
 	sess.stopCardLoop()
+	sess.stopVoiceSession(extwire.MAClearStop)
 	sess.stopAudioStream()
 
 	sess.mu.Lock()
@@ -984,6 +1247,7 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 // flushing any pending captions/page_token so restart recovery can seamlessly resume it.
 func (sess *session) detachOnShutdown() {
 	sess.stopCardLoop()
+	sess.stopVoiceSession(extwire.MAClearStop)
 	sess.stopAudioStream()
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

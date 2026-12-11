@@ -206,6 +206,7 @@ func (w *Writers) RecordOf(rawID string) ([]RecordingSegment, error) {
 }
 
 var _ recordingwire.Provider = (*Writers)(nil)
+var _ recordingwire.EnhancementProvider = (*Writers)(nil)
 
 // The requests of the module's routes and jobs about the upload, a day's appends, the live log, meeting.json and the
 // material of an answer: each is the writer of the same name (recordings.go, recording_day.go, live.go, meeting.go,
@@ -247,12 +248,18 @@ func (w *Writers) MeetingUpdate(rawID string, fn func(m *Meeting, r Recording) e
 func (w *Writers) SetPrivate(rawID string, private bool) (Meeting, error) {
 	return w.engine().SetPrivate(rawID, private)
 }
+func (w *Writers) SetAttendance(rawID, attendance string) (Meeting, error) {
+	return w.engine().SetAttendance(rawID, attendance)
+}
 func (w *Writers) RoomMeetings() []Recording { return w.engine().RoomMeetings() }
 func (w *Writers) UpdateCapturePageToken(rawID, pageToken string) error {
 	return w.engine().UpdateCapturePageToken(rawID, pageToken)
 }
 func (w *Writers) UpdateCaptureCard(rawID string, messageID recordingwire.CaptureCardID, chatID recordingwire.CaptureChatID) error {
 	return w.engine().UpdateCaptureCard(rawID, messageID, chatID)
+}
+func (w *Writers) UpdateCaptureOwnerAsked(rawID string, at time.Time) error {
+	return w.engine().UpdateCaptureOwnerAsked(rawID, at)
 }
 func (w *Writers) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.ActiveCapture {
 	return w.engine().ActiveCaptures(kind)

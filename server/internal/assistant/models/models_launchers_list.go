@@ -249,8 +249,10 @@ func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 				v.builtinCompanion = true
 			}
 			agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
-			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it.
-			if modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion) && !l.RemoteAgent && !slices.Contains(v.ModelRunMachines, m.MachineID) {
+			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it. ModelRun: the
+			// node answers model.run for this runtime launcher with its own CLI, an external agy companion on its own agy
+			// sign-in too (#28936).
+			if modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun) && !l.RemoteAgent && !slices.Contains(v.ModelRunMachines, m.MachineID) {
 				v.ModelRunMachines = append(v.ModelRunMachines, m.MachineID)
 			}
 			if l.Assistant && !slices.Contains(v.assistantMachines, m.MachineID) {
@@ -271,8 +273,16 @@ func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 		}
 	}
 	sort.Strings(names)
+	cursorMode := ""
 	for _, n := range names {
-		out = append(out, *byName[n])
+		v := *byName[n]
+		if v.Agent == "cursor" {
+			if cursorMode == "" {
+				cursorMode = c.CursorDefaultPermissionMode(ctx)
+			}
+			v.DefaultPermissionMode = cursorMode
+		}
+		out = append(out, v)
 	}
 	return out
 }
@@ -798,7 +808,11 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		l, _ = s.gatewayModelSnapshot(ctx, l, false, false)
 		if l.GatewayCatalog != nil {
 			if bindings := s.gatewayModelBindings(ctx); bindings != nil {
-				l.Models, _ = reconcileGatewayCatalog(l, bindings[l.Name])
+				catalogRows, _ := reconcileGatewayCatalog(l, bindings[l.Name])
+				// Usage surfaces (chat/new-Agent picker) offer only the checked selection, enriched from the
+				// catalog, plus models currently bound to a purpose or a tier slot. The full catalog stays in
+				// LauncherView.CatalogModels for the settings browser (#25509 conflated the two).
+				l.Models = offeredGatewayModels(l, catalogRows, bindings[l.Name])
 				res = gatewayLauncherModelRows(res, l)
 			} else {
 				l.GatewayCatalog = nil // the active bindings could not be read; keep the old list for this read
@@ -828,6 +842,22 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		}
 	}
 	res.ModelPolicy = s.launcherModelPolicy(ctx, name, l, managed, res)
+	// Older nodes may omit effort_rule / effort_options on Cursor catalogs; backfill them here so clients do not need
+	// per-agent rules while rolling upgrades are in flight.
+	if res.Agent == "cursor" {
+		if res.EffortRule == "" {
+			res.EffortRule = proto.EffortRuleListed
+		}
+		for i, m := range res.Models {
+			if !m.Custom && len(m.EffortOptions) == 0 && len(m.Efforts) > 0 {
+				opts := make([]proto.ModelEffortOption, 0, len(m.Efforts))
+				for _, level := range m.Efforts {
+					opts = append(opts, proto.ModelEffortOption{ID: proto.EffortID(level), Model: m.EffortModels[level]})
+				}
+				res.Models[i].EffortOptions = opts
+			}
+		}
+	}
 	s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)
 	return res, nil
@@ -874,6 +904,7 @@ func (s *Component) cacheLauncherModelRows(ctx context.Context, machine, launche
 			continue
 		}
 		m.Efforts = slices.Clone(m.Efforts)
+		m.EffortOptions = slices.Clone(m.EffortOptions)
 		copied = append(copied, m)
 	}
 	if len(copied) == 0 {

@@ -252,6 +252,11 @@ the fix and 448 KB after; the Assistant page went from 906 to 573 KB and a conve
   `AnyView` at its stage boundaries, and lift heavy members (a big struct, a binding to a big value) out of the chain
   into a view or modifier of their own. Lower the ceiling or the baseline in the same change when a page or function
   improves; never raise one.
+- A change to a main page's rows runs `MainPagesStackTests` too. #28789 added one section and one row to the sidebar's
+  list (a heading, rows, and a button with 15 modifiers, drawn in two places) and took the sidebar from 668 to 751 KB
+  and the shell, which draws it in its drawer, from 619 to 716 KB; its run had no `MainPagesStackTests`. The row as a
+  view of its own (it holds only its two values in the list's chain) and the section ending its segment brought them to
+  669 and 622 KB (#28975).
 
 ## A closure as a lock's whole state grows on every read (2026-11-22, #12624)
 
@@ -646,6 +651,13 @@ this by changing a locale, allowing an address or rearranging the generated plis
 - `xcrun --show-sdk-build-version` reports the SDK's `System/Library/CoreServices/SystemVersion.plist`
   `ProductBuildVersion`; a copy of the Xcode SDKs on Linux holds the same file, so both key the same SDK the same way.
 
+## Static XCFramework headers in Xcode 27.2 (#28869)
+
+When PersonaCore and PersonaTerminalVT both unpack `Headers/module.modulemap` to the same simulator build products folder,
+Xcode fails with `Multiple commands produce …/include/module.modulemap` before compiling Swift. For local verification,
+placing the TerminalVT module map and C header together in `Headers/PersonaTerminalVTC` inside the generated framework
+lets both modules build. The XCFramework plist still points to `Headers`, and this does not change either static library.
+
 ## Resuming an interrupted TestFlight archive (#8890)
 
 A retained release worktree is not clean just because its source is unchanged: `release.sh` generates
@@ -1014,6 +1026,21 @@ Source percent signs are literal text, while catalog `%%` is an escaped percent.
 
 A catalog can be valid JSON and still fail every Apple consumer (#1123): inserting a complete string entry inside another entry's `localizations` makes the new key look like a locale with no `stringUnit`. The required en / zh-Hans / ja entries may remain valid, so checking only those languages misses it. Reject nested string entries in every locale object, keep new entries as siblings under `strings`, and verify that moving them preserves all translations.
 
+
+## A generic `StringProtocol` overload takes every literal from its `LocalizedStringKey` twin (2026-12-09, #27113)
+
+When a helper has two overloads, one taking `LocalizedStringKey` and one generic over `S: StringProtocol`, Swift sends every
+string literal to the generic one: a literal's default type is `String`, which fits `S` as it is, and Swift ranks that above
+converting it to `LocalizedStringKey`. The title becomes `Text(String)`, drawn verbatim and never looked up. From #10571
+until #27811, `accessibleConfirmationDialog` did this to 62 confirmation titles written as literals: in Chinese and
+Japanese they showed their English key ("Regenerate Persona's Files") over a translated message and buttons. The catalog
+held every key with its translations, so no catalog check failed; a UI test waiting for the Chinese title caught it.
+
+Mark the generic overload `@_disfavoredOverload`, as SwiftUI marks its own `Text(_: some StringProtocol)`: a literal then
+takes the `LocalizedStringKey` overload, and a `String` (`String(localized:)`, a name) still takes the generic one.
+`ConfirmationDialogRuleTests.aLiteralTitleIsLookedUp` keeps the shared rule's overloads disfavored. Before relying on a
+helper that takes text both ways, compile a few lines that call it with a literal and a `String` and print which overload
+ran.
 
 ## Asynchronous HTML sandbox loading and teardown (#2025)
 
@@ -1632,6 +1659,11 @@ Use an invalidation revision as the task key and handle the flag after completio
 
 ## Swift and compilation
 
+- In shared SwiftUI sources, put iOS-only APIs inside `#if os(iOS)` before checking the iOS version with `#available`.
+  The `*` also admits other platforms at runtime. The visionOS 27.2 build caught this when
+  `ShellTabBar` used `TabBarMinimizeBehavior.onScrollDown`, which SwiftUI marks unavailable on visionOS.
+  Match the destination's compilation condition at every entry point. The More tab's Reorder action and sheet
+  use the same iOS and package checks as `SidebarPagesSettingsView`.
 - Closure properties must not share the name of the method invoking them: `func close(_ s: Session) { close(s) }` resolves to recursive method invocation and stack-overflows on **Close Agent**; `rename` has the same trap.
   Use `closeHandler` / `renameHandler` fields, retain public methods, and inspect `function call causes an infinite recursion` warnings.
 - Cancelled requests / tasks (page exit, switching) throw URLError.cancelled or CancellationError; filter before showing errors (`Error.shown`).
@@ -3401,6 +3433,46 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   the finger and closed the menu. Swipe the menu's own list (`app.collectionViews.containing(.button, identifier: <an item>)`).
 
 
+## A menu island the page's traits still reach: the composer's model menu (2026-12-11, #29052)
+
+- The chat composer's model menu (models, thinking effort, ultracode, permission mode; long enough to scroll on a phone with the
+  keyboard up) jumped back to its first item, next to the button, while a working agent's pushes came in: scrolled up from the
+  models toward the effort, it snapped back to the models. `LiveUpdateTests/testComposerModelMenuHoldsStillThroughUpdates`
+  scrolls it and pushes `/mock/churn`.
+- In the page's graph the menu was handed to UIKit again on every push, as #10738's was. In a `MenuIsland` it still was: with
+  lldb on `-[UIContextMenuInteraction updateVisibleMenuWithBlock:]`, `replaceVisibleMenu` and `scrollToFirstSignificantAction`,
+  each push replaced the open menu while the island's root was never set again (`updateUIViewController` returned early), no
+  body inside it ran, an `@Environment(\.self)` probe inside it saw no change, its bounds and window frame stayed put, and
+  remembering its measured sizes changed nothing. What reached it: a `traitCollectionDidChange` on the island's hosting
+  controller on every push, from SwiftUI's own `setOverrideTraitCollection:forChildViewController:` on the representable,
+  set again whenever the environment where the representable sits changes (a chat's composer: every push). The trait
+  collection's description showed no difference, only a new order. The Sidebar heading's island was not reached: its
+  environment does not change with the pushes.
+- `MenuIslandController` now holds the traits it hands to the island's hosting controller as a whole collection
+  (`setOverrideTraitCollection(_:forChild:)`, deprecated, but `traitOverrides` can only set traits it names) and takes them
+  again only when a trait that changes the drawing does.
+- The held traits carry the page's environment as it was when the island last took them (SwiftUI hands its environment
+  to a nested hosting controller with the traits): when it appeared (Clay's rounded `.fontDesign` came that way) and on a
+  drawing trait's change, which leaving the app for the home screen makes too. Changes in between do not reach it. What
+  can change while the island is on screen comes in its root (`IslandLook`, `IslandEnvironment`), set both ways. Without it
+  the model button stayed enabled when the composer was disabled; with `.disabled(!isEnabled)` in the root it stayed
+  disabled once the chat could send again, when the island had taken the environment while it could not (opened then, or
+  the app left meanwhile, or a launch with a saved draft, the composer disabled until the hub answers): `.disabled` only
+  takes away. The root sets `.environment(\.isEnabled, …)` (`ComposerModelButtonTests`, `ComposerModesMenuTests`), and the
+  style's `.fontDesign` (RootView's; `EnvironmentValues` has no way to read it), so a change of style reaches it too.
+  Anything else the page sets around an island goes there too.
+- The iOS app declares `managers` in its WebSocket URL. The hub and mock accept this opt-in from the URL or
+  `client_hello`, so the app gets the `managers` event and reads `GET /api/v1/managers` while the chat stays open.
+  `ComposerModelButtonTests` checks that the model button and field become enabled and the offline note disappears
+  after a manager comes back online (#29387).
+- The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
+  (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
+  a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the
+  storage as it is now): `StarterModesMenu` compares the picks as they were when it was made.
+- Probing a test-launched app: `Logger` lines read with `xcrun simctl spawn <udid> log stream --predicate 'subsystem == "…"'`
+  (an app launched by XCUITest has no console for `_printChanges`); a breakpoint on a method the app calls hundreds of times a
+  second (`sizeThatFits` during the keyboard's animation) slows it until the test's own waits time out.
+
 ## Foreground SSH recovery owns its route and pending work (#11671)
 
 - Closing an authenticated SSH session is not enough: a pre-authentication TCP channel has not yet become the saved
@@ -3744,3 +3816,26 @@ still required by the synthesized `Decodable`, so against the merge base's app �
 failed, `app.shellShown` was nil, and the before half of a before/after pair stopped at its first assertion with no
 frames. Make such a field optional behind a computed accessor (`private var more: Bool?`, `var isMore: Bool`), and take
 a burst's first picture before its first assertion, so one test file takes the frames for both halves.
+
+## One flag for two queue controls hid Send Now from agy (2026-12-10, #27885)
+
+`Session.steersQueue` gated both Send Now and Move Up / Down, and hard-coded "a Claude Code in a terminal pane", so
+an Antigravity CLI or Codex pane never got Send Now on iOS although its node said `capabilities.queue_send_now: true`
+and the web offered it. Reading the capability alone would have given agy Move Up / Down as well, which its node refuses
+(`queue_edit: false`). When the node advertises a control, read that capability first and keep the agent guess only for
+an older node that omits it; when one client flag stands for two controls the node grants separately, split it
+(`steersQueue` for Send Now, `reordersQueue` for the moves) before widening either.
+
+## A system call outlives the call that asked for it, and the app's process (2026-12-10, #28350)
+
+A call hung up before it connected left LiveCommunicationKit's call UI up (the in-call screen, the Dynamic Island) with
+an End button that did nothing, past a force-quit, until the phone restarted. The app's own call was over; the system's
+conversation was not, and nothing was left to end it. Three things lined up: an ended report waits until the system
+lists the conversation, and was dropped with the call 2 s after it ended; a Hang Up before the Start asked the system to
+End a conversation it did not have; and after a relaunch the app made no `ConversationManager` (only the next call made
+one, #9264), so the system UI's End reached nobody and nothing ended the leftover. Keep a ledger, on disk, of the
+conversations the system may still hold (in before the Start or the ring, out on `left`); after a call ends, and on
+every launch and return to the front, end what no live call of ours has (answer its pending actions, report it ended,
+ask for End) and, if the system still holds it a moment later with no call on, `invalidate()` the manager (cut its
+handler first) and make a new one for the next call. A launch with an empty ledger still makes no manager. Persona has no
+Live Activity for calls: the Dynamic Island there is the system's call, not an activity to end.

@@ -3,8 +3,17 @@ package prompts
 // RenderJSONOnly is a system prompt with the line asking for a bare JSON object after it (tools/json_only).
 func RenderJSONOnly(system string) string { return render("tools/json_only", system) }
 
-// RenderTabName names a new agent's herdr tab after its first message (tools/tab_name).
+// RenderTabName names a new Agent session after its first task (tools/tab_name).
 func RenderTabName() string { return render("tools/tab_name", nil) }
+
+// TabNameInput carries the bounded starting task and an optional trusted language hint (tools/tab_name_input).
+type TabNameInput struct {
+	Prompt   string
+	Language string
+}
+
+// RenderTabNameInput renders the user message for naming a new Agent session (tools/tab_name_input).
+func RenderTabNameInput(v TabNameInput) string { return render("tools/tab_name_input", v) }
 
 // Translation gives the model the language of its instructions and the independently requested target.
 type Translation struct{ Language, Target string }
@@ -13,7 +22,7 @@ func RenderTranslateTexts(in Translation) string { return render("tools/translat
 func RenderTranslateMail(in Translation) string  { return render("tools/translate_mail", in) }
 
 // RenderTranslateSegments asks for a reply's blocks translated one by one, as tools/translate_segments_input writes
-// them (assistant/inbox_translate_stream.go).
+// them (assistant/inboxtranslate/inbox_translate_stream.go).
 func RenderTranslateSegments(in Translation) string { return render("tools/translate_segments", in) }
 
 // TranslateSegment is one block of a reply as the translation model reads it: its id and its text, the spans it
@@ -88,7 +97,7 @@ func RenderJSONSchema(in JSONSchema) string { return render("tools/json_schema",
 // what was wrong (tools/json_schema_retry).
 func RenderJSONSchemaRetry(problem string) string { return render("tools/json_schema_retry", problem) }
 
-// NextMessage is the system prompt suggesting the user's next message after a turn (tools/next_message, assistant/suggest_next.go):
+// NextMessage is the system prompt suggesting the user's next message after a turn (tools/next_message, assistant/suggestnext):
 // Language is the user's language by name when it is not Chinese ("" otherwise).
 type NextMessage struct{ Language string }
 

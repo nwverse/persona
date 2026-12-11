@@ -244,11 +244,11 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
 	}
-	var resp todoCausalTraceResponse
+	var resp assistantwire.TodoCausalTraceResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}
-	if resp.TodoID != todo.ID || resp.Title != todo.Title {
+	if string(resp.TodoID) != todo.ID || resp.Title != todo.Title {
 		t.Fatalf("unexpected header fields: %+v", resp)
 	}
 	if resp.Count != len(resp.Events) {
@@ -302,8 +302,8 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	}
 }
 
-func TestTodosV2CausalTrace_GateAndNotFound(t *testing.T) {
-	// todos_v2=false returns 409 Conflict with zero side effects.
+func TestTodosV2CausalTrace_FoundAndNotFound(t *testing.T) {
+	// The trace is available with a saved Labs opt-out.
 	sOff, _, _ := newCausalTraceTestEnv(t, false)
 	sOff.todos.mu.Lock()
 	sOff.todos.loaded = true
@@ -313,8 +313,8 @@ func TestTodosV2CausalTrace_GateAndNotFound(t *testing.T) {
 	sOff.todos.mu.Unlock()
 
 	wOff := getCausalTrace(sOff, "todo_gate", nil)
-	if wOff.Code != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict when todos_v2=false, got %d: %s", wOff.Code, wOff.Body.String())
+	if wOff.Code != http.StatusOK {
+		t.Fatalf("expected 200 with a saved opt-out, got %d: %s", wOff.Code, wOff.Body.String())
 	}
 
 	// Unknown todo under todos_v2=true returns 404 todo_not_found.

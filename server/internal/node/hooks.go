@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,130 +18,36 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/acceptloop"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
-func (n *Node) listenHookSocket(ctx context.Context) (net.Listener, error) {
-	ln, err := n.listenOnce(ctx)
-	if err != nil {
-		return nil, err
-	}
-	n.refreshReadonlySocket(ctx)
-	// A node from an earlier hub connection may still be shutting down; if its cleanup (or anything else) removes
-	// our socket file, hooks silently fall back to the terminal. Re-create it whenever it disappears, or when another
-	// file took its place that nothing answers on (a node that started, listened and exited without unlinking: every
-	// `personad launch` then failed with "connection refused" and the assistant's messages stayed undelivered).
-	go func() {
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-			if why := n.sockGone(); why != "" {
-				n.logger.Printf("hook socket %s, re-creating", why)
-				if _, err := n.listenOnce(ctx); err != nil {
-					n.logger.Printf("hook socket: %v", err)
-				}
-			}
-		}
-	}()
-	return ln, nil
-}
+// hookPeerPID lets tests model SO_PEERCRED returning zero across sibling PID namespaces.
+var hookPeerPID = peerPID
 
-// sockGone says why the node socket needs re-creating, "" when it does not: the file is gone, or it is another file
-// than the one this node listens on and nothing answers there. A live one is left alone: a newer node owns it.
-func (n *Node) sockGone() string {
-	fi, err := os.Stat(nodeclient.SocketPath())
-	if os.IsNotExist(err) {
-		return "vanished"
-	}
-	if err != nil {
-		return ""
-	}
-	n.sockMu.Lock()
-	mine := n.sock != nil && os.SameFile(fi, n.sock)
-	n.sockMu.Unlock()
-	if mine {
-		return ""
-	}
-	c, err := net.DialTimeout("unix", nodeclient.SocketPath(), time.Second)
-	if err != nil {
-		return "replaced by one nothing answers on"
-	}
-	c.Close()
-	return ""
-}
-
-func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
-	path := nodeclient.SocketPath()
-	// A resident node keeps one socket at the path for all its owners and through an exec (sockkeep.go): take a view
-	// of it while the file there is still it.
-	ln, fi, ok := keptView(path)
-	if !ok {
-		if err := prepareNodeSocketDir(path); err != nil {
-			return nil, err
-		}
-		_ = os.Remove(path)
-		raw, err := osproc.Listen("unix", path)
-		if err != nil {
-			return nil, err
-		}
-		// Never unlink on close: by then the path may belong to a newer node.
-		raw.(*osproc.UnixListener).SetUnlinkOnClose(false)
-		_ = os.Chmod(path, 0o600)
-		if err := verifyNodeSocketDACL(path); err != nil {
-			_ = raw.Close()
-			_ = os.Remove(path)
-			return nil, err
-		}
-		fi, _ = os.Stat(path)
-		ln = keepListener(path, raw, fi)
-	}
-	// A restart that left a mark (restartmark.go) is over: this node serves the socket.
-	clearRestartMark()
-	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil { // before any personad launch reads it
-		n.logf("launch key: %v", err)
-	}
-	if fi != nil {
-		n.sockMu.Lock()
-		n.sock = fi
-		n.sockMu.Unlock()
-	}
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-	}()
-	go acceptloop.Run(ctx, ln, n.logf, func(c net.Conn) { go n.serveSock(ctx, c) })
-	return ln, nil
-}
-
-func (n *Node) serveSock(ctx context.Context, c net.Conn) {
+func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBinding) {
 	if n.restrictReadonlySocket(ctx, c) {
 		c.Close()
 		return
 	}
 	defer c.Close()
-	if ctx.Err() != nil { // this node is going away (its listener closes): it answers nothing, not even a ping
-		return
-	}
 	r := bufio.NewReader(c)
+	// An accepted client that has not spoken cannot keep the old session
+	// alive. Once a request starts it can still reply as it is canceled.
+	stopRead := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
 	line, err := r.ReadBytes('\n')
-	if err != nil {
+	if !stopRead() || err != nil || ctx.Err() != nil {
 		return
 	}
 	if isHTTPRequestLine(line) { // Persona's Claude Code plugin (ccplugin.go)
@@ -150,6 +57,20 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	var req sockRequest
 	if json.Unmarshal(line, &req) != nil {
 		return
+	}
+	if req.ReadonlyReportToken != "" || req.ToolSet == assistantwire.ReadonlyReportsToolSet {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			_, _ = r.ReadByte()
+			cancel()
+		}()
+		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
+		return
+	}
+	if req.Kind == "hook" && req.AgentPID > 0 {
+		peer, _ := hookPeerPID(c)
+		req.AgentPID, req.AgentStart = translatePeerPID(peer, req.AgentPID, req.AgentStart)
 	}
 	if strings.HasPrefix(req.Kind, "net.") {
 		n.serveNetSock(ctx, c, r, line)
@@ -174,7 +95,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	}()
 
 	if req.Kind == terminalOutputOpen {
-		if !n.terminalOutputSocketPrivate(c) {
+		if !terminalOutputSocketPrivate(c, binding) {
 			refuseTerminalOutput(c)
 			return
 		}
@@ -182,26 +103,8 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		return
 	}
 
-	switch req.Kind {
-	case "hook", "ask", "notify": // after what standby took while the manager was away (spool_replay.go)
-		if n.replayed != nil {
-			// Not for ever: a report-only hook gives up after 3 s (nodeclient.ReportHook), and a replay that takes long
-			// (a manager slow to answer) must not hold the others past what they wait for. Out of order beats lost.
-			wait := replayGateMost
-			if req.ReportOnly {
-				wait = 2 * time.Second
-			}
-			late := time.After(wait)
-			select {
-			case <-n.replayed:
-			case <-late:
-			case <-ctx.Done():
-				return
-			}
-			if req.Kind == "hook" {
-				n.ahead.note(req) // before the replay is done: it leaves what this one moved on alone (spool_replay.go)
-			}
-		}
+	if req.Kind == "hook" && n.replayed != nil {
+		n.ahead.note(req) // a deferred replay leaves newer live hooks alone
 	}
 
 	var resp any
@@ -221,6 +124,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 	case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 		resp = n.agyHookKind(req)
+	case nodeclient.CodexBoundaryKind:
+		resp = n.handleCodexBoundaryHook(ctx, sent)
+	case nodeclient.CursorHookKind: // a Cursor CLI hook's report of the pane's conversation and turn (cursor_pane.go)
+		resp = n.cursorHookKind(req)
 	case nodeclient.CodexHookKind:
 		resp = map[string]any{"ok": n.handleCodexHook(req)}
 	case "hook.decided": // another PermissionRequest hook answered a call (hookdecided.go)
@@ -429,6 +336,8 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			mcpSID = n.guestMCPSessionID(session)
 		}
 		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
+		params.WithSOTASurface = req.WithSOTASurface
+		params.SOTAClient = req.SOTAClient
 		params.CallerCwd = callerCwd
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
 		// it gives the whole list.
@@ -519,7 +428,14 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
 				sid = n.taskCodexCaller(req.CodexThreadID)
 			}
-			verifiedScope := assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || (!assistant && req.Name == assistantwire.ArtifactToolName)
+			if sid == "" && !assistant && slices.Contains(callerTools, req.Name) && c != nil {
+				if pid, err := peerPID(c); err == nil {
+					if rtSID, inRuntime := n.runtimeAgentCaller(lineage(pid, parentPID), req, session); inRuntime {
+						sid = rtSID
+					}
+				}
+			}
+			verifiedScope := assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == assistantwire.WaitUntilTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || (!assistant && req.Name == assistantwire.ArtifactToolName)
 			// A runtime's assistant conversation names its own session: a process of another conversation's worker does
 			// not get to act as this one (todo_create filed under the wrong chat). Check req.SessionID as well because
 			// mcpAssistantOf locks known runtime workers to their own attested session_id.
@@ -595,6 +511,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
+		if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
+			params["compact_schedule_once"] = true
+		}
+		if req.Via.Valid() {
+			params["via"] = req.Via
+		}
 		if req.Name == assistantwire.ExpandEventTool {
 			params["verified_event_caller"] = true
 		}
@@ -678,6 +600,28 @@ type hookInput struct {
 
 // errNodeGone: the hub connection ended while a hook waited (the node is going away).
 var errNodeGone = errors.New("node going away")
+
+// hubAskUnavailable reports whether interaction.create failed while the node's manager or hub link was temporarily
+// unavailable. Those errors must not become an ordinary dismiss for a card that can be asked again with the same id:
+// the runtime would otherwise turn it into a permission cancellation, which agents read as a user denial. A caller
+// deadline or cancellation is not included: that is the ask ending or being withdrawn, not a hub restart.
+func hubAskUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *rpc.Error
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case nodeproto.ErrHubAway, "hub_stopping", "state_loading", "unavailable":
+			return true
+		}
+	}
+	return errors.Is(err, rpc.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed)
+}
 
 // interactionID is the same for every attempt of one hook call, so a hook that reconnects after a restart finds
 // its interaction again: the tool call it is about, else the hook process's own id.
@@ -819,6 +763,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: in.ToolUseID, ToolInput: in.ToolInput,
 		Resumable: req.Attempt != "",
 		AgentID:   in.AgentID, AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
+		ContextText: approvalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
@@ -874,8 +819,21 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		return nil, nil
 
-	case in.HookEventName == "PreToolUse" && in.ToolName == "PowerShell":
-		return map[string]any{"continue": true}, nil
+	case in.HookEventName == "PreToolUse" && (writeboundary.ToolKind(in.ToolName) == "file" || in.ToolName == "PowerShell"):
+		decision := n.fileBoundaryDecision(ctx, in.SessionID, in.Cwd, in.ToolName, in.ToolInput, nil)
+		if res, handled, _ := n.resolveWriteBoundary(ctx, ix, decision); handled {
+			if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
+				return preToolDecision("allow", ""), nil
+			}
+			return preToolDecision("deny", res.Message), nil
+		}
+		if decision.Action() == writeboundary.Allow && in.PermissionMode != proto.ModePlan {
+			return preToolDecision("allow", ""), nil
+		}
+		if in.ToolName == "PowerShell" {
+			return map[string]any{"continue": true}, nil
+		}
+		return nil, nil
 
 	case in.HookEventName == "PreToolUse" && in.ToolName == "Bash":
 		var c struct {
@@ -1009,7 +967,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
 	case in.HookEventName == "PermissionRequest":
-		// ST3b (#23568 §4.4): a folded meta-call arrives as persona_tool_call (or the
+		// Folded-call display (#23568): a folded meta-call arrives as persona_tool_call (or the
 		// historical persona_call alias) with an {name, arguments} envelope. Unpack
 		// the real inner tool for the card title, summary and risk classification so
 		// the user sees the actual action; the hook's allow decision still returns the
@@ -1072,7 +1030,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if n.decided.grace(ctx, answered) {
 			return nil, nil
 		}
-		// ST3b: an Agent session that already chose "Always" for this exact inner
+		// An Agent session that already chose "Always" for this exact inner
 		// original tool gets the meta-call allowed without another card. The grant
 		// is the node's in-memory session × name table (fold_grants.go); it never
 		// becomes a Claude addRules rule for the meta-tool. Assistant sessions keep
@@ -1105,7 +1063,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		d := map[string]any{"behavior": "allow", "updatedInput": input}
 		switch {
 		case foldMeta && !assistant && !isGuest:
-			// ST3b: "Always" on a folded meta-card grants only the unpacked original
+			// "Always" on a folded meta-card grants only the unpacked original
 			// tool for this session in node memory. Never addRules the meta-tool
 			// name: a rule on persona_tool_call would wildcard every folded tool.
 			// A malformed envelope (foldOK=false) grants nothing; the MCP server
@@ -1357,6 +1315,12 @@ func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution,
 
 func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	if n.peer == nil { // no hub: nobody to ask
+		if d, _ := ctx.Value(terminalDecidedKey{}).(*terminalDecided); d != nil && d.Load() {
+			return proto.Resolution{}, false, nil // answered in the terminal while the hub was away
+		}
+		if ix.Resumable {
+			return proto.Resolution{}, false, errNodeGone // ask the next manager/node with the same id
+		}
 		return proto.Resolution{}, false, nil
 	}
 	if ix.SessionID != "" {
@@ -1393,6 +1357,9 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 		if d, _ := ctx.Value(terminalDecidedKey{}).(*terminalDecided); d != nil && d.Load() {
 			_ = n.peer.Notify("interaction.dismiss", map[string]any{"id": ix.ID, "created_at": ix.CreatedAt}) // answered in the terminal (planthen.go)
 			return res, false, nil
+		}
+		if ix.Resumable && ctx.Err() == nil && hubAskUnavailable(err) {
+			return res, false, errNodeGone // keep the card and ask again with the same id
 		}
 		_ = n.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
 		return res, false, nil

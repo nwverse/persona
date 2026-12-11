@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,15 @@ type meetingClient = interface {
 type meetingAudioConn = interface {
 	Read(ctx context.Context) (isBinary bool, data []byte, err error)
 	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
+	Close() error
+}
+
+// meetingVoiceConn matches botport.MeetingVoiceConn structurally so this module never imports botport.
+type meetingVoiceConn = interface {
+	Read(ctx context.Context) (isBinary bool, data []byte, err error)
+	WriteText(ctx context.Context, data []byte) error
+	WriteBinary(ctx context.Context, data []byte) error
 	Close() error
 }
 
@@ -61,6 +71,7 @@ type Host interface {
 	Capture() recordingwire.Capture
 	HasMeetingAudio(kind string) bool
 	DialMeetingAudio(ctx context.Context, kind string) (meetingAudioConn, error)
+	DialVoice(ctx context.Context) (meetingVoiceConn, error)
 	MeetingPreferences(ctx context.Context) (transcription, attendance string)
 	RunContext() context.Context
 	Logf(format string, args ...any)
@@ -93,7 +104,15 @@ type Service struct {
 	cardRetryDelays    []time.Duration
 	eventsPageSize     int
 	audioRetry         time.Duration
+	realtimeGrace      time.Duration
+	realtimeRefused    []time.Duration
+	voiceOutdated      []time.Duration
+	voiceRetry         time.Duration
+	voiceRoomPoll      time.Duration
 	now                func() time.Time
+
+	// owners: the meetings whose owner was asked to authorize realtime audio (owner_identity.go).
+	owners ownerAsked
 
 	startOnce sync.Once
 	wg        sync.WaitGroup
@@ -115,6 +134,9 @@ func NewService(host Host) *Service {
 		cardInterval:       defaultCardInterval,
 		eventsPageSize:     defaultEventsPageSize,
 		audioRetry:         audioRetryBaseDelay,
+		realtimeGrace:      defaultRealtimeJoinGrace,
+		realtimeRefused:    defaultRealtimeRefusedDelays,
+		voiceOutdated:      defaultVoiceOutdatedDelays,
 		now:                time.Now,
 	}
 	if host != nil {
@@ -238,6 +260,63 @@ func (s *Service) audioRetryDelay() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.audioRetry
+}
+
+// SetRealtimeRefusal overrides, for tests, how long after the join a realtime-endpoint refusal is taken for the join
+// race (a negative grace: none) and the waits before probing a refused meeting again (the last repeats). Zero and
+// empty keep the current values.
+func (s *Service) SetRealtimeRefusal(grace time.Duration, delays ...time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if grace != 0 {
+		s.realtimeGrace = max(grace, 0)
+	}
+	if len(delays) > 0 {
+		s.realtimeRefused = slices.Clone(delays)
+	}
+}
+
+func (s *Service) realtimeJoinGrace() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.realtimeGrace
+}
+
+// realtimeRefusedDelay is the wait before the probe after n earlier refusals in a row (n from 0), capped at the last.
+func (s *Service) realtimeRefusedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.realtimeRefused
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultRealtimeRefusedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
+}
+
+// SetVoiceOutdatedDelays overrides, for tests, the waits before asking an outdated voice extension again (the last
+// repeats). Empty keeps the current values.
+func (s *Service) SetVoiceOutdatedDelays(delays ...time.Duration) {
+	if s == nil || len(delays) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.voiceOutdated = slices.Clone(delays)
+}
+
+// voiceOutdatedDelay is the wait before the next voice call after n earlier answers in a row without continuous
+// meeting mode (n from 0), capped at the last.
+func (s *Service) voiceOutdatedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.voiceOutdated
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultVoiceOutdatedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
 }
 
 func (s *Service) intervals() (poll, upload, status time.Duration, pageSize int) {
@@ -767,6 +846,7 @@ func (s *Service) finalizeRecoveredEnded(
 	}
 
 	cal := ac.Calendar
+	participants := slices.Clone(ac.Capture.Participants)
 	if info.Topic != "" || len(info.Participants) > 0 {
 		var cp recordingwire.RecordingCalendar
 		if cal != nil {
@@ -776,14 +856,30 @@ func (s *Service) finalizeRecoveredEnded(
 		if cp.Title == "" {
 			cp.Title = info.Topic
 		}
+		// A meeting room is a place, not an attendee; who joined are the participants (#28751). Names compare on one
+		// line, as the session stores them.
+		var rooms []string
+		bot := strings.TrimSpace(string(ac.Capture.BotOpenID))
 		for _, p := range info.Participants {
-			if p.UserName == "" || (ac.Capture.BotOpenID != "" && string(p.OpenID) == string(ac.Capture.BotOpenID)) {
+			name := strings.Join(strings.Fields(p.UserName), " ")
+			if name == "" || (bot != "" && strings.TrimSpace(string(p.OpenID)) == bot) {
 				continue
 			}
-			if !containsString(cp.Attendees, p.UserName) {
-				cp.Attendees = append(cp.Attendees, p.UserName)
+			if p.UserType == larkmeetingwire.ParticipantUserRoom {
+				rooms = append(rooms, name)
+				continue
+			}
+			if !containsString(cp.Attendees, name) {
+				cp.Attendees = append(cp.Attendees, name)
+			}
+			if joinedMeeting(p) && !containsString(participants, name) {
+				participants = append(participants, name)
 			}
 		}
+		isRoom := func(n string) bool { return containsString(rooms, strings.Join(strings.Fields(n), " ")) }
+		cp.Attendees = slices.DeleteFunc(cp.Attendees, isRoom)
+		participants = slices.DeleteFunc(participants, isRoom)
+		cal = nil // a calendar left with nothing but a room says nothing
 		if cp.Title != "" || len(cp.Attendees) > 0 {
 			cal = &cp
 		}
@@ -802,6 +898,7 @@ func (s *Service) finalizeRecoveredEnded(
 		attendance = recordingwire.AttendanceListener
 	}
 	capCopy := ac.Capture
+	capCopy.Participants = participants
 	u := recordingwire.RecordingUpload{
 		Revision:      ac.Revision + 1,
 		StartedAt:     ac.StartedAt,
@@ -941,4 +1038,61 @@ func containsString(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) sessionByRecordingID(recordingID string) *session {
+	id := strings.ToLower(strings.TrimSpace(recordingID))
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.byMeetingID {
+		if strings.EqualFold(sess.recordingID, id) {
+			return sess
+		}
+	}
+	return nil
+}
+
+// SetAttendance switches an active meeting session between participant and listener from a Feishu card button,
+// immediately updating the full-duplex voice session, recording timeline, meeting.json, and returning the updated card.
+func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance string) (*botcard.CardResponse, error) {
+	if s == nil || s.host == nil || !s.host.MeetingsEnabled() || s.host.IsMember() {
+		return nil, nil
+	}
+	lang := s.userLang()
+	target := strings.ToLower(strings.TrimSpace(attendance))
+	if target != recordingwire.AttendanceParticipant && target != recordingwire.AttendanceListener {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess := s.sessionByRecordingID(recordingID)
+	if sess == nil || !sess.SupportsSpeak() {
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
+	sess.setAttendance(target)
+	if sess.capture != nil {
+		if err := sess.capture.SetAttendance(ctx, sess.recordingID, target); err != nil {
+			s.logf("meetingbot: persist attendance recording=%s role=%s failed: %v", sess.recordingID, target, err)
+		}
+	}
+	data, _, _ := sess.buildLiveCardData(ctx, larkmeetingwire.MeetingCardRecording)
+	card := botcard.BuildMeetingCard(lang, data)
+	rec := s.cardRec(sess.recordingID)
+	rec.mu.Lock()
+	rec.lastJSON = card.JSON()
+	rec.mu.Unlock()
+
+	toastKey := "botcard-meeting.toast_listener"
+	if target == recordingwire.AttendanceParticipant {
+		toastKey = "botcard-meeting.toast_participant"
+	}
+	return &botcard.CardResponse{
+		Toast: &botcard.Toast{Type: "success", Content: i18n.T(lang, toastKey)},
+		Card:  card.Raw(),
+	}, nil
 }

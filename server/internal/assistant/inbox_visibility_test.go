@@ -436,9 +436,9 @@ func TestInboxVisibilityAgentUsesFreshConfig(t *testing.T) {
 			g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
 			var err error
 			if handed {
-				_, err = h.Service.confirmHandedAgent(context.Background(), it, g, g.Text, false, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
+				_, err = h.Service.confirmHandedAgent(context.Background(), it, g, g.Text, false, nil, nil, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
 			} else {
-				_, err = h.Service.confirmAgent(context.Background(), it, g, g.Text, false)
+				_, err = h.Service.confirmAgent(context.Background(), it, g, g.Text, false, nil, nil)
 			}
 			if err == nil {
 				t.Fatal("the Agent bypassed fresh visibility")
@@ -814,6 +814,7 @@ func TestInboxVisibilityRejectedHandoffVetoBeforeModel(t *testing.T) {
 		if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"agent","text":"SECRET-HANDOFF-SUGGESTION"}`); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // its needs-you count reads the item in the background
 		it.Source = "lark"
 		it.Lark.FeedID = "synthetic-private"
 		it.Title = "SECRET-HANDOFF-TITLE"
@@ -835,11 +836,7 @@ func TestInboxVisibilityRejectedHandoffVetoBeforeModel(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		select {
-		case <-fresh:
-		case <-time.After(3 * time.Second):
-			t.Fatal("the rejected handoff notice never re-read fresh visibility")
-		}
+		recvWithin(t, fresh, 3*time.Second, "the rejected handoff notice never re-read fresh visibility")
 		// Let a broken implementation finish an asynchronous send after the configuration hook before the negative assertion.
 		synctest.Wait()
 		notes := strings.Join(notesOf(h.f, "m1"), "\n")
@@ -1088,6 +1085,7 @@ func TestInboxVisibilityDraftPublicationPolicyFreshVisibility(t *testing.T) {
 			policy := legacyReplyPolicyTestConfig()
 			const text = "SYNTHETIC-POLICY-DRAFT"
 			authorization := visibilityDraftAuthorization(it, text, policy, true)
+			authorization.card.ID, authorization.card.Version = "tc_00000000000000f7", 1 // the draft's card rides its suggestion (#28985)
 			h.in.mu.Lock()
 			h.in.configQueue = []assistantwire.InboxConfig{{ReplyPolicy: policy, Visibility: visibility}}
 			h.in.mu.Unlock()
@@ -1099,7 +1097,7 @@ func TestInboxVisibilityDraftPublicationPolicyFreshVisibility(t *testing.T) {
 				if currentSuggestion(it) != nil {
 					t.Error("policy draft with an unchanged item snapshot published after its chat was excluded")
 				}
-			} else if err != nil || got != text || currentSuggestion(it) == nil {
+			} else if err != nil || got != text || currentSuggestion(it) == nil || currentSuggestion(it).ToneCard != authorization.card {
 				t.Fatalf("unchanged policy draft positive control: text %q, err %v, suggestion %+v", got, err, currentSuggestion(it))
 			}
 		})

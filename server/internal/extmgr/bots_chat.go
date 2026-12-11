@@ -678,6 +678,27 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 	if err := ctx.Err(); err != nil {
 		return toast("error", clip(oneLine(err.Error()), 80))
 	}
+	if a.Str("a") == "todo_confirm" {
+		actCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
+		defer cancel()
+		return h.todoConfirmationAction(actCtx, api, set, appID, chat, a)
+	}
+	if a.Str("a") == "meeting_attendance" {
+		actCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
+		defer cancel()
+		resp, err := h.larkMeeting().SetAttendance(actCtx, a.Str("rec"), a.Str("to"))
+		if err != nil {
+			return toast("error", clip(oneLine(err.Error()), 80))
+		}
+		if resp == nil {
+			return toast("error", i18n.T(h.userLang(), "botcard-meeting.toast_unavailable"))
+		}
+		rawResp, err := json.Marshal(resp)
+		if err != nil {
+			return resp
+		}
+		return h.decorateFeishuDMCardResponse(actCtx, set, chat, rawResp)
+	}
 	// The owner pressed it (checked here): the assistant answers the card with this, once (interactions.resolve).
 	action := ""
 	if a.Str("a") == "ix" && a.Str("id") != "" {
@@ -1017,12 +1038,21 @@ func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, c
 		}
 	}
 	send := func(typ, content, uuid string) (string, error) {
+		var id string
+		var rerouted bool
+		var err error
 		if replyTo == "" && key != "" {
-			return api.Send(ctx, "chat_id", chatID, typ, content, uuid) // the caller's key, not a fresh one
+			id, err = api.Send(ctx, "chat_id", chatID, typ, content, uuid) // the caller's key, not a fresh one
+		} else {
+			id, rerouted, err = h.replyOrSendOpt(ctx, api, chatID, replyTo, typ, content, uuid, inThread, noDetour)
+			if rerouted {
+				replyTo = "" // a fallback after the detour must go to the chat too, never retry the dead reply
+			}
 		}
-		id, rerouted, err := h.replyOrSendOpt(ctx, api, chatID, replyTo, typ, content, uuid, inThread, noDetour)
-		if rerouted {
-			replyTo = "" // a fallback after the detour must go to the chat too, never retry the dead reply
+		// Preserve the landed type: a refused card that degrades to rich text/plain returns the
+		// fallback message's id, and a later card PATCH must not target that non-card message.
+		if err == nil && id != "" {
+			h.rememberMessageKind(id, typ)
 		}
 		return id, err
 	}

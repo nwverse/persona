@@ -10,7 +10,7 @@ import {
   type ConfigurationDocument, type ConfigurationSource,
 } from "../../../lib/configuration/contract";
 import { fieldErrorPath, type ExtensionField, type ExtensionSecret } from "../../../lib/extensions";
-import type { IntegrationKind as IntegrationResourceKind } from "../../../lib/integrations-projection-wire";
+import type { DecodedCapabilityKind as IntegrationResourceKind } from "../../../lib/capabilities-catalog";
 import { getState, subscribe } from "../../../lib/store";
 import type { AssistantInfo } from "../../../lib/types";
 import type { ResourceConfiguration } from "./resourceConfiguration";
@@ -229,6 +229,11 @@ function channelRoutingDocument(d: ChannelDetail, effective: boolean | undefined
                   value: "per_topic",
                   title: t("settings-integrations.thread_mode_topic_title"),
                   description: t("settings-integrations.thread_mode_topic_desc"),
+                },
+                {
+                  value: "per_chat_and_topic",
+                  title: t("settings-integrations.thread_mode_chat_topic_title"),
+                  description: t("settings-integrations.thread_mode_chat_topic_desc"),
                 },
               ],
             },

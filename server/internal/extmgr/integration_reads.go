@@ -11,13 +11,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/mailport"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
@@ -25,28 +29,95 @@ func (h *Manager) IntegrationExtensions(ctx context.Context) ([]assistantwire.In
 	if !h.ready(ctx) || h.extensions == nil {
 		return nil, errAssistantOffline
 	}
-	ps := h.extensions
+	snapshots := h.extensions.reg.Snapshots()
 	var out []assistantwire.IntegrationExtensionRead
-	for _, p := range ps.reg.Snapshots() {
-		v := ps.summaryView(ctx, p)
-		origin := assistantwire.IntegrationOriginInstalledExtension
-		switch p.Record.Source {
-		case extension.SourceBuiltin:
-			origin = assistantwire.IntegrationOriginBuiltinExtension
-		case extension.SourceHubJSON:
-			origin = assistantwire.IntegrationOriginConfiguredExtension
+	for _, p := range snapshots {
+		out = append(out, h.integrationExtension(ctx, p))
+	}
+	return out, nil
+}
+
+// CapabilityExtensions adds verified host ownership and metadata for the new catalog. Legacy settings
+// continue to read live registrations alone.
+func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
+	if !h.ready(ctx) || h.extensions == nil || h.extensions.loadFailed.Load() {
+		return nil, errAssistantOffline
+	}
+	snapshots, dormant := h.extensions.reg.CatalogSnapshots()
+	out := make([]assistantwire.IntegrationExtensionRead, 0, len(snapshots)+len(dormant))
+	for _, p := range snapshots {
+		item := h.integrationExtension(ctx, p)
+		item.Categories = p.Full.CatalogCategories()
+		item.Provider = h.integrationModuleProvider(ctx, p)
+		out = append(out, item)
+	}
+	for _, row := range dormant {
+		item := assistantwire.IntegrationExtensionRead{
+			ID: assistantwire.IntegrationResourceID(row.ID), Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff},
+			Dormant:      true, ReadOnly: true,
+			Provider: h.integrationModuleProvider(ctx, &extension.Extension{Record: row}),
 		}
-		item := assistantwire.IntegrationExtensionRead{ID: assistantwire.IntegrationResourceID(v.ID), Name: v.Name,
-			Origin: origin, Availability: extensionIntegrationState(v.Status),
-			Contributions: v.Contributes, ReadOnly: p.ReadOnly()}
-		for _, ch := range p.Manifest.Channels() {
-			if ch.Connector != "" {
-				item.ChannelConnectors = append(item.ChannelConnectors, ch.Connector)
-			}
+		if manifest, err := extension.Parse(row.Manifest); err == nil {
+			item.Name, item.Description = manifest.Name, manifest.Description
+			item.Categories, item.Contributions = manifest.CatalogCategories(), manifest.Contributions()
 		}
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func (h *Manager) integrationExtension(ctx context.Context, p *extension.Extension) assistantwire.IntegrationExtensionRead {
+	v := h.extensions.summaryView(ctx, p)
+	origin := assistantwire.IntegrationOriginInstalledExtension
+	switch p.Record.Source {
+	case extension.SourceBuiltin:
+		origin = assistantwire.IntegrationOriginBuiltinExtension
+	case extension.SourceHubJSON:
+		origin = assistantwire.IntegrationOriginConfiguredExtension
+	}
+	item := assistantwire.IntegrationExtensionRead{ID: assistantwire.IntegrationResourceID(p.Record.ID), Name: v.Name,
+		Origin: origin, Availability: extensionIntegrationState(v.Status), Description: v.Description,
+		Contributions: v.Contributes, ReadOnly: p.ReadOnly()}
+	for _, ch := range p.Manifest.Channels() {
+		if ch.Connector != "" {
+			item.ChannelConnectors = append(item.ChannelConnectors, ch.Connector)
+		}
+	}
+	return item
+}
+
+func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
+	row := p.Record
+	switch row.Source {
+	case extension.SourceBuiltin:
+		switch {
+		case h.extensions.isVoice(p):
+			return assistantwire.IntegrationModuleProvider{Module: "voice"}
+		case row.ID == imessageExtensionID:
+			return assistantwire.IntegrationModuleProvider{Module: "imessage"}
+		case row.ID == iphoneExtensionID:
+			return assistantwire.IntegrationModuleProvider{Module: "phone-extra"}
+		case isVolc(h.modules(), p):
+			return assistantwire.IntegrationModuleProvider{Module: "volc"}
+		case row.ID == builtinext.CacheMonitorID:
+			return assistantwire.IntegrationModuleProvider{Module: "cache-monitor"}
+		}
+	case extension.SourceHubJSON:
+		if row.ID == h.extensions.voiceConfigID {
+			return assistantwire.IntegrationModuleProvider{Module: "voice"}
+		}
+	case extension.SourceInstalled:
+		spec := func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }
+		for _, module := range modapi.ExtensionModules() {
+			if approvedModuleProvider(module, row, spec) {
+				// A held record has no loaded manifest and cannot serve yet.
+				loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, row)
+				return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
+			}
+		}
+	}
+	return assistantwire.IntegrationModuleProvider{}
 }
 
 // IntegrationConfiguration reads the group hints of one readable settings form.
@@ -98,6 +169,14 @@ func (h *Manager) IntegrationChannels(ctx context.Context) ([]channel.View, erro
 }
 
 func (h *Manager) IntegrationConnectors(ctx context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
+	return h.integrationConnectors(ctx, false)
+}
+
+func (h *Manager) CapabilityConnectors(ctx context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
+	return h.integrationConnectors(ctx, true)
+}
+
+func (h *Manager) integrationConnectors(ctx context.Context, catalog bool) ([]assistantwire.IntegrationConnectorRead, error) {
 	if !h.ready(ctx) || h.connectors == nil {
 		return nil, errAssistantOffline
 	}
@@ -105,7 +184,7 @@ func (h *Manager) IntegrationConnectors(ctx context.Context) ([]assistantwire.In
 	for _, c := range h.connectors.All() {
 		manifest := c.Manifest()
 		v := assistantwire.IntegrationConnectorRead{ID: assistantwire.IntegrationResourceID(c.ID()), Name: connector.DisplayName(ctx, c),
-			Availability: connectorIntegrationState(connector.StatusOf(ctx, c).State), Builtin: !manifest.Proxy,
+			Availability: connectorIntegrationState(connector.StatusOf(ctx, c)), Builtin: !manifest.Proxy,
 			StoresData: len(connector.Capabilities(c)) == 0 ||
 				manifest.Has(connector.CapArchive) || manifest.Has(connector.CapInbox) || manifest.InboxSwitch}
 		if owner := h.extensions.ownerOf(c); owner != nil {
@@ -121,9 +200,33 @@ func (h *Manager) IntegrationConnectors(ctx context.Context) ([]assistantwire.In
 				}
 			}
 		}
+		if catalog {
+			identifyIntegrationConnector(c, &v)
+		}
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func identifyIntegrationConnector(c connector.Connector, row *assistantwire.IntegrationConnectorRead) {
+	if row.OwnerExtension == "" {
+		if registered, ok := c.(connector.IdentifiedConnector); ok {
+			if owner, found := registered.ExtensionIdentity(); found && owner.Extension != "" {
+				row.OwnerExtension, row.Builtin = assistantwire.IntegrationResourceID(owner.Extension), false
+			}
+		}
+	}
+	if !row.Builtin || row.OwnerExtension != "" {
+		return
+	}
+	switch c.(type) {
+	case githubwire.Connector:
+		row.Module = "github"
+	case mailConnector:
+		row.Module = "mail"
+	case cliport.Connector:
+		row.Module = "lark"
+	}
 }
 
 func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire.IntegrationSubscriptionRead, error) {
@@ -227,7 +330,7 @@ func integrationLarkGatewayAvailability(ctx context.Context, gateway *hubExtensi
 	case status.Error != "":
 		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
 	case !*status.Configured:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNotConfigured}
 	case !*status.Connected:
 		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
 	default:
@@ -269,7 +372,7 @@ func (h *Manager) integrationMailAvailability(ctx context.Context) assistantwire
 	case err != nil:
 		return integrationReadFailed()
 	case len(accounts) == 0:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNotConfigured}
 	}
 	for _, account := range accounts {
 		if account.Status == "error" {
@@ -308,18 +411,52 @@ func extensionIntegrationState(status string) assistantwire.IntegrationAvailabil
 	}
 }
 
-func connectorIntegrationState(status string) assistantwire.IntegrationAvailability {
-	switch status {
+// connectorIntegrationState maps a connector's coarse state plus its stable in-process reason to the catalog
+// availability. Only a connector the source marks ReasonNeverConfigured is the neutral "connect entry" setup state
+// with reason not_configured. A configured source that is offline, revoked, signed out, missing its machine or
+// dependency, or misconfigured is an unavailable outage so the Inbox health banner keeps reporting it. Connectors
+// that do not provide a granular reason keep the historic coarse needs_setup value without a reason.
+func connectorIntegrationState(st connector.Status) assistantwire.IntegrationAvailability {
+	switch st.State {
 	case connector.StateOK:
 		return integrationAvailable()
 	case connector.StateStarting:
 		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
-	case connector.StateNotConfigured, connector.StateNotSignedIn, connector.StateNoPermission:
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
 	case connector.StateDisabled:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}
 	case connector.StateRateLimited:
 		return integrationUnavailable(assistantwire.IntegrationReasonRateLimited)
+	case connector.StateNoPermission:
+		if st.Reason == connector.ReasonNoPermission {
+			return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNoPermission}
+		}
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+	case connector.StateNotConfigured:
+		switch st.Reason {
+		case connector.ReasonNeverConfigured:
+			return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNotConfigured}
+		case connector.ReasonMissingMachine, connector.ReasonBadConfiguration:
+			// A configured-but-removed machine or an invalid saved configuration is a live problem, not the connect entry.
+			return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+		default:
+			// A connector that has not adopted a granular reason keeps the historic coarse setup state.
+			return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+		}
+	case connector.StateNotSignedIn:
+		switch st.Reason {
+		case connector.ReasonNeverConfigured:
+			return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup, Reason: assistantwire.IntegrationReasonNotConfigured}
+		case connector.ReasonOffline:
+			// The computer supplying the login is temporarily offline; reconnect is automatic when it returns.
+			return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+		case connector.ReasonUnauthorized:
+			return integrationUnavailable(assistantwire.IntegrationReasonSignedOut)
+		case connector.ReasonSignedOut, connector.ReasonMissingDependency, connector.ReasonMissingMachine, connector.ReasonBadConfiguration:
+			return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+		default:
+			// No granular reason (a connector that has not adopted Reason yet): preserve the coarse setup state.
+			return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+		}
 	default:
 		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
 	}

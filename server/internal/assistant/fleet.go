@@ -15,8 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -32,7 +34,7 @@ import (
 //   - each Agent's state as the apps get it — the unified state, "Needs you", "Unread" / "Seen", the work and todos it shows —
 //     and the session lists (this file, fleet_sessions.go, fleet_seen.go);
 //   - the pushes and the Live Activity's content: when a finished turn is worth a push, a card's push, what the
-//     activity shows (fleet_push.go, fleet_live.go);
+//     activity shows (fleet_push.go, internal/assistant/fleetlive);
 //   - the nodes' MCP tools and assistant.lark (fleet_tools.go).
 //
 // The hub is told what the apps need (assistantwire fleet.*: the lists, the pending interactions, the fleet, the
@@ -113,8 +115,9 @@ type fleetBook struct {
 	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
 	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
 	// the lists reach the hub in order.
-	sentMu sync.Mutex
-	sent   sessionspatch.History
+	sentMu  sync.Mutex
+	sent    sessionspatch.History
+	sidebar sidebar.Publisher
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -178,10 +181,10 @@ type fleetBook struct {
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told (fleet_live.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
 
 	started  sync.Once
-	loops    sync.WaitGroup // expireLoop and liveLoop (fleetStart)
+	loops    sync.WaitGroup // expireLoop and the live loop (fleetStart)
 	restored sync.Once      // the first reconnect and the first arriving card both wait for prior-process cleanup
 
 	q         fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
@@ -189,6 +192,7 @@ type fleetBook struct {
 	follows   map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
 	unsettled map[[2]string]bool // follows the devices did not take (fleet_follow.go): the next follow asks them again
 	mcpOps    mcpdedup.Deduper
+	telemetry *tooltelemetry.Component
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -417,7 +421,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 		loops, stop := context.WithCancel(ctx)
 		context.AfterFunc(s.runCtx(), stop)
 		s.fleet.loops.Go(func() { s.expireLoop(loops) })
-		s.fleet.loops.Go(func() { s.liveLoop(loops) })
+		s.fleet.loops.Go(func() { s.fleetLive().Loop(loops) })
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
@@ -551,6 +555,11 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve the runtime's own upstream_invalid_argument over whatever the words of a 400 suggest: the runtime saw
+	// no cause in the service's answer (turn_error_desync.go).
+	if upstreamInvalidArgument(c) {
+		return proto.TurnErrorUpstreamInvalidArgument
 	}
 	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

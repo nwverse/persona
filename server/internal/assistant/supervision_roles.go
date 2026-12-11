@@ -63,7 +63,7 @@ func supervisionPolicy(role supervisionrole.Role) string {
 	return (Settings{}).supervisionPolicyFor(role)
 }
 
-// supervisionPolicyFor returns the supervision policy for role under either guided or model_led orchestration.
+// supervisionPolicyFor returns the supervision policy for role under guided or autonomous orchestration.
 func (v Settings) supervisionPolicyFor(role supervisionrole.Role) string {
 	return prompts.RenderSupervisionInstructionsFor(prompts.SupervisionParts{
 		Main:             role.IsMain(),
@@ -72,7 +72,7 @@ func (v Settings) supervisionPolicyFor(role supervisionrole.Role) string {
 		StartRemedies:    !role.IsBackground(),
 		ModelLed:         v.modelLedOn(),
 		Autonomous:       v.autonomousOn(),
-		TasksKernel:      v.tasksKernelOn(),
+		TasksKernel:      true,
 		LeaderAcceptance: v.LeaderAcceptancePrompt,
 	})
 }

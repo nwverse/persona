@@ -22,7 +22,7 @@ import (
 
 // NodeConnectCalls is the new-connection configuration callback (devices.Options.NodeCalls): the node's own settings
 // (node.configure: Antigravity idle compaction and the sessions with cards waiting, agyNodeConfigureCall; the BotMux
-// Owner Union ID, botmuxOwnerNodeCall), then its providers (managedNodeCalls). A read that fails holds back only its
+// Owner Union ID, botmuxOwnerNodeCall; whether it lists its Cursor CLI history, CursorHistoryNodeCall), then its providers (managedNodeCalls). A read that fails holds back only its
 // own call. A computer waiting to be confirmed gets nothing.
 func (c *Component) NodeConnectCalls(ctx context.Context, machine string) []devicewire.NodeCall {
 	providers := c.ManagedNodeCalls(ctx, machine)
@@ -35,6 +35,12 @@ func (c *Component) NodeConnectCalls(ctx context.Context, machine string) []devi
 	}
 	if ownerCall, ok := c.host.BotmuxOwnerNodeCall(ctx, machine); ok {
 		calls = append(calls, ownerCall)
+	}
+	if cursorCall, ok := c.CursorHistoryNodeCall(ctx, machine); ok {
+		calls = append(calls, cursorCall)
+	}
+	if cursorModeCall, ok := c.CursorDefaultPermissionModeNodeCall(ctx, machine); ok {
+		calls = append(calls, cursorModeCall)
 	}
 	return append(calls, providers...)
 }
@@ -156,7 +162,7 @@ func (c *Component) PushManaged(ctx context.Context, machine string) {
 // pushNodeLaunchers publishes a confirmed snapshot while the caller holds models.mu.
 func (c *Component) pushNodeLaunchers(ctx context.Context, machine string, stored []StoredLauncher, keys []MachineKey) {
 	c.InvalidateLauncherListCache(machine)
-	for _, d := range c.host.Devices(ctx) {
+	for _, d := range c.host.DeviceList(ctx) {
 		if !d.Online || (machine != "" && d.ID != machine) || c.host.MachinePending(ctx, d.ID) {
 			continue
 		}
@@ -204,7 +210,7 @@ func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...ass
 			// Restoring offline labels needs the hub's latest connection state.
 			ctx, _ = devicelist.LiveContext(ctx)
 		}
-		devices = c.host.Devices(ctx)
+		devices = c.host.DeviceList(ctx)
 	}
 	if seen == nil {
 		seen = map[string][]proto.Launcher{}
@@ -277,14 +283,14 @@ func (c *Component) ZshrcLaunchers(ctx context.Context, refresh bool, only ...st
 	st.ZshrcMu.Lock()
 	seen, states := st.Zshrc, st.ZshrcSync
 	st.ZshrcMu.Unlock()
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	selected := func(d assistantwire.Device) bool { return len(only) == 0 || only[0] == "" || d.ID == only[0] }
 	if seen == nil || refresh {
 		if slices.ContainsFunc(devices, func(d assistantwire.Device) bool { return selected(d) && d.ExternalInventory }) {
 			live, cached := devicelist.LiveContext(ctx)
 			externalDevices := devices
 			if cached {
-				externalDevices = c.host.Devices(live)
+				externalDevices = c.host.DeviceList(live)
 			}
 			// All external workers share this refresh's live inventory and may outlive its caller.
 			externalCtx := c.host.WithRequestDevices(c.host.WithoutRequestDeviceMemo(live), externalDevices...)

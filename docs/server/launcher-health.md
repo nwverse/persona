@@ -361,6 +361,14 @@ pinned one waits in the queue and is retried. It is the measured free space, not
 not lower it. Without the line nothing changes; an older node's sample (no `disks`) skips the line rather than reading
 as no space, and a read-only disk is never listed.
 
+Automatic placement ranking also accounts for reported free disk headroom alongside available memory and active
+workload (deprioritizing computers with tight or low free disk space behind healthy-disk hosts and breaking memory ties
+by free disk space before load per core), degrading safely when a node does not report disk metrics. Read-only machine
+resource views (`GET /api/v1/assistant/machine-resources` and `machines_list`) expose an additive `recommendations`
+array ordered from most recommended eligible computer to least recommended followed by ineligible computers, with
+structured headroom metrics, localized summaries, and exclusion reasons. Automatic fallback placements record concrete
+headroom-based selection reasons and structured headroom fields.
+
 ### Time windows (#26889)
 
 Off by default. `windows` on the setting (every computer) or in `machines.<id>` (one computer) adds local-time
@@ -487,7 +495,7 @@ belongs to at most one group:
   attempts and 30 minutes count from then. `agent_start` on a group launcher is refused at once with the same reason.
 - **Change it** like the other lines: `persona_settings` reads and sets `assistant.admission` with the phone approval card; the next start
   uses the new groups.
-- **Usage in scheduled rounds**: when the orchestration policy is `model_led` or `autonomous`, the `<persona-work-queue>` block of a
+- **Usage in scheduled rounds**: when the orchestration policy is `autonomous`, the `<persona-work-queue>` block of a
   scheduled round (`docs/assistant/todos.md`) carries, ahead of its queue lines, the tokens used in the past hour: one line for each of the three groups that used
   the most, then one for the usage outside every group (a launcher no group names, or a session Persona did not start), each with the three
   model names that used the most, then how many groups are not shown. A hidden review's usage counts under its launcher like any other. It

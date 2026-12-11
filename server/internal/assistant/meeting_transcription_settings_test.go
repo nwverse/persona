@@ -377,7 +377,7 @@ func TestMeetingTranscriptionDefaultSettingsTool(t *testing.T) {
 	s.trans = newSettingsTranscribers()
 	s.transcriptionReadinessChanged()
 	get("hub", true)
-	for _, setting := range s.ownSettings() {
+	for _, setting := range s.ownSettings(t.Context()) {
 		if setting.Key == "assistant.meeting_glossary" || setting.Key == "assistant.meeting_transcription_extension" {
 			t.Fatalf("API-only setting exposed: %s", setting.Key)
 		}
@@ -406,7 +406,7 @@ func TestMeetingTranscriptionCardsAndNoDatabase(t *testing.T) {
 				t.Fatalf("%s, ready=%v: %s, want %s", lang, ready, got, want)
 			}
 		}
-		const privacy = "In hub mode, the meeting’s audio is sent to the hub’s transcription service. The hub deletes the audio once the minutes are written."
+		const privacy = "the meeting’s audio is sent to the Persona server’s transcription service. The Persona server deletes the audio once the minutes are written."
 		if card := change.card(i18n.En); !strings.Contains(card, privacy) || strings.Contains(card, "start sheet offers it only once it is ready") == ready {
 			t.Fatalf("missing privacy or availability disclosure: %s", card)
 		}

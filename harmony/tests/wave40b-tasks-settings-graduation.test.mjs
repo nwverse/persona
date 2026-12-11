@@ -53,32 +53,25 @@ import {
 import {
   MAX_SKILL_IMPORT_ZIP_BYTES,
   ORCHESTRATION_POLICY_TIERS,
-  SETTINGS_V2_DEFAULT,
   TASKS_KERNEL_DEFAULT,
-  buildModelLedBundleApplyPayload,
   buildOrchestrationPolicyPayload,
+  buildPromptSlimPayload,
   buildReadSettingsUpdatePayload,
   buildRepositorySavePayload,
-  buildSettingsV2ResetPayload,
   buildSkillImportInstallPayload,
   buildSkillImportPreviewPayload,
   buildSkillImportRefOpPayload,
   buildTasksKernelResetPayload,
   classifySkillSource,
-  countUnmetModelLedCompanions,
-  defaultSelectedModelLedDirectories,
-  defaultSelectedModelLedSettings,
-  hasPendingModelLedBundleItems,
+  displayedOrchestrationPolicy,
+  hasModelLedRetiredNotice,
   isAutonomousConfirmationRequiredError,
   isKnownOrchestrationPolicy,
-  isSettingsV2OptedOut,
   isTasksKernelOptedOut,
-  mergeModelLedBundleApplyIntoAssistant,
-  modelLedBundleSettingLabelKey,
   orchestrationPolicyDescKey,
   orchestrationPolicyTitleKey,
+  orchestrationTierChangeNeeded,
   parseCLISkillCatalogResponse,
-  parseModelLedBundlePreview,
   parseReadSettingsResponse,
   parseRepositoryAliases,
   parseRepositoryCatalogResponse,
@@ -86,6 +79,9 @@ import {
   parseRepositoryProvidersResponse,
   parseSharedSkillImportResult,
   parseSharedSkillsInventoryResponse,
+  promptSlimHintKey,
+  promptSlimLabelKey,
+  promptSlimRows,
   repositoryVerificationBadgeKey,
   requiresAutonomousConfirmation
 } from '../entry/src/main/ets/core/LabsSettings.ts';
@@ -340,14 +336,10 @@ test('InboxSuggestionErrors formats external entity display and mail-thread grou
 
 // ── 3. Settings v2 Graduation, Repositories & Skills, Governance ─────────────────────────
 
-test('Settings v2 & Tasks Kernel graduation defaults and opted-out modified tracking', () => {
-  assert.equal(SETTINGS_V2_DEFAULT, true);
+test('Tasks Kernel graduation defaults and Settings v2 modified tracking without settings_v2 opt-out', () => {
   assert.equal(TASKS_KERNEL_DEFAULT, true);
-  assert.equal(isSettingsV2OptedOut({ settings_v2: false }), true);
-  assert.equal(isSettingsV2OptedOut({ settings_v2: true }), false);
   assert.equal(isTasksKernelOptedOut({ tasks_kernel: false }), true);
   assert.equal(isTasksKernelOptedOut({}), false);
-  assert.deepEqual(buildSettingsV2ResetPayload(), { settings_v2: true });
   assert.deepEqual(buildTasksKernelResetPayload(false), { tasks_kernel: true, expected_tasks_kernel: false });
 
   // Registry: Repositories & Skills added to Capabilities, saved_prompts in Skills, about_me in Memory
@@ -373,9 +365,9 @@ test('Settings v2 & Tasks Kernel graduation defaults and opted-out modified trac
   const searchRepos = searchSettingsV2('git', ctx, (k) => k);
   assert.ok(searchRepos.categories.some((c) => c.id === 'repositories'));
 
-  // modifiedSettingsV2Categories marks 'labs' on false, NOT on true; marks 'automation' on non-guided policy
+  // modifiedSettingsV2Categories ignores older-Hub settings_v2: false and marks 'labs' on tasks_kernel: false; marks 'automation' on non-guided policy
   const defaultMods = modifiedSettingsV2Categories(
-    assistantSnapshotFromRecord({ settings_v2: true, tasks_kernel: true, orchestration_policy: 'guided', notes: '' }),
+    assistantSnapshotFromRecord({ settings_v2: false, tasks_kernel: true, orchestration_policy: 'guided', notes: '' }),
     {}
   );
   assert.equal(defaultMods.has('labs'), false);
@@ -383,8 +375,7 @@ test('Settings v2 & Tasks Kernel graduation defaults and opted-out modified trac
 
   const customMods = modifiedSettingsV2Categories(
     assistantSnapshotFromRecord({
-      settings_v2: false,
-      tasks_kernel: true,
+      tasks_kernel: false,
       orchestration_policy: 'autonomous',
       notes: 'Owner prefers concise summaries'
     }),
@@ -395,107 +386,69 @@ test('Settings v2 & Tasks Kernel graduation defaults and opted-out modified trac
   assert.equal(customMods.has('memory'), true);
 });
 
-test('Orchestration policy 3-tier, model_led bundle, manual mark as read, Repositories & Skills helpers', () => {
-  assert.deepEqual(ORCHESTRATION_POLICY_TIERS, ['guided', 'model_led', 'autonomous']);
+test('Orchestration policy two tiers (#29028), prompt-slimming switches, manual mark as read, Repositories & Skills helpers', () => {
+  assert.deepEqual(ORCHESTRATION_POLICY_TIERS, ['guided', 'autonomous']);
+  // model_led stays parseable so an older hub's reply still shows the card, as Conservative.
   assert.equal(isKnownOrchestrationPolicy('model_led'), true);
+  assert.equal(isKnownOrchestrationPolicy(' guided '), true);
   assert.equal(isKnownOrchestrationPolicy('bogus'), false);
+  assert.equal(displayedOrchestrationPolicy('model_led'), 'guided');
+  assert.equal(displayedOrchestrationPolicy('guided'), 'guided');
+  assert.equal(displayedOrchestrationPolicy(''), 'guided');
+  assert.equal(displayedOrchestrationPolicy(' autonomous '), 'autonomous');
   assert.equal(orchestrationPolicyTitleKey('guided'), 'orchestration_policy_guided');
+  assert.equal(orchestrationPolicyTitleKey('model_led'), 'orchestration_policy_guided');
   assert.equal(orchestrationPolicyDescKey('autonomous'), 'orchestration_policy_desc_autonomous');
+  assert.equal(orchestrationPolicyDescKey('model_led'), 'orchestration_policy_desc_guided');
   assert.equal(requiresAutonomousConfirmation('autonomous'), true);
-  assert.equal(requiresAutonomousConfirmation('model_led'), false);
+  assert.equal(requiresAutonomousConfirmation('guided'), false);
+  // Tapping the selected tier writes nothing, but an older hub on model_led can be moved to guided.
+  assert.equal(orchestrationTierChangeNeeded('guided', 'guided'), false);
+  assert.equal(orchestrationTierChangeNeeded('autonomous', 'autonomous'), false);
+  assert.equal(orchestrationTierChangeNeeded('model_led', 'guided'), true);
+  assert.equal(orchestrationTierChangeNeeded('guided', 'autonomous'), true);
   assert.deepEqual(buildOrchestrationPolicyPayload('autonomous', true), {
     orchestration_policy: 'autonomous',
     confirm_autonomous: true
   });
+  assert.deepEqual(buildOrchestrationPolicyPayload('guided'), { orchestration_policy: 'guided' });
   assert.equal(isAutonomousConfirmationRequiredError(400, 'autonomous_confirmation_required'), true);
 
-  const preview = parseModelLedBundlePreview({
-    manager: 'assistant_1',
-    current_policy: 'guided',
-    settings: [
-      { key: 'task_lessons', current: 'false', recommended: 'true', already_met: false, pinned: false },
-      { key: 'auto_supervision_mode', current: 'outcomes', recommended: 'outcomes', already_met: true, pinned: false },
-      { key: 'pinned_setting', current: 'off', recommended: 'on', already_met: false, pinned: true }
-    ],
-    directories: [
-      { key: 'm1:/work', machine_id: 'm1', directory: '/work', already_trusted: false },
-      { key: 'm1:/done', machine_id: 'm1', directory: '/done', already_trusted: true }
-    ],
-    already_trusted_count: 1,
-    skipped_offline_count: 0
-  });
-  assert.ok(preview);
-  assert.equal(hasPendingModelLedBundleItems(preview), true);
-  assert.deepEqual(defaultSelectedModelLedSettings(preview), ['task_lessons']);
-  assert.deepEqual(defaultSelectedModelLedDirectories(preview), ['m1:/work']);
-  assert.deepEqual(buildModelLedBundleApplyPayload(['task_lessons'], ['m1:/work']), {
-    setting_keys: ['task_lessons'],
-    directory_keys: ['m1:/work']
-  });
-  assert.equal(countUnmetModelLedCompanions({ task_lessons: false, autopull_idle_directions: false }), 2);
-  assert.equal(
-    countUnmetModelLedCompanions({
-      agent_card_supervision: 'main_only',
-      task_lessons: false,
-      auto_supervision_mode: 'outcomes',
-      autopull_idle_directions: false,
-      supervision_batch_minutes: 30
-    }),
-    5
-  );
-  assert.equal(
-    countUnmetModelLedCompanions({
-      agent_card_supervision: 'supervised',
-      task_lessons: true,
-      auto_supervision_mode: 'all',
-      autopull_idle_directions: true,
-      supervision_batch_minutes: 15
-    }),
-    0
-  );
+  // One-time notice after the hub moved model_led to guided; an older hub leaves the field out.
+  assert.equal(hasModelLedRetiredNotice({ orchestration_policy: 'guided', orchestration_policy_notice: 'model_led_retired' }), true);
+  assert.equal(hasModelLedRetiredNotice({ orchestration_policy: 'guided' }), false);
+  assert.equal(hasModelLedRetiredNotice({ orchestration_policy_notice: 'other' }), false);
+  assert.equal(hasModelLedRetiredNotice(undefined), false);
 
-  // Model-led bundle apply top-level ModelLedBundleApplyResult & Go preview machine/default_checked parsing (#25097)
-  const goPreview = parseModelLedBundlePreview({
-    manager: 'assistant_1',
-    current_policy: 'guided',
-    settings: [],
-    directories: [
-      { key: 'm1|/repo|edit', machine: 'm1', machine_name: 'Mac Studio', directory: '/repo', online: true, default_checked: true }
+  // Prompt-slimming switches: hidden on an older hub, editable under the default tier, read-only when on under Autonomous.
+  assert.deepEqual(promptSlimRows({ orchestration_policy: 'guided' }), []);
+  assert.deepEqual(promptSlimRows(undefined), []);
+  assert.deepEqual(
+    promptSlimRows({ orchestration_policy: 'guided', prompt_runtime_slim: true, prompt_context_dedup: false, prompt_worker_slim: false }),
+    [
+      { field: 'prompt_runtime_slim', on: true, locked: false },
+      { field: 'prompt_context_dedup', on: false, locked: false },
+      { field: 'prompt_worker_slim', on: false, locked: false }
     ]
-  });
-  assert.equal(goPreview?.directories[0].machine_id, 'm1');
-  assert.equal(goPreview?.directories[0].machine_name, 'Mac Studio');
-  assert.deepEqual(defaultSelectedModelLedDirectories(goPreview), ['m1|/repo|edit']);
-
-  const mergedTopLevel = mergeModelLedBundleApplyIntoAssistant(
-    { orchestration_policy: 'guided', notes: 'keep notes', task_lessons: false },
-    {
-      manager: 'assistant_1',
-      orchestration_policy: 'model_led',
-      agent_card_supervision: 'supervised',
-      task_lessons: true,
-      auto_supervision_mode: 'all',
-      autopull_idle_directions: true,
-      supervision_batch_minutes: 15,
-      applied_settings: ['task_lessons']
-    }
   );
-  assert.ok(mergedTopLevel);
-  assert.equal(mergedTopLevel.orchestration_policy, 'model_led');
-  assert.equal(mergedTopLevel.agent_card_supervision, 'supervised');
-  assert.equal(mergedTopLevel.auto_supervision_mode, 'all');
-  assert.equal(mergedTopLevel.supervision_batch_minutes, 15);
-  assert.equal(mergedTopLevel.notes, 'keep notes');
-
-  for (const k of [
-    'agent_card_supervision',
-    'task_lessons',
-    'auto_supervision_mode',
-    'autopull_idle_directions',
-    'supervision_batch_minutes'
-  ]) {
-    assert.ok(modelLedBundleSettingLabelKey(k).startsWith('model_led_setting_'));
-  }
+  assert.deepEqual(
+    promptSlimRows({ orchestration_policy: 'autonomous', prompt_runtime_slim: true, prompt_context_dedup: true, prompt_worker_slim: true })
+      .map((row) => row.locked),
+    [true, true, true]
+  );
+  // A hub from before the series lets a saved false win under Autonomous: that switch stays editable.
+  assert.deepEqual(
+    promptSlimRows({ orchestration_policy: 'autonomous', prompt_runtime_slim: true, prompt_worker_slim: false }),
+    [
+      { field: 'prompt_runtime_slim', on: true, locked: true },
+      { field: 'prompt_worker_slim', on: false, locked: false }
+    ]
+  );
+  // model_led on an older hub is shown as Conservative, so nothing is locked.
+  assert.equal(promptSlimRows({ orchestration_policy: 'model_led', prompt_runtime_slim: true })[0].locked, false);
+  assert.deepEqual(buildPromptSlimPayload('prompt_context_dedup', true), { prompt_context_dedup: true });
+  assert.equal(promptSlimLabelKey('prompt_worker_slim'), 'orchestration_prompt_worker_slim');
+  assert.equal(promptSlimHintKey('prompt_worker_slim'), 'orchestration_prompt_worker_slim_hint');
 
   const rs = parseReadSettingsResponse({ manual: true, can_write: false });
   assert.deepEqual(rs, { manual: true, can_write: false });
@@ -621,8 +574,11 @@ test('Blocking defect & medium fix structural contracts hold across Harmony UI c
   assert.equal(settingsPageSrc.includes("onOpen('saved_prompts')"), false, 'SettingsPage must host SavedPromptsSheet locally instead of calling onOpen("saved_prompts")');
 
   const agentSettingsSrc = readFileSync(path.join(ETS_ROOT, 'components/PhoneAgentSettingsPage.ets'), 'utf8');
-  assert.match(agentSettingsSrc, /mergeModelLedBundleApplyIntoAssistant/);
-  assert.match(agentSettingsSrc, /modelLedBundleSettingLabelKey/);
+  // The model_led bundle is retired (#29028): no sheet, no route, no tier button.
+  assert.equal(agentSettingsSrc.includes('model-led-bundle'), false);
+  assert.equal(/ModelLedBundle/.test(agentSettingsSrc), false);
+  assert.match(agentSettingsSrc, /promptSlimRows\(this\.form\.data\)/);
+  assert.match(agentSettingsSrc, /hasModelLedRetiredNotice\(this\.form\.data\)/);
   assert.match(agentSettingsSrc, /@Monitor\('model\.assistantSettingsRevision'\)/);
 
   const inboxPageSrc = readFileSync(path.join(ETS_ROOT, 'components/InboxWorkspacePage.ets'), 'utf8');

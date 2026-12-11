@@ -1,11 +1,12 @@
 // Collapsible summary card and consecutive-run batching for multi-task hand-offs (#17766).
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
 import { Fragment, memo, useContext, useId, useMemo, useState } from "react";
-import { field, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
+import { feedItemManager, field, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
 import { interruption, isSupersededFailedStart, todoStatus, type Todo } from "../../lib/todos";
 import { supersededFailedStarts, supersededFailedStartTargets, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
 import { stateCount } from "../../lib/state-labels";
+import { conversationManager, defaultManager, routedConversationManager, sameManager } from "../../lib/manager-choice";
 import { taskPlacementWait } from "../../lib/start-retry";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
@@ -402,8 +403,15 @@ function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, state: St
     const placementWait = taskPlacementWait(task);
     const startingFromQueue = Boolean(task.queue?.claimed)
       || (prereq.hadPrerequisites && !prereq.waiting && !placementWait && (!task.queue || (task.queue.key !== undefined && PREREQ_QUEUE_KEYS.has(task.queue.key))));
+    const manager = plan.manager ?? todo?.manager ?? conversationManager(plan.conversation) ?? routedConversationManager(plan.conversation) ?? defaultManager();
     return taskHandoffs(todo, {
       key: `${plan.id}/${i}`, title: task.title, error: task.error, todoId: id, superseded,
+      preset: task.resolved ? task.resolved.preset : task.dispatch?.tier || task.tier,
+      presetDisplayName: task.resolved?.preset_display_name,
+      manager,
+      excludeSpawned: state.assistant?.collaboration_roles === true && sameManager(state.assistant.manager, manager),
+      agentKind: task.resolved?.agent || task.resolved?.runtime,
+      launcher: task.resolved?.legacy_launcher || task.dispatch?.launcher || task.launcher,
       coveredBy,
       placementWait, quotaNote: task.dispatch?.quota_note,
       waitingPrerequisites: prereq.waiting,
@@ -464,9 +472,16 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         if (planned) continue;
         const wake = feedWake(field(item, "wake"));
         const todo = s.todos.find((x) => x.id === item.ref);
+        const manager = todo?.manager ?? feedItemManager(item) ?? defaultManager();
         const prereq = resolveHandoffPrerequisites(todo, undefined, undefined, s.todos);
         for (const h of taskHandoffs(todo, {
           key: item.id, title: "", todoId: item.ref,
+          manager,
+          excludeSpawned: s.assistant?.collaboration_roles === true && sameManager(s.assistant.manager, manager),
+          preset: field(item, "preset"),
+          presetDisplayName: field(item, "preset_display_name"),
+          agentKind: field(item, "agent") || field(item, "runtime"),
+          launcher: field(item, "launcher"),
           coveredBy: todo ? supersededTargets?.get(todo.id) : undefined,
           waitingPrerequisites: prereq.waiting,
           waitingPrerequisiteLine: prereq.line,

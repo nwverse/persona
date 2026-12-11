@@ -277,10 +277,10 @@
     @apply flex min-w-0 flex-col items-start gap-1.5 rounded-card bg-inset p-3 text-ink-2;
   }
   .chat-source-label {
-    @apply max-w-full truncate font-medium text-accent-ink;
+    @apply max-w-full truncate font-medium text-ink-2;
     font-size: var(--chat-secondary);
   }
-  /* #23779: the @conversation title is also the button that opens the relay's source conversation; keep the label's
+  /* #23779: the conversation title is also the button that opens the relay's source conversation; keep the label's
      look and add the usual hover/focus affordance without a button chrome. */
   .chat-source-label-button {
     @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
@@ -380,6 +380,9 @@
   --font-mono: "JetBrains Mono", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace;
 }
 
+.fold-open { transition-duration: var(--sidebar-fold-open); transition-timing-function: var(--sidebar-fold-open-ease); }
+.fold-close { transition-duration: var(--sidebar-fold-close); transition-timing-function: var(--sidebar-fold-close-ease); }
+
 /* @theme inline expands utility families to literals; resolve the runtime preference for these utilities too. */
 .font-sans { font-family: var(--font-sans); }
 .font-mono { font-family: var(--font-mono); }
@@ -395,7 +398,6 @@ body {
 @keyframes fade-up{0%{opacity:0;transform:translateY(6px) scale(.992)}to{opacity:1;transform:none}}
 @keyframes fade-in{0%{opacity:0}to{opacity:1}}
 @keyframes eq-bounce{0%,to{transform:scaleY(.35)}50%{transform:scaleY(1)}}
-@keyframes stream-in{0%{opacity:0;filter:blur(4px)}to{opacity:1;filter:blur()}}
 /* --pop-dy: the 2 px it comes in from, toward what opened it; a menu above its button comes up (ui/atoms.tsx MenuPanel) */
 @keyframes pop-in{0%{opacity:0;transform:translateY(var(--pop-dy,-2px)) scale(.96)}to{opacity:1;transform:none}}
 /* Spinners turn 100 times per cycle (lib/busy-motion.ts SPIN_TURNS): a looping CSS animation sends React's root listener an
@@ -405,6 +407,16 @@ body {
 @property --busy-cycles { syntax: "<number>"; inherits: false; initial-value: 1; }
 @keyframes indeterminate{0%{transform:translateX(-100%)}to{transform:translateX(300%)}}
 @keyframes pixel-on{0%,to{opacity:.15}18%,42%{opacity:1}62%{opacity:.15}}
+@layer components {
+  .button-press {
+    /* Tailwind v4 sets scale independently of transform. */
+    transition: scale var(--press, 220ms var(--ease-spring)),
+      background-color 150ms var(--default-transition-timing-function), color 150ms var(--default-transition-timing-function),
+      opacity 150ms var(--default-transition-timing-function), filter 150ms var(--default-transition-timing-function),
+      transform 150ms var(--default-transition-timing-function);
+  }
+}
+.button-press:active { --press: 80ms var(--ease-out-strong); }
 .card-interactive { transition: box-shadow .15s, background-color .15s, transform .15s var(--ease-out-strong); }
 @media (hover: hover) {
   .card-interactive:hover:not(:focus-visible,:has(:focus-visible),:has(a:focus-visible)) { box-shadow: var(--shadow-btn); }
@@ -413,8 +425,11 @@ body {
 .card-interactive:active { transform: scale(.994); }
 
 /* ── Persona additions ──────────────────────────────────── */
-[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: var(--green); --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
-[data-terminal-scheme="dark"], .dark { --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
+/* The Unread / Just finished dot is the documented state color (DESIGN_SYSTEM.md "Agent state colors", StatusPalette
+   .unread.dot, #27865): light --green is a text green, too dark to tell from the idle dot at mark size. Dark keeps
+   --green, which already reads clearly against --ink-3. */
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: #30a46c; --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="dark"], .dark { --status-unread: var(--green); --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
 
 /* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
    page; terminals with their own scheme keep the base palettes above. --tone-canvas / --tone-page are what frosted glass
@@ -612,8 +627,24 @@ body {
   --tooltip-border: #343b58;
   --glass-floor: .5;
 }
-::highlight(persona-comment) { background-color: color-mix(in srgb, var(--accent) 20%, transparent); }
-::highlight(persona-comment-flash) { background-color: color-mix(in srgb, var(--accent) 36%, transparent); }
+::highlight(persona-comment) {
+  background-color: color-mix(in srgb, var(--accent-ink) 20%, transparent);
+  color: var(--ink);
+  text-decoration: underline;
+}
+/* The words a comment is being written for look like the browser selection that picked them, because that selection
+   usually still lies on them: a selection that sets no text color shows the highlight's, and the flash's --page words
+   on the pale selection fill could not be read. Selecting words where they can be commented on (the transcript, a
+   pinned message) is that pending comment, so both share one fill and --ink, mixed from the accent over the page so
+   the words stand apart from it in every tone and theme color (#28581; --accent-tint, mixed over the white surface,
+   nearly matched the gray page). A quote keeps its own colors (below). The dark mix is at its edge: --ink on it is
+   4.79:1 at worst against the 4.5:1 floor, so a deeper fill needs a new text color designed with it. */
+:root { --comment-pending: color-mix(in srgb, var(--accent) 15%, var(--page)); }
+.dark { --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page)); }
+:is([data-chat-scroll], [data-pinned-message-body]) ::selection { background-color: var(--comment-pending); color: var(--ink); }
+::highlight(persona-comment-draft) { background-color: var(--comment-pending); color: var(--ink); }
+.prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
+::highlight(persona-comment-flash) { background-color: var(--accent-ink); color: var(--page); }
 /* The chat's trace (aligned with cindy's defaults, #1963): tool rows and their chevrons, the work group's rail, thought
    text, diff counts and the running status bar's accent. */
 [data-terminal-scheme="light"], :root { --tool-ink: #525252; --tool-rail: #ddd6cb; --thinking-ink: #a3a3a3; --diff-add-fg: #22863a; --diff-del-fg: #b31d28; --diff-add-bg: #e6ffec; --diff-del-bg: #ffebe9; --diff-add-word: #abf2bc; --diff-del-word: #ffcecb; --tool-hover: #ececec; }
@@ -633,12 +664,32 @@ body {
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
 :root { --sidebar-inline-menu-size: --spacing(5); }
 @media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Keep the narrow drawer's text clear of the overflow icon. Its touch-hit extension still covers 44px. */
+@media (pointer: coarse) and (width < 64rem) {
+  [data-sidebar-root] { --sidebar-inline-menu-size: --spacing(7); }
+}
 /* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present.
    Both unpinned/single headers (direct child) and drag-wrapped pinned headers (inside [data-direction-drag-handle])
    share the header edge without matching nested rows inside <Collapse>. */
 .sidebar-direction:has(> [data-sidebar-trailing="plain"], > [data-direction-drag-handle] > [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
 .sidebar-direction:has(> [data-sidebar-trailing="menu"], > [data-direction-drag-handle] > [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
 @utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
+:root { --sidebar-disclosure: 20px; --sidebar-persona-orbit: 22px; }
+.sidebar-conversation-disclosure { inline-size: var(--sidebar-disclosure); }
+.sidebar-conversation-children {
+  position: relative;
+  padding-inline-start: calc(var(--sidebar-disclosure) + var(--sidebar-indent));
+}
+.sidebar-conversation-children::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--spacing) * 1.5 + var(--sidebar-disclosure) / 2);
+  border-inline-start: 1px solid var(--line);
+  opacity: .65;
+  pointer-events: none;
+}
+@media (hover: hover) { .sidebar-conversation-children:hover::before { opacity: 1; } }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -715,7 +766,33 @@ html, body { overscroll-behavior-y: none; }
 #root { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 @media (display-mode: standalone) { #root { padding-bottom: env(safe-area-inset-bottom); } }
 body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
-::selection { background: var(--accent-tint); }
+/* Selection on inverted (always-dark) surfaces: toasts, tips, dark media labels and badges. The global fill below
+   is light in the light scheme, so the near-white text these surfaces carry on it loses contrast
+   (the error-toast report). The pair follows the scheme and accent like the blockquote selection: accent-ink fill
+   with page text. ui/selection-contrast.test.ts guards it per scheme, tone and preset. */
+:root {
+  --selection-inverted-bg: var(--accent-ink);
+  --selection-inverted-fg: var(--page);
+}
+/* The page-wide selection (#28659): light themes take the chat's fill (--comment-pending, the accent over the gray
+   page; --accent-tint, mixed over the white surface, nearly matched the page), dark ones keep --accent-tint. Selected
+   words are --ink: links and status colors only just reach 4.5:1 on the page and fall below it on the stronger fill. */
+:root { --selection-fill: var(--comment-pending); }
+.dark { --selection-fill: var(--accent-tint); }
+::selection { background-color: var(--selection-fill); color: var(--ink); }
+.role-activity::selection, .role-activity :where(*)::selection { background-color: var(--accent-tint); color: var(--ink); }
+/* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
+   tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
+   badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`
+   on a viewer) wrap light `bg-surface` panels and must keep the global selection, so there is deliberately no
+   substring wildcard over every bg-black class. Both the surface's own text and its descendants are matched. */
+.selection-inverted::selection,
+.selection-inverted :where(*)::selection,
+.bg-tooltip-bg::selection,
+.bg-tooltip-bg :where(*)::selection {
+  background-color: var(--selection-inverted-bg);
+  color: var(--selection-inverted-fg);
+}
 /* In the base layer: unlayered, it beat every utility, so `scrollbar-none` rows kept a thin, always-on bar (#1381). */
 @layer base { * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; } }
 /* A row that scrolls sideways without a bar (still by wheel, trackpad and touch); WebKit before 18.2 needs the pseudo. */
@@ -754,6 +831,9 @@ button:disabled { cursor: default; }
   .busy-motion, .busy-motion::before, .busy-motion::after { animation-duration: calc(2.4s * var(--busy-cycles, 1)) !important; animation-iteration-count: infinite !important; }
   /* the breathing dot pulses without shrinking */
   @keyframes breathe { 0%, to { opacity: 1; } 50% { opacity: .45; } }
+  .button-press { scale: none; transition-property: none; }
+  .seg-thumb { transition: none !important; }
+  .button-press:active:not(:disabled) { filter: brightness(.85); }
   .card-interactive:active { transform: none; }
 }
 
@@ -782,25 +862,14 @@ a.path-link { text-decoration-color: transparent; }
 /* A quote as Telegram draws it (#2984, ui/ReplyBlocks.tsx ReplyQuote): the accent bar on a faint accent card, with its
    right gutter clear of the copy button's focus ring and touch target. */
 .prose-j blockquote { margin: .7em 0; padding: .45em 2em .45em .85em; border-left: 3px solid var(--accent); border-radius: 6px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--ink-2); }
+.prose-j :is(blockquote, blockquote *)::selection { background-color: var(--accent-ink); color: var(--page); }
 .prose-j [data-reply-quote] { padding-right: max(2em, --spacing(8)); }
 .prose-j blockquote > div > :first-child { margin-top: 0; }
 .prose-j blockquote > div > :last-child { margin-bottom: 0; }
-[data-quote-copy], .quote-mark { transition: opacity 150ms; }
-[data-quote-copy] { position: absolute; opacity: 0; pointer-events: none; }
-[data-reply-quote]:hover > [data-quote-copy],
-[data-quote-copy]:is(:focus-visible, [data-copied]) { opacity: 1; pointer-events: auto; }
-[data-reply-quote]:hover > .quote-mark,
-[data-quote-copy]:is(:focus-visible, [data-copied]) + .quote-mark { opacity: 0; }
-@media (hover: none) {
-  [data-quote-copy] { opacity: 1; pointer-events: auto; }
-  .quote-mark { opacity: 0; }
-}
 @media (pointer: coarse) {
   .prose-j [data-reply-quote] { padding-right: max(2em, --spacing(11)); }
 }
 [data-export-sheet] .prose-j [data-reply-quote] { padding-right: 2em; }
-[data-export-sheet] [data-quote-copy] { display: none; }
-[data-export-sheet] [data-reply-quote] > .quote-mark { opacity: 1; }
 [data-export-sheet] .prose-j .md-table th:last-child { padding-right: 10px; }
 .share-ellipsis { color: var(--ink-3); user-select: none; }
 .share-list-shell { list-style: none; }
@@ -1019,6 +1088,34 @@ select:not([multiple], [size], .appearance-none) {
   background-size: 12px 12px;
 }
 
+/* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.model-provider-select:not([multiple], [size], .appearance-none),
+  .model-provider-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .model-provider-select { align-items: center; }
+  .model-provider-select::picker-icon { display: none; }
+
+  .model-provider-select::picker(select) {
+    @apply rounded-control border-0 bg-surface p-1 text-ink shadow-overlay;
+    max-inline-size: anchor-size(width);
+  }
+
+  .model-provider-select option {
+    @apply min-h-9 gap-2 rounded-chip px-2 py-1.5;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .model-provider-select option:is(:hover, :focus-visible) { background: var(--hover); }
+}
+
+@media (pointer: coarse) {
+  .model-provider-select, .model-provider-select option { min-block-size: --spacing(11); }
+}
+
 /* ══ #3559 status marks and the segmented thumb (follows Moshi; own block, kept apart from the reduced-motion work of #3475) ══ */
 /* One mark per agent state (ui/StatusMark.tsx). Shapes differ so state does not rest on color alone: working is an arc
    that turns, needs-you a glowing dot with a ring, done a glowing dot, idle a plain dot, offline a hollow ring. All
@@ -1050,6 +1147,14 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--mark-color); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] {
+  --mark-color: var(--orange);
+  --mark-spin-size: var(--sidebar-persona-orbit);
+  position: absolute;
+  inset: calc((18px - var(--sidebar-persona-orbit)) / 2);
+  margin: 0;
+  pointer-events: none;
+}
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */
 .state-tally { display: inline-flex; align-items: center; gap: 6px; }
@@ -1057,7 +1162,6 @@ select:not([multiple], [size], .appearance-none) {
 /* The segmented control's thumb (ui/Segmented.tsx): one element that slides under the chosen segment. */
 .seg-thumb { position: absolute; top: 0; left: 0; z-index: 0; pointer-events: none; background: var(--surface); box-shadow: var(--shadow-btn); transition: transform var(--seg-dur) var(--ease-spring), width var(--seg-dur) var(--ease-spring), height var(--seg-dur) var(--ease-spring); }
 .seg-thumb[data-ready="false"] { transition: none; }
-@media (prefers-reduced-motion: reduce) { .seg-thumb { transition: none !important; } }
 
 /* ── Slider (ui/Slider.tsx) ─────────────────────────────── */
 /* A native range input in the design system: a 4px track the accent fills up to the thumb (--fill), a white thumb. */

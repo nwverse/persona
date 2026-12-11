@@ -8,6 +8,7 @@ vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
@@ -79,7 +80,7 @@ afterEach(async () => {
 });
 
 async function render(v2 = false) {
-  await act(async () => root.render(v2 ? <AutomationPage onTriageModel={() => {}} onOpenTaskWorkspace={() => {}} /> : <AssistantSettings />));
+  await act(async () => root.render(v2 ? <AutomationPage onTriageModel={() => {}} /> : <AssistantSettings />));
   await flush();
 }
 

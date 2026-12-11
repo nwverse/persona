@@ -78,6 +78,12 @@ func (c A2AConfig) QueueAlertAfter() time.Duration {
 
 const ScopeA2A = "agents.a2a"
 
+const ReadonlyReportsToolSet = "readonly_reports"
+
+func IsReadonlyReportTool(name string) bool {
+	return name == "a2a_report" || name == "report_to_supervisor"
+}
+
 // A2AToolNames are the A2A tools every session in scope gets, whatever its harness: the node binds their caller
 // (node.callerTools) and the A2A-only catalogs (session MCP tickets, daemons, `personad tool`) keep exactly these.
 // a2a_read reads another session's recent conversation (#13831).
@@ -261,6 +267,9 @@ const WorkCardTool = "persona_triage"
 // AgentCommunicationTool is the outbound exception: every call is bounded by a live owner-confirmed grant on the manager.
 var AgentOwnTools = []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "todo_visual", "task_plan", "task_review", AgentCommunicationTool}
 
+// WaitUntilTool lets an opted-in execution Agent yield until a durable external condition or its timeout.
+const WaitUntilTool = "wait_until"
+
 // AgentCommunicationTool uses only the owner-confirmed messaging scope of the verified calling Agent.
 const AgentCommunicationTool = "agent_communication"
 
@@ -272,7 +281,7 @@ const ExpandEventTool = "expand_event"
 // for the agent calling it, so the node names the session of the caller's pane for every one of them (node
 // callerTools). One list for both sides: a tool added here cannot reach the hub without its caller (#9089).
 var AgentToolNames = []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "todo_visual",
-	"todo_repositories_get", "todo_repositories_set", "todo_repository_links_set", "todo_repository_links_add"}
+	"todo_repositories_get", "todo_repositories_set", "todo_repository_links_set", "todo_repository_links_add", WaitUntilTool}
 
 const (
 	// MethodAgentStartParams: AgentStartParams → {params}: an Agent the app starts (POST /api/v1/sessions), with what

@@ -7,6 +7,7 @@ import type { ForwardChat, ForwardPick } from "../../lib/forward";
 import type { ShareImageSelectionSource, ShareImageSource } from "../../lib/share-image";
 import { SHARE_REDACT_TERMS_KEY } from "../../lib/share-redact";
 import type { Item, Session } from "../../lib/types";
+import { dropToastsSaying, Toasts } from "../../ui/atoms";
 import {
   clampShareWidth,
   computeStageScale,
@@ -20,6 +21,7 @@ import {
 } from "./ExportImage";
 import { loadSharePrefs, saveSharePrefs, SHARE_IMAGE_PREFS_KEY } from "./share-image-prefs";
 import { openShareImage, openShareMessage, openShareSelection } from "./share-image";
+import { REPO_URL_TEXT, ShareBrandFooter } from "./ShareImageParts";
 
 const toBlobMock = vi.hoisted(() => vi.fn());
 const getFontEmbedCSSMock = vi.hoisted(() => vi.fn());
@@ -184,6 +186,37 @@ afterEach(async () => {
 });
 
 describe("Share-Image Studio UI (#26357)", () => {
+  const previewImage = '[data-share-preview-body] [data-export-block-role="user"] img';
+  function screenshotSource(): ShareImageSource {
+    const picture: Item = { id: "u#2", seq: 2, role: "user", kind: "image", image: { mime: "image/png", lazy: true } };
+    const pick = { ...userPick, images: [picture] };
+    return { kind: "messages", chat: { ...chat, items: [items[0], picture] }, without: [pick], with: [pick] };
+  }
+
+  it("keeps a single screenshot whole in the exported user message", async () => {
+    act(() => root.render(<ExportImage source={screenshotSource()} onClose={() => {}} />));
+    await flushStudio(() => Boolean(document.querySelector(previewImage)));
+
+    const image = document.querySelector<HTMLImageElement>(previewImage);
+    expect(image).not.toBeNull();
+    expect(image!.classList.contains("object-contain")).toBe(true);
+    expect(image!.classList.contains("size-24")).toBe(false);
+  });
+
+  it("refreshes the export preview when an image URL arrives", async () => {
+    act(() => root.render(<ExportImage source={screenshotSource()} onClose={() => {}} />));
+    await flushStudio(() => Boolean(document.querySelector(previewImage)));
+    const staged = document.querySelector('[data-share-source-staging] [data-export-block-role="user"] img')!;
+    const url = "/sample-screenshot.png";
+
+    // The signed image renderer can set src after the preview has cloned the staging content.
+    act(() => staged.setAttribute("src", url));
+    const shownURL = () => document.querySelector(previewImage)?.getAttribute("src");
+    await flushStudio(() => shownURL() === url);
+
+    expect(shownURL()).toBe(url);
+  });
+
   it("renders and copies a user message's quote without either format of recovery block", async () => {
     const text = [
       '<persona-context kind="compaction-recovery" title="Compaction recovery" checkpoint="cp-1">[state | project] Private state</persona-context>',
@@ -217,8 +250,16 @@ describe("Share-Image Studio UI (#26357)", () => {
 
     const footer = sheet.querySelector<HTMLElement>("[data-export-brand-footer]")!;
     expect(footer.dataset.footerLayout).toBe("left");
-    expect(footer.textContent).toContain("Persona");
-    expect(footer.textContent).toContain("github.com/nwverse/persona");
+    expect(footer.querySelector(".share-footer-left-lines")).toBeNull();
+    const leftRow = footer.querySelector<HTMLElement>(".share-footer-left-row")!;
+    expect(leftRow).not.toBeNull();
+    expect(leftRow.classList.contains("min-w-0")).toBe(true);
+    expect(leftRow.classList.contains("flex-1")).toBe(true);
+    expect(leftRow.querySelector(".share-footer-left-brand")?.textContent).toBe("Persona");
+    expect(leftRow.querySelector(".share-footer-left-sep")?.textContent).toBe("·");
+    const leftNote = leftRow.querySelector<HTMLElement>(".share-footer-left-note")!;
+    expect(leftNote.textContent).toBe(REPO_URL_TEXT);
+    expect(leftNote.classList.contains("truncate")).toBe(true);
     expect(footer.textContent).not.toContain("· Asuna");
     const icon = footer.querySelector<HTMLImageElement>("[data-export-brand-icon]")!;
     expect(icon.dataset.exportBrandIcon).toBe("light");
@@ -250,6 +291,69 @@ describe("Share-Image Studio UI (#26357)", () => {
     expect(sheet.querySelector("[data-export-brand-footer]")?.getAttribute("data-footer-layout")).toBe("center");
     act(() => document.querySelector<HTMLButtonElement>('[data-fl="split"]')!.click());
     expect(sheet.querySelector("[data-export-brand-footer]")?.getAttribute("data-footer-layout")).toBe("split");
+  });
+
+  it("renders bottom-left brand footer as a single compact row with truncated long note and right-aligned pagination badge (#28227)", () => {
+    const longNote = "Weekly architecture review digest — shared with design and engineering teams across every workspace";
+    act(() => {
+      root.render(
+        <ShareBrandFooter
+          dark={false}
+          layout="left"
+          note={longNote}
+          page="1 / 3"
+        />,
+      );
+    });
+
+    const footer = host.querySelector<HTMLElement>('[data-export-brand-footer][data-footer-layout="left"]')!;
+    expect(footer).not.toBeNull();
+    expect(footer.querySelector(".share-footer-left-lines, .share-footer-primary-line, .share-footer-sub-line")).toBeNull();
+
+    const row = footer.querySelector<HTMLElement>(".share-footer-left-row")!;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains("min-w-0")).toBe(true);
+    expect(row.classList.contains("flex-1")).toBe(true);
+
+    const icon = row.querySelector<HTMLImageElement>("[data-export-brand-icon]")!;
+    expect(icon.dataset.exportBrandIcon).toBe("light");
+    expect(icon.classList.contains("shrink-0")).toBe(true);
+
+    const brand = row.querySelector<HTMLElement>(".share-footer-left-brand")!;
+    expect(brand.textContent).toBe("Persona");
+    expect(brand.classList.contains("shrink-0")).toBe(true);
+
+    const sep = row.querySelector<HTMLElement>(".share-footer-left-sep")!;
+    expect(sep.textContent).toBe("·");
+    expect(sep.getAttribute("aria-hidden")).toBe("true");
+    expect(sep.classList.contains("shrink-0")).toBe(true);
+
+    const noteEl = row.querySelector<HTMLElement>(".share-footer-left-note")!;
+    expect(noteEl.textContent).toBe(longNote);
+    expect(noteEl.classList.contains("min-w-0")).toBe(true);
+    expect(noteEl.classList.contains("truncate")).toBe(true);
+
+    const pageTag = footer.querySelector<HTMLElement>(":scope > .share-page-tag")!;
+    expect(pageTag).not.toBeNull();
+    expect(pageTag.textContent).toBe("1 / 3");
+    expect(pageTag.classList.contains("shrink-0")).toBe(true);
+    expect(row.contains(pageTag)).toBe(false);
+
+    // Dark mode switches to dark brand icon and falls back to default repo URL when note is blank
+    act(() => {
+      root.render(
+        <ShareBrandFooter
+          dark
+          layout="left"
+          note="   "
+        />,
+      );
+    });
+    const darkFooter = host.querySelector<HTMLElement>('[data-export-brand-footer][data-footer-layout="left"]')!;
+    expect(darkFooter.querySelector<HTMLImageElement>("[data-export-brand-icon]")?.dataset.exportBrandIcon).toBe("dark");
+    expect(darkFooter.querySelector<HTMLImageElement>("[data-export-brand-icon]")?.getAttribute("src")).toContain("app-icon-dark-128.png");
+    expect(darkFooter.querySelector(".share-footer-left-note")?.textContent).toBe(REPO_URL_TEXT);
+    expect(darkFooter.querySelector(".share-page-tag")).toBeNull();
   });
 
   it("syncs 4 surface swatches with resolved light/dark theme, supports bidirectional theme & width switches, and triggers onPickInChat", async () => {
@@ -1176,5 +1280,30 @@ describe("unified lazy share-image entry (views/chat/share-image.ts)", () => {
     expect(document.querySelector("[data-export-selection='user']")?.textContent).toContain("configure retries");
     expect(document.querySelector('[data-opt="expandEdges"]')).toBeNull();
     expect(document.querySelector('[data-opt="includeQuestion"]')).toBeNull();
+  });
+
+  it("emits a single redacted-text copied toast instead of stacking a duplicate Copied toast", async () => {
+    act(() => root.render(<><ExportImage source={defaultSource} onClose={() => {}} /><Toasts /></>));
+    await flushStudio();
+    act(() => {
+      for (const span of document.querySelectorAll('[aria-live="polite"] > div span')) {
+        if (span.textContent) dropToastsSaying(span.textContent);
+      }
+    });
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    try {
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-testid="export-copy-text"]')!.click();
+        await Promise.resolve();
+      });
+      const toasts = [...document.querySelectorAll('[aria-live="polite"] > div')].map((el) => el.textContent);
+      expect(toasts).toEqual(["Copied redacted text"]);
+    } finally {
+      nowSpy.mockRestore();
+      act(() => {
+        dropToastsSaying("Copied");
+        dropToastsSaying("Copied redacted text");
+      });
+    }
   });
 });

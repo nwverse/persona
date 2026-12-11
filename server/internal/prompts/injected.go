@@ -122,6 +122,14 @@ func ParseInjected(text string) *proto.Injected {
 	}
 	text = strings.TrimSpace(text)
 	head, rest, _ := strings.Cut(text, "\n")
+	if srcMeta != nil && srcMeta.Kind == proto.SourceNotice && srcMeta.OwnerSubscribed && !askLaterHeadRe.MatchString(head) {
+		for _, language := range []string{"en", "zh-Hans", "ja"} {
+			if head == strings.TrimSpace(RenderCardWakeRetry(CardWakeRetry{Language: language, OwnerAnswer: true})) {
+				head, rest, _ = strings.Cut(strings.TrimLeft(rest, "\r\n"), "\n")
+				break
+			}
+		}
+	}
 	switch {
 	case head == extEventHead:
 		if hasSrcMeta && (srcMeta == nil || srcMeta.Kind != proto.SourceExtension) {
@@ -224,9 +232,9 @@ func ParseInjected(text string) *proto.Injected {
 				n++
 			}
 		}
-		line := "node 重启过，后台任务停了"
+		line := "助手所在电脑上的 Persona 重启过，后台任务停了"
 		if n > 0 {
-			line = fmt.Sprintf("node 重启过，%d 个后台任务停了", n)
+			line = fmt.Sprintf("助手所在电脑上的 Persona 重启过，%d 个后台任务停了", n)
 		}
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "lost_tasks", Line: line}
 	default:

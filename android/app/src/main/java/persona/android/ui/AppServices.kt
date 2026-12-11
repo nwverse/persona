@@ -77,6 +77,11 @@ class ShellSession(
     val assistantManagement: AssistantManagement? = null,
     /** Selected hub group review & second-opinion API; null in demo mode. */
     val review: ReviewApi? = null,
+    /** Scoped Tasks Kernel clients; null in demo mode. */
+    val coreTasksApi: CoreTasksApi? = null,
+    val personalTodosApi: PersonalTodosApi? = null,
+    val assistantModulesApi: AssistantModulesApi? = null,
+    val capabilitiesCatalogApi: CapabilitiesCatalogApi? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -91,6 +96,10 @@ class ShellSession(
         override fun machines() = this@ShellSession.machines
         override fun listAdapter() = this@ShellSession.listAdapter
         override fun hostAbilities() = this@ShellSession.hostAbilities
+        override fun coreTasksApi() = this@ShellSession.coreTasksApi
+        override fun personalTodosApi() = this@ShellSession.personalTodosApi
+        override fun assistantModulesApi() = this@ShellSession.assistantModulesApi
+        override fun hubFeatures() = this@ShellSession.features
     }
 }
 
@@ -156,11 +165,32 @@ class AppServices @Inject constructor(
                 // pinned client and active route's token, like metrics.
                 val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
+                // Generic device relay channels (device_relay_call / device_relay_cancel) share the same socket hook; a
+                // channel's owner (remote screen control in PhoneToolsRuntime) collects its calls from this transport.
+                val deviceRelayTransport = data.credentials.deviceId?.let { HubDeviceRelayTransport(socket) }
+                // A remote screen control task keeps the connection's foreground service while it runs; a service it
+                // started is stopped again afterwards unless Persona is on screen.
+                var controlStartedHubService = false
                 val phone = phoneTransport?.let {
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
-                        simulator = android.os.Build.FINGERPRINT.contains("generic"), automation = automation)
+                        simulator = android.os.Build.FINGERPRINT.contains("generic"), automation = automation,
+                        relayTransport = deviceRelayTransport,
+                        onControlKeepAliveChanged = { active ->
+                            if (active) {
+                                if (!HubService.runningState.value) controlStartedHubService = HubService.start(app)
+                            } else if (controlStartedHubService) {
+                                controlStartedHubService = false
+                                if (!ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                    HubService.stop(app)
+                                }
+                            }
+                        })
                 }
-                socket.phoneMessageHandler = phoneTransport?.let { it::accept }
+                socket.phoneMessageHandler = if (phoneTransport != null || deviceRelayTransport != null) {
+                    { raw -> phoneTransport?.accept(raw) == true || deviceRelayTransport?.accept(raw) == true }
+                } else {
+                    null
+                }
                 val boundInteractions = object : InteractionCenter by interactions {
                     override suspend fun resolve(id: String, resolution: Resolution) { resolveOutcome(id, resolution) }
                     override suspend fun resolveOutcome(id: String, resolution: Resolution) =
@@ -194,7 +224,9 @@ class AppServices @Inject constructor(
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
                     savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
                     countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
-                    review = stack.bindings.review)
+                    review = stack.bindings.review, coreTasksApi = stack.coreTasksApi,
+                    personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
+                    capabilitiesCatalogApi = stack.capabilitiesCatalogApi)
                 try {
                     coroutineScope {
                         launch {
@@ -222,6 +254,7 @@ class AppServices @Inject constructor(
                     knowledgeState.value = null
                     socket.phoneMessageHandler = null
                     phone?.close()
+                    deviceRelayTransport?.close()
                     phoneTransport?.close()
                     if (mutableSession.value?.identity == data.scope.path) mutableSession.value = null
                 }

@@ -77,7 +77,7 @@ func (r *Reader) Lines(ctx context.Context, from, to time.Time, limit int) []mod
 		machine string
 		c       proto.Session
 	}
-	for _, d := range r.host.Devices(ctx) {
+	for _, d := range r.host.DeviceList(ctx) {
 		if !d.Reachable {
 			r.host.Logf("assistant: weekly review: %s cannot be reached: its Agents' day is not read", d.ID)
 			continue
@@ -216,8 +216,12 @@ func turnsOf(items []proto.Item, from, to time.Time, idle bool) []turn {
 			}
 		}
 	}
-	if idle && reply != nil {
-		end(reply.TS)
+	if idle {
+		if reply != nil {
+			end(reply.TS)
+		} else if narration != nil {
+			end(narration.TS)
+		}
 	}
 	return out
 }
@@ -238,10 +242,24 @@ func lineOf(reply string) string {
 // agentName is the session's own title, "" when it has none (the node then gives the directory's name or Claude
 // Code's default).
 func agentName(c proto.Session) string {
-	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {
+	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != cwdBase(c.Cwd) {
 		return t
 	}
 	return ""
+}
+
+func cwdBase(cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	if proto.WindowsPath(cwd) {
+		clean := proto.NodeClean(cwd)
+		if strings.HasSuffix(clean, `\`) {
+			return `\`
+		}
+		return path.Base(strings.ReplaceAll(clean, `\`, "/"))
+	}
+	return path.Base(cwd)
 }
 
 // pick takes the latest turnsPerAgent turns of each Agent, one round at a time across the Agents (the latest turn of

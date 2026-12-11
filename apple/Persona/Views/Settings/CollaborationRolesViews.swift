@@ -5,81 +5,76 @@ import SwiftUI
 struct CollaborationRolesSection: View {
     var roles: ModelRolesModel
     var providers: [ModelProvider]
-    var onChanged: () async -> Void
-
-    @Environment(AppModel.self) private var app
-    @State private var rows: [CollaborationRoleRow] = []
-    @State private var editing: CollaborationRoleEditSession?
-
-    private var requestScope: AssistantSettingsRequestScope {
-        AssistantSettingsRequestScope(group: app.hub?.group ?? "", manager: app.assistantManagerID ?? app.assistantConfig?.manager)
-    }
+    @Binding var editing: CollaborationRoleEditSession?
+    @State private var workers: [CollaborationRoleRow] = []
+    @State private var systemRoles: [CollaborationRoleRow] = []
 
     var body: some View {
-        Section {
-            if roles.catalog != nil {
-                ForEach(rows) { row in
+        Group {
+            Section {
+                if roles.catalog != nil {
+                    ForEach(workers) { roleRow($0) }
                     Button {
-                        edit(row.id)
+                        edit(nil)
                     } label: {
-                        roleLabel(row)
+                        Label("Add role", systemImage: Theme.Icon.add).lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(roles.isWriting)
-                    .accessibilityIdentifier("collaboration-role-\(row.id)")
+                    .disabled(!roles.canAdd || roles.isWriting)
+                    .accessibilityIdentifier("collaboration-role-add")
                 }
-                Button {
-                    edit(nil)
-                } label: {
-                    Label("Add role", systemImage: Theme.Icon.add).lineLimit(1)
+                if let error = roles.error {
+                    LoadProblem(text: error)
+                    Button("Retry [Components b8784c]") {
+                        Task { await roles.load(force: true) }
+                    }
+                    .lineLimit(1)
+                    .disabled(roles.isLoading || roles.isWriting)
+                } else if roles.catalog == nil {
+                    ProgressView().frame(maxWidth: .infinity)
                 }
-                .disabled(!roles.canAdd || roles.isWriting)
-                .accessibilityIdentifier("collaboration-role-add")
+            } header: {
+                Text("Dispatch roles")
+            } footer: {
+                if roles.catalog?.canAdd == false {
+                    Text("Up to \(ModelRole.customLimit) custom roles. The built-in @supervise role has its own slot.")
+                } else if roles.catalog?.supportsRoleDispatch == true {
+                    Text("Persona uses the default role when you send work without choosing a role.")
+                }
             }
-            if let error = roles.error {
-                LoadProblem(text: error)
-                Button("Retry [Components b8784c]") {
-                    Task { await roles.load(force: true) }
+            .onChange(of: roles.catalog, initial: true) { _, _ in updateRows() }
+            .onChange(of: providers) { _, _ in updateRows() }
+            if !systemRoles.isEmpty {
+                Section {
+                    ForEach(systemRoles) { roleRow($0) }
+                } header: {
+                    Text("System roles")
+                } footer: {
+                    Text("Persona starts these roles automatically in the conversation.")
                 }
-                .lineLimit(1)
-                .disabled(roles.isLoading || roles.isWriting)
-            } else if roles.catalog == nil {
-                ProgressView().frame(maxWidth: .infinity)
             }
-        } header: {
-            Text("Collaboration roles (@role)")
-        } footer: {
-            if roles.catalog?.canAdd == false {
-                Text("Up to \(ModelRole.customLimit) custom roles. The built-in @supervise role has its own slot.")
-            }
-        }
-        .task(id: requestScope) { await roles.load() }
-        .onChange(of: requestScope) { _, _ in editing = nil }
-        .onChange(of: roles.catalog, initial: true) { _, _ in updateRows() }
-        .onChange(of: providers) { _, _ in updateRows() }
-        .sheet(item: $editing) { session in
-            CollaborationRoleEditor(
-                session: session,
-                roles: roles,
-                providers: providers,
-                api: requestScope.api(app),
-                onClose: { editing = nil },
-                onChanged: {
-                    editing = nil
-                    await onChanged()
-                }
-            )
         }
     }
 
     private func updateRows() {
-        rows = roles.catalog.map { catalog in
-            catalog.roles
-                .map { CollaborationRoleRow(id: $0.key, role: $0.value, providers: providers) }
-                .sorted { lhs, rhs in
-                    lhs.builtIn == rhs.builtIn ? lhs.id < rhs.id : lhs.builtIn
-                }
+        let rows = roles.catalog.map { catalog in
+            catalog.roles.sorted { $0.key < $1.key }.map { id, role in
+                CollaborationRoleRow(id: id, role: role, providers: providers,
+                                     effectiveDefault: id == catalog.effectiveDefaultRole)
+            }
         } ?? []
+        workers = rows.filter { !$0.isSystem }
+        systemRoles = rows.filter(\.isSystem)
+    }
+
+    private func roleRow(_ row: CollaborationRoleRow) -> some View {
+        Button {
+            edit(row.id)
+        } label: {
+            roleLabel(row)
+        }
+        .buttonStyle(.plain)
+        .disabled(roles.isWriting)
+        .accessibilityIdentifier("collaboration-role-\(row.id)")
     }
 
     private func edit(_ id: String?) {
@@ -91,6 +86,7 @@ struct CollaborationRolesSection: View {
             originalID: id,
             role: role,
             revision: catalog.revision,
+            configuredDefault: catalog.supportsRoleDispatch ? id.map { $0 == catalog.defaultRole } ?? false : nil,
             reservedHandles: Set(catalog.roles.keys).union(catalog.roles.values.flatMap(\.aliases))
         )
     }
@@ -98,20 +94,31 @@ struct CollaborationRolesSection: View {
     private func roleLabel(_ row: CollaborationRoleRow) -> some View {
         HStack(spacing: Theme.Space.m) {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(row.handle).font(Theme.Font.bodyStrong)
+                if row.effectiveDefault {
+                    NameWithChips {
+                        Text(row.handle).font(Theme.Font.bodyStrong)
+                    } chips: {
+                        Chip(text: String(localized: "Default [Collaboration Roles]"), compact: true)
+                            .accessibilityIdentifier("collaboration-role-default-badge")
+                    }
+                } else {
+                    Text(row.handle).font(Theme.Font.bodyStrong)
+                }
                 if let name = row.name {
                     Text(name).font(Theme.Font.label)
-                }
-                if row.builtIn {
-                    Text("Built-in · Background supervision")
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
                 }
                 if let description = row.description {
                     Text(description).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2)
                 }
                 if !row.modelSummary.isEmpty {
-                    Text(row.modelSummary).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(row.modelSummary).font(Theme.Font.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !row.fallbackSummary.isEmpty {
+                    Text("Fallbacks: \(row.fallbackSummary)")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: Theme.Space.s)
@@ -130,40 +137,63 @@ struct CollaborationRolesSection: View {
 private struct CollaborationRoleRow: Identifiable {
     var id: String
     var handle: String
-    var builtIn: Bool
+    var isSystem: Bool
+    var effectiveDefault: Bool
     var name: String?
     var description: String?
     var modelSummary: String
+    var fallbackSummary: String
 
-    init(id: String, role: ModelRole, providers: [ModelProvider]) {
+    init(id: String, role: ModelRole, providers: [ModelProvider], effectiveDefault: Bool) {
         self.id = id
         handle = "@\(id)"
-        builtIn = role.isBuiltIn(id: id)
+        isSystem = role.isSystem(id: id)
+        self.effectiveDefault = effectiveDefault && !isSystem
         name = role.displayName == id ? nil : ModelProfilesLogic.trim(role.displayName)
         description = ModelProfilesLogic.trim(role.description)
-        let binding = role.primary
-        let resolved = role.effectiveResolved
-        modelSummary = [
-            ModelProfilesLogic.trim(resolved?.providerName)
-                ?? ModelProfilesLogic.trim(binding.launcher).map { ModelProfilesLogic.launcherDisplayName($0, providers: providers) },
-            ModelProfilesLogic.trim(resolved?.modelName) ?? ModelProfilesLogic.trim(resolved?.model) ?? ModelProfilesLogic.trim(binding.model),
+        let primary = Self.bindingLabel(role.primary, resolved: role.effectiveResolved, providers: providers)
+        let inherited = String(localized: "Inherits main chat settings")
+        modelSummary = role.inherited ? [inherited, primary].filter { !$0.isEmpty }.joined(separator: " · ") : primary
+        fallbackSummary = role.inherited ? "" : role.fallbacks.map {
+            Self.bindingLabel($0, resolved: nil, providers: providers)
+        }.filter { !$0.isEmpty }.joined(separator: " → ")
+    }
+
+    private static func bindingLabel(_ binding: ModelExecutionCandidate, resolved: ResolvedBinding?, providers: [ModelProvider]) -> String {
+        let providerID = ModelProfilesLogic.trim(resolved?.provider)
+            ?? ModelProfilesLogic.trim(binding.launcher).map { "launcher.\($0)" }
+        let selected = providerID.map {
+            ModelProviderLabels.roleSources(providers, selectedID: $0, selectedName: resolved?.providerName)
+        } ?? []
+        let provider = selected.first { $0.id == providerID }
+        let agent = provider.map(ModelProviderLabels.agent)
+        let source = provider.flatMap { provider in
+            ModelProviderLabels.sourceLabels(selected.filter { ModelProviderLabels.agent($0) == agent })[provider.id]
+        }
+        return [
+            (agent ?? ModelProfilesLogic.trim(binding.runtime)).map(AssistantModelChoice.otherEngineName),
+            source ?? ModelProfilesLogic.trim(resolved?.providerName) ?? ModelProfilesLogic.trim(binding.channel),
+            ModelProfilesLogic.trim(resolved?.modelName) ?? ModelProfilesLogic.trim(resolved?.model)
+                ?? ModelProfilesLogic.trim(binding.model) ?? ModelProfilesLogic.trim(provider?.model),
             ModelConfigurationModel.resolvedEffortDisplay(resolved?.effort ?? binding.effort),
             binding.speed.isEmpty || binding.speed == "standard" ? nil : ModelProfilesLogic.tierSpeedLabel(binding.speed),
         ].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
-private struct CollaborationRoleEditSession: Identifiable {
+struct CollaborationRoleEditSession: Identifiable {
     var originalID: String?
     var role: ModelRole?
     var revision: Int64
+    var configuredDefault: Bool?
     var reservedHandles: Set<String>
 
     var id: String { originalID ?? "" }
-    var builtIn: Bool { role?.isBuiltIn(id: id) == true }
+    var isSystem: Bool { role?.isSystem(id: id) == true }
+    var fixedIdentity: Bool { isSystem || role?.isBuiltIn(id: id) == true }
 }
 
-private struct CollaborationRoleEditor: View {
+struct CollaborationRoleEditor: View {
     let session: CollaborationRoleEditSession
     let roles: ModelRolesModel
     let providers: [ModelProvider]
@@ -172,6 +202,7 @@ private struct CollaborationRoleEditor: View {
     let onChanged: () async -> Void
 
     @State private var draft: CollaborationRoleDraft
+    @State private var makeDefault: Bool
     @State private var fallbacksOpen = false
     @State private var confirmingDelete = false
     @State private var problem: CollaborationRoleDraft.Problem?
@@ -188,10 +219,15 @@ private struct CollaborationRoleEditor: View {
         self.onClose = onClose
         self.onChanged = onChanged
         _draft = State(initialValue: CollaborationRoleDraft(id: session.originalID, role: session.role))
+        _makeDefault = State(initialValue: session.configuredDefault ?? false)
     }
 
     private var stale: Bool { roles.catalog?.revision != session.revision }
     private var disabled: Bool { roles.isWriting || stale }
+    private var canSetDefault: Bool {
+        session.configuredDefault != nil && roles.catalog?.supportsRoleDispatch == true
+            && !session.isSystem && draft.cleanedHandle != ModelRole.supervise
+    }
 
     var body: some View {
         NavigationStack {
@@ -208,7 +244,7 @@ private struct CollaborationRoleEditor: View {
                         .lineLimit(2...5)
                         .accessibilityIdentifier("collaboration-role-prompt")
                 }
-                if !session.builtIn, session.originalID != nil {
+                if !session.fixedIdentity, session.originalID != nil {
                     Section {
                         Button("Delete role", systemImage: Theme.Icon.delete, role: .destructive) {
                             confirmingDelete = true
@@ -244,6 +280,14 @@ private struct CollaborationRoleEditor: View {
         if let error = stale ? ModelRolesModel.conflictMessage : problem?.text ?? roles.writeError {
             Section { LoadProblem(text: error).accessibilityIdentifier("collaboration-role-error") }
         }
+        if session.isSystem {
+            Section {
+                Text("Persona starts this role automatically when it needs to check work in this conversation. To assign a task, choose a dispatch role.")
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("collaboration-role-system-notice")
+            }
+        }
     }
 
     private var identityFields: some View {
@@ -252,20 +296,27 @@ private struct CollaborationRoleEditor: View {
                 .font(Theme.Font.body.monospaced())
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .disabled(session.builtIn)
+                .disabled(session.fixedIdentity)
                 .accessibilityIdentifier("collaboration-role-handle")
             TextField("Display name (optional)", text: $draft.displayName)
                 .accessibilityIdentifier("collaboration-role-display-name")
+            if canSetDefault {
+                Toggle("Set as default dispatch role", isOn: $makeDefault)
+                    .accessibilityIdentifier("collaboration-role-default")
+            }
         }
     }
 
     private var executionFields: some View {
         Section("Model setup") {
-            if session.builtIn {
-                Toggle("Follow background supervision defaults", isOn: $draft.inherit)
+            if session.isSystem {
+                Toggle("Inherit main chat settings", isOn: $draft.inherit)
                     .accessibilityIdentifier("collaboration-role-inherit")
             }
             if !draft.inherit {
+                if !draft.fallbacks.isEmpty {
+                    Text("Primary setup").font(Theme.Font.labelStrong)
+                }
                 CollaborationRoleBindingFields(
                     candidate: $draft.primary,
                     providers: providers,
@@ -287,10 +338,13 @@ private struct CollaborationRoleEditor: View {
                             }
                         }
                     } label: {
-                        Text("Fallback models").tapTargetHeight()
+                        Text("Fallback choices (\(draft.fallbacks.count))").tapTargetHeight()
                             .accessibilityIdentifier("collaboration-role-fallbacks")
                     }
                     .transaction { if reduceMotion { $0.disablesAnimations = true } }
+                    Text("Persona tries the fallbacks in order if the primary setup is unavailable.")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Button {
                     draft.fallbacks.append(.init(candidate: ModelExecutionCandidate()))
@@ -329,7 +383,8 @@ private struct CollaborationRoleEditor: View {
         problem = draft.validate(originalID: session.originalID, role: session.role, reservedHandles: session.reservedHandles)
         guard problem == nil else { return }
         let id = draft.cleanedHandle
-        let update = draft.update(revision: session.revision, originalID: session.originalID)
+        let defaultChange = canSetDefault && makeDefault != session.configuredDefault ? makeDefault : nil
+        let update = draft.update(revision: session.revision, originalID: session.originalID, makeDefault: defaultChange)
         Task {
             if await roles.save(id: id, input: update) {
                 Haptics.success()
@@ -341,7 +396,7 @@ private struct CollaborationRoleEditor: View {
     }
 
     private func delete() {
-        guard !disabled, !session.builtIn, let id = session.originalID else { return }
+        guard !disabled, !session.fixedIdentity, let id = session.originalID else { return }
         problem = nil
         Task {
             if await roles.delete(id: id, revision: session.revision) {
@@ -355,6 +410,13 @@ private struct CollaborationRoleEditor: View {
 }
 
 private struct CollaborationRoleBindingFields: View {
+    private struct AgentOption: Identifiable {
+        var id: String
+        var title: String
+        var sources: [ModelProvider]
+        var sourceLabels: [String: String]
+    }
+
     @Binding var candidate: ModelExecutionCandidate
     var providers: [ModelProvider]
     var resolved: ResolvedBinding?
@@ -366,38 +428,55 @@ private struct CollaborationRoleBindingFields: View {
     @State private var loading = false
     @State private var loadError: String?
     @State private var listRequest: UUID?
+    @State private var agents: [AgentOption] = []
 
     private var providerID: String { candidate.launcher.isEmpty ? "" : "launcher.\(candidate.launcher)" }
+    private var selectedAgent: AgentOption? { agents.first { $0.sources.contains { $0.id == providerID } } }
+    private var selectedSource: ModelProvider? { selectedAgent?.sources.first { $0.id == providerID } }
 
     var body: some View {
-        let choices = providers.filter {
-            $0.kind == "launcher" && $0.id.hasPrefix("launcher.") && ($0.hidden != true || $0.id == providerID)
-        }
-        let provider = choices.first { $0.id == providerID }
+        let provider = selectedSource
         let resolution = resolved?.provider == providerID ? resolved : nil
         let inheritedModel = provider?.model ?? resolution?.model ?? ""
         let list = listFor == providerID ? modelList : nil
         let agent = ModelProfilesLogic.effortAgent(providerID: providerID, provider: provider, catalog: list)
         let effortModel = candidate.model.isEmpty ? inheritedModel : candidate.model
 
-        Picker("Runtime", selection: Binding(
-            get: { candidate.launcher },
-            set: { launcher in
-                guard candidate.launcher != launcher else { return }
-                candidate = ModelExecutionCandidate(launcher: launcher)
+        Picker("Agent", selection: Binding(
+            get: { selectedAgent?.id ?? "" },
+            set: { agentID in
+                guard selectedAgent?.id != agentID,
+                      let firstSource = agents.first(where: { $0.id == agentID })?.sources.first else { return }
+                selectSource(firstSource.id)
             }
         )) {
-            Text("Choose a runtime").tag("")
-            ForEach(choices) { provider in
-                Text(provider.name).tag(String(provider.id.dropFirst("launcher.".count)))
+            if selectedAgent == nil {
+                Text("Choose an Agent").tag("").disabled(true)
             }
-            if !candidate.launcher.isEmpty, provider == nil {
-                Text(candidate.launcher).tag(candidate.launcher)
+            ForEach(agents) { option in
+                Text(option.title).tag(option.id)
             }
         }
-        .lineLimit(1)
-        .accessibilityIdentifier("\(identifier)-runtime")
+        .pickerStyle(.navigationLink)
+        .disabled(agents.isEmpty)
+        .accessibilityIdentifier("\(identifier)-agent")
+        .onChange(of: providers, initial: true) { _, _ in updateAgents() }
+        .onChange(of: providerID) { _, _ in updateAgents() }
         .task(id: providerID) { await loadList(for: providerID) }
+
+        // Use a closure to avoid the Xcode 26.0 IRGen crash on isolated method values (docs/lessons/ios.md, #4157).
+        Picker("Source", selection: Binding(get: { selectedSource?.id ?? "" }, set: { selectSource($0) })) {
+            if let selectedAgent {
+                ForEach(selectedAgent.sources) { source in
+                    Text(selectedAgent.sourceLabels[source.id] ?? source.name).tag(source.id)
+                }
+            } else {
+                Text("Choose an Agent").tag("").disabled(true)
+            }
+        }
+        .pickerStyle(.navigationLink)
+        .disabled(selectedAgent == nil)
+        .accessibilityIdentifier("\(identifier)-source")
 
         if !providerID.isEmpty {
             SettingsLauncherModelField(
@@ -446,6 +525,29 @@ private struct CollaborationRoleBindingFields: View {
             .lineLimit(1)
             .accessibilityIdentifier("\(identifier)-speed")
         }
+    }
+
+    private func updateAgents() {
+        let choices = ModelProviderLabels.roleSources(providers, selectedID: providerID,
+                                                       selectedName: resolved?.provider == providerID ? resolved?.providerName : nil)
+        var order: [String] = []
+        var sourcesByAgent: [String: [ModelProvider]] = [:]
+        for provider in choices {
+            let agent = ModelProviderLabels.agent(provider)
+            if sourcesByAgent[agent] == nil { order.append(agent) }
+            sourcesByAgent[agent, default: []].append(provider)
+        }
+        agents = order.compactMap { id in
+            guard let sources = sourcesByAgent[id] else { return nil }
+            return AgentOption(id: id, title: AssistantModelChoice.otherEngineName(id), sources: sources,
+                               sourceLabels: ModelProviderLabels.sourceLabels(sources))
+        }
+    }
+
+    private func selectSource(_ provider: String) {
+        let launcher = ModelProviderLabels.launcherID(provider)
+        guard !launcher.isEmpty, candidate.launcher != launcher else { return }
+        candidate = ModelExecutionCandidate(launcher: launcher)
     }
 
     private func loadList(for provider: String, refresh: Bool = false) async {

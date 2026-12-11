@@ -61,9 +61,8 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
-	// Modules is the run-time module switch the manager started with (the `modules` settings row, read before New,
-	// assistant.ReadModuleSwitch): a module it switches off gets nothing from its provider port, exactly as in a build
-	// without it (moduleswitch). The zero value has every module on.
+	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
+	// module on.
 	Modules moduleswitch.Set
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
@@ -81,12 +80,17 @@ type Options struct {
 	// ManagerID is the manager's id ("" is the built-in one's, the assistant).
 	ManagerID string
 	// HubURL and HubClient are how the manager reaches the hub (its manager.json's hub, and the client that pins the
-	// hub's key), and HubProofKey its proof's key (extwire.ProofKey of its bus token, never the token): a relayed
-	// manager's extensions call the hub's API through it (hub_relay.go). The built-in manager's reach the hub on this
-	// machine, as hub.json says (Config.Listen).
+	// hub's key), and HubProofKey its proof's key (extwire.ProofKey of its bus token, never the token). A relayed
+	// manager's extensions call the hub's API through them (hub_relay.go).
+	//
+	// HubRemote says the built-in manager does not run as the hub's child beside it: it is a service of its own or
+	// runs elsewhere, so Config.Listen is not necessarily the hub's listener and Config.Token is not a credential its
+	// extensions may use. Its extensions are relayed like any other manager's. The hub's own child leaves it false and
+	// reaches the hub directly at Config.Listen. It has no effect on a non-built-in manager, which is always relayed.
 	HubURL      string
 	HubClient   *http.Client
 	HubProofKey string
+	HubRemote   bool
 	// Assistant asks the assistant in this process what the hub used to ask it over the bus (same methods and
 	// params: channels.receive, feishu.message, inbox.collected, kb.*…); nil: none here (tests).
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
@@ -139,6 +143,8 @@ type Options struct {
 	// Pages draws the assistant's pages (Dashboards, #15017) under the reserved extension id PagesExtension
 	// (pages_hook.go); nil: there are none (only the default manager has them).
 	Pages Pages
+	// LegacyUIPlaces filters the existing UI discovery feed at the Manager's export boundary.
+	LegacyUIPlaces func([]UIPlace) []UIPlace
 }
 
 // Manager is the extensions, connectors and bots as the manager runs them.
@@ -247,6 +253,8 @@ type Manager struct {
 	mapTiles         *mapTiles            // the map tiles routes' (map_tiles.go)
 	recalls          recallLocks
 	extensions       *extensions
+	moduleUpdates    sync.Mutex // orders module reconciliation with extension startup
+	moduleSwitch     atomic.Pointer[moduleswitch.Set]
 	hostCLIMu        sync.Mutex
 	hostCLIState     *hostCLIState
 	extTokens        extTokens
@@ -344,8 +352,11 @@ func New(opts Options) *Manager {
 		c.Lark.CLI = nil
 		cfg = &c
 	}
+	modules := opts.Modules
+	opts.Modules = moduleswitch.Set{}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
 		logger: log.New(logWriter(opts.Logf), "", 0)}
+	h.moduleSwitch.Store(&modules)
 	h.secret = secretkey.NewWithFallback(h.secretKeyPath()) // and the old keys while a rotation keeps them
 	h.ruleStore = &settingRuleStore{h: h}
 	h.byID = map[string]*Machine{}
@@ -668,19 +679,27 @@ func (h *Manager) RecordingCapture() recordinghost.Capture {
 	return h.opts.RecordingCapture()
 }
 
-// modules is the run-time module switch the manager started with (Options.Modules); a nil manager (a test's) has every
-// module on.
+// modules gives provider seams the effective switch of this manager.
 func (h *Manager) modules() moduleswitch.Set {
-	if h == nil {
-		return moduleswitch.Set{}
+	if h != nil {
+		if modules := h.moduleSwitch.Load(); modules != nil {
+			return *modules
+		}
 	}
-	return h.opts.Modules
+	return moduleswitch.Set{}
 }
 
-// modules is the manager's switch the extensions were made with, every module on without one.
-func (ps *extensions) modules() moduleswitch.Set {
-	if ps == nil {
-		return moduleswitch.Set{}
+// SyncModules applies the Assistant's published module choices, in the order of its settings writes.
+func (h *Manager) SyncModules(modules moduleswitch.Set) {
+	h.moduleUpdates.Lock()
+	defer h.moduleUpdates.Unlock()
+	h.moduleSwitch.Store(&modules)
+	select {
+	case <-h.started:
+		h.syncCacheMonitor()
+		if h.syncGitHubConnector() && h.opts.MCPToolsChanged != nil {
+			h.opts.MCPToolsChanged()
+		}
+	default:
 	}
-	return ps.moduleSwitch
 }

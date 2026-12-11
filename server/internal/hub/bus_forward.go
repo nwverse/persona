@@ -43,6 +43,7 @@ var strippedRelayHeaders = []string{
 	"Authorization", "Cookie", "X-Persona-Csrf", compat.HeaderName("X-Persona-CSRF"),
 	assistantwire.RoleHeader, assistantwire.ExtensionHeader, assistantwire.AdminHeader,
 	assistantwire.DeviceNameHeader, assistantwire.DeviceIDHeader, assistantwire.ClientHeader, assistantwire.PersonHeader,
+	assistantwire.UIPlacementHubHeader,
 }
 
 // forwardHTTP passes r on to manager id as http.request and writes its answer.
@@ -75,6 +76,9 @@ func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 }
 
 func relayLimit(r *http.Request) int64 {
+	if isUIPlacementsRoute(r.Pattern) {
+		return assistantwire.UIPlacementBodyMax
+	}
 	if r.Method == http.MethodPost {
 		switch r.URL.Path {
 		case assistantwire.StarredImportPath, assistantwire.StarredImportPreviewPath:
@@ -305,7 +309,7 @@ func relayQuery(raw string) string {
 	kept := parts[:0]
 	for _, part := range parts {
 		key, _, _ := strings.Cut(part, "=")
-		if decoded, err := url.QueryUnescape(key); err == nil && decoded == "token" {
+		if decoded, err := url.QueryUnescape(key); err == nil && (decoded == "token" || decoded == urlSignParam) {
 			continue
 		}
 		kept = append(kept, part)
@@ -347,6 +351,9 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	}
 	for _, name := range strippedRelayHeaders {
 		hdr.Del(name)
+	}
+	if isUIPlacementsRoute(r.Pattern) {
+		hdr.Set(assistantwire.UIPlacementHubHeader, h.hubID())
 	}
 	ctx := r.Context()
 	p := principalOf(ctx)
@@ -466,6 +473,9 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			w.Header()[name] = v
 		}
 	}
+	if signedURLOf(r.Context()) {
+		w.Header().Set("Cache-Control", signedNoStoreHeader)
+	}
 	if res.Status >= http.StatusBadRequest && strings.HasPrefix(r.URL.Path, "/api/v1/machines/") && strings.HasSuffix(r.URL.Path, "/deploy") {
 		res.Body = localizedDeploymentError(h.requestLang(r), res.Body)
 	}
@@ -521,7 +531,7 @@ func (h *Hub) busBroadcast(c *busConn, params json.RawMessage) {
 	err := json.Unmarshal(params, &p)
 	if err == nil {
 		var event managerBroadcast
-		event.typ, event.data, err = h.rewriteManagerMessage(c.managerID(), p.Message)
+		event.typ, event.data, err = h.rewriteBusMessage(c, p.Message)
 		if err == nil {
 			// A single oversized projection occupies the entire byte budget.
 			event.weight = min(int64(len(event.data)), int64(h.busMaxMessage()))

@@ -1,6 +1,7 @@
 import {
   interactionHasEditableText,
   interactionHasSenderOptions,
+  interactionHasVoiceLintHardBlocks,
   interactionRawData,
   interactionResolution,
   SECRET_HANDOFF_REFUSED_CODE,
@@ -15,8 +16,11 @@ import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLaunche
 
 import { LocalStore } from '../platform/LocalStore';
 import { MutationStore, MutationRecord } from './MutationStore';
+import type { PersonalTodoRequest } from '../core/PersonalTodos';
+import type { UIPlacementPatch } from './UIPlacementsWire';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
+const PUBLIC_UI_PLACEMENTS_PATH: string = '/api/v1/navigation/placements';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
 const SECOND_OPINION_TIMEOUT_MS: number = 120000;
 
@@ -55,6 +59,23 @@ export class HubRepository {
     this.activeTransport = transport;
     previous.close();
   }
+  publicUIPlacements(): Promise<Record<string, Object>> {
+    return this.call(PUBLIC_UI_PLACEMENTS_PATH);
+  }
+  async patchPublicUIPlacements(patch: UIPlacementPatch): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(PUBLIC_UI_PLACEMENTS_PATH, patch);
+  }
+  privateUIPlacements(manager: string): Promise<Record<string, Object>> {
+    return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');
+  }
+  async patchPrivateUIPlacements(manager: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
+    return this.patchUIPlacements('/api/v1/managers/' + segment(manager) + '/navigation/placements', patch);
+  }
+  private async patchUIPlacements(path: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
+    // The layout revision is the write precondition. An uncertain reply is resolved by reading the layout.
+    return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+  }
+
   private propagateCallFailure(error: Object): Error {
     if (error instanceof HttpFailure) {
       if (error.status !== 409) return error;
@@ -182,6 +203,13 @@ export class HubRepository {
     const data = await this.call(path, verb, body, op, undefined, false, undefined, false, undefined, extraHeaders);
     return { status: 200, data, headers: {} };
   }
+
+  callPersonalTodo(request: PersonalTodoRequest, admit?: () => boolean): Promise<Record<string, Object>> {
+    const timeout = request.method === 'POST' && request.path.endsWith('/handoff') ? 110000 : undefined;
+    return this.call(request.path, request.method, request.body || {}, '', admit, false, undefined,
+      true, undefined, request.headers, timeout);
+  }
+
   async requestDirect(
     path: string,
     method: string = 'POST',
@@ -524,7 +552,7 @@ export class HubRepository {
     if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
       throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
     }
-    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) {
+    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);

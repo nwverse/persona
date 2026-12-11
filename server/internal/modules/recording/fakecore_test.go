@@ -51,7 +51,7 @@ type Settings struct {
 	MeetingQuietAutoEnd        bool
 }
 
-// transcribers is the extensions' transcription contributions (the core's meeting_transcribe_ext.go).
+// transcribers is the extensions' transcription contributions (the core's exttranscribe/meeting_transcribe_ext.go).
 type transcribers interface {
 	TranscriptionInfo(ctx context.Context, ref string) (extwire.TranscriptionInfo, error)
 	TranscriptionDial(ctx context.Context, ref string) (conn *websocket.Conn, done func(), err error)

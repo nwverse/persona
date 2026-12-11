@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
@@ -69,14 +70,14 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	}
 	out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()
 	if h.upd != nil {
-		if id != devicesOwner {
+		if id != assistantwire.AssistantID {
 			out.ManagerFromGeneration = publishedManagerPredecessor()
 		}
 		target, hold := h.upd.confirmedDevelopment()
 		if h.managerCan(id, devicewire.PublishedPackagesCapability) {
 			out.PublishedTarget = h.upd.publishedBuild()
 		}
-		if target != nil && id != devicesOwner {
+		if target != nil && id != assistantwire.AssistantID {
 			if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
 				out.DevelopmentTarget = target
 			} else {
@@ -96,7 +97,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	for _, e := range msg.Endpoints {
 		out.Endpoints = append(out.Endpoints, devicewire.LinkEndpoint{URL: e.URL, Kind: e.Kind})
 	}
-	if id == devicesOwner {
+	if id == h.devicesOwner() {
 		out.Mesh = h.devicesMesh()
 	}
 	out.MachinesOwn = h.ownsList(id) // its own list is the list; the hub edits it (machines_kept.go)

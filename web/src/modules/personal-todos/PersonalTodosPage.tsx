@@ -13,7 +13,7 @@ import { Button, Dialog, IconButton, Loading, Menu, Pill, cx, toast, useMenu, us
 import { Icon } from "../../ui/icons";
 import { dayKey, type CalendarMode, type DuePatch } from "../../lib/todo-calendar";
 import type { TodoBoardDue } from "../../lib/todo-board-wire";
-import { useDueBoundary } from "../../features/todos/due-groups";
+import { useDueBoundary } from "../../features/tasks/due-groups";
 import type { CalendarSlot } from "../../views/TodoCalendar";
 import { SearchField } from "../../ui/SearchField";
 import { Empty, Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
@@ -744,7 +744,7 @@ export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar
     [items, updateSavedSections],
   );
 
-  if (unavailable) return <ModuleUnavailable title={t("personal-todos.title")} onToggleSidebar={onToggleSidebar} />;
+  if (unavailable) return <ModuleUnavailable id="personal-todos" title={t("personal-todos.title")} manager={manager} onToggleSidebar={onToggleSidebar} />;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-page" data-testid="personal-todos-page">

@@ -20,8 +20,9 @@ var autoResumeReadOnlyTools = map[string]bool{
 	"mcp__persona__kb_get":    true,
 }
 
-// TurnResumeReason says why an owner turn may or may not be resumed.
-type TurnResumeReason string
+// TurnResumeReason says why an owner turn may or may not be resumed. It is a string alias, not a
+// new named primitive, because the verdict is a closed set of diagnostics shared across packages.
+type TurnResumeReason = string
 
 const (
 	TurnResumeEligible        TurnResumeReason = ""
@@ -35,16 +36,26 @@ const (
 	TurnResumeBadBoundary     TurnResumeReason = "the transcript boundary cannot be verified"
 )
 
-// TurnResumeBoundary is the verified end of the owner's latest unfinished turn.
+// TurnResumeBoundary is the verified end of the owner's latest unfinished turn. Fields stay
+// unexported: transcript is a frozen application package and the verdict leaves it only through
+// accessors.
 type TurnResumeBoundary struct {
-	OwnerSeq       int
-	OwnerItemID    string
-	LastSeq        int
-	LastItemID     string
-	ToolCalls      int
-	ReadOnly       bool
-	HasFinalAnswer bool
+	ownerSeq       int
+	ownerItemID    string
+	lastSeq        int
+	lastItemID     string
+	toolCalls      int
+	readOnly       bool
+	hasFinalAnswer bool
 }
+
+func (b TurnResumeBoundary) OwnerSeq() int        { return b.ownerSeq }
+func (b TurnResumeBoundary) OwnerItemID() string  { return b.ownerItemID }
+func (b TurnResumeBoundary) LastSeq() int         { return b.lastSeq }
+func (b TurnResumeBoundary) LastItemID() string   { return b.lastItemID }
+func (b TurnResumeBoundary) ToolCalls() int       { return b.toolCalls }
+func (b TurnResumeBoundary) ReadOnly() bool       { return b.readOnly }
+func (b TurnResumeBoundary) HasFinalAnswer() bool { return b.hasFinalAnswer }
 
 // AssessTurnResume inspects an unfolded page containing exactly the latest exchange(s).
 // ownerID is the authenticated app message identity. The owner must be the first
@@ -96,8 +107,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		prompts.ItemSource(owner) != nil || prompts.ParseInjected(owner.Text) != nil {
 		return out, TurnResumeNoOwner
 	}
-	out.OwnerSeq, out.OwnerItemID = owner.Seq, owner.ID
-	out.LastSeq, out.LastItemID = owner.Seq, owner.ID
+	out.ownerSeq, out.ownerItemID = owner.Seq, owner.ID
+	out.lastSeq, out.lastItemID = owner.Seq, owner.ID
 	uses := make(map[string]proto.Item)
 	results := make(map[string]proto.Item)
 	continuationPrompts := 0
@@ -144,13 +155,13 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			}
 			results[it.ToolUseID] = it
 		}
-		out.LastSeq, out.LastItemID = it.Seq, it.ID
+		out.lastSeq, out.lastItemID = it.Seq, it.ID
 		if it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration &&
 			strings.TrimSpace(it.Text) != "" && it.FullSize == 0 && !isPlaceholderText(it.Text) {
-			out.HasFinalAnswer = true
+			out.hasFinalAnswer = true
 		}
 	}
-	if out.HasFinalAnswer {
+	if out.hasFinalAnswer {
 		return out, TurnResumeAlreadyAnswered
 	}
 	for id, use := range uses {
@@ -166,8 +177,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	if len(results) != len(uses) {
 		return out, TurnResumeDanglingTool
 	}
-	out.ToolCalls = len(uses)
-	out.ReadOnly = true
+	out.toolCalls = len(uses)
+	out.readOnly = true
 	return out, TurnResumeEligible
 }
 

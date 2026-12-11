@@ -57,6 +57,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     var candidateMode = "extension"
     var candidateRows: [CandidateRow] = []
     private(set) var candidateProviders: [ModelProvider] = []
+    private(set) var providerOptionLabels: [String: String] = [:]
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var loadedPurposeID: String?
     @ObservationIgnored private(set) var requestAPI: APIClient?
@@ -126,6 +127,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         providers = detail.providers
         candidateProviders = Self.directProviders(in: detail)
         draft = detail.purpose.override
+        providerOptionLabels = ModelProviderLabels.optionLabels(candidates)
         draft.orchestrator = draft.orchestrator?.normalized()
         let selection = detail.purpose.extensionCandidates?.selection
         candidateMode = selection?.mode ?? "extension"
@@ -164,8 +166,12 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             modes = listed.map(SessionModes.listedOption)
         } else {
             let agent = provider?.agent ?? Self.providerAgent(provider)
-            if ["omp", "traex", "pi", "cursor"].contains(agent) { return [] }
-            modes = SessionModes.assistantModes
+            if ["omp", "traex", "pi"].contains(agent) { return [] }
+            if agent == "cursor" {
+                modes = SessionModes.assistantModes.filter { $0.id != "auto" }
+            } else {
+                modes = SessionModes.assistantModes
+            }
         }
         return isInboxAgent ? modes.filter { $0.id != "plan" } : modes
     }
@@ -174,6 +180,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         switch provider?.id ?? "" {
         case "launcher.codex": "codex"
         case "launcher.agy": "agy"
+        case "launcher.cursor": "cursor"
         case "launcher.omp": "omp"
         case "launcher.traex": "traex"
         default: "claude"
@@ -310,7 +317,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         return p.effective.provider == nil ? String(localized: "Not set up") : String(localized: "Default [Prompt Composer 844b8c]")
     }
 
-    var effectiveOverviewItems: [EffectiveOverviewEntry] {
+    func effectiveOverviewItems(roleCatalog: ModelRoles? = nil) -> [EffectiveOverviewEntry] {
         let assistant = purposes.first { $0.id == "assistant" }
         let mainChat = purposes.first { $0.id == "assistant.main" } ?? assistant
         let scheduled = purposes.first { $0.id == "schedule" } ?? assistant
@@ -327,12 +334,12 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             )
         }
 
-        return [
-            make(.mainChat, mainChat),
-            make(.scheduled, scheduled),
-            make(.newAgent, newAgent),
-            make(.background, background),
-        ]
+        var entries = [make(.mainChat, mainChat), make(.scheduled, scheduled)]
+        if roleCatalog?.supportsRoleDispatch != true {
+            entries.append(make(.newAgent, newAgent))
+        }
+        entries.append(make(.background, background))
+        return entries
     }
 
     var activeModelForDraft: String? {
@@ -440,16 +447,26 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     ) -> [String] {
         var base: [String]? = nil
         let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let models = list?.models, !models.isEmpty {
+        if list?.effortRule == "none" {
+            base = []
+        } else if let models = list?.models, !models.isEmpty {
             let target = !trimmed.isEmpty ? trimmed : (resolved?.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             let row: AgentModel? = if !target.isEmpty {
-                models.first(where: { $0.id == target }) ?? models.first(where: { $0.resolved == target })
+                models.first(where: { $0.id == target })
+                    ?? models.first(where: { ($0.aliases ?? []).contains(target) })
+                    ?? models.first(where: { $0.resolved == target })
             } else {
                 models.first(where: \.isDefault)
             }
-            if let efforts = row?.efforts, !efforts.isEmpty {
+            if let opts = row?.effortOptions {
+                base = opts.map(\.id)
+            } else if let efforts = row?.efforts, !efforts.isEmpty {
                 base = efforts
+            } else if list?.effortRule == "listed" {
+                base = []
             }
+        } else if list?.effortRule == "listed" {
+            base = []
         }
         if base == nil, let fallback = resolved?.modelEfforts, !fallback.isEmpty {
             base = fallback

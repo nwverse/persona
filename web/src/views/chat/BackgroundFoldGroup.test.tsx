@@ -107,6 +107,7 @@ describe("BackgroundFoldGroup", () => {
     const btn = toggleBtn();
     expect(btn.getAttribute("aria-expanded")).toBe("false");
     expect(btn.className).toContain("touch-hit");
+    expect(btn.className).toContain("pointer-coarse:min-h-11");
     expect(btn.className).toContain("text-ink-3");
     expect(btn.textContent).toContain("后台汇报 · 3 条（督办 2 · 对话同步 1）");
     expect(host.querySelector("[data-background-fold-body]")).toBeNull();
@@ -132,6 +133,25 @@ describe("BackgroundFoldGroup", () => {
     expect(summarizeBackgroundGroup(foldLines)).toBe("バックグラウンド報告 · 3件（進捗チェック 2 · 会話同期 1）");
     expect(summarizeBackgroundGroup(single)).toBe("バックグラウンド報告 · 会話同期");
     expect(summarizeBackgroundGroup(running)).toBe("バックグラウンド処理中 · 4件の報告");
+  });
+
+  it("shows that supervision has recorded progress when another segment starts in the same round", () => {
+    const input = supervisionInput("input#0", 1, "2026-12-08T09:50:00Z");
+    renderGroup(buildFoldLines([input], { live: true }));
+    act(() => toggleBtn().click());
+    const row = () => host.querySelector('[data-supervision="running"]');
+    expect(row()?.textContent).toContain("正在后台处理…");
+
+    renderGroup(buildFoldLines([
+      input,
+      answer("progress#0", 2, "2026-12-08T09:50:10Z", "The first check is complete."),
+      { id: "wake#-1", seq: 3, ts: "2026-12-08T09:50:20Z", role: "system", kind: "notice", wake: true, text: "Background task updated" },
+      { id: "t1#0", seq: 4, ts: "2026-12-08T09:50:21Z", role: "assistant", kind: "tool_use", tool_use_id: "running", tool_name: "Read" },
+    ], { live: true }));
+
+    expect(host.querySelectorAll("[data-supervision]")).toHaveLength(1);
+    expect(row()?.textContent).toContain("已有进展");
+    expect(row()?.textContent).not.toContain("The first check is complete.");
   });
 
   it("expands on click to reveal all rounds, feed cards and tool steps, then collapses cleanly on second click", async () => {
@@ -163,6 +183,34 @@ describe("BackgroundFoldGroup", () => {
     expect(toggleBtn().getAttribute("aria-expanded")).toBe("false");
     act(() => { vi.advanceTimersByTime(500); });
     expect(host.querySelector("[data-background-fold-body]")).toBeNull();
+  });
+
+  it("shows readable one-line outcomes and reserves accent mentions for supervision roles", () => {
+    const time = at("2026-12-08T09:30:00Z");
+    const lines = buildFoldLines([
+      supervisionInput("s1-u#0", 1, time),
+      { id: "s1-tu#0", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "c1", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "**Recorded** [PR #42](https://example.com/pull/42)" } },
+      { id: "s1-tr#0", seq: 3, role: "user", kind: "tool_result", tool_use_id: "c1", text: '{"visibility":"silent"}' },
+      supervisionInput("s2-u#0", 4, time),
+      { id: "s2-tu#0", seq: 5, role: "assistant", kind: "tool_use", tool_use_id: "c2", tool_name: "task_review", tool_input: { verdict: "accepted" } },
+      { id: "s2-tr#0", seq: 6, role: "user", kind: "tool_result", tool_use_id: "c2", text: '{"background":true,"task_title":"Release notes"}' },
+      { id: "n-u#0", seq: 7, role: "user", kind: "text", text: "Internal notice", source: { kind: "notice", title: "Persona" } },
+      answer("n-a#0", 8, time, "**Update published.**"),
+    ]);
+    expect(lines).toHaveLength(3);
+    renderGroup(lines);
+    expect(toggleBtn().textContent).toContain("后台汇报 · 3 条（督办 2 · 任务通知 1）");
+    act(() => toggleBtn().click());
+
+    const headers = [...host.querySelectorAll<HTMLButtonElement>("[data-supervision] > button")];
+    expect(headers.map((row) => row.textContent)).toEqual([
+      "@督办巡检 · Recorded PR #42", "@督办巡检 · 已验收：Release notes", "任务通知 · Update published.",
+    ]);
+    expect(headers.every((row) => row.classList.contains("pointer-coarse:min-h-11"))).toBe(true);
+    expect(headers[0].querySelector("span.bg-accent-tint")?.textContent).toBe("@督办巡检");
+    expect(headers[2].querySelector("span.bg-inset")?.textContent).toBe("任务通知");
+    expect(host.textContent).not.toContain("@Persona");
+    expect(host.querySelector("[data-supervision-trace]")).toBeNull();
   });
 
   it("auto-expands via useReveal on in-chat search hit and closes on undoReveals", async () => {

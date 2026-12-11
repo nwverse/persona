@@ -80,8 +80,10 @@ type historyAnchorKey struct {
 	position string
 }
 
-// historyAnchorsCache is anchors-<source>.json.
+// historyAnchorsCache is anchors-<source>.json. The file starts with one full snapshot line (Format 1), followed by
+// one delta line per save; the runtime fields below are never persisted.
 type historyAnchorsCache struct {
+	Format  int                           `json:"format,omitempty"`
 	Source  string                        `json:"source"`
 	Years   []historyAnchorYear           `json:"years"`
 	Anchors []connectorwire.HistoryAnchor `json:"anchors,omitempty"`
@@ -91,6 +93,22 @@ type historyAnchorsCache struct {
 	UpdatedAt time.Time `json:"updated_at"`
 
 	anchorIndex map[historyAnchorKey]int
+	// savedYears is the year state already present in the file. Comparing the small year/period slice at each save
+	// avoids writing the whole anchor store again.
+	savedYears map[int]historyAnchorYear
+	// pendingAnchors are the merges received since the last successful save, coalesced by chat and position.
+	pendingAnchors     []connectorwire.HistoryAnchor
+	pendingAnchorIndex map[historyAnchorKey]int
+	deltaBytes         int64
+	// compactAfter overrides historyAnchorCompactAfter in tests.
+	compactAfter int64
+	needsCompact bool
+	// Write accounting for the scaling test and operational diagnostics.
+	writeBytes     int64
+	appendBytes    int64
+	fullBytes      int64
+	maxAppendBytes int64
+	fullWrites     int
 }
 
 // since is how far back the gathered years go.
@@ -136,13 +154,13 @@ func historyAnchorsPath(data, source string) string {
 }
 
 func loadHistoryAnchors(data, source string) (*historyAnchorsCache, error) {
-	c := &historyAnchorsCache{Source: source}
-	if _, err := ReadJSONFile(historyAnchorsPath(data, source), c); err != nil {
+	c, err := readHistoryAnchors(historyAnchorsPath(data, source), source)
+	if err != nil {
 		return nil, err
 	}
-	// Older files and overlapping rescans can hold the same hit more than once. Build the key index up front so
-	// every later writer (including keepAnchorHits for an unreadable chat) sees one record per chat and position.
-	c.dedupeAnchors()
+	c.savedYears = cloneHistoryAnchorYears(c.Years)
+	c.pendingAnchors = nil
+	c.pendingAnchorIndex = make(map[historyAnchorKey]int)
 	return c, nil
 }
 
@@ -192,12 +210,25 @@ func (c *historyAnchorsCache) dedupeAnchors() {
 }
 
 // addAnchor appends a new hit or merges its classes into the one already stored. It reports whether a new record
-// was added, which is the only case that raises hit counts.
+// was added, which is the only case that raises hit counts. The incoming merge is also queued for the next delta;
+// replay applies the same merge, so both a new record and new classes on an existing one survive a restart.
 func (c *historyAnchorsCache) addAnchor(a connectorwire.HistoryAnchor) bool {
 	if a.Chat == "" || a.Position == "" {
 		return false
 	}
 	sanitizeHistoryAnchor(&a)
+	if c.anchorIndex == nil {
+		c.dedupeAnchors()
+	}
+	c.queuePendingAnchor(a)
+	return c.mergeAnchor(a)
+}
+
+// mergeAnchor applies one incoming hit without queuing it for another write (journal replay and compaction setup).
+func (c *historyAnchorsCache) mergeAnchor(a connectorwire.HistoryAnchor) bool {
+	if a.Chat == "" || a.Position == "" {
+		return false
+	}
 	if c.anchorIndex == nil {
 		c.dedupeAnchors()
 	}
@@ -211,6 +242,19 @@ func (c *historyAnchorsCache) addAnchor(a connectorwire.HistoryAnchor) bool {
 	return true
 }
 
+func (c *historyAnchorsCache) queuePendingAnchor(a connectorwire.HistoryAnchor) {
+	k := historyAnchorKey{chat: a.Chat, position: a.Position}
+	if c.pendingAnchorIndex == nil {
+		c.pendingAnchorIndex = make(map[historyAnchorKey]int)
+	}
+	if i, ok := c.pendingAnchorIndex[k]; ok {
+		mergeHistoryAnchor(&c.pendingAnchors[i], a)
+		return
+	}
+	c.pendingAnchorIndex[k] = len(c.pendingAnchors)
+	c.pendingAnchors = append(c.pendingAnchors, a)
+}
+
 func historyAnchorAt(a connectorwire.HistoryAnchor) time.Time {
 	if !a.At.IsZero() || a.Message == nil {
 		return a.At
@@ -219,8 +263,7 @@ func historyAnchorAt(a connectorwire.HistoryAnchor) time.Time {
 }
 
 func (d *historyDriver) saveAnchors(ctx context.Context, c *historyAnchorsCache) error {
-	c.UpdatedAt = d.now().UTC()
-	if err := writeJSONFile(historyAnchorsPath(d.data, d.source), c); err != nil {
+	if err := saveHistoryAnchors(d.data, d.source, c, d.now()); err != nil {
 		return failed(ctx, "anchors_save_failed", err)
 	}
 	return nil
@@ -827,18 +870,17 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 	// The mention predicate is the Selection's single rule for this chat's history view — the same
 	// MentionOwns the backward AnchorFilter and WriteHistory's Evaluate use, so include_all and
 	// IgnoreBotSenders cannot diverge between the positional and backward paths. The search anchors
-	// gathered earlier carry no sender_type, so the bot filter for a search hit is applied only after
-	// an around page returns the full message (the anchor re-judgement after the page parse below).
+	// gathered earlier carry neither sender_type nor mention-all distinction, so both mention filters
+	// for a search hit are applied once an around page returns the full message below.
 	sel, _ := Selection(e)
 	hsel := sel.HistoryView(d.source)
 	filing := w.chat.FiledAs
 	mentionPred := func(m kb.SourceMessage) bool {
 		return hsel.MentionOwns(filing, kb.MessageFactsOf(m))
 	}
-	ignoreBotMentions := false
-	if r := hsel.EffectiveMessageRule(filing, kb.RuleMentions); r.IgnoreBotSenders != nil && *r.IgnoreBotSenders {
-		ignoreBotMentions = true
-	}
+	mentionRule := hsel.EffectiveMessageRule(filing, kb.RuleMentions)
+	ignoreBotMentions := mentionRule.IgnoreBotSenders != nil && *mentionRule.IgnoreBotSenders
+	excludeAtAllMentions := mentionRule.IncludeAll != nil && !*mentionRule.IncludeAll
 	windows := historyWindows(ps.Anchors, mineSpan, mentionSpan)
 	var a, b int64
 	found := false
@@ -898,28 +940,32 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 		}
 	}
 	sort.Slice(ps.Anchors, func(i, j int) bool { return ps.Anchors[i].Pos < ps.Anchors[j].Pos })
-	// A search-found mention anchor has no sender class of its own (history.anchors returns position,
-	// time and the mine/mention flags; the around page is the first place the full SourceMessage with
-	// sender_type arrives). When that page proves a mention-class anchor is a bot/agent sender the
-	// effective mentions rule ignores, the anchor is not a valid mention: drop it before windows are
-	// rebuilt, so it opens no NearMention window and is not written as a mention. A same-position owner
-	// anchor (Mine merged from a mine hit or from m.Mine above) keeps its mine window; human senders and
-	// pages that omit sender_type stay (SenderIsBot false: fail open, matching the protocol default).
-	// droppedBotAnchors are mention-class search anchors this around page proved to be filtered
-	// bot/agent senders and removed. It is read again by the gap give-up block below.
-	var droppedBotAnchors []int64
-	if ignoreBotMentions {
+	// A search-found mention anchor has no sender class or @all flag of its own (history.anchors returns
+	// position, time and the mine/mention flags; the around page is the first place the full SourceMessage
+	// arrives). When that page proves a mention-class anchor is excluded by the effective mentions rule
+	// (a bot/agent sender when IgnoreBotSenders is on, or an @all-only message when include_all is false),
+	// drop it before windows are rebuilt so it opens no NearMention window and is not written as a mention.
+	// A same-position owner anchor (Mine merged from a mine hit or from m.Mine above) keeps its mine window;
+	// pages that omit sender_type or mention flags fail open.
+	// droppedMentionAnchors is read again by the gap give-up block below.
+	var droppedMentionAnchors []int64
+	if ignoreBotMentions || excludeAtAllMentions {
 		for _, a := range ps.Anchors {
 			if a.Mine {
 				continue
 			}
-			if m, ok := msgByPos[a.Pos]; ok && kb.SenderIsBot(m.SenderType) {
-				droppedBotAnchors = append(droppedBotAnchors, a.Pos)
+			m, ok := msgByPos[a.Pos]
+			if !ok {
+				continue
+			}
+			if (ignoreBotMentions && kb.SenderIsBot(m.SenderType)) ||
+				(excludeAtAllMentions && m.MentionedAll && !m.Mentioned) {
+				droppedMentionAnchors = append(droppedMentionAnchors, a.Pos)
 			}
 		}
-		if len(droppedBotAnchors) > 0 {
+		if len(droppedMentionAnchors) > 0 {
 			ps.Anchors = slices.DeleteFunc(ps.Anchors, func(x kb.PositionAnchor) bool {
-				return !x.Mine && slices.Contains(droppedBotAnchors, x.Pos)
+				return !x.Mine && slices.Contains(droppedMentionAnchors, x.Pos)
 			})
 		}
 	}
@@ -954,7 +1000,7 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 	// could mark a still-active overlapping neighbor window (for example a coexisting real human anchor
 	// whose ±span overlaps the dropped bot's) as read and lose messages. A later step against the
 	// remaining windows with no new coverage drops nothing and takes this give-up branch normally.
-	if slices.Equal(before, ps.Have) && len(droppedBotAnchors) == 0 {
+	if slices.Equal(before, ps.Have) && len(droppedMentionAnchors) == 0 {
 		ps.Have = historyCover(ps.Have, a, b)
 	}
 	edges := map[int64]bool{}

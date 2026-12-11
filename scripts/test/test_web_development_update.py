@@ -467,7 +467,7 @@ pathlib.Path({str(resumed)!r}).touch()
             "task-workspaces/stores/repo.git/objects/pack/pack-fixture.pack",
             "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
             "finished-terminal-tails/example.txt",
-            "node-attach.sock", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
+            "node-attach.sock", "runtime.pipe", "runtime.pipe.tmp-fixture", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
             "update/development/old", "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
@@ -476,6 +476,7 @@ pathlib.Path({str(resumed)!r}).touch()
             "managers/assistant/.manager-update.lock", "data/.lock",
             "managers/assistant/update/development-manager/retry.json",
             "uploads/terminal/expired", "uploads/snapshots/earlier-backup", "net-expose.json",
+            "kiro-runtime/identities/native.json",
         )
         for name in excluded:
             path = runtime / name

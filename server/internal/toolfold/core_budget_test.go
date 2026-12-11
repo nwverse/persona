@@ -9,27 +9,28 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// TestSceneCoreListsPinned pins the exact ST1 core sets from the #23568 design.
+// TestSceneCoreListsPinned pins the exact sorted core sets for each folding scene.
 func TestSceneCoreListsPinned(t *testing.T) {
 	want := map[Scene][]string{
 		SceneMain: {
-			"agent_read", "agent_send", "agent_start", "agents_list", "ask_user", "conversation_read",
+			"agent_read", "agent_send", "agents_list", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "list_followups",
-			"notify_user", "schedule_followup", "supervision_finish", "todo_get", "todo_list", "todo_update",
+			"notify_user", "schedule_followup", "supervision_finish", "task_plan", "task_review",
+			"todo_get", "todo_list", "todo_update",
 		},
 		SceneLeader: {
-			"agent_read", "agent_send", "agent_start", "agents_list", "ask_user", "conversation_read",
+			"agent_read", "agent_send", "agent_start", "agents_list", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "leader_progress",
 			"list_followups", "notify_user", "schedule_followup", "supervision_finish", "task_plan",
 			"task_review", "todo_create", "todo_get", "todo_list", "todo_update",
 		},
 		SceneOrdinary: {
-			"ask_user", "conversation_read", "kb_get", "kb_search", "notify_user",
-			"schedule_followup", "todo_get", "todo_list",
+			"ask_user", "conversation_read", "conversation_send", "kb_get", "kb_search", "notify_user",
+			"schedule_followup", "task_plan", "task_review", "todo_get", "todo_list",
 		},
 		SceneSpace: {
-			"ask_user", "conversation_read", "kb_get", "kb_search", "notify_user",
-			"schedule_followup", "space_state_update", "todo_get", "todo_list",
+			"ask_user", "conversation_read", "conversation_send", "kb_get", "kb_search", "notify_user",
+			"schedule_followup", "space_state_update", "task_plan", "task_review", "todo_get", "todo_list",
 		},
 		SceneAgent: {
 			"agent_communication", "report_to_supervisor", "todo_bind_thread", "todo_decision_add", "todo_decisions", "todo_visual",
@@ -79,12 +80,12 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 	cases := []struct {
 		scene   Scene
 		budget  int
-		wantMax int // loose design-measured sanity bound (bytes); the hard assertion is the budget cap
+		wantMax int // reviewed measurement bound in bytes, independent of the runtime cap
 	}{
-		{SceneMain, MainCoreBudget, 38_000},
+		{SceneMain, MainCoreBudget, 43_424},
 		{SceneLeader, LeaderCoreBudget, 58_000},
-		{SceneOrdinary, OrdinaryCoreBudget, 17_000},
-		{SceneSpace, SpaceCoreBudget, 17_000},
+		{SceneOrdinary, OrdinaryCoreBudget, 30_054},
+		{SceneSpace, SpaceCoreBudget, 31_292},
 		{SceneAgent, AgentCoreBudget, 13_200},
 		// agent_communication measures 27,545 B with the leader tools at this head. The 28,000 B review bound is
 		// the same #22464 one-off exception as the Agent hard cap; AgentLeader's 28 KiB hard cap is unchanged.
@@ -102,25 +103,25 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 				t.Errorf("%s core is %d bytes, over budget %d", tc.scene.Name(), total, tc.budget)
 			}
 			if total > tc.wantMax {
-				t.Errorf("%s core grew to %d bytes; design measured under %d (review the core list)", tc.scene.Name(), total, tc.wantMax)
+				t.Errorf("%s core is %d bytes, over the reviewed maximum of %d (review the core list)", tc.scene.Name(), total, tc.wantMax)
 			}
 		})
 	}
 }
 
-// TestS2NeverEntersCore asserts the hard safety contract: no built-in S2 high-sensitivity tool is in any fixed
-// core set, and the S2 table is exactly the nine reviewed names (no heuristic expansion).
-func TestS2NeverEntersCore(t *testing.T) {
-	wantS2 := []string{
+// TestHighSensitivityNeverEntersCore asserts the hard safety contract: no built-in high-sensitivity tool is in any fixed
+// core set, and the high-sensitivity table is exactly the nine declared names (no heuristic expansion).
+func TestHighSensitivityNeverEntersCore(t *testing.T) {
+	wantHighSensitivity := []string{
 		"secret_run", "computer_run", "browser_run", "iphone_do", "cloud_host_action",
 		"model_probe", "machine_redeploy", "launcher_import", "skill_import",
 	}
-	if len(HighSensitivityTools) != len(wantS2) {
-		t.Fatalf("S2 table has %d entries, want %d: %v", len(HighSensitivityTools), len(wantS2), HighSensitivityTools)
+	if len(HighSensitivityTools) != len(wantHighSensitivity) {
+		t.Fatalf("high-sensitivity table has %d entries, want %d: %v", len(HighSensitivityTools), len(wantHighSensitivity), HighSensitivityTools)
 	}
-	for _, name := range wantS2 {
+	for _, name := range wantHighSensitivity {
 		if _, ok := HighSensitivityTools[name]; !ok {
-			t.Errorf("S2 table missing %s", name)
+			t.Errorf("high-sensitivity table missing %s", name)
 		}
 		if got := BuiltinSensitivity(name); got != SensitivityHigh {
 			t.Errorf("%s must classify High, got %s", name, got)
@@ -135,7 +136,7 @@ func TestS2NeverEntersCore(t *testing.T) {
 	for _, scene := range AllScenes() {
 		for _, name := range Core(scene) {
 			if BuiltinSensitivity(name) == SensitivityHigh {
-				t.Errorf("S2 tool %s must never be in Core(%s)", name, scene.Name())
+				t.Errorf("high-sensitivity tool %s must never be in Core(%s)", name, scene.Name())
 			}
 		}
 	}

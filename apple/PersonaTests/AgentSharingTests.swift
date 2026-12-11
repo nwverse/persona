@@ -1052,8 +1052,8 @@ struct AgentSharingTests {
         switch localeID {
         case "en":
             #expect(unboundWhy.contains("more than one person"))
-            #expect(unboundNext.contains("Hub Admin › Sharing"))
-            #expect(enrollNext.contains("Hub Admin › Devices"))
+            #expect(unboundNext.contains("Server admin › Sharing"))
+            #expect(enrollNext.contains("Server admin › Devices"))
             #expect(notOwner.contains("belongs to"))
             for rendered in [unboundTitle, unboundWhy, unboundNext, enrollTitle, enrollNext, notOwner, unboundFlat, enrollFlat] {
                 #expect(!rendered.localizedCaseInsensitiveContains("enrolled"))
@@ -1063,12 +1063,12 @@ struct AgentSharingTests {
             }
         case "zh-Hans":
             #expect(unboundWhy.contains("多人"))
-            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会话分享"))
+            #expect(unboundNext.contains("服务器管理 › 会话分享") || unboundNext.contains("会话分享"))
             #expect(enrollNext.contains("设备"))
             #expect(notOwner.contains("所属") || notOwner.contains("归属") || notOwner.contains("创建") || notOwner.contains("本人"))
         case "ja":
             #expect(unboundWhy.contains("複数"))
-            #expect(unboundNext.contains("Hub Admin › Sharing") || unboundNext.contains("会話共有") || unboundNext.contains("共有"))
+            #expect(unboundNext.contains("サーバー管理 › 会話共有") || unboundNext.contains("会話共有") || unboundNext.contains("共有"))
             #expect(enrollNext.contains("デバイス"))
             #expect(notOwner.contains("本人") || notOwner.contains("所有者") || notOwner.contains("持ち主"))
         default:
@@ -1413,10 +1413,10 @@ struct AgentSharingTests {
             #expect(unsupported == "This kind of conversation can't be shared.")
             #expect(outdated == "Sharing this conversation needs a newer version of Persona on that computer.")
             #expect(offline == "The computer this conversation is on is offline. You can still take messages off or stop sharing.")
-            #expect(mesh == "Sharing isn't available yet for computers connected through another hub.")
+            #expect(mesh == "Sharing isn't available yet for computers connected through another Persona server.")
             #expect(sourceChanged == "The conversation changed while claiming ownership. Try again.")
             #expect(conflict == "Someone else already shared this conversation as theirs. Check again to continue.")
-            #expect(memberHub == "This hub is linked to another hub. Open this conversation on that hub to share it.")
+            #expect(memberHub == "This Persona server is linked to another server. Open this conversation on that Persona server to share it.")
             #expect(createdHelp.contains("anytime later"))
             #expect(createdHelp.contains("stop sharing"))
             #expect(legacyGetLink == "Get copyable link")
@@ -1427,10 +1427,10 @@ struct AgentSharingTests {
             #expect(unsupported == "这类会话不支持分享。")
             #expect(outdated == "分享这段对话需要那台电脑上安装更新版本的 Persona。")
             #expect(offline == "这段对话所在的电脑当前离线。你仍然可以移出消息或停止分享。")
-            #expect(mesh == "通过其他 hub 连接的电脑暂不支持分享。")
+            #expect(mesh == "通过其他 Persona 服务器连接的电脑暂不支持分享。")
             #expect(sourceChanged == "认领期间会话已发生变化，请重试。")
             #expect(conflict == "已有其他人将这段对话作为自己的对话分享。请重新检查后再继续。")
-            #expect(memberHub == "这个 Hub 已关联到另一个 Hub，请到那个 Hub 打开这段对话进行分享。")
+            #expect(memberHub == "这台 Persona 服务器已关联到另一台服务器，请到那台 Persona 服务器打开这段对话进行分享。")
             #expect(createdHelp.contains("之后随时"))
             #expect(createdHelp.contains("停止分享"))
             #expect(legacyGetLink == "获取可复制链接")
@@ -1441,10 +1441,10 @@ struct AgentSharingTests {
             #expect(unsupported == "この種類の会話は共有できません。")
             #expect(outdated == "この会話を共有するには、そのコンピュータ上のPersonaをアップデートする必要があります。")
             #expect(offline == "この会話があるコンピュータはオフラインです。メッセージの削除や共有の停止は引き続き行えます。")
-            #expect(mesh == "別のハブ経由で接続されたコンピューターはまだ共有に対応していません。")
+            #expect(mesh == "別の Persona サーバー経由で接続されたコンピューターはまだ共有に対応していません。")
             #expect(sourceChanged == "帰属処理中に会話が変更されました。もう一度お試しください。")
             #expect(conflict == "他の人がすでにこの会話を自分の会話として共有しています。再確認して続行してください。")
-            #expect(memberHub == "このハブは別のハブに接続されています。共有するにはそのハブでこの会話を開いてください。")
+            #expect(memberHub == "この Persona サーバーは別のサーバーに接続されています。共有するにはその Persona サーバーでこの会話を開いてください。")
             #expect(createdHelp.contains("今すぐでも後でも"))
             #expect(createdHelp.contains("共有を停止"))
             #expect(legacyGetLink == "コピー用リンクを取得")
@@ -1588,29 +1588,29 @@ struct AgentSharingTests {
         switch localeID {
         case "en":
             #expect(emptyErr.localizedCaseInsensitiveContains("nothing here can be shared"))
-            #expect(managerUnboundErr.contains("Hub Admin › Sharing"))
-            #expect(localized(unbound.nextStep).contains("Hub Admin › Sharing"))
+            #expect(managerUnboundErr.contains("Server admin › Sharing"))
+            #expect(localized(unbound.nextStep).contains("Server admin › Sharing"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("archived"))
             #expect(unsupportedErr == "This kind of conversation can't be shared.")
-            #expect(hubOutdatedErr.localizedCaseInsensitiveContains("hub") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
+            #expect(hubOutdatedErr.localizedCaseInsensitiveContains("Persona server") && hubOutdatedErr.localizedCaseInsensitiveContains("update"))
         case "zh-Hans":
             #expect(emptyErr.contains("可分享") || emptyErr.contains("分享"))
-            #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("Hub Admin"))
-            #expect(localized(unbound.nextStep).contains("分享") || localized(unbound.nextStep).contains("Hub Admin"))
+            #expect(managerUnboundErr.contains("分享") || managerUnboundErr.contains("服务器管理"))
+            #expect(localized(unbound.nextStep).contains("分享") || localized(unbound.nextStep).contains("服务器管理"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("归档"))
             #expect(unsupportedErr == "这类会话不支持分享。")
-            #expect(hubOutdatedErr.contains("hub") || hubOutdatedErr.contains("Hub"))
+            #expect(hubOutdatedErr.contains("Persona 服务器"))
             #expect(hubOutdatedErr.contains("更新"))
         case "ja":
             #expect(emptyErr.contains("共有"))
-            #expect(managerUnboundErr.contains("共有") || managerUnboundErr.contains("Hub Admin"))
-            #expect(localized(unbound.nextStep).contains("共有") || localized(unbound.nextStep).contains("Hub Admin"))
+            #expect(managerUnboundErr.contains("共有") || managerUnboundErr.contains("サーバー管理"))
+            #expect(localized(unbound.nextStep).contains("共有") || localized(unbound.nextStep).contains("サーバー管理"))
             #expect(clearedErr.contains("/clear"))
             #expect(archivedErr.contains("アーカイブ"))
             #expect(unsupportedErr == "この種類の会話は共有できません。")
-            #expect(hubOutdatedErr.contains("ハブ") && hubOutdatedErr.contains("更新"))
+            #expect(hubOutdatedErr.contains("Persona サーバー") && hubOutdatedErr.contains("更新"))
         default:
             Issue.record("Unexpected locale \(localeID)")
         }
@@ -2293,6 +2293,137 @@ struct AgentSharingTests {
         #expect(!settings.isCustomOrigin)
         #expect(settings.draftOrigin.isEmpty)
         #expect(settings.savedNotice == .reverted)
+    }
+
+    // MARK: - Speaker Labels (#27435)
+
+    @Test func speakerLabelNamesTheAssistantOnlyInAnAssistantShare() {
+        let user = String(localized: "User [Agent Sharing]")
+        let agent = String(localized: "Assistant [Agent Sharing]")
+        #expect(agent != PersonaBrandLockup.product)
+
+        // An assistant-conversation share names the assistant with the share's frozen label…
+        #expect(AgentSharingCopy.role("assistant", kind: .assistant, assistantName: "Nova") == "Nova")
+        #expect(AgentSharingCopy.role("assistant", kind: .assistant, assistantName: "  Nova\n") == "Nova")
+        // …and with Persona when the hub sent none (an older hub), never the generic Agent word.
+        #expect(AgentSharingCopy.role("assistant", kind: .assistant, assistantName: nil) == "Persona")
+        #expect(AgentSharingCopy.role("assistant", kind: .assistant, assistantName: " ") == "Persona")
+
+        // An Agent session keeps the generic word, with or without a label.
+        #expect(AgentSharingCopy.role("assistant", kind: .agent, assistantName: nil) == agent)
+        #expect(AgentSharingCopy.role("assistant", kind: .agent, assistantName: "Claude Code") == agent)
+
+        // The owner is the user word in both kinds.
+        #expect(AgentSharingCopy.role("user", kind: .assistant, assistantName: "Nova") == user)
+        #expect(AgentSharingCopy.role("user", kind: .assistant, assistantName: nil) == user)
+        #expect(AgentSharingCopy.role("user", kind: .agent, assistantName: "Claude Code") == user)
+    }
+
+    @Test func catalogPreviewAndSealedMessagesCarryTheFrozenAssistantLabel() throws {
+        let catalogJSON = #"{"can_share":true,"complete":true,"agent_label":"Nova","messages":[]}"#
+        let previewJSON = #"{"expires_at":"2026-12-06T12:15:00Z","policy_version":1,"selected_count":1,"omitted_count":0,"agent_label":"Nova","messages":[]}"#
+        let pageJSON = #"{"revision":1,"content_version":1,"agent_label":"Nova","messages":[]}"#
+        #expect(try JSON.decoder.decode(AgentShareCatalog.self, from: Data(catalogJSON.utf8)).agentLabel == "Nova")
+        #expect(try JSON.decoder.decode(AgentSharePreview.self, from: Data(previewJSON.utf8)).agentLabel == "Nova")
+        #expect(try JSON.decoder.decode(AgentShareMessagePage.self, from: Data(pageJSON.utf8)).agentLabel == "Nova")
+
+        // An older hub (and every Agent-session response) sends none.
+        let strip = { (json: String) in Data(json.replacingOccurrences(of: #""agent_label":"Nova","#, with: "").utf8) }
+        #expect(try JSON.decoder.decode(AgentShareCatalog.self, from: strip(catalogJSON)).agentLabel == nil)
+        #expect(try JSON.decoder.decode(AgentSharePreview.self, from: strip(previewJSON)).agentLabel == nil)
+        #expect(try JSON.decoder.decode(AgentShareMessagePage.self, from: strip(pageJSON)).agentLabel == nil)
+    }
+
+    /// The sheet names each message from the response it came from (catalog, preview, sealed messages), by its kind:
+    /// an assistant share with a label, without one (Persona), and an Agent session with and without metadata (Agent).
+    @Test(arguments: [
+        (AgentShareTargetKind.assistant, "Nova" as String?, "Nova"),
+        (AgentShareTargetKind.assistant, nil as String?, "Persona"),
+        (AgentShareTargetKind.agent, "Claude Code" as String?, String(localized: "Assistant [Agent Sharing]")),
+        (AgentShareTargetKind.agent, nil as String?, String(localized: "Assistant [Agent Sharing]")),
+    ])
+    func sheetNamesSpeakersByShareKind(kind: AgentShareTargetKind, label: String?, expected: String) async throws {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = try JSON.decoder.decode(AgentSharingSite.self, from: Data(Self.defaultSiteJSON.utf8))
+        transport.catalogResponse = AgentShareCatalog(
+            canShare: true, snapshotID: "snap", snapshotVersion: "ver", expiresAt: "2026-12-06T12:15:00Z", complete: true,
+            totalMessages: 2,
+            recentMessages: [
+                AgentSharePublicMessage(messageID: "m-1", role: "user", text: "Plan a trip", execution: nil),
+                AgentSharePublicMessage(messageID: "m-2", role: "assistant", text: "Here is a plan", execution: nil),
+            ],
+            messages: [
+                AgentShareCatalogMessage(messageID: "m-1", role: "user", text: "Plan a trip", selectable: true),
+                AgentShareCatalogMessage(messageID: "m-2", role: "assistant", text: "Here is a plan", selectable: true),
+            ],
+            agentLabel: label
+        )
+        transport.previewResponse = AgentSharePreview(
+            previewID: "pv", expiresAt: "2026-12-06T12:15:00Z", policyVersion: 1, selectedCount: 2, omittedCount: 0,
+            messages: [AgentSharePublicMessage(messageID: "m-2", role: "assistant", text: "Here is a plan", execution: nil)],
+            agentLabel: label
+        )
+        let model = AgentSharingModel()
+        model.configure(transport: transport, isAssistant: kind == .assistant, now: { clock.now },
+                        openAtDefaults: isolatedDefaults())
+        await model.list()
+        let catalog = try #require(model.catalog)
+        #expect(model.targetKind == kind)
+        #expect(model.speaker("assistant", label: catalog.agentLabel) == expected)
+        #expect(model.speaker("user", label: catalog.agentLabel) == String(localized: "User [Agent Sharing]"))
+
+        await model.loadPreview()
+        let preview = try #require(model.preview)
+        #expect(model.speaker("assistant", label: preview.agentLabel) == expected)
+
+        let page = AgentShareMessagePage(
+            revision: 1, contentVersion: 1,
+            messages: [AgentSharePublicMessage(messageID: "m-2", role: "assistant", text: "Here is a plan", execution: nil)],
+            agentLabel: label
+        )
+        #expect(model.speaker("assistant", label: page.agentLabel) == expected)
+    }
+
+    @Test func pagingKeepsTheFrozenAssistantLabelWhenALaterPageLeavesItOut() async throws {
+        let clock = FixedClock("2026-12-06T12:00:00Z")
+        let transport = MockSharingTransport()
+        transport.siteResponse = try JSON.decoder.decode(AgentSharingSite.self, from: Data(Self.defaultSiteJSON.utf8))
+        let firstCatalog = AgentShareCatalog(
+            canShare: true, snapshotID: "snap", snapshotVersion: "ver", expiresAt: "2026-12-06T12:15:00Z", complete: true,
+            totalMessages: 2,
+            messages: [AgentShareCatalogMessage(messageID: "m-2", role: "assistant", text: "Newer", selectable: true)],
+            nextCursor: "cur-2", agentLabel: "Nova"
+        )
+        transport.catalogResponse = firstCatalog
+        transport.previewResponse = AgentSharePreview(
+            previewID: "pv", expiresAt: "2026-12-06T12:15:00Z", policyVersion: 1, selectedCount: 2, omittedCount: 0,
+            messages: [AgentSharePublicMessage(messageID: "m-2", role: "assistant", text: "Newer", execution: nil)],
+            nextCursor: "cur-older", agentLabel: "Nova"
+        )
+        transport.previewPageResponse = AgentSharePreview(
+            previewID: "pv", expiresAt: "2026-12-06T12:15:00Z", policyVersion: 1, selectedCount: 2, omittedCount: 0,
+            messages: [AgentSharePublicMessage(messageID: "m-1", role: "user", text: "Older", execution: nil)]
+        )
+        let model = AgentSharingModel()
+        model.configure(transport: transport, isAssistant: true, now: { clock.now }, openAtDefaults: isolatedDefaults())
+        await model.list()
+        #expect(model.catalog?.agentLabel == "Nova")
+
+        var older = firstCatalog
+        older.messages = [AgentShareCatalogMessage(messageID: "m-1", role: "user", text: "Older", selectable: true)]
+        older.nextCursor = nil
+        older.agentLabel = nil
+        transport.catalogResponse = older
+        await model.moreCatalog()
+        #expect(model.catalog?.messages.map(\.messageID) == ["m-2", "m-1"])
+        #expect(model.catalog?.agentLabel == "Nova")
+
+        await model.loadPreview()
+        await model.morePreview()
+        #expect(model.preview?.messages.map(\.messageID) == ["m-1", "m-2"])
+        #expect(model.preview?.agentLabel == "Nova")
+        #expect(model.speaker("assistant", label: model.preview?.agentLabel) == "Nova")
     }
 
     // MARK: - Helpers

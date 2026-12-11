@@ -2,10 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentLanguage, initI18n } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
 import { applyLeadersEvent, resetDirectionNames } from "../../lib/direction-names";
 import { applyCompleteSessions, reset } from "../../lib/store";
-import { chatLines, mergeItems, type ChatLine } from "../../lib/turns";
+import { chatLines, mergeItems, segments, type ChatLine } from "../../lib/turns";
 import { emptyTaskIndex } from "../../lib/tasks";
 import type { Item, Machine } from "../../lib/types";
 import { ChatContext } from "./chat-context";
@@ -66,6 +66,7 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
   reset();
   resetDirectionNames();
   await initI18n(language);
@@ -90,16 +91,81 @@ function seedMachines(machines: Machine[]) {
 }
 
 describe("quiet supervision rendering", () => {
-  it("defaults to one gray line, keeping a later queued user input in the open", () => {
+  it("defaults to a one-line outcome, keeping a later queued user input in the open", () => {
     draw([...initial, next]);
-    expect(toggle().textContent).toBe("@督办巡检 · 已在后台处理");
+    expect(toggle().textContent).toBe("@督办巡检 · Fictional result");
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
     expect(toggle().className).toContain("text-ink-2");
+    expect(toggle().className).toContain("pointer-coarse:min-h-11");
     expect(toggle().className).toContain("whitespace-nowrap");
     expect(host.textContent).not.toContain("Fictional final reply");
     expect(host.textContent).not.toContain("Original fictional input");
     expect(host.querySelector("[data-user-bubble]")?.textContent).toContain(next.text);
   });
+
+  it("shows the role activity mark, engine, outcome, and inline disclosure for a folded round", async () => {
+    const lines = chatLines(initial, { live: false });
+    const fetchCatalog = vi.fn(async () => Response.json({ roles: { supervise: { display_name: "Project guide" } } }));
+    vi.stubGlobal("fetch", fetchCatalog);
+    await act(async () => root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true, manager: "fictional-assistant" }}>
+      <ChatLineView line={lines[0]} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+    </ChatContext.Provider>));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(host.querySelector("[data-supervision][data-role-activity-card]")).not.toBeNull();
+    expect(toggle().querySelector('[data-state="done"]')).not.toBeNull();
+    expect(toggle().querySelector("span:last-child svg path")).not.toBeNull();
+    expect(toggle().querySelector("[data-role-activity-binding]")?.textContent).toBe("@Project guide · Agy");
+    expect(toggle().textContent).toContain(t("chat-supervision.activity_title"));
+    expect(toggle().textContent).toContain("Fictional result");
+    expect(toggle().textContent).toContain(t("chat-supervision.activity_done"));
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    await openTrace();
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-answer]")?.textContent).toBe(answer.text);
+  });
+
+  it.each([[true, false, "working"], [false, true, "error"], [false, false, "done"]] as const)(
+    "shows a supervision activity card (live=%s, cut=%s) with a separate visible reply",
+    async (live, cut, state) => {
+      const [seg] = segments([{ ...u, text: structured.replace("signal=estimate_due", "signal=review") }, answer]);
+      const line: ChatLine = { kind: "segment", id: seg.id, seg: { ...seg, cut }, live };
+      await act(async () => {
+        root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+          <ChatLineView line={line} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+        </ChatContext.Provider>);
+      });
+      await act(async () => { await vi.dynamicImportSettled(); });
+      const card = host.querySelector("[data-role-activity-card]")!;
+      const button = card.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      expect(card.className).toContain("overflow-hidden rounded-card bg-surface shadow-card");
+      expect(button.classList.contains("bg-transparent")).toBe(true);
+      expect(button.className).not.toMatch(/\brounded-/);
+      expect(button.textContent).toContain(t("chat-supervision.activity_review", { title: "Release notes" }));
+      expect(button.querySelector(`[data-state="${state}"]`)).not.toBeNull();
+      expect(card.querySelector("[data-supervision-task]")).toBeNull();
+      expect(host.querySelector(".chat-source")).toBeNull();
+      await vi.waitFor(() => expect(host.querySelector("[data-answer]")?.textContent).toContain(answer.text));
+      expect(card.contains(host.querySelector("[data-answer]"))).toBe(false);
+      await act(async () => button.click());
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      expect(button.querySelector("svg.rotate-180 path")).not.toBeNull();
+      const drawer = document.getElementById(button.getAttribute("aria-controls")!)!;
+      const task = drawer.querySelector("[data-supervision-task]")!;
+      expect(drawer.className).toContain("border-t border-line");
+      expect(task.className).not.toMatch(/rounded-card|bg-inset|shadow-hairline/);
+      expect(task.querySelector("header")?.classList.contains("border-b")).toBe(false);
+      expect(task.querySelector("h3 .rounded-full")).toBeNull();
+      expect(task.querySelector("a")?.getAttribute("href")).toContain("todo_example");
+      expect(task.querySelector('[data-supervision-section="report"]')?.classList.contains("border-t")).toBe(false);
+      expect(task.querySelector('[data-supervision-section="evidence"]')?.classList.contains("border-t")).toBe(true);
+      expect(card.textContent).toContain("Checks passed");
+      expect(host.querySelector("[data-answer]")?.textContent).toContain(answer.text);
+      act(() => button.click());
+      expect(card.querySelector("[data-supervision-task]")).toBeNull();
+      expect(host.querySelector("[data-answer]")?.textContent).toContain(answer.text);
+    },
+  );
 
   it("expands the original input, thoughts, tool input/result and reply through the real renderer", async () => {
     draw(initial);
@@ -133,7 +199,7 @@ describe("quiet supervision rendering", () => {
     await openTrace();
     expect(host.querySelector('[data-answer="streaming"]')?.textContent).toBe("Fictional streamed reply");
     draw(initial);
-    expect(toggle().textContent).toBe("@督办巡检 · 已在后台处理");
+    expect(toggle().textContent).toBe("@督办巡检 · Fictional result");
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
   });
 
@@ -200,9 +266,9 @@ describe("quiet supervision rendering", () => {
     ["en", "@Supervision · Handled in the background"],
     ["zh-Hans", "@督办巡检 · 已在后台处理"],
     ["ja", "@進捗チェック · バックグラウンドで処理済み"],
-  ] as const)("localizes the %s compact line", async (lang, expected) => {
+  ] as const)("localizes the %s supervision fallback when there is no result", async (lang, expected) => {
     await initI18n(lang);
-    draw(initial);
+    draw([u]);
     expect(toggle().textContent).toBe(expected);
   });
 
@@ -229,6 +295,8 @@ describe("quiet supervision rendering", () => {
     await openTrace();
 
     const summary = host.querySelector("[data-supervision-summary]")!;
+    expect(summary.querySelector("[data-supervision-task]")?.className).toContain("rounded-card bg-inset");
+    expect(summary.querySelector("header")?.classList.contains("border-b")).toBe(true);
     expect(summary.textContent).toContain("Estimated check-in reached (6 min)");
     expect(summary.textContent).toContain("Example computer");
     const trace = host.querySelector("[data-supervision-input]")!;
@@ -266,10 +334,21 @@ describe("quiet supervision rendering", () => {
     expect(header.textContent).not.toContain("Current conversation");
   });
 
-  it("keeps thumbnails available when the supervision input only has images", () => {
-    act(() => root.render(<SupervisionInput items={[{ ...u, text: " " }, image]} mid="fictional-machine" sid="fictional-chat" />));
+  it("keeps thumbnails available when the supervision input only has images", async () => {
+    const picture: Item = { ...image, image: { mime: "image/png", data: "cGljdHVyZQ==" } };
+    await act(async () => {
+      root.render(<SupervisionInput items={[{ ...u, text: " " }, picture]} mid="fictional-machine" sid="fictional-chat" />);
+    });
+    // Thumb loads on demand through LazyPhotos, outside the first-screen bundle.
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(host.querySelector("[data-supervision-input] button img")).not.toBeNull();
     expect(host.querySelector("[data-supervision-input] pre")).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-supervision-input] button")!.click();
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute("src")).toBe("data:image/png;base64,cGljdHVyZQ==");
   });
 
   it("uses a canonical task link for an unsafe URL and omits an ambiguous Agent target and the internal source title", async () => {

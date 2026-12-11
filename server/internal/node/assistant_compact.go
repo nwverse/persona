@@ -167,6 +167,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		var agentKind string
 		if !proto.IsExternalLauncher(launcher) {
+			if err := n.ensureManaged(ctx, launcher); err != nil {
+				return err
+			}
 			var err error
 			agentKind, err = n.assistantAgent(ctx, launcher)
 			if err != nil {
@@ -181,7 +184,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// A guest (a meeting's room too) starts as on any resume: spawnClaude reads its tools and kind from its record
 		// (no built-in tools, strict MCP config, project setting sources, its own settings and profile), and
 		// spawnAssistant refuses one whose launcher runs another agent by now.
-		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, Origin: st.Origin, OriginKnown: st.OriginKnown}
+		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: st.Origin, OriginKnown: st.OriginKnown, FollowsSetting: st.FollowsSetting, PersistedModel: st.Model != "" && !isGuest}
 		resolved, current, _ := n.assistantModelDecision(ctx, id)
 		if current.OriginKnown {
 			execution.Origin, execution.OriginKnown = current.Origin, true
@@ -211,9 +214,17 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if held := n.takeAssistant(id); held != nil {
 				stopAndWait([]*assistantProc{held})
 			}
-		} else if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
-			// An older or unavailable hub leaves the saved window in effect.
-			execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+		} else {
+			if execution.PersistedModel && execution.Model != "" {
+				n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
+			}
+			if execution.Effort != "" && validModesFor(agentKind, "", execution.Effort) != nil {
+				execution.Effort = ""
+			}
+			if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
+				// An older or unavailable hub leaves the saved window in effect.
+				execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+			}
 		}
 		if agentKind == "codex" {
 			if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
@@ -231,6 +242,14 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		if current.SupervisionRoleResolved {
 			execution.SupervisionRole = current.SupervisionRole
+		}
+		// The manager's current tone card, when it says one (absent: the card the conversation ran with); never a
+		// guest's. The compacted conversation starts on it, so a card survives a compaction and a new one lands there.
+		if current.StyleResolved {
+			execution.StyleInstructions = current.StyleInstructions
+		}
+		if isGuest {
+			execution.StyleInstructions = ""
 		}
 		// It starts as a send would: in interactive Claude Code while the setting is on (#10058; tuiWanted leaves guests
 		// and plan mode in print mode), so neither the compaction nor the next message runs a process of the other kind.
@@ -269,10 +288,12 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if p, err = n.spawnAssistant(id, cwd, launcher, agentKind == "codex" || n.transcriptPath(id) != "", false, execution); err != nil {
 			return err
 		}
-		if st.SupervisionInstructions != execution.SupervisionInstructions || st.SupervisionRole != execution.SupervisionRole {
+		if st.SupervisionInstructions != execution.SupervisionInstructions || st.SupervisionRole != execution.SupervisionRole ||
+			st.StyleInstructions != execution.StyleInstructions {
 			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
 				v.SupervisionInstructions = execution.SupervisionInstructions
 				v.SupervisionRole = execution.SupervisionRole
+				v.StyleInstructions = execution.StyleInstructions
 				v.Cwd = cmp.Or(v.Cwd, cwd)
 				return true
 			})

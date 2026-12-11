@@ -70,10 +70,10 @@ func (n *Node) turnResumeCurrent(ctx context.Context, id string, req *turnResume
 	items, hasMore, _ := f.PageTurns(0, 1, 2000)
 	items = n.echoes.tag(id, echoInTranscript, items)
 	boundary, reason := transcript.AssessTurnResume(items, hasMore, req.OwnerID, req.OwnerHash)
-	if reason != transcript.TurnResumeEligible || boundary.LastItemID != req.After {
-		return changed(string(reason))
+	if reason != transcript.TurnResumeEligible || boundary.LastItemID() != req.After {
+		return changed(reason)
 	}
-	if int64(boundary.LastSeq) != req.Checkpoint {
+	if int64(boundary.LastSeq()) != req.Checkpoint {
 		return changed("the transcript moved since the manager checkpoint")
 	}
 	return nil

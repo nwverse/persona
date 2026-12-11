@@ -608,7 +608,7 @@ func TestUIAndEventsPoints(t *testing.T) {
 	if len(m.UIs()) != 2 || len(m.Topics()) != 2 {
 		t.Fatalf("%+v %v", m.UIs(), m.Topics())
 	}
-	if !strings.Contains(fmt.Sprint(Explain(m)), "收到 hub 的事件") {
+	if !strings.Contains(fmt.Sprint(Explain(m)), "收到 Persona 服务器的事件") {
 		t.Fatal("the events are explained")
 	}
 	if Digest(m) == Digest(mustParse(t)(with(t, func(m map[string]any) {
@@ -1090,7 +1090,7 @@ func TestManifestTags(t *testing.T) {
 			t.Errorf("tags %s: no error", bad)
 		}
 	}
-	packed, err := PackagedManifest([]byte(tagged))
+	packed, err := PackagedManifest([]byte(tagged), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1101,7 +1101,7 @@ func TestManifestTags(t *testing.T) {
 	if p, err := Parse(packed); err != nil || p.ID != m.ID || p.Tags != nil {
 		t.Fatalf("packaged reads back as %+v %v", p, err)
 	}
-	if same, _ := PackagedManifest([]byte(exampleManifest)); string(same) != exampleManifest {
+	if same, _ := PackagedManifest([]byte(exampleManifest), false); string(same) != exampleManifest {
 		t.Fatal("a manifest without tags is changed")
 	}
 }

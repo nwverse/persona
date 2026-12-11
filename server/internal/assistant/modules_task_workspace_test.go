@@ -69,30 +69,22 @@ func TestTaskWorkspaceModuleSwitch(t *testing.T) {
 			t.Errorf("unknown module route = %d %s, want 404", w.Code, w.Body)
 		}
 	}
-	put := func(key string, value any) {
-		t.Helper()
-		if err := st.PutSetting(t.Context(), key, value); err != nil {
-			t.Fatal(err)
-		}
+	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": false}))
+	live := taskWorkspaceEnv(t, st)
+	assert(live, false)
+	if !compiled {
+		return
 	}
-	assert(taskWorkspaceEnv(t, st), false)
-	put(modulesKey, ModuleSwitch{Enabled: []string{taskWorkspaceID}})
-	put(settingsKey, map[string]bool{"tasks_kernel": false})
-	off := taskWorkspaceEnv(t, st)
-	assert(off, false)
-	put(settingsKey, map[string]bool{"tasks_kernel": true})
-	assert(off, false)
-	on := taskWorkspaceEnv(t, st)
-	if err := on.s.ensureTodosLoaded(t.Context()); err != nil {
-		t.Fatal(err)
+	mustDo(t, live.s.ensureTodosLoaded(t.Context()))
+	for _, enabled := range []bool{true, false, true} {
+		switchTestModule(t, live.s, taskWorkspaceID, enabled)
+		assert(live, enabled)
+		live.must(http.MethodGet, "/api/v1/todos", "")
 	}
-	assert(on, compiled)
 	st.FailKey(settingsKey, errors.New("cannot read settings"))
-	assert(taskWorkspaceEnv(t, st), false)
-	st.FailKey(settingsKey, nil)
-	put(modulesKey, ModuleSwitch{Disabled: []string{taskWorkspaceID}})
-	assert(on, compiled)
-	assert(taskWorkspaceEnv(t, st), false)
+	if !slices.Contains(taskWorkspaceEnv(t, st).s.moduleFeatures(), "module."+taskWorkspaceID) {
+		t.Fatal("an unreadable profile hid the saved Workspace flag")
+	}
 }
 
 func TestTaskWorkspaceBoardPostgres(t *testing.T) {
@@ -217,12 +209,9 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 	stale := read(t, "?stale=true")
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = new(false) })
 	if got := read(t, "?stale=true"); !reflect.DeepEqual(got, stale) {
-		t.Fatalf("module board changed with the legacy v2 switch: got %+v, want %+v", got, stale)
+		t.Fatalf("module board changed with a saved To-dos v2 opt-out: got %+v, want %+v", got, stale)
 	}
-	legacyOff := e.must(http.MethodGet, "/api/v1/todos", "")
-	if bytes.Contains(legacyOff.Body.Bytes(), []byte(`"board":`)) {
-		t.Fatalf("module board enabled the legacy board: %s", legacyOff.Body)
-	}
+
 }
 
 func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {

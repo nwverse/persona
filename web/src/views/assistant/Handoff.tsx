@@ -5,6 +5,10 @@
 // only card in the chat (#8237): a turn the model service cut off shows on it too, in place, with why.
 import { createContext, lazy, Suspense } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
+import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent } from "../../lib/agent-kind";
+import { roleMention } from "../../lib/collaboration-roles";
+import { useCollaborationRole } from "../../lib/use-collaboration-role";
+import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
 import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoAgent, type TodoStatus } from "../../lib/todos";
@@ -13,11 +17,13 @@ import { stateName, waitName } from "../../lib/state-labels";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
 import { PHONE, useMedia } from "../../lib/viewport";
 import type { BackgroundFoldCategory } from "../../lib/main-chat-fold";
+import { inboxForwardFallback } from "../../lib/message-source";
 import type { ChatLine } from "../../lib/turns";
 import type { Session } from "../../lib/types";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
+import { ROLE_ACTIVITY_CHIP, ROLE_ACTIVITY_ROW, ROLE_ACTIVITY_SURFACE, RoleActivityContent } from "../chat/CollaborationHeader";
 import { t } from "../../i18n";
 
 // The hand-off list and its summary copy load with the first task in the transcript.
@@ -93,6 +99,11 @@ export interface Handoff {
   sid?: string;
   /** What the to-do calls its Agent, before the session list has it. */
   agentTitle?: string;
+  preset?: string;
+  presetDisplayName?: string;
+  manager?: string;
+  agentKind?: string;
+  launcher?: string;
   /** The to-do the task is, once there is one. */
   todo?: string;
   /** Why the task did not start (no Agent), as the hub said it; the card says it in plain words. */
@@ -122,17 +133,31 @@ export interface Handoff {
   taskStatus?: TodoStatus;
 }
 
+type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "manager" | "agentKind" | "launcher" |
+  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue"> & {
+  error?: string;
+  todoId?: string;
+  superseded?: boolean;
+  excludeSpawned?: boolean;
+  coveredBy?: { id?: string; title?: string };
+};
+
 /** A task's cards: one per Agent the hand-off went to (handoffAgents), or one for the task while it has none: starting,
- *  why it did not start, covered by another task, or gone (removed since). `planned`: the plan's task, for its title and error before the to-do
- *  arrives (or after it was removed); `superseded`: a later plan continues its to-do, so with no Agent of its own the
- *  card shows the to-do's latest rather than starting for ever. `loaded`: the to-do list is in, so a to-do it lacks is
- *  gone rather than on its way. `since`: the card's feed line's time; `slack`: how long before it its Agents may be linked
- *  (TASK_LINE_SLACK_MS for a standalone task line, none for a plan's). */
-export function taskHandoffs(todo: Todo | undefined, planned: { key: string; title: string; error?: string; todoId?: string; superseded?: boolean; coveredBy?: { id?: string; title?: string }; placementWait?: string; quotaNote?: string; waitingPrerequisites?: boolean; waitingPrerequisiteLine?: string; waitingPrerequisiteTitles?: string; startingFromQueue?: boolean } | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, loaded = true, since?: string, slack = 0): Handoff[] {
+ *  why it did not start, covered by another task, or gone (removed since). `planned` is the feed's task before the
+ *  to-do arrives (or after it was removed). A superseded plan with no Agent of its own shows the to-do's latest.
+ *  `loaded` distinguishes a removed to-do from one still on its way. `since` is the card's feed time, with `slack`
+ *  allowing Agents linked just before a standalone task line. */
+export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, loaded = true, since?: string, slack = 0): Handoff[] {
   // a task made of a running Agent, or resumed: its Agent may be linked before the line; one a plan started never is
-  const shown = handoffAgents(todo?.agents ?? [], since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
+  const linked = (todo?.agents ?? []).filter((agent) => !planned?.excludeSpawned || agent.source !== "spawned");
+  const shown = handoffAgents(linked, since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
+  const { preset, presetDisplayName, manager, agentKind, launcher } = planned ?? {};
   if (todo && shown.length > 0) {
-    return shown.map((a) => ({ key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id, agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote }));
+    return shown.map((a) => ({
+      key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id,
+      agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote,
+      preset, presetDisplayName, manager, agentKind: a.agent || agentKind, launcher,
+    }));
   }
   const viewSuperseded = Boolean(todo && isSupersededFailedStart(todo));
   if (viewSuperseded || planned?.coveredBy) {
@@ -156,6 +181,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: { key: string; tit
     title: todo?.title ?? planned?.title ?? "",
     wake: wake === "started" ? "created" : wake,
     todo: todo?.id,
+    preset, presetDisplayName, manager, agentKind, launcher,
     failure: failure || undefined,
     ended: ended || undefined,
     placementWait: !ended && !failure ? planned?.placementWait : undefined,
@@ -196,6 +222,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
+  const shown = useShownManager();
+  const manager = handoff.manager ?? todoItem?.manager ?? session?.manager ?? shown;
+  const rolesEnabled = useStore((s) => s.assistant?.collaboration_roles === true && sameManager(s.assistant.manager, manager));
   const covered = !agent && Boolean(handoff.covered || (todoItem && isSupersededFailedStart(todoItem)));
   const coveredTargetId = covered ? (handoff.coveredTodoId || todoItem?.view?.line?.args?.todo_id?.trim() || undefined) : undefined;
   const coveredFallbackTitle = useStore((s) =>
@@ -214,6 +243,18 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   // name, is in the row's tooltip and on the Agent's page
   const agentTitle = session?.title?.trim() || handoff.agentTitle?.trim() || "";
   const title = handoff.title?.trim() || agentTitle || t("assistant-tasks.task_fallback");
+  const launcherKind = handoff.launcher && markId(handoff.launcher);
+  const knownKind = handoff.agentKind && handoff.agentKind !== "unknown" ? handoff.agentKind
+    : launcherKind && (isMarked(launcherKind) || launcherKind === "omp") ? launcherKind : undefined;
+  const runningAgent = session && sessionAgent(session);
+  const hasRunningAgent = runningAgent && (runningAgent.agent || runningAgent.label || !knownKind);
+  const recordedEngine = hasRunningAgent ? runningAgent.agent : knownKind && providerAgent(knownKind, handoff.launcher);
+  const role = useCollaborationRole(rolesEnabled && Boolean(handoff.preset), {
+    handle: handoff.preset, presetDisplayName: handoff.presetDisplayName, engine: recordedEngine,
+  }, manager);
+  const engine = rolesEnabled ? role.engine : recordedEngine;
+  const executionAgent = hasRunningAgent || engine ? collaborationAgentName(engine ?? "", runningAgent?.label) : undefined;
+  const binding = carriedOver || covered ? "" : [rolesEnabled && role.name && roleMention(role.name), executionAgent].filter(Boolean).join(" · ");
   const interactive = Boolean(agent || (covered ? (coveredTargetId || todo) : todo));
   // the chip says only where the Agent came from (P6 N2, the owner 2026-12-06): it was running already, or it carries
   // on a task. New, Started and Resumed said what the state column says, so they are gone.
@@ -314,37 +355,30 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     wordState = reason === "rest" ? "not_started" : "starting";
   }
   const body = (
-    <>
-      <span data-handoff-mark className="flex size-5 shrink-0 items-center justify-center">{mark}</span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink">{title}</span>
-          {badge && (
-            // the design system's quiet chip (an outlined, upper-case black pill read as an alarm, the owner 2026-12-04)
-            <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">
-              {badge}
-            </span>
-          )}
-        </span>
-        {sub && (carriedOver || !result) && <span className="flex min-w-0 items-center gap-1.5 text-label leading-4 text-ink-2">{sub}</span>}
-        {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
-      </span>
-      {word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
-      {interactive && (
+    <RoleActivityContent title={title} mark={<span data-handoff-mark className="flex size-5 shrink-0 items-center justify-center">{mark}</span>}
+      badge={badge && <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">{badge}</span>}
+      chip={binding && <span data-handoff-binding data-role-activity-binding={rolesEnabled || undefined} title={binding} className={ROLE_ACTIVITY_CHIP}>{binding}</span>}
+      meta={(carriedOver || !result) && sub}
+      extra={handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
+      status={word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
+      trailing={interactive && (
         <span data-handoff-slot className="flex size-5 shrink-0 items-center justify-center">
           <Icon name={finished ? "check" : "chevronRight"} size={14} stroke={2.2} className={finished ? "text-green" : "text-ink-3 transition-colors group-hover:text-ink"} />
         </span>
-      )}
-    </>
+      )} />
   );
   // one row: in a group's card a hairline between rows (HandoffGroup.tsx); alone, the same row in a card of its own
   const look = cx(
-    "flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover",
-    !row && "rounded-card bg-surface shadow-card",
+    ROLE_ACTIVITY_ROW,
+    !row && ROLE_ACTIVITY_SURFACE,
   );
-  const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
+  const data = {
+    "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key,
+    "data-role-activity-card": rolesEnabled || undefined,
+  };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
   const card = (
+    // ui-placement-ok: opens the linked Agent session or task from its chat hand-off card
     <button
       type="button"
       {...data}
@@ -414,8 +448,23 @@ export function isInboxAutoForward(item: FeedItem): boolean {
   return text.startsWith("Inbox auto-forward (");
 }
 
+/** A promoted source already describes that fallback. Keep receipts without a matching task and Inbox event. */
+function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly DisplayLine[] {
+  const represented = new Set<string>();
+  for (const row of lines) {
+    const user = row.kind === "chat" && row.line.kind === "segment" ? row.line.seg.user : undefined;
+    if (!user?.promotedRelay || user.source?.kind !== "notice") continue;
+    const fallback = inboxForwardFallback(user.text);
+    if (fallback?.eventId) represented.add(JSON.stringify([fallback.taskId, fallback.eventId]));
+  }
+  return represented.size ? lines.filter((row) => row.kind !== "feed" || !sentByPersona(row.item)
+    || field(row.item, "todo_forward_status") !== "fallback"
+    || !represented.has(JSON.stringify([row.item.ref, field(row.item, "inbox_item")]))) : lines;
+}
+
 /** Coalesces consecutive background fold rounds (bridging empty day dividers), plan/task cards, and inbox auto-forward notices. */
-export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDisplayLine[] {
+export function groupAssistantLines(input: readonly DisplayLine[]): GroupedDisplayLine[] {
+  const lines = withoutDuplicateInboxForwards(input);
   const out: GroupedDisplayLine[] = [];
   let i = 0;
   while (i < lines.length) {

@@ -58,6 +58,9 @@ type fakeHubClient struct {
 	stBindCalls  []assistantwire.ArtifactStateBindCardParams
 	stBindErr    error
 	stCancelIDs  []assistantwire.ArtifactStatePendingID
+	guestRes     assistantwire.ArtifactGuestAppendSetResult
+	guestErr     error
+	lastGuest    assistantwire.ArtifactGuestAppendSetParams
 	order        []string
 }
 
@@ -429,9 +432,9 @@ func (h *fakeHost) ConfirmOutboundOrErr(_ context.Context, _, _, _, _, _, _, _ s
 func (h *fakeHost) ReadViewHTML(_ context.Context, _, _, _ string, _ int64) (string, string, error) {
 	return h.viewHTML, h.viewTitle, h.viewErr
 }
-func (h *fakeHost) Devices(context.Context) []assistantwire.Device { return h.devices }
-func (h *fakeHost) PhysicalDevices() filetransfer.Physical         { return nil }
-func (h *fakeHost) MachineTrust(context.Context, string) error     { return h.machineTrustErr }
+func (h *fakeHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
+func (h *fakeHost) PhysicalDevices() filetransfer.Physical            { return nil }
+func (h *fakeHost) MachineTrust(context.Context, string) error        { return h.machineTrustErr }
 func (h *fakeHost) Call(_ context.Context, device, method string, params, out any) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1029,7 +1032,7 @@ func TestWebPublishUnboundManagerLocalizedErrors(t *testing.T) {
 		wantPath  string
 		wantAdmin string
 	}{
-		{i18n.En, "Hub Admin › Sharing › Sharing owners › Assistants", "administrator"},
+		{i18n.En, "Server admin › Sharing › Sharing owners › Assistants", "administrator"},
 		{i18n.ZhHans, "管理后台「会话分享 › 分享所有者 › 助手归属」", "管理员"},
 		{i18n.Ja, "管理画面「会話共有 › 共有所有者 › アシスタントの帰属」", "管理者"},
 	}
@@ -2107,6 +2110,164 @@ func TestPortUpdatePreservesTargetTitleSummaryAndExpiryOnCard(t *testing.T) {
 		q := gotIx.Questions[0].Question
 		if !strings.Contains(q, "Expiry changes from 2026-12-10 12:00 UTC to 30 days") {
 			t.Fatalf("update card missing plain expiry change line: %s", q)
+		}
+	})
+}
+
+func TestEarlySettledWaiterDuplicateResolutionNoPanic(t *testing.T) {
+	t.Run("draft duplicate settlement after early settle does not panic", func(t *testing.T) {
+		hub := newFakeHubClient()
+		hub.submitRes = assistantwire.ArtifactDraftSubmitResult{
+			Status:       assistantwire.ArtifactSubmitPendingConfirmation,
+			DraftID:      "drf_early_dup",
+			Revision:     1,
+			Title:        "Early Draft",
+			NetworkLevel: assistantwire.ArtifactNetworkStandard,
+			FileCount:    1,
+			TotalBytes:   64,
+		}
+		host := newFakeHost(hub)
+		p := webpublishadapt.NewPort(host)
+
+		earlyEv := assistantwire.ArtifactDraftSettledEvent{
+			DraftID:    "drf_early_dup",
+			Status:     assistantwire.ArtifactDraftPublished,
+			ArtifactID: "art_early_dup",
+			Version:    1,
+			URL:        "https://pages.example.com/p/earlydup/",
+		}
+		// Settlement arrives before registerWaiter runs (buffered in settledEarly).
+		p.OnDraftSettled(earlyEv)
+
+		host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+			// A duplicate settlement notification arrives while the waiter is still registered.
+			p.OnDraftSettled(assistantwire.ArtifactDraftSettledEvent{
+				DraftID:       "drf_early_dup",
+				InteractionID: wireids.InteractionID(ix.ID),
+				Status:        assistantwire.ArtifactDraftPublished,
+				ArtifactID:    "art_early_dup",
+				Version:       1,
+				URL:           "https://pages.example.com/p/earlydup/",
+			})
+			return proto.Resolution{Cancel: true}, nil
+		}
+
+		res, err := p.Execute(context.Background(), modapi.WebPublishCaller{
+			MachineID: "mac-1",
+			SessionID: "conv-1",
+		}, modapi.WebPublishRequest{
+			HTML: "<!doctype html><html><body>hi</body></html>",
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Status != modapi.WebPublishOutcomePublished || res.ArtifactID != "art_early_dup" {
+			t.Fatalf("got status=%s artifact=%s, want published/art_early_dup", res.Status, res.ArtifactID)
+		}
+	})
+
+	t.Run("draft withdraw after early settle does not panic", func(t *testing.T) {
+		hub := newFakeHubClient()
+		hub.submitRes = assistantwire.ArtifactDraftSubmitResult{
+			Status:       assistantwire.ArtifactSubmitPendingConfirmation,
+			DraftID:      "drf_early_wd",
+			Revision:     1,
+			Title:        "Early Withdraw Draft",
+			NetworkLevel: assistantwire.ArtifactNetworkStandard,
+			FileCount:    1,
+			TotalBytes:   64,
+		}
+		host := newFakeHost(hub)
+		p := webpublishadapt.NewPort(host)
+
+		p.OnDraftSettled(assistantwire.ArtifactDraftSettledEvent{
+			DraftID:    "drf_early_wd",
+			Status:     assistantwire.ArtifactDraftPublished,
+			ArtifactID: "art_early_wd",
+			Version:    1,
+			URL:        "https://pages.example.com/p/earlywd/",
+		})
+
+		host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+			_, werr := p.Execute(ctx, modapi.WebPublishCaller{
+				MachineID: "mac-1",
+				SessionID: "conv-1",
+			}, modapi.WebPublishRequest{
+				Action:  modapi.WebPublishActionWithdraw,
+				DraftID: "drf_early_wd",
+			})
+			if werr != nil {
+				t.Errorf("withdraw during active waiter: %v", werr)
+			}
+			return proto.Resolution{Cancel: true}, nil
+		}
+
+		res, err := p.Execute(context.Background(), modapi.WebPublishCaller{
+			MachineID: "mac-1",
+			SessionID: "conv-1",
+		}, modapi.WebPublishRequest{
+			HTML: "<!doctype html><html><body>hi</body></html>",
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Status != modapi.WebPublishOutcomePublished {
+			t.Fatalf("got status=%s, want published", res.Status)
+		}
+	})
+
+	t.Run("state duplicate settlement after early settle does not panic", func(t *testing.T) {
+		hub := newFakeHubClient()
+		hub.stateSetRes = assistantwire.ArtifactStateSetResult{
+			Status:        assistantwire.ArtifactStateStatusPendingConfirmation,
+			ArtifactID:    "art_state_early",
+			Scope:         assistantwire.ArtifactStateScopePublicRead,
+			PendingID:     "st_early_dup",
+			ArtifactTitle: "State Page",
+			Key:           "banner",
+			ValueBytes:    4,
+			ValuePreview:  `"hi"`,
+		}
+		host := newFakeHost(hub)
+		p := webpublishadapt.NewPort(host)
+
+		earlyEv := assistantwire.ArtifactStateSettledEvent{
+			PendingID:  "st_early_dup",
+			ArtifactID: "art_state_early",
+			Scope:      assistantwire.ArtifactStateScopePublicRead,
+			Key:        "banner",
+			Status:     assistantwire.ArtifactStateSettledApplied,
+			Item: &assistantwire.ArtifactStateItem{
+				Key:   "banner",
+				Scope: assistantwire.ArtifactStateScopePublicRead,
+				Rev:   1,
+				Value: assistantwire.ArtifactStateValue(`"hi"`),
+			},
+		}
+		p.OnStateSettled(earlyEv)
+
+		host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+			dup := earlyEv
+			dup.InteractionID = wireids.InteractionID(ix.ID)
+			p.OnStateSettled(dup)
+			return proto.Resolution{Cancel: true}, nil
+		}
+
+		res, err := p.Execute(context.Background(), modapi.WebPublishCaller{
+			MachineID: "mac-1",
+			SessionID: "conv-1",
+		}, modapi.WebPublishRequest{
+			Action:           modapi.WebPublishActionStateSet,
+			TargetArtifactID: "art_state_early",
+			Scope:            assistantwire.ArtifactStateScopePublicRead,
+			Key:              "banner",
+			Value:            assistantwire.ArtifactStateValue(`"hi"`),
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Status != modapi.WebPublishOutcomeStateWritten {
+			t.Fatalf("got status=%s, want state_written", res.Status)
 		}
 	})
 }

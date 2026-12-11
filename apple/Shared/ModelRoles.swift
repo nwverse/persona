@@ -44,6 +44,10 @@ nonisolated struct ModelExecutionCandidate: Codable, Hashable, Sendable {
 }
 
 nonisolated struct ModelRole: Decodable, Hashable, Sendable {
+    enum Kind: String, Hashable, Sendable {
+        case worker, system, unknown
+    }
+
     static let supervise = "supervise"
     static let customLimit = 12
 
@@ -54,6 +58,7 @@ nonisolated struct ModelRole: Decodable, Hashable, Sendable {
     var fallbacks: [ModelExecutionCandidate]
     var aliases: [String]
     var builtIn: Bool
+    var roleKind: Kind?
     var inherited: Bool
     var effectiveResolved: ResolvedBinding?
 
@@ -66,6 +71,7 @@ nonisolated struct ModelRole: Decodable, Hashable, Sendable {
         case description, prompt, candidates, aliases, inherited
         case displayName = "display_name"
         case builtIn = "built_in"
+        case roleKind = "role_kind"
         case effectiveResolved = "effective_resolved"
     }
 
@@ -79,19 +85,40 @@ nonisolated struct ModelRole: Decodable, Hashable, Sendable {
         fallbacks = Array(candidates.dropFirst())
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
         builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
+        roleKind = try c.decodeIfPresent(String.self, forKey: .roleKind).map { Kind(rawValue: $0) ?? .unknown }
         inherited = try c.decodeIfPresent(Bool.self, forKey: .inherited) ?? false
         effectiveResolved = try c.decodeIfPresent(ResolvedBinding.self, forKey: .effectiveResolved)
     }
 
     func isBuiltIn(id: String) -> Bool { builtIn || id == Self.supervise }
+
+    /// Older hubs identify system roles through the built-in bit or the reserved supervision handle.
+    func isSystem(id: String) -> Bool {
+        switch roleKind {
+        case .system: true
+        case .worker: false
+        case .unknown, nil: isBuiltIn(id: id)
+        }
+    }
 }
 
 nonisolated struct ModelRoles: Decodable, Hashable, Sendable {
     var revision: Int64
     var roles: [String: ModelRole]
+    var defaultRole: String?
+    var effectiveDefaultRole: String?
+
+    enum CodingKeys: String, CodingKey {
+        case revision, roles
+        case defaultRole = "default_role"
+        case effectiveDefaultRole = "effective_default_role"
+    }
+
+    // A supporting hub can publish an empty handle when there is no ordinary role.
+    var supportsRoleDispatch: Bool { effectiveDefaultRole != nil }
 
     var canAdd: Bool {
-        roles.filter { !$0.value.isBuiltIn(id: $0.key) }.count < ModelRole.customLimit
+        roles.filter { !$0.value.isSystem(id: $0.key) }.count < ModelRole.customLimit
     }
 }
 
@@ -104,9 +131,11 @@ nonisolated struct ModelRoleUpdate: Encodable, Sendable {
     var prompt: String
     var primary: ModelExecutionCandidate
     var fallbacks: [ModelExecutionCandidate]
+    var makeDefault: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case revision, inherit, description, prompt, candidates
+        case makeDefault = "default"
         case previousID = "previous_id"
         case displayName = "display_name"
     }
@@ -116,6 +145,7 @@ nonisolated struct ModelRoleUpdate: Encodable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(revision, forKey: .revision)
         try c.encodeIfPresent(previousID, forKey: .previousID)
+        try c.encodeIfPresent(makeDefault, forKey: .makeDefault)
         if inherit { try c.encode(true, forKey: .inherit) }
         try c.encode(displayName, forKey: .displayName)
         try c.encode(description, forKey: .description)

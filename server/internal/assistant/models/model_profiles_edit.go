@@ -346,7 +346,7 @@ func checkTierCandidate(where string, c TierCandidate, stored []StoredLauncher, 
 		if !slices.Contains(proto.PermissionModes, c.PermissionMode) {
 			return profilePermissionModeErr(where, c.PermissionMode)
 		}
-		if slices.Contains([]string{"omp", "traex", "pi", "cursor"}, c.Launcher) {
+		if slices.Contains([]string{"omp", "traex", "pi"}, c.Launcher) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
 	}
@@ -443,46 +443,33 @@ func (c *Component) profileShellAgent(ctx context.Context, machine, name string)
 	return AssistantKind(name)
 }
 
-func (c *Component) checkModelProfile(ctx context.Context, p *ModelProfile, tierCount int, stored []StoredLauncher) error {
-	agentFor := func(machine, name string) string { return c.profileShellAgent(ctx, machine, name) }
-	var resolve func(*Component, context.Context, string) (assistantwire.ModelBinding, error)
-	resolve = func(s *Component, ctx context.Context, id string) (assistantwire.ModelBinding, error) {
-		b, ok := p.Purposes[id]
-		if !ok {
-			return s.ResolveModel(ctx, id)
-		}
-		purpose, err := s.ModelPurposeDef(ctx, id)
-		if err != nil {
-			return b, err
-		}
-		base, _, err := s.modelBaselineWith(ctx, purpose, resolve)
-		return EffectiveModel(purpose, base, b), err
-	}
+func (e modelEvaluator) checkModelProfile(p *ModelProfile, tierCount int, stored []StoredLauncher) error {
+	agentFor := func(machine, name string) string { return e.c.profileShellAgent(e.ctx, machine, name) }
 	return checkModelProfile(p, tierCount, stored, agentFor, func(id, provider string) (string, string) {
-		purpose, err := c.ModelPurposeDef(ctx, id)
+		purpose, err := e.definition(id)
 		if err != nil {
 			return provider, ""
 		}
 		if provider == "" {
-			if effective, err := resolve(c, ctx, id); err == nil {
+			if effective, err := e.resolve(id, nil); err == nil {
 				provider = effective.Provider
 			}
 		}
 		if purpose.Kind == "api" {
-			return provider, cmp.Or(purpose.MachineID, c.host.Settings(ctx).machineID)
+			return provider, cmp.Or(purpose.MachineID, e.c.host.Settings(e.ctx).machineID)
 		}
 		return provider, purpose.MachineID
 	})
 }
 
-func (s *Component) checkProfilePermissionModes(ctx context.Context, p ModelProfile) error {
+func (e modelEvaluator) checkProfilePermissionModes(p ModelProfile) error {
 	for id, b := range p.Purposes {
 		if b.PermissionMode == "" {
 			continue
 		}
 		provider := b.Provider
 		if provider == "" {
-			if eff, err := s.ResolveModel(ctx, id); err == nil {
+			if eff, err := e.resolve(id, nil); err == nil {
 				provider = eff.Provider
 			}
 		}
@@ -492,9 +479,9 @@ func (s *Component) checkProfilePermissionModes(ctx context.Context, p ModelProf
 		}
 		machine := ""
 		if id == "assistant" {
-			machine = s.host.Settings(ctx).machineID
+			machine = e.c.host.Settings(e.ctx).machineID
 		}
-		agent, listed := s.launcherPermissionModeDetails(ctx, machine, name, nil)
+		agent, listed := e.c.launcherPermissionModeDetails(e.ctx, machine, name, nil)
 		if !PermissionModeSupportedForPurpose(id, agent, listed, b.PermissionMode) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
@@ -504,7 +491,7 @@ func (s *Component) checkProfilePermissionModes(ctx context.Context, p ModelProf
 			if c.PermissionMode == "" {
 				continue
 			}
-			if !slices.Contains(s.PermissionModesForLauncher(ctx, "", c.Launcher, nil), c.PermissionMode) {
+			if !slices.Contains(e.c.PermissionModesForLauncher(e.ctx, "", c.Launcher, nil), c.PermissionMode) {
 				return i18n.Err("assistant-models.err_permission_mode_unsupported")
 			}
 		}
@@ -523,17 +510,20 @@ func (c *Component) CheckModelProfileForSave(ctx context.Context, p *ModelProfil
 	if err := c.ProjectTiers(ctx, p.Tiers); err != nil {
 		return err
 	}
-	if p.Purposes, err = c.normalizeProfilePurposes(ctx, p.Purposes, map[string]ModelRecord{}, stored); err != nil {
+	snapshot := profileLauncherSnapshot(stored, p.Launchers)
+	next := c.modelEvaluator(WithSettingsMemo(ctx)).prospective(p.Purposes, snapshot)
+	if p.Purposes, err = next.normalizeProfilePurposes(); err != nil {
 		return err
 	}
+	next.overlay = p.Purposes
 	tierCount := len(p.Tiers)
 	if _, legacy := saved[SuperviseRole]; legacy {
 		tierCount = customTierCount(p.Tiers)
 	}
-	if err := c.checkModelProfile(ctx, p, tierCount, stored); err != nil {
+	if err := next.checkModelProfile(p, tierCount, snapshot); err != nil {
 		return err
 	}
-	if err := c.checkProfilePermissionModes(ctx, *p); err != nil {
+	if err := next.checkProfilePermissionModes(*p); err != nil {
 		return err
 	}
 	for name, tier := range p.Tiers {
@@ -545,6 +535,7 @@ func (c *Component) CheckModelProfileForSave(ctx context.Context, p *ModelProfil
 			return err
 		}
 	}
+	p.DefaultRole = configuredRole(p.Tiers, p.DefaultRole)
 	return nil
 }
 
@@ -745,6 +736,9 @@ func ModelProfileChangedFields(before, after ModelProfile) []string {
 	}
 	if before.Description != after.Description {
 		changed = append(changed, "description")
+	}
+	if before.DefaultRole != after.DefaultRole {
+		changed = append(changed, "default_role")
 	}
 	purposeIDs := map[string]bool{}
 	for id := range before.Purposes {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -124,6 +125,9 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeStartBudget)
 	defer cancel()
+	if h.agent() == agyAgent && p.Model != "" && p.Effort != "" {
+		p.Model, p.Effort = n.agyRuntimeModelEffort(p.Launcher, p.Model, p.Effort)
+	}
 	params := map[string]any{"cwd": p.Cwd, "prompt": p.Prompt}
 	for k, v := range map[string]string{"launcher": p.Launcher, "model": p.Model, "permission_mode": p.PermissionMode,
 		"effort": p.Effort, "workspace_id": p.WorkspaceID, "resume": p.Resume, "session_id": p.SessionID, "agent_type": p.AgentType,
@@ -154,7 +158,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			}
 			params["orchestrator"] = orch
 		}
-		ch, err := n.agyChannelFor(ctx, p.Launcher)
+		ch, err := n.agyChannelForRuntime(ctx, h, p.Launcher)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -321,6 +325,8 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 	if n.state == nil {
 		return
 	}
+	model := cmp.Or(strings.TrimSpace(s.Model), strings.TrimSpace(p.Model))
+	effort := cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
 		changed := false
 		if h.remoteAgent() && !st.RemoteAgent {
@@ -332,6 +338,14 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 			n.state.indexStartAlias(s.SessionID, transcript)
 			changed = true
 		}
+		if model != "" && st.Model != model {
+			st.Model = model
+			changed = true
+		}
+		if effort != "" && st.ModelEffort != effort {
+			st.ModelEffort = effort
+			changed = true
+		}
 		return changed
 	}) {
 		return
@@ -339,6 +353,7 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 	engine := engineRuntimes[h.id()]
 	n.state.put(s.SessionID, sessionState{
 		Launcher: cmp.Or(s.Launcher, p.Launcher), Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC(),
+		Model: model, ModelEffort: effort,
 		EngineRuntime: engine, RemoteAgent: h.remoteAgent(), LaunchTranscript: transcript,
 	})
 }

@@ -77,20 +77,31 @@ export interface ModelProfileTier {
 }
 
 export interface ModelRole extends ModelProfileTier {
+  role_kind?: "worker" | "system";
   built_in?: boolean;
   inherited?: boolean;
   effective_resolved?: ResolvedBinding;
 }
 
+/** Older hubs mark the reserved role as built in instead of publishing its kind. */
+export function modelRoleKind(id: string, role?: ModelRole): "worker" | "system" {
+  if (role?.role_kind === "system" || role?.role_kind === "worker") return role.role_kind;
+  return role?.built_in || id === "supervise" ? "system" : "worker";
+}
+
 export interface ModelRoles {
   revision: number;
   roles: Record<string, ModelRole>;
+  default_role?: string;
+  /** Present on hubs that support default dispatch, empty if there are no eligible roles. */
+  effective_default_role?: string;
 }
 
 export interface ModelRoleSaveInput extends ModelProfileTier {
   revision: number;
   previous_id?: string;
   inherit?: boolean;
+  default?: boolean;
 }
 
 export interface ModelProfileTrial {

@@ -11,15 +11,14 @@ import (
 const (
 	// PageToolName is the Dashboards page tool (assistant/views/pages_tool.go). A page routine keeps it direct.
 	PageToolName = "page"
-	// SettingsToolName is the managed Settings v2 tool (assistant/settings.ToolName). With Settings v2 on it is
-	// deferred even when the legacy core table lists it.
+	// SettingsToolName is the managed Settings tool (assistant/settings.ToolName). When deferral is active,
+	// it is deferred even though the legacy core table lists it.
 	SettingsToolName = "persona_settings"
 )
 
-// LegacyCoreTools are the tools assistant conversations call often (#7317): those called at least 5 times in 30
-// days of one install's assistant conversations, less the ones whose every call failed for want of setup. The Lark
-// tools are listed under both of their names: the Lark extension's and the lark-cli connector's. New tools are
-// deferred by default. The Task Kernel experiment adjusts the eager task tools in Decide.
+// LegacyCoreTools are the tools assistant conversations call often (#7317), less the ones whose every call failed
+// for want of setup. The Lark tools are listed under both of their names: the Lark extension's and the lark-cli
+// connector's. New tools are deferred by default. The Task Kernel experiment adjusts the eager task tools in Decide.
 //
 // Moved verbatim from server/internal/assistant/tool_loading.go; the assistant root keeps a package alias so its
 // existing call sites and pinned tests reference this single table.
@@ -67,28 +66,28 @@ var GrantSafeTools = map[string]bool{
 	"machines_list": true, "repositories_list": true, "repository_get": true, "todo_repositories_get": true, "notify_user": true,
 }
 
-// sceneCores are the ST1 fixed core sets from the #23568 design, in the design's listed order. Core returns a sorted
-// copy so the advertised list is stable regardless of map/input order (prompt-cache prefix stability, section 3.2).
+// sceneCores are the fixed core sets for protocol-layer folding (#23568). Core returns a sorted copy so the
+// advertised list is stable regardless of map or input order.
 var sceneCores = map[Scene][]string{
 	SceneMain: {
-		"ask_user", "notify_user", "agents_list", "agent_read", "agent_send", "agent_start",
+		"ask_user", "notify_user", "agents_list", "agent_read", "agent_send", "task_plan", "task_review",
 		"todo_list", "todo_get", "todo_update", "kb_search", "kb_get", "conversations_list",
-		"conversation_read", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
+		"conversation_read", "conversation_send", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
 	},
 	SceneLeader: {
-		// Main's seventeen, plus the leader planning/progress tools.
+		// Leaders also keep Agent starts, task review, progress, and to-do creation direct.
 		"ask_user", "notify_user", "agents_list", "agent_read", "agent_send", "agent_start",
 		"todo_list", "todo_get", "todo_update", "kb_search", "kb_get", "conversations_list",
-		"conversation_read", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
+		"conversation_read", "conversation_send", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
 		"task_plan", "task_review", "leader_progress", "todo_create",
 	},
 	SceneOrdinary: {
 		"ask_user", "notify_user", "kb_search", "kb_get", "todo_list", "todo_get",
-		"conversation_read", "schedule_followup",
+		"conversation_read", "conversation_send", "schedule_followup", "task_plan", "task_review",
 	},
 	SceneSpace: {
 		"ask_user", "notify_user", "kb_search", "kb_get", "todo_list", "todo_get",
-		"conversation_read", "schedule_followup", "space_state_update",
+		"conversation_read", "conversation_send", "schedule_followup", "space_state_update", "task_plan", "task_review",
 	},
 	SceneAgent: {
 		// assistantwire.AgentOwnTools without the leader's task_plan/task_review.
@@ -114,7 +113,7 @@ func Core(scene Scene) []string {
 	return out
 }
 
-// CoreList returns the scene core in the design's declared order (tests and documentation use it).
+// CoreList returns the scene core in its declared order.
 func CoreList(scene Scene) []string {
 	return sceneCores[scene]
 }
@@ -122,19 +121,19 @@ func CoreList(scene Scene) []string {
 // Input is the facts one folding decision needs. Build it with NewInput and the With* options; the zero value is
 // the safe legacy decision with no names.
 type Input struct {
-	scene       Scene
-	names       []string // the session's permitted tool names, in list order (after visibility filtering)
-	sizes       map[string]int
-	sensitivity func(string) Sensitivity
-	folding     bool // assistant.tool_folding: false reproduces the pre-ST1 rule byte for byte
-	loadAll     bool // assistant.load_all_tools: force every tool direct
-	taskKernel  bool // Settings.TasksKernel experiment
-	settingsV2  bool // SettingsV2 experiment defers persona_settings
-	pageRoutine bool // this session is a Page routine (keeps the page tool direct)
-	leader      bool // this session is a direction leader (legacy leader supplement)
-	guide       bool // the Work Guide lab is active for this reply
-	cleanRound  bool // this is a clean scheduled grant round
-	deferring   bool // legacy rule: the caller's deferring flag after load_all clearing
+	scene        Scene
+	names        []string // the session's permitted tool names, in list order (after visibility filtering)
+	sizes        map[string]int
+	sensitivity  func(string) Sensitivity
+	pinOverrides map[string]bool // explicit per-tool eager marks for this scene
+	folding      bool            // assistant.tool_folding: false uses the legacy loading policy
+	loadAll      bool            // assistant.load_all_tools: force every tool direct
+	taskKernel   bool            // Settings.TasksKernel experiment
+	pageRoutine  bool            // this session is a Page routine (keeps the page tool direct)
+	leader       bool            // this session is a direction leader (legacy leader supplement)
+	guide        bool            // the Work Guide lab is active for this reply
+	cleanRound   bool            // this is a clean scheduled grant round
+	deferring    bool            // legacy rule: the caller's deferring flag after load_all clearing
 }
 
 // Option configures an Input.
@@ -150,7 +149,7 @@ func NewInput(scene Scene, names []string, opts ...Option) Input {
 	return in
 }
 
-// WithFolding selects the ST1 scene-core folding policy instead of the legacy rule.
+// WithFolding selects the scene-core folding policy instead of the legacy rule.
 func WithFolding(on bool) Option { return func(in *Input) { in.folding = on } }
 
 // WithLoadAll sets assistant.load_all_tools.
@@ -158,9 +157,6 @@ func WithLoadAll(on bool) Option { return func(in *Input) { in.loadAll = on } }
 
 // WithTaskKernel sets the Task Kernel experiment flag.
 func WithTaskKernel(on bool) Option { return func(in *Input) { in.taskKernel = on } }
-
-// WithSettingsV2 sets the Settings v2 experiment flag.
-func WithSettingsV2(on bool) Option { return func(in *Input) { in.settingsV2 = on } }
 
 // WithPageRoutine marks a Page routine session.
 func WithPageRoutine(on bool) Option { return func(in *Input) { in.pageRoutine = on } }
@@ -180,9 +176,23 @@ func WithDeferring(on bool) Option { return func(in *Input) { in.deferring = on 
 // WithSizes supplies per-tool compact definition byte sizes for the folding budget gate.
 func WithSizes(sizes map[string]int) Option { return func(in *Input) { in.sizes = sizes } }
 
-// WithSensitivity supplies the extension manifest sensitivity declaration callback (ST4 wiring; nil in ST1).
+// WithSensitivity supplies the extension manifest sensitivity declaration callback (nil means built-in classes only).
 func WithSensitivity(f func(string) Sensitivity) Option {
 	return func(in *Input) { in.sensitivity = f }
+}
+
+// WithPinOverrides changes the scene's default loading marks. A fold wins if both lists name the same tool.
+// Overrides apply only to permitted tools in folding scenes and cannot make an S2 tool eager.
+func WithPinOverrides(pinned, folded []string) Option {
+	return func(in *Input) {
+		if len(pinned)+len(folded) == 0 {
+			return
+		}
+		in.pinOverrides = toSet(pinned)
+		for _, name := range folded {
+			in.pinOverrides[name] = false
+		}
+	}
 }
 
 // Plan is the decision for one ordered tool list. The adapter applies DeferAt/WorkGuideAt to its cloned proto.Tool
@@ -194,10 +204,11 @@ type Plan struct {
 	workGuide []string // names flagged WorkGuideTool, in input order
 	deferAt   []bool
 	guideAt   []bool
+	pinAt     []bool
 }
 
-// Fold reports whether the ST1 folding policy is engaged for this reply. False means the output follows the legacy
-// rule (switch off, load_all, a list within the scene budget, or a scene without a new core).
+// Fold reports whether the folding policy is engaged for this reply. False means the output follows the legacy
+// rule (switch off, load_all, or a scene without a new core), or the entire permitted list fits and stays direct.
 func (p Plan) Fold() bool { return p.fold }
 
 // EagerNames returns the direct-connect names in input order.
@@ -215,9 +226,12 @@ func (p Plan) DeferAt(i int) bool { return i >= 0 && i < len(p.deferAt) && p.def
 // WorkGuideAt reports the WorkGuideTool mark for the tool at index i.
 func (p Plan) WorkGuideAt(i int) bool { return i >= 0 && i < len(p.guideAt) && p.guideAt[i] }
 
-// Decide computes the loading marks for one reply. With Folding unset it is the exact migrated withToolLoading rule;
-// with Folding set it applies the scene core sets and the budget/load_all gates (ST1 manager annotation; the protocol
-// meta-tools are ST2).
+// PinnedAt reports an explicit eager choice accepted by this scene after the sensitivity check.
+func (p Plan) PinnedAt(i int) bool { return i >= 0 && i < len(p.pinAt) && p.pinAt[i] }
+
+// Decide computes the loading marks for one reply. With Folding unset it uses the legacy loading policy;
+// with Folding set it applies the scene core sets and the budget/load_all gates (the manager supplies the scene; the protocol
+// layer exposes the meta-tools).
 func Decide(in Input) Plan {
 	n := len(in.names)
 	p := Plan{deferAt: make([]bool, n), guideAt: make([]bool, n)}
@@ -232,10 +246,16 @@ func Decide(in Input) Plan {
 		return p
 	}
 	// Folding mode.
+	if len(in.pinOverrides) > 0 {
+		p.pinAt = make([]bool, n)
+	}
 	if in.loadAll {
 		// assistant.load_all_tools forces every tool direct and never folds.
 		for i, name := range in.names {
 			p.record(i, name, false, workGuideMark(name, in))
+			if in.pinOverrides[name] && SensitivityOf(name, in.sensitivity) != SensitivityHigh {
+				p.pinAt[i] = true
+			}
 		}
 		return p
 	}
@@ -248,27 +268,28 @@ func Decide(in Input) Plan {
 		}
 		return p
 	}
-	if total, covered := coveredSizes(in.names, in.sizes); covered && total <= SceneBudget(in.scene) {
-		// A permitted list whose every definition size is known and whose total fits the scene core budget needs no
-		// fold: output it direct (design #23568). Missing sizes mean the gate cannot prove the list fits, so the
-		// policy folds instead of silently skipping the budget.
-		for i, name := range in.names {
-			p.record(i, name, false, workGuideMark(name, in))
-		}
-		return p
+	total, covered := coveredSizes(in.names, in.sizes)
+	fits := covered && total <= SceneBudget(in.scene)
+	p.fold = !fits
+	var core map[string]bool
+	if !fits {
+		core = toSet(Core(in.scene))
 	}
-	core := toSet(Core(in.scene))
 	for i, name := range in.names {
-		eager := core[name] || (in.pageRoutine && name == PageToolName)
-		eager = applySpecialCases(name, eager, in, true)
-		// Hard invariant: an S2 high-sensitivity tool is never direct in a folding core, even if an experiment
-		// switch's override would otherwise mark it eager. S2 exclusion from the list entirely is ST4.
+		eager := fits || applySpecialCases(name, core[name] || (in.pageRoutine && name == PageToolName), in, true)
+		if override, ok := in.pinOverrides[name]; ok {
+			eager = override
+		}
+		// Keep S2 folded even if it was pinned before a manifest update or the catalog fits the budget.
 		if SensitivityOf(name, in.sensitivity) == SensitivityHigh {
 			eager = false
 		}
+		p.fold = p.fold || !eager
 		p.record(i, name, !eager, workGuideMark(name, in))
+		if eager && in.pinOverrides[name] {
+			p.pinAt[i] = true
+		}
 	}
-	p.fold = true
 	return p
 }
 
@@ -286,18 +307,18 @@ func (p *Plan) record(i int, name string, deferLoading, guide bool) {
 	}
 }
 
-// legacyBaseEager is the pre-ST1 base eager membership before the SettingsV2/TaskKernel overrides.
+// legacyBaseEager is the pre-ST1 base eager membership before the Settings and Task Kernel adjustments.
 func legacyBaseEager(name string, in Input) bool {
 	return slices.Contains(LegacyCoreTools, name) ||
 		(in.leader && slices.Contains(LegacyLeaderCoreTools, name)) ||
 		(in.pageRoutine && name == PageToolName)
 }
 
-// applySpecialCases reproduces the Settings v2 and Task Kernel adjustments in the original order. active is the
+// applySpecialCases applies the Settings and Task Kernel adjustments. active is the
 // deferral gate the old loop used (the post-loadAll deferring flag on the legacy path; true while a folding plan
 // actually marks tools).
 func applySpecialCases(name string, eager bool, in Input, active bool) bool {
-	if name == SettingsToolName && in.settingsV2 {
+	if name == SettingsToolName {
 		eager = false
 	}
 	if active && in.taskKernel {

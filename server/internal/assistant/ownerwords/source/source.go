@@ -9,7 +9,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/pasted"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,10 +71,15 @@ type ownerLine struct {
 }
 
 // ownerVerdict is a line's source, why that is known, and the text its row shows; skip: no row (no words, a command).
+// via, spoken, pasted and ownText are the row's marks of how the words came (ownerMarked).
 type ownerVerdict struct {
 	source, why, text string
 	words             string // the words a sender's tool call is looked for in (ownerSourceTyped and ownerSourceRoute)
 	skip              bool
+	via               assistantwire.AssistantMessageVia
+	spoken            []string
+	pasted            []assistantwire.AssistantPastedKind
+	ownText           string
 }
 
 // judgeOwnerLine is what the line itself says about where it came from. A line of the owner's words in an Agent's
@@ -93,6 +100,12 @@ func judgeOwnerLine(l ownerLine) ownerVerdict {
 	if NotOwnerWords(words) {
 		return ownerVerdict{skip: true}
 	}
+	return ownerMarked(judgeOwnerWords(l, words), it.Text, words)
+}
+
+// judgeOwnerWords is where a line of the owner's words (chatsearch.IndexText's) came from, as the line says.
+func judgeOwnerWords(l ownerLine, words string) ownerVerdict {
+	it := l.item
 	text := textfmt.Clip(words, ownerTextMax)
 	if source, why, ok := personaTyped(words); ok && !l.persona {
 		return ownerVerdict{source: source, why: why, text: text}
@@ -106,6 +119,18 @@ func judgeOwnerLine(l ownerLine) ownerVerdict {
 		return ownerVerdict{source: ownerSourceRoute, why: "sent through Persona's message route, with no record that the owner's app sent it", text: text, words: words}
 	}
 	return ownerVerdict{source: ownerSourceTyped, why: "no other sender found: typed at the computer, or sent from the app before Persona recorded app sends", text: text, words: words}
+}
+
+// ownerMarked is v with what the line's text says of the words in it (#28296): a voice call passed it on (raw is the
+// line as it came, with the call's context block and the owner's lines in it), or parts of words look pasted.
+func ownerMarked(v ownerVerdict, raw, words string) ownerVerdict {
+	if spoken, voice := prompts.ParseVoiceMessage(raw); voice {
+		v.via, v.spoken = assistantwire.AssistantMessageViaVoice, spoken
+	}
+	if own, kinds := pasted.Split(words); len(kinds) > 0 {
+		v.pasted, v.ownText = kinds, textfmt.Clip(own, ownerTextMax)
+	}
+	return v
 }
 
 // agentRelays are the strings the manager words the owner's answer in for a task's Agent (a card's option, a reply
@@ -212,8 +237,20 @@ type ownerCall struct {
 	words                  string // its arguments' strings, whitespace taken out (ownerSquash), at most ownerEvidenceMax
 }
 
-// ownerEvidence is every tool call read, by time.
-type ownerEvidence struct{ calls []ownerCall }
+// ownerEvidence is the tool calls read that may still prove a line, and each candidate line's latest proof so far.
+// While a read goes on, calls[:sorted] are in ownerCallLess order and the rest arrived since the last refresh; lines[:seen]
+// of the read have been matched against every call they can use, and byTime indexes those with a sender query by
+// their time (scan.go).
+type ownerEvidence struct {
+	calls  []ownerCall
+	proofs map[string]ownerCall // by ownerLineID, words dropped
+	sorted int
+	seen   int
+	byTime []int
+	work   int // pairs compared and elements sorted, merged or filtered; tests bound it to show pruning is linear
+	// sessions is how many sessions the read follows: a prune finds each one's frontier.
+	sessions int
+}
 
 // add keeps a tool_use item's arguments.
 func (e *ownerEvidence) add(it proto.Item, machine, session, who string) {
@@ -227,19 +264,25 @@ func (e *ownerEvidence) add(it proto.Item, machine, session, who string) {
 		return
 	}
 	if len(words) > ownerEvidenceMax {
-		words = strings.ToValidUTF8(words[:ownerEvidenceMax], "")
+		words = strings.Clone(strings.ToValidUTF8(words[:ownerEvidenceMax], ""))
 	}
 	e.calls = append(e.calls, ownerCall{at: it.TS, machine: machine, session: session, name: it.ToolName, who: who, words: words})
 }
 
-// sort orders the calls by time, for sender.
+// sort orders all the calls by time, for sender.
 func (e *ownerEvidence) sort() {
-	sort.SliceStable(e.calls, func(i, j int) bool { return e.calls[i].at.Before(e.calls[j].at) })
+	sort.SliceStable(e.calls, func(i, j int) bool { return ownerCallLess(e.calls[i], e.calls[j]) })
+	e.sorted = len(e.calls)
 }
 
 // sender is the latest tool call of another session that carried words in the lookback before at; false for none.
 func (e *ownerEvidence) sender(words string, at time.Time, machine, session string) (ownerCall, bool) {
 	windows, lookback := ownerWindows(words)
+	return e.senderBy(windows, lookback, at, machine, session)
+}
+
+// senderBy is sender for a line's runs of words, worked out before (ownerWindows). The calls must be sorted.
+func (e *ownerEvidence) senderBy(windows []string, lookback time.Duration, at time.Time, machine, session string) (ownerCall, bool) {
 	if len(windows) == 0 {
 		return ownerCall{}, false
 	}
@@ -247,16 +290,25 @@ func (e *ownerEvidence) sender(words string, at time.Time, machine, session stri
 	hi := sort.Search(len(e.calls), func(i int) bool { return e.calls[i].at.After(at) })
 	for i := hi - 1; i >= 0 && !e.calls[i].at.Before(from); i-- {
 		c := e.calls[i]
+		e.work++
 		if c.machine == machine && c.session == session {
 			continue // a session does not send to itself
 		}
-		for _, w := range windows {
-			if strings.Contains(c.words, w) {
-				return c, true
-			}
+		if ownerCarries(c.words, windows) {
+			return c, true
 		}
 	}
 	return ownerCall{}, false
+}
+
+// ownerCarries says whether a call's words carry one of a line's runs.
+func ownerCarries(words string, windows []string) bool {
+	for _, w := range windows {
+		if strings.Contains(words, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // judgeOwnerSender settles a line judgeOwnerLine left to its sender: the owner's app record, another session's tool
@@ -270,7 +322,7 @@ func judgeOwnerSender(v ownerVerdict, l ownerLine, recorded bool, e *ownerEviden
 		v.source, v.why = ownerSourceApp, "the owner's app sent it (Persona's record of the send)"
 		return v
 	}
-	if c, ok := e.sender(v.words, l.item.TS, l.machine, l.session); ok {
+	if c, ok := e.proof(v.words, l); ok {
 		v.source = ownerSourceAgent
 		v.why = "another session's " + c.name + " call carried the same words " + ownerAgo(l.item.TS.Sub(c.at)) + " before it arrived: " + c.who
 		return v

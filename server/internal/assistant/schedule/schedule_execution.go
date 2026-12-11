@@ -174,7 +174,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if !ok || !d.Online {
 		return ex, i18n.Err("assistant-schedule.execution_offline")
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: machine}
+	p := models.TaskModelPurpose(t.ID, machine)
 	if err := models.CheckModelID(b.Model); err != nil {
 		return ex, err
 	}
@@ -289,8 +289,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	// execution-aware clients. Preserve an equal effective binding rather than creating new pins.
 	if changed && raw["model_revision"] == nil && raw["model"] == nil && raw["cwd"] == nil && raw["execution_machine_id"] == nil && string(patch.Provider) != "null" && string(patch.Effort) != "null" {
 		if b != old.Binding {
-			p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
-			base, _, err := c.host.Models().ModelBaseline(ctx, p)
+			base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, *t))
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +319,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
 		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
+	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
 	if err != nil {
 		return nil, err
@@ -449,9 +448,15 @@ func taskEditConfig(t Task) Task {
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
+	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
+	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated
 	if t.Repeat == RepeatInterval {
 		t.At = time.Time{} // due runs advance At; ArmedAt records a deliberate retime
+	}
+	// A task saved without tags reads back nil, and CheckTask stores no tags as an empty list: the same tags.
+	if len(t.Tags) == 0 {
+		t.Tags = nil
 	}
 	return t
 }
@@ -489,6 +494,12 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
+	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
+		// Runs recorded while the edit was validated keep their empty-answer streak; an edit that reset it (switched
+		// back on) keeps the reset (#26235).
+		task.EmptyAnswerFails, task.EmptyAnswerUntil, task.EmptyAnswerInput =
+			current.EmptyAnswerFails, current.EmptyAnswerUntil, current.EmptyAnswerInput
+	}
 	if before.Repeat == RepeatInterval && task.Repeat == RepeatInterval && task.EveryMinutes == before.EveryMinutes &&
 		task.ArmedAt.Equal(before.ArmedAt) && task.Enabled == before.Enabled && !current.At.Equal(before.At) {
 		task.At = current.At

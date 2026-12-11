@@ -2,7 +2,6 @@ package hub
 
 import (
 	"cmp"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,12 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-type taskConnectionKey struct{}
-
 type taskConnection struct {
-	conn       *busConn
-	bodyStream bool
-	inbox      bool
+	managerHTTPConnection
+	inbox         bool
+	decisionLater bool
 	// search: the manager's Task list takes `q` (offersTaskSearch), read under the bus lock with the rest.
 	search bool
 }
@@ -49,8 +46,11 @@ func (h *Hub) taskConnections(ids []string, writes bool) ([]taskConnection, int)
 			emptyStatus = http.StatusConflict
 			continue
 		}
-		targets = append(targets, taskConnection{conn: c, bodyStream: writes && slices.Contains(c.presence.Capabilities, assistantwire.CapabilityHTTPBodyStream), inbox: writes && c.presence.offersTaskInbox(),
-			search: c.presence.offersTaskSearch()})
+		targets = append(targets, taskConnection{
+			managerHTTPConnection: managerHTTPConnection{conn: c, bodyStream: writes && slices.Contains(c.presence.Capabilities, assistantwire.CapabilityHTTPBodyStream)},
+			inbox:                 writes && c.presence.offersTaskInbox(), decisionLater: writes && c.presence.offersTaskDecisionLater(),
+			search: c.presence.offersTaskSearch(),
+		})
 	}
 	if len(targets) == 0 {
 		return nil, emptyStatus
@@ -70,7 +70,7 @@ func (h *Hub) taskTargets(w http.ResponseWriter, ids []string, writes bool) []ta
 }
 
 func withTaskConnection(r *http.Request, target taskConnection) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), taskConnectionKey{}, target))
+	return withManagerHTTPConnection(r, target.managerHTTPConnection)
 }
 
 func (h *Hub) taskReadOn(w http.ResponseWriter, r *http.Request, target taskConnection) {

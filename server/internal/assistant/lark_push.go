@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/feishutier"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -190,7 +191,7 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 		preferTab := s.useHerdrTabName(ctx)
 		label, secondary := feishuSessionNames(sess, preferTab)
 		if tab := sess.DisplayTabName(preferTab); tab != "" {
-			head = strings.Replace(head, pushTitle(sess), clip(oneLine(tab), 70), 1)
+			head = strings.Replace(head, donealert.Title(sess), clip(oneLine(tab), 70), 1)
 		}
 		failed, blocked := doneAlertState(sess)
 		return assistantwire.LarkAgentDone{

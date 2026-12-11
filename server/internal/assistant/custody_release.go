@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Unified stop / close / force_close for dispatched agents (unified dispatch and supervision design, section 3.3.4 / G2).
+// Unified stop / close / force_close for dispatched agents.
 // Custody ancestors, the space lead, and main execute all three without asking the user on the phone; callers outside
 // the target's custody chain confirm close and force_close on the phone with a notice that they did not dispatch the
 // Agent. a2a_cancel, agent_interrupt, and agent_archive translate into custodyRelease at their entry points.
@@ -138,10 +138,16 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 	if agentCloseBusy(c) {
 		return custodyReleaseResult{}, archiveToolError(who, archiveBusyRefusal(c, true))
 	}
+	fleetAuto := false
 	if !authorized {
-		declined, err := s.confirmNonChainClose(ctx, req, "assistant-tools.archive_close_not_yours_card")
-		if err != nil || declined != "" {
-			return custodyReleaseResult{DeclinedText: declined}, err
+		if s.internalFleetAutonomyCallerOK(ctx, req.CallerMachine, req.CallerSession) &&
+			s.confirmedFleetMachine(ctx, am.ID) && runSpace(c) == "" {
+			fleetAuto = true
+		} else {
+			declined, err := s.confirmNonChainClose(ctx, req, "assistant-tools.archive_close_not_yours_card")
+			if err != nil || declined != "" {
+				return custodyReleaseResult{DeclinedText: declined}, err
+			}
 		}
 	}
 	src := &proto.ArchiveSource{
@@ -158,7 +164,25 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 		}
 	}
 	cctx := withArchiveSource(ctx, src)
-	closeRes, err := s.archiveAndCloseAgentSession(cctx, am.ID, c.SessionID)
+	var (
+		closeRes agentArchiveCloseResult
+		err      error
+	)
+	if fleetAuto {
+		toolName := firstNonEmpty(req.Tool, "agent_archive")
+		summary := i18n.T(s.lang(ctx), "assistant-tools.archive_close_not_yours_card", i18n.Args{"agent": agentLabel(c), "machine": am.Name})
+		err = s.auditFleetAutonomy(ctx, req.CallerMachine, req.CallerSession, toolName, "agent_archive.close", "agent_archive.close", summary,
+			reversibleSettingJSON(map[string]any{"machine": am.ID, "session_id": c.SessionID, "archived": c.Archived, "status": c.Status}),
+			reversibleSettingJSON(map[string]any{"machine": am.ID, "session_id": c.SessionID, "archived": true, "closed": true}),
+			"agent_unarchive", reversibleSettingJSON(map[string]any{"machine": am.ID, "session_id": c.SessionID}),
+			proto.DecisionDirection, func(saveCtx context.Context) error {
+				var closeErr error
+				closeRes, closeErr = s.archiveAndCloseAgentSession(withArchiveSource(saveCtx, src), am.ID, c.SessionID)
+				return closeErr
+			})
+	} else {
+		closeRes, err = s.archiveAndCloseAgentSession(cctx, am.ID, c.SessionID)
+	}
 	if err != nil {
 		return custodyReleaseResult{}, archiveToolError(who, err)
 	}
@@ -235,7 +259,7 @@ func (s *Service) confirmNonChainClose(ctx context.Context, req custodyReleaseRe
 }
 
 // closeDoneA2ASubagents automatically closes terminal A2A-launched subagents that have no to-do once they have stayed
-// idle for taskCloseIdle (reusing the same idle duration as completed to-do agents, design section 3.3.4).
+// idle for taskCloseIdle (reusing the same idle duration as completed to-do agents).
 func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRefused, seen doneSeen) {
 	st, err := s.a2aStore()
 	if err != nil || st == nil {

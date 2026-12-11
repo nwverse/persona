@@ -777,9 +777,18 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val appContext = LocalContext.current.applicationContext
     val moduleSettingsPages = remember(hubFeatures) { persona.android.Modules.carried.settingsPages(hubFeatures) }
     val modulePlaces = remember(modules) { modules.flatMap { it.places }.toSet() }
+    // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
+    // free-form windows, rotation and folding all just recompose this.
+    val adaptive = currentWindowAdaptiveInfo().let { real -> shell.posture.value?.let { pretendFold(real, it, windowSize) } ?: real }
+    val expanded = adaptive.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
+    val hinge = adaptive.windowPosture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
+    val windowLayout = WindowLayout(expanded = expanded, tabletop = adaptive.windowPosture.isTabletop && hinge != null,
+        hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f, regular = regular)
     CompositionLocalProvider(persona.core.moduleapi.LocalModuleActions provides moduleActions,
         persona.core.moduleapi.LocalModuleSettingsPages provides moduleSettingsPages,
-        persona.core.moduleapi.LocalModulePlaces provides modulePlaces) {
+        persona.core.moduleapi.LocalModulePlaces provides modulePlaces,
+        LocalWindowLayout provides windowLayout,
+        persona.core.moduleapi.LocalUIPlacementState provides services.uiPlacements?.state) {
     ShellLinkHost(session, navigator, shell.feedback) {
         val uriHandler = LocalUriHandler.current
         // Each page shows the connection state in its own title, so the shell adds no banner above it.
@@ -803,14 +812,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             extensionPages = extensionPages,
             showWorkspaceBoard = session.demo == null,
         )
-        val organizerPages = shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null)
-        // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
-        // free-form windows, rotation and folding all just recompose this.
-        val adaptive = currentWindowAdaptiveInfo().let { real -> shell.posture.value?.let { pretendFold(real, it, windowSize) } ?: real }
-        val expanded = adaptive.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
-        val hinge = adaptive.windowPosture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
-        val windowLayout = WindowLayout(expanded = expanded, tabletop = adaptive.windowPosture.isTabletop && hinge != null,
-            hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f, regular = regular)
+        val organizerPages = shellTasksRouting(currentAssistant, hubFeatures, session).let { r -> shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null, tasksSplit = true, showPersonalTodos = r.personalTodosAvailable) }
         // Zero size is not compact: the first frame can be unmeasured, and a place route then stays pending.
         SideEffect { window.noteSize(windowWidth.value, windowHeight.value) }
         // Once, from the restored visible stack. A saved flag would skip this after process death, because
@@ -918,7 +920,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val mergedListNavigator = object : Navigator by navigator {
             override fun navigate(key: NavKey) {
                 when (key) {
-                    MachinesRoute, is TodoDetailRoute -> sidebarDestination(key)
+                    MachinesRoute, is TodoDetailRoute, is CoreTaskDetailRoute, is PersonalTodoDetailRoute -> sidebarDestination(key)
                     else -> if (isMergedAgentPick(key)) pickSidebarAgent(key) else {
                         dismissSidebar()
                         navigator.navigate(key)
@@ -1015,7 +1017,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         },
                         onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(persona.android.navigation.OverviewRoute) }, overviewCount = agentNeeds, overviewDot = needsYou.total > 0,
                         onKnowledge = { sidebarDestination(KnowledgeRoute) },
-                        onTodos = { sidebarDestination(TodosRoute) }, todoCount = uncompletedTodosCount, showTodos = todosSupported,
+                        onTodos = { sidebarDestination(CoreTasksRoute) }, todoCount = uncompletedTodosCount, showTodos = todosSupported, tasksSplit = shellTasksSidebarSplit(currentAssistant, hubFeatures, session, ::sidebarDestination),
                         inboxCount = inboxUnread, settingsCount = slotBadge.count, settingsDot = slotBadge.dot, settingsBadge = demoBadge,
                         pages = sidebarPages,
                         onPage = { key ->
@@ -1030,7 +1032,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                             }
                         },
                         onRetired = { key -> sidebar.retired = sidebar.retired + key },
-                        onOpenTodo = { id -> sidebarDestination(TodoDetailRoute(id)) },
+                        onOpenTodo = { id -> sidebarDestination(shellTasksRouting(currentAssistant, hubFeatures, session).detailRouteForTodo(id, todos.firstOrNull { it.id == id })) },
                         onOpenAgent = { key ->
                             if (merged) pickSidebarAgent(ChatRoute(key.machineId, key.sessionId, ConversationKind.Agent))
                             else {
@@ -1215,7 +1217,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         needsYou = needsYou, shellNeedsYou = shellNeedsYou, onOpenNeed = { line -> openWithCard(needsYouRoute(line), fromPage = true) },
                         onOpenInbox = { sidebarDestination(InboxRoute) },
                         moduleActions = assistantModuleActions,
-                        onTodos = { sidebarDestination(TodosRoute) },
+                        onTodos = { sidebarDestination(CoreTasksRoute) },
                         todoCount = uncompletedTodosCount,
                         showTodos = todosSupported, mentionSessions = session.sessions.sessions,
                         hubGroup = hubGroups.takeIf { it.size > 1 }?.firstOrNull { it.selected }?.name)
@@ -1317,7 +1319,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         // shell keeps clear of them, while the background still runs under them (2026-11-02, the old app's shell did so).
         val sideRoom = sideLeft > 0 || sideRight > 0
         val stackEvidence = assistantStackEvidence(visible, selected)
-        CompositionLocalProvider(LocalAmbience provides ambience, LocalWindowLayout provides windowLayout, LocalLargeWindowInput provides regular,
+        CompositionLocalProvider(LocalAmbience provides ambience, LocalLargeWindowInput provides regular,
             LocalInboxItemPages provides inboxItemPages,
             LocalInboxTriageSetup provides triageSetup, LocalAssistantSidebarHost provides sidebar,
             LocalSidebarUsage provides sidebarUsage.takeIf { merged && session.machines != null }) {

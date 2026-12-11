@@ -559,6 +559,7 @@ type assistantPrepareState struct {
 	workGuideFeatures nodeproto.WorkGuideFeatures
 	settingsV2        bool
 	clis              map[string]string // command name → connector id
+	mcpMounts         assistantwire.AssistantMCPMounts
 	// trackKind is the kind of the directory's track as the manager last said it (assistant.prepare track_kind):
 	// its processes' PERSONA_TRACK_KIND; "" from a manager that does not say it.
 	trackKind string
@@ -576,9 +577,13 @@ func assistantPrepareDir(cwd string) string {
 	return realPath(filepath.Clean(cwd))
 }
 
-// mayCall says whether this directory's command lines may call tool: one of a connector signed in as of its last
-// assistant.prepare ("<id>_…", the connector's own tools and its <id>_cli).
+// mayCall admits schedule tools or tools of a connector signed in as of the last assistant.prepare.
+// cliCall verifies the assistant process before consulting it.
 func (n *Node) mayCall(cwd, tool string) bool {
+	// cliCall already verified the assistant process; the manager still applies schedule consent.
+	if tool == "schedule_routine" || tool == "schedule_followup" {
+		return true
+	}
 	return slices.ContainsFunc(n.signedInConnectors(cwd), func(id string) bool { return strings.HasPrefix(tool, id+"_") })
 }
 
@@ -1081,18 +1086,22 @@ func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (
 		return "", false
 	}
 	id := ""
-	for i := runtimeIdx - 1; i >= 0; i-- {
-		env := paneEnvOfPID(line[i])
-		if len(env) == 0 {
-			continue
-		}
-		if raw := env[agyConversationEnv]; raw != "" && h.isAgyRuntime() {
-			id = n.runtimeAgySession(h, raw)
-			break
-		}
-		if sid := runtimeEnvSessionID(env); sid != "" {
-			id = sid
-			break
+	if pinned := n.runtimes.sessionForPID(h, line[runtimeIdx]); pinned != "" {
+		id = pinned
+	} else {
+		for i := runtimeIdx - 1; i >= 0; i-- {
+			env := paneEnvOfPID(line[i])
+			if len(env) == 0 {
+				continue
+			}
+			if raw := env[agyConversationEnv]; raw != "" && h.isAgyRuntime() {
+				id = n.runtimeAgySession(h, raw)
+				break
+			}
+			if sid := runtimeEnvSessionID(env); sid != "" {
+				id = sid
+				break
+			}
 		}
 	}
 	// A shared MCP stdio server spawned directly by a verified desktop host process (runtimeIdx == 1,

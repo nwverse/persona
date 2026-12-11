@@ -1,24 +1,26 @@
 import SwiftUI
 
 /// A quiet round keeps its full transcript, but occupies only one muted line until requested. With a `source` it is a
-/// background round of the main conversation (docs/apple/ios.md "Background rounds"): "@<source> · Reported from the
-/// background". The words say plainly what happened in the background (#6230), the same copy on every client.
+/// background round of the main conversation (docs/apple/ios.md "Background rounds"), headed by its source and outcome.
 struct SupervisionRecordLine: View {
     var live: Bool
     var open: Bool
     var source: MessageSource? = nil
+    var summary: String? = nil
     var toggle: () -> Void
 
     private var title: String {
+        let role = MessageSource(kind: "supervision")
+        if let summary { return (source ?? role).displayLabel + " · " + summary }
         guard let source else {
             return live ? String(localized: "Supervision record · running") : String(localized: "Supervision record")
         }
         let state = live ? String(localized: "Running in the background") : String(localized: "Background round")
-        return source.mention + " · " + state
+        return source.displayLabel + " · " + state
     }
 
     var body: some View {
-        ChatRecordDisclosure(title: title, open: open, identifier: source == nil ? "supervision-record" : "background-round", toggle: toggle)
+        ChatRecordDisclosure(title: title, open: open, identifier: source == nil ? "supervision-record" : "background-round", touchTarget: true, toggle: toggle)
     }
 }
 
@@ -75,16 +77,30 @@ struct SupervisionInputLine: View {
         return MessageSource.body(whole)
     }
 
+    /// A digest's words, without the markers written for the model; a stored digest's summary as its excerpt, never its
+    /// JSON (#29530). nil for any other input, which shows as `asked`.
+    private var digest: SupervisionActivity.Words? {
+        let words = SupervisionActivity.words(full ?? item.text ?? "")
+        return words.title == nil && !words.stored ? nil : words
+    }
+
     var body: some View {
+        let digest = digest
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             Text("Supervision input")
                 .font(Theme.Font.caption)
                 .foregroundStyle(.secondary)
-            Text(asked)
+            Text(digest?.text ?? asked)
                 .font(Theme.Font.secondary)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            if digest?.stored == true {
+                Text("Only the start of this long supervision message is shown here. The full message is kept on the Persona server. [Supervision Activity]")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if item.fullSize != nil, full == nil {
                 // The whole text opens in a sheet, as a card's long text does (`CardFold`; 3.10.1 `.full`, #23900).
                 FoldToggle(open: false, prefix: "supervision-input") { showFull = true }

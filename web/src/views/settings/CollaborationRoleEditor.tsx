@@ -1,12 +1,16 @@
-import { useId, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { collaborationAgentName } from "../../lib/agent-kind";
+import { sameManager } from "../../lib/manager-choice";
+import { useStore } from "../../lib/store";
 import { launcherBindingState, useCanonicalLauncherBinding } from "../../lib/launcher-model-binding";
 import { takesEffort } from "../../lib/launcher-models";
-import { modelProviderTitle, type ModelProvider } from "../../lib/model-config";
+import type { ModelProvider } from "../../lib/model-config";
 import { resolvedEffortFallback } from "../../lib/model-config-execution";
 import { profileLauncherAgent, profileLauncherEfforts } from "../../lib/model-profile-editor";
+import { groupRoleSources, launcherId, modelProviderAgent, roleLauncherSources, roleSourceLabels } from "../../lib/model-provider-labels";
 import {
-  MAX_ROLE_DISPLAY_NAME, MAX_ROLE_PROMPT, MAX_TIER_CANDIDATES, MAX_TIER_DESCRIPTION, TIER_NAME_RE, TIER_SPEEDS,
+  MAX_ROLE_DISPLAY_NAME, MAX_ROLE_PROMPT, MAX_TIER_CANDIDATES, MAX_TIER_DESCRIPTION, TIER_NAME_RE, TIER_SPEEDS, modelRoleKind,
   type ModelProfileTierCandidate, type ModelRole, type ModelRoleSaveInput,
 } from "../../lib/model-profiles";
 import { Button, Dialog, Switch } from "../../ui/atoms";
@@ -19,6 +23,7 @@ type Props = {
   manager: string;
   id: string;
   role?: ModelRole;
+  configuredDefault?: boolean;
   handles: string[];
   providers: ModelProvider[];
   busy: boolean;
@@ -46,11 +51,12 @@ function primaryFields(role?: ModelRole): ModelProfileTierCandidate {
   };
 }
 
-export function CollaborationRoleEditor({ manager, id, role, handles, providers, busy, error, onClose, onSave, onDelete }: Props) {
+export function CollaborationRoleEditor({ manager, id, role, configuredDefault, handles, providers, busy, error, onClose, onSave, onDelete }: Props) {
   const [handle, setHandle] = useState(id);
   const [displayName, setDisplayName] = useState(role?.display_name ?? "");
   const [description, setDescription] = useState(role?.description ?? "");
   const [prompt, setPrompt] = useState(role?.prompt ?? "");
+  const [makeDefault, setMakeDefault] = useState(configuredDefault ?? false);
   const [inherit, setInherit] = useState(Boolean(role?.inherited));
   const [bindings, setBindings] = useState<Binding[]>(() =>
     (role?.candidates?.length ? role.candidates : [primaryFields(role)]).map((fields, key) => ({ fields, key })));
@@ -60,6 +66,13 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [validation, setValidation] = useState("");
   const cleanHandle = handle.trim().replace(/^@/, "");
+  const system = modelRoleKind(id, role) === "system";
+  const canSetDefault = configuredDefault !== undefined && !system && cleanHandle !== "supervise";
+  const machines = useStore((state) => state.machines);
+  const provider = providers.find((item) => item.id === `launcher.${bindings[0].fields.launcher}`);
+  const availableOn = provider?.machines;
+  const uncovered = !system && !inherit && availableOn !== undefined && machines.some((machine) =>
+    machine.online && sameManager(machine.manager, manager) && !availableOn.includes(machine.id));
 
   const patchBinding = (key: number, patch: Partial<ModelProfileTierCandidate>) => {
     setBindings((current) => current.map((binding) => binding.key === key ? { ...binding, fields: { ...binding.fields, ...patch } } : binding));
@@ -102,6 +115,7 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
       display_name: name || undefined,
       description: about || undefined,
       prompt: instruction || undefined,
+      ...(canSetDefault && makeDefault !== configuredDefault ? { default: makeDefault } : {}),
       aliases: role?.aliases,
       host: role?.host,
       candidate_policy: !inherit && candidates.length > 1 ? "ordered" : role?.candidate_policy,
@@ -109,10 +123,10 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
   };
 
   return (
-    <Dialog open onClose={onClose}
+    <Dialog open onClose={onClose} width={520}
       title={t(confirmingDelete ? "settings-collaborationroles.delete" : id ? "settings-collaborationroles.edit" : "settings-collaborationroles.add")}
       footer={<>
-        {onDelete && !confirmingDelete && <Button tone="quiet" className="mr-auto text-red pointer-coarse:min-h-11" disabled={busy} onClick={() => { setValidation(""); setConfirmingDelete(true); }}>{t("settings-collaborationroles.delete")}</Button>}
+        {!system && onDelete && !confirmingDelete && <Button tone="quiet" className="mr-auto text-red pointer-coarse:min-h-11" disabled={busy} onClick={() => { setValidation(""); setConfirmingDelete(true); }}>{t("settings-collaborationroles.delete")}</Button>}
         <Button tone="quiet" className="pointer-coarse:min-h-11" disabled={busy} onClick={confirmingDelete ? () => setConfirmingDelete(false) : onClose}>{t("common.cancel")}</Button>
         {confirmingDelete
           ? <Button tone="danger" className="pointer-coarse:min-h-11" busy={busy} onClick={onDelete}>{t("settings-collaborationroles.delete")}</Button>
@@ -123,11 +137,12 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
         <p className="break-words text-label text-ink-2">{t("settings-collaborationroles.delete_confirm", { role: `@${role?.display_name || id}` })}</p>
       ) : (
         <div data-testid="collaboration-role-editor" className="flex flex-col gap-4">
+          {system && <p className="rounded-control bg-inset px-3 py-2 text-meta text-ink-2">{t("settings-collaborationroles.system_notice")}</p>}
           <div className="grid grid-cols-2 gap-3">
             <label className="min-w-0">
               <span className={groupTitle}>{t("settings-collaborationroles.handle")}</span>
               <input className={`${settingsInputClass} pointer-coarse:min-h-11`} spellCheck={false} autoComplete="off" autoCapitalize="none"
-                value={handle} disabled={busy || role?.built_in} onChange={(event) => setHandle(event.target.value)} />
+                value={handle} disabled={busy || system || role?.built_in} onChange={(event) => setHandle(event.target.value)} />
             </label>
             <label className="min-w-0">
               <span className={groupTitle}>{t("settings-collaborationroles.display_name")}</span>
@@ -136,18 +151,26 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
           </div>
           <label>
             <span className={groupTitle}>{t("settings-collaborationroles.description")}</span>
-            <textarea className={proseClass} rows={2} value={description} disabled={busy} onChange={(event) => setDescription(event.target.value)} />
+            <textarea className={`${proseClass} pointer-coarse:min-h-11`} rows={2} value={description} disabled={busy} onChange={(event) => setDescription(event.target.value)} />
           </label>
+          {canSetDefault && (
+            <label className="flex items-center gap-2 text-label text-ink-2 pointer-coarse:min-h-11">
+              <input type="checkbox" className="shrink-0 accent-accent focus-visible:outline-accent" checked={makeDefault} disabled={busy} onChange={(event) => setMakeDefault(event.target.checked)} />
+              {t("settings-collaborationroles.set_default")}
+            </label>
+          )}
           <fieldset className="min-w-0" disabled={busy}>
             <legend className={groupTitle}>{t("settings-collaborationroles.execution")}</legend>
             <div className="rounded-control bg-inset px-3 pt-2 pb-2.5">
-              {role?.built_in && (
+              {system && (
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="text-label text-ink-2">{t("settings-collaborationroles.inherit")}</span>
                   <Switch label={t("settings-collaborationroles.inherit")} on={inherit} onChange={setInherit} disabled={busy} />
                 </div>
               )}
               {!inherit && <>
+                {uncovered && <p className="mb-2 text-label text-ink-2" data-role-fallback-hint>{t(bindings.length === 1 ? "settings-collaborationroles.fallback_hint" : "settings-collaborationroles.fallback_hint_ordered")}</p>}
+                {bindings.length > 1 && <p className={groupTitle}>{t("settings-collaborationroles.primary_setup")}</p>}
                 <RoleBinding manager={manager} role={role} binding={bindings[0]} providers={providers} busy={busy}
                   onChange={(patch) => patchBinding(bindings[0].key, patch)} />
                 {bindings.length > 1 && (
@@ -184,7 +207,7 @@ export function CollaborationRoleEditor({ manager, id, role, handles, providers,
           </fieldset>
           <label>
             <span className={groupTitle}>{t("settings-collaborationroles.prompt")}</span>
-            <textarea className={proseClass} rows={2} value={prompt} disabled={busy} onChange={(event) => setPrompt(event.target.value)} />
+            <textarea className={`${proseClass} pointer-coarse:min-h-11`} rows={2} value={prompt} disabled={busy} onChange={(event) => setPrompt(event.target.value)} />
           </label>
         </div>
       )}
@@ -202,9 +225,17 @@ function RoleBinding({ manager, role, binding, providers, busy, onChange }: {
   onChange: (patch: Partial<ModelProfileTierCandidate>) => void;
 }) {
   const candidate = binding.fields;
-  const options = providers.filter((provider) => provider.kind === "launcher" && provider.id.startsWith("launcher.") && (!provider.hidden || provider.id === `launcher.${candidate.launcher}`));
   const providerId = candidate.launcher ? `launcher.${candidate.launcher}` : "";
+  const options = useMemo(() => roleLauncherSources(providers, providerId), [providers, providerId]);
   const provider = options.find((item) => item.id === providerId);
+  const selectedAgent = provider ? modelProviderAgent(provider) : "";
+  const groups = useMemo(() => groupRoleSources(options), [options]);
+  const sources = groups.get(selectedAgent);
+  const sourceLabels = useMemo(() => roleSourceLabels(sources ?? []), [sources]);
+  const changeSource = (nextId: string) => onChange({
+    launcher: launcherId(nextId), runtime: undefined, channel: undefined, model: undefined, effort: undefined,
+    orchestrator: undefined, speed: undefined,
+  });
   const { list, reload, hasPicker } = useLauncherModels(providerId, { manager });
   const agent = profileLauncherAgent(providerId, list.list?.agent || provider?.agent);
   const resolved = role?.effective_resolved?.provider === providerId ? role?.effective_resolved : undefined;
@@ -215,15 +246,25 @@ function RoleBinding({ manager, role, binding, providers, busy, onChange }: {
   useCanonicalLauncherBinding(modelBinding.legacy, onChange);
 
   return <div className="flex flex-col gap-2 pointer-coarse:[&_:is(input,select,button[aria-expanded])]:min-h-11">
-    <label>
-      <span className={fieldTitle}>{t("settings-modelprofiles.tier_launcher")}</span>
-      <select className={`${pickerInputClass} pointer-coarse:min-h-11`} value={providerId} disabled={busy}
-        onChange={(event) => onChange({ launcher: event.target.value.slice("launcher.".length), runtime: undefined, channel: undefined, model: undefined, effort: undefined, orchestrator: undefined, speed: undefined })}>
-        <option value="">{t("settings-collaborationroles.choose_launcher")}</option>
-        {providerId && !provider && <option value={providerId}>{candidate.launcher}</option>}
-        {options.map((item) => <option key={item.id} value={item.id}>{modelProviderTitle(item)}</option>)}
-      </select>
-    </label>
+    <div className="grid gap-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      <label className="min-w-0">
+        <span className={fieldTitle}>{t("settings-collaborationroles.agent")}</span>
+        <select className={pickerInputClass} value={selectedAgent} disabled={busy || !groups.size} onChange={(event) => {
+          const next = groups.get(event.target.value)?.[0];
+          if (next) changeSource(next.id);
+        }}>
+          <option value="" disabled>{t("settings-collaborationroles.choose_agent")}</option>
+          {[...groups.keys()].map((item) => <option key={item} value={item}>{collaborationAgentName(item)}</option>)}
+        </select>
+      </label>
+      <label className="min-w-0">
+        <span className={fieldTitle}>{t("settings-collaborationroles.source")}</span>
+        <select className={pickerInputClass} value={providerId} disabled={busy || !selectedAgent} onChange={(event) => changeSource(event.target.value)}>
+          {!selectedAgent && <option value="">{t("settings-collaborationroles.choose_agent")}</option>}
+          {sources?.map((item) => <option key={item.id} value={item.id}>{sourceLabels.get(item.id)}</option>)}
+        </select>
+      </label>
+    </div>
     <div>
       <span className={fieldTitle}>{t("settings-modelconfiguration.specific_model")}</span>
       <LauncherModelSelect models={list} hasPicker={hasPicker} onReload={reload} model={modelBinding.model} followed={followed}

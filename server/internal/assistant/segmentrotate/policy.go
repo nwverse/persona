@@ -6,26 +6,30 @@
 package segmentrotate
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 const (
 	DefaultIdleMinutes             = 30
 	DefaultTaskBoundaryIdleMinutes = 5
 	DefaultMinCompactions          = 3
-	DefaultMaxItems                = 400
+	DefaultMaxItems                = 1000
 	DefaultMaxTokens               = 0
 	DefaultCooldownMinutes         = 60
 	DefaultFailureCooldownMinutes  = 30
 
+	MinIdleMinutes            = 1
 	MaxIdleMinutes            = 10080
 	MaxMinCompactions         = 1000
 	MaxItemsLimit             = 100000
-	MaxTokensLimit            = 10_000_000_000
+	MaxTokensLimit            = int64(10_000_000_000)
 	MaxCooldownMinutes        = 10080
 	MaxFailureCooldownMinutes = 10080
 	MaxSessionIDs             = 256
@@ -33,9 +37,12 @@ const (
 
 	MaxFailureBackoff = 6 * time.Hour
 	ProbeRetryDelay   = 5 * time.Minute
-	ProbeItemsLimit   = 500
 	SweepTimeout      = 2 * time.Minute
 	BatchKeep         = 7 * 24 * time.Hour
+
+	// ProbeItemsLimit bounds the page read and fits the node's session.items limit.
+	// The history tail can report positions beyond that page.
+	ProbeItemsLimit = 500
 )
 
 type defaultTrueBool struct {
@@ -157,8 +164,8 @@ func normalizeSessionIDList(list []string) []string {
 
 // Validate checks range bounds and fail-closed consistency rules for manager.json.
 func (c Config) Validate() error {
-	if c.idleMinutes != nil && (*c.idleMinutes < 1 || *c.idleMinutes > MaxIdleMinutes) {
-		return fmt.Errorf("assistant.auto_fresh_segment.idle_minutes must be between 1 and %d", MaxIdleMinutes)
+	if c.idleMinutes != nil && (*c.idleMinutes < MinIdleMinutes || *c.idleMinutes > MaxIdleMinutes) {
+		return fmt.Errorf("assistant.auto_fresh_segment.idle_minutes must be between %d and %d", MinIdleMinutes, MaxIdleMinutes)
 	}
 	if c.taskBoundaryIdleMinutes != nil && (*c.taskBoundaryIdleMinutes < 0 || *c.taskBoundaryIdleMinutes > MaxIdleMinutes) {
 		return fmt.Errorf("assistant.auto_fresh_segment.task_boundary_idle_minutes must be between 0 and %d", MaxIdleMinutes)
@@ -237,6 +244,22 @@ func (c Config) Resolve() Policy {
 		p.failureCooldownMinutes = *c.failureCooldownMinutes
 	}
 	return p
+}
+
+// WithSettings applies the owner-facing settings to a copy of the file policy.
+// Omitted overrides inherit the file values or built-in defaults.
+func (c Config) WithSettings(patch assistantwire.AutoFreshSegmentPatch) Config {
+	switch patch.Enabled {
+	case assistantwire.AutoFreshSegmentEnabledOff:
+		c.enabled = false
+	case assistantwire.AutoFreshSegmentEnabledOn:
+		c.enabled = true
+	}
+	c.idleMinutes = cmp.Or(patch.IdleMinutes, c.idleMinutes)
+	c.minCompactions = cmp.Or(patch.MinCompactions, c.minCompactions)
+	c.maxItems = cmp.Or(patch.MaxItems, c.maxItems)
+	c.maxTokens = cmp.Or(patch.MaxTokens, c.maxTokens)
+	return c
 }
 
 // Policy is the resolved runtime configuration for automatic idle and task-boundary fresh-segment rotation.

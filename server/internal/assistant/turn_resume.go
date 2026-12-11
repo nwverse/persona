@@ -169,17 +169,17 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 	default:
 		return // newer input, already answered or a cut page: let normal settle finish/supersede it
 	}
-	if boundary.LastItemID == "" || boundary.LastSeq <= 0 {
+	if boundary.LastItemID() == "" || boundary.LastSeq() <= 0 {
 		s.turnManual(ctx, t, "missing checkpoint identity")
 		return
 	}
-	publicLastItemID := active.ItemID(boundary.LastItemID)
-	ref := fmt.Sprintf("%s#%d", publicLastItemID, boundary.LastSeq)
-	changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq), ref, db.TurnRecoverable, "")
+	publicLastItemID := active.ItemID(boundary.LastItemID())
+	ref := fmt.Sprintf("%s#%d", publicLastItemID, boundary.LastSeq())
+	changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq()), ref, db.TurnRecoverable, "")
 	if err != nil || !changed {
 		return
 	}
-	t.CheckpointSeq, t.CheckpointRef, t.State = int64(boundary.LastSeq), ref, db.TurnRecoverable
+	t.CheckpointSeq, t.CheckpointRef, t.State = int64(boundary.LastSeq()), ref, db.TurnRecoverable
 	ownerGen, stopGen, latest, err := ledger.ConversationTurnControls(ctx, t.Machine, t.Session)
 	if err != nil || latest != t.ClientMsgID {
 		return
@@ -202,7 +202,7 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		"answer_again_after":  publicLastItemID,
 		"owner_client_msg_id": t.ClientMsgID,
 		"owner_text_hash":     t.OwnerTextHash,
-		"checkpoint_seq":      boundary.LastSeq,
+		"checkpoint_seq":      boundary.LastSeq(),
 		"claim_token":         token,
 		"once_id":             "turn-resume-" + token,
 	}
@@ -224,7 +224,7 @@ func (s *Service) recoverOneTurn(ctx context.Context, t db.TurnExecution) {
 		s.logf("turn resume %s: dispatch failed: %v", short(t.Session), callErr)
 		return
 	}
-	s.logf("turn resume %s: dispatched one continuation after %d verified tool calls", short(t.Session), boundary.ToolCalls)
+	s.logf("turn resume %s: dispatched one continuation after %d verified tool calls", short(t.Session), boundary.ToolCalls())
 }
 
 func (s *Service) settleLedgerTurn(ctx context.Context, machine, physicalSession string, failed bool) {

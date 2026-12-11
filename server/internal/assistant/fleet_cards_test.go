@@ -20,6 +20,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -342,8 +343,8 @@ func TestScreenCardWithoutDialogShowsWithoutAPush(t *testing.T) {
 		ft.waitShown("scr_mac_s1", 2*time.Second)
 		// Persona Link's summary lists it, but notifies only the real card, which the phone is pushed for.
 		summary := func() link.Attention {
-			agents, ixs, told := ft.s.fleetInputs()
-			return linkAttention("en", agents, ixs, told)
+			agents, ixs, told := ft.s.fleetLive().FleetInputs()
+			return fleetlive.LinkAttention("en", agents, ixs, told)
 		}
 		if a := summary(); len(a.Items) != 1 || a.Items[0].InteractionID != "scr_mac_s1" || a.Items[0].Notify {
 			t.Fatalf("summary with the placeholder %+v", a)
@@ -491,8 +492,8 @@ func TestScreenCardBackHalfDrawnAfterTheNodeReconnectsIsQuiet(t *testing.T) {
 		// Persona Link: the card read before the dialog matched only by its session (an older card's mark matches so too):
 		// not the user's; the dialog's card back by its own id is, as it rang before the detach.
 		summarized := func() link.AttentionItem {
-			agents, ixs, told := s.fleetInputs()
-			a := linkAttention("en", agents, ixs, told)
+			agents, ixs, told := s.fleetLive().FleetInputs()
+			a := fleetlive.LinkAttention("en", agents, ixs, told)
 			if len(a.Items) != 1 {
 				t.Fatalf("summary %+v", a)
 			}
@@ -2088,26 +2089,38 @@ func TestCodexCardPromptChangedAskedAgainIsAnnounced(t *testing.T) {
 // with its two choices, answered with the keys that pick each, and nothing is pressed until the user picks one.
 // Before, no dialog was read off that screen, so the card offered nothing to choose.
 func TestScreenCardOffersTheBypassConfirmationsChoices(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "screen", "testdata", "claude-2.1.322-bypass-confirm-160.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ft, n := newCardFleet(t, false)
-	n.setScreen(string(b))
-	blockSession(ft, proto.Session{SessionID: "s1"})
-	if got, _ := waitCards(ft.s, 1, 5*time.Second); len(got) != 1 {
-		t.Fatalf("cards %v", got)
-	}
-	ix := ft.s.pendingInteractions()[0]
-	if ix.Kind != proto.IxScreen || ix.Dialog == nil || len(ix.Dialog.Options) != 2 ||
-		ix.Dialog.Options[0].Label != "No, exit" || ix.Dialog.Options[1].Label != "Yes, I accept" {
-		t.Fatalf("card %+v dialog %+v", ix, ix.Dialog)
-	}
-	p, err := screencard.Answer("s1", ix.Dialog, proto.Resolution{Option: ix.Dialog.Options[1].Key})
-	if err != nil || !slices.Equal(p["keys"].([]string), []string{"down", "enter"}) {
-		t.Fatalf("answer %v %v", p, err)
-	}
-	if !strings.HasPrefix(ix.ID, "scr_mac_s1_") || ix.Dialog.Rev == "" {
-		t.Errorf("id %s rev %q", ix.ID, ix.Dialog.Rev)
+	for _, tc := range []struct {
+		file, agent  string
+		labels, keys []string
+	}{
+		{"claude-2.1.322-bypass-confirm-160.txt", "claude", []string{"No, exit", "Yes, I accept"}, []string{"down", "enter"}},
+		{"codex-0.175-rate-limit-picker.txt", "codex", []string{"Switch to example-mini", "Keep current model", "Keep current model (never show again)"}, []string{"2"}},
+	} {
+		b, err := os.ReadFile(filepath.Join("..", "screen", "testdata", tc.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ft, n := newCardFleet(t, false)
+		n.setScreen(string(b))
+		blockSession(ft, proto.Session{SessionID: "s1", Agent: tc.agent})
+		if got, _ := waitCards(ft.s, 1, 5*time.Second); len(got) != 1 {
+			t.Fatalf("cards %v", got)
+		}
+		ix := ft.s.pendingInteractions()[0]
+		if ix.Kind != proto.IxScreen || ix.Dialog == nil || len(ix.Dialog.Options) != len(tc.labels) {
+			t.Fatalf("card %+v", ix)
+		}
+		for i, label := range tc.labels {
+			if ix.Dialog.Options[i].Label != label {
+				t.Fatalf("option %+v", ix.Dialog.Options[i])
+			}
+		}
+		p, err := screencard.Answer("s1", ix.Dialog, proto.Resolution{Option: ix.Dialog.Options[1].Key})
+		if err != nil || !slices.Equal(p["keys"].([]string), tc.keys) {
+			t.Fatalf("answer %v %v", p, err)
+		}
+		if !strings.HasPrefix(ix.ID, "scr_mac_s1_") || ix.Dialog.Rev == "" || ix.DecisionClass != proto.DecisionInPerson {
+			t.Errorf("card %+v", ix)
+		}
 	}
 }

@@ -140,6 +140,9 @@ func TestInboxLocalReadOnlyBashAllowedMatrix(t *testing.T) {
 		{"cat sed sort uniq pipeline", "cat " + filepath.Join(f.repo, "a.txt") + " | sed -n '1,20p' | sort | uniq -c"},
 		{"sed regex with e and r inside slashes", "sed -n '/error/,/end/p' " + filepath.Join(f.repo, "a.txt")},
 		{"sed bracket class and multi -e", "sed -n -e 's/[[:space:]]\\+/ /g' -e '1,10{s/a/b/g;p}' " + filepath.Join(f.repo, "a.txt")},
+		{"sed alternate regex delimiter", `sed -n '\#https://example.com#p' ` + filepath.Join(f.repo, "a.txt")},
+		{"sed join lines with label and branch", `sed ':a;N;$!ba;s/\n/ /g' ` + filepath.Join(f.repo, "a.txt")},
+		{"sed hash comment with command", "sed -n '# extract header\n1,10p' " + filepath.Join(f.repo, "a.txt")},
 		{"find readonly predicates", "find " + f.repo + " -maxdepth 2 -name '*.go' -type f"},
 		{"fd readonly search", "fd -e go lark " + f.repo},
 		{"jq field named env", "jq -r '.env' " + filepath.Join(f.repo, "data.json")},
@@ -148,6 +151,7 @@ func TestInboxLocalReadOnlyBashAllowedMatrix(t *testing.T) {
 		{"go doc", "go doc fmt.Println"},
 		{"timeout prefix with stderr dup", "timeout 10 git -C " + f.repo + " status 2>&1 | head -n 20"},
 		{"ls with dev null redirect", "ls -la " + f.repo + " 2>/dev/null"},
+		{"ls with combined dev null redirect", "ls -la " + f.repo + " &>/dev/null"},
 		{"git branch list", "git -C " + f.repo + " branch -a"},
 		{"git tag list", "git -C " + f.repo + " tag -l"},
 		{"git symbolic-ref read", "git -C " + f.repo + " symbolic-ref --short HEAD"},
@@ -1607,6 +1611,497 @@ func TestInboxReadOnlyBashJQEnvFilterFalsePositives(t *testing.T) {
 			}
 			if dec == "allow" {
 				t.Fatalf("unsafe jq cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashGitTagBranchAndInspectionSubcommands(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanRepo := filepath.Join(f.home, "clean_git_inspect_repo")
+	if err := os.MkdirAll(cleanRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		// git tag read-only listing forms
+		{"git tag bare", "git tag"},
+		{"git tag sort without -l", "git tag --sort=-v:refname"},
+		{"git tag format without -l", "git tag --format='%(refname:short)'"},
+		{"git tag -n", "git tag -n"},
+		{"git tag -n5 with pattern", "git tag -n5 'v1.*'"},
+		{"git tag --merged", "git tag --merged"},
+		{"git tag --merged main", "git tag --merged main"},
+		{"git tag --no-merged main", "git tag --no-merged main"},
+		{"git tag --contains default HEAD", "git tag --contains"},
+		{"git tag --contains HEAD", "git tag --contains HEAD"},
+		{"git tag --no-contains HEAD", "git tag --no-contains HEAD"},
+		{"git tag --points-at HEAD", "git tag --points-at HEAD"},
+		{"git tag -l -- pattern", "git tag -l -- v1.0"},
+		// git branch read-only listing filters
+		{"git branch --merged main", "git branch --merged main"},
+		{"git branch --no-merged origin/main", "git branch --no-merged origin/main"},
+		{"git branch --contains default HEAD", "git branch --contains"},
+		{"git branch --contains HEAD with pattern", "git branch --contains HEAD 'feat/*'"},
+		{"git branch --points-at HEAD", "git branch --points-at HEAD"},
+		{"git branch --sort", "git branch --sort=-committerdate"},
+		{"git branch -l -- pattern", "git branch -l -- feat"},
+		// git worktree / stash / reflog / cherry read-only subcommands
+		{"git worktree list", "git worktree list"},
+		{"git worktree list porcelain", "git worktree list --porcelain -z"},
+		{"git worktree list verbose", "git worktree list -v"},
+		{"git stash list", "git stash list"},
+		{"git stash list -n 5", "git stash list --oneline -n 5"},
+		{"git stash show", "git stash show"},
+		{"git stash show -p --stat", "git stash show -p --stat"},
+		{"git stash show ref", "git stash show 'stash@{0}'"},
+		{"git stash show include-untracked", "git stash show --include-untracked --stat"},
+		{"git reflog bare", "git reflog"},
+		{"git reflog -n 5", "git reflog -n 5"},
+		{"git reflog show HEAD", "git reflog show HEAD"},
+		{"git reflog list", "git reflog list"},
+		{"git reflog exists HEAD", "git reflog exists HEAD"},
+		{"git cherry bare", "git cherry"},
+		{"git cherry -v origin/main", "git cherry -v origin/main"},
+		{"git cherry abbrev", "git cherry --abbrev=7 origin/main HEAD"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("read-only git cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a permission card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		// Tag/branch creation & mutation still blocked
+		{"git tag create", "git tag v1.0"},
+		{"git tag create after --", "git tag -- v1.0"},
+		{"git tag sort with positional", "git tag --sort=-v:refname v1.0"},
+		{"git tag delete with --merged", "git tag --merged -d v1.0"},
+		{"git tag annotate", "git tag -a v1.0 -m release"},
+		{"git branch create", "git branch new-branch"},
+		{"git branch create after --", "git branch -- new-branch"},
+		{"git branch sort with positional", "git branch --sort=-committerdate new-branch"},
+		{"git branch delete with --contains", "git branch --contains -D main"},
+		// Mutating worktree / stash / reflog / cherry / credential operands still blocked
+		{"git worktree bare", "git worktree"},
+		{"git worktree add", "git worktree add ../wt main"},
+		{"git worktree remove", "git worktree remove ../wt"},
+		{"git worktree prune", "git worktree prune"},
+		{"git stash bare", "git stash"},
+		{"git stash push", "git stash push"},
+		{"git stash pop", "git stash pop"},
+		{"git stash apply", "git stash apply"},
+		{"git stash drop", "git stash drop"},
+		{"git stash clear", "git stash clear"},
+		{"git stash show --output", "git stash show --output=/tmp/out"},
+		{"git stash show credential path", "git stash show -- .env"},
+		{"git reflog expire", "git reflog expire --expire=now --all"},
+		{"git reflog delete", "git reflog delete 'HEAD@{0}'"},
+		{"git reflog drop", "git reflog drop main"},
+		{"git reflog write", "git reflog write HEAD abc def msg"},
+		{"git reflog exists credential", "git reflog exists .env"},
+		{"git reflog list extra arg", "git reflog list HEAD"},
+		{"git cherry unknown flag", "git cherry --unknown origin/main"},
+		{"git cherry credential operand", "git cherry .env"},
+		// git remote stays excluded in inbox sessions (could expose credentials in remote URLs)
+		{"git remote -v stays blocked", "git remote -v"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe git cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashRGFindAndGitDiffPlumbing(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanDir := filepath.Join(f.home, "clean_rg_find_git_repo")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		// rg read-only flags matching already-allowed counterparts
+		{"rg short hidden flag", "rg -. needle"},
+		{"rg bundled short hidden flag", "rg -n. needle"},
+		{"rg pretty long flag", "rg --pretty needle"},
+		{"rg max-columns-preview", "rg --max-columns=120 --max-columns-preview needle"},
+		{"rg no-context-separator", "rg -C 2 --no-context-separator needle"},
+		{"rg path-separator space", "rg --path-separator / needle"},
+		{"rg path-separator inline", "rg --path-separator=/ needle"},
+		{"rg buffering flags", "rg --line-buffered --block-buffered needle"},
+		{"rg ignore scope flags", "rg --no-ignore-global --no-ignore-parent --no-require-git needle"},
+		// find read-only flags/actions
+		{"find quit action", "find . -type f -name '*.go' -quit"},
+		{"find leading -E regex mode", "find -E . -maxdepth 2 -regex '.*\\.(go|md)'"},
+		// git diff-* plumbing and diff/log display flags
+		{"git diff-tree recursive name-only", "git diff-tree --no-commit-id --name-only -r HEAD"},
+		{"git diff-tree root stat", "git diff-tree --root --stat HEAD"},
+		{"git diff-index quiet cached", "git diff-index --quiet --cached HEAD"},
+		{"git diff-files name-status", "git diff-files --name-status"},
+		{"git diff no-prefix and -W", "git diff --no-prefix -W HEAD~1 HEAD"},
+		{"git diff function-context and word-diff-regex space", "git diff --function-context --word-diff-regex '[^[:space:]]' HEAD~1 HEAD"},
+		{"git show word-diff-regex inline and no-prefix", "git show --word-diff-regex='[^[:space:]]' --no-prefix HEAD"},
+		{"git log word-diff-regex space", "git log -n 5 --word-diff-regex 'needle'"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("read-only cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a permission card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		{"rg -. with symlink follow -L", "rg -. -L needle"},
+		{"rg -. credential path", "rg -. needle .env"},
+		{"rg --pretty inline value", "rg --pretty=always needle"},
+		{"rg --path-separator missing value", "rg --path-separator"},
+		{"find -E with symlink follow -L", "find -E -L . -type f"},
+		{"find -quit with -delete", "find . -type f -delete -quit"},
+		{"git diff-tree --stdin", "git diff-tree --stdin HEAD"},
+		{"git diff-tree --output", "git diff-tree --output=/tmp/out -r HEAD"},
+		{"git diff-tree credential pathspec", "git diff-tree -r HEAD -- .env"},
+		{"git diff-index --no-index", "git diff-index --no-index a b"},
+		{"git diff-files --ext-diff", "git diff-files --ext-diff"},
+		{"git shortlog --word-diff-regex", "git shortlog --word-diff-regex needle"},
+		{"git shortlog -W", "git shortlog -W"},
+		{"git log -r scoped to diff-tree", "git log -r -n 5"},
+		{"git log --no-commit-id scoped to diff-tree", "git log --no-commit-id -n 5"},
+		{"git diff --no-prefix inline value", "git diff --no-prefix=1 HEAD"},
+		{"git diff --word-diff-regex missing value", "git diff --word-diff-regex"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashEchoBoolChecksumExpandAndDevNullRedir(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanDir := filepath.Join(f.home, "clean_echo_checksum_repo")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanDir, "README.md"), []byte("hello\tworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		// static-literal echo and boolean true/false
+		{"echo plain", "echo hello"},
+		{"echo -n banner before git status", `echo -n "=== status ===" && git status`},
+		{"echo piped to wc", `echo "a b c" | wc -w`},
+		{"grep fallback || true", "grep -q needle README.md || true"},
+		{"bare false", "false"},
+		{"echo --help", "echo --help"},
+		// sha1sum / sha512sum
+		{"sha1sum file", "sha1sum README.md"},
+		{"sha1sum binary tag", "sha1sum -b --tag README.md"},
+		{"sha512sum file", "sha512sum README.md"},
+		{"sha512sum zero", "sha512sum -z --text README.md"},
+		{"sha1sum --version", "sha1sum --version"},
+		{"sha512sum --help", "sha512sum --help"},
+		// expand / unexpand
+		{"expand file", "expand README.md"},
+		{"expand -i -t 4", "expand -i -t 4 README.md"},
+		{"expand --tabs=2", "expand --initial --tabs=2 README.md"},
+		{"unexpand file", "unexpand README.md"},
+		{"unexpand -a -t 4", "unexpand -a -t 4 README.md"},
+		{"unexpand --first-only --tabs 4", "unexpand --first-only --tabs 4 README.md"},
+		{"expand piped", "cat README.md | expand -t 4"},
+		{"expand --help", "expand --help"},
+		{"unexpand --version", "unexpand --version"},
+		// /dev/null append and clobber redirects
+		{"stdout append /dev/null", "echo ok >>/dev/null"},
+		{"fd1 append /dev/null", "echo ok 1>>/dev/null"},
+		{"stderr append /dev/null", "ls 2>>/dev/null"},
+		{"stdout clobber /dev/null", "echo ok >|/dev/null"},
+		{"stderr clobber /dev/null", "ls 2>|/dev/null"},
+		{"all append /dev/null", "ls &>>/dev/null"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("read-only cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a permission card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		{"echo param expansion", "echo $HOME"},
+		{"echo cmd subst", "echo $(id)"},
+		{"echo glob", "echo *"},
+		{"echo redirect to file", "echo hi > out.txt"},
+		{"echo append to file", "echo hi >> out.txt"},
+		{"echo clobber to file", "echo hi >| out.txt"},
+		{"echo all append to file", "echo hi &>> out.txt"},
+		{"fd3 append /dev/null", "echo hi 3>>/dev/null"},
+		{"fd3 clobber /dev/null", "echo hi 3>|/dev/null"},
+		{"true with extra operand", "true extra"},
+		{"false with extra operand", "false extra"},
+		{"sha1sum -c manifest", "sha1sum -c sums.txt"},
+		{"sha1sum --check manifest", "sha1sum --check sums.txt"},
+		{"sha512sum -c manifest", "sha512sum -c sums.txt"},
+		{"sha512sum --check manifest", "sha512sum --check sums.txt"},
+		{"sha1sum secret path", "sha1sum .env"},
+		{"sha512sum ssh key", "sha512sum ~/.ssh/id_rsa"},
+		{"expand missing -t value", "expand -t"},
+		{"expand missing --tabs value", "expand --tabs"},
+		{"expand unknown flag", "expand --unknown README.md"},
+		{"expand secret path", "expand .env"},
+		{"unexpand ssh key", "unexpand ~/.ssh/id_rsa"},
+		{"unexpand inline bool flag", "unexpand --all=1 README.md"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashSedUnbuffered(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanDir := filepath.Join(f.home, "clean_sed_unbuffered_repo")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanDir, "README.md"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"sed -u file", "sed -u 's/hello/hi/g' README.md"},
+		{"sed -nu file", "sed -nu '1,5p' README.md"},
+		{"sed --unbuffered file", "sed --unbuffered 's/hello/hi/g' README.md"},
+		{"sed -u piped", "cat README.md | sed -u -n '1p'"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("read-only sed cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a permission card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		{"sed -ui in-place", "sed -ui 's/a/b/' README.md"},
+		{"sed --unbuffered=1 inline", "sed --unbuffered=1 's/a/b/' README.md"},
+		{"sed -u exec flag", "sed -u 's/a/b/e' README.md"},
+		{"sed -u secret path", "sed -u '1,5p' ~/.ssh/id_rsa"},
+		{"sed -u flag after operand", "sed '1,5p' README.md -u"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe sed cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashGitAtRefFlagsCommandAndNegation(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanDir := filepath.Join(f.home, "clean_git_at_command_repo")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanDir, "README.md"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		// Git @ revision shorthand
+		{"git log @", "git log -1 @"},
+		{"git show @~1", "git show @~1"},
+		{"git diff @~1..@", "git diff @~1..@"},
+		{"git rev-parse @", "git rev-parse @"},
+		{"git rev-parse @{u}", "git rev-parse --abbrev-ref '@{u}'"},
+		{"git rev-list @{upstream}..HEAD", "git rev-list --count '@{upstream}..HEAD'"},
+		{"git log @{push}..@", "git log --oneline '@{push}..@'"},
+		{"git show @:README.md", "git show '@:README.md'"},
+		{"git show @~1:README.md", "git show '@~1:README.md'"},
+		{"git log negated @", "git log --oneline HEAD ^@~3"},
+		// Read-only git log/show/diff flags
+		{"git log rev-list parity flags", "git log --author-date-order --left-only --parents --full-history --no-abbrev --no-notes -n 5"},
+		{"git log min/max parents space and inline", "git log --max-parents 1 --min-parents=1 --right-only --notes -n 5"},
+		{"git diff algorithm histogram inline", "git diff --diff-algorithm=histogram --minimal --renames HEAD~1 HEAD"},
+		{"git diff algorithm patience space", "git diff --diff-algorithm patience --ignore-space-at-eol --ignore-submodules=dirty HEAD~1 HEAD"},
+		{"git diff ignore-matching-lines and -I/-R", "git diff -R -I '^//' --ignore-matching-lines='^#' --color-words HEAD~1 HEAD"},
+		{"git diff stat width flags", "git diff --stat --stat-width=120 --stat-name-width 80 --stat-graph-width=20 --stat-count=50 HEAD~1 HEAD"},
+		{"git show -R and --notes", "git show -R --notes --children --dense --sparse HEAD"},
+		// POSIX command wrapper and lookup forms
+		{"command git status", "command git status"},
+		{"command -- ls -la", "command -- ls -la"},
+		{"command -p rg needle", "command -p rg hello"},
+		{"command -p -- cat file", "command -p -- cat README.md"},
+		{"timeout + command", "timeout 5s command git status"},
+		{"command + timeout", "command timeout 5s git status"},
+		{"command -v git", "command -v git"},
+		{"command -V git rg", "command -V git rg"},
+		// Pipeline exit-status negation (!)
+		{"negated grep", "! grep -q missing README.md"},
+		{"negated git diff --quiet", "! git diff --quiet"},
+		{"negated pipeline with && echo", "! grep -q missing README.md && echo absent"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("read-only cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a permission card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		// Git @ ref guards preserved
+		{"git show @:.env", "git show '@:.env'"},
+		{"git show @~1:.env", "git show '@~1:.env'"},
+		{"git show @:~/.ssh/id_rsa", "git show '@:~/.ssh/id_rsa'"},
+		{"git log @paths.list", "git log @paths.list"},
+		{"git log @/etc/passwd", "git log @/etc/passwd"},
+		{"git show @{10:00}:.env", "git show '@{10:00}:.env'"},
+		{"cat @file still blocked", "cat @README.md"},
+		{"strings @list still blocked", "strings @paths.list"},
+		// Git flag validation guards
+		{"git diff invalid algorithm", "git diff --diff-algorithm=custom HEAD~1 HEAD"},
+		{"git diff --diff-algorithm missing value", "git diff --diff-algorithm"},
+		{"git log --max-parents non-numeric", "git log --max-parents=abc"},
+		{"git diff --stat-width non-numeric", "git diff --stat-width=abc"},
+		{"git diff --ignore-matching-lines missing value", "git diff --ignore-matching-lines"},
+		{"git shortlog -R rejected", "git shortlog -R"},
+		{"git shortlog -I rejected", "git shortlog -I foo"},
+		{"git diff --minimal inline value rejected", "git diff --minimal=1 HEAD"},
+		// POSIX command guards
+		{"command mutating rm", "command rm -rf README.md"},
+		{"command mutating git push", "command git push"},
+		{"command unknown flag", "command -x ls"},
+		{"command empty", "command --"},
+		{"command -v secret path", "command -v ~/.ssh/id_rsa"},
+		{"command -v missing arg", "command -v"},
+		{"command -pv combined rejected", "command -pv git"},
+		{"command cat secret", "command cat ~/.ssh/id_rsa"},
+		// Negation guards
+		{"negated mutating command", "! rm README.md"},
+		{"negated secret read", "! grep -q token ~/.ssh/id_rsa"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
 			}
 		})
 	}

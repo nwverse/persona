@@ -185,8 +185,7 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 		return
 	}
 	cancelClosing := func() {
-		progressEv = taskapp.TerminalEvent{}
-		_, _, _ = s.updateSupervisionLockedAt(ctx, task.ID, now, func(v *Supervision) bool {
+		_, _, progressEv, _ = s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
 			if v.State != reviewClosing {
 				return false
 			}
@@ -195,7 +194,7 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 				v.State = reviewRework
 			}
 			return true
-		})
+		}, nil)
 	}
 	if !recovering {
 		updated, changed, ev, err := s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
@@ -310,10 +309,11 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 			prevDefs = &d
 		}
 		resolved, _, err := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-			Draft:         assistantwire.LaunchDraftInput{Machine: a.MachineID, Todo: task.ID},
-			DraftFn:       launchadapt.DraftFromTimeoutContinue,
-			SpaceDefaults: prevDefs,
-			Caller:        assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			Draft:              assistantwire.LaunchDraftInput{Machine: a.MachineID, Todo: task.ID},
+			DraftFn:            launchadapt.DraftFromTimeoutContinue,
+			SpaceDefaults:      prevDefs,
+			KeepLegacyDefaults: true,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 		})
 		if err != nil {
 			// Original session resumes on its node even if no fresh launcher defaults are configured.
