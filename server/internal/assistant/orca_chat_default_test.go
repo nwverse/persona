@@ -153,7 +153,7 @@ func TestOrcaChatDefaultRoutesPersonStarts(t *testing.T) {
 		}
 		ctx, _ := models.WithLauncherNote(context.Background())
 		out, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "box", Params: p})
-		if err == nil && strings.HasPrefix(stringOf(out["launcher"]), orcaChatLauncherPrefix) {
+		if err == nil && strings.HasPrefix(stringOf(out["launcher"]), "orca-") {
 			t.Errorf("%s: routed to %v", why, out["launcher"])
 		}
 	}
