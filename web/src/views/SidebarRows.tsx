@@ -26,7 +26,7 @@ import { PersonaAvatar } from "./assistant/Persona";
 import type { AgentState, Session } from "../lib/types";
 import { cx, EASE, Menu, SidebarFoldChevron, useMenu, useNow, type MenuItem } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
-import { StateTally, StatusMark } from "../ui/StatusMark";
+import { PersonaProgressOrbit, StateTally, StatusMark } from "../ui/StatusMark";
 import { When } from "../ui/When";
 import { runningWorkflows, workflowLine, workflowShortLine } from "../lib/workflows";
 import { ultracodeMarkShown } from "../lib/ultracode";
@@ -70,6 +70,7 @@ import type { UIColor } from "../lib/extension-ui-v6";
 import { deliverySummary } from "../lib/undelivered";
 import { ListLoading } from "../ui/ListError";
 import { spaceLabel } from "../lib/space-name";
+import { directionHint, type LeaderCounts } from "../lib/direction-names";
 
 function UnseenResultMark({ small = false }: { small?: boolean }) {
   const label = t("sidebar.unseen_result");
@@ -84,17 +85,22 @@ function UnseenResultMark({ small = false }: { small?: boolean }) {
 // its waiting count a badge on it, its state a mark when nothing waits. The shortcut is in its tooltip, not on the row.
 // Its menu (Copy session ID, End…: iOS's long press on the main row) opens on a right click or the menu key.
 // Memoized like SessionRow: a push that leaves the main conversation as it was does not render it again.
-export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, onMenu: menuOf, row = false, leading, unarchivedCount, allChatsOpen = false, onToggleAllChats, reg }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn; /** The first row of Persona chats, pinned (the owner, 2026-12-01), not the head's icon (a phone's drawer keeps that). */ row?: boolean; /** Optional disclosure control rendered inside the row highlight container (wide sidebar Labs main-chat tasks). */ leading?: ReactNode; unarchivedCount?: number; allChatsOpen?: boolean; onToggleAllChats?: (anchor: HTMLElement) => void; reg?: RegFn }) {
+export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, background, onMenu: menuOf, row = false, leading, unarchivedCount, allChatsOpen = false, onToggleAllChats, reg }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The merged tally while the conversation tree is enabled. */ background?: LeaderCounts; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn; /** The pinned row in Persona chats. The drawer uses the compact icon. */ row?: boolean; /** Optional disclosure inside the row highlight container. */ leading?: ReactNode; unarchivedCount?: number; allChatsOpen?: boolean; onToggleAllChats?: (anchor: HTMLElement) => void; reg?: RegFn }) {
   const to: Route = { name: "persona" };
   const st = main ? activityOf(main) : undefined;
-  const pending = waiting ?? main?.pending_interactions ?? 0;
+  const ownMark = st === "working" || st === "needs_you" || st === "unread" ? st : undefined;
+  const directPending = waiting ?? main?.pending_interactions ?? 0;
+  const pending = background?.needs_you ?? directPending;
+  const busy = st === "working" || background?.running === true;
+  const treeEnabled = background !== undefined;
+  const hint = directionHint(background, t);
   const seenMark = useStore((store) => main?.unseen_result ? store.seen[runtimeIdentity(main)] : undefined);
   const execMachine = useStore((store) =>
     main && isSwitchedMachine(main, store.assistant?.machine_id) ? machineWithHub(executionMachineId(main), store.machines) : "",
   );
   const rowDisplay = useSidebarRowDisplay();
-  const result = pending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
-  const description = result ? [t("sidebar.persona_main"), t("sidebar.unseen_result")].join(" · ") : t("sidebar.persona_main");
+  const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
+  const description = [t("sidebar.persona_main"), treeEnabled && busy && stateName("working"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));
@@ -103,15 +109,21 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
     const anchor = e.currentTarget;
     // set to Full page, picked from another place it opens the page the conversation kept over it (#13164)
     go(to, () => pickMainChat(active))(e);
-    if (e.defaultPrevented && main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id);
+    if (e.defaultPrevented && main && directPending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id);
     if (plainClick && onToggleAllChats) onToggleAllChats(anchor);
   };
   const label = t("sidebar.main_chat");
   const pendingLabel = pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : label;
-  const mark = pending > 0 ? (
-    <span aria-hidden className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-label font-semibold text-status-needs-ink tabular-nums">{pending}</span>
-  ) : st === "working" || st === "needs_you" || st === "unread" ? <span aria-hidden className="flex shrink-0"><StatusMark state={st} /></span> : null;
+  const spokenLabel = background?.user_check ? [pendingLabel, directionHint({ needs_you: 0, user_check: background.user_check }, t)].join(" · ") : pendingLabel;
+  const tooltip = pending > 0 || hint ? spokenLabel : chord ? `${label} ${formatChord(chord)}` : label;
+  const hover = main && sidebarRowHover(() => ({ title: sessionTitle(main), session: main, draft, directionId: treeEnabled ? main.session_id : undefined }));
   if (row) {
+    const classicTrailing = pending > 0
+      ? <span aria-hidden className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-label font-semibold text-status-needs-ink tabular-nums">{pending}</span>
+      : ownMark && <span aria-hidden className="flex shrink-0"><StatusMark state={ownMark} /></span>;
+    const treeTrailing = hint
+      ? <span className={cx("min-w-0 shrink-[20] truncate text-submeta tabular-nums", pending > 0 ? "font-medium text-status-needs-ink" : "text-ink-3")}>{hint}</span>
+      : rowDisplay.timestamp && main?.updated_at && <When at={main.updated_at} className="shrink-0 whitespace-nowrap text-submeta text-ink-3" />;
     const anchor = (
       <a
         ref={reg ? reg("persona") : undefined}
@@ -119,14 +131,14 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
         onClick={open}
         data-main-chat-row
         {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
-        {...(main && sidebarRowHover(() => ({ title: sessionTitle(main), session: main, draft })))}
+        {...hover}
         aria-current={active ? "page" : undefined}
         aria-haspopup={onToggleAllChats ? "dialog" : undefined}
         aria-expanded={onToggleAllChats ? allChatsOpen : undefined}
         aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
-        aria-label={pendingLabel}
+        aria-label={spokenLabel}
         aria-description={description}
-        title={pending > 0 ? pendingLabel : chord ? `${label} ${formatChord(chord)}` : label}
+        title={tooltip}
         data-main-waiting={pending > 0 ? pending : undefined}
         className={cx(
           "relative z-10 flex items-center gap-2 rounded-row sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11",
@@ -135,6 +147,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       >
         <span className="relative inline-flex shrink-0">
           <PersonaAvatar size={18} />
+          {treeEnabled && busy && <PersonaProgressOrbit />}
           {result && <span className="absolute -bottom-1 -right-1 flex rounded-full bg-canvas"><UnseenResultMark small /></span>}
         </span>
         <span className="min-w-(--row-title-min) flex-1 truncate text-meta font-medium text-ink">{label}</span>
@@ -148,7 +161,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
             {execMachine}
           </span>
         )}
-        {mark}
+        {treeEnabled ? treeTrailing : classicTrailing}
         {rowDisplay.secondaryHints && unarchivedCount !== undefined && unarchivedCount >= 0 && (
           <span className="shrink-0 text-submeta tabular-nums text-ink-3" title={t("sidebar.unarchived_chat_count", { count: unarchivedCount })}>{unarchivedCount}</span>
         )}
@@ -162,27 +175,31 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       </div>
     );
   }
+  const compactMark = treeEnabled && busy ? "working" : pending === 0 ? ownMark : undefined;
+  const both = pending > 0 && Boolean(compactMark);
   return (
     <a
+      data-compact-main-chat
       href={href(to)}
       onClick={open}
       {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
-      {...(main && sidebarRowHover(() => ({ title: sessionTitle(main), session: main, draft })))}
+      {...hover}
       aria-current={active ? "page" : undefined}
       aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
-      aria-label={pendingLabel}
+      aria-label={spokenLabel}
       aria-description={description}
-      title={pending > 0 ? pendingLabel : chord ? `${label} ${formatChord(chord)}` : label}
+      title={tooltip}
       data-main-waiting={pending > 0 ? pending : undefined}
       className={cx("touch-hit relative flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 active:scale-[0.96]", active ? "bg-hover text-ink" : "text-ink-2 hover:bg-hover hover:text-ink")}
     >
       <Icon name="home" size={16} stroke={1.8} />
       {result && <span className="absolute -bottom-1 -left-1 flex rounded-full bg-canvas"><UnseenResultMark small /></span>}
-      {pending > 0 ? (
-        <span aria-hidden className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-[10.5px] font-semibold text-status-needs-ink tabular-nums shadow-hairline">{pending}</span>
-      ) : st === "working" || st === "needs_you" || st === "unread" ? (
-        <span aria-hidden className="absolute -top-0.5 -right-0.5 flex"><StatusMark state={st} /></span>
-      ) : null}
+      {pending > 0 && (
+        <span data-main-compact-badge aria-hidden className={cx("absolute -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-[10.5px] font-semibold text-status-needs-ink tabular-nums shadow-hairline", both ? "end-0" : "-end-1")}>{pending}</span>
+      )}
+      {compactMark && (
+        <span data-main-compact-status className={cx("absolute flex", both ? "bottom-0.5 end-0.5" : "-top-0.5 -end-0.5")}><StatusMark state={compactMark} label={false} /></span>
+      )}
     </a>
   );
 });
@@ -504,6 +521,8 @@ type SessionRowProps = { menuLabel?: string; /** The mark at the start of a row 
   hideTitleDetail?: boolean;
   /** Optional leading control (such as a direction fold chevron) rendered inside the unified row highlight container. */
   leading?: ReactNode;
+  /** The direction or conversation that supplies the row's progress preview. */
+  directionId?: string;
   /** Quiet fallback subtitle (e.g. Highlights reason label) shown only when no draft or active rowLine is present. */
   subline?: string;
   /** Optional plain-click callback (e.g. toggling DerivedChatsPopover beside a Persona conversation row). */
@@ -529,7 +548,7 @@ export function isSplitStagePath(pathname: string, base?: string): boolean {
   return parse(stripBase(pathname, base)).name === "split";
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, subline, onRowClick, hasPopover = false, popoverOpen = false, pinned = false, noNativeDrag = false }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, pinned = false, noNativeDrag = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -764,7 +783,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
       {...sidebarRowHover(() => ({
         title: displayTitle, session: s, titleDetail: hideTitleDetail ? undefined : displayTitle !== title ? title : sessionTitleDetail(s, preferTab),
-        draft, working: leadActive, tab: associatedTab || structuralTabHint,
+        draft, working: leadActive, tab: associatedTab || structuralTabHint, directionId,
       }))}
       onMouseEnter={unified ? undefined : () => hover(k)}
       onFocus={unified ? undefined : () => hover(k)}

@@ -127,5 +127,13 @@
   "nav_rail_side": "メッセージの目印の位置",
   "nav_rail_side_hint": "チャットの端にある目印を押すと、自分が送ったメッセージへ移動できます。初期設定では右側にあります。このブラウザにのみ適用されます。",
   "nav_rail_side_right": "右側",
-  "nav_rail_side_left": "左側"
+  "nav_rail_side_left": "左側",
+  "sidebar_conversation_tree": "サイドバーでタスクとエージェントを展開",
+  "sidebar_conversation_tree_hint": "オンにすると、メインチャットや固定していない会話でも進捗リングや内部タスク・エージェントの展開、ホバー時の進捗プレビューを表示します。既定はオフで、このブラウザのみに保存されます。",
+  "sidebar_conversation_tree_preview": "サイドバーのプレビュー",
+  "sidebar_conversation_tree_preview_pinned": "コミュニティガーデン",
+  "sidebar_conversation_tree_preview_recent": "週末のハイキング計画",
+  "sidebar_conversation_tree_preview_plain": "図書館に行く",
+  "sidebar_conversation_tree_preview_task": "集合時間を決める",
+  "sidebar_conversation_tree_preview_agent": "天気予報を確認する"
 }

@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { contrast, MIN_TEXT_CONTRAST } from "./extension-theme";
+import { contrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST, pageToken } from "./extension-theme";
 import { ACCENT_PRESETS, accentTokens, PRESET_COLORS } from "./look";
 import { TONES } from "./tone";
 import { pageTokens } from "../../page-tokens";
@@ -419,4 +419,14 @@ describe("inverted-surface source guard", () => {
     );
     expect(offenders).toEqual([]);
   });
+});
+
+it.each(["light", "dark"] as const)("keeps titles, metadata and the progress arc readable on selected %s rows", (scheme) => {
+  for (const tone of TONES) {
+    const background = pageToken("hover-2", scheme, tone);
+    for (const role of ["ink", "ink-2", "ink-3", "status-needs-ink"]) {
+      expect(contrast(pageToken(role, scheme, tone), background), `${tone}: ${role}`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+    }
+    expect(contrast(pageToken("orange", scheme, tone), background), tone).toBeGreaterThanOrEqual(MIN_ROLE_CONTRAST);
+  }
 });

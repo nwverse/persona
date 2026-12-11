@@ -670,6 +670,22 @@ body {
 .sidebar-direction:has(> [data-sidebar-trailing="plain"], > [data-direction-drag-handle] > [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
 .sidebar-direction:has(> [data-sidebar-trailing="menu"], > [data-direction-drag-handle] > [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
 @utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
+:root { --sidebar-disclosure: 20px; --sidebar-persona-orbit: 22px; }
+.sidebar-conversation-disclosure { inline-size: var(--sidebar-disclosure); }
+.sidebar-conversation-children {
+  position: relative;
+  padding-inline-start: calc(var(--sidebar-disclosure) + var(--sidebar-indent));
+}
+.sidebar-conversation-children::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--spacing) * 1.5 + var(--sidebar-disclosure) / 2);
+  border-inline-start: 1px solid var(--line);
+  opacity: .65;
+  pointer-events: none;
+}
+@media (hover: hover) { .sidebar-conversation-children:hover::before { opacity: 1; } }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -1126,6 +1142,14 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--mark-color); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] {
+  --mark-color: var(--orange);
+  --mark-spin-size: var(--sidebar-persona-orbit);
+  position: absolute;
+  inset: calc((18px - var(--sidebar-persona-orbit)) / 2);
+  margin: 0;
+  pointer-events: none;
+}
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */
 .state-tally { display: inline-flex; align-items: center; gap: 6px; }
