@@ -36,8 +36,8 @@ func asksForOutputInspection(text string) bool {
 		"review the screenshot", "check the screenshot", "verify the screenshot", "screenshot review",
 		"visual verification", "verify the ui", "verify the visual", "review the ui", "check the ui",
 		"does it look", "ready for acceptance", "accept the task", "verify the task", "task acceptance",
-		"验收", "确认截图", "查看截图", "看一下截图", "检查截图", "视觉验收", "界面验收", "验收任务", "确认效果",
-		"スクリーンショット", "見た目を確認", "画面を確認", "UIを確認", "受け入れ確認", "タスクを検証",
+		"验收", "确认截图", "查看截图", "看一下截图", "检查截图", "视觉验收", "界面验收", "验收任务", "确认效果", // i18n-ignore: matches owner input
+		"スクリーンショット", "見た目を確認", "画面を確認", "UIを確認", "受け入れ確認", "タスクを検証", // i18n-ignore: matches owner input
 	}
 	for _, p := range phrases {
 		if strings.Contains(text, p) {
@@ -51,7 +51,7 @@ func asksForDeliveryDecision(text string) bool {
 	text = strings.ToLower(text)
 	for _, p := range []string{
 		"ready to ship", "ready for release", "ready to release", "ship it", "release it", "approve delivery",
-		"可以上线", "是否上线", "发布吗", "交付验收", "リリースして", "出荷して",
+		"可以上线", "是否上线", "发布吗", "交付验收", "リリースして", "出荷して", // i18n-ignore: matches owner input
 	} {
 		if strings.Contains(text, p) {
 			return true
@@ -92,6 +92,68 @@ func contextViewHasImage(raw []byte) bool {
 		return false
 	}
 	return walk(value)
+}
+
+// Raw ask parsing below is unexported; the root only passes the original JSON and receives a
+// ready error skeleton, so no new exported record enters the library's domain API.
+type rawAskQuestion struct {
+	Question  string `json:"question"`
+	Body      string `json:"body"`
+	Recommend string `json:"recommend"`
+	Options   []struct {
+		Label string `json:"label"`
+	} `json:"options"`
+}
+
+type rawAskArgs struct {
+	TodoID        string           `json:"todo_id"`
+	WhyOwner      string           `json:"why_owner"`
+	DecisionScope string           `json:"decision_scope"`
+	ContextView   json.RawMessage  `json:"context_view"`
+	Questions     []rawAskQuestion `json:"questions"`
+}
+
+func parseRawAsk(raw []byte) (rawAskArgs, bool) {
+	var a rawAskArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return a, false
+	}
+	return a, true
+}
+
+// AskUserTodoID extracts the optional task link without making the caller parse the ask schema
+// twice in the root package. Invalid JSON was already rejected by the main argument parser.
+func AskUserTodoID(raw []byte) string {
+	a, _ := parseRawAsk(raw)
+	return strings.TrimSpace(a.TodoID)
+}
+
+// AskUserRedirect returns a task_review replacement when this parsed ask is a linked acceptance
+// or task-output inspection decision, and "" for every ordinary/unrelated question.
+func AskUserRedirect(raw []byte, taskHasDecisionEvidence bool) string {
+	a, ok := parseRawAsk(raw)
+	if !ok {
+		return ""
+	}
+	var text strings.Builder
+	var options []string
+	headline, recommend := "", ""
+	for i, q := range a.Questions {
+		text.WriteString(q.Question)
+		text.WriteByte('\n')
+		text.WriteString(q.Body)
+		text.WriteByte('\n')
+		if i == 0 {
+			headline, recommend = q.Question, q.Recommend
+			for _, o := range q.Options {
+				options = append(options, o.Label)
+			}
+		}
+	}
+	if !RedirectAskUser(strings.TrimSpace(a.TodoID), a.WhyOwner, a.DecisionScope, text.String(), a.ContextView, taskHasDecisionEvidence) {
+		return ""
+	}
+	return TaskReviewSkeleton(a.TodoID, headline, recommend, options)
 }
 
 // TaskReviewSkeleton returns an actionable, English task_review replacement. Values copied

@@ -81,6 +81,23 @@ func FixEnglish(code string) string {
 	}
 }
 
+// PreflightError turns deterministic refusals into the root tool error. The review was not
+// committed and no previous decision was superseded.
+func PreflightError(refused []string) error {
+	if len(refused) == 0 {
+		return nil
+	}
+	return fmt.Errorf("visual_evidence rejected before the review was committed; no review, state change, superseded decision or new card was saved:\n%s\nCorrect the call and retry task_review", strings.Join(refused, "\n"))
+}
+
+// PreflightNotice summarizes preview-backed deterministic failures without blocking the decision.
+func PreflightNotice(warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	return "\n\nVisual evidence preflight warning (the decision still proceeds because each item has a usable preview_url): " + strings.Join(warnings, "; ")
+}
+
 // Preflight reads unresolved local screenshots before a needs_user review is committed.
 // A deterministic failure blocks only when that item would otherwise have no usable image or
 // preview. A valid img_key makes its path irrelevant; a valid preview keeps the decision
