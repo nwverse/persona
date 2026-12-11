@@ -1,25 +1,28 @@
-package assistant
+package models
 
 import (
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func (p *modelProfileProposal) bindingsCardDiff(l i18n.Lang) *settings.CardDiff {
-	profile := p.after.Name
+// ModelProfileBindingsCardDiff is what a settings approval card shows of a change to model profile id's bindings (#29493):
+// a group per changed purpose or launcher field, the last with the save-only note; nil for a change it does not cover,
+// which keeps the card's ordinary summary. It moved here from the assistant root (#7891).
+func ModelProfileBindingsCardDiff(l i18n.Lang, id string, beforeProfile, afterProfile ModelProfile, changed []string) *settings.CardDiff {
+	profile := afterProfile.Name
 	if profile == "" {
-		profile = p.id
+		profile = id
 	}
 	var groups []settings.CardDiffGroup
-	for _, field := range p.changed {
+	for _, field := range changed {
 		switch {
 		case strings.HasPrefix(field, "purposes."):
 			purpose := strings.TrimPrefix(field, "purposes.")
-			before, hadBefore := p.before.Purposes[purpose]
-			after, hasAfter := p.after.Purposes[purpose]
+			before, hadBefore := beforeProfile.Purposes[purpose]
+			after, hasAfter := afterProfile.Purposes[purpose]
 			group := settings.CardDiffGroup{Title: profile + " · " + purpose, Fields: bindingCardFields(l, before, after)}
 			beforeMode, afterMode := bindingCardMode(l, before, hadBefore), bindingCardMode(l, after, hasAfter)
 			if beforeMode != afterMode {
@@ -32,7 +35,7 @@ func (p *modelProfileProposal) bindingsCardDiff(l i18n.Lang) *settings.CardDiff 
 			if dot < 1 {
 				return nil
 			}
-			before, after := models.ModelProfileCardValues(l, field, p.before, p.after)
+			before, after := ModelProfileCardValues(l, field, beforeProfile, afterProfile)
 			groups = append(groups, settings.CardDiffGroup{Title: profile + " · " + remainder[:dot], Fields: []settings.CardDiffField{
 				settings.DiffField(strings.ReplaceAll(remainder[dot+1:], "_", " "), before, after),
 			}})
@@ -47,18 +50,18 @@ func (p *modelProfileProposal) bindingsCardDiff(l i18n.Lang) *settings.CardDiff 
 	return settings.NewCardDiff(l, groups)
 }
 
-func bindingCardMode(l i18n.Lang, binding ModelBinding, exists bool) string {
+func bindingCardMode(l i18n.Lang, binding assistantwire.ModelBinding, exists bool) string {
 	switch {
 	case !exists:
 		return i18n.T(l, "assistant-settings_tool.none")
-	case binding == (ModelBinding{}):
+	case binding == (assistantwire.ModelBinding{}):
 		return i18n.T(l, "assistant-settings_tool.model_binding_default")
 	default:
 		return settings.DiffLabel(l, "configured")
 	}
 }
 
-func bindingCardFields(l i18n.Lang, before, after ModelBinding) []settings.CardDiffField {
+func bindingCardFields(l i18n.Lang, before, after assistantwire.ModelBinding) []settings.CardDiffField {
 	var fields []settings.CardDiffField
 	for _, field := range []struct{ label, old, next string }{
 		{"provider", before.Provider, after.Provider},

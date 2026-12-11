@@ -316,10 +316,7 @@ func TestMeetingPurposesProtectTheirProviders(t *testing.T) {
 	refused := func(name string, names ...string) {
 		t.Helper()
 		w := request(s, http.MethodDelete, "/api/v1/launchers/"+name, "")
-		want := i18n.T(l, "assistant-models_launchers.err_in_use", i18n.Args{"uses": names[0]})
-		if len(names) > 1 {
-			want = i18n.T(l, "assistant-models_launchers.err_in_use", i18n.Args{"uses": names[0] + i18n.T(l, "assistant-models_launchers.list_sep") + names[1]})
-		}
+		want := i18n.T(l, "assistant-models_launchers.err_in_use", i18n.Args{"uses": strings.Join(names, i18n.T(l, "assistant-models_launchers.list_sep"))})
 		if w.Code != http.StatusConflict || errorOfL1(t, w.Body.Bytes()) != want {
 			t.Fatalf("deleting %s: %d %s; want 409 %q", name, w.Code, w.Body.String(), want)
 		}
@@ -344,10 +341,11 @@ func TestMeetingPurposesProtectTheirProviders(t *testing.T) {
 	if w := modelRequest(s, http.MethodPatch, "kb", `{"revision":0,"provider":"launcher.api1"}`); w.Code != http.StatusOK {
 		t.Fatalf("Information processing's provider: %d %s", w.Code, w.Body.String())
 	}
-	if got := uses("api1"); !slices.Equal(got, []string{kbName, minutes}) {
-		t.Fatalf("uses of Information processing's explicit provider: %v; want %q and %q", got, kbName, minutes)
+	background := []string{kbName, PurposeName(l, "inbox.triage"), PurposeName(l, "agent.delegate"), PurposeName(l, PurposeTranslate), minutes}
+	if got := uses("api1"); !slices.Equal(got, background) {
+		t.Fatalf("uses of Information processing's explicit provider: %v, want %v", got, background)
 	}
-	refused("api1", kbName, minutes)
+	refused("api1", background...)
 
 	if got := uses("room-only"); len(got) != 0 {
 		t.Fatalf("before the room is given it: %v", got)

@@ -946,7 +946,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         if (
           !el?.closest("[data-uil-slot]") &&
           !el?.closest('[data-testid="uil-preview-saved-prompts"]') &&
-          !el?.closest('[data-testid="uil-preview-conv-menu-trigger"]')
+          !el?.closest('[data-testid="uil-preview-conv-menu-trigger"]') &&
+          !el?.closest('[data-testid="uil-preview-hover-card-trigger"]') &&
+          !el?.closest('[data-testid="uil-preview-usage-popover-trigger"]')
         ) {
           setRegionPopover(null);
         }
@@ -990,7 +992,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       setScene("chat");
     } else if (region.id === "core/navigation.sidebar-conversation-menu") {
       setScene("chat");
-    } else if (region.id.startsWith("core/navigation.sidebar")) {
+    } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
       setFormFactor("regular");
       setScene("chat");
     } else {
