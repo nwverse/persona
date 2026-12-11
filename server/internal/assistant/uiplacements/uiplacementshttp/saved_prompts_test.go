@@ -38,7 +38,9 @@ func TestPrivateSavedPromptPlacementInventoryFitsOneRow(t *testing.T) {
 	if err := store.PutSetting(t.Context(), saved.PromptsKey, prompts); err != nil {
 		t.Fatal(err)
 	}
-	preview := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	previewResponse := call(http.MethodGet, nil)
+	preview := response[assistantwire.UIPlacementState](t, previewResponse, http.StatusOK)
+	recommendationBytes := len(encode(t, preview.Recommendation))
 	if preview.Layout.Revision != original.Layout.Revision || len(preview.Effective[0].Entries) != 0 {
 		t.Fatalf("recommendation changed the accepted layout: %+v", preview.Layout)
 	}
@@ -49,7 +51,7 @@ func TestPrivateSavedPromptPlacementInventoryFitsOneRow(t *testing.T) {
 	targets := make([]assistantwire.UIPlacementConfirmation, len(entries))
 	for i, entry := range entries {
 		if entry.ID.String() != "saved-prompt/fill_draft/"+prompts[i].ID ||
-			entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web"}) ||
+			entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web", "android", "harmony", "ios", "macos"}) ||
 			entry.Visibility != assistantwire.UIPlacementVisibilityMore {
 			t.Fatalf("unexpected placement for %s: %+v", prompts[i].ID, entry)
 		}
@@ -77,17 +79,83 @@ func TestPrivateSavedPromptPlacementInventoryFitsOneRow(t *testing.T) {
 	for batch := range slices.Chunk(edits, maxOperations) {
 		revision = response[assistantwire.UIPlacementReceipt](t, patch(revision, batch...), http.StatusOK).Layout.Revision
 	}
-	accepted := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	acceptedResponse := call(http.MethodGet, nil)
+	accepted := response[assistantwire.UIPlacementState](t, acceptedResponse, http.StatusOK)
 	if got := accepted.Effective[0].Entries; len(got) != len(entries) || slices.ContainsFunc(got, func(e assistantwire.UIPlacementEntry) bool {
 		return e.Visibility != assistantwire.UIPlacementVisibilityHidden
 	}) {
 		t.Fatalf("the inventory and all of its overrides did not survive: %d entries", len(got))
 	}
 	row, _ := store.Raw(settingKey(preview.Layout.Owner))
-	if len(row) == 0 || len(row) > maxRecordBytes || bytes.Contains(row, []byte("private-prompt")) || bytes.Contains(row, []byte("📝")) {
-		t.Fatalf("layout exceeded its limit or stored prompt content (%d bytes)", len(row))
+	if len(row) == 0 || len(row) > maxRecordBytes {
+		t.Fatalf("full inventory: setting %d bytes (budget %d)", len(row), maxRecordBytes)
 	}
-	t.Logf("%d prompts of %d characters and %d overrides fit in one %d-byte layout row", len(prompts), saved.PromptTextMax, len(edits), len(row))
+	for _, data := range [][]byte{row, previewResponse.Body.Bytes(), acceptedResponse.Body.Bytes()} {
+		if bytes.Contains(data, []byte("private-prompt")) || bytes.Contains(data, []byte("📝")) {
+			t.Fatal("placement data contained a prompt name or text")
+		}
+	}
+	t.Logf("%d maximum-length prompts with %d hosts each and %d overrides: recommendation %d bytes, layout row %d bytes, GET %d bytes",
+		len(prompts), len(entries[0].Binding.Hosts), len(edits), recommendationBytes, len(row), acceptedResponse.Body.Len())
+}
+
+func TestPrivateSavedPromptPlacementKeepsAcceptedWebBinding(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "assistant", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+	const id assistantwire.UIPlacementID = "saved-prompt/fill_draft/sp1"
+	const path = "/api/v1/managers/assistant/navigation/placements"
+	const hub = "example-hub"
+	if err := store.PutSetting(t.Context(), saved.PromptsKey, []saved.Prompt{{ID: "sp1", Name: "Draft", Text: "Write a draft."}}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := assistantwire.UIPlacementLayout{
+		Owner:    assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindAssistantPrivate, HubScope: hub, ManagerID: "assistant"},
+		Revision: "accepted-before-upgrade",
+		Baseline: []assistantwire.UIPlacementBucket{{Scope: "global", RegionID: privateComposer, Entries: []assistantwire.UIPlacementEntry{{
+			ID: id, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: "more",
+		}}}},
+		Overrides: []assistantwire.UIPlacementBucket{{Scope: "web:regular", RegionID: privateComposer, Entries: []assistantwire.UIPlacementEntry{{
+			ID: id, Visibility: "pinned",
+		}}}},
+	}
+	key, original := settingKey(legacy.Owner), encode(t, legacy)
+	store.SetRaw(key, original)
+	read := func() assistantwire.UIPlacementState {
+		return response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, hub, "full", nil), http.StatusOK)
+	}
+	before := read()
+	if raw, _ := store.Raw(key); !bytes.Equal(raw, original) || before.Layout.Revision != legacy.Revision {
+		t.Fatal("the expanded recommendation rewrote the accepted private layout")
+	}
+	requireWebOnly := func(state assistantwire.UIPlacementState) {
+		t.Helper()
+		for _, host := range []string{"android", "harmony", "ios", "macos"} {
+			if got := placementsOn(state.Effective, "regular", privateComposer, host); len(got) != 0 {
+				t.Fatalf("the accepted regular binding expanded to %s: %v", host, got)
+			}
+		}
+		if got := placementsOn(state.Effective, "web:regular", privateComposer, "web"); !slices.Equal(got, []string{id.String() + "=pinned"}) {
+			t.Fatalf("the existing Web override changed: %v", got)
+		}
+	}
+	requireWebOnly(before)
+	req := assistantwire.UIPlacementPatch{
+		Owner: legacy.Owner, Revision: legacy.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: legacy.Revision, RecommendationDigest: before.Recommendation.Digest,
+			Confirmed: []assistantwire.UIPlacementConfirmation{{
+				Target: assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: privateComposer, ID: id},
+				Leaf:   assistantwire.UIPlacementLeafBinding,
+			}},
+		}},
+	}
+	response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, path, hub, "full", encode(t, req)), http.StatusOK)
+	after := read()
+	requireWebOnly(after)
+	if got := placementsOn(after.Effective, "ios:compact", privateComposer, "ios"); !slices.Equal(got, []string{id.String() + "=more"}) {
+		t.Fatalf("the adopted iOS binding = %v, want More", got)
+	}
 }
 
 func TestPrivateSavedPromptPlacementLookupFailureKeepsTheLayout(t *testing.T) {

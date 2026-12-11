@@ -20,7 +20,7 @@ const cases: [string, Item, boolean][] = [
   ["another conversation's (conversation_send)", u(1, relay), false],
   ["a task notice", u(1, notice), false],
   ["a scheduled run (⏰)", u(1, followup), false],
-  ["one the hub marks injected", u(1, "x", { injected: { kind: "system", state: "lost_tasks", line: "node 重启过" } }), false],
+  ["one the hub marks injected", u(1, "x", { injected: { kind: "system", state: "lost_tasks", line: "助手所在电脑上的 Persona 重启过" } }), false],
 ];
 
 const render = (it: Item) => {
