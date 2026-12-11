@@ -678,6 +678,11 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 	if err := ctx.Err(); err != nil {
 		return toast("error", clip(oneLine(err.Error()), 80))
 	}
+	if a.Str("a") == "todo_confirm" {
+		actCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
+		defer cancel()
+		return h.todoConfirmationAction(actCtx, api, set, appID, chat, a)
+	}
 	if a.Str("a") == "meeting_attendance" {
 		actCtx, cancel := context.WithDeadline(ctx, callbackDeadline)
 		defer cancel()

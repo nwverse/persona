@@ -3015,6 +3015,35 @@ event carries `answer_delivery: "codex_answer_gone"`.
 
 For mail, see "Mail API" below. For the HTTP error format and optional fields, see "Error body" above.
 
+
+### Source-idempotent personal to-dos and pre-creation confirmation
+
+- `POST /api/v1/todos/from-source` (extension scope `todos.write`) accepts
+  `{source, source_key, title, notes?}` and returns `{todo_id, created}`. The manager database,
+  authenticated owner/extension identity, and `source` scope the key. Concurrent requests and retries
+  return the first ordinary personal to-do. Later payloads do not overwrite it. The source claim and
+  to-do are committed in one database transaction. Deleting the to-do leaves the claim intact: replay
+  returns 410 rather than recreating an item the owner removed.
+- `POST /api/v1/bots/feishu/todo-confirmations` (explicit scope `decisions.raise`) accepts the
+  same fields plus optional RFC 3339 `expires_at` (default 24 hours, maximum seven days). It stores a
+  confirmation and sends a card only to the paired owner's private Feishu/Lark Bot chat. It creates
+  **no to-do**. Retrying a matching source reuses the request; changed content or pairing returns 409.
+- `GET /api/v1/bots/feishu/todo-confirmations/{id}` (same scope) returns
+  `{id, state, expires_at, todo_id?}` only to the original caller. States are `pending`,
+  `accepting`, `accepted`, `rejected`, and `expired`. Ignoring, rejecting, or expiring a
+  pending request creates no to-do. There is no HTTP acceptance endpoint.
+- Acceptance requires the official Bot connection, matching application, paired owner, and that
+  owner's private chat. Group chats are refused even when enabled for other Bot features. A callback
+  cannot substitute a title, source, or owner: it resolves the stored request. Acceptance is durably
+  recorded before calling the same source-idempotent create path; duplicate callbacks return the
+  existing result. If that create fails, the owner can press Add again. A request accepted before
+  expiry can finish on retry after expiry; a still-pending request cannot be accepted at expiry.
+
+These routes do not change `POST /api/v1/decisions`: that existing flow intentionally keeps a decision
+as a to-do. The Go extension SDK exposes `CreateSourceTodo`, `RequestTodoConfirmation`, and
+`GetTodoConfirmation`. User-visible to-do creation remains opt-in through extension authorization
+or the owner's explicit private-chat acceptance.
+
 ### To-do list projection (#22313)
 
 `GET /api/v1/todos?fields=list` returns summaries for list surfaces. It works with the plain list, `closed_limit`, and
