@@ -202,7 +202,7 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	const inbox assistantwire.UIPlacementRegionID = "core/inbox.list-toolbar"
 	const overview assistantwire.UIPlacementRegionID = "core/overview.header"
 	const scope assistantwire.UIPlacementScope = "web:regular"
-	// Freeze previously accepted entries across both catalog expansions.
+	// Freeze previously accepted entries across the catalog expansions.
 	legacy := assistantwire.UIPlacementLayout{
 		Owner:    assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"},
 		Revision: "accepted-before-upgrade",
@@ -252,8 +252,8 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 		scope assistantwire.UIPlacementScope
 		host  string
 	}{
-		{"web:compact", "web"}, {scope, "web"}, {"android:compact", "android"},
-		{"harmony:compact", "harmony"}, {"ios:compact", "ios"}, {"ios:regular", "ios"}, {"macos:regular", "macos"},
+		{"web:compact", "web"}, {scope, "web"}, {"android:compact", "android"}, {"android:regular", "android"},
+		{"harmony:compact", "harmony"}, {"harmony:regular", "harmony"}, {"ios:compact", "ios"}, {"ios:regular", "ios"}, {"macos:regular", "macos"},
 	} {
 		record := uiplacementsadapt.Record{Stored: original}
 		oldView, err := uiplacementsadapt.Project(record, oldRecommendation, tc.scope)
@@ -361,5 +361,31 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	}
 	if got := placementsOn(effective, "web:compact", preview, "web"); !slices.Equal(got, []string{"core/files.edit=pinned"}) {
 		t.Errorf("regular Web adoption changed compact Web preview: %v", got)
+	}
+
+	// Phase 5 already offered Edit on Web. Confirm the native binding and its menu default on iPhone alone.
+	iosEdit := assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: preview, ID: "core/files.edit"}
+	revision = get().Layout.Revision
+	patch(revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: iosEdit, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: iosEdit, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	})
+	after := get()
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		host  string
+		want  string
+	}{
+		{"ios:compact", "ios", "core/files.edit=more"},
+		{"ios:regular", "ios", ""},
+		{"web:compact", "web", "core/files.edit=pinned"},
+		{scope, "web", "core/files.edit=hidden core/files.archive-entry-download=pinned"},
+	} {
+		if got, want := placementsOn(after.Effective, tc.scope, preview, tc.host), strings.Fields(tc.want); !slices.Equal(got, want) {
+			t.Errorf("%s preview after native adoption = %v, want %v", tc.scope, got, want)
+		}
 	}
 }

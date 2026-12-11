@@ -1563,6 +1563,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   visual_answers_lane2b?: boolean;
   /** Reuse dependency build caches between Git worktrees Labs toggle; off by default and absent from older managers. */
   worktree_build_cache?: boolean;
+  /** Separate chats and dispatched/local work in the sidebar Labs toggle; off by default and absent from older managers. */
+  sidebar_derived_nav?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];
