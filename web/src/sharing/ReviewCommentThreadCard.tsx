@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { formatDate, t } from "../i18n";
 import { Button, cx, Pill, type PillTone } from "../ui/atoms";
+import { Icon } from "../ui/icons";
 import { Field, inputClass, Segmented, textareaClass } from "../views/assistant/parts";
 import "./review-share.css";
 import {
@@ -131,49 +132,58 @@ export function ReviewCommentThreadCard({
     <article
       data-review-thread-id={comment.id}
       data-highlighted={highlighted || undefined}
-      className={cx("review-thread flex flex-col gap-2 rounded-card bg-surface px-3.5 py-3 text-meta", highlighted && "review-thread-highlighted")}
+      className={cx("review-thread flex flex-col gap-1.5 px-3 py-3 text-meta", highlighted && "review-thread-highlighted")}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-label">
+      {/* who, when and where the thread stands: one line, the state at its end (as the public page draws it) */}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-label">
         <strong className="text-ink">{comment.author_name}</strong>
         {comment.author_role === "owner" && <Pill size="sm" tone="accent">{lbl("owner_badge")}</Pill>}
-        {comment.invite_label && (
+        {comment.invite_label && comment.invite_label !== comment.author_name && (
           <Pill size="sm" tone="outline" data-review-invite-badge="">{lbl("comment_via_invite", { label: comment.invite_label })}</Pill>
         )}
-        <Pill size="sm" tone={STATUS_TONE[status]}>{lbl(`status_${status}`)}</Pill>
-        <span className="ml-auto text-submeta text-ink-3 tabular-nums">{fmtTime(comment.created_at)}</span>
+        <span className="text-submeta text-ink-3 tabular-nums">{fmtTime(comment.created_at)}</span>
+        <Pill size="sm" tone={STATUS_TONE[status]} className="ml-auto">{lbl(`status_${status}`)}</Pill>
       </div>
 
+      {/* the quoted words as one line (all of them once the thread is the one in focus); a click shows them in the text */}
+      {comment.quote_text ? (
+        <button
+          type="button"
+          className={cx("review-center-quote", highlighted && "review-center-quote-open")}
+          title={secLabel}
+          onClick={() => onSelectSection?.(comment.section_key, comment)}
+          data-review-comment-quote
+        >
+          {comment.quote_text}
+        </button>
+      ) : null}
       {onSelectSection ? (
         <button
           type="button"
-          className="w-fit max-w-full truncate text-left text-submeta text-accent-ink hover:underline"
+          className="w-fit max-w-full truncate text-left text-submeta text-ink-3 hover:text-accent-ink"
           title={comment.section_key}
           onClick={() => onSelectSection(comment.section_key, comment)}
         >
           {lbl("section_label", { section: secLabel })}
         </button>
       ) : (
-        <span className="truncate text-submeta text-ink-2" title={comment.section_key}>{lbl("section_label", { section: secLabel })}</span>
-      )}
-
-      {comment.quote_text && (
-        <blockquote className="review-share-quote whitespace-pre-wrap [overflow-wrap:anywhere]" data-review-comment-quote>
-          {comment.quote_text}
-        </blockquote>
+        <span className="truncate text-submeta text-ink-3" title={comment.section_key}>{lbl("section_label", { section: secLabel })}</span>
       )}
 
       <div className="whitespace-pre-wrap [overflow-wrap:anywhere] text-meta leading-relaxed text-ink">{comment.body}</div>
 
       {(comment.resolution_note || comment.resolved_in_snapshot_id) && (
-        <div className="rounded-control bg-inset px-2.5 py-2 text-label text-ink-2">
-          <div className="font-medium text-ink">{lbl("fix_note_label")}</div>
-          {comment.resolution_note && <p className="mt-0.5 whitespace-pre-wrap">{comment.resolution_note}</p>}
+        <div className="review-center-note">
+          <Icon name="check" size={13} />
+          <div className="min-w-0">
+          {comment.resolution_note && <p className="whitespace-pre-wrap">{comment.resolution_note}</p>}
           {comment.resolved_in_snapshot_id && (
-            <div className="mt-1 text-submeta text-ink-3">
+            <div className="text-submeta text-ink-3">
               {lbl("fix_snapshot_label")}:{" "}
               {otherSnapshots.find((s) => s.id === comment.resolved_in_snapshot_id)?.title ?? comment.resolved_in_snapshot_id}
             </div>
           )}
+          </div>
         </div>
       )}
 

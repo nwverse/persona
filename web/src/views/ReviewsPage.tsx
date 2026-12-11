@@ -591,6 +591,12 @@ export function ReviewsPage({
         }
       }
       target?.scrollIntoView?.({ behavior: scrollBehavior(), block: "center" });
+      if (target) {
+        target.classList.remove("review-center-flash");
+        void target.offsetWidth;
+        target.classList.add("review-center-flash");
+        window.setTimeout(() => target?.classList.remove("review-center-flash"), 1500);
+      }
     },
     [detail],
   );
@@ -782,7 +788,7 @@ export function ReviewsPage({
               {/* The document and its comments side by side once the pane is wide enough (a container query: the sidebar and
                   the list take their share first); narrower, one column with the comments first, the work this page is for. */}
               <div className="@container/review flex min-h-0 flex-1 flex-col">
-              <div className="grid min-h-0 flex-1 grid-cols-1 content-start overflow-y-auto @4xl/review:grid-cols-[minmax(0,1fr)_400px] @4xl/review:content-stretch @4xl/review:overflow-hidden">
+              <div className="grid min-h-0 flex-1 grid-cols-1 content-start overflow-y-auto @4xl/review:grid-cols-[minmax(0,1fr)_440px] @4xl/review:content-stretch @4xl/review:overflow-hidden">
                 <section className="order-2 px-4 py-4 sm:px-5 @4xl/review:order-none @4xl/review:min-h-0 @4xl/review:overflow-y-auto @4xl/review:border-r @4xl/review:border-line" aria-label={lbl("center_doc_heading")}>
                   {commentedSections.length > 0 && (
                     <div className="mb-3 flex flex-wrap items-center gap-1.5" role="group" aria-label={lbl("center_commented_sections")}>
@@ -835,15 +841,16 @@ export function ReviewsPage({
 
                   <TabPanel idBase={tabsID} id={tab} className="flex-1 p-3 @4xl/review:min-h-0 @4xl/review:overflow-y-auto">
                     {commentTab && (
-                      <div className="flex flex-col gap-3">
-                        <p role="note" className="review-share-untrusted text-submeta text-ink-3">
+                      <div className="flex flex-col">
+                        <p role="note" className="review-share-untrusted mb-1 text-submeta text-ink-3">
                           <Icon name="shield" size={12} />
                           <span>{lbl("untrusted_warning")}</span>
                         </p>
                         {visibleThreads.length === 0 ? (
                           <div><Empty icon="chat" title={lbl("comments_empty")} /></div>
                         ) : (
-                          visibleThreads.map((g) => (
+                          <div className="flex flex-col divide-y divide-line">
+                          {visibleThreads.map((g) => (
                             <ReviewCommentThreadCard
                               key={g.comment.id}
                               reviewId={activeReview.id}
@@ -862,7 +869,8 @@ export function ReviewsPage({
                               }}
                               onHandoffComment={handleHandoffComment}
                             />
-                          ))
+                          ))}
+                          </div>
                         )}
                       </div>
                     )}
