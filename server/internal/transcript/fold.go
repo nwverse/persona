@@ -165,6 +165,7 @@ func foldWorkKeeping(items []proto.Item, latestPage bool, opening map[int]bool) 
 		} else {
 			it := fold(items[i:j])
 			it.Fold.Tasks = foldTaskSnapshots(items[i:j], taskUses)
+			it.Fold.PlanSnapshot = lastPlanSnapshot(items[i:j])
 			it.Fold.Images = ViewedImages(items[i:j], taskUses)
 			it.Fold.ToolViews = FoldToolViews(items[i:j], taskUses)
 			it.Fold.SupervisionUser = supervisionUserAction(items[i:j], taskUses)

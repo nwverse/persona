@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 )
 
 // memSettingsCAS is an in-memory Revisioned settings store with compare-and-swap, enough for the delayed-wait
@@ -117,6 +118,49 @@ func fanoutDocWaits(t *testing.T, c *Component) []DelayedWait {
 		}
 	}
 	return out
+}
+
+func TestMarkScheduledDispatchWatchingPersistsBaselineError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  string
+	}{
+		{name: "previous error", err: "API Error: previous turn"},
+		{name: "captured empty error", err: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newDeferredWakeComponent(t)
+			w := DelayedWait{ID: "wait-baseline", Kind: DelayedScheduledDispatch, Claim: "claim-baseline", Dispatch: &ScheduledRunDispatch{}}
+			if err := c.UpdateDelayedWaits(t.Context(), func(doc *DelayedWaitDoc) (bool, error) {
+				doc.Waits = append(doc.Waits, w)
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			run := ScheduleRun{ID: "run-baseline", At: now, Of: now, MachineID: "server", SessionID: "chat-1"}
+			baseline := scheduledrun.NewBaseline("old", true, &tc.err)
+			if err := c.markScheduledDispatchWatching(t.Context(), w.ID, w.Claim, run, "server", "", false, "", 0, baseline); err != nil {
+				t.Fatal(err)
+			}
+			doc, err := c.ReadDelayedWaits(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(doc.Waits) != 1 || doc.Waits[0].Dispatch == nil || doc.Waits[0].Dispatch.BaselineTurnErrorHash == nil {
+				t.Fatalf("persisted dispatch lost baseline error evidence: %+v", doc.Waits)
+			}
+			want := baseline.PreviousTurnErrorHash()
+			if want == nil {
+				t.Fatal("test baseline lost its error fingerprint")
+			}
+			if got := *doc.Waits[0].Dispatch.BaselineTurnErrorHash; got != *want {
+				t.Fatalf("persisted baseline error hash = %q, want %q", got, *want)
+			} else if tc.err != "" && got == tc.err {
+				t.Fatal("persisted the raw turn error instead of its fingerprint")
+			}
+		})
+	}
 }
 
 // Schedule layer: one unclaimed wait per (sender, target); an earlier wake_by deadline shortens the shared

@@ -431,20 +431,6 @@ func notStarted(t Todo) bool {
 	return len(t.Agents) == 0 && t.Responsible == nil && !t.isConcern()
 }
 
-// leaderSessions finds the sessions of the tasks' agents as the apps get them, asking each machine once; reached says,
-// by to-do id, whether every machine its agents are on answered.
-func (s *Service) leaderSessions(ctx context.Context, tasks []Todo) (triageLookup, map[string]bool) {
-	lists, reached := s.agentSessionLists(ctx, tasks)
-	return func(machine, id string) (proto.Session, bool) {
-		for _, c := range lists[machine] {
-			if c.SessionID == id {
-				return c, true
-			}
-		}
-		return proto.Session{}, false
-	}, reached
-}
-
 // agentSessionLists are the session lists, by machine, of the machines the tasks' active agents are on, each asked
 // once; reached says, by to-do id, whether every machine its agents are on answered.
 func (s *Service) agentSessionLists(ctx context.Context, tasks []Todo) (map[string][]proto.Session, map[string]bool) {

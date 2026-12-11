@@ -72,7 +72,8 @@ const ANCHORED_CATEGORIES = {
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
-    "orchestration-policy", "claude-interactive", "model-led-bundle", "triage", "triage-decide", "triage-auto-continue",
+    "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim",
+    "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [

@@ -2,11 +2,17 @@
   "version": 1,
   "esbuildVersion": "0.28.2",
   "tsconfigSha256": "7a4f9c666ce2aabd39c7b37a3893ce108e8ceadb2cc1b81d67e1a148b68739ea",
-  "buildScriptSha256": "f68743663c0ef720a2d1597d4051002ad53a5430cd674f2e4b221a4fc7d8a43f",
+  "buildScriptSha256": "6c1dcb45bc6c9f01e383cefe4e792c8a0e63acec941d06d1d709567571bf2497",
   "typeDeclarations": {
-    "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b"
+    "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
+    "src/types/turn-lifecycle-dependencies.d.ts": "37c0d0467f4ff345b8ef269f5a8b0d03d3e1ef663ba2aaa2ee7c8caeb9e2dfa4"
   },
   "files": {
+    "src/acp.js": {
+      "srcSha256": "5431bfc3965ba8350c5caa6c96dfb23ee97a6ca26504a5e8a75970b7571ecef5",
+      "out": "lib/acp.js",
+      "outSha256": "05b52d54f8d2fb8f79925e0c51a4df25f1723d2dd8f5425ffc6b8097bb6140db"
+    },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
       "out": "lib/cold-history.js",
@@ -37,6 +43,11 @@
       "out": "lib/models.js",
       "outSha256": "33d57ade278e867377805adbe0b4f7495c618ec5caf4126690cae429cbadf8db"
     },
+    "src/prompt-session.ts": {
+      "srcSha256": "0e441ff41e2dd2082ef2e7f808c7500693fe5e6331b97f1ec4a4b217568dbd59",
+      "out": "lib/prompt-session.js",
+      "outSha256": "0f002655191345e7797464c6e65a360ba89d3f42794876affdd01d720dbc6d22"
+    },
     "src/remote-agent.ts": {
       "srcSha256": "c16dcc5704ff0d644d4df5e2d116923fdcdd71ff420337e06cbb8bf59ac6dcfa",
       "out": "lib/remote-agent.js",
@@ -66,6 +77,11 @@
       "srcSha256": "aaed58a54450248c8008f4f09767d0b92107a97063ae2cde73ac96170c42bbb6",
       "out": "lib/summary-db.js",
       "outSha256": "cdf38334c3d61d486994960cf083e489e1f263774066bade9002ab0570253a60"
+    },
+    "src/turn-lifecycle.ts": {
+      "srcSha256": "f73b4efac2f81d0d813ef75112abad45672e8514be355cd3ad899bad11b01bb9",
+      "out": "lib/turn-lifecycle.js",
+      "outSha256": "41af220edf720e767ccd730e38b0d1a600b27f4fef02fac1012239801dca0ad9"
     },
     "src/usage.ts": {
       "srcSha256": "1a7fb50749675238bb31cc9a21e700035df0d961cf9e060cbc4c4c8d26a90cbe",

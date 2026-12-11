@@ -25,7 +25,7 @@ import (
 )
 
 // Opt-in idle/night-shift direction autopull and low-watermark repository replenishment
-// for model_led orchestration. Core state, persistence, turn-mark tracking, policy checks,
+// under autonomous orchestration. Core state, persistence, turn-mark tracking, policy checks,
 // prompt builders, and self-check projection live in server/internal/assistant/autopull.
 
 const (

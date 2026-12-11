@@ -33,6 +33,25 @@ func A2ATerminal(state string) bool {
 	return state == "completed" || state == "failed" || state == "canceled"
 }
 
+// NoteUnlistedWait advances the grace clock for a confirmed-unlisted receipt. A zero timestamp starts the wait;
+// only a continuous wait of at least grace expires it. Callers must first confirm absence with the live node.
+func NoteUnlistedWait(since *time.Time, now time.Time, grace time.Duration) (started, expired bool) {
+	if since.IsZero() {
+		*since = now
+		return true, false
+	}
+	return false, now.Sub(*since) >= grace
+}
+
+// ClearUnlistedWait forgets a confirmed-unlisted wait once the destination is listed again.
+func ClearUnlistedWait(since *time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	*since = time.Time{}
+	return true
+}
+
 // ValidA2AID validates an A2A identifier (message_id, task_id, context_id, cursor).
 func ValidA2AID(id string) bool {
 	return id != "" && len(id) <= 200 && strings.IndexFunc(id, func(r rune) bool {
