@@ -1389,6 +1389,12 @@ export const Composer = memo(function Composer({
                       <span className="tabular-nums">{overflowMeter.label}</span>
                     </button>,
                   );
+                } else if (id === "core/composer.permission-mode" && leading) {
+                  items.push(
+                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
+                      {leading}
+                    </span>,
+                  );
                 }
               }
               return items.length ? items : undefined;
@@ -1742,7 +1748,7 @@ export const Composer = memo(function Composer({
               {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
             </button>
           )}
-          {leading}
+          {composerPlacements.showPermissionMode && leading}
           {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
           <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
           {(() => {

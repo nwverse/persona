@@ -18,6 +18,8 @@ type modelEvaluator struct {
 	c       *Component
 	ctx     context.Context
 	overlay map[string]assistantwire.ModelBinding
+	// An override command reads its records together with their database revisions.
+	readRecord func(string) (ModelRecord, error)
 
 	// Launcher edits also migrate records for purposes absent from today's catalog. The enumerated records are
 	// complete, and fallback inputs must be readable before the edit can commit.
@@ -69,6 +71,8 @@ func (e modelEvaluator) definition(id string) (ModelPurpose, error) {
 func (e modelEvaluator) record(id string) (r ModelRecord, err error) {
 	if e.persisted != nil {
 		r = e.persisted.records[id]
+	} else if e.readRecord != nil {
+		r, err = e.readRecord(id)
 	} else {
 		r, err = e.c.ModelRecord(e.ctx, id)
 	}
@@ -157,7 +161,7 @@ func (e modelEvaluator) parentBinding(p ModelPurpose, parent string, path []stri
 	b, err := e.resolve(parent, path)
 	if err == nil && p.LaunchForm() == "headless" && e.c.desktopAppProvider(e.ctx, b.Provider) {
 		// A desktop app's launcher cannot run a headless conversation.
-		return assistantwire.ModelBinding{Provider: LauncherProvider("claude"), ConfigDir: b.ConfigDir}, Mc(e.c.RequestCtxLang(e.ctx), "source_desktop_fallback"), nil
+		return assistantwire.ModelBinding{Provider: LauncherProvider("claude"), ConfigDir: b.ConfigDir}, modelDesktopFallback, nil
 	}
 	return b, parent, err
 }

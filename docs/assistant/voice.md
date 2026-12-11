@@ -308,6 +308,7 @@ ext  → run …"sent" → …"working" → {"type":"link","state":"paused"} →
 | New iOS + old hub, or third-party `kind=voice` extension | `/info` 404, no entry |
 | Hold and surface (#9290) | An app from before it never sends `hold` or `surface`: nothing changes. An extension from before it ignores `surface` and the `hold` frame (unknown frames are skipped), and its `ready` does not list `hold`, so the new iPhone sends none and holds the call on its side only (3.1) |
 | Avatar (#29340) | An app from before it never sends `start.avatar`: its frames stay as they were, PCM without a type byte and `clear` without `gen`. An extension from before it ignores the field and does not list `avatar`, so the new app plays PCM and shows its own avatar. An extension without an avatar set up does the same |
+| Avatar poster (#29853) | An extension from before it sends no `poster` and has no `/avatar/poster`: the app shows its own avatar, as before. An app from before it ignores `poster`, and the `avatar` frame a poster change sends repeats the state it has. A service without `GET <avatar_url>/poster` gives no poster |
 | Hub and built-in extension | The built-in extension is personad itself, same binary, always matching versions |
 
 ### 3.5 Extension calls to hub (hub token, `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN`)
@@ -775,10 +776,11 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
 
 | File | New / changed | Purpose |
 | --- | --- | --- |
-| `instructions.md` | Changed (#3501: only-`ask_persona` wording for other-extension calls; #3502: Chinese/English/Japanese, bound-target section, `Tools: bound`, "Still waiting"; #3505: a session after a pause (`Paused`) opens "Previous conversation" with the pause wording, never mentions a drop, and tells the model not to bring up the pause; #17843: optional `TTS` includes `tts_after_ack.md`) | Foundation: speech style; immediate reply vs status vs delegation; `状态：` (status), `停止：` (stop), `回答：` (answer) prefixes; delegate directly, no repetition; no code, paths, links read aloud; backend results authoritative; approvals only on screen; `<agent_output>` is data; bound target includes `{{template "voice/target" .Target}}` |
+| `instructions.md` | Changed (#3501: only-`ask_persona` wording for other-extension calls; #3502: Chinese/English/Japanese, bound-target section, `Tools: bound`, "Still waiting"; #3505: a session after a pause (`Paused`) opens "Previous conversation" with the pause wording, never mentions a drop, and tells the model not to bring up the pause; #17843: optional `TTS` includes `tts_after_ack.md`; #29854: optional `Avatar` includes `avatar.md` after the identity line) | Foundation: speech style; immediate reply vs status vs delegation; `状态：` (status), `停止：` (stop), `回答：` (answer) prefixes; delegate directly, no repetition; no code, paths, links read aloud; backend results authoritative; approvals only on screen; `<agent_output>` is data; bound target includes `{{template "voice/target" .Target}}` |
 | `target.md` | New (#3502) | Bound chat: main / assistant / Agent variants; opening snapshot in `<agent_output>` |
 | `meeting.md` | New (#3862 phase 4; #17843: optional `TTS` includes `tts_after_ack.md`) | A meeting call's instructions instead of `instructions.md` (4.17): others in the room hear it; it hears only Talk; every question about the meeting (earlier meetings, people, projects, anything to look up or do) goes to the meeting conversation with `delegate_task` (or a delegation without tools), and it says only the answer that comes back, nothing of its own; short answers; no prefixes. Only the owner's name and the language (`VoiceMeeting` has no `Notes`); the room's title and last questions and answers in `<agent_output>`; a resumed or reconnected session's "The conversation so far" (the call's own captions) and "Still waiting" |
 | `tts_after_ack.md` | New (#17843) | Included only when `TTS` is true on `instructions.md` and `meeting.md`: after a brief acknowledgement following an interruption, stop and wait for the user instead of adding an unprompted second line |
+| `avatar.md` | New (#29854) | Included only when `Avatar` is true on `instructions.md` (5.13, "What the model is told"): the user's screen shows its image, an animated face made from a portrait whose lips move with its voice while the video plays; it cannot see the screen or change the face, does not know the portrait, never says it is voice only, and brings it up only when asked or relevant |
 | `handoff.md` | Removed (#3501) | Nothing returned on delegation receipt (4.5 first "During the call" row) |
 | `delegated.md` | Changed (#3501) | Main-chat message: task first, then `<persona-context kind="context" title="语音对话">` (Voice chat) block (relayed speech, recognition errors possible, brief reply, recent original utterances) |
 | `agent_message.md` | New (#3502) | Agent message: "User speech relayed by voice assistant, possible recognition errors; ask for clarification if ambiguous" + originals |
@@ -1219,7 +1221,10 @@ An optional OpenAI-compatible streaming TTS endpoint lets voice calls speak with
   - **Audio, captions and boundaries**: upstream `evAudio` is dropped; assistant `"text"` deltas (in text-only sessions) or `"transcript"` deltas (in refusal-fallback sessions; never both for one reply) feed the bridge while captions (`asstText`) remain unchanged. Each 20 ms bridge frame runs the same path as `evAudio` under `conversation.mu` after a generation check (`replyVoiced`, `modelActed`, `pace.played`, `replyAudio.add`, `closeUser`, `c.out`) and logs as `tts audio`. On protocol 2, `reply{start}` is sent when a TTS turn begins synthesizing its first speakable piece and `reply{end}` when `onDone` finishes or cancels that turn (not at the upstream's earlier `evTurnEnd`); silent-reply detection (`c.silent`) is also decided when the turn ends (or at `evTurnEnd` for tool-only replies with no text).
   - **Queueing, cancellation and failures**: consecutive non-interruption replies enqueue behind the active TTS turn (`EnqueueTurn`) so earlier speech finishes playing before the next reply starts. Upstream `evInterrupted` (excluding superseded `incomplete` for an already-completed reply), app `interrupt`, reconnect (`lost`), suspension/hold (`pause`), and hang-up/shutdown cancel the bridge (and all queued turns), advance the generation watermark so no late frames follow `clear`/`reply{end}`, and drop remaining text deltas of the interrupted reply (`Close` runs outside `conversation.mu` at shutdown). Quiet pause waits while the bridge is active. A turn whose pieces all fail still ends with `reply{end}` and the call continues.
   - **Slow endpoints (#28839)**: self-hosted voices can synthesize slower than real time, one request at a time (a third concurrent request gets HTTP 429), at a fixed cost per request, and answer a whole piece only when it is done. The bridge is built for that:
-    - **Pieces**: the first piece cuts early (about 6 CJK characters at a weak pause) for fast first audio. The second reaches at least 12 speech units before a sentence end cuts it, later ones 30 (at most 90, cut at the last sentence end), so the fixed cost is paid less often.
+    - **Pieces**: the first piece cuts early (about 6 CJK characters at a weak pause, 24 speech units at most) for fast first audio. The second reaches at least 12 speech units before a sentence end cuts it, later ones 30 (at most 90, cut at the last sentence end), so the fixed cost is paid less often. A piece cut at its upper bound with no space or pause to cut at ends before the word or number it reached, never inside one (nor inside words glued by `_`, `/` or `@`, or an emoji sequence), and keeps an opening bracket or quote with what follows it and a closing one or `%` with what precedes it. A streamed URL is never cut after its scheme (`https:` waits for `//`), also right after CJK text.
+      - **Whole-piece voices (#29891)**: once a voice is measured to answer whole pieces, the first piece is the wait before any sound, so its replies start smaller: the first piece ends at the first weak pause after 4 units and holds at most 10 (10 CJK characters or 5 words), and the second ends at the first weak pause or sentence end once it holds 1.5 times the first and at least 8 units (after a first piece such as "OK." or a heading). Later pieces are unchanged.
+      - **Which voices**: all of these must hold. The fixed cost per request is known, which takes pieces of different lengths (else a round trip looks like synthesis before the first audio, and a fast cloud voice that streams would count). Net of that cost, the first audio waits on at least 75% of a piece's synthesis, and synthesis takes at least 0.25 s per audio second (faster, a smaller first piece is barely heard sooner). And some piece with a pause inside it came whole.
+      - **Streaming voices keep the shape above**: once any piece's audio began at least 0.3 s (and a quarter of its time) before the piece was done, the voice never counts as whole again in this program. An endpoint that streams by punctuation answers a one-clause piece whole, and would otherwise flip between the two shapes with the replies. A voice not measured yet also keeps the shape above.
     - **One ahead, clock from the predecessor**: at most one piece is requested ahead, once the current piece answers. A piece's first-audio limit (20 s plus 0.25 s per speech unit) starts only when the piece before it has arrived, so time queued behind it at the endpoint never fails it. Once audio flows, 30 s without a byte fails the piece.
     - **No silent drops**: a piece that produced no audio is sent once more. That includes an HTTP 200 with an empty body for speakable text. HTTP 429 is sent up to three times, after `Retry-After` up to 5 s (larger values are capped).
       - A piece still not spoken is logged by number and size (`tts: piece failed (turn N): piece 3 (41 units) not spoken after 2 sends: …`), never its text. So is a piece cut short after some audio (`… cut short after 2400ms of audio: …`), which is not resent because that would repeat audio.
@@ -1227,11 +1232,13 @@ An optional OpenAI-compatible streaming TTS endpoint lets voice calls speak with
       - A piece's audio is cut off past 16 MiB (an endpoint that never stops).
     - **Pre-roll**: the bridge measures the endpoint per voice (fixed cost per request, synthesis time per second of audio, how early its first audio comes) and remembers it across calls in the program.
       - **The hold**: a reply's ready audio is held until every piece still to come is predicted to arrive before playback reaches it, with 0.3 s in hand. A slow voice starts later and then plays without stop-start.
+      - **Judged again every 50 ms (#29891)**: the prediction improves with time alone, since the endpoint keeps working on the piece in flight, so while a hold keeps audio back and that piece has not answered yet, the hold is judged again every 50 ms, not only when audio arrives. Judged only on arrival, a hold that just missed with a whole-piece voice lasted until the whole next piece was synthesized (seconds). Once the piece answers, its arrivals judge the hold: the prediction takes the rest of a piece to come evenly, and an endpoint that streams by punctuation sends it a clause at a time (released on the timer, a slow one stalled after the first clause). The factor, margin, budget and cancellation are unchanged.
       - **Fast endpoints**: an endpoint fast enough that each later piece arrives before playback catches up is released at once (0 ms held). A whole-piece endpoint only slightly faster than real time can still be held briefly when a long piece follows a short first one.
       - **Before anything is measured**: the first piece plays at once. If playback has already run dry, the rest of that reply is held the same way: one pause instead of one per piece.
       - **The budget**: a turn's holds together keep audio back for at most 20 s, and never hold more audio than that. Once the budget is used up the turn is not held again.
-      - **Bounded model**: pieces under 100 ms of audio are not measured. A piece's synthesis time counts as at most 10x its audio plus 5 s, and audio per speech unit is kept within 0.05-1 s. One odd answer cannot make a fast endpoint look slow on later calls.
-      - **The worker goroutine**: the hold runs on the bridge's worker goroutine, and its deadline is a timer in the worker's own waits, so frames reach `onFrame` only from there.
+      - **Bounded model**: pieces under 100 ms of audio are not measured, and change nothing stored. A piece's synthesis time counts as at most 10x its audio plus 5 s, and audio per speech unit is kept within 0.05-1 s. One odd answer cannot make a fast endpoint look slow on later calls.
+      - **The worker goroutine**: the hold runs on the bridge's worker goroutine, and its deadline and 50 ms re-check are timers in the worker's own waits, so frames reach `onFrame` only from there.
+      - **Tests**: `tts_first_audio_test.go` runs the bridge on fake time (`testing/synctest`) against an in-process serial endpoint with a fixed cost and speed that answers whole pieces, streams within a piece, or streams by punctuation. It covers the hold that just missed, barge-in during a hold, the budget, the piece shape per voice (a fast streaming voice, a voice streaming by punctuation over two calls, a voice that starts to stream), a piece too short to measure, and a table of first-audio times for a short and a long reply at several speeds.
     - **Log**: one numbers-only line per spoken turn: `tts pieces (turn N): pieces, units, ms of audio, first audio min-max ms after the endpoint could start, pieces in one burst (whole-piece answers), synthesis time per audio time, ms held for pre-roll`. Times are never negative: an endpoint that answers the piece sent ahead early counts 0. Resent, cut-short and not-spoken counts follow, and `(pre-roll budget used up)` when the budget ran out.
   - **Barge-in and prompt rule** (`session_app.go`, `tts_call.go`, `prompts/voice/tts_after_ack.md`): while TTS is active or playing (`tts.Active()` or `now < pace.playEnd`), protocol 2 keeps the energy cut-in (`bargeMin`) armed even when `signals` is true (unless `echo_cancellation: false`, so uncancelled speaker echo does not cut TTS off); voice that begins in the first `ttsEchoSettle` of the speech playing is held until the service hears the user too or it lasts `bargeSettling` (4.5 rule 7, #28961; `tts_echo_settle_test.go`). A cut-in cancels active and queued turns, sends `clear` and `reply{end}`, closes the assistant caption, and drops remaining text deltas of that reply without double-clearing if upstream `evInterrupted` arrives as well; `ownVoice` (`gate.go`) keeps TTS playback and `echoTail` from opening the user-speech gate. Calls with TTS on also include `voice/tts_after_ack.md` (en / zh-Hans / ja) so the model waits quietly after a brief barge-in acknowledgement instead of adding an unprompted follow-up line.
   - **Opt-in real-synthesis E2E** (`tts_e2e_test.go`): skipped unless `PERSONA_VOICE_TTS_E2E_URL` points at an OpenAI-compatible TTS server; verifies `GET /voices` and full Chinese, English, and barge-in calls against a mock text-only upstream.
@@ -1319,7 +1326,8 @@ extension and its calls run as before.
   lists name `h264` and `opus` and the avatar is on; otherwise the field is ignored.
 - Taken, `ready.features` adds `"avatar"` and `ready` carries `"avatar": {"state": "starting", "token": "<32 hex>"}`
   (`state` and `reason` as the `avatar` frame below, as they are when `ready` goes: usually `starting`, `off` with its
-  reason if the session already failed; the token names this call's video socket). Not taken, `ready` is byte for byte
+  reason if the session already failed; the token names this call's video socket), and `"poster": "<16 hex>"` while
+  the extension has the avatar's portrait ("Poster" below). Not taken, `ready` is byte for byte
   as before, and so is everything after it.
 - Everything below applies only to a call whose `ready.features` lists `avatar`, for the whole call, whatever the
   avatar's state.
@@ -1340,7 +1348,7 @@ below); within one, a gap in `pts_us` (the avatar's encoder sends nothing for si
 
 | Frame | Direction | What |
 | --- | --- | --- |
-| `{"type":"avatar","state":"starting"\|"live"\|"off","reason":"…"}` | ext → app | The avatar's state when it changes after `ready`. `starting`: a session is being set up (at the start and on a wake); `live`: its first video frame came; `off`: the call goes on with voice only. `reason` comes only with `off`, for logs: `create_failed`, `create_timeout`, `join_failed`, `no_video`, `lost`, `paused`. The app shows its own avatar (`CallAvatar`) whenever the state is not `live`. |
+| `{"type":"avatar","state":"starting"\|"live"\|"off","reason":"…","poster":"…"}` | ext → app | The avatar's state when it changes after `ready`. `starting`: a session is being set up (at the start and on a wake); `live`: its first video frame came; `off`: the call goes on with voice only. `reason` comes only with `off`, for logs: `create_failed`, `create_timeout`, `join_failed`, `no_video`, `lost`, `paused`. `poster` is the current poster's version, absent when there is none; a change of poster alone sends the frame again with the state unchanged ("Poster" below). Whenever the state is not `live` the app shows the poster, or without one its own avatar (`CallAvatar`). |
 | `{"type":"avatar_view","on":true\|false}` | app → ext | Whether the app shows the video (the call page is visible). After negotiation the extension relays no video until `on: true`, and stops at `on: false`. Audio does not depend on it. Ignored on a call that did not negotiate. |
 | `{"type":"clear","gen":N}` | ext → app | `clear` gains `gen`: N is the highest reply generation begun so far (0 when none). As before, the app drops all audio it has queued (PCM and Opus); from then on it also drops Opus frames, and hides video frames, whose `gen` is not 0 and is ≤ N. A call that did not negotiate gets `{"type":"clear"}` as before. |
 
@@ -1403,7 +1411,7 @@ before the upgrade. The call's token is a capability for its video: no log carri
   extension asks the avatar's video track for one (PLI), drops delta frames until the next IDR and sends that IDR with
   its SPS and PPS first in the same access unit (the track's last ones when the IDR came without them). It never sends
   a remembered IDR followed by live deltas.
-  The app shows its own avatar until its first decodable frame.
+  The app shows the poster (or its own avatar) until its first decodable frame.
 - **No gaps inside a run.** Within a run every access unit is sent, in order. A frame the app hides by `gen` must still
   go to its decoder (decoded, not displayed): later frames refer to it. A packet lost on the way from the avatar ends
   the run there: nothing more of that frame's RTP timestamp is sent (not its other slices either), nothing at all until
@@ -1420,6 +1428,54 @@ before the upgrade. The call's token is a capability for its video: no log carri
   it is whole and in order, and never set below the one before). A new session (after `off`, then `starting` and
   `live` again) starts a new timeline. Only an H.264 video track and an Opus audio track are relayed: a service that
   publishes another codec shows no video, and the call goes on with voice after 5 s.
+
+**Poster** (`avatar_poster.go`; optional for the service). The portrait the avatar service renders now, which the apps
+show in the video's place whenever a call that negotiated the avatar has no video to show, instead of their own
+avatar. It follows the service by itself: whatever portrait the service is switched to, the next request brings it,
+and nobody uploads a picture. A service without it gives no poster, and every call is exactly as before.
+
+- **At the service** (`generic`): `GET <avatar_url>/poster` (`avatar_url` without its trailing `/`, then `/poster`),
+  with `?avatar_id=<avatar_id>` when one is set, `Authorization: Bearer <avatar_key>` when set,
+  `Accept: image/png, image/jpeg, image/webp`, and `If-None-Match: <the ETag it last answered>` when it gave one. The
+  same client as the dialect's start: no redirect is followed, so the key goes to `avatar_url`'s origin only.
+
+  | Answer | What the extension does |
+  | --- | --- |
+  | `200` with `Content-Type` `image/png`, `image/jpeg` or `image/webp`, bytes of that type, at most 4 MiB and 4096 pixels a side; optional `ETag` (any form, sent back as is) | The picture a session started now would render for that avatar is the poster |
+  | `304` | Unchanged |
+  | `5xx`, no answer within 5 s, no connection | The poster it has stays (none stays none) |
+  | Anything else: `404` or `405` (a service without the endpoint), another `4xx`, a redirect, a `200` the first row refuses | No poster |
+
+  The service answers from what it already has: the extension waits at most 5 s, and never with a call waiting on it.
+- **When it asks**: once when the extension starts (a settings change restarts it, so a new `avatar_url`, `avatar_id` or
+  `avatar_key` is asked from nothing), and at the start of every call that negotiates the avatar, in the background:
+  `ready` never waits for it. One request at a time: a call that starts while one is under way takes that one's answer.
+- **What it keeps**: the picture, its type and the service's ETag, in memory only (a restart asks again). Its version
+  is the first 16 hex digits of the picture's SHA-256, so the same picture keeps its version whatever the ETag says.
+  The log says what changed, never the address or the key: `avatar: poster <version> (png, N bytes, WxH)`,
+  `avatar: no poster (HTTP 404)`, `avatar: poster kept (timed out)` (`no poster yet` when it had none).
+- **To a call**: `ready.avatar.poster` and every `avatar` frame carry `"poster": "<version>"` while the extension has
+  one (absent: none). When the poster changes while a call is on (its start's request brought another picture, or
+  none), the call gets an `avatar` frame with its state and reason as they are and the new `poster` (absent when it is
+  gone): the one `avatar` frame that is not a change of state. An app that does not read `poster` sees a repeated
+  state, which is no change.
+- **To the app**: `GET /api/v1/extensions/<id>/avatar/poster` through the hub, with the credentials and `?manager=` of
+  any extension route (`/avatar/ws` above). Full devices only: another extension calling the voice extension gets 403
+  `forbidden`, and the hub refuses answer-only devices as on every extension route. It answers what the extension
+  keeps and never asks the service. `200` with the picture, `Content-Type` its type, `ETag: "<version>"`,
+  `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'`;
+  `If-None-Match` naming the current ETag,
+  `304`; no poster, `404 {"code":"avatar_poster_none"}`. An app may add `?v=<version>` to key its own cache: it is
+  ignored, the answer is the current poster, and its ETag says which. Each extension keeps and serves its own; the
+  hub's route reaches only the extension its id names.
+- **In the app**: with a poster, the square video frame shows it wherever it showed the app's own avatar on a call that
+  negotiated the avatar: before the first decodable frame, after more than 1 s without one, during a reply spoken as
+  PCM, after a `clear`, while the state is `starting` or `off`, and where the device shows no video at all (Reduce
+  Motion, Low Power Mode). It is fitted as the video is (aspect-fit in the same square, centred), so video and poster
+  change by a cross-fade in place, nothing moving. While its version is known but its picture is still loading the
+  frame shows its plain backdrop, not the app's own avatar; a picture that does not load, or no poster, is the app's
+  own avatar as before. An app may keep the last poster for its next call, but forgets it when a call names none or
+  its version does not load. The user's switch that hides the avatar still hides the whole frame.
 
 **The session** (`avatar_stage.go`, `avatar_link.go`, `avatar_dialects.go`):
 
@@ -1450,13 +1506,34 @@ before the upgrade. The call's token is a capability for its video: no log carri
   could start (its first push, the end of the reply before it at the avatar, or the answer to a clear it waited for),
   even if its `lk.playback_started` came, or one the avatar says it finished without any of its audio reaching the hub (after the 300 ms drain), is
   cleared at the avatar and played as PCM from its start, with the replies pushed after it; the next reply tries the
-  avatar again. The app shows its own
-  avatar while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
+  avatar again. The app shows the poster (or its
+  own avatar) while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
   it had not begun to play are played as PCM, and so is one whose `reply{start}` went but whose audio had not come,
   inside that reply. On a pause or a hold (`link{paused}`) the session ends
   (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's, unless a session failed
   to start (`create_failed`, `create_timeout`, `join_failed`, `no_video`) in the last 5 minutes: then the avatar stays
   `off` and the wake sends no `avatar{starting}`.
+- **What the model is told** (#29854; `avatar_instructions.go`, `prompts/voice/avatar.md`). While the avatar is on the
+  user's screen, the upstream session's instructions say so, in words that also hold for the still image the app
+  shows without video: the screen shows its image, an animated face made from a portrait whose lips move with its
+  voice while the video plays; it cannot see the screen or change the face, does not know what the portrait looks
+  like, never says it is voice only, and mentions it only when asked or relevant. Without that, the instructions are
+  byte for byte a call's without the avatar, which say nothing about a face or about being voice only. When a session
+  learns it depends on its dialect:
+  - **Realtime** takes new instructions within a session: the line is in while the video is shown (the avatar `live`
+    and the app's last `avatar_view` `on`), and the session is told again at each change by a `session.update` with
+    only `type` and `instructions`.
+  - **Live, codex and Volcengine** are told once, as a session starts: the live service refuses instruction changes
+    within a session (`immutable_field_update`), the others are not known to take them. The line is in when the call
+    negotiated the avatar, the avatar is not `off` (starting counts: its first video frame is not waited for, which a
+    call's first session nearly always starts before), and the app has not said it stopped showing it: no
+    `avatar_view` yet (the apps send their first after `ready`, after the first session started), the last one `on`
+    (the apps send `off` for Show Avatar off, Reduce Motion, Low Power, and a minimised or hidden call page), or the
+    last `off` sent while the avatar was `off` (the apps say again once it starts, which a wake races). Nothing is sent
+    into a running session when this changes: no injection is sure to stay unspoken (a thinking spoke in 8 of 35
+    measured, a typed line always does; docs/lessons/voice.md "Implementation reminders"). So an
+    avatar that fails, leaves or is hidden keeps the line until the next session (a reconnect or a wake), which starts
+    without it.
 - **Accounting.** While the avatar speaks a reply, its PCM goes only to the avatar; what the call counts as played
   (the insertion gate's `playEnd`, the echo tail) is counted as the avatar's audio is relayed to the app (`speakOut`,
   the one place every speech source counts). The start of the speech for the barge-in rule's settle window (#29002)
@@ -1744,3 +1821,38 @@ A call through the system's call UI (LiveCommunicationKit) is a `VoiceConversati
 - **Mute**: the system's Mute, AirPods and the call screen's Mute reach the voice through the manager (`setCallMuted`); the bar's own Mute is passed to the system so its call UI says the same.
 - **Connected**: the first `ready` sets `connectedAt` (the call's duration) and tells the manager, which reports the call connected.
 
+### 6.13 The avatar on the call screen (#29298)
+
+The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.md` "The avatar's video".
+
+- **Negotiation**: only a system call (`.call`, the one with a call screen) offers it, in every `start`:
+  `"avatar":{"video":["h264"],"audio":["opus"]}`. Nothing else changes unless `ready.features` lists `avatar`
+  (`VoiceAvatar.negotiated`, again on every connection). Without it the binary frames are the extension's PCM as before.
+- **Audio** (`VoiceOpusDecoder`): with the avatar every binary frame on `/ws` starts with its type byte
+  (`VoiceAvatarWire`, values as 5.13 gives them; others are skipped); PCM goes to the player as before, an Opus packet
+  is decoded by the system's decoder (`AVAudioConverter`, 48 kHz mono in, PCM16 at the call's output rate out) and
+  played through the same `VoiceAudio.play` with its presentation time (`play(_:at:after:)`), so the jitter buffer, echo
+  cancellation and `clear` by generation are unchanged. A hole in a reply's times (Opus DTX between words) comes with
+  the packet after it, and the player schedules as silence only what of it is still ahead of it
+  (`VoicePlayerClock.pauseAhead`: the pause less what the player already spent silent waiting for it), so the words
+  after it are heard the reply's lead after they come, as the hub's real-time accounting assumes, and stay on the
+  pictures' timeline; such a pause, however long within one reply, is no stall of the jitter buffer. A new connection is
+  a new conversation: the generations count from 1 again, the decoder starts a new timeline, and nothing a clear cut on
+  the last one carries over.
+- **Speaking**: from an avatar reply's `reply{start}` to its `reply{end}` the call reads as speaking (Interrupt Voice
+  offered) even while the player runs dry in a pause between its words; it stops at the reply's end, at Interrupt Voice
+  or a `clear`, when the connection goes, or after 10 s of nothing (`VoiceConversation.replyQuietAtMost`, for an end
+  that never came). A call without the avatar goes by the player alone, as before.
+- **The clock**: the player keeps where each timed buffer starts on its timeline (`VoicePlayerClock.marks`), and reads
+  the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
+  timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.
+- **Video**: `/avatar/ws?call=<ready.avatar.token>` (`call`: a hub removes `token`, its own auth, from the query) only
+  while the call screen shows it (`avatar_view`), the assistant's own picture whenever the avatar is not `live` and
+  while a reply comes as PCM, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
+  `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with
+  its voice, its tail included (hidden until the avatar answered the clear and 300 ms after); the avatar's last idle
+  picture shows at once meanwhile.
+- **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
+  `avatar_reply=on|off|pcm|late`, `avatar_answer=<ms>|none`, `avatar_pause=<ms>` (the pause between words 1 s into each
+  reply's voice, 500 ms by default; `/mock/voice2` says `avatar_pausing` while one is in it), `avatar_state=lost`,
+  `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).
