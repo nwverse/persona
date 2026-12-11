@@ -185,6 +185,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("sessions.json.migrated", "excluded", False, False, "migrated_node_sessions", "Retained preimage of the old Node session ledger."),
     RuntimePathSpec("task-instructions/", "excluded", False, False, "task_instructions", "Node-local instructions materialized for an Agent task."),
     RuntimePathSpec("scratch/", "excluded", False, False, "node_scratch", "Node-managed scratch workspaces have their own lifecycle."),
+    RuntimePathSpec("space-work/", "excluded", False, False, "node_space_work", "Node-managed Space task execution directories with ownership receipts."),
     RuntimePathSpec("worktrees/", "excluded", False, False, "node_worktrees", "Git worktrees stored under the runtime by a terminal or Node setup."),
     RuntimePathSpec("guest-meeting/", "excluded", False, False, "guest_meetings", "Node-local work directories for short-lived meeting guests."),
     RuntimePathSpec("memory-merge/", "excluded", False, False, "memory_merge", "Node-local recovery files from Assistant memory merge runs."),

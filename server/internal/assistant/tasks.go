@@ -1293,7 +1293,7 @@ func (s *Service) aliasTaskWorktreeStatus(machine, srcDir, aliasDir string) {
 func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 	dir := taskRunDir(*t)
 	t.Repo, t.repoOf = "", t.Machine+"\x00"+proto.NodeClean(dir)
-	if t.scratchWorkspace() {
+	if t.scratchWorkspace() || t.spaceWorkspace() {
 		return
 	}
 	st := t.cwdStatus

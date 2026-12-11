@@ -156,6 +156,8 @@ go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
+go server/internal/assistant/dispatchworkspace core
+go server/internal/assistant/dispatchworkspace/dispatchworkspaceadapt core
 go server/internal/assistant/donealert core
 go server/internal/assistant/durablehistory core
 go server/internal/assistant/entitylinks core

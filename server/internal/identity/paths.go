@@ -181,10 +181,21 @@ func IsManagerDirName(name, base string) bool {
 	return ok && hex != "" && strings.Trim(hex, "0123456789abcdef") == ""
 }
 
-// IsAssistantDir: path is one of the assistant's directories, its own, the health space's or a track's
-// (tracks/<slug>), of any manager.
+// IsMainAssistantDir: path is the main assistant's own directory, <state>/assistant or <state>/assistant-<manager>.
+// A worker may never run there. Space directories are separate (IsSpaceDir).
+func IsMainAssistantDir(path string) bool {
+	return isManagerStateDir(path, "assistant")
+}
+
+// IsSpaceDir: path is a Space root, of any manager: the health space's or a track's (tracks/<slug>).
+func IsSpaceDir(path string) bool {
+	return isManagerStateDir(path, SpaceHealth) || isTrackDir(path)
+}
+
+// IsAssistantDir: path is one of the assistant's directories: its own, the health space's or a track's
+// (tracks/<slug>), of any manager. It keeps its historical meaning as the union of the main assistant and Spaces.
 func IsAssistantDir(path string) bool {
-	return isManagerStateDir(path, "assistant") || isManagerStateDir(path, SpaceHealth) || isTrackDir(path)
+	return IsMainAssistantDir(path) || IsSpaceDir(path)
 }
 
 // IsAssistantDirOf: path is one of manager id's assistant directories, its own, its health space's or one of its

@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.",
+  "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\n空间会话中可以省略 cwd，也可以传空间根目录或其用户子目录：Persona 会把任务固定在空间宿主机器的同级受管工作区，并把该子目录作为成果目录（默认 outputs）。不要选择 .space、.claude、CLAUDE.md 或 AGENTS.md；其他空间和主助手目录会被拒绝。\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -112,7 +112,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs or ~/ dir"
+              "description": "绝对路径或 ~/ 目录；空间会话可省略，也可传空间根目录或用户子目录"
             },
             "workspace": {
               "type": [

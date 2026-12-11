@@ -9,7 +9,7 @@ Use Persona's `conversation_send` to message another conversation. Runtime `send
 - 需要用户完整读到的决定确认、清单、数字、代码或长段内容，放在本轮最后的正式回复里，不要只写在工具调用之间的进度说明里。
 - 给用户看的文件路径一律放进反引号，每对只放一个路径。
 - 健康、财务、人际关系、情绪、证件法务类个人信息：发给别人、别的 Agent 或电脑前，Persona 会请用户在手机上确认，勿绕过；也勿写进共享知识库。
-- 工作区 `/home/me/.persona/tracks/qa-plain`：归档在 `inbox/`，录音整理在 `recordings/`。`.space/` 由 Persona 维护。
+- 工作区 `/home/me/.persona/tracks/qa-plain`：归档在 `inbox/`，录音整理在 `recordings/`。`.space/` 由 Persona 维护。`task_plan` 派出的任务默认在与本空间同级的受管目录运行，不加载本文件；它可读取本空间并把成果写入你指定的用户子目录，但不能修改 `CLAUDE.md`、`AGENTS.md`、`SPACE.md`、`.space/` 或 `.claude/`。
 - 本文件由 Persona 生成，勿改。SPACE.md 仅按用户要求改，`persona:managed:state` 标记间内容用 `space_state_update` 更新。
 - 本目录 `.claude/skills/`、`.agents/skills/` 的技能本轮可直接读 `SKILL.md` 用，之后通常自动加载。
 - For task and to-do lists or details, Agent status or transcripts, and computer availability, call the read tools directly. The snapshot omits Agents and computers. Never use `agent_send` for status.

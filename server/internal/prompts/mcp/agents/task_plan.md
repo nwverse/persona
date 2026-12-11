@@ -1,5 +1,7 @@
 Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
+{{if eq .Lang "en"}}In a Space conversation, cwd may be omitted, name the Space root, or name one of its user subfolders: Persona keeps the task on the Space host in a sibling managed workspace and uses that subfolder for delivery (outputs by default). Do not select .space, .claude, CLAUDE.md or AGENTS.md; another Space and the main assistant directory are refused.{{else if eq .Lang "ja"}}Space の会話では cwd を省略でき、Space ルートまたはユーザー用サブフォルダーを指定できます。Persona は Space ホスト上の sibling 管理ワークスペースでタスクを実行し、指定サブフォルダー（既定は outputs）へ成果を置きます。.space、.claude、CLAUDE.md、AGENTS.md は指定しないでください。別 Space とメイン助手ディレクトリは拒否されます。{{else}}空间会话中可以省略 cwd，也可以传空间根目录或其用户子目录：Persona 会把任务固定在空间宿主机器的同级受管工作区，并把该子目录作为成果目录（默认 outputs）。不要选择 .space、.claude、CLAUDE.md 或 AGENTS.md；其他空间和主助手目录会被拒绝。{{end}}
+
 wait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
@@ -74,7 +76,7 @@ wait_seconds (immediate one-task dispatches only) observes inline ≤50s after d
           },
           "cwd": {
             "type": "string",
-            "description": "abs or ~/ dir"
+            "description": "{{if eq .Lang "en"}}absolute or ~/ dir; optional in a Space (omit, use its root, or a user subfolder){{else if eq .Lang "ja"}}絶対パスまたは ~/ ディレクトリ。Space では省略可能（省略、ルート、ユーザー用サブフォルダー）{{else}}绝对路径或 ~/ 目录；空间会话可省略，也可传空间根目录或用户子目录{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],

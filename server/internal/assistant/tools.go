@@ -1059,6 +1059,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var a struct {
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
+			Workspace         *TaskWorkspace     `json:"workspace"`
 			Prompt            string             `json:"prompt"`
 			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
@@ -1110,9 +1111,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", models.CheckStartHostName(a.Host))
 		}
 		a.Pool = strings.TrimSpace(a.Pool)
-		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
-			return "", i18n.Err("assistant-execution.err_start_destination")
-		}
 		origin := s.callerOrigin(ctx, self)
 		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -1145,6 +1143,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			a.Speed = tmp.Speed
 			a.PermissionMode = tmp.Permission
 		}
+		dispatch := PlanTask{Cwd: a.Cwd, Machine: a.Machine, Workspace: a.Workspace}
+		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
+			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		if a.Machine == "" {
+			a.Machine = dispatch.Machine
+		}
+		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
+			return "", i18n.Err("assistant-execution.err_start_destination")
+		}
 		am, ok := s.machineByName(ctx, a.Machine)
 		if !ok {
 			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
@@ -1159,6 +1167,24 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
 		if assistantWorkspace(am, a.Cwd) {
 			return "", i18n.Err("rpc-errors.agent_assistant_workspace")
+		}
+		if dispatch.spaceWorkspace() || dispatch.scratchWorkspace() {
+			dispatch.Machine = am.ID
+			dispatch.ReservedTodoID = "todo_" + randomHex(8)
+			if dispatch.spaceWorkspace() {
+				res, err := s.prepareSpaceWorkspace(ctx, &dispatch, false)
+				if err != nil {
+					return "", fmt.Errorf("%w; no agent was started", err)
+				}
+				a.Cwd = res.Path
+				a.Prompt = s.withSpaceTaskPrompt(ctx, a.Prompt, dispatch.Workspace, res)
+			} else {
+				res, err := s.prepareScratchWorkspace(ctx, &dispatch, false)
+				if err != nil {
+					return "", fmt.Errorf("%w; no agent was started", err)
+				}
+				a.Cwd = res.Path
+			}
 		}
 		callerSpace := ""
 		if self != "" && s.settings(ctx).Main != self {
@@ -1226,10 +1252,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.AgyMode != "" && fit.Agent == agentprompt.Antigravity {
 			where += " · agy_mode=" + a.AgyMode
 		}
-		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
-			return "", err
-		} else if !ok {
-			return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
+		// A managed Space worker on the Space host stays inside that Space and inherits its categories: the owner's
+		// current request is the confirmation, so do not ask again. Another computer, another Space and every outward
+		// send keep the existing boundary check.
+		internalSpaceStart := dispatch.spaceWorkspace() && s.canonical(am.ID) == s.canonical(machine) &&
+			s.verifiedOwnerRequestTurn(ctx, machine, self)
+		if !internalSpaceStart {
+			if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
+				return "", err
+			} else if !ok {
+				return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
+			}
 		}
 		var res struct {
 			Session proto.Session `json:"session"`

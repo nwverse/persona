@@ -255,8 +255,8 @@ func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt P
 		return false, false
 	}
 	var dir string
-	if pt.scratchWorkspace() {
-		if !d.ScratchWorkspace {
+	if pt.scratchWorkspace() || pt.spaceWorkspace() {
+		if !d.ScratchWorkspace && !d.SpaceWorkspace {
 			pl.hit(d.ID, "scratch_unsupported", nil)
 			return false, false
 		}
@@ -872,8 +872,8 @@ func (s *Service) assignPendingPlacementWith(
 
 	candidate := pt
 	candidate.Machine = m.ID
-	if candidate.scratchWorkspace() {
-		if !m.ScratchWorkspace {
+	if candidate.scratchWorkspace() || candidate.spaceWorkspace() {
+		if !m.ScratchWorkspace && !m.SpaceWorkspace {
 			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "scratch_unsupported",
 				err: scratchUnsupportedError(ctx, s.lang(ctx), firstNonEmpty(m.Name, m.ID))}
 		}

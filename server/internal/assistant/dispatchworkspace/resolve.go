@@ -1,0 +1,210 @@
+package dispatchworkspace
+
+import (
+	"path"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/domainkit/defect"
+	"github.com/nwverse/persona/server/internal/domainkit/fail"
+	"github.com/nwverse/persona/server/internal/domainkit/opt"
+	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+)
+
+const defaultSpaceOutput = "outputs"
+
+// Space is the Space conversation's slug and its directory on the target host. The zero Space is unknown; NewSpace
+// makes one from parsed values.
+type Space struct {
+	slug Slug
+	root Directory
+}
+
+// NewSpace is a caller Space whose directory on the host is known.
+func NewSpace(slug Slug, root Directory) Space { return Space{slug: slug, root: root} }
+
+// Cwd is the caller's raw working-directory hint plus the privacy classification the adapter obtained from identity.
+// The zero Cwd is an omitted cwd with no special classification.
+type Cwd struct {
+	path   Path
+	foreign Slug
+	main   Protection
+}
+
+// NewCwd is a cwd hint. foreign is the other Space identity when identity already recognized the path, zero when it
+// did not; main says whether the path is a main-assistant control directory.
+func NewCwd(path Path, foreign Slug, main Protection) Cwd {
+	return Cwd{path: path, foreign: foreign, main: main}
+}
+
+// Selection is the requested workspace mode. The zero Selection is an omitted workspace, which means automatic.
+type Selection struct{ mode Mode }
+
+// ParseSelection parses the workspace spellings task_plan and agent_start accept. "space" is accepted as an explicit
+// request for the caller's own Space; the caller, not the model, supplies its slug.
+func ParseSelection(raw string) (out outcome.Of[Selection, Fail]) {
+	switch strings.TrimSpace(raw) {
+	case "", "none", "space":
+		return out.Ok(Selection{mode: ModeAuto()})
+	case "scratch":
+		return out.Ok(Selection{mode: ModeScratch()})
+	case "new", "existing", "backend", "container":
+		return out.Ok(Selection{mode: ModeProject()})
+	default:
+		return out.Err(invalidParts(wrong(nil, false, "dispatchworkspace.selection.unknown", "workspace")))
+	}
+}
+
+// Resolution is the one decision shared by task_plan, task start admission and agent_start. Its mode is project,
+// space or scratch; only a space Resolution carries a slug and a delivery subpath.
+type Resolution struct {
+	mode   Mode
+	space  Slug
+	target Subpath
+}
+
+// ResolutionVisitor is told the resolved mode and, for a Space, its slug and target subpath.
+type ResolutionVisitor interface {
+	VisitProject()
+	VisitSpace(space Slug, target Subpath)
+	VisitScratch()
+}
+
+// Accept tells v the resolution; the zero Resolution is a defect.
+func (r Resolution) Accept(v ResolutionVisitor) {
+	if r.mode.mode == 0 {
+		defect.Raise("dispatchworkspace.Resolution.Accept", "the zero Resolution")
+	}
+	switch r.mode.mode {
+	case 2, 1: // both auto and project can only have been resolved to project
+		v.VisitProject()
+	case 3:
+		v.VisitSpace(r.space, r.target)
+	case 4:
+		v.VisitScratch()
+	}
+}
+
+// Resolve applies the dispatch workspace truth table.
+//
+// A Space caller may omit cwd, name its Space root, or name a subdirectory of that Space. Those inputs become a space
+// resolution with a safe delivery subpath. Another Space and a main-assistant directory are refused. A non-Space
+// caller keeps the existing requirement and project behavior. Scratch never combines with cwd, and an empty scratch
+// request remains a scratch resolution. External project directories stay project resolutions.
+func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcome.Of[Resolution, Fail]) {
+	if cwd.main.IsMain() {
+		return out.Err(reject("dispatchworkspace.cwd.main_assistant", "cwd"))
+	}
+	space, inSpace := Space{}, false
+	caller.Match(func(s Space) { space, inSpace = s, true }, func() {})
+	if cwd.foreign != (Slug{}) {
+		if !inSpace || cwd.foreign != space.slug {
+			return out.Err(reject("dispatchworkspace.cwd.cross_space", "cwd"))
+		}
+	}
+	raw := cwd.path.text
+	if selection.mode == ModeScratch() {
+		if strings.TrimSpace(raw) != "" {
+			return out.Err(reject("dispatchworkspace.scratch_with_cwd", "cwd"))
+		}
+		return out.Ok(Resolution{mode: ModeScratch()})
+	}
+	if !inSpace {
+		if strings.TrimSpace(raw) == "" && selection.mode == ModeAuto() {
+			return out.Err(reject("dispatchworkspace.cwd.required", "cwd"))
+		}
+		return out.Ok(Resolution{mode: ModeProject()})
+	}
+	if strings.TrimSpace(raw) == "" {
+		if selection.mode != ModeAuto() {
+			return out.Ok(Resolution{mode: ModeProject()})
+		}
+		return spaceResolution(space, "")
+	}
+	rel, inside := relativeWithin(raw, space.root.text)
+	if climbsFrom(raw, space.root.text) {
+		return out.Err(reject("dispatchworkspace.subpath.parent", "cwd"))
+	}
+	if inside {
+		return spaceResolution(space, rel)
+	}
+	if cwd.foreign != (Slug{}) {
+		return out.Err(reject("dispatchworkspace.cwd.cross_space", "cwd"))
+	}
+	return out.Ok(Resolution{mode: ModeProject()})
+}
+
+func spaceResolution(space Space, rel string) (out outcome.Of[Resolution, Fail]) {
+	if rel == "" || rel == "." {
+		rel = defaultSpaceOutput
+	}
+	target, f := outcome.Unpack(ParseSubpath(rel))
+	if f != nil {
+		return out.Err(f)
+	}
+	return out.Ok(Resolution{mode: ModeSpace(), space: space.slug, target: target})
+}
+
+func reject(code, part string) Fail {
+	return invalidParts(wrong(nil, false, code, part))
+}
+
+// relativeWithin reports cwd's clean relative path below root. The comparison ignores case and slash direction for
+// Windows volumes, but the returned prefix comes from the cleaned cwd itself.
+func relativeWithin(cwd, root string) (string, bool) {
+	c, r := cleanSlash(cwd), cleanSlash(root)
+	if c == "" || r == "" {
+		return "", false
+	}
+	equal := c == r
+	if windowsPath(c) {
+		equal = strings.EqualFold(c, r)
+	}
+	if equal {
+		return "", true
+	}
+	prefix := r + "/"
+	if windowsPath(c) {
+		if len(c) <= len(prefix) || !strings.EqualFold(c[:len(prefix)], prefix) {
+			return "", false
+		}
+	} else if !strings.HasPrefix(c, prefix) {
+		return "", false
+	}
+	return c[len(prefix):], true
+}
+
+func climbsFrom(cwd, root string) bool {
+	raw := strings.ReplaceAll(strings.TrimSpace(cwd), `\`, "/")
+	prefix := ""
+	for _, segment := range strings.Split(raw, "/") {
+		if segment == ".." {
+			if _, inside := relativeWithin(prefix, root); inside {
+				return true
+			}
+		}
+		switch {
+		case prefix == "" && strings.HasPrefix(raw, "/"):
+			prefix = "/" + segment
+		case prefix == "":
+			prefix = segment
+		case prefix == "/":
+			prefix = "/" + segment
+		default:
+			prefix += "/" + segment
+		}
+	}
+	return false
+}
+
+func cleanSlash(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	if p == "" {
+		return ""
+	}
+	return path.Clean(p)
+}
+
+func windowsPath(p string) bool {
+	p = cleanSlash(p)
+	return strings.HasPrefix(p, "//") || len(p) >= 2 && p[1] == ':'
+}
