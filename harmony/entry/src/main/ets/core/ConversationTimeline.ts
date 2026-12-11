@@ -33,6 +33,47 @@ export function mergeConversationTimeline(messages: readonly TimelineMessage[], 
 
 export interface TimelineRowIdentity { readonly id: string; }
 
+interface MessageIdentity { readonly id: string; readonly itemId?: string; }
+
+interface IndexedTimelineRow extends TimelineRowIdentity {
+  readonly readingId: string;
+  readonly message?: MessageIdentity;
+}
+
+type PositionKind = 'line' | 'reading' | 'message';
+
+/** First visible row for each form of a navigation target in the reconciled list. */
+export class TimelinePositionIndex {
+  private rows?: readonly IndexedTimelineRow[];
+  private revision: number = -1;
+  private count: number = -1;
+  private positions: Map<string, number> = new Map<string, number>();
+
+  private remember(kind: PositionKind, id: string | undefined, index: number): void {
+    if (!id) return;
+    const key = kind + ':' + id;
+    if (!this.positions.has(key)) this.positions.set(key, index);
+  }
+
+  get(rows: readonly IndexedTimelineRow[], revision: number, kind: PositionKind, id: string): number {
+    if (!id) return -1;
+    if (rows !== this.rows || revision !== this.revision || rows.length !== this.count) {
+      this.positions.clear();
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        this.remember('line', row.id, i);
+        this.remember('reading', row.readingId, i);
+        this.remember('message', row.message?.itemId, i);
+        this.remember('message', row.message?.id, i);
+      }
+      this.rows = rows;
+      this.revision = revision;
+      this.count = rows.length;
+    }
+    return this.positions.get(kind + ':' + id) ?? -1;
+  }
+}
+
 // Limit positional arguments when a long cached history is opened in one pass.
 function insertTimelineRange<T>(current: T[], at: number, next: readonly T[], start: number, end: number): void {
   const chunk = 2048;
@@ -41,21 +82,22 @@ function insertTimelineRange<T>(current: T[], at: number, next: readonly T[], st
   }
 }
 
-/** Keep one observed array and describe insertion positions to native Repeat/List. */
-export function reconcileTimelineRows<T extends TimelineRowIdentity>(current: T[], next: readonly T[], same: (a: T, b: T) => boolean = (a, b) => a === b): void {
+/** Update native Repeat/List in place; return whether its rows changed. */
+export function reconcileTimelineRows<T extends TimelineRowIdentity>(current: T[], next: readonly T[], same: (a: T, b: T) => boolean = (a, b) => a === b): boolean {
+  let changed = false;
   let start = 0, oldEnd = current.length, newEnd = next.length;
   while (start < oldEnd && start < newEnd && current[start].id === next[start].id) {
-    if (!same(current[start], next[start])) current[start] = next[start];
+    if (!same(current[start], next[start])) { current[start] = next[start]; changed = true; }
     start++;
   }
   while (oldEnd > start && newEnd > start && current[oldEnd - 1].id === next[newEnd - 1].id) {
     oldEnd--; newEnd--;
-    if (!same(current[oldEnd], next[newEnd])) current[oldEnd] = next[newEnd];
+    if (!same(current[oldEnd], next[newEnd])) { current[oldEnd] = next[newEnd]; changed = true; }
   }
   if (oldEnd === start || newEnd === start) {
     if (oldEnd > start) current.splice(start, oldEnd - start);
     if (newEnd > start) insertTimelineRange(current, start, next, start, newEnd);
-    return;
+    return changed || oldEnd !== newEnd;
   }
 
   const wanted = new Set<string>();
@@ -85,4 +127,5 @@ export function reconcileTimelineRows<T extends TimelineRowIdentity>(current: T[
       index = end;
     }
   }
+  return true;
 }

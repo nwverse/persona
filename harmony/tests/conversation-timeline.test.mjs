@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mergeConversationTimeline,reconcileTimelineRows} from '../entry/src/main/ets/core/ConversationTimeline.ts';
+import {mergeConversationTimeline,reconcileTimelineRows,TimelinePositionIndex} from '../entry/src/main/ets/core/ConversationTimeline.ts';
 const message=(id,role,at)=>({id,role,at});
 test('plans follow the complete answer even when created during its streamed text',()=>{
  const entries=mergeConversationTimeline([message('ask','user',10),message('work','work',12),message('answer','assistant',20),message('next','user',30)],[{id:'plan',at:15}]);
@@ -65,4 +65,44 @@ test('large initial restoration and mixed prepend, delete and reorder match the 
   const next=[{id:'history'},source[0],source[3],{id:source[2].id,updated:true},source.at(-1)];
   reconcileTimelineRows(current,next);
   assert.deepEqual(current,next);
+});
+
+
+test('timeline navigation resolves both message IDs in first-visible-row order', () => {
+  const first = { id: 'first', readingId: 'read-one', message: { itemId: 'item-one', id: 'display' } };
+  const last = { id: 'last', readingId: 'read-two', message: { itemId: 'display', id: 'item-one' } };
+  const rows = [first, last];
+  const index = new TimelinePositionIndex();
+  assert.equal(index.get(rows, 0, 'message', 'display'), 0);
+  assert.equal(index.get(rows, 0, 'message', 'item-one'), 0);
+  assert.equal(index.get(rows, 0, 'line', 'display'), -1);
+  assert.equal(index.get(rows, 0, 'reading', 'read-two'), 1);
+  assert.equal(reconcileTimelineRows(rows, [last, first]), true);
+  assert.equal(index.get(rows, 1, 'line', 'last'), 0);
+  assert.equal(index.get(rows, 1, 'reading', 'read-one'), 1);
+
+  const replacement = { ...last, message: { id: 'new-display', itemId: 'new-item' } };
+  assert.equal(reconcileTimelineRows(rows, [replacement, first]), true);
+  assert.equal(index.get(rows, 2, 'message', 'new-display'), 0);
+  assert.equal(index.get(rows, 2, 'message', 'new-item'), 0);
+  assert.equal(index.get(rows, 2, 'message', 'display'), 1);
+});
+
+test('repeated unchanged reconciliations reuse the index for a 2,000-row timeline', () => {
+  const index = new TimelinePositionIndex();
+  let builds = 0, revision = 0;
+  const rows = Array.from({ length: 2000 }, (_, i) => ({
+    id: 'row-' + i, message: { id: 'display-' + i, itemId: 'item-' + i },
+    get readingId() { builds++; return 'read-' + i; }
+  }));
+  const equivalent = rows.map(row => ({ id: row.id, message: row.message }));
+  for (let round = 0; round < 5; round++) {
+    const changed = reconcileTimelineRows(rows, equivalent, (old, next) => old.message === next.message);
+    assert.equal(changed, false);
+    if (changed) revision++;
+    for (let i = 0; i < rows.length; i++) assert.equal(index.get(rows, revision, 'message', 'display-' + i), i);
+  }
+  assert.equal(builds, rows.length);
+  assert.equal(reconcileTimelineRows(rows, []), true);
+  assert.equal(index.get(rows, ++revision, 'message', 'display-0'), -1);
 });
