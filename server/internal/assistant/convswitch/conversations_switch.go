@@ -130,7 +130,7 @@ func (b *conversationSwitchBook) settle(state ConversationSwitchState) {
 
 // The book's own steps for the automatic batches outside it (the usage-limit fallback, limit_fallback.go; the
 // cross-machine failover, machine_fallback.go; the idle fresh_segment rotation, internal/assistant/autofresh; an
-// existing Lark /agent conversation's runtime change, models_lark_agent_existing.go): each holds the book while it
+// existing Lark /agent conversation's runtime change, internal/assistant/larkagentmodel): each holds the book while it
 // reads the state, adds a batch of its own and saves it, as executeConversationSwitches does.
 
 // Lock holds the book (Unlock lets it go).
