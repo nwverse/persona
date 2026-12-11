@@ -1055,6 +1055,13 @@ session continuously stuck at `unknown` / `summary_behind` for 20 seconds, it st
 apply; recent external writes can defer the check further. A confirmed rewind masks the abandoned export tail without
 truncating files. Observation stops when the state recovers, the session leaves the list, or the runtime stops.
 
+Foreground completion lets the runtime offer the first queued message to the same open ACP worker. The worker,
+model, mode, policy and origin must match. The runtime removes the queue head when it writes the request and keeps its
+message ID and input ordinal for matching against the native export. The new foreground settles on its own ACP result
+or verified export. One passive ACP request per conversation can still receive a late response and release that request.
+If the head needs a different configuration, the runtime waits for the native request to end. After the runtime's
+settle interval (10 seconds by default), it reports a retryable busy result and keeps the original message at the head.
+
 What subagents and background tasks send back reaches the CLI companion's chat (#14625). agy 1.5.15 writes each
 as a `SYSTEM_MESSAGE` step whose body is `[Message] … sender=<id> … content=<text>`; the companion maps it to a
 `notice` item with a `task` note (`integrations/antigravity/lib/map.js`): a subagent's report or its "has gone idle"

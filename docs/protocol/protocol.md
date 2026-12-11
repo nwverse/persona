@@ -1698,6 +1698,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "tool_name":"Bash", "tool_input":{...},              // tool_use only
  "is_error":false,                                    // tool_result only
  "outcome":{"status":"failed","exit_code":2,"tail":"…"}, // tool_result only, optional: what the call came to (status, exit code, duration, the output's end, patch, files, git, read range, answers), see "Tool outcomes"
+ "plan_snapshot":{"items":[{"id":"task:1","subject":"Fix the layout","status":"in_progress","active_form":"Fixing the layout"}],"done":0,"total":1,"current":"Fixing the layout"}, // a plan call's tool_result only, optional: the whole plan right after the call changed it, see "Folded work"
  "full_size":4874,                                    // text was truncated (in pages and pushes, tool output is at most 4 KB, other text 24 KB): the byte size of the full text;
                                                       // truncated text ends in a note line: for tool output "…（已截断，点开看全文，共 N 字节）" ("truncated, tap to see the full text, N bytes"; the App has a "view full text" button),
                                                       // for other text "…（已截断，共 N 字节）" ("truncated, N bytes"); old Apps still understand it
@@ -5992,6 +5993,13 @@ with one item of `kind: fold` (`transcript.FoldWork`):
     Android can rebuild progress without expanding; to view the record it first expands the containing work row, then fetches the original records by range and scrolls to it. Later real results keep updating by the original rules.
 
   For example: `"tasks":[{"replace":"todo","entries":[{"id":"todo:0","subject":"Check the form","status":"in_progress"}],"source_item_id":"entry_tool#0","source_tool_use_id":"call_example","source_seq":3}]`.
+- `plan_snapshot` (#29553, `schema/wire/plan-snapshot.schema.json`): on the `tool_result` of a plan call (TodoWrite, Claude Code's
+  TaskCreate / TaskUpdate / TaskList, Claude Desktop's plan) that changed the plan, the whole plan right after it: `items` (`id`, `subject`,
+  `status` `pending` / `in_progress` / `completed`, optional `active_form`), `done`, `total` and optional `current`, counted by the node with
+  the rules that make `Session.plan` (`docs/integrations/agent-goal.md` "Plan"). The node counts it from the whole transcript, also when it
+  read a big one from a window at its end, so a page or a fold carries the same plan whatever the client has loaded. `fold.plan_snapshot`
+  is the run's last one. A call that changed nothing (refused, failed, an unknown task, no result) carries none, and so does every call from
+  an older node. Clients draw it as it is and never fold the calls into a list themselves; `fold.tasks` stays for older clients.
 - `fold.images` is an optional array: the images this run of work looked at (`transcript.ViewedImages`); rules are in "Images viewed this turn" below. Omitted when there are none.
   Old clients ignore this field.
 - `fold.latest_thinking` optionally carries the run's newest nonempty thinking item so a live work row can preview the agent's narration on first load.

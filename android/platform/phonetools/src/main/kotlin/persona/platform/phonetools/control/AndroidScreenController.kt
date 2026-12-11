@@ -270,27 +270,14 @@ internal class AndroidScreenController(
         nodeCache.clear()
     }
 
-    private fun resolveNode(ref: String, snapshotId: String): CollectedNode? {
-        val trimmed = ref.trim()
-        if (trimmed.isEmpty()) return null
-        val bare = trimmed.removePrefix("@")
-        val nodes = nodeCache[snapshotId] ?: nodeCache.values.firstOrNull() ?: return null
-        return nodes.firstOrNull { it.element.ref == trimmed }
-            ?: nodes.firstOrNull { it.element.ref.removePrefix("@").equals(bare, ignoreCase = true) }
-    }
+    private fun nodesFor(snapshotId: String?): List<CollectedNode>? =
+        snapshotId?.let { nodeCache[it] } ?: nodeCache.values.firstOrNull()
 
-    private fun resolveEditableNode(ref: String?, snapshotId: String?): AccessibilityNodeInfo? {
-        if (ref != null && snapshotId != null) {
-            val matched = resolveNode(ref, snapshotId)?.node
-            if (matched != null) {
-                if (matched.isEditable) return matched
-                findEditableDescendant(matched)?.let { return it }
-            }
-        }
-        val nodes = snapshotId?.let { nodeCache[it] } ?: nodeCache.values.firstOrNull()
-        return nodes?.firstOrNull { it.element.editable && it.element.focused }?.node
-            ?: nodes?.firstOrNull { it.element.editable }?.node
-    }
+    private fun resolveNode(ref: String, snapshotId: String): CollectedNode? =
+        nodesFor(snapshotId)?.let { findNodeByRef(it, ref) }
+
+    private fun resolveEditableNode(ref: String?, snapshotId: String?): AccessibilityNodeInfo? =
+        editableTarget(nodesFor(snapshotId), ref, isEditable = { it.isEditable }, editableDescendant = ::findEditableDescendant)
 
     private fun findEditableDescendant(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -352,4 +339,33 @@ internal suspend fun fillOtpThenConsume(
     }
     val _ = notifications.markConsumed(otp.otpId)
     return ActionOutcome.Ok("Filled verification code from ${otp.senderOrTitle} (${otp.packageName})")
+}
+
+/** The cached element [ref] names: an exact match first, then one that differs only by the leading "@" or by case. */
+internal fun findNodeByRef(nodes: List<CollectedNode>, ref: String): CollectedNode? {
+    val trimmed = ref.trim()
+    if (trimmed.isEmpty()) return null
+    val bare = trimmed.removePrefix("@")
+    return nodes.firstOrNull { it.element.ref == trimmed }
+        ?: nodes.firstOrNull { it.element.ref.removePrefix("@").equals(bare, ignoreCase = true) }
+}
+
+/**
+ * The field `input_text` and `fill_verification_code` write into (#29602). A [ref] the caller names is the only
+ * candidate: when it does not resolve, or neither it nor an editable descendant can take text, the answer is null and
+ * nothing is written, rather than the text (a verification code) going into another field on screen, such as a browser's
+ * address bar. Only a call without a ref falls back to the focused editable field, then the first editable one.
+ */
+internal fun editableTarget(
+    nodes: List<CollectedNode>?,
+    ref: String?,
+    isEditable: (AccessibilityNodeInfo) -> Boolean,
+    editableDescendant: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
+): AccessibilityNodeInfo? {
+    if (!ref.isNullOrBlank()) {
+        val named = nodes?.let { findNodeByRef(it, ref) }?.node ?: return null
+        return if (isEditable(named)) named else editableDescendant(named)
+    }
+    return nodes?.firstOrNull { it.element.editable && it.element.focused }?.node
+        ?: nodes?.firstOrNull { it.element.editable }?.node
 }

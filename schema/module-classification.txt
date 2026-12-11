@@ -303,6 +303,7 @@ go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
 go server/internal/assistant/sidebar core
 go server/internal/assistant/sidebar/integration core
+go server/internal/assistant/spaceborrow core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
@@ -327,6 +328,7 @@ go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
+go server/internal/assistant/task/supervision core
 go server/internal/assistant/task/taskapp core
 go server/internal/assistant/task/taskapp/integration core
 go server/internal/assistant/task/workspace core
