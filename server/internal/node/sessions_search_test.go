@@ -375,8 +375,8 @@ func TestSessionsSearchBudgetExhaustionReportsPartialAndSearchedBackTo(t *testin
 	if !reply.Partial {
 		t.Fatalf("Partial = false, want true: %+v", reply)
 	}
-	if reply.SearchedBackTo == nil {
-		t.Fatal("SearchedBackTo is nil, want the oldest candidate actually searched")
+	if reply.SearchedBackTo.IsZero() {
+		t.Fatal("SearchedBackTo is zero, want the oldest candidate actually searched")
 	}
 }
 
