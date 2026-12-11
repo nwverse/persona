@@ -477,4 +477,31 @@ describe("BrowserVoiceAudio reply playback", () => {
     audio.play(pcmChunk(20, 24000, 5000), 24000);
     expect(player.sources).toHaveLength(10);
   });
+
+  it("tracks avatar timeline stamps across the reply cushion, subtracts outputLatency, and resets playhead on clear", async () => {
+    const { audio, player } = await startedAudio();
+    (player as unknown as { outputLatency: number }).outputLatency = 0.02;
+    audio.reply(true);
+    // 5 x 20 ms = 100 ms cushion of stamped Float32 audio at 48 kHz (960 samples each)
+    for (let i = 0; i < 5; i++) {
+      audio.playFloat(new Float32Array(960).fill(0.1), 48000, { gen: 2, ptsUs: 1_000_000 + i * 20_000 });
+    }
+    expect(player.sources).toHaveLength(5);
+    // First buffer starts at t = 0.05 s (LEAD_S). With outputLatency 0.02 s:
+    // at currentTime = 0.06, heard = 0.04 (< 0.05) -> null.
+    player.currentTime = 0.06;
+    expect(audio.playhead()).toBeNull();
+    // at currentTime = 0.08, heard = 0.06 (10 ms into chunk 0) -> 1_010_000 µs.
+    player.currentTime = 0.08;
+    expect(audio.playhead()).toEqual({ gen: 2, ptsUs: 1_010_000 });
+    // at currentTime = 0.13, heard = 0.11 (start of chunk 3, pts 1_060_000) -> 1_060_000 µs.
+    player.currentTime = 0.13;
+    expect(audio.playhead()).toEqual({ gen: 2, ptsUs: 1_060_000 });
+    // at currentTime = 0.14, heard = 0.12 (10 ms into chunk 3) -> 1_070_000 µs.
+    player.currentTime = 0.14;
+    expect(audio.playhead()).toEqual({ gen: 2, ptsUs: 1_070_000 });
+    // clear drops marks immediately.
+    audio.clear();
+    expect(audio.playhead()).toBeNull();
+  });
 });

@@ -118,9 +118,14 @@ export function pipSupported(): boolean {
 export function openCallPip(): void {
   const o = shown;
   if (!o || !pipSupported() || pipOpening || (pipWindow && !pipWindow.closed)) return;
+  const snap = o.call.getSnapshot();
+  const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const withAvatar = snap.avatarNegotiated && snap.avatarEnabled && snap.avatarState !== "off" && !reduced;
   let request: Promise<Window>;
   try {
-    request = (window as unknown as { documentPictureInPicture: PictureInPicture }).documentPictureInPicture.requestWindow({ width: 340, height: 96 });
+    request = (window as unknown as { documentPictureInPicture: PictureInPicture }).documentPictureInPicture.requestWindow(
+      withAvatar ? { width: 296, height: 356 } : { width: 340, height: 96 },
+    );
   } catch {
     return;
   }

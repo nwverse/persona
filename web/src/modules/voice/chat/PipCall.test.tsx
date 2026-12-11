@@ -48,4 +48,22 @@ describe("the small call window", () => {
     act(() => root.render(<PipCall o={{ call: { setMuted: vi.fn() } as never, label: "Persona", since: Date.now(), end: () => {} }} />));
     expect(host.querySelector('[data-testid="voice-pip-mute"]')!.getAttribute("aria-pressed")).toBe("true");
   });
+
+  it("shows the square avatar video and unobscured controls when avatar is active, and falls back to orb before first frame", () => {
+    const setAvatarSurface = vi.fn();
+    const call = { setMuted: vi.fn(), interruptSpeech: vi.fn(), setAvatarSurface, refreshAvatarVisibility: vi.fn() };
+    snap.value = { ...live(false), avatarNegotiated: true, avatarState: "live", avatarShowing: false, avatarEnabled: true };
+    act(() => root.render(<PipCall o={{ call: call as never, label: "Persona", since: Date.now(), end: () => {} }} />));
+    expect(host.querySelector('[data-testid="voice-pip"]')?.getAttribute("data-pip-avatar")).toBe("true");
+    expect(host.querySelector('[data-testid="voice-pip-avatar-fallback"]')?.className).toContain("opacity-100");
+    expect(host.querySelector('[data-testid="voice-pip-avatar-canvas"]')?.className).toContain("opacity-0");
+    expect(setAvatarSurface).toHaveBeenLastCalledWith("pip", true, expect.any(HTMLCanvasElement), window);
+
+    snap.value = { ...live(false), avatarNegotiated: true, avatarState: "live", avatarShowing: true, avatarEnabled: true };
+    act(() => root.render(<PipCall o={{ call: call as never, label: "Persona", since: Date.now(), end: () => {} }} />));
+    expect(host.querySelector('[data-testid="voice-pip-avatar-canvas"]')?.className).toContain("opacity-100");
+    expect(host.querySelector('[data-testid="voice-pip-avatar-fallback"]')?.className).toContain("opacity-0");
+    expect(host.querySelector('[data-testid="voice-pip-mute"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="voice-pip-end"]')).not.toBeNull();
+  });
 });

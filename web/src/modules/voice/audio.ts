@@ -21,6 +21,7 @@
 import type { VoiceAudio, VoiceAudioEvent } from "./conversation";
 import { VoiceAudioError } from "./conversation";
 import { openContexts, type VoiceContexts } from "./audio-contexts";
+import type { AvatarMediaStamp } from "./avatar-wire";
 import { CapturePace } from "./capture-pace";
 import { cueSamples, type VoiceCue } from "./cues";
 import { meterLevel, pcmFloats } from "./resample";
@@ -65,11 +66,13 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private sources = new Set<AudioBufferSourceNode>();
   /** The chunks' play times and levels, for the orb. */
   private spans: { start: number; end: number; level: number }[] = [];
+  /** Timed avatar audio buffers on the player timeline, for the audio playout clock. */
+  private marks: { start: number; end: number; stamp: AvatarMediaStamp }[] = [];
   private playing = false;
   private drainTimer: ReturnType<typeof setTimeout> | undefined;
   /** Inside a protocol-2 `reply` span (`reply{start}`..`reply{end}`): buffer a small cushion when idle or after a gap. */
   private inReply = false;
-  private held: { samples: Float32Array<ArrayBuffer>; rate: number }[] = [];
+  private held: { samples: Float32Array<ArrayBuffer>; rate: number; stamp?: AvatarMediaStamp }[] = [];
   private heldSeconds = 0;
   private holdTimer: ReturnType<typeof setTimeout> | undefined;
   cancelsEcho: boolean | undefined;
@@ -161,19 +164,25 @@ export class BrowserVoiceAudio implements VoiceAudio {
     if (this.stopped) return;
     const samples = pcmFloats(pcm);
     if (!samples.length) return;
+    this.playFloat(samples, rate);
+  }
+
+  /** Plays mono Float32 PCM (used directly by decoded Opus packets with their avatar timeline stamp). */
+  playFloat(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void {
+    if (this.stopped || !samples.length) return;
     if (!this.inReply) {
-      this.enqueue(samples, rate);
+      this.enqueue(samples, rate, stamp);
       this.watchDrain();
       return;
     }
     // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it with no gap.
     // Once the player is idle (start of the reply, or after a gap between sentences), gather a small cushion first.
     if (this.held.length === 0 && this.next > this.player.currentTime) {
-      this.enqueue(samples, rate);
+      this.enqueue(samples, rate, stamp);
       this.watchDrain();
       return;
     }
-    this.held.push({ samples, rate });
+    this.held.push({ samples, rate, stamp });
     this.heldSeconds += samples.length / rate;
     if (this.heldSeconds + 1e-6 >= REPLY_CUSHION_S) {
       this.flushHeld();
@@ -185,6 +194,22 @@ export class BrowserVoiceAudio implements VoiceAudio {
         this.flushHeld();
       }, REPLY_HOLD_TIMEOUT_MS);
     }
+  }
+
+  /** Where the avatar's speech currently being heard sits on the avatar's timeline, or null when none plays. */
+  playhead(): AvatarMediaStamp | null {
+    if (this.stopped || this.marks.length === 0) return null;
+    const heard = this.player.currentTime - this.outputLatency();
+    for (let i = this.marks.length - 1; i >= 0; i--) {
+      const mark = this.marks[i]!;
+      if (mark.start <= heard && heard < mark.end) {
+        return {
+          gen: mark.stamp.gen,
+          ptsUs: Math.round(mark.stamp.ptsUs + (heard - mark.start) * 1_000_000),
+        };
+      }
+    }
+    return null;
   }
 
   /** Marks a protocol-2 reply boundary (`reply{start}` / `reply{end}`): opens jitter buffering, or drains held audio at once. */
@@ -211,6 +236,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     }
     this.sources.clear();
     this.spans = [];
+    this.marks = [];
     this.next = 0;
     clearTimeout(this.drainTimer);
     if (this.playing) {
@@ -267,7 +293,12 @@ export class BrowserVoiceAudio implements VoiceAudio {
       `the capture context's clock moved ${lag.contextSeconds.toFixed(1)} s (${this.capture.state})`);
   }
 
-  private enqueue(samples: Float32Array<ArrayBuffer>, rate: number): void {
+  private outputLatency(): number {
+    const lat = (this.player as AudioContext & { outputLatency?: number }).outputLatency;
+    return typeof lat === "number" && Number.isFinite(lat) && lat > 0 && lat < 1 ? lat : 0;
+  }
+
+  private enqueue(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void {
     const buffer = this.player.createBuffer(1, samples.length, rate);
     buffer.copyToChannel(samples, 0);
     const node = this.player.createBufferSource();
@@ -281,6 +312,15 @@ export class BrowserVoiceAudio implements VoiceAudio {
     node.onended = () => this.sources.delete(node);
     this.spans.push({ start: at, end: this.next, level: meterLevel(rmsOf(samples)) });
     if (this.spans.length > 400) this.spans.splice(0, this.spans.length - 400);
+    if (stamp) {
+      // Keep recently played marks for 1 s so outputLatency subtraction can still resolve the heard position.
+      const keepFrom = now - 1;
+      if (this.marks.length > 0 && this.marks[0]!.end < keepFrom) {
+        this.marks = this.marks.filter((m) => m.end >= keepFrom);
+      }
+      this.marks.push({ start: at, end: this.next, stamp });
+      if (this.marks.length > 400) this.marks.splice(0, this.marks.length - 400);
+    }
     if (!this.playing) {
       this.playing = true;
       this.onEvent({ kind: "playing", on: true });
@@ -294,7 +334,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     const chunks = this.held;
     this.held = [];
     this.heldSeconds = 0;
-    for (const chunk of chunks) this.enqueue(chunk.samples, chunk.rate);
+    for (const chunk of chunks) this.enqueue(chunk.samples, chunk.rate, chunk.stamp);
     this.watchDrain();
   }
 

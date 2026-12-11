@@ -6309,3 +6309,28 @@ Profile › On Its Own and from a row on Scheduled Tasks; each row reuses the Sc
 BeautifulUI task capsule, `Chip`, and a switch for pause and resume, as a task's on/off switch), deletion confirms in a
 confirmation dialog with destructive Delete and Cancel, and the empty, full-access and older-hub states use
 `EmptyStateView`. No new token or component; one icon alias, `Theme.Icon.watching`, names the existing eye.
+
+## Live talking-head avatar in web voice calls (#29573)
+
+Audience: everyday Assistant callers and Agents voice-call users on desktop and mobile web when the voice extension
+advertises the `avatar` feature and the browser supports WebCodecs H.264 and Opus. Primary screens, older hubs, and
+unsupported browsers stay visually identical.
+
+- **Collapsible square stage above chat** (`web/src/modules/voice/chat/VoiceAvatarStage.tsx` rendered via
+  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large rounded 1:1 square (`rounded-card`,
+  `bg-inset`, `border-line`, `shadow-raised`, `aspect-square` sized by `min(304px, 36dvh, 72vw)`) above the chat
+  transcript so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar` controls. A
+  single-click collapse control folds it to a slim single-line bar (`VoiceAvatarStage` collapsed strip) and closes the
+  video socket (`avatar_view{on: false}`); expanding reopens it.
+- **Zero-layout-jump fallback**: the existing `VoiceOrb` fallback layer and the live `<canvas>` occupy the exact same
+  square box and cross-fade by opacity (`duration-200`), so before the first frame, after more than 1 s without frames,
+  on PCM fallback, or on `clear` timeout, the layout never shifts.
+- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`): when an avatar is active, the Document PiP window
+  places the rounded 1:1 square video (with the same in-place `VoiceOrb` fallback) above the unobscured status, Mute,
+  and End strip.
+- **User control & Reduce Motion**: a persisted **Show avatar** toggle (`persona.voice.avatar`, default on) lives in
+  `VoiceBar` and its `⋯` menu, hidden when the call did not negotiate `avatar`. Turning it off or enabling
+  `prefers-reduced-motion: reduce` hides the stage immediately, sends `avatar_view{on: false}`, closes the video
+  socket, and falls back to `VoiceBar`'s orb. All new strings (`avatar_toggle`, `avatar_label`, `avatar_collapse`,
+  `avatar_expand`) ship in `en`, `zh-Hans`, and `ja` inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` adds
+  zero bytes. Reuses existing tokens and icons (`video`, `chevron`); no new design tokens are added.

@@ -15,6 +15,7 @@ import { Button, cx, Dialog, EASE, Menu, useMenu, useNow, type MenuItem } from "
 import { Icon } from "../../../ui/icons";
 import { StatusMark } from "../../../ui/StatusMark";
 import { resolve } from "../../../views/chat/Interactions";
+import { VoiceAvatarStage } from "./VoiceAvatarStage";
 
 export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: {
   call: VoiceConversation;
@@ -83,10 +84,20 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     { key: "type", label: t("voice.type_line"), icon: "keyboard", onSelect: () => setTyping(true) },
     { key: "captions", label: t("voice.all_captions"), icon: "list", onSelect: () => setCaptions(true) },
     { key: "voice", label: t("voice.voice_menu"), icon: "volume", onSelect: () => {}, children: voiceItems },
+    ...(snap.avatarNegotiated ? [{
+      key: "avatar",
+      label: t("voice.avatar_toggle"),
+      icon: "video" as const,
+      checkbox: true,
+      checked: snap.avatarEnabled,
+      onSelect: () => call.setAvatarEnabled(!snap.avatarEnabled),
+    }] : []),
     // a small window over every other one, where the browser has it (#20700): inside this click, as it must be
     ...(pipSupported() ? [{ key: "pip", label: t("voice.pip"), icon: "appWindow" as const, onSelect: () => openCallPip() }] : []),
   ];
   return (
+    <>
+    <VoiceAvatarStage call={call} phase={status.orb} statusText={status.text} onInterrupt={() => call.interruptSpeech()} />
     <div
       data-testid="voice-bar"
       data-voice-phase={snap.phase.kind === "live" ? snap.phase.state : snap.phase.kind}
@@ -110,6 +121,22 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
         </button>
         <VoiceOrb call={call} phase={status.orb} onInterrupt={() => call.interruptSpeech()} />
         <span data-testid="voice-status" className="min-w-0 flex-1 truncate pl-0.5 text-[13.5px] font-medium text-ink">{status.text}</span>
+        {snap.avatarNegotiated && (
+          <button
+            type="button"
+            data-testid="voice-avatar-toggle"
+            aria-pressed={snap.avatarEnabled}
+            aria-label={t("voice.avatar_toggle")}
+            title={t("voice.avatar_toggle")}
+            onClick={() => call.setAvatarEnabled(!snap.avatarEnabled)}
+            className={cx(
+              "touch-hit flex size-8 shrink-0 items-center justify-center rounded-control transition-colors",
+              snap.avatarEnabled ? "bg-accent-tint text-accent-ink" : "text-ink-3 hover:bg-hover hover:text-ink",
+            )}
+          >
+            <Icon name="video" size={16} stroke={1.9} />
+          </button>
+        )}
         <button
           type="button"
           data-testid="voice-more"
@@ -145,6 +172,7 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
       <TypeLine open={typing} onClose={() => setTyping(false)} onSend={(text) => call.say(text)} />
       <CaptionsDialog open={captions} onClose={() => setCaptions(false)} call={call} persona={persona} />
     </div>
+    </>
   );
 }
 

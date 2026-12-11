@@ -1,0 +1,643 @@
+// Coordinates the live talking-head avatar for a browser voice call (docs/assistant/voice.md 5.13).
+// Manages negotiation state, persisted Show avatar toggle, visibility-gated `/avatar/ws` socket + `avatar_view`,
+// WebCodecs H.264 decoding, audio-clock scheduling, 300 ms clear->idle bound, > 1 s stall fallback, PCM fallback,
+// canvas rendering (aspect-fit), prompt VideoFrame/decoder release, and numeric-only telemetry logs.
+import { avatarViewFrame } from "./frames";
+import { AvatarSchedule } from "./avatar-schedule";
+import { AvatarVideoDecoder, type AvatarPicture, type AvatarVideoDecoding } from "./avatar-video";
+import {
+  AVATAR_FEATURE, AVATAR_IDLE_GENERATION, parseAvatarVideoFrame,
+  type AvatarMediaStamp, type VoiceAvatarState, type VoiceAvatarStatus,
+} from "./avatar-wire";
+import type { VoiceReady } from "./wire";
+
+export const AVATAR_ENABLED_KEY = "persona.voice.avatar";
+/** Fall back to the orb when no new decoded video frame arrives for more than 1 s. */
+export const AVATAR_STALL_MS = 1000;
+/** Guarantee return to the idle look within 300 ms after a clear. */
+export const AVATAR_CLEAR_IDLE_MS = 300;
+/** After a PCM fallback reply with no `reply{end}`, resume video once quiet for 3 s. */
+export const AVATAR_PCM_QUIET_MS = 3000;
+/** Reconnect backoff for `/avatar/ws` while the avatar view is wanted. */
+export const AVATAR_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
+
+export type AvatarSurfaceKind = "main" | "pip";
+
+export interface AvatarSocketLike {
+  binaryType: string;
+  readonly readyState: number;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+  close(code?: number): void;
+}
+
+export interface VoiceAvatarSnapshot {
+  avatarNegotiated: boolean;
+  avatarState: VoiceAvatarState;
+  avatarShowing: boolean;
+  avatarEnabled: boolean;
+}
+
+export interface VoiceAvatarDeps {
+  avatarSocketURL(token: string): string | null;
+  openAvatarSocket(url: string): AvatarSocketLike;
+  sendControl(text: string): void;
+  playhead(): AvatarMediaStamp | null;
+  makeVideoDecoder?(onFrame: (stamp: AvatarMediaStamp, picture: AvatarPicture) => void): AvatarVideoDecoding;
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(id: unknown): void;
+  reducedMotion?(): boolean;
+  readEnabled?(): boolean;
+  writeEnabled?(on: boolean): void;
+  log?(line: string): void;
+  onChange(): void;
+}
+
+interface SurfaceEntry {
+  visible: boolean;
+  canvas: HTMLCanvasElement | null;
+  win: Window | null;
+}
+
+export function readAvatarEnabled(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true;
+    return localStorage.getItem(AVATAR_ENABLED_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function writeAvatarEnabled(on: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(AVATAR_ENABLED_KEY, on ? "true" : "false");
+  } catch {
+    // storage unavailable
+  }
+}
+
+function browserReducedMotion(): boolean {
+  try {
+    return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+
+/** Draws `picture` aspect-fit into `canvas`, updating backing dimensions for crisp HiDPI rendering. */
+export function drawPictureAspectFit(canvas: HTMLCanvasElement, picture: AvatarPicture, win?: Window | null): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const fw = picture.displayWidth || 512;
+  const fh = picture.displayHeight || 512;
+  const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { width: 0, height: 0 };
+  const dpr = Math.min(Math.max(win?.devicePixelRatio ?? (typeof devicePixelRatio === "number" ? devicePixelRatio : 1), 1), 2);
+  const targetW = rect.width > 0 ? Math.round(rect.width * dpr) : fw;
+  const targetH = rect.height > 0 ? Math.round(rect.height * dpr) : fh;
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const scale = Math.min(canvas.width / fw, canvas.height / fh);
+  const dw = fw * scale;
+  const dh = fh * scale;
+  const dx = (canvas.width - dw) / 2;
+  const dy = (canvas.height - dh) / 2;
+  ctx.drawImage(picture as unknown as CanvasImageSource, dx, dy, dw, dh);
+}
+
+function clearCanvas(canvas: HTMLCanvasElement | null): void {
+  if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+  const ctx = canvas.getContext("2d");
+  ctx?.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+export class VoiceAvatarController {
+  private negotiated = false;
+  private connected = false;
+  private state: VoiceAvatarState = "starting";
+  private showing = false;
+  private enabled: boolean;
+  private token: string | null = null;
+  private viewSent: boolean | null = null;
+  private socket: AvatarSocketLike | null = null;
+  private socketEpoch = 0;
+  private socketOpened = false;
+  private decoder: AvatarVideoDecoding | null = null;
+  private readonly schedule = new AvatarSchedule<AvatarPicture>();
+  private surfaces: Record<AvatarSurfaceKind, SurfaceEntry> = {
+    main: { visible: false, canvas: null, win: null },
+    pip: { visible: false, canvas: null, win: null },
+  };
+  private attempt = 0;
+  private retryTimer: unknown = undefined;
+  private stallTimer: unknown = undefined;
+  private clearTimer: unknown = undefined;
+  private rafId: number | null = null;
+  private rafWin: Window | null = null;
+  private tickTimer: unknown = undefined;
+  private pictureAt: number | null = null;
+  private clearedAt: number | null = null;
+  private loggedReplyGen: number | null = null;
+  private shownCount = 0;
+  private lateDrops = 0;
+  private voiceAsPCM = false;
+  private pcmReplyEnded = false;
+  private pcmAt = 0;
+  private playing = false;
+
+  constructor(private readonly deps: VoiceAvatarDeps) {
+    this.enabled = deps.readEnabled ? deps.readEnabled() : readAvatarEnabled();
+  }
+
+  getSnapshot(): VoiceAvatarSnapshot {
+    return {
+      avatarNegotiated: this.negotiated,
+      avatarState: this.state,
+      avatarShowing: this.showing,
+      avatarEnabled: this.enabled,
+    };
+  }
+
+  /** Highest generation cut by `clear`; Opus packets with `0 < gen <= cut` are dropped. */
+  get cut(): number {
+    return this.schedule.cut;
+  }
+
+  /** Exposed for unit tests to verify zero frames remain buffered after clear/reset. */
+  get pendingFrames(): number {
+    return this.schedule.pendingCount;
+  }
+
+  get socketOpen(): boolean {
+    return this.socket !== null;
+  }
+
+  private get seen(): boolean {
+    const reduced = this.deps.reducedMotion ? this.deps.reducedMotion() : browserReducedMotion();
+    if (reduced) return false;
+    return this.surfaces.main.visible || this.surfaces.pip.visible;
+  }
+
+  private get wanted(): boolean {
+    return this.negotiated && this.connected && this.seen && this.enabled && this.state !== "off";
+  }
+
+  // ── call lifecycle ──
+
+  onReady(ready: VoiceReady): void {
+    this.connected = true;
+    this.viewSent = null;
+    const has = ready.features.includes(AVATAR_FEATURE);
+    const prevNegotiated = this.negotiated;
+    this.negotiated = has;
+    this.token = has ? (ready.avatar?.token ?? null) : null;
+    this.voiceAsPCM = false;
+    this.pcmReplyEnded = false;
+    this.loggedReplyGen = null;
+    if (has) {
+      this.state = ready.avatar?.state ?? "starting";
+      this.schedule.resetAll();
+      this.log(`[voice] avatar negotiated state=${this.state}${ready.avatar?.reason ? ` reason=${ready.avatar.reason}` : ""}`);
+    } else {
+      this.state = "off";
+      this.schedule.resetAll();
+      this.setShowing(false);
+    }
+    this.syncSocket();
+    if (prevNegotiated !== this.negotiated || has) this.deps.onChange();
+  }
+
+  onStatus(status: VoiceAvatarStatus): void {
+    if (!this.negotiated) return;
+    this.log(`[voice] avatar state=${status.state}${status.reason ? ` reason=${status.reason}` : ""}`);
+    if (status.state === "starting" && this.state !== "starting") {
+      // New avatar session starts a fresh timeline.
+      this.schedule.reset();
+      this.pictureAt = null;
+      this.loggedReplyGen = null;
+    }
+    const changed = this.state !== status.state;
+    this.state = status.state;
+    if (status.state !== "live") this.setShowing(false);
+    this.syncSocket();
+    if (changed) this.deps.onChange();
+  }
+
+  onVoiceArrived(stamp: AvatarMediaStamp): void {
+    if (!this.negotiated) return;
+    if (this.voiceAsPCM) this.pcmReplyEnded = true;
+    this.schedule.voiceArrived(stamp, this.deps.now());
+  }
+
+  onVoiceAsPCM(): void {
+    if (!this.negotiated) return;
+    if (!this.voiceAsPCM && this.state === "live") {
+      this.log("[voice] avatar pcm fallback active");
+    }
+    this.voiceAsPCM = true;
+    this.pcmReplyEnded = false;
+    this.pcmAt = this.deps.now();
+    this.setShowing(false);
+  }
+
+  onReplyEnded(playing: boolean): void {
+    if (!this.voiceAsPCM) return;
+    if (playing) this.pcmReplyEnded = true;
+    else this.voiceAsPCM = false;
+  }
+
+  onAudioPlaying(on: boolean): void {
+    this.playing = on;
+    if (!on && this.voiceAsPCM && this.pcmReplyEnded) {
+      this.voiceAsPCM = false;
+      this.pcmReplyEnded = false;
+    }
+  }
+
+  onClear(gen?: number): void {
+    if (!this.negotiated) return;
+    this.voiceAsPCM = false;
+    this.pcmReplyEnded = false;
+    this.schedule.clear(gen);
+    if ((this.showing || (this.socket !== null && this.shownCount > 0)) && this.clearedAt === null) {
+      const started = this.deps.now();
+      this.clearedAt = started;
+      this.cancelClearTimer();
+      this.clearTimer = this.deps.setTimer(() => {
+        this.clearTimer = undefined;
+        if (this.clearedAt !== started) return;
+        const ms = Math.round(this.deps.now() - started);
+        this.clearedAt = null;
+        this.setShowing(false);
+        this.log(`[voice] avatar clear->idle ${ms}ms`);
+      }, AVATAR_CLEAR_IDLE_MS);
+    }
+  }
+
+  onDisconnected(): void {
+    this.connected = false;
+    this.viewSent = null;
+    this.voiceAsPCM = false;
+    this.pcmReplyEnded = false;
+    this.closeSocket("call disconnected");
+    this.setShowing(false);
+  }
+
+  onEnded(): void {
+    this.onDisconnected();
+    const changed = this.negotiated;
+    this.negotiated = false;
+    this.token = null;
+    this.schedule.resetAll();
+    if (changed) this.deps.onChange();
+  }
+
+  // ── UI controls & surfaces ──
+
+  setEnabled(on: boolean): void {
+    if (this.enabled === on) return;
+    this.enabled = on;
+    if (this.deps.writeEnabled) this.deps.writeEnabled(on);
+    else writeAvatarEnabled(on);
+    this.log(`[voice] avatar toggle=${on ? "on" : "off"}`);
+    if (!on) this.setShowing(false);
+    this.syncSocket();
+    this.deps.onChange();
+  }
+
+  setSurface(kind: AvatarSurfaceKind, visible: boolean, canvas: HTMLCanvasElement | null, win: Window | null = null): void {
+    const prev = this.surfaces[kind];
+    const changed = prev.visible !== visible || prev.canvas !== canvas || prev.win !== win;
+    if (!changed) return;
+    const otherKind: AvatarSurfaceKind = kind === "main" ? "pip" : "main";
+    this.surfaces[kind] = { visible, canvas, win };
+    // Copy the last painted frame to a newly attached visible canvas (e.g. opening PiP mid-call) without holding a VideoFrame.
+    if (visible && canvas && this.showing) {
+      const otherCanvas = this.surfaces[otherKind].canvas;
+      if (otherCanvas && otherCanvas.width > 0 && otherCanvas.height > 0) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          canvas.width = otherCanvas.width;
+          canvas.height = otherCanvas.height;
+          ctx.drawImage(otherCanvas, 0, 0);
+        }
+      }
+    }
+    if (!visible && canvas) clearCanvas(canvas);
+    this.syncSocket();
+    if (this.wanted && this.socket) this.ensureTickLoop();
+  }
+
+  /** Re-evaluates reduced-motion / visibility state (called when prefers-reduced-motion media query changes). */
+  refreshVisibility(): void {
+    this.syncSocket();
+  }
+
+  // ── display tick (also callable directly from tests) ──
+
+  tick(): void {
+    const now = this.deps.now();
+    if (this.state !== "live") {
+      this.setShowing(false);
+      return;
+    }
+
+    const voice = this.deps.playhead();
+    const decision = this.schedule.next(voice, now);
+    this.lateDrops += decision.dropped;
+
+    const avatarHeard = voice !== null && voice.gen > this.schedule.cut;
+    if (this.voiceAsPCM && ((this.pcmReplyEnded && avatarHeard) || (!this.playing && now - this.pcmAt > AVATAR_PCM_QUIET_MS))) {
+      this.voiceAsPCM = false;
+      this.pcmReplyEnded = false;
+    }
+
+    if (decision.show) {
+      const { stamp, picture } = decision.show;
+      try {
+        if (this.voiceAsPCM) {
+          this.setShowing(false);
+        } else {
+          this.shownCount++;
+          if (decision.clock.kind === "voice" && stamp.gen !== AVATAR_IDLE_GENERATION && this.loggedReplyGen !== stamp.gen) {
+            this.loggedReplyGen = stamp.gen;
+            const audioMs = Math.round(decision.clock.stamp.ptsUs / 1000);
+            const offsetMs = Math.round((stamp.ptsUs - decision.clock.stamp.ptsUs) / 1000);
+            this.log(`[voice] avatar reply gen=${stamp.gen} first frame audio=${audioMs}ms offset=${offsetMs}ms`);
+          }
+          if (this.clearedAt !== null) {
+            const ms = Math.round(now - this.clearedAt);
+            this.clearedAt = null;
+            this.cancelClearTimer();
+            this.log(`[voice] avatar clear->idle ${ms}ms`);
+          }
+          this.paintVisibleCanvases(picture);
+          this.setShowing(true);
+        }
+      } finally {
+        try {
+          picture.close();
+        } catch {
+          // already closed
+        }
+      }
+    }
+
+    if (this.clearedAt !== null && now - this.clearedAt >= AVATAR_CLEAR_IDLE_MS) {
+      const ms = Math.round(now - this.clearedAt);
+      this.clearedAt = null;
+      this.cancelClearTimer();
+      this.setShowing(false);
+      this.log(`[voice] avatar clear->idle ${ms}ms`);
+    }
+
+    if (this.showing && (this.pictureAt === null || now - this.pictureAt > AVATAR_STALL_MS)) {
+      this.log(`[voice] avatar stall >${AVATAR_STALL_MS}ms`);
+      this.setShowing(false);
+    }
+  }
+
+  // ── internal socket, decoder & timers ──
+
+  private syncSocket(): void {
+    const want = this.wanted;
+    if (this.connected && this.negotiated && this.viewSent !== want) {
+      this.deps.sendControl(avatarViewFrame(want));
+      this.viewSent = want;
+    }
+    if (want) {
+      if (!this.socket && this.retryTimer === undefined) this.openSocket();
+    } else {
+      this.closeSocket(this.seen ? "not wanted" : "not seen");
+      this.setShowing(false);
+    }
+  }
+
+  private openSocket(): void {
+    if (!this.token) return;
+    const url = this.deps.avatarSocketURL(this.token);
+    if (!url) return;
+    const epoch = ++this.socketEpoch;
+    this.socketOpened = false;
+    this.schedule.reset();
+    this.pictureAt = null;
+    this.shownCount = 0;
+    this.lateDrops = 0;
+
+    const decoder = this.deps.makeVideoDecoder
+      ? this.deps.makeVideoDecoder((stamp, pic) => this.onDecodedFrame(epoch, stamp, pic))
+      : new AvatarVideoDecoder((stamp, pic) => this.onDecodedFrame(epoch, stamp, pic), undefined, (line) => this.log(line));
+    this.decoder = decoder;
+
+    const sock = this.deps.openAvatarSocket(url);
+    sock.binaryType = "arraybuffer";
+    this.socket = sock;
+    sock.onopen = () => {
+      if (epoch !== this.socketEpoch) return;
+      this.socketOpened = true;
+      this.attempt = 0;
+    };
+    sock.onmessage = (ev) => {
+      if (epoch !== this.socketEpoch) return;
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const unit = parseAvatarVideoFrame(ev.data);
+      if (!unit) return;
+      // Decode every unit in the run in order (even hidden generations) so delta prediction stays intact.
+      this.decoder?.decode(unit);
+    };
+    sock.onclose = (ev) => {
+      if (epoch !== this.socketEpoch) return;
+      this.socket = null;
+      this.closeDecoder();
+      this.stopTickLoop();
+      this.cancelStallTimer();
+      this.setShowing(false);
+      const replaced = ev?.code === 1000 && ev?.reason === "replaced";
+      this.log(`[voice] avatar video closed shown=${this.shownCount} late=${this.lateDrops}`);
+      if (!replaced && this.wanted) this.scheduleRetry();
+    };
+
+    this.ensureTickLoop();
+  }
+
+  private closeSocket(reason: string): void {
+    this.cancelRetryTimer();
+    this.cancelStallTimer();
+    this.cancelClearTimer();
+    this.stopTickLoop();
+    this.attempt = 0;
+    const sock = this.socket;
+    this.socket = null;
+    this.socketEpoch++;
+    this.closeDecoder();
+    this.schedule.reset();
+    this.pictureAt = null;
+    this.clearedAt = null;
+    if (sock) {
+      sock.onopen = sock.onmessage = sock.onclose = null;
+      try {
+        sock.close(1000);
+      } catch {
+        // already closed
+      }
+      this.log(`[voice] avatar video closed (${reason}) shown=${this.shownCount} late=${this.lateDrops}`);
+    }
+  }
+
+  private closeDecoder(): void {
+    const dec = this.decoder;
+    this.decoder = null;
+    if (!dec) return;
+    try {
+      dec.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  private onDecodedFrame(epoch: number, stamp: AvatarMediaStamp, picture: AvatarPicture): void {
+    if (epoch !== this.socketEpoch || !this.wanted) {
+      try {
+        picture.close();
+      } catch {
+        // already closed
+      }
+      return;
+    }
+    if (!this.schedule.add(stamp, picture)) return;
+    this.pictureAt = this.deps.now();
+    this.attempt = 0;
+    this.armStallTimer();
+  }
+
+  private paintVisibleCanvases(picture: AvatarPicture): void {
+    for (const kind of ["main", "pip"] as const) {
+      const s = this.surfaces[kind];
+      if (s.visible && s.canvas) {
+        drawPictureAspectFit(s.canvas, picture, s.win);
+      }
+    }
+  }
+
+  private setShowing(on: boolean): void {
+    if (this.showing === on) return;
+    this.showing = on;
+    if (!on) {
+      clearCanvas(this.surfaces.main.canvas);
+      clearCanvas(this.surfaces.pip.canvas);
+      this.cancelStallTimer();
+    }
+    this.deps.onChange();
+  }
+
+  private scheduleRetry(): void {
+    if (!this.wanted || this.retryTimer !== undefined) return;
+    // Stop retrying if the video socket repeatedly failed before opening (e.g. 404 avatar_not_found).
+    if (!this.socketOpened && this.attempt >= AVATAR_RETRY_DELAYS_MS.length) return;
+    const delay = AVATAR_RETRY_DELAYS_MS[Math.min(this.attempt, AVATAR_RETRY_DELAYS_MS.length - 1)]!;
+    this.attempt++;
+    this.retryTimer = this.deps.setTimer(() => {
+      this.retryTimer = undefined;
+      if (this.wanted && !this.socket) this.openSocket();
+    }, delay);
+  }
+
+  private armStallTimer(): void {
+    this.cancelStallTimer();
+    this.stallTimer = this.deps.setTimer(() => {
+      this.stallTimer = undefined;
+      if (!this.showing) return;
+      const now = this.deps.now();
+      if (this.pictureAt === null || now - this.pictureAt > AVATAR_STALL_MS) {
+        this.log(`[voice] avatar stall >${AVATAR_STALL_MS}ms`);
+        this.setShowing(false);
+      }
+    }, AVATAR_STALL_MS + 40);
+  }
+
+  private activeWindow(): Window | null {
+    if (this.surfaces.main.visible && this.surfaces.main.win) return this.surfaces.main.win;
+    if (this.surfaces.pip.visible && this.surfaces.pip.win) return this.surfaces.pip.win;
+    return null;
+  }
+
+  private ensureTickLoop(): void {
+    const win = this.activeWindow();
+    if (this.rafId !== null && this.rafWin === win) return;
+    this.stopTickLoop();
+    if (win && typeof win.requestAnimationFrame === "function") {
+      this.rafWin = win;
+      const step = () => {
+        this.rafId = null;
+        if (!this.wanted || !this.socket) return;
+        this.tick();
+        if (this.wanted && this.socket) {
+          const nextWin = this.activeWindow();
+          if (nextWin && typeof nextWin.requestAnimationFrame === "function") {
+            this.rafWin = nextWin;
+            this.rafId = nextWin.requestAnimationFrame(step);
+          }
+        }
+      };
+      this.rafId = win.requestAnimationFrame(step);
+    } else {
+      // Fallback for non-rAF environments (e.g. headless unit tests with fake timers).
+      const step = () => {
+        this.tickTimer = undefined;
+        if (!this.wanted || !this.socket) return;
+        this.tick();
+        if (this.wanted && this.socket) {
+          this.tickTimer = this.deps.setTimer(step, 33);
+        }
+      };
+      this.tickTimer = this.deps.setTimer(step, 33);
+    }
+  }
+
+  private stopTickLoop(): void {
+    if (this.rafId !== null) {
+      try {
+        this.rafWin?.cancelAnimationFrame(this.rafId);
+      } catch {
+        // window already closed
+      }
+      this.rafId = null;
+      this.rafWin = null;
+    }
+    if (this.tickTimer !== undefined) {
+      this.deps.clearTimer(this.tickTimer);
+      this.tickTimer = undefined;
+    }
+  }
+
+  private cancelRetryTimer(): void {
+    if (this.retryTimer !== undefined) {
+      this.deps.clearTimer(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+
+  private cancelStallTimer(): void {
+    if (this.stallTimer !== undefined) {
+      this.deps.clearTimer(this.stallTimer);
+      this.stallTimer = undefined;
+    }
+  }
+
+  private cancelClearTimer(): void {
+    if (this.clearTimer !== undefined) {
+      this.deps.clearTimer(this.clearTimer);
+      this.clearTimer = undefined;
+    }
+  }
+
+  private log(line: string): void {
+    if (this.deps.log) this.deps.log(line);
+    else console.info(line);
+  }
+}
