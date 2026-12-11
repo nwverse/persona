@@ -262,9 +262,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/conversation.sharing-and-review"),
   ],
   "devices.actions-and-status": [
-    items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
-      "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
-      managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+    {
+      ...items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
+        "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
+        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+      migratedHosts: [
+        "web/src/views/Machines.tsx",
+        "web/src/views/machines/AddComputer.tsx",
+        "web/src/views/machines/AddComputerEntry.tsx",
+        "web/src/views/settings/Devices.tsx",
+        "web/src/views/ConnectionPill.tsx",
+      ],
+    },
     protectedSurface("core/devices.status"),
   ],
   "devices.screen-sharing-toolbar": [
@@ -286,23 +295,46 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/extensions.published-sign-out", "core/extensions.published-delete"),
   ],
   "files.browser-toolbar-and-menu": [
-    items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.new-folder",
-      "core/files.new-text", "core/files.upload", "core/files.open", "core/files.download", "core/files.rename",
-      "core/files.move", "core/files.copy-to", "core/files.copy-path", "core/files.delete"),
+    {
+      ...items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.new-folder",
+        "core/files.new-text", "core/files.upload", "core/files.open", "core/files.download", "core/files.rename",
+        "core/files.move", "core/files.copy-to", "core/files.copy-path", "core/files.delete"),
+      migratedHosts: [
+        "web/src/views/session/FilesPanel.tsx",
+        "web/src/views/session/files/FileView.tsx",
+        "web/src/views/session/files/FileOps.tsx",
+        "web/src/views/session/files/FileSelection.tsx",
+        "web/src/views/FileOpenPage.tsx",
+      ],
+    },
   ],
   "files.preview-surface": [
     surface("core/files.preview"),
     {
       ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
-        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history"),
-      migratedHosts: ["web/src/views/session/files/FileView.tsx"],
-      pendingEntries: ["core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"],
+        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
+        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+      migratedHosts: [
+        "web/src/views/session/files/FileView.tsx",
+        "web/src/views/session/PreviewPanel.tsx",
+        "web/src/views/session/files/ArchiveView.tsx",
+      ],
     },
   ],
   "files.workspace-tabs-and-git": [
-    items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
-      "core/files.workspace-review", "core/files.git-refresh", "core/files.git-history", "core/files.diff-scope",
-      "core/files.diff-view", "core/files.review-commit", "core/files.worktree-menu"),
+    {
+      ...items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
+        "core/files.workspace-review", "core/files.git-refresh", "core/files.git-history", "core/files.diff-scope",
+        "core/files.diff-view", "core/files.review-commit", "core/files.worktree-menu"),
+      migratedHosts: [
+        "web/src/views/session/GitPanel.tsx",
+        "web/src/views/session/ChangesPanel.tsx",
+        "web/src/views/session/ReviewPanel.tsx",
+        "web/src/views/session/FilesPanel.tsx",
+        "web/src/views/SidePanel.tsx",
+        "web/src/views/WorktreeActions.tsx",
+      ],
+    },
   ],
   "inbox.detail-toolbar-and-reply": [
     items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
@@ -344,9 +376,15 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/media.live-call-and-recording"),
   ],
   "messages.workspace-toolbar": [
-    items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
-      managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-      "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+    {
+      ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
+        managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+      migratedHosts: [
+        "web/src/views/messages/Messages.tsx",
+        "web/src/views/messages/CollabThread.tsx",
+      ],
+    },
     surface("core/messages.thread"),
   ],
   "navigation.mobile-tab-bar": [
@@ -430,9 +468,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/overview.arrangement-editor"),
   ],
   "projects-and-spaces.actions": [
-    items("core/projects.spaces-actions", "core/projects.space-history", "core/projects.space-new-chat",
-      "core/projects.space-refresh", "core/projects.space-pin", "core/projects.space-mute", "core/projects.space-edit-readme",
-      "core/projects.space-archive", "core/projects.space-link-todo", "core/projects.space-unlink-todo"),
+    {
+      ...items("core/projects.spaces-actions", "core/projects.space-history", "core/projects.space-new-chat",
+        "core/projects.space-refresh", "core/projects.space-pin", "core/projects.space-mute", "core/projects.space-edit-readme",
+        "core/projects.space-archive", "core/projects.space-link-todo", "core/projects.space-unlink-todo"),
+      migratedHosts: [
+        "web/src/views/SpacePage.tsx",
+        "web/src/views/spaces/Space.tsx",
+        "web/src/views/SpaceMenu.tsx",
+      ],
+    },
     surface("core/projects.space-entries"),
   ],
   "reviews.center-and-weekly-review": [
@@ -441,9 +486,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/reviews.live-call"),
   ],
   "schedules.automation-toolbar": [
-    items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
-      "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
-      "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+    {
+      ...items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
+        "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
+        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+      migratedHosts: [
+        "web/src/views/assistant/Routines.tsx",
+        "web/src/views/assistant/ExternalWatches.tsx",
+        "web/src/views/subscriptions/SubscriptionsPage.tsx",
+        "web/src/views/subscriptions/SourcesGraph.tsx",
+      ],
+    },
   ],
   "settings.directory-and-extension-placements": [
     protectedSurface("core/settings.directory"),
@@ -483,9 +536,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/tasks.detail-content"),
   ],
   "terminal.history-and-pane-actions": [
-    items("core/terminal.history-and-pane-actions", "core/terminal.new", "core/terminal.history", "core/terminal.rename-tab",
-      "core/terminal.close-tab", "core/terminal.shortcuts", "core/terminal.wrap", "core/terminal.files",
-      "core/terminal.settings", "core/terminal.reconnect", "core/terminal.pane-actions"),
+    {
+      ...items("core/terminal.history-and-pane-actions", "core/terminal.new", "core/terminal.history", "core/terminal.rename-tab",
+        "core/terminal.close-tab", "core/terminal.shortcuts", "core/terminal.wrap", "core/terminal.files",
+        "core/terminal.settings", "core/terminal.reconnect", "core/terminal.pane-actions"),
+      migratedHosts: [
+        "web/src/views/terminal/TerminalPage.tsx",
+        "web/src/views/terminal/ShellPage.tsx",
+        "web/src/views/terminal/ShellTabs.tsx",
+        "web/src/views/session/TerminalPanel.tsx",
+        "web/src/views/session/terminal/PaneActions.tsx",
+      ],
+    },
     protectedSurface("core/terminal.active-pane"),
   ],
   "todos.detail-and-selection-actions": [
@@ -500,10 +562,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/todos.list-board-calendar-content"),
   ],
   "web-and-document-preview.toolbar": [
-    items("core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link",
-      "core/web-and-document-preview.reload", "core/web-and-document-preview.outline",
-      "core/web-and-document-preview.open-tab", "core/web-and-document-preview.summarize",
-      "core/web-and-document-preview.comments"),
+    {
+      ...items("core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link",
+        "core/web-and-document-preview.open-tab"),
+      migratedHosts: ["web/src/views/link/LinkPanel.tsx"],
+      pendingEntries: [
+        "core/web-and-document-preview.reload",
+        "core/web-and-document-preview.outline",
+        "core/web-and-document-preview.summarize",
+        "core/web-and-document-preview.comments",
+      ],
+    },
     surface("core/web-and-document-preview.content"),
   ],
 } as const satisfies Record<string, readonly [Region, ...Region[]]>;
