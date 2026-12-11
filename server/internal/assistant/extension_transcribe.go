@@ -145,7 +145,7 @@ func (s *Service) extTranscribeStart(ctx context.Context, extension string, p as
 	jctx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	job := &extJob{id: hex.EncodeToString(b[:]), ext: extension, label: transcriptionLabel(p.Label), ctx: jctx, stop: stop,
 		heard: time.Now(), done: make(chan struct{}), wake: make(chan struct{}, 1)}
-	t := &s.extTr
+	t := s.extTranscribeJobs()
 	t.mu.Lock()
 	running := 0
 	for _, j := range t.jobs {
@@ -189,7 +189,7 @@ func (s *Service) extTranscribeDial(ctx context.Context, language string) (*tran
 	if s.trans == nil {
 		return nil, unavailable("no transcription in this manager")
 	}
-	ref, _, err := s.transcriptionTarget(ctx)
+	ref, err := s.extTranscribeTarget(ctx)
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
@@ -309,9 +309,10 @@ func (j *extJob) failed(method string, err error) error {
 
 // lookup is job id of extension ext while it runs; its calls are serialized (the caller unlocks calls).
 func (s *Service) extTranscribeJob(method, ext, id string) (*extJob, error) {
-	s.extTr.mu.Lock()
-	job := s.extTr.jobs[id]
-	s.extTr.mu.Unlock()
+	t := s.extTranscribeJobs()
+	t.mu.Lock()
+	job := t.jobs[id]
+	t.mu.Unlock()
 	if job == nil || job.ext != ext {
 		return nil, invalidTranscription(method, "no such job (finished, cancelled, or not this extension's)")
 	}
@@ -506,9 +507,10 @@ func (s *Service) extTranscribeFinish(ctx context.Context, extension string, p a
 
 func (s *Service) extTranscribeCancel(_ context.Context, extension string, p assistantwire.TranscriptionJobParams) (buswire.None, error) {
 	const method = assistantwire.MethodTranscriptionCancel
-	s.extTr.mu.Lock()
-	job := s.extTr.jobs[p.Job]
-	s.extTr.mu.Unlock()
+	t := s.extTranscribeJobs()
+	t.mu.Lock()
+	job := t.jobs[p.Job]
+	t.mu.Unlock()
 	if job == nil || job.ext != extension {
 		return buswire.None{}, invalidTranscription(method, "no such job (finished, cancelled, or not this extension's)")
 	}
@@ -518,11 +520,12 @@ func (s *Service) extTranscribeCancel(_ context.Context, extension string, p ass
 
 // endExtJob ends job (its socket closed, its place given back) and logs it once: how it ended, never what was said.
 func (s *Service) endExtJob(job *extJob, how string) {
-	s.extTr.mu.Lock()
-	if s.extTr.jobs[job.id] == job {
-		delete(s.extTr.jobs, job.id)
+	t := s.extTranscribeJobs()
+	t.mu.Lock()
+	if t.jobs[job.id] == job {
+		delete(t.jobs, job.id)
 	}
-	s.extTr.mu.Unlock()
+	t.mu.Unlock()
 	job.mu.Lock()
 	if job.ended {
 		job.mu.Unlock()
