@@ -423,29 +423,6 @@ function ModelList({ data, range, phone }: { data: UsageProjects; range: UsagePr
   );
 }
 
-/** The page's breakdown views (#16530, #23284, #29410): by project, by model, by computer and by agent, one range for
- *  all of them, as one card. */
-type ShareView = "projects" | "models" | "machines" | "agents";
-
-const VIEW_LABEL: Record<ShareView, string> = {
-  projects: "tokencalendar.by_project",
-  models: "tokencalendar.by_model",
-  machines: "tokencalendar.by_computer_plain",
-  agents: "tokencalendar.by_agent_plain",
-};
-
-function ViewTabs({ views, value, onChange }: { views: ShareView[]; value: ShareView; onChange: (v: ShareView) => void }) {
-  return (
-    <h2 className="flex gap-3 text-label font-medium" data-tu-views>
-      {views.map((v) => (
-        <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)} className={value === v ? "text-ink" : "text-ink-3 hover:text-ink-2"}>
-          {t(VIEW_LABEL[v])}
-        </button>
-      ))}
-    </h2>
-  );
-}
-
 interface ShareRow {
   key: string;
   mark: React.ReactNode;
@@ -510,11 +487,25 @@ function agentRows(r: UsageProjectRange | undefined, hours: UsageHours | null, w
   return list && list.filter((x) => x.total > 0);
 }
 
-/** The page's breakdown (#29410): one card with one range picker for everything in it. By project | By model |
- *  By computer | By agent on the left (an older hub's answers leave out the views they have no numbers for), the
- *  range's tokens by kind and its days by the hour on the right. On a hub before the ranges had computers and agents,
- *  those two follow the week alone and say so for today and 3 days. data: GET /usage/projects (null from an older
- *  hub: the week's computers, agents, kinds and hours alone); onOpen: a project's breakdown (none: no By project). */
+/** A part of the breakdown: its title (and what it shows, behind an ⓘ) over its content. */
+function Part({ title, tip, area, children }: { title: string; tip?: string; area: string; children: React.ReactNode }) {
+  return (
+    <div className="tu-part" data-tu={area}>
+      <div className="tu-sub">
+        <h3>{title}</h3>
+        {tip && <InfoTip name={title} text={tip} />}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** The page's breakdown (#29410): one card with one range picker for everything in it, every split laid out at once
+ *  (no tabs): who used it on the left (by project, computer and agent), what and when on the right (the range's tokens
+ *  by kind, its days by the hour, by model); one column, in that order, when narrow. An older hub's answers leave out what they have no
+ *  numbers for. On a hub before the ranges had computers and agents (#29451), those two follow the week alone and say
+ *  so for today and 3 days. data: GET /usage/projects (null from an older hub: the week's computers, agents, kinds and
+ *  hours alone); onOpen: a project's breakdown (none: no By project). */
 export function UsageBreakdown({ data, hours, range, onRange, onOpen }: {
   data: UsageProjects | null;
   hours: UsageHours | null;
@@ -523,65 +514,65 @@ export function UsageBreakdown({ data, hours, range, onRange, onOpen }: {
   onOpen?: (p: UsageProject) => void;
 }) {
   const phone = useMedia(SHEET_QUERY);
-  const [view, setView] = useState<ShareView>("projects");
   const days = data ? PROJECT_RANGES[range] ?? 7 : 7;
   const week = days === 7;
   const r = data ? data.ranges[range] ?? data.ranges[data.ranges.length - 1] : undefined;
   const machines = machineRows(r, hours, week);
   const agents = agentRows(r, hours, week);
-  const views: ShareView[] = [
-    ...(data && onOpen ? (["projects"] as const) : []),
-    ...(data && hasModels(data) ? (["models"] as const) : []),
-    ...(r?.machines || hours ? (["machines"] as const) : []),
-    ...(r?.agents || hours?.agents ? (["agents"] as const) : []),
-  ];
-  if (!views.length) return null;
-  const shown = views.includes(view) ? view : views[0];
   const kinds = r?.total ?? (week ? hours?.total : undefined);
   const all = Math.max(1, projectTotal(kinds));
-  const list = () => {
-    if (shown === "projects" && r && onOpen) return <ProjectList range={r} onOpen={onOpen} phone={phone} />;
-    if (shown === "models" && r && data) return <ModelList data={data} range={r} phone={phone} />;
-    const rows = shown === "machines" ? machines : agents;
-    if (!rows) return <p className="py-4 text-center text-meta text-ink-3" data-tu-range-needs-update>{t("tokencalendar.range_needs_update")}</p>;
-    return <ShareList rows={rows} all={all} days={days} icon={shown === "machines" ? "machine" : "sparkles"} phone={phone} />;
-  };
+  const needsUpdate = <p className="py-3 text-meta text-ink-3" data-tu-range-needs-update>{t("tokencalendar.range_needs_update")}</p>;
+  const shares = (rows: ShareRow[] | null, icon: IconName) => (rows ? <ShareList rows={rows} all={all} days={days} icon={icon} phone={phone} /> : needsUpdate);
+  const left = [
+    r && onOpen && (
+      <Part key="projects" title={t("tokencalendar.by_project")} area="projects">
+        <ProjectList range={r} onOpen={onOpen} phone={phone} />
+      </Part>
+    ),
+    (r?.machines || hours) && (
+      <Part key="machines" title={t("tokencalendar.by_computer_plain")} area="machines">
+        {shares(machines, "machine")}
+      </Part>
+    ),
+    (r?.agents || hours?.agents) && (
+      <Part key="agents" title={t("tokencalendar.by_agent_plain")} area="agents">
+        {shares(agents, "sparkles")}
+      </Part>
+    ),
+  ].filter(Boolean);
+  const right = [
+    kinds && (
+      <Part key="kinds" title={t("tokencalendar.by_kind_plain")} tip={t("tokencalendar.count_note")} area="kinds">
+        <Kinds total={kinds} />
+      </Part>
+    ),
+    hours && (
+      <Part key="hours" title={t("tokencalendar.by_hour_plain")} tip={t("tokencalendar.hour_note")} area="hours">
+        <HourGrid hours={hours} days={days} />
+      </Part>
+    ),
+    r && data && hasModels(data) && (
+      <Part key="models" title={t("tokencalendar.by_model")} area="models">
+        <ModelList data={data} range={r} phone={phone} />
+      </Part>
+    ),
+  ].filter(Boolean);
+  if (!left.length && !right.length) return null;
   return (
     <section className="mt-5" data-tu="breakdown" data-token-projects>
       <div className="tu-head justify-between gap-3">
-        <ViewTabs views={views} value={shown} onChange={setView} />
+        <h2 className="text-label font-medium text-ink-3">{t("tokencalendar.breakdown")}</h2>
         {!phone && data && <RangePicker value={range} onChange={onRange} />}
       </div>
-      <div className="rounded-card bg-surface px-4 py-3 shadow-card" data-token-share-view={shown}>
+      <div className="rounded-card bg-surface px-4 py-3 shadow-card">
         {phone && data && (
           <div className="mb-2">
             <RangePicker value={range} onChange={onRange} />
           </div>
         )}
         <div className="tu-break">
-          <div className="tu-break-main">{list()}</div>
-          {(kinds || hours) && (
-            <div className="tu-break-side">
-              {kinds && (
-                <div data-tu="kinds">
-                  <div className="tu-sub">
-                    <h3>{t("tokencalendar.by_kind_plain")}</h3>
-                    <InfoTip name={t("tokencalendar.by_kind_plain")} text={t("tokencalendar.count_note")} />
-                  </div>
-                  <Kinds total={kinds} />
-                </div>
-              )}
-              {hours && (
-                <div data-tu="hours">
-                  <div className="tu-sub">
-                    <h3>{t("tokencalendar.by_hour_plain")}</h3>
-                    <InfoTip name={t("tokencalendar.by_hour_plain")} text={t("tokencalendar.hour_note")} />
-                  </div>
-                  <HourGrid hours={hours} days={days} />
-                </div>
-              )}
-            </div>
-          )}
+          {left.length > 0 && <div className="tu-break-main">{left}</div>}
+          {right.length > 0 && <div className="tu-break-side">{right}</div>}
         </div>
       </div>
     </section>

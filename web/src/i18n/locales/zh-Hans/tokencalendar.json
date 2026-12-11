@@ -18,6 +18,7 @@
   "each_day": "每天",
   "days_none": "这一年还没有 token 用量",
   "by_kind_plain": "按类别",
+  "breakdown": "用量构成",
   "range_needs_update": "更新 Persona 服务器后可以按今天、近 3 天查看；现在只有近 7 天的。",
   "removed_computer": "已移除的电脑",
   "not_split": "未区分（更新前）",

@@ -12,8 +12,8 @@
   .tu-break { grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr); gap: 0 28px; }
   .tu-break-side { padding-left: 24px; border-left: 1px solid var(--line); }
 }
-.tu-break-side { min-width: 0; }
-.tu-break-side > * + * { margin-top: 22px; }
+.tu-break-main, .tu-break-side { min-width: 0; }
+.tu-break-main > * + *, .tu-break-side > * + * { margin-top: 22px; }
 .tu-sub { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .tu-sub > h3 { font-size: var(--text-label); font-weight: 500; color: var(--ink-3); }
 .tu-row-static:hover { background: none; }

@@ -19,6 +19,7 @@
   "each_day": "Each day",
   "days_none": "No tokens used this year yet",
   "by_kind_plain": "By kind",
+  "breakdown": "Breakdown",
   "range_needs_update": "Update the Persona server to see this for today or 3 days. Last 7 days shows it now.",
   "removed_computer": "Removed computer",
   "not_split": "Not split (before the update)",
