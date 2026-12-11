@@ -83,7 +83,9 @@ one, is more specific).
   a task whose agent reported to the supervisor after the plan last changed shows only the report.
 - **Web**: the task card has a line "3/5 · current" under the step (`data-plan-line`, `lib/plan.ts`) unless a newer
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
-  are left. iOS and Android follow separately.
+  are left. The Assistant tray's In progress row says "3/5 done · current · <what it is doing>"
+  (`views/assistant/TaskRows.tsx`): `done` counts finished items, never the item under way, so it is not worded
+  "Step 3/5", which a progress report's `step` keeps. iOS and Android follow separately.
 - Not persisted: it is read from the transcript on each scan, and after a node restart by the first full scan.
 
 ## A goal set at the start
