@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -57,12 +58,12 @@ func TestBotStepLines(t *testing.T) {
 		{"mcp__github__github_read", `{"url":"https://example.com/x"}`, "github_read `https://example.com/x`"},
 	} {
 		it := proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)}
-		if got := botStep("", it); got != c.want {
+		if got := turnread.BotStep("", it); got != c.want {
 			t.Errorf("%s %s: %q, want %q", c.tool, c.in, got, c.want)
 		}
 	}
 	// The agent message's titles keep the (verb, detail) split.
-	verb, detail := botStepParts(i18n.En, proto.Item{Kind: proto.KindToolUse, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a/x.go","offset":1,"limit":10}`)})
+	verb, detail := turnread.BotStepParts(i18n.En, proto.Item{Kind: proto.KindToolUse, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a/x.go","offset":1,"limit":10}`)})
 	if verb != "Read" || detail != "x.go lines 1–10" {
 		t.Fatalf("%q %q", verb, detail)
 	}
@@ -76,7 +77,7 @@ func TestBotStepLines(t *testing.T) {
 		// An unknown tool goes by its name: one separator in the agent message's title.
 		{"", "mcp__x__github_read_file", `{"path":"abc_def"}`, "github_read_file · abc_def"},
 	} {
-		verb, detail := botStepParts(c.l, proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)})
+		verb, detail := turnread.BotStepParts(c.l, proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)})
 		if got := verb + " · " + detail; got != c.want { // as cotEvents joins them
 			t.Errorf("%s: %q, want %q", c.tool, got, c.want)
 		}
@@ -84,10 +85,10 @@ func TestBotStepLines(t *testing.T) {
 }
 
 func TestBotStepAndStripContext(t *testing.T) {
-	if s := botStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
+	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
 		t.Fatalf("bash step %q", s)
 	}
-	if s := botStep("", proto.Item{Kind: proto.KindText}); s != "" {
+	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
 		t.Fatalf("text step %q", s)
 	}
 	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
@@ -731,7 +732,7 @@ func TestBotTextInLanguages(t *testing.T) {
 		t.Fatal(got)
 	}
 	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := botStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
+	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
 		t.Fatal(got)
 	}
 	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
