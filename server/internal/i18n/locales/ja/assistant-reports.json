@@ -120,6 +120,7 @@
   "decision_from_hub": "Persona が {date} に{where}で開始",
   "decision_stands": "現状：{stands}",
   "decision_option": "{n}. {label}：{leads_to}",
+  "decision_executes": "default 権限モードでの書き込み可能な作業の続行を承認します。",
   "decision_option_short": "{n}. {label}",
   "decision_option_recommended": "{n}. おすすめ：{label} — {leads_to}",
   "decision_option_recommended_short": "{n}. おすすめ：{label}",

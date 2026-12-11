@@ -3765,7 +3765,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/timer. See persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3875,7 +3875,7 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "Exact text or unique prefix ending in … or ..."
+                "description": "Exact text or unique prefix + …/..."
               },
               "index": {
                 "type": "integer",
@@ -3933,7 +3933,7 @@
         },
         "note": {
           "type": "string",
-          "description": "rework は Agent への指示（日本語）、他はメモ"
+          "description": "rework は日本語の指示、他はメモ"
         },
         "outcome": {
           "type": "string",
@@ -4029,6 +4029,10 @@
                 "type": "string",
                 "maxLength": 80
               },
+              "grants_execute": {
+                "type": "boolean",
+                "description": "Owner card choice allows default writes."
+              },
               "follow_up_message": {
                 "type": "object",
                 "required": [
@@ -4056,8 +4060,7 @@
                   "text": {
                     "type": "string"
                   }
-                },
-                "description": "bot send"
+                }
               }
             }
           },
@@ -4092,7 +4095,7 @@
         },
         "delivery_review_key": {
           "type": "string",
-          "description": "Latest changed-delivery review request key; preserves owner Pass"
+          "description": "Latest changed-delivery key; keeps owner Pass"
         },
         "user_check": {
           "type": "boolean",
@@ -4101,7 +4104,7 @@
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+          "description": "Accepted only. No follow-up: leave needs_user unless user_check. Guided rejects; model-led advises."
         },
         "follow_up_todo_id": {
           "type": "string"
@@ -4274,8 +4277,7 @@
                     "sent"
                   ]
                 }
-              },
-              "description": "sent"
+              }
             },
             "ready": {
               "type": "boolean",
@@ -4363,7 +4365,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked: watch polls; wake_on for replies"
+          "description": "Parked: poll watch, wake_on replies"
         }
       }
     },
@@ -4371,7 +4373,7 @@
   },
   {
     "name": "task_scope",
-    "description": "The supervisor can change title, criteria, modes or estimate. This log keeps the original brief and records changes and reasons for the owner's next digest, including criteria edits via agent_supervise or agent_send. Give the full done_when list; removed criteria appear at completion. For an owner-only step, ask via ask_user or task_review needs_user and retry in the owner's reply turn. Notify the Agent via agent_send. Scope resets overdue; a new estimate also resets estimate_due. A finished task past the settle window without an owner card needs task_review first; use needs_user or accepted with user_check when the owner must act.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (including agent_supervise and agent_send), and reasons. Give all done_when criteria; removed criteria appear at completion. For owner-only steps, use ask_user or task_review needs_user; retry in the owner's reply turn. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due. After the settle window, use task_review first if done without an owner card. Use needs_user or accepted with user_check if the owner must act.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -4382,15 +4384,15 @@
       "properties": {
         "todo_id": {
           "type": "string",
-          "description": "the task's todo id (todo_…)"
+          "description": "Task todo ID."
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link to the task and its Agents; omit to skip."
+          "description": "Inbox ID to link to task and Agents."
         },
         "title": {
           "type": "string",
-          "description": "New task title; omit to keep."
+          "description": "New title; omit to keep."
         },
         "change": {
           "type": "string",
@@ -4408,6 +4410,10 @@
             "coordinate"
           ],
           "description": "New work mode; omit to keep."
+        },
+        "decision_id": {
+          "type": "string",
+          "description": "Bind the owner's grants_execute choice for default-mode execute."
         },
         "completion_mode": {
           "type": "string",
@@ -4427,7 +4433,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Full criteria list after the change; omit to keep."
+          "description": "Full revised criteria; omit to keep."
         },
         "expect_minutes": {
           "type": "integer",
