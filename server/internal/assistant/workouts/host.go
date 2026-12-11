@@ -18,7 +18,7 @@ import (
 )
 
 // Host is what the workout uploads take from the rest of the assistant: the platform's base and its routes, the
-// Health module's two strength calls, and the schedule's lock and write
+// Health module's strength calls (HealthWorkoutReceived, HealthWorkoutReport), and the schedule's lock and write
 // (docs/server/architecture.md "The assistant root package"). The root's healthworkouts_wire.go implements it.
 type Host interface {
 	platform.Base

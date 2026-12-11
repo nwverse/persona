@@ -18,7 +18,7 @@ import (
 )
 
 // fakeHost is the workout uploads' Host in their tests: the platform's fake (its store keeps the receipts), a schedule
-// held in memory, and the Health module's two strength calls.
+// held in memory, and the Health module's strength calls.
 type fakeHost struct {
 	*platformtest.FakeBase
 	sc         *schedule.Schedule

@@ -2198,12 +2198,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
   hand edits). It holds no state, so the `Service` gains no field: the root makes it at each use through
   `s.workouts()` (`healthworkouts_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`; its name keeps
-  clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's two
-  strength calls and the schedule's lock and write, rather than for the schedule component. `service.go` calls the
-  route through a one-line forwarder in the wire file, and the schedule's adapter has the component keep a task's
-  receipt and assemble its prompt. The Health module's adapter (`health_layer.go`) stays in the root. The root's
-  integration tests run an upload through a whole `Service` and reach its write through `hooks.go`; the validation
-  tests, and those of the upload on a `platformtest.FakeBase`, are the component's.
+  clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's
+  strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write (`LockedSchedule`,
+  `SaveLocked`), rather than for the schedule component. `service.go` calls the route through a one-line forwarder in
+  the wire file, and the schedule's adapter has the component keep a task's receipt and assemble its prompt. The
+  Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
+  whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
+  `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
