@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -83,7 +84,8 @@ type ownChange struct {
 	decisionClass proto.DecisionClass
 	// preview carries the full, non-sensitive before/after values for line-level diff preview and full-content
 	// inspection on approval cards. Sensitive settings leave preview nil or set redacted: true.
-	preview *settingChangePreview
+	preview  *settingChangePreview
+	cardDiff func(i18n.Lang) *settings.CardDiff
 	// proposalDigest is an exact SHA-256 fingerprint of the complete before/after state captured when the card
 	// was prepared, so concurrent edits beyond clipped summary text cannot slip past stale-write checks.
 	proposalDigest string
@@ -123,12 +125,21 @@ func redactSensitiveSummary(title, action string) string {
 	return settings.RedactSensitiveSummary(title, action)
 }
 
-func settingCardToolInput(toolName, key, title, action string, value json.RawMessage, preview *settingChangePreview, sensitive bool) json.RawMessage {
-	var p *settings.Preview
-	if preview != nil {
-		p = settings.NewPreview(preview.before, preview.after, preview.note)
+func (c *ownChange) approvalPreview(l i18n.Lang, title, footer string, sensitive bool) *settings.Preview {
+	if sensitive {
+		return nil
 	}
-	return settings.CardToolInput(toolName, key, title, action, value, p, sensitive)
+	var p *settings.Preview
+	if c.preview != nil {
+		p = settings.NewPreview(c.preview.before, c.preview.after, c.preview.note)
+	}
+	if c.cardDiff != nil {
+		return settings.WithCardDiff(p, c.cardDiff(l), footer)
+	}
+	if c.preview != nil {
+		return settings.WithCardDiff(p, settings.CompactCardDiff(l, title, c.preview.before, c.preview.after, c.preview.note), footer)
+	}
+	return p
 }
 
 const autoApproveReversibleSettingsKey = settings.AutoApproveReversibleSettingsKey
@@ -256,6 +267,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 			}},
 		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
 			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
+		s.offByDefaultBoolSetting(spacereview.SettingKey, "assistant-settings_tool.change_space_local_review", getSet,
+			func(v *Settings) **bool { return &v.SpaceLocalReview }),
 		s.promptSlimSetting(settings.PromptRuntimeSlimKey, "assistant-settings_tool.change_prompt_runtime_slim", getSet,
 			func(v *Settings) **bool { return &v.PromptRuntimeSlim }),
 		{Setting: settings.ManagerEntry(settings.ExtensionInstructionsModeKey, getSet),
@@ -746,10 +759,7 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	if sensitive {
 		cardSummary = redactSensitiveSummary(title, action)
 	}
-	var prev *settings.Preview
-	if ch.preview != nil {
-		prev = settings.NewPreview(ch.preview.before, ch.preview.after, ch.preview.note)
-	}
+	prev := ch.approvalPreview(l, title, "", sensitive)
 	class := ch.decisionClass
 	if !class.Valid() {
 		class = proto.SettingDecisionClass(o.Key, action, false)
@@ -872,7 +882,6 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if toolName == "" {
 		toolName = "persona_settings"
 	}
-	shown := settingCardToolInput(toolName, o.Key, title, action, value, change.preview, sensitive)
 	now := time.Now().UTC()
 	class := change.decisionClass
 	if !class.Valid() {
@@ -890,8 +899,10 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if autoSwitch != "" {
 		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, action, autoSwitch, class, cardSummary, change.reversible)
 	}
+	footer := settingcard.Text(ctx, l, title, o.Key, class, sensitive)
+	shown := settings.CardToolInput(toolName, o.Key, title, action, value, change.approvalPreview(l, title, footer, sensitive), sensitive)
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
-		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingcard.Text(ctx, l, title, o.Key, class, sensitive),
+		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + footer,
 		ToolInput: shown, SessionTitle: "Persona",
 		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
 	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key
@@ -2486,7 +2497,7 @@ func (s *Service) setModelTiers(ctx context.Context, raw json.RawMessage) (*ownC
 		func(launcher, model string) string { return s.models().LauncherAPIWarning(ctx, launcher, model) },
 	)
 	ch := &ownChange{
-		cardText: proposal.CardText, apply: proposal.Apply, decisionClass: verdict.DecisionClass(),
+		cardText: proposal.CardText, cardDiff: proposal.CardDiff, apply: proposal.Apply, decisionClass: verdict.DecisionClass(),
 		revision: &revision, modelProfileWrite: !proposal.EditsLiveRoles(), profileAfter: after, applyChecksProposal: true,
 	}
 	if verdict.ReversibleOK() {

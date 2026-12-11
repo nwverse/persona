@@ -8425,17 +8425,37 @@ the current Manager cannot serve the contract.
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
   The shared form-factor projections also serve clients without a client-specific bucket. The response includes
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
-  The public recommendation includes Web conversation and message actions, the sidebar conversation menu, and built-in
+  The public recommendation includes Web conversation and message actions, sidebar controls, and built-in
   controls for Agents, file browsing and preview, Git workspaces, Terminal, Inbox, Overview, Tasks, routines and
   subscriptions, Devices, Spaces, Messages and link previews. The catalog reuses Web registry IDs and binds existing
   native controls in Inbox, Tasks, Agents, Terminal, Files and generic Web and document previews. Independent module
   controls stay with their modules.
-  The catalog also describes native conversation header, message footer, composer and mobile tab controls where clients
-  implement them. A host binding records that the client implements the control in that region. Clients apply the
-  control's existing contextual availability rules and preserve their native presentation.
+  The catalog also describes native conversation header, message footer, composer and mobile tab controls. A host
+  binding identifies the clients a recommendation targets. Clients apply entries they support with their existing
+  contextual availability rules and native presentation.
   Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
   defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
   widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
+  The Web sidebar catalog includes the conversation status counts, row hover preview, View all chats, list sections,
+  direction disclosure and details link, and row metadata in `core/navigation.sidebar-conversations`.
+  `core/navigation.sidebar-hover-card` covers the preview text, chips, activity time, computer, workspace, branch,
+  source and bound to-do in the hover card. The Agents section, its header controls and the History and Terminal
+  shortcuts are in `core/navigation.sidebar-agents`. The Spaces section and model usage bar are in
+  `core/navigation.sidebar-footer`. The assistant switcher, main conversation and sidebar collapse button remain
+  host-protected.
+  The Web recommendation gives Move to direction and Background activity `more` defaults in `core/conversation.header`.
+  The current Web registry lists both in `core/conversation.header-overflow`, where they appear in the header menu.
+  The permission picker is in `core/composer.actions`. `core/composer.status-bar` covers the source, workspace and
+  quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
+  rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
+  and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
+  controls, pinned accounts bar, reset timeline and unconnected providers.
+  These entries bind only Web. The remaining entries default to `pinned` at both widths.
+  `core/message.process-blocks` recommends thinking, work steps, the answer body, turn sources and changed files in
+  that order. All five default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
+  work steps, the answer body and changed files. The native macOS transcript has the answer body.
+  Clients use the answer body's placement for ordering and keep the reply visible under host protection. They keep
+  tool execution collapsed by default and apply the existing Changed files after each reply setting.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named

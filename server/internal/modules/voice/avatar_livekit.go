@@ -50,7 +50,7 @@ var (
 	avatarCloseMost = 5 * time.Second
 )
 
-// The avatar participant protocol's names.
+// The avatar participant protocol's names, and the post-join data channel warm-up's.
 const (
 	lkAudioTopic        = "lk.audio_stream"
 	lkClearBuffer       = "lk.clear_buffer"
@@ -58,7 +58,10 @@ const (
 	lkPlaybackFinished  = "lk.playback_finished"
 	lkPublishOnBehalf   = "lk.publish_on_behalf"
 	lkStreamMime        = "application/octet-stream"
-	avatarVideoMaxLate  = 256 // packets the video's sample builder holds for a late one (room for a large keyframe)
+	avatarWarmupTopic   = "persona.warmup" // never lk.*: custom topic ignored by the avatar
+	avatarWarmupBytes   = 256_000          // opens pion/sctp cwnd past slow start before reply 1
+	avatarWarmupChunk   = 15_000           // at most 15 000 bytes per reliable UserPacket
+	avatarVideoMaxLate  = 256              // packets the video's sample builder holds for a late one (room for a large keyframe)
 	avatarRoomPrefix    = "persona-call-"
 	avatarAgentPrefix   = "persona-voice-"
 	avatarServicePrefix = "persona-avatar-"
@@ -88,13 +91,54 @@ type roomService interface {
 	DeleteRoom(ctx context.Context, req *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error)
 }
 
+// lkRoom is the SDK's Room as lkLink uses it (tests put a fake in its place).
+type lkRoom interface {
+	join(ctx context.Context, url, token string) error
+	publisher() dataPublisher
+	caller() rpcCaller
+	requestKeyframe(identity string, ssrc webrtc.SSRC)
+	disconnect()
+}
+
+type sdkRoom struct{ r *lksdk.Room }
+
+func newSDKRoom(l *lkLink) lkRoom {
+	r := lksdk.NewRoom(l.callback())
+	_ = r.RegisterRpcMethod(lkPlaybackStarted, l.onStarted)
+	_ = r.RegisterRpcMethod(lkPlaybackFinished, l.onFinished)
+	return sdkRoom{r: r}
+}
+
+func (s sdkRoom) join(ctx context.Context, url, token string) error {
+	return s.r.JoinWithContextAndToken(ctx, url, token, lksdk.WithAutoSubscribe(true), lksdk.WithLogger(lkQuiet))
+}
+
+func (s sdkRoom) publisher() dataPublisher { return s.r.LocalParticipant }
+func (s sdkRoom) caller() rpcCaller        { return s.r.LocalParticipant }
+
+func (s sdkRoom) requestKeyframe(identity string, ssrc webrtc.SSRC) {
+	if rp := s.r.GetParticipantByIdentity(identity); rp != nil {
+		rp.WritePLI(ssrc)
+	}
+}
+
+func (s sdkRoom) disconnect() { s.r.Disconnect() }
+
+// Package seams for tests (default to the LiveKit SDK).
+var (
+	newRoomService = func(ep AvatarEndpoint) roomService {
+		return lksdk.NewRoomServiceClient(ep.roomAPIURL(), ep.apiKey, ep.apiSecret)
+	}
+	newLKRoom = newSDKRoom
+)
+
 // dialLiveKitAvatar opens an avatar session (avatarDialer).
 func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avatarEvents, logf func(string, ...any)) (avatarLink, error) {
 	lkQuietOnce.Do(func() { lksdk.SetLogger(lkQuiet) })
 	suffix := randomHex(6)
 	l := &lkLink{room: avatarRoomPrefix + suffix, agent: avatarAgentPrefix + suffix, avatar: avatarServicePrefix + suffix,
 		ev: ev, logf: logf, dialect: newAvatarDialect(ep, avatarHTTP), sync: synchronizer.NewSynchronizer(nil),
-		rooms: lksdk.NewRoomServiceClient(ep.roomAPIURL(), ep.apiKey, ep.apiSecret)}
+		rooms: newRoomService(ep), done: make(chan struct{})}
 	secs := uint32(avatarRoomHold / time.Second)
 	if _, err := l.rooms.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: l.room, EmptyTimeout: secs, DepartureTimeout: secs}); err != nil {
 		return nil, &avatarDialError{step: avatarStepRoom, err: avatarRequestError(err)}
@@ -105,16 +149,14 @@ func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avat
 		l.close()
 		return nil, &avatarDialError{step: avatarStepRoom, err: errors.New("could not sign the room's tokens")}
 	}
-	r := lksdk.NewRoom(l.callback())
-	_ = r.RegisterRpcMethod(lkPlaybackStarted, l.onStarted)
-	_ = r.RegisterRpcMethod(lkPlaybackFinished, l.onFinished)
+	r := newLKRoom(l)
 	l.mu.Lock()
-	l.r, l.pub, l.rpc = r, r.LocalParticipant, r.LocalParticipant
+	l.r, l.pub, l.rpc = r, r.publisher(), r.caller()
 	l.mu.Unlock()
 	// The join and the dialect's start go in parallel: the avatar's join waits for nothing of the extension's.
 	joined := make(chan error, 1)
 	go func() {
-		joined <- r.JoinWithContextAndToken(ctx, ep.roomURL, agentToken, lksdk.WithAutoSubscribe(true), lksdk.WithLogger(lkQuiet))
+		joined <- r.join(ctx, ep.roomURL, agentToken)
 	}()
 	session, cerr := l.dialect.start(ctx, avatarStart{room: l.room, roomURL: ep.roomURL, token: avatarTok,
 		agentIdentity: l.agent, avatarID: ep.avatarID, sampleRate: rate, maxSide: ep.maxSide, fps: ep.fps})
@@ -127,7 +169,11 @@ func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avat
 	case cerr != nil:
 		l.close()
 		return nil, &avatarDialError{step: avatarStepCreate, err: cerr}
+	case ctx.Err() != nil:
+		l.close()
+		return nil, &avatarDialError{step: avatarStepJoin, err: avatarRequestError(ctx.Err())}
 	}
+	l.startWarmup()
 	return l, nil
 }
 
@@ -154,10 +200,13 @@ type lkLink struct {
 	rooms               roomService
 	sync                *synchronizer.Synchronizer
 	mu                  sync.Mutex
-	r                   *lksdk.Room   // nil until the room is made (and in tests)
+	r                   lkRoom        // nil until the room is made (and in tests)
 	pub                 dataPublisher // r's local participant
 	rpc                 rpcCaller     // r's local participant
 	videoSSRC           webrtc.SSRC
+	done                chan struct{} // closed once the session ends or disconnects (stops warm-up)
+	stopOnce            sync.Once
+	warmupDone          chan struct{} // closed when the warm-up goroutine returns (nil if not started)
 	once                sync.Once
 }
 
@@ -201,10 +250,14 @@ func (l *lkLink) callback() *lksdk.RoomCallback {
 		},
 		OnParticipantDisconnected: func(rp *lksdk.RemoteParticipant) {
 			if rp.Identity() == l.avatar {
+				l.stopWarmup()
 				l.ev.gone("the avatar left the room")
 			}
 		},
-		OnDisconnected: func() { l.ev.gone("the room's connection ended") },
+		OnDisconnected: func() {
+			l.stopWarmup()
+			l.ev.gone("the room's connection ended")
+		},
 	}
 }
 
@@ -517,6 +570,63 @@ func (l *lkLink) clearBuffer(answered func(bool)) error {
 	return nil
 }
 
+func (l *lkLink) stopWarmup() {
+	if l.done != nil {
+		l.stopOnce.Do(func() { close(l.done) })
+	}
+}
+
+func (l *lkLink) warmupFinished() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.warmupDone
+}
+
+// startWarmup opens the hub-to-SFU reliable data channel's SCTP congestion window in the background so reply 1's
+// lk.audio_stream does not crawl through slow start (pion/sctp starts cwnd at 4380 B). The first PublishDataPacket
+// also connects the SDK's publisher PeerConnection, so this runs on its own goroutine and never delays the dial.
+func (l *lkLink) startWarmup() {
+	pub := l.publisher()
+	if pub == nil {
+		return
+	}
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	finished := make(chan struct{})
+	l.mu.Lock()
+	l.warmupDone = finished
+	l.mu.Unlock()
+	go func() {
+		defer close(finished)
+		l.warmup(pub)
+	}()
+}
+
+func (l *lkLink) warmup(pub dataPublisher) {
+	dest := []string{l.avatar}
+	buf := make([]byte, min(avatarWarmupChunk, avatarWarmupBytes))
+	for left := avatarWarmupBytes; left > 0; {
+		select {
+		case <-l.done:
+			return
+		default:
+		}
+		n := min(left, len(buf))
+		if err := pub.PublishDataPacket(
+			&lksdk.UserDataPacket{Payload: buf[:n], Topic: avatarWarmupTopic},
+			lksdk.WithDataPublishReliable(true),
+			lksdk.WithDataPublishDestination(dest),
+		); err != nil {
+			// Best effort: the room may have closed or disconnected; never log loudly for it.
+			return
+		}
+		left -= n
+	}
+}
+
 func (l *lkLink) requestKeyframe() {
 	l.mu.Lock()
 	ssrc, r := l.videoSSRC, l.r
@@ -524,9 +634,7 @@ func (l *lkLink) requestKeyframe() {
 	if ssrc == 0 || r == nil {
 		return
 	}
-	if rp := r.GetParticipantByIdentity(l.avatar); rp != nil {
-		rp.WritePLI(ssrc)
-	}
+	r.requestKeyframe(l.avatar, ssrc)
 }
 
 // close ends the session: the dialect's end (in parallel, with its own shorter limit), the avatar removed and the
@@ -534,6 +642,7 @@ func (l *lkLink) requestKeyframe() {
 // it.
 func (l *lkLink) close() {
 	l.once.Do(func() {
+		l.stopWarmup()
 		ended := make(chan struct{})
 		go func() {
 			defer close(ended)
@@ -551,7 +660,7 @@ func (l *lkLink) close() {
 		r := l.r
 		l.mu.Unlock()
 		if r != nil {
-			r.Disconnect()
+			r.disconnect()
 		}
 		if l.sync != nil {
 			l.sync.End()

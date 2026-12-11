@@ -15,20 +15,23 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
         "questions"
       ],
       "properties": {
+        "todo_id": {
+          "type": "string"
+        },
         "decision_scope": {
           "type": "string",
           "enum": [
             "internal",
             "owner"
           ],
-          "description": "Supply decision rights for each call."
+          "description": "Decision rights for this call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +42,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Owner-only reason. Omit for internal questions."
+          "description": "Owner-only reason; omit for internal."
         },
         "owner_action": {
           "type": "string",
@@ -50,7 +53,7 @@
             "experience_check",
             "spending"
           ],
-          "description": "Owner-only action. Omit for internal questions. No credentials."
+          "description": "Owner-only action; omit for internal. No credentials."
         },
         "wait": {
           "type": "boolean",
@@ -58,15 +61,15 @@
         },
         "deadline": {
           "type": "string",
-          "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+          "description": "Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+          "description": "True permits the default; false for deletion, external sends, spending or production changes."
         },
         "context_view": {
           "type": "object",
-          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+          "description": "Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.",
           "required": [
             "fallback"
           ],
@@ -3276,7 +3279,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds observes inline up to 50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3591,8 +3594,7 @@
                 "description": "needs findings"
               },
               "readonly": {
-                "type": "boolean",
-                "description": "true: no writes"
+                "type": "boolean"
               },
               "work_mode": {
                 "type": "string",
@@ -3616,7 +3618,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "only if the user's last message asked"
+                "description": "only if user's last message asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3710,7 +3712,7 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous for caller, human for owner review",
+                "description": "autonomous: caller; human: owner review",
                 "enum": [
                   "human",
                   "autonomous"
@@ -3748,7 +3750,8 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ]
+                ],
+                "description": "speed: standard/fast/ultrafast"
               },
               "effort": {
                 "type": "string",

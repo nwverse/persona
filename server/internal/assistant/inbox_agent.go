@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -129,6 +130,7 @@ type InboxAgent struct {
 	SentOf           string      `json:"sent_of,omitempty"`
 	Lost             []string    `json:"lost,omitempty"`
 	RecoveryAttempts int         `json:"recovery_attempts,omitempty"`
+	TurnRetries      int         `json:"turn_retries,omitempty"`
 	// SpawnedTodoIDs records tracked to-dos created by agent_start from this item's processing conversation
 	// so exclusive prep to-dos can be settled once the owner replies or archives the item; persisted, not listed.
 	SpawnedTodoIDs []string `json:"spawned_todo_ids,omitempty"`
@@ -170,11 +172,6 @@ func (a *InboxAgent) queueNote(n inboxNote) {
 	a.told++
 }
 
-// keepToldSince drops the notes a message made at count told carried: only those queued since stay.
-func (a *InboxAgent) keepToldSince(told int) {
-	a.Pending = a.Pending[len(a.Pending)-min(max(a.told-told, 0), len(a.Pending)):]
-}
-
 // keepToldOthers removes delivered non-deferred notes in order while preserving all deferred notes,
 // concurrent duplicate arrivals, and queues whose length changed (e.g. deferred drops or head trims).
 func (a *InboxAgent) keepToldOthers(delivered []inboxNote) {
@@ -206,7 +203,7 @@ func (b *inboxBook) detachLost(it *InboxItem, sid string, requeue bool, now time
 	}
 	a.Lost = inboxreconcile.AppendLostSession(a.Lost, sid)
 	a.MachineID, a.SessionID, a.WakeSlot = "", "", false
-	a.deliveryFails, a.deliveryAfter = 0, time.Time{}
+	a.deliveryFails, a.deliveryAfter, a.TurnRetries = 0, time.Time{}, 0
 	if it.Handling != nil {
 		it.Handling.MachineID, it.Handling.SessionID = "", ""
 	}
@@ -267,6 +264,7 @@ func (s *Service) inboxTwinChangedCall(ctx context.Context, change assistantwire
 	if !change.Enabled {
 		b.debounceWake.Stop()
 		b.autoStartWake.Stop()
+		b.deliveryWake.Stop()
 		s.releaseInboxAgents(ctx)
 	}
 	if change.GroupDebounceSeconds != nil || change.DMDebounceSeconds != nil || change.ActiveChatCooldownSeconds != nil {
@@ -314,13 +312,9 @@ func (s *Service) handPass(ctx context.Context) {
 	// startInboxAgents still performs the same pending wait or release. Compiled rows were admitted by policy above.
 	taskWrites := escalated
 	if legacyReplyPolicyConfig(fullCfg.ReplyPolicy) {
-		taskWrites = make([]*inboxWrite, 0, len(escalated))
-		for _, w := range escalated {
-			if replyPolicyQueuePending(w.it, fullCfg.ReplyPolicy) || replyPolicyQueueBlocked(w.it, fullCfg.ReplyPolicy) {
-				continue
-			}
-			taskWrites = append(taskWrites, w)
-		}
+		taskWrites = inboxreconcile.FilterReadyNotes(escalated, func(w *inboxWrite) bool {
+			return replyPolicyQueuePending(w.it, fullCfg.ReplyPolicy) || replyPolicyQueueBlocked(w.it, fullCfg.ReplyPolicy)
+		})
 	}
 	linked := map[*InboxItem]bool{}
 	if tasks := s.activeTasks(ctx); len(tasks) > 0 { // which of the user's tasks a new one is about
@@ -351,27 +345,24 @@ func (s *Service) handPass(ctx context.Context) {
 	if len(linked) > 0 {
 		s.forwardInboxToTodos(ctx) // newly judged input uses the same destination and receipt as an exact link
 	}
-	items := make([]*InboxItem, 0, len(taskWrites))
-	for _, w := range taskWrites {
-		items = append(items, w.it)
-	}
-	s.superviseInbox(ctx, items, linked) // a supervised task's supervisor hears of its new messages (supervise_inbox.go)
+	s.superviseInbox(ctx, itemsOf(taskWrites), linked) // a supervised task's supervisor hears of its new messages (supervise_inbox.go)
 	s.deliverPending(ctx)
 	s.startInboxAgents(ctx, cfg)
-	syncInboxDebounceWake(s, cfg, time.Now())
+	nowEnd := time.Now()
+	syncInboxDebounceWake(s, cfg, nowEnd)
+	syncInboxDeliveryWake(s, cfg, nowEnd)
 }
 
 // releaseInboxAgents returns unfinished twin work to the user even while promotion and starts are disabled.
 func (s *Service) releaseInboxAgents(ctx context.Context) {
 	b := &s.inbox
+	b.deliveryWake.Stop()
 	b.mu.Lock()
-	var changed []*inboxWrite
 	now := time.Now()
-	for _, it := range b.items {
-		if w := b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, true); w != nil {
-			changed = append(changed, w)
-		}
-	}
+	changed := inboxreconcile.CollectMapEntries(b.items, func(_ string, it *InboxItem) (*inboxWrite, bool) {
+		w := b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, true)
+		return w, w != nil
+	})
 	b.mu.Unlock()
 	s.saveWrites(ctx, changed, "the disabled AI twin's work")
 }
@@ -404,7 +395,7 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 		a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil = nil, false, "", nil, time.Time{}
 		a.DeferredAt, a.WakeSlot = nil, false
 		a.AutoAgentNotify = nil
-		a.deliveryFails, a.deliveryAfter, a.RecoveryAttempts = 0, time.Time{}, 0
+		a.deliveryFails, a.deliveryAfter, a.RecoveryAttempts, a.TurnRetries = 0, time.Time{}, 0, 0
 	}
 	b.settle(w)
 	return w
@@ -424,10 +415,7 @@ func inboxAgentReleaseState(it *InboxItem) (active, pending bool) {
 // back instead; one that comes after a lost conversation carries the recap and the chain.
 func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, only ...inboxMove) {
 	b := &s.inbox
-	linked := map[string]*prompts.InboxTask{} // read before the inbox lock (todos and sessions)
-	for _, t := range s.activeTasks(ctx) {
-		linked[t.ID] = &t
-	}
+	linked := inboxreconcile.IndexSlicePtrs(s.activeTasks(ctx), func(t prompts.InboxTask) string { return t.ID }) // read before the inbox lock (todos and sessions)
 	hello := s.hello(ctx)
 	owner, language := inboxPromptOwner(hello), answerLanguage(hello.Locale)
 	loc := s.location(ctx) // the chain's times, read in the user's zone (the hub runs in UTC)
@@ -490,11 +478,13 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		it          *InboxItem
 		todoID      string
 		chat        string
+		chatKey     string
 		styleTarget ownerstyle.Target
 		chainAgents []inboxreconcile.ChainAgentTarget
 		richSnap    inboxcontext.ItemSnapshot
-		prompt      func(*prompts.KBContext, *prompts.InboxAgentRichContext, bool, []prompts.InboxHandoffTarget, []prompts.InboxLinkedAgent, ownerstyle.Guidance, []prompts.InboxSuggestedTask) string
+		prompt      func(*prompts.KBContext, *prompts.InboxAgentRichContext, bool, []prompts.InboxHandoffTarget, []prompts.InboxLinkedAgent, ownerstyle.Guidance, []prompts.InboxSuggestedTask, bool, string) string
 		carried     int // the agent's told count when the first message was made: it carries the notes queued up to it
+		prevSugSeq  int
 		// Reservation fields let a per-start policy veto return this item to queued without consuming an outward start.
 		turn, previousTurn, previousState string
 		contentVersion                    string
@@ -588,13 +578,23 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				// Rebuild from live state immediately before the outward call, including the carried-note cursor and
 				// policy scope captured in the prompt.
 				promptAgent := b.inboxAgentForIn(j.it, owner, linked[a.TodoID], larkDefault, loc, language)
+				promptAgent.ResponseTier = string(j.it.ResponseTier)
 				promptAgent.ReplyPolicy = replyPolicyItemApplies(jobCfg.ReplyPolicy, j.it)
-				promptAgent.AutoStartAgent, promptAgent.AutoStartDelayMinutes, promptAgent.AutoStartDelaySeconds = inboxautoagent.PromptAutoStartDelay(jobCfg.Agent, b.policyAutoAgent(j.it), now, loc)
+				promptAgent.AutoStartAgent, promptAgent.AutoStartDelayMinutes, promptAgent.AutoStartDelaySeconds = inboxautoagent.PromptAutoStartDelayForTier(jobCfg.Agent, b.policyAutoAgent(j.it), j.it.ResponseTier, now, loc)
+				j.chatKey = inboxChatCooldownKey(j.it)
 				if allowKBContext {
 					promptAgent.KnowledgeDir = s.knowledge.Dir()
+					promptAgent.RecentChatMatters = inboxautoagent.SelectRecentChatMatters(b.items, j.it.ID, j.chatKey, now,
+						inboxautoagent.EffectiveSessionReuseWindow(jobCfg.Agent), inboxautoagent.MaxRecentChatMatters, loc,
+						func(o *InboxItem) (string, string, string, string, string, string, time.Time, bool) {
+							if o == nil || o.open() || o.DoneAt == nil || o.MergedInto != "" || inboxVisibilityWithMembersExcludedLocked(b, o, jobCfg.Visibility) {
+								return "", "", "", "", "", "", time.Time{}, false
+							}
+							return o.ID, inboxChatCooldownKey(o), o.Title, o.Summary, o.Recap, o.DoneBy, *o.DoneAt, true
+						})
 				}
 				turn := j.turn
-				j.todoID = a.TodoID
+				j.todoID, j.prevSugSeq = a.TodoID, j.it.SuggestSeq
 				j.chainAgents = collectInboxChainAgents(j.it)
 				j.chat = b.kbChatOf(j.it)
 				j.styleTarget = b.ownerStyleTargetLocked(j.it)
@@ -604,7 +604,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				}
 				j.carried = a.told
 				j.contentVersion = replyPolicyContentVersion(j.it)
-				j.prompt = func(kbc *prompts.KBContext, richCtx *prompts.InboxAgentRichContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, agents []prompts.InboxLinkedAgent, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask) string {
+				j.prompt = func(kbc *prompts.KBContext, richCtx *prompts.InboxAgentRichContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, agents []prompts.InboxLinkedAgent, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask, reused bool, prevTitle string) string {
 					if allowKBContext {
 						promptAgent.KnowledgeDir = s.knowledge.Dir()
 						if len(style.Samples) > 0 {
@@ -621,6 +621,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 					promptAgent.HandoffTargets = targets
 					promptAgent.LinkedAgents = agents
 					promptAgent.SuggestedTasks = suggested
+					promptAgent.ReusedFromChat, promptAgent.PreviousTitle = reused, prevTitle
 					return inboxProcessingPrompt(turn, prompts.RenderInboxAgent(promptAgent))
 				}
 				ready = true
@@ -652,17 +653,23 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			richCtx = inboxAgentRichContext(ctx, s, j.richSnap, inboxcontext.NewAgentSends(s.ownerstyle().AgentSentTexts(ctx, j.styleTarget, j.richSnap.HistorySince(now), now)), kbc, owner, language, loc, now)
 		}
 		targets := s.inboxPromptHandoffTargets(ctx, j.todoID)
-		var linkedAgents []prompts.InboxLinkedAgent
-		for _, ca := range j.chainAgents {
-			if !inboxSessionDeleted(ctx, s, ca.MachineID(), ca.SessionID()) {
-				linkedAgents = append(linkedAgents, prompts.InboxLinkedAgent{Machine: ca.MachineID(), Session: ca.SessionID(), Title: ca.Title()})
-			}
-		}
+		linkedAgents := inboxreconcile.CollectMapped(j.chainAgents, func(ca inboxreconcile.ChainAgentTarget) (prompts.InboxLinkedAgent, bool) {
+			return prompts.InboxLinkedAgent{Machine: ca.MachineID(), Session: ca.SessionID(), Title: ca.Title()}, !inboxSessionDeleted(ctx, s, ca.MachineID(), ca.SessionID())
+		})
 		suggested := s.inboxSuggestedTasks(ctx, j.it.ID, j.todoID, linked)
 		cctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		promptCfg := cfg
 		promptCfg.ReadProfile = jobCfg.Agent.ReadProfile // the profile that actually governed this rebuilt prompt
-		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, richCtx, allowKBContext, targets, linkedAgents, style, suggested), j.contentVersion, j.turn)
+		machineID, sessionID, reused, authChanged := tryReuseInboxChatSession(cctx, s, promptCfg, jobCfg, j.it, j.chatKey, j.contentVersion, j.turn, j.prevSugSeq, now,
+			func(prevTitle string) string {
+				return j.prompt(kbc, richCtx, allowKBContext, targets, linkedAgents, style, suggested, true, prevTitle)
+			})
+		var err error
+		if authChanged {
+			err = errInboxStartAuthorization
+		} else if !reused {
+			machineID, sessionID, err = s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, richCtx, allowKBContext, targets, linkedAgents, style, suggested, false, ""), j.contentVersion, j.turn)
+		}
 		cancel()
 		if errors.Is(err, errInboxStartAuthorization) {
 			// No outward session was created. Return the reservation to queued without consuming its attempt budget.
@@ -675,7 +682,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		// the conversation that started is that work, and the note goes into it (#5366).
 		woken := a != nil && a.State == AgentQueued && a.Wake && a.SessionID == "" && err == nil
 		tellNow, lateClosed := false, false
-		if a != nil && (a.State == AgentRunning || woken) && a.SessionID == "" {
+		if a != nil && (a.State == AgentRunning || woken) && (a.SessionID == "" || (reused && a.SessionID == sessionID)) {
 			if err != nil {
 				// The item may have been replied to or filed while the start was in flight: it never queues again.
 				s.requeueAgentStart(ctx, a, err, time.Now().UTC(), j.it.open())
@@ -686,16 +693,18 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			} else {
 				a.State, a.MachineID, a.SessionID, a.ToneCard = AgentRunning, machineID, sessionID, style.Tone // its first message's card
 				s.tonecards().Spoke(sessionID, style.Tone)
-				a.deliveryFails, a.deliveryAfter = 0, time.Time{}
+				a.deliveryFails, a.deliveryAfter, a.TurnRetries = 0, time.Time{}, 0
 				// The first message carried the notes pending when it was made; those told since still go.
-				a.keepToldSince(j.carried)
+				a.Pending = inboxreconcile.KeepToldSince(a.Pending, a.told, j.carried)
 				tellNow = a.hasReadyPending()
 				if !tellNow {
 					a.Wake = false
 				}
 				a.Lost = inboxreconcile.TrimLostSessions(a.Lost)
-				b.noteHandling(j.it, machineID, sessionID)
-				b.setHandling(j.it, HandlingLooking, "", time.Now())
+				b.noteHandling(j.it, machineID, sessionID, reused)
+				if !reused || j.it.SuggestSeq == j.prevSugSeq {
+					b.setHandling(j.it, HandlingLooking, "", time.Now())
+				}
 			}
 		} else if err == nil && !j.it.open() && sessionID != "" {
 			lateClosed = true
@@ -756,6 +765,17 @@ func (s *Service) startInboxAgent(ctx context.Context, cfg InboxAgentConfig, it 
 	return s.startInboxAgentAuthorized(ctx, cfg, it, prompt, contentVersion, turn)
 }
 
+func inboxStartAuthorizedLocked(b *inboxBook, it *InboxItem, cfg InboxAgentConfig, freshCfg assistantwire.InboxConfig, policy replyPolicySpec, contentVersion, turn string) (authorized, visDenied bool) {
+	a := it.Agent
+	visDenied = inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
+	authorized = b.items[it.ID] == it && it.open() && a != nil && a.State == AgentRunning && a.SessionID == "" &&
+		a.ProcessingTurn == turn && replyPolicyContentVersion(it) == contentVersion && b.policyTwin(it) != TwinNever &&
+		!visDenied && cfg.ReadProfile == freshCfg.Agent.ReadProfile &&
+		!replyPolicyQueueBlocked(it, freshCfg.ReplyPolicy) && !replyPolicyQueuePending(it, freshCfg.ReplyPolicy) &&
+		replyPolicyAllowsQueueLocked(it, policy)
+	return authorized, visDenied
+}
+
 // startInboxAgentAuthorized receives the exact authorization tuple captured under the same lock as the prompt. Device
 // and KB preparation may block; the final fence must compare the live row with that tuple, never with a newer snapshot
 // captured after the wait.
@@ -767,8 +787,6 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	if _, ok := s.device(ctx, machine); !ok || machine == "" {
 		return "", "", errNoInboxMachine
 	}
-	// Device/KB preparation may block. Reauthorize the live row after it and before Start creates an outward session:
-	// content, processing turn and policy revision must still be exactly those used to build the prompt.
 	freshCfg, configErr := s.inboxConfigFresh(ctx)
 	if configErr != nil || !freshCfg.Agent.Enabled {
 		return "", "", errInboxStartAuthorization
@@ -776,19 +794,12 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	policy := compileReplyPolicy(freshCfg.ReplyPolicy)
 	b := &s.inbox
 	b.mu.Lock()
-	a := it.Agent
-	visibilityDenied := inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
-	authorized := b.items[it.ID] == it && it.open() && a != nil && a.State == AgentRunning && a.SessionID == "" &&
-		a.ProcessingTurn == turn && replyPolicyContentVersion(it) == contentVersion && b.policyTwin(it) != TwinNever &&
-		!visibilityDenied && cfg.ReadProfile == freshCfg.Agent.ReadProfile &&
-		!replyPolicyQueueBlocked(it, freshCfg.ReplyPolicy) && !replyPolicyQueuePending(it, freshCfg.ReplyPolicy) &&
-		replyPolicyAllowsQueueLocked(it, policy)
+	authorized, visibilityDenied := inboxStartAuthorizedLocked(b, it, cfg, freshCfg, policy, contentVersion, turn)
 	b.mu.Unlock()
 	if visibilityDenied {
 		s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
 	}
 	if !authorized {
-		// In particular, never reuse a prompt built under an older read profile after KB/device preparation.
 		return "", "", errInboxStartAuthorization
 	}
 	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: models.PurposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
@@ -799,6 +810,125 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	// "MMDD | Inbox | the item's title" from the start, not its prompt's first line (#3264).
 	s.titleFixed(sess.MachineID, sess.SessionID, time.Now(), titleInbox, it.Title)
 	return sess.MachineID, sess.SessionID, nil
+}
+
+func tryReuseInboxChatSession(
+	ctx context.Context, s *Service, cfg InboxAgentConfig, jobCfg assistantwire.InboxConfig,
+	it *InboxItem, chatKey, contentVersion, turn string, prevSugSeq int, now time.Time,
+	buildPrompt func(prevTitle string) string,
+) (string, string, bool, bool) {
+	window := inboxautoagent.EffectiveSessionReuseWindow(jobCfg.Agent)
+	if window <= 0 || jobCfg.Agent.ReadProfile != "" || chatKey == "" {
+		return "", "", false, false
+	}
+	targetMachine := s.settings(ctx).MachineID
+	if _, ok := s.device(ctx, cfg.Machine); ok && cfg.Machine != "" {
+		targetMachine = cfg.Machine
+	}
+	b := &s.inbox
+	var freshCfg assistantwire.InboxConfig
+	var prevItem *InboxItem
+	return inboxautoagent.RunChatSessionReuse(window, true, it.ID, now, &b.sessionReuses,
+		func() (inboxautoagent.ReusableChatSession, bool) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			cand, ok := inboxautoagent.SelectReusableChatSession(b.items, it.ID, chatKey, targetMachine, now, window,
+				inboxautoagent.MaxSameChatSessionReuses, s.sameMachine, func(sid string) bool { return it.Agent != nil && it.Agent.lost(sid) },
+				&b.sessionReuses, &b.hardBrakes, func(o *InboxItem) (string, string, string, string, string, time.Time, bool, bool) {
+					if o == nil || o.MergedInto != "" || o.Agent == nil {
+						return "", "", "", "", "", time.Time{}, o != nil && o.open(), false
+					}
+					var doneAt time.Time
+					if o.DoneAt != nil {
+						doneAt = *o.DoneAt
+					}
+					elig := !o.open() && o.DoneAt != nil && o.Agent.SessionID != "" && o.Agent.State != AgentFailed &&
+						(o.Handling == nil || o.Handling.State != HandlingFailed) && b.policyTwin(o) != TwinNever &&
+						!inboxVisibilityWithMembersExcludedLocked(b, o, jobCfg.Visibility)
+					return o.ID, inboxChatCooldownKey(o), o.Title, o.Agent.MachineID, o.Agent.SessionID, doneAt, o.open(), elig
+				})
+			if !ok || !b.sessionReuses.TryReserve(cand.MachineID(), cand.SessionID(), it.ID) {
+				return inboxautoagent.ReusableChatSession{}, false
+			}
+			return cand, true
+		},
+		func(m, sid string) bool {
+			sess, found, reachable := s.inboxAgentSession(ctx, m, sid)
+			v, originKnown, originIsInbox := s.settings(ctx), false, false
+			s.origins.mu.Lock()
+			if s.originsLocked(ctx) {
+				if o := s.origins.m[sid]; o != nil {
+					originKnown, originIsInbox = true, o.Origin == OriginInbox
+				}
+			}
+			s.origins.mu.Unlock()
+			unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || slices.Contains(v.Leaders, sid)
+			return inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), originKnown, originIsInbox)
+		},
+		func() (bool, bool, bool) {
+			var err error
+			freshCfg, err = s.inboxConfigFresh(ctx)
+			return err == nil, err == nil && freshCfg.Agent.Enabled, err == nil && freshCfg.Agent.ReadProfile == "" && cfg.ReadProfile == freshCfg.Agent.ReadProfile
+		},
+		func(prevID string) (func(), bool) {
+			v, _ := b.telling.LoadOrStore(prevID, &sync.Mutex{})
+			mu := v.(*sync.Mutex)
+			if !mu.TryLock() {
+				return nil, false
+			}
+			return mu.Unlock, true
+		},
+		func(cand inboxautoagent.ReusableChatSession) (bool, bool) {
+			policy := compileReplyPolicy(freshCfg.ReplyPolicy)
+			b.mu.Lock()
+			authorized, visDenied := inboxStartAuthorizedLocked(b, it, cfg, freshCfg, policy, contentVersion, turn)
+			if !authorized {
+				b.mu.Unlock()
+				if visDenied {
+					s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
+				}
+				return false, true
+			}
+			prev := b.items[cand.SourceItemID()]
+			if prev == nil || prev.open() || prev.DoneAt == nil || prev.MergedInto != "" || prev.Agent == nil || prev.Agent.SessionID != cand.SessionID() ||
+				inboxVisibilityWithMembersExcludedLocked(b, prev, freshCfg.Visibility) || b.hardBrakes.IsSessionBraking(cand.MachineID(), cand.SessionID()) ||
+				inboxautoagent.SessionSharedByOtherOpen(b.items, "", func(o *InboxItem) bool {
+					return o != nil && o.open() && o.Agent != nil && o.Agent.SessionID == cand.SessionID()
+				}) {
+				b.mu.Unlock()
+				return false, false
+			}
+			prev.Agent.MachineID, prev.Agent.SessionID, prev.Agent.ProcessingTurn, prev.Agent.Pending, prev.Agent.Wake, prev.Agent.TurnRetries = "", "", "", nil, false, 0
+			it.Agent.MachineID, it.Agent.SessionID, it.Agent.TurnRetries = cand.MachineID(), cand.SessionID(), 0
+			delete(b.listMemo.kept, prev.ID)
+			delete(b.listMemo.kept, it.ID)
+			b.hardBrakes.Unsuppress(cand.MachineID(), cand.SessionID())
+			prevItem = prev
+			b.mu.Unlock()
+			return true, false
+		},
+		func(m, sid string) { s.originSet(ctx, m, sid, OriginInbox, it.ID, "") },
+		func(string) {
+			if prevItem != nil {
+				s.saveInbox(ctx, []*InboxItem{prevItem})
+			}
+		},
+		func(m, sid, prevTitle string) error { return s.sendToSession(ctx, m, sid, buildPrompt(prevTitle)) },
+		func(_, sid string) bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if it.SuggestSeq != prevSugSeq || !it.open() {
+				return true
+			}
+			if it.Agent != nil && it.Agent.SessionID == sid && it.Agent.ProcessingTurn == turn {
+				it.Agent.MachineID, it.Agent.SessionID = "", ""
+				it.Agent.Lost = append(it.Agent.Lost, sid)
+				delete(b.listMemo.kept, it.ID)
+			}
+			return false
+		},
+		func(m, sid string) { s.titleFixed(m, sid, time.Now(), titleInbox, it.Title) },
+	)
 }
 
 func definiteStartError(err error) bool {
@@ -867,7 +997,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			link = inboxLatestAgentLink(it)
 		}
 		b.mu.Unlock()
-		reason, returnToWaiting, detachGone, checkNoDraft := "", false, false, false
+		reason, returnToWaiting, detachGone, retryTurn, checkIdle := "", false, false, false, false
 		switch {
 		case state == HandlingAgent:
 			if link != nil {
@@ -907,13 +1037,11 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			returnToWaiting = a.Back == HandlingWaiting
 		case a.StartedAt != nil && now.Sub(*a.StartedAt) > time.Minute:
 			sess, found, reachable := s.inboxAgentSession(ctx, a.MachineID, a.SessionID)
-			switch inboxreconcile.EvaluateLookingSweep(a.Wake, hasReadyPending, sess, found, reachable) {
-			case inboxreconcile.SweepSessionGone():
+			action := inboxreconcile.EvaluateLookingSweep(a.Wake, hasReadyPending, sess, found, reachable)
+			if action == inboxreconcile.SweepSessionGone() {
 				detachGone = true
-			case inboxreconcile.SweepNoDraft():
-				reason = i18n.T(s.lang(ctx), "assistant-inbox_agent.no_draft")
-				returnToWaiting = a.Back == HandlingWaiting
-				checkNoDraft = true
+			} else if key := inboxreconcile.SweepReasonKey(action); key != "" {
+				reason, returnToWaiting, retryTurn, checkIdle = i18n.T(s.lang(ctx), key), a.Back == HandlingWaiting, action == inboxreconcile.SweepRetryTurn(), true
 			}
 		}
 		if reason == "" && !detachGone {
@@ -925,11 +1053,18 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			it.Agent.MachineID == a.MachineID && it.Agent.SessionID == a.SessionID &&
 			(it.Handling == nil || it.Handling.State == state) &&
 			a.Back == it.Agent.Back && sameTime(a.StartedAt, it.Agent.StartedAt) && !inboxDeferredAgentStop(it) &&
-			(!checkNoDraft || (!it.Agent.Wake && !it.Agent.hasReadyPending())) {
+			(!checkIdle || (!it.Agent.Wake && !it.Agent.hasReadyPending())) {
 			w := beginWrite(it)
 			if detachGone {
 				b.detachLost(it, a.SessionID, true, now)
+			} else if next, retryAt, ok := inboxreconcile.TurnRetryDecision(it.Agent.TurnRetries, now); retryTurn && ok {
+				it.Agent.TurnRetries, it.Agent.deliveryFails, it.Agent.deliveryAfter = next, 0, time.Time{}
+				b.tell(it, inboxNote{Name: prompts.NoteContinue}, true, now)
+				if retryAt != nil {
+					it.Agent.deliveryAfter = *retryAt
+				}
 			} else if it.Suggestion != nil { // new messages left its suggestion standing: it still holds
+				it.Agent.TurnRetries = 0
 				b.setHandling(it, HandlingDone, "", now)
 			} else if returnToWaiting && it.Agent.Back == HandlingWaiting {
 				b.resumeInboxWaiting(it, now)
@@ -971,18 +1106,11 @@ func (b *inboxBook) inboxAgentForIn(it *InboxItem, owner string, linked *prompts
 	a.Resumed = len(it.Agent.Lost) > 0
 	if a.Resumed || it.Agent.hasRetryNote() {
 		a.Recap = it.Recap
-		for _, e := range it.Chain {
-			a.Chain = append(a.Chain, chainLine(e, loc))
-		}
+		a.Chain = inboxreconcile.CollectMapped(it.Chain, func(e InboxChainEntry) (string, bool) { return chainLine(e, loc), true })
 	}
-	for _, n := range it.Agent.Pending {
-		if n.Deferred {
-			continue
-		}
-		if n.Name != prompts.NoteNewMessages { // the item above is its content now
-			a.Notes = append(a.Notes, renderNoteIn(n, owner, language))
-		}
-	}
+	a.Notes = inboxreconcile.CollectFiltered(it.Agent.Pending,
+		func(n inboxNote) bool { return !n.Deferred && n.Name != prompts.NoteNewMessages },
+		func(n inboxNote) string { return renderNoteIn(n, owner, language) })
 	switch {
 	case it.Lark != nil:
 		a.Lark = &prompts.InboxAgentLark{FeedID: it.Lark.FeedID}
@@ -1021,15 +1149,13 @@ func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePl
 
 // itemOfAgent is the item whose agent runs in conversation sessionID. Under b.mu.
 func (b *inboxBook) itemOfAgent(sessionID string) *InboxItem {
-	if sessionID == "" {
-		return nil
-	}
-	for _, it := range b.items {
-		if it.Agent != nil && it.Agent.SessionID == sessionID {
-			return it
+	it, _ := inboxautoagent.SelectItemByAgentSession(b.items, sessionID, func(o *InboxItem) (string, string, bool, time.Time) {
+		if o == nil || o.Agent == nil {
+			return "", "", false, time.Time{}
 		}
-	}
-	return nil
+		return o.ID, o.Agent.SessionID, o.open(), o.UpdatedAt
+	})
+	return it
 }
 
 // inboxDraftWait bounds how long a draft waits for its agent's start to record the conversation (agentStarting).
@@ -1037,12 +1163,9 @@ var inboxDraftWait = 15 * time.Second
 
 // agentStarting: an agent is being started and does not know its conversation yet. Callers hold b.mu.
 func (b *inboxBook) agentStarting() bool {
-	for _, it := range b.items {
-		if it.Agent != nil && it.Agent.State == AgentRunning && it.Agent.SessionID == "" {
-			return true
-		}
-	}
-	return false
+	return inboxreconcile.AnyInMap(b.items, func(it *InboxItem) bool {
+		return it.Agent != nil && it.Agent.State == AgentRunning && it.Agent.SessionID == ""
+	})
 }
 
 // itemAgentStarting: item id's own agent is being started and does not know its conversation yet. Callers hold b.mu.
@@ -1126,11 +1249,7 @@ func (s *Service) inboxSuggestedTasks(ctx context.Context, itemID, confirmedTodo
 			return *t, true
 		}
 		if t, ok := s.todoNow(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.isConcern() && t.ItemType != db.ItemTypePersonal {
-			state := "open"
-			if t.DoneAt != nil {
-				state = "done"
-			}
-			return prompts.InboxTask{ID: t.ID, Title: t.Title, State: state}, true
+			return inboxreconcile.SuggestedInboxTask(t.ID, t.Title, t.DoneAt != nil), true
 		}
 		return prompts.InboxTask{}, false
 	})

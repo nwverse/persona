@@ -26,9 +26,11 @@ var errScheduledBusyDeferred = errors.New("scheduled dispatch busy deferred")
 func (c *Component) skipOwnSessionBusy(ctx context.Context, t Task, run ScheduleRun, m assistantwire.Device, manual bool) (proto.Session, error) {
 	c.host.Logf("task %s: its conversation %s is still on the last run; skipped", t.ID, textfmt.Short(t.RunSessionID))
 	run.MachineID, run.SessionID = t.RunMachineID, t.RunSessionID
-	err := c.SkipRun(run, ErrTaskBusy)
+	runID, err := c.SkipRunID(run, ErrTaskBusy)
 	if !manual {
-		c.TellWaitingSkip(ctx, t, m)
+		// Attach the notice to this RunSkipped occurrence itself: the log's session/time inference excludes skipped
+		// runs and would otherwise bind the notice to the previous run.
+		c.TellWaitingSkipRun(ctx, t, m, runID)
 	}
 	return proto.Session{}, err
 }
@@ -414,9 +416,9 @@ func (c *Component) settleBusyBudgetExhausted(ctx context.Context, cur Task, w D
 			MachineID: cur.MachineID,
 			SessionID: cur.SessionID,
 		}
-		c.SkipRun(run, ErrTaskBusy)
+		runID, _ := c.SkipRunID(run, ErrTaskBusy)
 		if m, ok := c.host.Device(ctx, cur.MachineID); ok {
-			c.TellWaitingSkip(ctx, cur, m)
+			c.TellWaitingSkipRun(ctx, cur, m, runID)
 		}
 	}
 	if err := c.CompleteDelayedWait(context.Background(), w.ID, token); err != nil {
