@@ -39,7 +39,7 @@ Use phase waiting and wait_state for unmet criteria awaiting an actor, PR, issue
           "interval_s": {"type": "integer", "minimum": 60, "default": 300},
           "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
           "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
-          "exit_code": {"type": "integer", "enum": [0, 1]}, "match": {"type": "string", "maxLength": 2048}
+          "exit_code": {"type": "integer", "enum": [0, 1]}, "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"}
         }},
         "until": {"type": "string"}, "target": {"type": "string"}, "wake": {"type": "string"}
       }

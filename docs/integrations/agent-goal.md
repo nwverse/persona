@@ -194,8 +194,14 @@ blocked/complete/usage/budget-limited states remain unchanged and do not authori
 app-server session does not receive the terminal pane check. Failed wake recovery is retried once per minute, at most
 three attempts for the same wake generation. The third failure reports once that the Agent could not be resumed, with
 the session and sanitized node error, and the wake text is not sent as if delivery had succeeded. A later explicit
-wake has a new generation and a fresh budget. The retry state is in memory; a manager restart reconciles connected
-sessions, and durable cross-restart attempt accounting remains a separate limitation.
+wake has a new generation and a fresh budget. Generation, reserved attempts, last error, next retry time, terminal
+outcome and alert marker persist in `codex_wake_recovery` by machine and session. A manager restart continues the same
+budget on the next recovery call; there is no worker that reconstructs and replays an arbitrary original wake message,
+so the existing send/watch retry still owns that delivery and passes through this barrier.
+
+Watch `match` remains one literal byte substring, not a regex or alternatives list. New admission rejects unambiguous
+regex syntax such as `|`, anchors, groups, classes, quantifiers and backslash; historical stored conditions keep
+literal semantics during polling and are not rewritten or retroactively woken.
 
 This replaced the earlier guard that polled `NodeGoalWait` every five seconds and inferred waiting from `Status:
 blocked`, `Waiting:` and repeated work reports. `NodeGoalWait` remains for rolling-upgrade compatibility with older

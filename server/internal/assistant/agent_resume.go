@@ -13,10 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/codexwake"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // stoppedRefusal is agent_send's answer for a stopped agent without resume: nothing was sent, and how to choose.
@@ -311,7 +313,11 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
 			waiting, _ := taskGoalWait(t)
 			goalPaused := c.Goal != nil && c.Goal.Status == proto.GoalPaused
-			goalBeforeText = goalBeforeText || dispatchguard.WakeRequired(waiting, s.goalSync.wake.KnownPark(am.ID, c.SessionID), goalPaused)
+			knownPark, knownErr := s.goalSync.wake.Known(sctx, s.wakeStore(), codexwake.Key{Machine: wireids.MachineID(am.ID), Session: wireids.SessionID(c.SessionID)})
+			if knownErr != nil {
+				return "", task.sendFailed(sctx, s, knownErr)
+			}
+			goalBeforeText = goalBeforeText || dispatchguard.WakeRequired(waiting, knownPark, goalPaused)
 		}
 	}
 	startParams := resumeParams(c, text)

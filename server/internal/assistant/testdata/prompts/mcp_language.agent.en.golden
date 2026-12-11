@@ -253,7 +253,8 @@
                 },
                 "match": {
                   "type": "string",
-                  "maxLength": 2048
+                  "maxLength": 2048,
+                  "description": "Literal substring; regex/| refused."
                 }
               }
             },

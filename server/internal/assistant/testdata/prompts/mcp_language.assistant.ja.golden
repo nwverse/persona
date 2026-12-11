@@ -3732,7 +3732,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3842,7 +3842,7 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "Exact text or unique prefix ending in … or ..."
+                "description": "Exact text or unique prefix ending in …"
               },
               "index": {
                 "type": "integer",
@@ -3924,7 +3924,7 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "visual proof",
+          "description": "visuals",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -4036,7 +4036,7 @@
         },
         "question_quote": {
           "type": "string",
-          "description": "Agent question"
+          "description": "question"
         },
         "can_wait": {
           "type": "boolean",
@@ -4059,7 +4059,7 @@
         },
         "delivery_review_key": {
           "type": "string",
-          "description": "Latest changed-delivery review request key; preserves owner Pass"
+          "description": "Delivery review key; preserves owner Pass"
         },
         "user_check": {
           "type": "boolean",
@@ -4068,7 +4068,7 @@
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+          "description": "Accepted only. Without follow-up: keep needs_user open unless user_check; guided rejects, model-led advises."
         },
         "follow_up_todo_id": {
           "type": "string"
@@ -4110,7 +4110,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "internal date: consent; owner: needs_user"
+              "description": "internal date needs consent; owner needs_user"
             },
             "url": {
               "type": "string",
@@ -4172,7 +4172,8 @@
                 },
                 "match": {
                   "type": "string",
-                  "maxLength": 2048
+                  "maxLength": 2048,
+                  "description": "リテラル部分文字列。正規表現/| は拒否。"
                 }
               },
               "description": "read-only check"

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/codexwake"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -30,6 +31,17 @@ type goalSyncBook struct {
 	armed    map[string]bool
 	wake     dispatchguard.WakeBook
 }
+
+func wakeKey(ref SessionRef) codexwake.Key {
+	return codexwake.Key{Machine: wireids.MachineID(ref.MachineID), Session: wireids.SessionID(ref.SessionID)}
+}
+
+func (s *Service) wakeStore() codexwake.Store {
+	store, _ := s.store().(codexwake.Store)
+	return store
+}
+
+var _ codexwake.Store = (*db.DB)(nil)
 
 // syncCodexGoalsSoon coalesces the several task writes of one review/report. It is not a retry
 // timer: it only schedules one comparison after a task change.
@@ -137,10 +149,15 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 		}
 		params := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(a.SessionID), Waiting: waiting, Generation: generation, Reconcile: reconcile}
 		if waiting {
-			s.goalSync.wake.RememberPark(ref.MachineID, ref.SessionID, generation)
+			s.goalSync.wake.RememberPark(wakeKey(ref), generation)
 		}
 		if !waiting && !reconcile {
-			params.Generation = s.goalSync.wake.Generation(ref.MachineID, ref.SessionID)
+			generation, err := s.goalSync.wake.Generation(ctx, s.wakeStore(), wakeKey(ref))
+			if err != nil {
+				s.logf("task %s: wake state unavailable: %v", t.ID, err)
+				continue
+			}
+			params.Generation = generation
 			params.WakeCheck = true
 			if err := s.resumeCodexGoalForWake(ctx, t, ref, params); err != nil {
 				s.logf("task %s: wake goal resume blocked: %v", t.ID, err)
@@ -208,66 +225,57 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 	})
 }
 
-// resumeCodexGoalForWake is the synchronous barrier before an Agent receives a wake. Unchanged means there is no
-// guard-owned paused goal to resume; failures retry twice more before the supervisor is alerted.
+// resumeCodexGoalForWake is the synchronous barrier before an Agent receives a wake. The durable episode survives a
+// manager restart; unsupported old nodes retain their previous send behavior.
 func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref SessionRef, params assistantwire.GoalSyncParams) error {
-	unlock := s.goalSync.wake.Lock(ref.MachineID, ref.SessionID)
-	defer unlock()
-	priorAttempts, done, terminalErr := s.goalSync.wake.State(ref.MachineID, ref.SessionID, params.Generation)
-	if done {
-		return terminalErr
-	}
-	var last error
-	for attempt := max(1, priorAttempts+1); attempt <= 3; attempt++ {
-		params.Retry = attempt > 1
-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
-		callCtx = dispatchguard.WithWakeBypass(callCtx)
-		var reply assistantwire.GoalSyncReply
-		var err error
-		if s.devs != nil {
-			err = s.nodeCall(callCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
-		} else {
-			err = s.call(callCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
-		}
-		cancel()
-		if err != nil && callerror.GoalSyncUnsupported(err) {
-			s.goalSync.wake.Save(ref.MachineID, ref.SessionID, params.Generation, 1, true, nil)
-			return nil // rolling upgrade: an older node keeps its existing send behavior
-		}
-		if err == nil && reply.Action != assistantwire.GoalSyncFailed {
-			s.goalSync.wake.Save(ref.MachineID, ref.SessionID, params.Generation, attempt, true, nil)
-			s.goalSync.mu.Lock()
-			if s.goalSync.sessions == nil {
-				s.goalSync.sessions = map[SessionRef]goalSyncSent{}
+	result, err := s.goalSync.wake.Recover(ctx, s.wakeStore(), wakeKey(ref), params.Generation, goalResumeRetryDelay,
+		func(callCtx context.Context, attempt int) error {
+			params.Retry = attempt > 1
+			rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(callCtx), 35*time.Second)
+			defer cancel()
+			rpcCtx = dispatchguard.WithWakeBypass(rpcCtx)
+			var reply assistantwire.GoalSyncReply
+			var callErr error
+			if s.devs != nil {
+				callErr = s.nodeCall(rpcCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
+			} else {
+				callErr = s.call(rpcCtx, ref.MachineID, assistantwire.NodeGoalSync, params, &reply)
 			}
-			s.goalSync.sessions[ref] = goalSyncSent{generation: params.Generation, waiting: false}
-			s.goalSync.mu.Unlock()
-			return nil
-		}
-		if err == nil {
-			err = errors.New(strings.TrimSpace(string(reply.Error)))
-			if err.Error() == "" {
-				err = errGoalResumeFailed
+			if callErr != nil && callerror.GoalSyncUnsupported(callErr) {
+				return codexwake.ErrUnsupported
 			}
-		}
-		last = err
-		s.goalSync.wake.Save(ref.MachineID, ref.SessionID, params.Generation, attempt, false, err)
-		s.logf("task %s: Codex goal/wake recovery attempt %d/3 failed for %s: %v", t.ID, attempt, ref.SessionID, err)
-		if attempt < 3 {
-			timer := time.NewTimer(goalResumeRetryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
+			if callErr == nil && reply.Action != assistantwire.GoalSyncFailed {
+				s.goalSyncSucceeded(ref, params.Generation)
+				return nil
 			}
+			if callErr == nil {
+				callErr = errors.New(strings.TrimSpace(string(reply.Error)))
+				if callErr.Error() == "" {
+					callErr = errGoalResumeFailed
+				}
+			}
+			s.logf("task %s: Codex goal/wake recovery attempt %d/3 failed for %s: %v", t.ID, attempt, ref.SessionID, callErr)
+			return callErr
+		})
+	if result.Alert {
+		detail := codexwake.TerminalError(result.State)
+		s.goalSyncResult(ctx, t, ref, params.Generation, false,
+			assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(result.State.LastError)}, detail)
+		if markErr := s.goalSync.wake.MarkAlerted(ctx, s.wakeStore(), result.State); markErr != nil {
+			s.logf("task %s: persist wake alert marker: %v", t.ID, markErr)
 		}
 	}
-	wrapped := fmt.Errorf("%w after 3 attempts: %v", errGoalResumeFailed, last)
-	s.goalSync.wake.Save(ref.MachineID, ref.SessionID, params.Generation, 3, true, wrapped)
-	s.goalSyncResult(ctx, t, ref, params.Generation, false,
-		assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(last.Error())}, last)
-	return wrapped
+	return err
+}
+
+// goalSyncSucceeded records the in-memory pause/wake comparison after a confirmed resume.
+func (s *Service) goalSyncSucceeded(ref SessionRef, generation string) {
+	s.goalSync.mu.Lock()
+	defer s.goalSync.mu.Unlock()
+	if s.goalSync.sessions == nil {
+		s.goalSync.sessions = map[SessionRef]goalSyncSent{}
+	}
+	s.goalSync.sessions[ref] = goalSyncSent{generation: generation, waiting: false}
 }
 
 // goalWakeBeforeSend applies the recovery barrier to ordinary live sends.
@@ -305,11 +313,19 @@ func (s *Service) goalWakeBeforeSend(ctx context.Context, device, method string,
 	}
 	waiting, _ := taskGoalWait(t)
 	goalPaused := row.Goal != nil && row.Goal.Status == proto.GoalPaused
-	if !dispatchguard.WakeRequired(waiting, s.goalSync.wake.KnownPark(machine, sid), goalPaused) {
+	key := wakeKey(SessionRef{MachineID: machine, SessionID: sid})
+	knownPark, knownErr := s.goalSync.wake.Known(ctx, s.wakeStore(), key)
+	if knownErr != nil {
+		return knownErr
+	}
+	if !dispatchguard.WakeRequired(waiting, knownPark, goalPaused) {
 		return nil
 	}
 	ref := SessionRef{MachineID: machine, SessionID: sid}
-	generation := s.goalSync.wake.RetryGeneration(ref.MachineID, ref.SessionID)
+	generation, err := s.goalSync.wake.RetryGeneration(ctx, s.wakeStore(), key)
+	if err != nil {
+		return err
+	}
 	paramsSync := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(sid), Waiting: false,
 		Generation: generation, WakeCheck: true}
 	return s.resumeCodexGoalForWake(ctx, t, ref, paramsSync)

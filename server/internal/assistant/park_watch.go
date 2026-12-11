@@ -28,40 +28,7 @@ type parkWatch struct {
 	Risk     string `json:"risk,omitempty"`
 }
 
-type parkWatchObservation struct {
-	Baseline    string                              `json:"baseline,omitempty"`
-	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult            `json:"result"`
-	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
-	Failures    int                                 `json:"failures,omitempty"`
-	FailureTold bool                                `json:"failure_told,omitempty"`
-	Hit         bool                                `json:"hit,omitempty"`
-}
-
-// UnmarshalJSON also reads the old string error shape; only storage reads accept it.
-func (o *parkWatchObservation) UnmarshalJSON(data []byte) error {
-	type stored parkWatchObservation
-	var next stored
-	legacy := struct {
-		*stored
-		LegacyError string `json:"error"`
-	}{stored: &next}
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return err
-	}
-	if next.Failure == nil && legacy.LegacyError != "" {
-		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: legacy.LegacyError}
-	}
-	*o = parkWatchObservation(next)
-	return nil
-}
-
-func (o parkWatchObservation) Message() string {
-	if o.Failure == nil {
-		return ""
-	}
-	return o.Failure.Message
-}
+type parkWatchObservation = assistantwire.ParkWatchObservation
 
 var errInvalidWatchResult = parkwatch.ErrInvalidResult
 var errWatchUnavailable = parkwatch.ErrUnavailable
@@ -75,7 +42,19 @@ type parkWatchStore interface {
 	ControlParkWatch(context.Context, string, time.Time, bool, time.Time) (bool, error)
 }
 
+// readParkWatch validates a new admission. Regex-looking match text is refused before approval or parking.
 func readParkWatch(w *parkWatch) error {
+	if w == nil {
+		return errors.New("evidence.watch is required")
+	}
+	risk, interval, timeout, err := parkwatch.ValidateNewMatch(w.Machine, w.Command, w.Trigger, w.Match, w.ExitCode, w.Interval, w.Timeout)
+	w.Risk, w.Interval, w.Timeout = risk, interval, timeout
+	return err
+}
+
+// readStoredParkWatch validates a persisted condition without applying admission-only match syntax checks.
+// Old parks keep their literal byte-substring semantics while polling; they are not rejected or migrated here.
+func readStoredParkWatch(w *parkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
@@ -316,7 +295,7 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		configErr = fmt.Errorf("%w: stored condition: %v", errInvalidWatchResult, err)
 	} else if err := json.Unmarshal(row.Observation, &prev); err != nil {
 		configErr = fmt.Errorf("%w: stored observation: %v", errInvalidWatchResult, err)
-	} else if err := readParkWatch(&w); err != nil {
+	} else if err := readStoredParkWatch(&w); err != nil {
 		configErr = fmt.Errorf("%w: %v", errInvalidWatchResult, err)
 	}
 	if configErr == nil {

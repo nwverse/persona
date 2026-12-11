@@ -1,4 +1,4 @@
-Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -67,7 +67,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
         "type": "object",
         "required": ["met"],
         "properties": {
-          "criterion": {"type": "string", "description": "Exact text or unique prefix ending in … or ..."},
+          "criterion": {"type": "string", "description": "Exact text or unique prefix ending in …"},
           "index": {"type": "integer", "minimum": 1, "description": "1-based done_when index"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string"},
@@ -98,7 +98,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
     },
     "visual_evidence": {
       "type": "object",
-      "description": "visual proof",
+      "description": "visuals",
       "properties": {
         "screenshots": {"type": "array", "maxItems": 4, "items": {"type": "object"}},
         "metrics": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
@@ -155,7 +155,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
     },
     "question_quote": {
       "type": "string",
-      "description": "Agent question"
+      "description": "question"
     },
     "can_wait": {
       "type": "boolean",
@@ -174,7 +174,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
       "type": "boolean",
       "description": "close silently"
     },
-    "delivery_review_key": { "type":"string", "description":"Latest changed-delivery review request key; preserves owner Pass" },
+    "delivery_review_key": { "type":"string", "description":"Delivery review key; preserves owner Pass" },
     "user_check": {
       "type": "boolean",
       "description": "owner Pass"
@@ -182,7 +182,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+      "description": "Accepted only. Without follow-up: keep needs_user open unless user_check; guided rejects, model-led advises."
     },
     "follow_up_todo_id": { "type": "string" },
     "reversible": {
@@ -198,7 +198,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date: consent; owner: needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date needs consent; owner needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {
@@ -216,7 +216,7 @@ Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
             "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
-            "match": {"type": "string", "maxLength": 2048}
+            "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"}
           },
           "description": "read-only check"
         },

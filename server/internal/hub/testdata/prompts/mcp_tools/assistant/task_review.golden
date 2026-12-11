@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -110,7 +110,7 @@
           "properties": {
             "criterion": {
               "type": "string",
-              "description": "Exact text or unique prefix ending in … or ..."
+              "description": "Exact text or unique prefix ending in …"
             },
             "index": {
               "type": "integer",
@@ -192,7 +192,7 @@
       },
       "visual_evidence": {
         "type": "object",
-        "description": "visual proof",
+        "description": "visuals",
         "properties": {
           "screenshots": {
             "type": "array",
@@ -304,7 +304,7 @@
       },
       "question_quote": {
         "type": "string",
-        "description": "Agent question"
+        "description": "question"
       },
       "can_wait": {
         "type": "boolean",
@@ -327,7 +327,7 @@
       },
       "delivery_review_key": {
         "type": "string",
-        "description": "Latest changed-delivery review request key; preserves owner Pass"
+        "description": "Delivery review key; preserves owner Pass"
       },
       "user_check": {
         "type": "boolean",
@@ -336,7 +336,7 @@
       "deferred_scope": {
         "type": "string",
         "maxLength": 600,
-        "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+        "description": "Accepted only. Without follow-up: keep needs_user open unless user_check; guided rejects, model-led advises."
       },
       "follow_up_todo_id": {
         "type": "string"
@@ -378,7 +378,7 @@
               "internal",
               "owner"
             ],
-            "description": "internal date: consent; owner: needs_user"
+            "description": "internal date needs consent; owner needs_user"
           },
           "url": {
             "type": "string",
@@ -440,7 +440,8 @@
               },
               "match": {
                 "type": "string",
-                "maxLength": 2048
+                "maxLength": 2048,
+                "description": "字面量子串；正则/| 会被拒。"
               }
             },
             "description": "read-only check"

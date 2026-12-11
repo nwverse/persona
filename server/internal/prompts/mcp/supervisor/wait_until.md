@@ -19,7 +19,7 @@ Register a durable wait for this Agent's own task, then end the turn instead of 
         "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "description": "Defaults to 30."},
         "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
         "exit_code": {"type": "integer", "enum": [0, 1], "description": "For exit_code; defaults to 0. Other exit statuses are execution failures."},
-        "match": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "Literal output text for trigger=match."}
+        "match": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"}
       },
       "additionalProperties": false
     },

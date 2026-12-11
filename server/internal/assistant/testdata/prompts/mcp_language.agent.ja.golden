@@ -253,7 +253,8 @@
                 },
                 "match": {
                   "type": "string",
-                  "maxLength": 2048
+                  "maxLength": 2048,
+                  "description": "リテラル部分文字列。正規表現/| は拒否。"
                 }
               }
             },

@@ -92,7 +92,8 @@
               },
               "match": {
                 "type": "string",
-                "maxLength": 2048
+                "maxLength": 2048,
+                "description": "字面量子串；正则/| 会被拒。"
               }
             }
           },
