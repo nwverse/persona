@@ -8,9 +8,12 @@ import { contextHint } from "../../lib/context-notes";
 import { contextLabel, contextTier, contextTooltip, contextUsage, currentContextTokens, type ContextTier, type ContextUsage } from "../../lib/context-usage";
 import { bareModel } from "../../lib/model-change";
 import { formatTokens } from "../../lib/tokens";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
 import { cx } from "../../ui/atoms";
 import { ContextUsageBar } from "../../ui/ContextUsageBar";
 import type { Item, Session } from "../../lib/types";
+import { resolveComposerActionsPlacements } from "./composer-actions-placements";
 
 const SessionInsightsPopover = lazy(() => import("./SessionInsightsPopover").then((m) => ({ default: m.SessionInsightsPopover })));
 
@@ -132,12 +135,18 @@ export function ContextMeter({
     () => (controlledTokens !== undefined ? positive(controlledTokens) : current || sessionTokenTotal(items)),
     [controlledTokens, current, items],
   );
+  const publicPlacements = usePublicUIPlacements();
+  const phoneViewport = useMedia(PHONE);
+  const allowedByPlacement = resolveComposerActionsPlacements(
+    publicPlacements,
+    phoneViewport ? "compact" : "regular",
+  ).showContextMeter;
   const known = usage !== null || tokens > 0;
-  // close if the window and usage go unknown (e.g. a /clear) while open
+  // close if the window and usage go unknown (e.g. a /clear) or hidden by placement while open
   useEffect(() => {
-    if (!known && isOpen) setOpenState(false);
-  }, [known, isOpen, setOpenState]);
-  if (!known) return null;
+    if ((!known || !allowedByPlacement) && isOpen) setOpenState(false);
+  }, [known, allowedByPlacement, isOpen, setOpenState]);
+  if (!known || !allowedByPlacement) return null;
 
   const tier = usage ? contextTier(usage) : "ok";
   const tip = usage ? contextTooltip(usage) : t(controlledTokens === undefined && current ? "context.current_tokens" : "chat-runningstatusbar.token_count", { tokens: formatTokens(tokens) });
@@ -154,6 +163,7 @@ export function ContextMeter({
       <button
         ref={buttonRef}
         type="button"
+        data-ui-placement="core/composer.context-meter"
         onClick={() => setOpenState(!isOpen)}
         aria-haspopup="dialog"
         aria-expanded={isOpen}

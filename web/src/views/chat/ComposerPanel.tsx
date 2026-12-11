@@ -23,12 +23,18 @@ import { modeTitle } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import type { Workspace } from "../../lib/workspace-board";
 import { useStore } from "../../lib/store";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCloseOnBack } from "../../lib/back-close";
-import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
+import { hasFinePointer, NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
+import {
+  resolveComposerActionsPlacements,
+  type ComposerPlusMenuEntryID,
+  type ResolvedComposerActionsPlacements,
+} from "./composer-actions-placements";
 
 export type { SkillCatalogState };
 
@@ -88,6 +94,8 @@ export interface ComposerPanelProps {
   onSearchChange?: (search: string) => void;
   /** Whether a narrow-screen Back gesture closes the `from="plus"` panel; defaults to true. */
   closeOnBack?: boolean;
+  /** Projected `core/composer.actions` placements for `from="plus"` (resolved from live store when omitted). */
+  menuPlacements?: ResolvedComposerActionsPlacements;
 }
 
 export interface MentionSource {
@@ -479,6 +487,7 @@ function ComposerPanelView({
   onClose,
   handle,
   closeOnBack = true,
+  menuPlacements,
   hasSkillStatus,
   q,
   currentSearch,
@@ -487,6 +496,14 @@ function ComposerPanelView({
   resolvedLoading: loading,
   skillStatus,
 }: ComposerPanelViewProps) {
+  const publicPlacements = usePublicUIPlacements();
+  const isPhone = useMedia(PHONE);
+  const plusPlacements = useMemo(
+    () => (from !== "plus"
+      ? undefined
+      : menuPlacements ?? resolveComposerActionsPlacements(publicPlacements, isPhone ? "compact" : "regular")),
+    [from, menuPlacements, publicPlacements, isPhone],
+  );
   const searchLabel = t(source?.directions ? "chat-composerpanel.search_assistant" : source?.skills || hasSkillStatus ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
   const browsing = Boolean(source && browseTarget(q, source.cwd));
   const empty = !q.trim();
@@ -494,11 +511,58 @@ function ComposerPanelView({
 
   const entries = useMemo<Entry[]>(() => {
     const actions: Extract<Entry, { kind: "action" }>[] = [];
-    if (attach) {
-      actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
+    const activePlus = plusPlacements?.live ? plusPlacements : undefined;
+    if (activePlus) {
+      for (const id of activePlus.plusMenuOrder) {
+        if (id === "core/composer.attach-local" && attach && activePlus.visibility[id] === "more") {
+          actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
+        } else if (id === "core/composer.attach-plan" && plan && activePlus.visibility[id] === "more") {
+          actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
+        }
+      }
+    } else {
+      if (attach) {
+        actions.push({ kind: "action", action: "attach", label: t(attach === "files" ? "chat-composerpanel.add_files" : "chat-composerpanel.add_images"), icon: "clip", hint: attach === "files" ? t("chat-composerpanel.add_files_hint") : undefined });
+      }
+      if (plan) actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
     }
-    if (plan) actions.push({ kind: "action", action: "plan", label: modeTitle("plan"), icon: permissionModeLook("plan").icon, checked: plan.on });
-    const resources: Extract<Entry, { kind: "row" }>[] = rows.map((row) => ({ kind: "row", row }));
+    const rowPlacement = (row: MentionRow): ComposerPlusMenuEntryID | undefined => {
+      if (row.kind === "file") return "core/composer.reference-file";
+      if (row.kind === "session") return "core/composer.reference-session";
+      if (row.kind === "skill") return "core/composer.reference-skill";
+      return undefined;
+    };
+    const filteredRows = activePlus
+      ? rows.filter((row) => {
+          const pid = rowPlacement(row);
+          return !pid || activePlus.visibility[pid] !== "hidden";
+        })
+      : rows;
+    const orderedRows = activePlus && empty
+      ? (() => {
+          const managedRank = new Map<ComposerPlusMenuEntryID, number>();
+          activePlus.plusMenuOrder.forEach((id, idx) => {
+            if (id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill") {
+              managedRank.set(id, idx);
+            }
+          });
+          const byGroup = new Map<ComposerPlusMenuEntryID, MentionRow[]>();
+          const unmanaged: MentionRow[] = [];
+          for (const row of filteredRows) {
+            const pid = rowPlacement(row);
+            if (!pid) {
+              unmanaged.push(row);
+              continue;
+            }
+            const list = byGroup.get(pid);
+            if (list) list.push(row);
+            else byGroup.set(pid, [row]);
+          }
+          const sortedGroups = [...byGroup.keys()].sort((a, b) => (managedRank.get(a) ?? 0) - (managedRank.get(b) ?? 0));
+          return [...unmanaged, ...sortedGroups.flatMap((id) => byGroup.get(id) ?? [])];
+        })()
+      : filteredRows;
+    const resources: Extract<Entry, { kind: "row" }>[] = orderedRows.map((row) => ({ kind: "row", row }));
     if (browsing) return resources;
     if (rolesFirst) {
       return [...resources.filter(({ row }) => row.kind === "role"), ...actions, ...resources.filter(({ row }) => row.kind !== "role")];
@@ -512,7 +576,7 @@ function ComposerPanelView({
       return l.startsWith(lq) || l.split(/[\s…]+/).some((w) => w.startsWith(lq));
     };
     return [...resources, ...actions.filter((a) => starts(a.label))];
-  }, [attach, plan, rows, empty, browsing, q, rolesFirst]);
+  }, [attach, plan, rows, empty, browsing, q, rolesFirst, plusPlacements]);
 
   const itemKey = (e: Entry) => e.kind === "action" ? e.action : e.row.id;
   const [selection, setSelection] = useState<{ query: string; id: string }>();
@@ -557,7 +621,7 @@ function ComposerPanelView({
     if (from !== "plus") return;
     const down = (e: Event) => {
       const target = e.target as Element | null;
-      if (root.current?.contains(target) || target?.closest?.("[data-composer-plus]")) return;
+      if (root.current?.contains(target) || target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"]')) return;
       onClose(false);
     };
     document.addEventListener("pointerdown", down);

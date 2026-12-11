@@ -6,12 +6,13 @@ import { storedValue } from "../../lib/compatibility";
 // Its bottom row is cindy's toolbar (#5324, at the owner's request): a bare round + that opens the + / @ panel
 // (ComposerPanel.tsx) and the `leading` permission picker on the left; the model pill, a module's action, dictation,
 // and the Stop and Send / Queue controls on the right.
-import { memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { Fragment, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { useQuickPrompts } from "../../lib/extension-declared";
 import { promptCommands, type ComposerCommand as Command } from "../../lib/extension-prompts";
 import { shownManager, useShownManager } from "../../lib/manager-choice";
 import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
-import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration } from "../../lib/ui-placements-client";
+import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration, usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { resolveComposerActionsPlacements } from "./composer-actions-placements";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
   projectPinnedComposerSavedPrompts,
@@ -82,6 +83,8 @@ import type { ComposerAction } from "../../core/module-host";
 // The + / @ panel loads on picker intent.
 const ComposerPanel = lazyPage(() => import("./ComposerPanel").then((m) => m.ComposerPanel));
 const AssistantComposerPanel = lazyPage(() => import("./AssistantComposerPanel").then((m) => m.AssistantComposerPanel));
+// Promoted + menu shortcuts stay lazy so chat-composerpanel keys never enter client-early.
+const ComposerPinnedTool = lazyPage(() => import("./ComposerPinnedTool").then((m) => m.ComposerPinnedTool));
 // The quote tray and its labels only load for a draft that has a quote or comment.
 const QuoteBars = lazyPage(() => import("./ComposerQuoteBars").then((m) => m.QuoteBars));
 let overlaysMod: Promise<typeof import("./ComposerOverlays")> | undefined;
@@ -727,9 +730,20 @@ export const Composer = memo(function Composer({
 
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
+  const publicPlacements = usePublicUIPlacements();
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
   const placementFormFactor = compact ? "compact" : "regular";
+  const composerPlacements = useMemo(
+    () => resolveComposerActionsPlacements(publicPlacements, placementFormFactor),
+    [publicPlacements, placementFormFactor],
+  );
+  const hasPlusTrigger = composerPlacements.showOpenAttachments || composerPlacements.pinnedMenuActions.some((id) =>
+    id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill",
+  );
+  useEffect(() => {
+    if (!hasPlusTrigger) setPlusOpen(false);
+  }, [hasPlusTrigger]);
   const pinnedPromptEntries = useMemo(
     () => (editingPrompt ? [] : projectPinnedComposerSavedPrompts(privatePlacements, placementFormFactor, activeManager)),
     [editingPrompt, privatePlacements, placementFormFactor, activeManager],
@@ -1252,7 +1266,7 @@ export const Composer = memo(function Composer({
       )}
       {plusOpen && !disabled && (
         <Suspense fallback={null}>
-          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="plus" source={mention} machineId={machineId} attach={editor ? undefined : machineId ? "files" : "images"} plan={planMode} onPick={(p) => pickPanel(p, null)} onClose={closePlus} />
+          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="plus" source={mention} machineId={machineId} attach={editor ? undefined : machineId ? "files" : "images"} plan={planMode} menuPlacements={composerPlacements} onPick={(p) => pickPanel(p, null)} onClose={closePlus} />
         </Suspense>
       )}
 
@@ -1568,60 +1582,119 @@ export const Composer = memo(function Composer({
             }}
           />
           {/* cindy's +: bare until hover, as the model pill; it opens the + / @ panel (files, Plan mode, sessions…) */}
-          <button
-            type="button"
-            data-composer-plus
-            aria-label={t("chat-composer.add_more")}
-            title={t("chat-composer.more_actions")}
-            aria-haspopup="listbox"
-            aria-expanded={plusOpen}
-            disabled={disabled || Boolean(editor && !mention)}
-            onPointerDown={() => { if (!editor && !disabled) preloadImagePipeline(); }}
-            onFocus={() => { if (!editor && !disabled) preloadImagePipeline(); }}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={togglePlus}
-            className={cx(TOOL, "text-ink-2 disabled:opacity-50")}
-          >
-            {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
-          </button>
+          {composerPlacements.showOpenAttachments && (
+            <button
+              type="button"
+              data-composer-plus
+              data-ui-placement="core/composer.open-attachments"
+              aria-label={t("chat-composer.add_more")}
+              title={t("chat-composer.more_actions")}
+              aria-haspopup="listbox"
+              aria-expanded={plusOpen}
+              disabled={disabled || Boolean(editor && !mention)}
+              onPointerDown={() => { if (!editor && !disabled) preloadImagePipeline(); }}
+              onFocus={() => { if (!editor && !disabled) preloadImagePipeline(); }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={togglePlus}
+              className={cx(TOOL, "text-ink-2 disabled:opacity-50")}
+            >
+              {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
+            </button>
+          )}
           {leading}
           {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
           <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
-          {trailing}
-          {action && !roundAction && (
-            <button
-              type="button"
-              data-testid="composer-action"
-              {...action.attributes}
-              aria-label={action.name}
-              title={action.label}
-              onClick={action.onClick}
-              className={cx(TOOL, action.primary ? "text-ink-2" : "text-ink-3")}
-            >
-              <Icon name={action.icon} size={15} stroke={2} />
-            </button>
-          )}
-          {!compact && !editor && !disabled && !blocked && !loadingDraft && (
-            <ComposerDictation
-              key={draftKey}
-              className={TOOL}
-              onActive={setDictating}
-              draft={{
-                key: draftKey,
-                keyNow,
-                docNow: draftNow,
-                input,
-                canWrite: canWriteDraft,
-                apply: (next) => {
-                  draftNow.current = next;
-                  setDraft(next);
-                  const text = history.previousDraft(next) ?? skillDraft(getContexts(draftKey), writeInlineDraft(next));
-                  unsaved.current = { key: draftKey, text, current: canWriteDraft };
-                  storeDraft(draftKey, text);
-                },
-              }}
-            />
-          )}
+          {(() => {
+            const actionNode = action && !roundAction ? (
+              <button
+                key="composer-module-action"
+                type="button"
+                data-testid="composer-action"
+                {...action.attributes}
+                aria-label={action.name}
+                title={action.label}
+                onClick={action.onClick}
+                className={cx(TOOL, action.primary ? "text-ink-2" : "text-ink-3")}
+              >
+                <Icon name={action.icon} size={15} stroke={2} />
+              </button>
+            ) : null;
+            const dictationNode = !compact && !editor && !disabled && !blocked && !loadingDraft ? (
+              <ComposerDictation
+                key={draftKey}
+                className={TOOL}
+                onActive={setDictating}
+                draft={{
+                  key: draftKey,
+                  keyNow,
+                  docNow: draftNow,
+                  input,
+                  canWrite: canWriteDraft,
+                  apply: (next) => {
+                    draftNow.current = next;
+                    setDraft(next);
+                    const text = history.previousDraft(next) ?? skillDraft(getContexts(draftKey), writeInlineDraft(next));
+                    unsaved.current = { key: draftKey, text, current: canWriteDraft };
+                    storeDraft(draftKey, text);
+                  },
+                }}
+              />
+            ) : null;
+            if (!composerPlacements.live) {
+              return (
+                <>
+                  {trailing}
+                  {actionNode}
+                  {dictationNode}
+                </>
+              );
+            }
+            const modelInBar = composerPlacements.toolbarOrder.includes("core/composer.model");
+            const dictationInBar = composerPlacements.toolbarOrder.includes("module/voice/dictation");
+            return (
+              <>
+                {composerPlacements.toolbarOrder.map((id) => {
+                  if (id === "core/composer.model") {
+                    return (
+                      <Fragment key={id}>
+                        {trailing}
+                        {actionNode}
+                      </Fragment>
+                    );
+                  }
+                  if (id === "module/voice/dictation") {
+                    return <Fragment key={id}>{dictationNode}</Fragment>;
+                  }
+                  return (
+                    <Suspense key={id} fallback={null}>
+                      <ComposerPinnedTool
+                        id={id}
+                        className={TOOL}
+                        disabled={disabled || Boolean(editor && !mention)}
+                        editor={editingPrompt}
+                        machineId={machineId}
+                        planMode={planMode}
+                        hasMention={Boolean(mention)}
+                        hasSessions={mention?.sessions !== false}
+                        hasSkills={Boolean(mention?.skills)}
+                        onAttachLocal={() => {
+                          if (!editor && !disabled) preloadImagePipeline();
+                          reselectFile.current = null;
+                          fileInput.current?.click();
+                        }}
+                        onOpenPanel={() => {
+                          if (!editor && !disabled) preloadImagePipeline();
+                          togglePlus();
+                        }}
+                      />
+                    </Suspense>
+                  );
+                })}
+                {!modelInBar && actionNode}
+                {!dictationInBar && dictating && dictationNode}
+              </>
+            );
+          })()}
           {showStop && <StopButton stopping={stopping} onStop={onStop!} />}
           {editor || (showStop && !typed) ? null : roundAction ? (
             <button
