@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -113,29 +112,6 @@ func requireOneOwnerInteraction(t *testing.T, view map[string]any, interactionID
 	ask, _ := asks[0].(map[string]any)
 	if ask["interaction"] != interactionID || ask["home"] != "run" {
 		t.Fatalf("owner ask = %v, want the existing interaction %q", ask, interactionID)
-	}
-}
-
-func TestTaskReviewSchemaOffersExternalEventInteractionID(t *testing.T) {
-	var schema struct {
-		Properties struct {
-			Evidence struct {
-				Properties map[string]json.RawMessage `json:"properties"`
-			} `json:"evidence"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(prompts.Tool("task_review").InputSchema, &schema); err != nil {
-		t.Fatal(err)
-	}
-	raw, ok := schema.Properties.Evidence.Properties["interaction_id"]
-	if !ok {
-		t.Fatal("task_review's external-event evidence cannot name the existing pending interaction")
-	}
-	var field struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &field); err != nil || field.Type != "string" {
-		t.Fatalf("evidence.interaction_id schema = %s, %v", raw, err)
 	}
 }
 

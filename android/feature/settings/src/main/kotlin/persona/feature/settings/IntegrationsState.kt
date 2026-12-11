@@ -448,7 +448,9 @@ private fun extensionStatusLabel(res: Resources, extension: HubExtension, tone: 
     else -> ExtensionText.state(res, extension)
 }
 
-private fun connectorMatchesExtension(connector: HubConnector, extension: HubExtension): Boolean {
+internal fun connectorMatchesExtension(connector: HubConnector, extension: HubExtension): Boolean {
+    // The hub names the hosting extension when it knows it (#24954); an extension's connector may have another id.
+    connector.extensionId?.trim()?.takeIf { it.isNotEmpty() }?.let { return it == extension.id }
     if (connector.id == extension.id) return true
     val contributed = extension.contributes?.get("connectors").orEmpty() + extension.contributes?.get("connector").orEmpty()
     return connector.id in contributed

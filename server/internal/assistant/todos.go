@@ -1245,6 +1245,24 @@ func (s *Service) todoRoutes() {
 	s.taskDecisionLaterRoutes()
 	s.todoDecisionRoutes()
 	s.outsideDecisionRoutes()
+	s.handle(assistantwire.RouteSourceTodo, lifecycle.SourceTodoHandler(func() lifecycle.SettingsReader { return s.store() }, func(ctx context.Context, row db.TodoRow) error {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return err
+		}
+		s.todos.writing.Lock()
+		defer s.todos.writing.Unlock()
+		current, err := s.todoDB().GetTodo(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		s.todos.mu.Lock()
+		if s.todos.todos[row.ID] == nil {
+			s.addTodoRowLocked(*current)
+		}
+		s.todos.mu.Unlock()
+		s.todosChanged(ctx)
+		return nil
+	}))
 	s.todoThreadRoutes()
 	s.todoSeenRoutes()
 	s.todoMarkRoutes()

@@ -20,14 +20,14 @@ export function useFoldersShown(items: InboxItem[]): boolean {
 
 /** The folder bar: "All folders › work › alerts" (each level a link), then the folders right under the one picked
  *  with their open counts, and "Unfiled" at the top. `items` are the items the other filters leave. */
-export function FolderBar({ items, folder, onPick }: { items: InboxItem[]; folder: string; onPick: (folder: string) => void }) {
+export function FolderBar({ items, folder, onPick, className = "mt-2.5" }: { items: InboxItem[]; folder: string; onPick: (folder: string) => void; className?: string }) {
   const unfiled = folder === UNFILED;
   const children = useMemo(() => (unfiled ? [] : childFolders(items, folder)), [items, folder, unfiled]);
   const none = useMemo(() => unfiledCount(items), [items]);
   const crumbs = folderCrumbs(folder);
   const subfolders = useSidewaysRow();
   return (
-    <nav aria-label={t("inbox-folders.bar")} className="mt-2.5" data-folder-bar>
+    <nav aria-label={t("inbox-folders.bar")} className={className} data-folder-bar data-ui-placement="core/inbox.folders">
       <ol className="flex min-w-0 flex-wrap items-center gap-0.5 text-[12px]">
         <li className="flex items-center">
           <button type="button" onClick={() => onPick("")} aria-current={!folder ? "page" : undefined}

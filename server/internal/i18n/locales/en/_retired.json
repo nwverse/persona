@@ -148,5 +148,128 @@
   ],
   "hub-machine.deploy_upgrade_first": [
     "Upgrade the node service on this computer once first. After that you can update it remotely from here"
+  ],
+  "devices-deploy.development_hold": [
+    "Waiting for the Hub to confirm its update."
+  ],
+  "devices-deploy.development_tools": [
+    "The Hub has no package for {os}/{arch}. Install Git and Go on the independent assistant’s computer and retry."
+  ],
+  "devices-deploy.other_edition": [
+    "This computer runs the {edition} edition of Persona and the hub the {hub} edition, so the hub has no {os}/{arch} build to send it. An update never changes a computer's edition: install the {edition} edition's {name} on the computer, or put it in the hub's bin/nodes."
+  ],
+  "devices-deploy.not_back": [
+    "Installed, but this computer did not reconnect to the hub within {wait}."
+  ],
+  "devices-deploy.not_back_why": [
+    "Installed, but this computer did not reconnect to the hub within {wait}: {why}"
+  ],
+  "devices-deploy.put_back_prev": [
+    "Installed, but this computer did not reconnect to the hub within {wait}, so its previous version was put back."
+  ],
+  "extension-market_git.git_missing": [
+    "The hub's machine has no git: git markets (git:…, git@…, ssh://…) need it; github: markets and https:// markets that name an index don't."
+  ],
+  "extension-market_git.git_too_old": [
+    "The hub's machine has git {version}; a git market with a token needs git 2.31 or newer, which reads the token without putting it on the command line. Update git on that machine."
+  ],
+  "extension-market_read.not_catalog_said": [
+    "This address didn't return an extension marketplace; it answered “{message}”. If the address is right, a proxy or sign-in page on the hub machine's network may be answering in its place."
+  ],
+  "extension-market_read.newer_format": [
+    "This marketplace's catalog uses format {version}, which needs a newer hub. Update the hub, then try again."
+  ],
+  "extension-market_read.rate_limited": [
+    "The marketplace is limiting requests from this hub (HTTP {status}). {retry}"
+  ],
+  "extension-market_read.rate_limited_github": [
+    "GitHub is limiting requests from this hub (HTTP {status}). {retry}"
+  ],
+  "extension-market_read.rate_limited_github_add_token": [
+    "GitHub is limiting requests from this hub (HTTP {status}). {retry} A GitHub token raises the limit, for public repositories too."
+  ],
+  "extension-status.dev_engines": [
+    "A development hub build does not check engines.persona ({required})"
+  ],
+  "extension-status.unknown_point": [
+    "contributes.{name}: this hub has no such extension point (a newer hub's?); it does not take effect"
+  ],
+  "extension-status.legacy_full_token": [
+    "permissions.hub_api is the old way: it gets the hub's full token; ask for the scopes it uses under permissions.hub"
+  ],
+  "extension-status.protocol_version": [
+    "Protocol version is {current}; the hub requires {required}"
+  ],
+  "extension-version.hub_too_old": [
+    "This extension needs a newer hub. Update the hub first (required: {required}, current: {current})."
+  ],
+  "extension-version.hub_incompatible": [
+    "This extension requires hub build {required}; this hub is {current}."
+  ],
+  "hub-machine.deploy_local": [
+    "The hub machine updates along with the hub"
+  ],
+  "link-errors.node_how_darwin": [
+    "use Install Resident Node Service in the Persona Link menu bar app, or run persona-link node install"
+  ],
+  "link-errors.pin_mismatch": [
+    "The TLS public-key fingerprint differs from pairing; this isn't the same hub"
+  ],
+  "link-errors.proxy_connect_failed": [
+    "The outbound proxy did not open a connection to the hub"
+  ],
+  "link-errors.proxy_rejected": [
+    "The outbound proxy refused to connect to the hub (HTTP {status})"
+  ],
+  "link-errors.proxy_only_none": [
+    "Proxy-only mode is on, but no outbound proxy is set for the hub's addresses"
+  ],
+  "link-errors.credential_refused": [
+    "The hub rejected this computer's credentials (they may have been revoked): pair again"
+  ],
+  "link-errors.heartbeat_timeout": [
+    "The hub didn't answer the heartbeat: {error}"
+  ],
+  "link-errors.heartbeat_after_network_change": [
+    "The hub didn't answer after the network changed: {error}"
+  ],
+  "link-errors.no_candidates": [
+    "No hub addresses to try: pair again, or add one with persona-link address add"
+  ],
+  "link-errors.hub_restarted": [
+    "The hub restarted"
+  ],
+  "link-errors.hello_refused": [
+    "The hub rejected this computer's hello (machine id and credentials don't match)"
+  ],
+  "link-errors.http_response": [
+    "the hub answered {error}"
+  ],
+  "link-errors.pair_tls_required": [
+    "This hub has no TLS (public.tls_listen in hub.json), and public_url isn't an HTTPS reverse proxy: computer links require HTTPS"
+  ],
+  "link-errors.pair_no_addresses": [
+    "The pairing link has no hub address"
+  ],
+  "link-errors.pair_machine_required": [
+    "Enter this computer's machine id on the hub (the entry with kind link in hub.json)"
+  ],
+  "link-errors.hub_rejected": [
+    "the hub rejected it: {error}"
+  ],
+  "link-errors.hub_no_credential": [
+    "The hub returned no Link credentials: upgrade the hub"
+  ],
+  "link-errors.address_https_required": [
+    "{address} isn't an HTTPS address: Link uses only the hub's TLS port"
+  ],
+  "link-errors.no_local_address": [
+    "No local address the hub can reach (only loopback, tunnel, or temporary addresses): use --addr, such as --addr this-computer.example.com"
+  ],
+  "link-errors.mode_invalid": [
+    "Mode must be {active} (connect to the hub) or {passive} (let the hub connect)"
+  ],
+  "link-tray.ssh_error_target_unreachable": [
+    "The hub isn't answering at {target} through the SSH server; check that the hub is running and the target port is right."
   ]
 }

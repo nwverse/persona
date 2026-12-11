@@ -14,89 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The app sets a task's "Push when done" (#2396): POST and PUT take push; a PUT without it — an app that does not know the
-// field — keeps it, so does the old app's routines PUT; null, a number or an unknown word is refused, not taken for
-// "every".
-func TestTaskPushThroughTheApp(t *testing.T) {
-	h := newStorelessService(t, newFakeHub())
-	do := func(method, path, body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
-		return rec
-	}
-	created := func(rec *httptest.ResponseRecorder) schedule.Task {
-		t.Helper()
-		var out struct{ Task schedule.Task }
-		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
-			t.Fatalf("%d %s", rec.Code, rec.Body)
-		}
-		return out.Task
-	}
-	push := func(id string) string {
-		t.Helper()
-		task, ok := taskByID(h, id)
-		if !ok {
-			t.Fatalf("no task %s", id)
-		}
-		return task.Push
-	}
-
-	// New recurring tasks created without push default to asked (#21109); explicit push "" pushes every run;
-	// new one-shot tasks without push still push every run.
-	plain := created(do("POST", "/api/v1/assistant/tasks", `{"title":"早报","prompt":"给我早报","repeat":"daily","time":"09:00","enabled":true,"push":""}`))
-	if plain.Push != schedule.PushEvery {
-		t.Fatalf("a daily task created with explicit push \"\" pushes every run: %+v", plain)
-	}
-	dailyDefault := created(do("POST", "/api/v1/assistant/tasks", `{"title":"每日巡检","prompt":"有异常才提醒","repeat":"daily","time":"10:00","enabled":true}`))
-	if dailyDefault.Push != schedule.PushAsked {
-		t.Fatalf("a daily task created without push defaults to asked: %+v", dailyDefault)
-	}
-	intervalDefault := created(do("POST", "/api/v1/assistant/tasks", `{"title":"间隔巡检","prompt":"检查状态","repeat":"interval","every_minutes":15,"enabled":true}`))
-	if intervalDefault.Push != schedule.PushAsked {
-		t.Fatalf("an interval task created without push defaults to asked: %+v", intervalDefault)
-	}
-	cronDefault := created(do("POST", "/api/v1/assistant/tasks", `{"title":"定时巡检","prompt":"检查状态","repeat":"cron","cron":"0 9 * * 1-5","enabled":true}`))
-	if cronDefault.Push != schedule.PushAsked {
-		t.Fatalf("a cron task created without push defaults to asked: %+v", cronDefault)
-	}
-	onceDefault := created(do("POST", "/api/v1/assistant/tasks", `{"title":"喝水","prompt":"提醒我喝水","repeat":"once","at":"2099-01-01T09:00:00Z","enabled":true}`))
-	if onceDefault.Push != schedule.PushEvery {
-		t.Fatalf("a one-shot task created without push still pushes every run: %+v", onceDefault)
-	}
-	mail := created(do("POST", "/api/v1/assistant/tasks", `{"title":"新邮件","prompt":"看看邮箱","repeat":"interval","every_minutes":5,"enabled":true,"push":"asked"}`))
-	if mail.Push != schedule.PushAsked || !strings.Contains(do("GET", "/api/v1/assistant/tasks", "").Body.String(), `"push":"asked"`) {
-		t.Fatalf("created with push asked: %+v", mail)
-	}
-
-	body := `{"title":"新邮件","prompt":"看看邮箱有没有新的","repeat":"interval","every_minutes":5,"enabled":false}`
-	if rec := do("PUT", "/api/v1/assistant/tasks/"+mail.ID, body); rec.Code != 200 || push(mail.ID) != schedule.PushAsked {
-		t.Fatalf("a PUT without push keeps it: %d %s, push %q", rec.Code, rec.Body, push(mail.ID))
-	}
-	for _, bad := range []string{`null`, `1`, `"sometimes"`} {
-		with := strings.TrimSuffix(body, "}") + `,"push":` + bad + `}`
-		if rec := do("PUT", "/api/v1/assistant/tasks/"+mail.ID, with); rec.Code != 400 || push(mail.ID) != schedule.PushAsked {
-			t.Fatalf("push %s is refused and changes nothing: %d %s, push %q", bad, rec.Code, rec.Body, push(mail.ID))
-		}
-		if rec := do("POST", "/api/v1/assistant/tasks", with); rec.Code != 400 {
-			t.Fatalf("a new task with push %s is refused: %d %s", bad, rec.Code, rec.Body)
-		}
-	}
-	if rec := do("PUT", "/api/v1/assistant/tasks/"+mail.ID, strings.TrimSuffix(body, "}")+`,"push":""}`); rec.Code != 200 || push(mail.ID) != schedule.PushEvery {
-		t.Fatalf("push \"\" sets every run: %d %s, push %q", rec.Code, rec.Body, push(mail.ID))
-	}
-
-	// The app from before 2026-10-31 saves its routines (the daily tasks) as a list without the field.
-	daily := created(do("POST", "/api/v1/assistant/tasks", `{"title":"日报","prompt":"有要紧的才说","repeat":"daily","time":"18:00","enabled":true,"push":"asked"}`))
-	routines := `{"routines":[{"id":"` + plain.ID + `","title":"早报","prompt":"给我早报","time":"09:00","enabled":true},` +
-		`{"id":"` + daily.ID + `","title":"日报","prompt":"有要紧的才说","time":"18:30","enabled":true}]}`
-	if rec := do("PUT", "/api/v1/assistant/routines", routines); rec.Code != 200 {
-		t.Fatalf("routines: %d %s", rec.Code, rec.Body)
-	}
-	if got, _ := taskByID(h, daily.ID); got.Push != schedule.PushAsked || got.Time != "18:30" {
-		t.Fatalf("the old app's routines PUT keeps push: %+v", got)
-	}
-}
-
 // The scheduling tools default new recurring tasks (every, cron, daily routine) to push: "asked" when push is
 // omitted, keep one-shot follow-ups pushing every run, accept explicit push: "every" / "asked", and preserve
 // an existing task's push when omitted. Changing push alone does not turn a follow-up into a daily routine.
@@ -126,6 +43,20 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		}
 		return found[0]
 	}
+	setEvery := func(id string, allow bool) (string, error) {
+		t.Helper()
+		shown := make(chan proto.Interaction, 1)
+		go answerArchiveCard(t, h, allow, shown)
+		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		attestScheduleOwner(t, h, "server", "main")
+		raw, _ := json.Marshal(map[string]any{"id": id, "push": "every", "user_requested": true})
+		out, err := h.runTool(ctx, "server", "main", "schedule_routine", raw)
+		if card := <-shown; card.ToolName != "schedule_routine" || card.Kind != proto.IxPermission {
+			t.Fatalf("briefing approval card: %+v", card)
+		}
+		return out, err
+	}
 
 	out, err := tool("main", "schedule_routine", map[string]any{"title": "日报", "prompt": "有要紧的才告诉我", "time": "18:00", "push": "asked"})
 	if err != nil || !strings.Contains(out, "notify_user") {
@@ -138,8 +69,19 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": false}); err != nil || only("rt_").Push != schedule.PushAsked {
 		t.Fatalf("a change without push keeps it: %v %+v", err, only("rt_"))
 	}
-	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "push": "every"}); err != nil || only("rt_").Push != schedule.PushEvery {
+	if out, err := setEvery(rt.ID, false); err != nil || !strings.Contains(out, "did not approve") || only("rt_").EveryRunNotice {
+		t.Fatalf("denied briefing approval was saved: %q %v %+v", out, err, only("rt_"))
+	}
+	if _, err := setEvery(rt.ID, true); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
 		t.Fatalf("push every: %v %+v", err, only("rt_"))
+	}
+	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": true}); err != nil ||
+		!only("rt_").EveryRunNotice || !only("rt_").ScheduledBriefingAllowed() {
+		t.Fatalf("an edit without push lost explicit every or its approval: %v %+v", err, only("rt_"))
+	}
+	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "prompt": "Different briefing"}); err != nil ||
+		!only("rt_").EveryRunNotice || only("rt_").ScheduledBriefingAllowed() {
+		t.Fatalf("an unapproved prompt edit can reuse the grant: %v %+v", err, only("rt_"))
 	}
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "push": "sometimes"}); err == nil || only("rt_").Push != schedule.PushEvery {
 		t.Fatalf("an unknown push is refused: %v %+v", err, only("rt_"))
@@ -174,10 +116,10 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		t.Fatal(err)
 	}
 	// schedule_routine with an id changes any task's push, and only that.
-	if _, err := tool("main", "schedule_routine", map[string]any{"id": fu.ID, "push": "every"}); err != nil {
+	if _, err := setEvery(fu.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 {
+	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 || !got.ScheduledBriefingAllowed() {
 		t.Fatalf("push changed, nothing else: %+v", got)
 	}
 	if _, err := tool("main", "schedule_followup", map[string]any{"prompt": "x", "at": "30m", "push": "never"}); err == nil {

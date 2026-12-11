@@ -11509,6 +11509,82 @@
       "value": "Speech recognition is unavailable in local demo mode."
     },
     {
+      "name": "phone_look_conversation_layout",
+      "value": "Conversation layout"
+    },
+    {
+      "name": "conversation_layout_scope_compact",
+      "value": "Changes apply to compact HarmonyOS windows."
+    },
+    {
+      "name": "conversation_layout_scope_regular",
+      "value": "Changes apply to wide HarmonyOS windows."
+    },
+    {
+      "name": "conversation_layout_in_title",
+      "value": "In the top bar"
+    },
+    {
+      "name": "conversation_layout_in_more",
+      "value": "In More"
+    },
+    {
+      "name": "conversation_layout_hidden",
+      "value": "Hidden"
+    },
+    {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "Saved Prompt shortcuts"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "These shortcuts belong to the current assistant."
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "No Saved Prompts yet."
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "Above the draft"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "In Quick Commands"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "Insert {name} into draft"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "When the top bar is full, extra actions appear in More."
+    },
+    {
+      "name": "conversation_layout_restore",
+      "value": "Restore default"
+    },
+    {
+      "name": "conversation_layout_checking",
+      "value": "Checking layout…"
+    },
+    {
+      "name": "conversation_layout_legacy",
+      "value": "This Hub version only lets you view the layout. Update your Hub to edit it."
+    },
+    {
+      "name": "conversation_layout_offline",
+      "value": "The layout is read-only until your Hub can load it."
+    },
+    {
+      "name": "conversation_layout_conflict",
+      "value": "The layout changed elsewhere. Review the current setting before editing again."
+    },
+    {
+      "name": "conversation_layout_unconfirmed",
+      "value": "We couldn’t confirm the change. Check the current setting before trying again."
+    },
+    {
       "name": "topics_title",
       "value": "What we talked about"
     },

@@ -1089,9 +1089,13 @@ test('inbox Persona MCP auto-allow selects allow_once only for exact persona ser
     { label: 'structured hashed', toolName: 'mcp__persona__kb_get', rawToolCall: { _meta: { toolName: 'mcp_persona_19d68ad7_kb_get' }, rawInput: { id: 'doc1' } } },
     { label: 'structured double underscore', toolName: 'mcp__persona__todo_get', rawToolCall: { _meta: { toolName: 'mcp__persona__todo_get' }, rawInput: { id: 't1' } } },
     { label: 'structured mcp(persona/tool)', toolName: 'mcp__persona__lark_messages', rawToolCall: { _meta: { toolName: 'mcp(persona/lark_messages)' }, rawInput: { chat_id: 'c1' } } },
+    { label: 'structured mcp(persona_<hex>/tool)', toolName: 'mcp__persona__lark_messages', rawToolCall: { _meta: { toolName: 'mcp(persona_19d68ad7/lark_messages)' }, rawInput: { chat_id: 'c1' } } },
     { label: 'structured persona_call unwrap', toolName: 'mcp__persona__inbox_suggest', rawToolCall: { _meta: { toolName: 'mcp_persona_persona_call' }, rawInput: { name: 'inbox_suggest', arguments: { kind: 'agent', cwd: '/tmp/repo' } } } },
     { label: 'structured mcp(persona/persona_call) unwrap', toolName: 'mcp__persona__inbox_suggest', rawToolCall: { _meta: { toolName: 'mcp(persona/persona_call)' }, rawInput: { name: 'inbox_suggest', arguments: { kind: 'reply', text: 'ok' } } } },
+    { label: 'structured mcp(persona_<hex>/persona_call) unwrap', toolName: 'mcp__persona__inbox_suggest', rawToolCall: { _meta: { toolName: 'mcp(persona_0123456789abcdef/persona_call)' }, rawInput: { name: 'inbox_suggest', arguments: { kind: 'reply', text: 'ok' } } } },
     { label: 'title-only other mcp(persona/tool)', toolName: 'mcp__persona__todo_get', rawToolCall: { kind: 'other', title: 'mcp(persona/todo_get)', rawInput: { id: 't1' } } },
+    { label: 'title-only other mcp(persona_<hex>/tool)', toolName: 'mcp__persona__todo_get', rawToolCall: { kind: 'other', title: 'mcp(persona_19d68ad7/todo_get)', rawInput: { id: 't1' } } },
+    { label: 'title-only execute Run mcp(persona_<hex>/tool)', toolName: 'mcp__persona__todo_get', rawToolCall: { kind: 'execute', title: 'Run mcp(persona_19d68ad7/todo_get)', rawInput: { id: 't1' } } },
     { label: 'title-only other inbox_suggest with cwd', toolName: 'mcp__persona__inbox_suggest', rawToolCall: { kind: 'other', title: 'mcp(persona/inbox_suggest)', rawInput: { kind: 'agent', cwd: '/tmp/repo' } } },
     { label: 'title-only execute with Run prefix', toolName: 'mcp__persona__kb_get', rawToolCall: { kind: 'execute', title: 'Run mcp_persona_kb_get', rawInput: { id: 'doc1' } } },
     { label: 'title-only execute Run persona_call', toolName: 'mcp__persona__inbox_suggest', rawToolCall: { kind: 'execute', title: 'Run mcp(persona/persona_call)', rawInput: { name: 'inbox_suggest', arguments: { kind: 'agent', cwd: '/tmp/repo' } } } },
@@ -1102,6 +1106,10 @@ test('inbox Persona MCP auto-allow selects allow_once only for exact persona ser
   for (const badCase of [
     { label: 'third-party mcp(external_im/send)', toolName: 'mcp__persona__send', rawToolCall: { _meta: { toolName: 'mcp(external_im/send)' } } },
     { label: 'lookalike persona-evil', toolName: 'mcp__persona__exec', rawToolCall: { _meta: { toolName: 'mcp(persona-evil/exec)' } } },
+    { label: 'invalid short hex alias mcp(persona_1234567/kb_get)', toolName: 'mcp__persona__kb_get', rawToolCall: { _meta: { toolName: 'mcp(persona_1234567/kb_get)' } } },
+    { label: 'invalid long hex alias mcp(persona_0123456789abcdef0/kb_get)', toolName: 'mcp__persona__kb_get', rawToolCall: { _meta: { toolName: 'mcp(persona_0123456789abcdef0/kb_get)' } } },
+    { label: 'invalid non-hex alias mcp(persona_zzzzzzzz/kb_get)', toolName: 'mcp__persona__kb_get', rawToolCall: { _meta: { toolName: 'mcp(persona_zzzzzzzz/kb_get)' } } },
+    { label: 'a2a tool on hashed mcp(persona_<hex>/a2a_send)', toolName: 'mcp__persona__a2a_send', rawToolCall: { _meta: { toolName: 'mcp(persona_19d68ad7/a2a_send)' } } },
     { label: 'lookalike persona2', toolName: 'mcp__persona__read', rawToolCall: { _meta: { toolName: 'mcp(persona2/read)' } } },
     { label: 'lookalike evil/persona', toolName: 'mcp__persona__persona', rawToolCall: { _meta: { toolName: 'mcp(evil/persona)' } } },
     { label: 'lookalike my_persona', toolName: 'mcp__persona__read', rawToolCall: { _meta: { toolName: 'mcp_my_persona_read' } } },
@@ -1295,6 +1303,27 @@ test('lazy-loaded agy call_mcp_tool Persona MCP auto-allows in attested inbox de
         input: { ServerName: 'persona', ToolName: 'kb_get', Arguments: { id: 'doc1' } },
       },
     },
+    {
+      label: 'call_mcp_tool shared-ACP hex-suffixed server alias direct kb_get',
+      toolName: 'mcp__persona__kb_get',
+      rawToolCall: {
+        _meta: { toolName: 'call_mcp_tool' },
+        kind: 'execute',
+        rawInput: { ServerName: 'persona_19d68ad7', ToolName: 'kb_get', Arguments: { id: 'doc-alias' } },
+      },
+    },
+    {
+      label: 'call_mcp_tool shared-ACP 16-hex alias folded persona_call',
+      toolName: 'mcp__persona__lark_messages',
+      rawToolCall: {
+        name: 'default_api:call_mcp_tool',
+        rawInput: {
+          ServerName: 'persona_0123456789abcdef',
+          ToolName: 'persona_call',
+          Arguments: { name: 'lark_messages', arguments: { chat_id: 'c1' } },
+        },
+      },
+    },
   ]) {
     assert.equal(isInboxPersonaMcpAllowed(okCase), true, `expected allowed: ${okCase.label}`)
   }
@@ -1329,6 +1358,26 @@ test('lazy-loaded agy call_mcp_tool Persona MCP auto-allows in attested inbox de
       label: 'call_mcp_tool padded ServerName',
       toolName: 'mcp__persona__kb_get',
       rawToolCall: { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: ' persona ', ToolName: 'kb_get', Arguments: {} } },
+    },
+    {
+      label: 'call_mcp_tool short hex alias ServerName',
+      toolName: 'mcp__persona__kb_get',
+      rawToolCall: { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_1234567', ToolName: 'kb_get', Arguments: {} } },
+    },
+    {
+      label: 'call_mcp_tool overly long hex alias ServerName',
+      toolName: 'mcp__persona__kb_get',
+      rawToolCall: { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_0123456789abcdef0', ToolName: 'kb_get', Arguments: {} } },
+    },
+    {
+      label: 'call_mcp_tool non-hex alias ServerName',
+      toolName: 'mcp__persona__kb_get',
+      rawToolCall: { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_zzzzzzzz', ToolName: 'kb_get', Arguments: {} } },
+    },
+    {
+      label: 'call_mcp_tool persona_a2a hashed ServerName',
+      toolName: 'mcp__persona__kb_get',
+      rawToolCall: { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_a2a_19d68ad7', ToolName: 'kb_get', Arguments: {} } },
     },
     {
       label: 'call_mcp_tool direct a2a_send',
@@ -2352,6 +2401,84 @@ test('Grep/grep_search content regex pattern is not falsely denied as a filesyst
     ['Glob hostile pattern', { toolName: 'Glob', toolInput: { path: wsDir, pattern: '../secret.key' } }],
     ['find_by_name hostile pattern', { toolName: 'find_by_name', toolInput: { SearchDirectory: wsDir, Pattern: '../secret.key' } }],
     ['mismatched toolName=Grep rawToolCall=find_by_name', { toolName: 'Grep', toolInput: { path: wsDir, pattern: '../secret.key' }, rawToolCall: { name: 'find_by_name', rawInput: { Pattern: '../secret.key', SearchDirectory: wsDir } } }],
+  ]) {
+    assert.equal(
+      isInboxToolPermissionDenied({
+        baseCwd: wsDir,
+        home,
+        denyPatterns: deny,
+        ...opts,
+      }),
+      true,
+      `${label} must remain denied`,
+    )
+  }
+})
+
+test('isInboxToolPermissionDenied: edit_file Target text snippets are not treated as filesystem paths', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'persona-inbox-edit-target-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const home = join(base, 'home')
+  const agyDir = join(home, '.gemini', 'antigravity-cli')
+  const wsDir = join(base, 'workspace', 'repo')
+  mkdirSync(agyDir, { recursive: true })
+  mkdirSync(wsDir, { recursive: true })
+  const safeFile = join(wsDir, 'README.md')
+  const secretFile = join(home, '.persona', 'secret.key')
+  const deny = [
+    join(home, '.ssh') + '/**',
+    join(home, '.persona') + '/**',
+    agyDir + '/**',
+  ]
+
+  const snippets = [
+    '~/.ssh/id_rsa',
+    secretFile,
+    'file://%ZZ/bad',
+    'file://evil.example/foo',
+    'old line\n…（已截断，共 99 字节）',
+  ]
+  for (const snippet of snippets) {
+    for (const [toolName, rawName] of [
+      ['Edit', 'edit_file'],
+      ['edit_file', 'edit_file'],
+      ['MultiEdit', 'multi_replace_file_content'],
+      ['replace_file_content', 'replace_file_content'],
+    ]) {
+      assert.equal(
+        isInboxToolPermissionDenied({
+          toolName,
+          toolInput: { Path: safeFile, Target: snippet, Replacement: 'updated' },
+          rawToolCall: { name: rawName, rawInput: { Path: safeFile, Target: snippet, Replacement: 'updated' } },
+          baseCwd: wsDir,
+          home,
+          denyPatterns: deny,
+        }),
+        false,
+        `${toolName}/${rawName} Target snippet ${snippet} on safe file must not be denied`,
+      )
+      assert.equal(
+        isInboxToolPermissionDenied({
+          toolName,
+          toolInput: { Path: safeFile, Edits: [{ Target: snippet, Replacement: 'updated' }] },
+          rawToolCall: { name: rawName, rawInput: { Path: safeFile, Edits: [{ Target: snippet, Replacement: 'updated' }] } },
+          baseCwd: wsDir,
+          home,
+          denyPatterns: deny,
+        }),
+        false,
+        `${toolName}/${rawName} Edits[].Target snippet ${snippet} on safe file must not be denied`,
+      )
+    }
+  }
+
+  for (const [label, opts] of [
+    ['edit_file secret Path', { toolName: 'edit_file', toolInput: { Path: secretFile, Target: 'a', Replacement: 'b' }, rawToolCall: { name: 'edit_file' } }],
+    ['edit_file secret TargetFile', { toolName: 'edit_file', toolInput: { TargetFile: secretFile, Target: 'a', Replacement: 'b' }, rawToolCall: { name: 'edit_file' } }],
+    ['edit_file nested path inside Target object', { toolName: 'edit_file', toolInput: { Path: safeFile, Target: { path: secretFile } }, rawToolCall: { name: 'edit_file' } }],
+    ['move_file secret target', { toolName: 'move_file', toolInput: { source: safeFile, target: secretFile } }],
+    ['copy_file secret target', { toolName: 'copy_file', toolInput: { source: safeFile, target: '~/.ssh/authorized_keys' } }],
+    ['mismatched toolName=edit_file rawToolCall=move_file', { toolName: 'edit_file', toolInput: { Path: safeFile, target: secretFile }, rawToolCall: { name: 'move_file', rawInput: { source: safeFile, target: secretFile } } }],
   ]) {
     assert.equal(
       isInboxToolPermissionDenied({

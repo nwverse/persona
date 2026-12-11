@@ -2037,7 +2037,8 @@ struct StarterComposer: View {
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
     /// absolute or ~ path lists on the assistant's machine. Health and the frozen Mac/visionOS starters keep theirs.
     private var mentionSource: MentionSource {
-        MentionSource(machine: machine, workspaces: offersWorkspaceMentions, roles: offersRoleMentions, rolesOnly: shell == nil)
+        MentionSource(machine: machine, workspaces: offersWorkspaceMentions, roles: offersRoleMentions, rolesOnly: shell == nil,
+                      directions: shell != nil && offersWorkspaceMentions ? .init(manager: starterManager) : nil)
     }
 
     private var offersRoleMentions: Bool {
@@ -2123,7 +2124,8 @@ struct StarterComposer: View {
                     attachments
                     #endif
                 } modes: {
-                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource)) {
+                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource),
+                                     listsSource: effortSource) {
                         Task { await starterModels.loadLists(machine, manager: starterManager, revision: model.assistantLauncherRequestRevision) }
                     }
                 }
@@ -2566,13 +2568,35 @@ private extension AppModel {
 /// starts with (#11472, the running chat's model sheet and the web's model panel: launchers first, each one's models a
 /// level down), the effort and, a level down, the permission mode ("" keeps the launcher's own). With nothing picked the
 /// conversation follows Main chat's default and the start names neither launcher nor model.
-struct StarterModesMenu: View {
+struct StarterModesMenu: View, Equatable {
     @Environment(AppModel.self) private var model
     var modes: StarterComposer.ShellModes
     var starter: AssistantStarterModels
     var efforts: [SessionModes.Option]
     /// Reads the launchers' model lists that failed again.
     var retryLists: () -> Void = {}
+    /// Whose lists `retryLists` reads (`AssistantStarterModels.source`: the computer, manager and settings revision):
+    /// an open menu keeps the closure it was made with, so other lists make another menu.
+    var listsSource = ""
+    /// The picks as they were when this menu was made, for `==`: `modes` reads them through bindings, which always say
+    /// what they are now, so an open menu compared through them would never be replaced by one with a new pick. The
+    /// composer draws the menu apart and replaces it only when it differs (`ComposerModesMenu`, #29052); what it reads
+    /// from the app and `starter` it follows itself.
+    private let picks: [String?]
+
+    init(modes: StarterComposer.ShellModes, starter: AssistantStarterModels, efforts: [SessionModes.Option],
+         listsSource: String = "", retryLists: @escaping () -> Void = {}) {
+        self.modes = modes
+        self.starter = starter
+        self.efforts = efforts
+        self.listsSource = listsSource
+        self.retryLists = retryLists
+        picks = [modes.launcher, modes.launcherModel, modes.mode, modes.effort, modes.health ? "health" : nil]
+    }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.starter === b.starter && a.efforts == b.efforts && a.picks == b.picks && a.listsSource == b.listsSource
+    }
 
     /// The button's title: the model the new conversation starts on (Main chat's default with nothing picked, #11472;
     /// the launcher's name when it names none) and the effort picked. While the launcher is not known (#4200) the title

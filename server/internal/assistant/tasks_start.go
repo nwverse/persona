@@ -95,10 +95,23 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}()
 	}
+	irreversible := planOwnerStep(p.Tasks) == ownerStepIrreversible
+	if irreversible {
+		if !ownerStarts(ctx) {
+			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_owner_start")}
+		}
+		if len(edits) > len(p.Tasks) {
+			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
+		}
+	}
 	supervisors := make([]string, len(p.Tasks))
-	for i := range p.Tasks {
-		if i < len(edits) {
-			applyPlanEdit(&p.Tasks[i], edits[i])
+	for i := range min(len(edits), len(p.Tasks)) {
+		edit := edits[i]
+		task := &p.Tasks[i]
+		before := *task
+		applyPlanEdit(task, edit)
+		if before.OwnerStep == ownerStepIrreversible && irreversibleScopeChanged(before, *task, edit) {
+			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
 		}
 	}
 	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
@@ -198,7 +211,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				if providerSwitch && task.Permission == "plan" {
 					task.Readonly = true
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Machine, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 				}
 				if providerSwitch && task.HandoffOperationID == "" {
@@ -282,6 +295,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
 		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
 		// the one the plan was made from when the workspace is in another (#8259).
+		if irreversible {
+			continue
+		}
 		p.Tasks[i].rememberKind = remember
 		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
 			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule // added once admission fixed the folder (startTaskAgent)
@@ -626,22 +642,14 @@ func automaticStartFailureText(lang i18n.Lang, err error) string {
 
 // applyTaskDispatchDefaults fills in the task direction and audience from its supervisor and origin.
 func (s *Service) applyTaskDispatchDefaults(ctx context.Context, conversation, supervisor string, t *PlanTask, existing *Todo) {
-	effSup := supervisor
-	if effSup == "" {
-		effSup = cmp.Or(t.Supervisor, conversation)
-	}
+	effSup := cmp.Or(supervisor, t.Supervisor, conversation)
 	isLeaderSup := effSup != "" && s.isLeader(ctx, effSup)
 	if t.DirectionID == "" && (existing == nil || existing.DirectionID == "") && isLeaderSup {
 		t.DirectionID = effSup
 	}
-	if t.Audience == "" && (existing == nil || existing.Audience == "") {
-		partOf := t.PartOf
-		if partOf == "" && existing != nil {
-			partOf = existing.PartOf
-		}
-		if isLeaderSup || !t.UserRequested || partOf != "" || t.Parent != "" {
-			t.Audience = db.AudienceAutonomous
-		}
+	subtask := t.PartOf != "" || t.Parent != "" || existing != nil && existing.PartOf != ""
+	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || !t.UserRequested || subtask) {
+		t.Audience = db.AudienceAutonomous
 	}
 }
 
@@ -1185,7 +1193,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
 		if listErr != nil {
-			return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, listErr)
+			return nil, continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, listErr)
 		}
 		if !hasSess {
 			if listed {
@@ -1239,7 +1247,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				// Absent from the hub cache without an authoritative missing confirmation on a
 				// listed connection (for example, stale hub cache while node says exists:true,
 				// closed listing gate, or probe error): refuse to stop or close it.
-				return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, nil)
+				return nil, continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, nil)
 			}
 		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
@@ -2425,7 +2433,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 			continue
 		}
 		if _, presence, serr := s.sessionState(ctx, a.MachineID, a.SessionID); presence == sessionPresenceUnknown {
-			return nil, false, retryRefused{continuesAgentStateUnknownErr(cur.ID, a.MachineID, a.SessionID, serr)}
+			return nil, false, retryRefused{continuesAgentStateUnknownErr("assistant-tools.retry_agent_state_unknown", cur.ID, a.MachineID, a.SessionID, serr)}
 		}
 	}
 

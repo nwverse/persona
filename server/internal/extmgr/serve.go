@@ -102,7 +102,9 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.apiMux = http.NewServeMux()
 	h.registerRoutes(h.apiMux)
 	h.moduleUpdates.Lock()
-	h.syncCacheMonitor() // apply a module choice published while the extension registry was starting
+	// Reconcile choices published while the extension host was starting.
+	h.syncCacheMonitor()
+	h.syncGitHubConnector()
 	close(h.started)
 	h.moduleUpdates.Unlock()
 	h.sendReport()
@@ -169,6 +171,7 @@ func (h *Manager) ready(ctx context.Context) bool {
 // routes are the routes the hub relays here (extwire.Routes), as the hub had them.
 func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.botRoutes(api)
+	h.todoConfirmationRoutes(api)
 	h.agentRoutes(api)
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)
