@@ -577,8 +577,8 @@ func sealedKey(t *testing.T, s *Service, key string) string {
 	return sealed
 }
 
-// settingsFaultStore is a memStore that counts reads by key, fails reads of failRead, fails selected batch writes,
-// can fail the second individual write, and runs onRead before a read is answered.
+// settingsFaultStore is a memStore that counts reads by key, fails reads of failRead, can fail the second individual
+// write (and every batch write with it), and runs onRead before a read is answered.
 type settingsFaultStore struct {
 	*memStore
 	mu            sync.Mutex
@@ -586,7 +586,6 @@ type settingsFaultStore struct {
 	prefixReads   int
 	failRead      string
 	failPrefix    error
-	failBatch     string
 	failSecondPut bool
 	putCalls      int
 	onRead        func(st *settingsFaultStore, key string, n int)
@@ -636,11 +635,8 @@ func (st *settingsFaultStore) PutSetting(ctx context.Context, key string, value 
 }
 func (st *settingsFaultStore) PutSettings(ctx context.Context, values map[string]any) error {
 	st.mu.Lock()
-	failBatch, failSecondPut := st.failBatch, st.failSecondPut
+	failSecondPut := st.failSecondPut
 	st.mu.Unlock()
-	if _, ok := values[failBatch]; ok && failBatch != "" {
-		return errors.New("database unavailable")
-	}
 	if failSecondPut {
 		return errors.New("database unavailable")
 	}
@@ -654,11 +650,6 @@ func (st *settingsFaultStore) setFailRead(key string) {
 func (st *settingsFaultStore) setFailPrefix(err error) {
 	st.mu.Lock()
 	st.failPrefix = err
-	st.mu.Unlock()
-}
-func (st *settingsFaultStore) setFailBatch(key string) {
-	st.mu.Lock()
-	st.failBatch = key
 	st.mu.Unlock()
 }
 func (st *settingsFaultStore) setFailSecondPut(v bool) {
