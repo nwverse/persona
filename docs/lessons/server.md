@@ -3830,3 +3830,8 @@ initial Node configuration take their module flags from the default manager.
 - With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
   request independently. For exec, also check runner identity and the applied cursor across both images. A probe
   that accepts a connection during descriptor validation can consume a real client from the inherited backlog.
+- Keep `node-attach.sock` in the same periodic watchdog and pre-exec identity check as `node.sock` and `runtime.sock`
+  (`server/internal/node/local_services.go`, `server/internal/node/resident_transport_unix.go`): because the resident
+  already holds `node-attach.sock.run`, a replaced or deleted `node-attach.sock` would otherwise block SSH relays
+  indefinitely or hand a detached listener descriptor across `exec`. Deduplicate repeated watchdog error logs per path
+  so an unrepairable foreign entry logs once instead of repeating every 15 seconds.

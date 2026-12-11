@@ -250,6 +250,42 @@ func TestSocketExecMixedVersions(t *testing.T) {
 	p.finish()
 }
 
+// TestSocketExecRepairsReplacedAttachSocket verifies that replacing node-attach.sock with a dead
+// socket either before PrepareExec or between PrepareExec and Exec does not hand a detached
+// descriptor into the replacement image: PrepareExec and Exec rebind node-attach.sock so the new
+// image accepts clients on the live path.
+func TestSocketExecRepairsReplacedAttachSocket(t *testing.T) {
+	shortHome(t)
+	p := startSocketExec(t, "first")
+	attachPath := AttachSocketPath()
+
+	// Replaced before PrepareExec: PrepareExec repairs node-attach.sock before duping it.
+	staleBefore := replaceWithDeadSocket(t, attachPath)
+	p.send("prepare identity")
+	p.expect("prepared true true")
+	if os.SameFile(staleBefore, socketFile(t, attachPath)) {
+		t.Fatal("PrepareExec did not repair dead node-attach.sock")
+	}
+	attachClient := queueSocketClient(t, attachPath)
+	p.send("exec second")
+	p.ready("second")
+	p.serveAttach(attachClient, "second")
+
+	// Replaced between PrepareExec and Exec: Exec repairs node-attach.sock and hands over the
+	// refreshed binding instead of the stale duped descriptor.
+	p.send("prepare identity")
+	p.expect("prepared true true")
+	staleBetween := replaceWithDeadSocket(t, attachPath)
+	p.send("exec third")
+	p.ready("third")
+	if os.SameFile(staleBetween, socketFile(t, attachPath)) {
+		t.Fatal("Exec did not repair dead node-attach.sock replaced after PrepareExec")
+	}
+	afterClient := queueSocketClient(t, attachPath)
+	p.serveAttach(afterClient, "third")
+	p.finish()
+}
+
 // TestSocketExecChild is re-entered via syscall.Exec. It uses the production
 // transport and request handlers while leaving acceptance under test control.
 func TestSocketExecChild(t *testing.T) {
