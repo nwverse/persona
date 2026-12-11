@@ -9196,13 +9196,36 @@ snapshot follow the same window. An explicitly addressed card retains its origin
 Assistant GET/PUT settings expose `cache_keepalive` (default true),
 `cache_keepalive_minutes` (default 55, integer 1–55), and `cache_keepalive_max`
 (default 24, integer 1–144). Partial updates preserve other fields. The web settings
-control is shown only when GET reports the boolean. Native Claude launchers only;
-Codex and other runtimes are not supported yet.
+control is shown only when GET reports the boolean. Claude behavior is unchanged.
+The advanced `cache_keepalive_cloud_code` object separately opts local Antigravity
+OAuth sessions in with `enabled: true` (default false). Its optional
+`fast_interval_minutes`, `interval_minutes` and `min_context_tokens` use 3 minutes,
+45 minutes and 50,000 prompt tokens when zero or omitted. Intervals accept 0–55;
+the context floor accepts 0–10,000,000. Updating this object replaces its fields;
+omitting it preserves it. API-key, remote, guest and Inbox runtimes are excluded.
+Codex and other runtimes are not supported.
 
 Manager-to-node `assistant.send` / `session.send` and node-to-manager `assistant.model`
 carry optional `cache_keepalive: {enabled, interval_minutes, max_requests}` only for
 the main conversation and registered lead ids. Missing policy denies warming.
-The existing `follows_setting` flag is not sufficient authority.
+The existing `follows_setting` flag is not sufficient authority. The optional
+`cloud_code` member carries the advanced object above; an absent member never
+enables Antigravity. Both `enabled` flags must be true. Older nodes ignore the
+new member and retain their Claude-only behavior.
+
+Antigravity receives a per-conversation, random-path loopback `CLOUD_CODE_URL`;
+`NO_PROXY` and `no_proxy` retain existing values and add `127.0.0.1,localhost`.
+The proxy observes streaming inference usage, retaining the main or largest-context
+snapshot rather than a smaller subagent request. Flash models use the short
+interval; other models use the long interval. Silent requests use
+`:generateContent`, a fresh `requestId`, and `request.generationConfig.maxOutputTokens=1`.
+All other captured bytes, including thinking configuration, are preserved. Two
+consecutive cache-read ratios below 30% stop that idle window. Any unsuccessful
+background response, including 401/403/429/5xx, discards the snapshot and auth;
+ordinary traffic still forwards. Authorization refreshes passively from forwarded
+control-plane and inference calls, only in memory. Input or compaction cancels
+replay immediately. The 32 MiB request cap and two-transport-failure, 30-minute
+launcher cooldown also apply.
 
 | Method | Direction | Params / result |
 | --- | --- | --- |
