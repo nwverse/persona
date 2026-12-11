@@ -1102,14 +1102,15 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		assistant := p.Assistant && h.assistant() && !isDesktop
 		var isGuest bool
+		var guestKind string
 		var guestTools []string
 		if p.SessionID != "" {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return map[string]any{"tools": []proto.Tool{}}, nil
 			}
-			isGuest, _, _, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+			isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
 		}
-		if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || checkGuestTools(guestTools) != nil) {
+		if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil) {
 			return map[string]any{"tools": []proto.Tool{}}, nil
 		}
 		mcpSID := p.SessionID
@@ -1200,15 +1201,16 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
 		}
 		var isGuest bool
+		var guestKind string
 		var guestTools []string
 		if p.SessionID != "" {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return toolVisibilityDenied(), nil
 			}
-			isGuest, _, _, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+			isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
 		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
-		if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, p.Name)) {
+		if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) {
 			return toolVisibilityDenied(), nil
 		}
 		if !assistant && slices.Contains(callerTools, p.Name) && !owned {

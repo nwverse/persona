@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // modelEvaluator walks the same purpose graph for live records and prospective writes. An overlay entry replaces
@@ -248,6 +250,25 @@ const translationHaikuModel = "claude-haiku-5-5"
 const delegateModel = "claude-opus-5-5"
 
 func (e modelEvaluator) applyParentModelPolicy(id string, b assistantwire.ModelBinding) assistantwire.ModelBinding {
+	if id == kb.PurposeMeetingRoom {
+		// Live in-meeting room Q&A is latency-sensitive: default inherited effort to "low" instead of
+		// copying high/max reasoning effort from the main chat, unless the inherited model takes no
+		// effort or excludes "low". Applied here so Model settings and ApplyModel agree.
+		launcher := strings.TrimPrefix(b.Provider, "launcher.")
+		model := strings.TrimSpace(b.Model)
+		rejects := proto.IsOrchestratorModelID(model) || e.c.modelRejectsLowEffort(e.ctx, "", launcher, model)
+		if !rejects && model != "" {
+			if cat, ok := CatalogModel(model); ok && (cat.NoEffort || len(cat.Efforts) == 0 || !containsEffortFold(cat.Efforts, "low")) {
+				rejects = true
+			}
+		}
+		if rejects {
+			b.Effort = ""
+		} else {
+			b.Effort = "low"
+		}
+		return b
+	}
 	if id != "agent.delegate" && id != PurposeTranslate {
 		return b
 	}

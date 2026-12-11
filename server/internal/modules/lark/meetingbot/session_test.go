@@ -692,6 +692,9 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 func (c *fakeCapturePort) RegisterMinutesHandler(_ recordingwire.CaptureKind, _ func(context.Context, recordingwire.Recording, recordingwire.Minutes) bool) {
 }
 
+func (c *fakeCapturePort) RegisterDocReader(_ recordingwire.CaptureKind, _ recordingwire.CaptureDocReader) {
+}
+
 func (c *fakeCapturePort) ActiveCaptures(_ context.Context, kind recordingwire.CaptureKind) ([]recordingwire.ActiveCapture, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -736,6 +739,9 @@ func (c *fakeCapturePort) UpsertArtifact(_ context.Context, id string, in record
 				list[i].Height = in.Height
 				list[i].UnreadableReason = ""
 			}
+			if in.OwnerShared {
+				list[i].OwnerShared = true
+			}
 			c.artifacts[id] = list
 			return list[i], true, nil
 		}
@@ -761,6 +767,7 @@ func (c *fakeCapturePort) UpsertArtifact(_ context.Context, id string, in record
 		Width:            in.Width,
 		Height:           in.Height,
 		AddedAt:          time.Now().UTC(),
+		OwnerShared:      in.OwnerShared,
 	}
 	c.artifacts[id] = append(list, art)
 	return art, true, nil

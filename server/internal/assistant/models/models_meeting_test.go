@@ -62,6 +62,9 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 		}
 		parent := purposeOf(t, s, c.parent)
 		follows := parent.Effective
+		if c.id == kb.PurposeMeetingRoom {
+			follows.Effort = "low"
+		}
 		if p.Kind != c.kind || p.Launch != c.launch || p.Parent != c.parent || p.CategoryID != c.parent || p.Group != Mc(l, c.group) ||
 			p.MachineID != c.machine || !slices.Equal(p.Fields, c.fields) || len(p.Uses) != 0 {
 			t.Fatalf("%s: %+v", c.id, p)
@@ -112,6 +115,9 @@ func TestMeetingPurposesEditAndReset(t *testing.T) {
 		{kb.PurposeMeetingMinutes, "kb", "launcher.direct", "minutes-model"},
 	} {
 		follows := purposeOf(t, s, c.parent).Effective
+		if c.id == kb.PurposeMeetingRoom {
+			follows.Effort = "low"
+		}
 		p := purposeOf(t, s, c.id)
 		if p.Revision != 0 || p.Override != (assistantwire.ModelBinding{}) || p.Effective != follows || p.InheritedFrom != PurposeName(l, c.parent) {
 			t.Fatalf("%s unset: %+v; want %+v", c.id, p, follows)
@@ -212,7 +218,11 @@ func TestMeetingPurposeSameProviderKeepsInheritedFields(t *testing.T) {
 			}
 			p := purposeOf(t, s, c.id)
 			want := assistantwire.ModelBinding{Provider: c.provider}
-			if p.Revision != 1 || p.Override != want || p.Effective.Provider != want.Provider || p.Effective.Model != "parent-model" || p.Effective.Effort != "high" {
+			wantEffort := "high"
+			if c.id == kb.PurposeMeetingRoom {
+				wantEffort = "low"
+			}
+			if p.Revision != 1 || p.Override != want || p.Effective.Provider != want.Provider || p.Effective.Model != "parent-model" || p.Effective.Effort != wantEffort {
 				t.Fatalf("same-provider override lost inherited fields: %+v", p)
 			}
 			if r := modelRecordOf(t, s, c.id); r.Revision != 1 || r.Binding != want {

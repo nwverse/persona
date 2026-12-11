@@ -323,7 +323,8 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 
 	room := "7d4a3c1e-1111-4222-8333-444455556666"
 	tools := []string{"meeting_lines", "meeting_earlier"}
-	ctx := withNewID(withGuestKind(context.Background(), tools, guestMeeting), room)
+	webOn := true
+	ctx := withNewID(withGuestSpec(context.Background(), tools, guestMeeting, &webOn), room)
 	id, err := n.assistantSend(ctx, "", cwd, "claude", "the meeting's header", nil, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -332,7 +333,7 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 	if id != room {
 		t.Fatalf("started as %s, want %s", id, room)
 	}
-	if st, _ := n.state.get(id); !slices.Equal(st.Guest, tools) || st.GuestKind != guestMeeting || st.Cwd != cwd {
+	if st, _ := n.state.get(id); !slices.Equal(st.Guest, tools) || st.GuestKind != guestMeeting || st.Cwd != cwd || st.GuestWebRead == nil || !*st.GuestWebRead {
 		t.Fatalf("state = %+v", st)
 	}
 	// It signs in as the assistant's conversations did: never a new private profile, a config directory with no login.
@@ -343,11 +344,72 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 		t.Fatal("the node does not know the room it started")
 	}
 	line := startedArgs(t, "["+id+"]")
-	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--setting-sources] [project]", "[--session-id] [" + room + "]",
-		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(canonicalGuestTools(tools)), ",") + "]"} {
+	wantAllowed := append(compat.MCPToolNames(canonicalGuestTools(tools)), "WebSearch", "WebFetch")
+	for _, want := range []string{"[--tools] [WebSearch,WebFetch]", "[--strict-mcp-config]", "[--setting-sources] [project]", "[--session-id] [" + room + "]",
+		"[--allowedTools] [" + strings.Join(wantAllowed, ",") + "]"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the room's process has no %s: %s", want, line)
 		}
+	}
+	for _, forbidden := range []string{"Bash", "Read", "Write", "Edit", "Skill"} {
+		if strings.Contains(line, forbidden) {
+			t.Fatalf("the room's process exposed forbidden builtin %s: %s", forbidden, line)
+		}
+	}
+	// When web_read is false or omitted, meeting rooms get WebSearch only (never WebFetch).
+	roomNoWeb := "7d4a3c1e-1111-4222-8333-444455557777"
+	webOff := false
+	ctxNoWeb := withNewID(withGuestSpec(context.Background(), tools, guestMeeting, &webOff), roomNoWeb)
+	idNoWeb, err := n.assistantSend(ctxNoWeb, "", cwd, "claude", "the meeting's header", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.stopAssistant(idNoWeb) })
+	lineNoWeb := startedArgs(t, "["+idNoWeb+"]")
+	wantSearchAllowed := append(compat.MCPToolNames(canonicalGuestTools(tools)), "WebSearch")
+	if !strings.Contains(lineNoWeb, "[--tools] [WebSearch]") || !strings.Contains(lineNoWeb, "[--allowedTools] ["+strings.Join(wantSearchAllowed, ",")+"]") || strings.Contains(lineNoWeb, "WebFetch") {
+		t.Fatalf("meeting room with web_read=false expected WebSearch only (no WebFetch): %s", lineNoWeb)
+	}
+	// When web_read is omitted (nil, default), meeting rooms also get WebSearch only and never WebFetch.
+	roomDefaultWeb := "7d4a3c1e-1111-4222-8333-444455559999"
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"cwd": cwd, "text": "start with default web setting", "launcher": "claude", "new_session_id": roomDefaultWeb,
+		"guest": map[string]any{"tools": tools, "kind": guestMeeting},
+	}); err != nil {
+		t.Fatalf("assistant.send with omitted web_read failed: %v", err)
+	}
+	t.Cleanup(func() { n.stopAssistant(roomDefaultWeb) })
+	lineDefaultWeb := startedArgs(t, "["+roomDefaultWeb+"]")
+	if !strings.Contains(lineDefaultWeb, "[--tools] [WebSearch]") || strings.Contains(lineDefaultWeb, "WebFetch") {
+		t.Fatalf("meeting room with omitted web_read exposed WebFetch or dropped WebSearch: %s", lineDefaultWeb)
+	}
+	// Ordinary extension guests never receive web built-ins even if web_read=true is passed.
+	if flags := n.guestMCPAndTools("ext-guest", "", tools, meetingWebReadAllowed("", &webOn), false); slices.Contains(flags, "WebSearch") || slices.Contains(flags, "WebSearch,WebFetch") {
+		t.Fatalf("ordinary guest received web built-ins: %v", flags)
+	}
+	// RPC assistant.send accepts up to maxMeetingGuestTools (24) for meeting rooms, while ordinary guests stay capped at 8.
+	twelveTools := []string{
+		"meeting_lines", "meeting_earlier", "meeting_photo_note", "meeting_topics_set", "meeting_highlights_set",
+		"meeting_artifacts", "meeting_read_doc", "kb_search", "kb_list", "kb_get",
+		"phone_calendar_events", "phone_calendar_create_event",
+	}
+	room12 := "7d4a3c1e-1111-4222-8333-444455558888"
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"cwd": cwd, "text": "start with 12 tools", "launcher": "claude", "new_session_id": room12,
+		"guest": map[string]any{"tools": twelveTools, "kind": guestMeeting, "web_read": false},
+	}); err != nil {
+		t.Fatalf("assistant.send with 12 meeting tools failed: %v", err)
+	}
+	t.Cleanup(func() { n.stopAssistant(room12) })
+	line12 := startedArgs(t, "["+room12+"]")
+	if !strings.Contains(line12, "[--tools] [WebSearch]") || strings.Contains(line12, "WebFetch") {
+		t.Fatalf("12-tool room with web_read=false expected WebSearch only (no WebFetch): %s", line12)
+	}
+	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+		"cwd": t.TempDir(), "text": "ext guest", "launcher": "claude",
+		"guest": map[string]any{"tools": twelveTools},
+	}); err == nil {
+		t.Fatal("ordinary guest with 12 tools must be refused")
 	}
 	assertGuestSettings(t, line, "assistant-room-"+room+".json", cwd)
 	if guestSettingArgs()[0] != "--setting-sources" {
