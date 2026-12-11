@@ -1,4 +1,4 @@
-package assistant
+package larkagentmodel
 
 import (
 	"cmp"
@@ -9,37 +9,44 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
-	larkAgentInheritedModelKey = "lark_agent_inherited_model"
-	larkAgentSwitchPrefix      = "lark-model:"
+	// InheritedModelKey marks a send's params whose model the Lark /agent purpose's binding set, for the model steps
+	// that read the params after it (the root's start.go and logical_calls.go).
+	InheritedModelKey     = "lark_agent_inherited_model"
+	larkAgentSwitchPrefix = "lark-model:"
 )
 
+// FollowsCurrentModel makes a send to an existing Lark /agent conversation follow its purpose's model; true when it
+// set the send's model itself (or failed to), so the caller takes err as the step's result.
+//
 // A Lark /agent conversation follows its purpose for every new input, not only
 // when the extension first opens it. An execution change uses the same durable
 // switch and first-input queue as every other cross-engine conversation move.
-func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang) (bool, error) {
+func (c *Component) FollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang) (bool, error) {
 	if launcher, _ := params["launcher"].(string); launcher != "" {
 		return false, nil
 	}
 	if model, _ := params["model"].(string); strings.TrimSpace(model) != "" {
 		return false, nil
 	}
-	if !s.larkAgentConversation(ctx, machine, sid) {
+	if !c.host.LarkAgentConversation(ctx, machine, sid) {
 		return false, nil
 	}
-	if _, hasPick, err := s.models().ReadModelPick(ctx, machine, sid); err != nil || hasPick {
+	if _, hasPick, err := c.host.Models().ReadModelPick(ctx, machine, sid); err != nil || hasPick {
 		return err != nil, err
 	}
-	if s.larkAgentChannelOrigin(ctx, machine, sid) && !s.larkAgentOverrideSaved(ctx) {
+	if c.host.LarkxChannelOrigin(ctx, machine, sid) && !c.OverrideSaved(ctx) {
 		// Before #25834 the unified channel kept an existing topic's own launcher/model while its override was empty.
 		// Do not make this new source follow assistant on every message merely because its purpose is now known.
 		return false, nil
 	}
-	binding, err := s.models().ResolveModel(ctx, models.PurposeLarkAgent)
+	binding, err := c.host.Models().ResolveModel(ctx, models.PurposeLarkAgent)
 	if err != nil {
 		return false, err
 	}
@@ -49,18 +56,18 @@ func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid
 		// providers; do not guess an execution identity here.
 		return false, nil
 	}
-	row, known := s.session(ctx, machine, sid)
+	row, known := c.host.Session(ctx, machine, sid)
 	if !known || !row.Assistant || row.PaneID != "" || row.IsDeleted() {
 		return false, nil
 	}
-	current, currentEngine, err := s.larkAgentCurrentExecution(ctx, machine, sid, row)
+	current, currentEngine, err := c.larkAgentCurrentExecution(ctx, machine, sid, row)
 	if err != nil || current.Launcher == "" {
 		return false, err
 	}
 	executionMachine := cmp.Or(current.Machine, machine)
 	targetEngine := currentEngine
 	if current.Launcher != launcher {
-		targetEngine, err = s.larkAgentExecutionIdentity(ctx, executionMachine, launcher)
+		targetEngine, err = c.larkAgentExecutionIdentity(ctx, executionMachine, launcher)
 	}
 	if err != nil {
 		return true, err
@@ -69,7 +76,7 @@ func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid
 		return true, fmt.Errorf("the current Lark /agent launcher %q has no known execution identity; the message was not sent on the previous model", launcher)
 	}
 	if currentEngine != targetEngine {
-		if err := s.larkAgentStartSwitch(ctx, machine, sid, models.ConversationExecution{
+		if err := c.larkAgentStartSwitch(ctx, machine, sid, models.ConversationExecution{
 			Machine: executionMachine, Launcher: launcher, Model: binding.Model, Effort: binding.Effort,
 		}); err != nil {
 			return false, err
@@ -81,28 +88,28 @@ func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid
 	// A model or effort change within one execution path needs no new segment.
 	// Apply the whole purpose binding, not just its launcher name.
 	params["launcher"] = launcher
-	if err := s.larkAgentApplyCurrentModel(ctx, params, binding, launcher, lang); err != nil {
+	if err := c.larkAgentApplyCurrentModel(ctx, params, binding, launcher, lang); err != nil {
 		return true, err
 	}
-	params[larkAgentInheritedModelKey] = true
-	defer delete(params, larkAgentInheritedModelKey)
-	_, err = s.logicalSendModel(ctx, machine, sid, params)
+	params[InheritedModelKey] = true
+	defer delete(params, InheritedModelKey)
+	_, err = c.host.LogicalSendModel(ctx, machine, sid, params)
 	return true, err
 }
 
-// larkAgentOverrideSaved reports whether this source has a binding of its own. With an empty record the unified
+// OverrideSaved reports whether this source has a binding of its own. With an empty record the unified
 // channel keeps its pre-#25834 send path exactly; the first turn still resolves assistant through the same parent.
-func (s *Service) larkAgentOverrideSaved(ctx context.Context) bool {
-	r, err := s.models().ModelRecord(ctx, models.PurposeLarkAgent)
+func (c *Component) OverrideSaved(ctx context.Context) bool {
+	r, err := c.host.Models().ModelRecord(ctx, models.PurposeLarkAgent)
 	return err == nil && (r.Binding.Provider != "" || r.Binding.Model != "" || r.Binding.Effort != "")
 }
 
-func (s *Service) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding ModelBinding, launcher string, lang i18n.Lang) error {
+func (c *Component) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding assistantwire.ModelBinding, launcher string, lang i18n.Lang) error {
 	delete(params, "model_fingerprint")
 	delete(params, "proc_fingerprint")
 	delete(params, "model")
 	delete(params, "effort")
-	if err := s.models().ApplyModelBinding(ctx, models.PurposeLarkAgent, params, false); err != nil {
+	if err := c.host.Models().ApplyModelBinding(ctx, models.PurposeLarkAgent, params, false); err != nil {
 		return err
 	}
 	if binding.Effort != "" && params["effort"] != binding.Effort {
@@ -111,29 +118,29 @@ func (s *Service) larkAgentApplyCurrentModel(ctx context.Context, params map[str
 	return nil
 }
 
-func (s *Service) larkAgentCurrentExecution(ctx context.Context, machine, sid string, row proto.Session) (models.ConversationExecution, string, error) {
-	st, ok := s.store().(logicalSwitchStore)
+func (c *Component) larkAgentCurrentExecution(ctx context.Context, machine, sid string, row proto.Session) (models.ConversationExecution, string, error) {
+	st, ok := c.host.Store().(ports.LogicalSwitchStore)
 	if !ok {
-		return s.larkAgentExecutionNow(machine, row, nil), proto.AssistantExecutionIdentity(s.larkAgentEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher), nil
+		return c.host.ConversationExecutionNow(machine, row, nil), proto.AssistantExecutionIdentity(c.host.SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher), nil
 	}
 	logical, err := st.LogicalConversation(ctx, machine, sid)
 	if err != nil {
 		return models.ConversationExecution{}, "", err
 	}
-	current := s.larkAgentExecutionNow(machine, row, logical)
+	current := c.host.ConversationExecutionNow(machine, row, logical)
 	if logical != nil && logical.Epoch > 1 {
 		if active, ok := logical.Active(); ok {
 			return current, active.Engine, nil
 		}
 	}
-	engine := proto.AssistantExecutionIdentity(s.larkAgentEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
+	engine := proto.AssistantExecutionIdentity(c.host.SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
 	return current, engine, nil
 }
 
-func (s *Service) larkAgentExecutionIdentity(ctx context.Context, machine, launcher string) (string, error) {
-	_, segments := s.store().(logicalSwitchStore)
-	if segments && s.segmentsEnabled(ctx) {
-		engine, ok, err := s.larkAgentLogicalEngine(ctx, machine, launcher)
+func (c *Component) larkAgentExecutionIdentity(ctx context.Context, machine, launcher string) (string, error) {
+	_, segments := c.host.Store().(ports.LogicalSwitchStore)
+	if segments && c.host.SegmentsEnabled(ctx) {
+		engine, ok, err := c.host.LogicalEngine(ctx, machine, launcher)
 		if err != nil {
 			return "", err
 		}
@@ -144,26 +151,26 @@ func (s *Service) larkAgentExecutionIdentity(ctx context.Context, machine, launc
 	}
 	// A manager before logical segments can still follow a model or effort
 	// change on the same agent, but must not silently resume a foreign engine.
-	return models.AssistantKind(s.models().LauncherAgent(ctx, machine, launcher)), nil
+	return models.AssistantKind(c.host.Models().LauncherAgent(ctx, machine, launcher)), nil
 }
 
-func (s *Service) larkAgentStartSwitch(ctx context.Context, machine, sid string, target models.ConversationExecution) error {
-	st, ok := s.store().(logicalSwitchStore)
-	if !ok || !s.segmentsEnabled(ctx) {
+func (c *Component) larkAgentStartSwitch(ctx context.Context, machine, sid string, target models.ConversationExecution) error {
+	st, ok := c.host.Store().(ports.LogicalSwitchStore)
+	if !ok || !c.host.SegmentsEnabled(ctx) {
 		return errors.New("this hub cannot move an existing Lark /agent conversation to another runtime; update the manager")
 	}
-	s.convswitch().Lock()
-	defer s.convswitch().Unlock()
-	state, _, err := s.convswitch().Load(ctx)
+	c.host.Convswitch().Lock()
+	defer c.host.Convswitch().Unlock()
+	state, _, err := c.host.Convswitch().Load(ctx)
 	if err != nil {
 		return err
 	}
-	if s.convswitch().RunLocked(ctx, &state) {
-		if err := s.convswitch().Save(ctx, state); err != nil {
+	if c.host.Convswitch().RunLocked(ctx, &state) {
+		if err := c.host.Convswitch().Save(ctx, state); err != nil {
 			return err
 		}
 	}
-	defer s.convswitch().Settle(state)
+	defer c.host.Convswitch().Settle(state)
 	for _, batch := range state.Batches {
 		for _, item := range batch.Items {
 			if item.Machine == machine && item.ConversationID == sid &&
@@ -173,20 +180,20 @@ func (s *Service) larkAgentStartSwitch(ctx context.Context, machine, sid string,
 			}
 		}
 	}
-	item := s.convswitch().PlanItem(ctx, state, st, machine, sid, target, false, nil, s.conversationSwitchResolver(machine))
+	item := c.host.Convswitch().PlanItem(ctx, state, st, machine, sid, target, false, nil, c.host.ConversationSwitchResolver(machine))
 	if item.Outcome == convswitch.Refused {
 		return fmt.Errorf("cannot move the existing Lark /agent conversation to %s: %s", target.Launcher, item.Reason)
 	}
 	item.OperationID, item.Outcome = larkAgentSwitchPrefix+randomHex(16), convswitch.Queued
 	state.Batches = append(state.Batches, convswitch.ConversationSwitchBatch{ID: randomHex(16), Items: []convswitch.ConversationSwitchItem{item}, FirstTurn: true})
-	if err := s.convswitch().Save(ctx, state); err != nil {
+	if err := c.host.Convswitch().Save(ctx, state); err != nil {
 		return err
 	}
-	s.convswitch().RunLocked(ctx, &state)
-	if err := s.convswitch().Save(ctx, state); err != nil {
+	c.host.Convswitch().RunLocked(ctx, &state)
+	if err := c.host.Convswitch().Save(ctx, state); err != nil {
 		return err
 	}
-	s.logicalChanged()
-	s.historyWake()
+	c.host.LogicalChanged()
+	c.host.HistoryWake()
 	return nil
 }
