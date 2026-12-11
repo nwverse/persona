@@ -260,18 +260,19 @@ func (sc *ownerScan) keep(retain *ownerRetain, n int, evidence bool, prune func(
 }
 
 // newOwnerScanned judges an owner line once, as it is read: its verdict, the record words and the sender runs are
-// taken from all of its words. Only what the row, cursor, proof and disk lookups use is kept: never the raw text,
-// images, tool results or views. A line whose words exceed maxWords keeps only a prefix of them (for the caller's
-// anchored Agent prefix) and its row text clipped as every row's is; it is neither skipped nor a gap. false: no row.
+// taken from all of its words, and only those and the line's identity are kept: never the raw item, images, tool
+// results or views. A line whose words exceed maxWords keeps only a prefix of them (for the caller's anchored Agent
+// prefix) and its row text clipped as every row's is; it is neither skipped nor a gap. false: no row.
 func newOwnerScanned(line ownerLine, target *ownerTarget, maxWords int) (ownerScanned, bool) {
 	v := judgeOwnerLine(line)
 	if v.skip {
 		return ownerScanned{}, false
 	}
-	l := ownerScanned{line: line, target: target, judged: true}
+	l := ownerScanned{target: target, item: line.item.ID, seq: line.item.Seq, at: line.item.TS,
+		machine: line.machine, session: line.session, pane: line.pane, persona: line.persona}
 	if v.source == ownerSourceTyped || v.source == ownerSourceRoute {
 		l.record = ownerRecordWords(v.words)
-		l.query, l.queried = proto.SenderQueryFor(ownerLineID(line), line.item.TS, line.session, line.pane, v.words)
+		l.windows, l.lookback = ownerWindows(v.words)
 	}
 	large := maxWords > 0 && len(v.words) > maxWords
 	if large {
@@ -294,8 +295,6 @@ func newOwnerScanned(line ownerLine, target *ownerTarget, maxWords int) (ownerSc
 		v.spoken[i] = strings.Clone(s)
 	}
 	l.verdict = v
-	it := line.item
-	l.line.item = proto.Item{ID: it.ID, Seq: it.Seq, TS: it.TS, Role: it.Role, Kind: it.Kind}
 	return l, true
 }
 
@@ -499,36 +498,33 @@ func (e *ownerEvidence) refresh(lines []ownerScanned, charge func(int)) {
 	older := len(e.byTime)
 	for i := e.seen; i < len(lines); i++ {
 		l := &lines[i]
-		q, ok := l.senderQuery()
-		if !ok {
+		if len(l.windows) == 0 {
 			continue
 		}
-		if c, ok := e.senderBy(q.Windows, ownerQueryLookback(q), l.line.item.TS, l.line.machine, l.line.session); ok {
-			e.offer(q.Key, c, charge)
+		if c, ok := e.senderBy(l.windows, l.lookback, l.at, l.machine, l.session); ok {
+			e.offer(l.id(), c, charge)
 		}
 		e.byTime = append(e.byTime, i)
 	}
 	old := e.byTime[:older]
 	for _, c := range fresh {
-		lo := sort.Search(len(old), func(k int) bool { return !lines[old[k]].line.item.TS.Before(c.at) })
+		lo := sort.Search(len(old), func(k int) bool { return !lines[old[k]].at.Before(c.at) })
 		for _, i := range old[lo:] {
 			l := &lines[i]
-			at := l.line.item.TS
-			if at.After(c.at.Add(ownerMaxLookback)) {
+			if l.at.After(c.at.Add(ownerMaxLookback)) {
 				break
 			}
 			e.work++
-			q, _ := l.senderQuery()
-			if c.at.Before(at.Add(-ownerQueryLookback(q))) || (c.machine == l.line.machine && c.session == l.line.session) {
+			if c.at.Before(l.at.Add(-l.lookback)) || (c.machine == l.machine && c.session == l.session) {
 				continue
 			}
-			if ownerCarries(c.words, q.Windows) {
-				e.offer(q.Key, c, charge)
+			if ownerCarries(c.words, l.windows) {
+				e.offer(l.id(), c, charge)
 			}
 		}
 	}
 	if newer := e.byTime[older:]; len(newer) > 0 {
-		byTS := func(a, b int) int { return lines[a].line.item.TS.Compare(lines[b].line.item.TS) }
+		byTS := func(a, b int) int { return lines[a].at.Compare(lines[b].at) }
 		slices.SortStableFunc(newer, byTS)
 		if older > 0 && byTS(newer[0], old[older-1]) < 0 {
 			merged := make([]int, 0, len(e.byTime))

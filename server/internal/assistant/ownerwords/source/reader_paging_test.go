@@ -130,7 +130,7 @@ func TestOwnerScanBudgetIsPerComputer(t *testing.T) {
 		from, until, pages.read, nil, 3)
 	got := map[string]bool{}
 	for _, l := range sc.lines {
-		got[l.verdictOf().text] = true
+		got[l.verdict.text] = true
 	}
 	if !got["Quiet line one."] || !got["Quiet line two."] {
 		t.Fatalf("the quiet computer's lines were not read: %v", got)

@@ -152,46 +152,42 @@ type ownerPage struct {
 // ownerReader reads the page of a session's items before seq before (0: the latest).
 type ownerReader func(ctx context.Context, machine, session string, before int) (ownerPage, error)
 
-// ownerScanned is a user line read, with the target it is in.
+// ownerScanned is a user line read, judged once as it was read (newOwnerScanned): where it is, the target it is in,
+// what the line itself says and the runs of words its sender's call must carry. The raw item is not kept.
 type ownerScanned struct {
-	line   ownerLine
-	target *ownerTarget
-	// judged: verdict, record and query were taken from the whole line when it was read (newOwnerScanned), and line
-	// keeps only the item's identity and time. A line built without them is judged from its item when asked.
-	judged  bool
-	verdict ownerVerdict
-	record  string            // ownerRecordWords of the line's words
-	query   proto.SenderQuery // the runs its sender's call must carry, when queried
-	queried bool
+	target                 *ownerTarget
+	item                   string // the item's id
+	seq                    int
+	at                     time.Time
+	machine, session, pane string
+	persona                bool
+	verdict                ownerVerdict  // judgeOwnerLine's; words cut to a prefix for a line over ownerLineWordsMax
+	record                 string        // ownerRecordWords of all of the line's words
+	windows                []string      // ownerWindows of all of its words; none when no sender is looked for
+	lookback               time.Duration // how long before the line its sender's call may be
 }
 
-// verdictOf is what the line itself says (judgeOwnerLine).
-func (l *ownerScanned) verdictOf() ownerVerdict {
-	if l.judged {
-		return l.verdict
-	}
-	return judgeOwnerLine(l.line)
+// line is the line as the sender rules read it: its identity, time and place.
+func (l *ownerScanned) line() ownerLine {
+	return ownerLine{item: proto.Item{ID: l.item, Seq: l.seq, TS: l.at}, machine: l.machine, session: l.session, pane: l.pane, persona: l.persona}
 }
 
-// recordWords is what an owner-input record of the line must say (ownerRecordWords).
-func (l *ownerScanned) recordWords() string {
-	if l.judged {
-		return l.record
-	}
-	return ownerRecordWords(l.verdictOf().words)
+// key is the line's place in the window's order (keyOf).
+func (l *ownerScanned) key() ownerKey {
+	return ownerKey{at: l.at, machine: l.machine, session: l.session, item: l.item, seq: l.seq}
 }
 
-// senderQuery is the line's sender query (proto.SenderQueryFor); false when it is not a typed or routed line, or its
-// words are too short for runs.
+// id names the line as ownerLineID does.
+func (l *ownerScanned) id() string { return ownerLineKey(l.machine, l.session, l.item, l.seq) }
+
+// senderQuery is the line's sender query, as proto.SenderQueryFor makes it from all of its words; false when no sender
+// is looked for or its words are too short for runs.
 func (l *ownerScanned) senderQuery() (proto.SenderQuery, bool) {
-	if l.judged {
-		return l.query, l.queried
-	}
-	v := l.verdictOf()
-	if v.skip || (v.source != ownerSourceTyped && v.source != ownerSourceRoute) {
+	if len(l.windows) == 0 {
 		return proto.SenderQuery{}, false
 	}
-	return proto.SenderQueryFor(ownerLineID(l.line), l.line.item.TS, l.line.session, l.line.pane, v.words)
+	return proto.SenderQuery{Key: l.id(), At: l.at, Session: l.session, Pane: l.pane, Windows: l.windows,
+		Lookback: int(l.lookback / time.Second)}, true
 }
 
 // ownerScan is what one read of a window found, over every computer, kept a while so the next page of rows (or
@@ -634,7 +630,7 @@ func ownerRecorded(records []*ownerRecord, w string, at time.Time) bool {
 // however the read went. Each record proves one line at most.
 func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, loc *time.Location) []ownerRow {
 	lines := slices.Clone(sc.lines)
-	sort.Slice(lines, func(i, j int) bool { return keyOf(lines[i].line).before(keyOf(lines[j].line)) })
+	sort.Slice(lines, func(i, j int) bool { return lines[i].key().before(lines[j].key()) })
 	type kept struct {
 		row  ownerRow
 		rank int
@@ -642,20 +638,21 @@ func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, 
 	byKey := map[string]int{}
 	var out []kept
 	for _, l := range lines {
-		v := l.verdictOf()
+		v := l.verdict
 		if v.skip {
 			continue
 		}
 		recorded := false
 		if v.source == ownerSourceTyped || v.source == ownerSourceRoute {
-			recorded = ownerRecorded(records[[2]string{l.line.machine, l.line.session}], l.recordWords(), l.line.item.TS)
+			recorded = ownerRecorded(records[[2]string{l.machine, l.session}], l.record, l.at)
 		}
-		v = judgeOwnerSender(v, l.line, recorded, &sc.evidence, sc.disk.of(l.line), prefix)
-		at := l.line.item.TS
+		line := l.line()
+		v = judgeOwnerSender(v, line, recorded, &sc.evidence, sc.disk.of(line), prefix)
+		at := l.at
 		row := ownerRow{At: at.In(loc).Format(time.RFC3339), Machine: l.target.machineName, Session: l.target.session,
-			Title: l.target.title, Link: l.target.link, Source: v.source, Why: v.why, Text: v.text, key: keyOf(l.line),
+			Title: l.target.title, Link: l.target.link, Source: v.source, Why: v.why, Text: v.text, key: l.key(),
 			Via: v.via, Spoken: v.spoken, Pasted: v.pasted, OwnText: v.ownText}
-		key := l.line.machine + "\x00" + strconv.FormatInt(at.Unix(), 10) + "\x00" + ownerSquash(v.text)
+		key := l.machine + "\x00" + strconv.FormatInt(at.Unix(), 10) + "\x00" + ownerSquash(v.text)
 		rank := ownerRank(v.source)
 		if i, dup := byKey[key]; dup {
 			if rank > out[i].rank {

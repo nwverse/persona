@@ -40,7 +40,7 @@ func TestOwnerEveryPageIsReadWithSeveralReaders(t *testing.T) {
 func TestOwnerOversizedLineKeepsItsRowAndSender(t *testing.T) {
 	from, until := ownerT0, ownerT0.Add(24*time.Hour)
 	ending := "and only the sending Agent's call carries this ending."
-	huge := strings.Repeat("y", 40<<10) + " " + ending
+	huge := strings.Repeat("y", 200<<10) + " " + ending
 	pages := map[string]ownerPage{
 		"big": {Items: []proto.Item{
 			ownerText(1, from.Add(time.Minute), "First ordinary message in the big session."),
@@ -63,12 +63,12 @@ func TestOwnerOversizedLineKeepsItsRowAndSender(t *testing.T) {
 			len(sc.lines), sc.unread, sc.incomplete, sc.limited)
 	}
 	for _, l := range sc.lines {
-		if l.line.item.Text != "" {
-			t.Fatal("a judged line kept its raw text")
-		}
-		if v := l.verdictOf(); l.line.item.Seq == 2 && l.line.machine == "big" {
+		if v := l.verdict; l.seq == 2 && l.machine == "big" {
 			if len(v.words) > ownerEvidenceMax || len([]rune(v.text)) > ownerTextMax+1 {
 				t.Fatalf("the oversized line kept %d bytes of words and %d runes of text", len(v.words), len([]rune(v.text)))
+			}
+			if n := ownerLineBytes(l, ownerRetainBytes); n > len(huge)/4 {
+				t.Fatalf("the oversized line is charged %d bytes of its %d", n, len(huge))
 			}
 		}
 	}
@@ -105,7 +105,7 @@ func TestOwnerOversizedPageStopsOnlyItsSession(t *testing.T) {
 	}
 	sc := ownerScanBounded(context.Background(), targets, from, until, r.readPage, nil, 20, 1,
 		ownerLineWordsMax, ownerRetainBytes)
-	if len(sc.lines) != 1 || sc.lines[0].line.machine != "quiet" {
+	if len(sc.lines) != 1 || sc.lines[0].machine != "quiet" {
 		t.Fatalf("other computer did not finish: %+v", sc.lines)
 	}
 	if len(sc.unread) != 1 || sc.unread[0].text != "Big: not read (a page larger than the read limit was skipped)" {
@@ -185,9 +185,6 @@ func TestOwnerScanCompactsRowsAndProofs(t *testing.T) {
 	sc := ownerScanTargets(context.Background(), []ownerTarget{{machine: "receiver", session: "r"}, {machine: "sender", session: "s"}}, from, until, read, nil, 10)
 	if len(sc.lines) != 1 || len(sc.evidence.calls) != 0 || len(sc.evidence.proofs) != 1 {
 		t.Fatalf("not compact: %+v", sc)
-	}
-	if len(sc.lines[0].line.item.ToolInput) != 0 || sc.lines[0].line.item.ToolName != "" {
-		t.Fatal("retained unused item fields")
 	}
 	for _, c := range sc.evidence.proofs {
 		if c.name != "latest" || c.words != "" {

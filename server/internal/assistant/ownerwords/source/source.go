@@ -309,11 +309,6 @@ func ownerCarries(words string, windows []string) bool {
 	return false
 }
 
-// ownerQueryLookback is how long before its line a sender query looks.
-func ownerQueryLookback(q proto.SenderQuery) time.Duration {
-	return time.Duration(q.Lookback) * time.Second
-}
-
 // judgeOwnerSender settles a line judgeOwnerLine left to its sender: the owner's app record, another session's tool
 // call among those read, one its computer found on its disk, the caller's Agent prefix; else the verdict stands, or
 // is unverified when that disk could not be searched. recorded says whether the owner's app sent these words.
