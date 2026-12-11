@@ -8309,15 +8309,19 @@ the current Manager cannot serve the contract.
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
   The shared form-factor projections also serve clients without a client-specific bucket. The response includes
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
+  The public recommendation covers the editable Web Interface Layout regions and native conversation header actions.
+  New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
+  only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
   operations. The server accepts at most 256 confirmed leaves per batch, a 64 KiB request, and a 256 KiB JSON record.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
   A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
   A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
 - The private region `core/composer.saved-prompts` recommends `saved-prompt/fill_draft/<prompt-id>` for each prompt in the
-  source Manager's library, in saved order. The Web composer binding defaults to More. Its only action is to fill an
-  editable draft. Sending takes a separate user action. The layout stores placement preferences keyed by prompt ID,
-  and the composer gets names and text from `/api/v1/assistant/saved-prompts` with that Manager's ID in `X-Persona-Manager`.
+  source Manager's library, in saved order. The recommendation binds Web, Android, HarmonyOS, iOS and macOS and
+  defaults to More. Its only action is to fill an editable draft. Sending takes a separate user action. The layout
+  stores placement preferences keyed by prompt ID. The composer gets names and text from
+  `/api/v1/assistant/saved-prompts` with that Manager's ID in `X-Persona-Manager`.
   Removed IDs keep their saved placement preferences and are omitted from the effective layout until the same IDs return.
   On `assistant_saved_prompts`, reread the source Manager's private recommendation along with its prompt library.
 - Start page, sidebar arrangement, Overview arrangement and phone tabs still use `/api/v1/navigation`.
