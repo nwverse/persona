@@ -39727,6 +39727,30 @@
       },
       "extractionState": "manual"
     },
+    "Avatar Video [Call Screen]": {
+      "comment": "VoiceOver: the call screen's avatar while it shows the avatar's live video (#29298).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avatar video"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アバター映像"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字人视频"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Avatar [Agent Row Style]": {
       "extractionState": "manual",
       "localizations": {
@@ -215333,6 +215357,29 @@
         }
       }
     },
+    "Show Avatar [Call Control]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Avatar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アバターを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示数字人"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Show Calendar View [Home Widgets]": {
       "extractionState": "manual",
       "localizations": {
@@ -217345,6 +217392,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示需要你的 Agents"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Shows the assistant's talking avatar during calls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows the assistant's talking avatar during calls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中にアシスタントの話すアバターを表示します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话时显示助手会说话的数字人形象"
           }
         }
       },
