@@ -232,8 +232,8 @@ func testSOTAThroughAntigravityProxy(t *testing.T, lang string, oversizedPin boo
 			_ = json.Unmarshal(toolschema.Portable(prompts.RoleDispatchTool("task_plan", lang).InputSchema), &expected)
 			taskFields := typed["properties"].(map[string]any)["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 			fields := len(taskFields) + len(typed["properties"].(map[string]any))
-			if !reflect.DeepEqual(typed, expected) || fields != 49 {
-				t.Fatalf("the proxy did not preserve the original 49-field typed schema (got %d task fields)", fields)
+			if !reflect.DeepEqual(typed, expected) || fields != 50 {
+				t.Fatalf("the proxy did not preserve the 50-field typed schema (got %d fields)", fields)
 			}
 		}
 	}

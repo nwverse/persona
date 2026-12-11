@@ -810,7 +810,7 @@
   },
   {
     "name": "agent_send",
-    "description": "Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own to-do with `todo_id` (never `task`); a done to-do reopens after owner confirmation.\n\n`wait_seconds` observes up to 50s after dispatch, inline JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply.",
+    "description": "Send the request; busy Agents may queue it. Resume stopped Agents with resume and resume_why; owner/exit stops need owner Resume. Give task unless it has your open task. For new work with part_of or after, use task_plan or todo_create. Full contexts compact first. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own to-do with `todo_id` (never `task`); a done to-do reopens after owner confirmation.\n\n`wait_seconds` observes up to 50s after dispatch, inline JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3269,7 +3269,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\n`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.",
+    "description": "Main/lead, readonly, user_requested or preapproved may start now. Other work needs Start. Edits need writable mode. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\n`wait_seconds` observes a single immediate dispatch for up to 50s. The receipt can include the input's reply or pending interaction ID. Supervise via `task_review`.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3284,6 +3284,10 @@
         "supervisor": {
           "type": "string",
           "description": "leader id; omit: planner"
+        },
+        "preview_parents": {
+          "type": "boolean",
+          "description": "Return parent candidates and evidence before dispatch. Read-only. Set part_of explicitly in a normal call."
         },
         "tasks": {
           "type": "array",
@@ -3642,7 +3646,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "original todo id; needs continues_why"
+                "description": "same delivery; original todo id with continues_why"
               },
               "scope_revision": {
                 "type": "string",
@@ -3707,14 +3711,14 @@
               },
               "part_of": {
                 "type": "string",
-                "description": "parent request todo"
+                "description": "matter root for separately accepted work"
               },
               "after": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 },
-                "description": "prerequisite pieces"
+                "description": "start prerequisites only"
               },
               "todo_id": {
                 "type": "string",
@@ -4969,7 +4973,7 @@
   },
   {
     "name": "todo_create",
-    "description": "Record agreed work/reminders; run via task_plan. Open title/due duplicates reuse existing to-do; edit bindings via todo_repositories_get/set. Leaders record work in their direction and close unassigned work via todo_complete. Bindings are atomic (repositories_list IDs+revision). No file/progress changes. Active related Agent result means reuse it.",
+    "description": "Record work/reminders; run via task_plan. Reuse the original to-do for the same delivery. Set part_of to the matter root for separate acceptance and after only for start prerequisites. Open title/due duplicates reuse the existing to-do. Repository bindings need IDs and revision.",
     "input_schema": {
       "type": "object",
       "required": [

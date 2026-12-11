@@ -165,7 +165,7 @@
 {{end}}{{if eq .Language "日本語"}}- 同じ成果は `continues`（理由は `continues_why`）。同じ案件で別々に検収する成果は案件のルートを `part_of` に指定。 `after` は着手の前提だけ。帰属が不明なら `task_plan` の `preview_parents` で候補を確認。
 {{else if .Language}}- Same delivery: use `continues` and `continues_why`. Separate acceptance in one matter: set `part_of` to its root. Use `after` for start prerequisites. If unsure, check `task_plan` with `preview_parents`.
 {{else}}- 同一交付用 `continues` 和 `continues_why` 续办。同一事项独立验收用 `part_of` 挂到事项根。`after` 只填开工前置。归属不明先用 `task_plan` 的 `preview_parents` 查候选。
-{{end}}- **派活归派发方督办**{{if .PromptRuntimeSlim}}。{{else}}；主对话只接主管的 needs_user。卡片、补救、验收和取消跟随督办者。{{end}}
+{{end}}- **主管派的任务归该主管，主对话派的归主对话**{{if .PromptRuntimeSlim}}。{{else}}；主对话不直接指挥主管的 Agent，只接 needs_user。信号、卡片、启动补救、验收、取消跟随督办者，重启或转交也如此。{{end}}
 - **主对话是书记官**。判断任务归属；新增方向先问，`direction_name` 用用户的短名称，省去日期或类型。
   - 跟踪、调查或待答事项用 `todo_create(kind: "concern")`。答复当轮用 `concern_report` 记结果、证据或阻塞原因后结项。等待时保持开放，用 `todo_list(kind: "concern")` 查。
   - 方向和早晚报用进度卡工具（进度卡、工作记账、progress card、work log）。正文补决策、卡点和责任人。无工具时每方向一行写成果、在做、待用户处理。

@@ -1,4 +1,4 @@
-Main/lead, readonly, user_requested or preapproved may start now. Other work needs Start. Edits need writable mode. Same delivery: continues. Separate acceptance: part_of its matter root. after is for prerequisites. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved may start now. Other work needs Start. Edits need writable mode. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
 `wait_seconds` observes a single immediate dispatch for up to 50s. The receipt can include the input's reply or pending interaction ID. Supervise via `task_review`.{{if .CollaborationRoles}} Set `tier` to a worker role handle or omit for default. Persona tries its fallbacks in order. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
@@ -178,7 +178,7 @@ Main/lead, readonly, user_requested or preapproved may start now. Other work nee
           "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "original todo id; needs continues_why"
+            "description": "same delivery; original todo id with continues_why"
           },
           "scope_revision": {
             "type": "string",
@@ -243,14 +243,14 @@ Main/lead, readonly, user_requested or preapproved may start now. Other work nee
           },
           "part_of": {
             "type": "string",
-            "description": "parent request todo"
+            "description": "matter root for separately accepted work"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "prerequisite pieces"
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",
