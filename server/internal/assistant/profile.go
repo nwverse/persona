@@ -121,6 +121,7 @@ type Settings struct {
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
 	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
 	ApprovalPlainExplain *bool `json:"approval_plain_explain,omitempty"`
+	CrossSpaceBorrow     *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
 	// ApprovalMirrorTools replaces the write-tool allowlist for new main-conversation and direct-bot
 	// copies. Nil uses the default; an empty list disables both routes. Existing copies still finish.
 	ApprovalMirrorTools    *[]string `json:"approval_mirror_tools,omitempty"`
