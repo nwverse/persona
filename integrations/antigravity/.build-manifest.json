@@ -2,12 +2,17 @@
   "version": 1,
   "esbuildVersion": "0.28.2",
   "tsconfigSha256": "7a4f9c666ce2aabd39c7b37a3893ce108e8ceadb2cc1b81d67e1a148b68739ea",
-  "buildScriptSha256": "f68743663c0ef720a2d1597d4051002ad53a5430cd674f2e4b221a4fc7d8a43f",
+  "buildScriptSha256": "6c1dcb45bc6c9f01e383cefe4e792c8a0e63acec941d06d1d709567571bf2497",
   "typeDeclarations": {
     "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
     "src/types/turn-lifecycle-dependencies.d.ts": "17cd1fb11b456dcc6c7412064e1c61018a09f49ec950470d8897245c830b65ed"
   },
   "files": {
+    "src/acp.js": {
+      "srcSha256": "4b1394e6bbd364818725973ffdf23ac120a39a969a525d0dfee470052e5118ca",
+      "out": "lib/acp.js",
+      "outSha256": "0c8c05df3ebace72a53de2431e8e4c4468130c2d72c2040cc59a8f09705a6e72"
+    },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
       "out": "lib/cold-history.js",
