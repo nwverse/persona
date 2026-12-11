@@ -1,40 +1,22 @@
-package assistant
+package owndb
 
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
-// DropSharedCommand is `personad assistant drop-shared-tables [--yes]`: once the built-in manager's data moved into its
-// own database (owndb.go), the hub's database still has the manager's tables as they were then, for a build from
-// before switched back. This drops them there, only when asked: without --yes it lists what it would drop. Never
-// automatic: a build from before switched back afterwards starts without the manager's data.
-func DropSharedCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	flags := flag.NewFlagSet("assistant drop-shared-tables", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	yes := flags.Bool("yes", false, "drop them (without it: only list what would be dropped)")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() != 0 {
-		return errors.New("assistant drop-shared-tables takes no arguments")
-	}
-	cfg, err := readHubConfig()
-	if err != nil {
-		return err
-	}
-	return dropShared(ctx, identity.HomeDir(), cfg.DatabaseURL, *yes, stdout)
-}
-
-func dropShared(ctx context.Context, home, shared string, yes bool, out io.Writer) error {
+// DropShared is drop-shared-tables' work (the root's DropSharedCommand reads hub.json for shared): once the built-in
+// manager's data moved into its own database, the hub's database at shared still has the manager's tables as they were
+// then, for a build from before switched back. It lists them on out and drops them only with yes, and only when its own
+// database has the data, the two databases are not one, and both are at a migration baseline this build knows.
+// manager_moved stays.
+func DropShared(ctx context.Context, home, shared string, yes bool, out io.Writer) error {
 	own := managerconf.ReadOwnDatabase(home)
 	if own.Moved.IsZero() || (own.URL == "" && own.Name == "") {
 		return errors.New("the built-in manager's data has not moved into its own database: its tables in the hub's database are the ones in use")

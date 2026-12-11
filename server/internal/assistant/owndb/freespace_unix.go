@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package assistant
+package owndb
 
 import "syscall"
 

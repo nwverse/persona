@@ -76,6 +76,7 @@ import {
   resolveEffectiveScope,
   resolveWorkbenchRegion,
 } from "./interface-layout-model";
+import { layoutHistoryStore } from "./interface-layout-history";
 import { InterfaceLayoutPage } from "./InterfaceLayoutPage";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
@@ -2310,5 +2311,442 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       visibility: "hidden",
     });
     for (const op of patches[2].operations) assertValidWireOp(op);
+  });
+
+  it("supports one-click Restore All Defaults with confirmation, pre-reset history snapshot, atomic public PATCH, and optional private/sidebar/overview reset", async () => {
+    const scope = uIPlacementScope("web:regular");
+    const webEntry = (id: string, visibility: UIPlacementVisibility) => ({
+      id: uIPlacementID(id),
+      visibility,
+      binding: { hosts: ["web"] as ("web")[] },
+    });
+
+    // 1. When active scope is at defaults (and sidebar/overview default), Restore defaults trigger is disabled.
+    const defaultSnap = makeSnapshot({ withSecondEntry: true });
+    await seedLivePlacements(defaultSnap);
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush();
+
+    const restoreBtnDefault = host.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-trigger"]')!;
+    expect(restoreBtnDefault).not.toBeNull();
+    expect(restoreBtnDefault.disabled).toBe(true);
+
+    // 2. Seed customized multi-region public overrides + private saved prompts override + sidebar custom group + overview card override.
+    act(() => root.unmount());
+    root = createRoot(host);
+    resetStore();
+    localStorage.clear();
+
+    const promptId = savedPromptPlacementID("prompt-summary");
+    const publicCustomized: PublicPlacements = {
+      layout: {
+        ...defaultSnap.layout,
+        baseline: [
+          ...defaultSnap.layout.baseline,
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
+            scope: uIPlacementScope("global"),
+            entries: [webEntry("core/navigation.search-chats", "pinned")],
+          },
+        ],
+        overrides: [
+          {
+            region_id: uIPlacementRegionID("core/conversation.header"),
+            scope,
+            entries: [{ id: TASKS_ID, visibility: "hidden" }],
+            limit: 2,
+          },
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
+            scope,
+            entries: [{ id: uIPlacementID("core/navigation.search-chats"), visibility: "hidden" }],
+          },
+        ],
+      },
+      recommendation: {
+        ...defaultSnap.recommendation,
+        baseline: [
+          ...defaultSnap.recommendation.baseline,
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
+            scope: uIPlacementScope("global"),
+            entries: [webEntry("core/navigation.search-chats", "pinned")],
+          },
+        ],
+      },
+    };
+
+    const privateOwner: UIPlacementOwnerRef = {
+      kind: "assistant_private",
+      hub_scope: "hub-test",
+      manager_id: uIPlacementManagerID("m-owner"),
+    };
+    let currentPublic = publicCustomized;
+    let currentPrivate: PublicPlacements = {
+      layout: {
+        owner: privateOwner,
+        revision: uIPlacementRevision("priv-rev-1"),
+        baseline: [
+          {
+            region_id: COMPOSER_SAVED_PROMPTS_REGION,
+            scope: uIPlacementScope("global"),
+            entries: [{ id: promptId, visibility: "more", binding: { hosts: ["web"] } }],
+          },
+        ],
+        overrides: [
+          {
+            region_id: COMPOSER_SAVED_PROMPTS_REGION,
+            scope,
+            entries: [{ id: promptId, visibility: "pinned" }],
+          },
+        ],
+      },
+      recommendation: {
+        digest: "priv-digest-1",
+        baseline: [
+          {
+            region_id: COMPOSER_SAVED_PROMPTS_REGION,
+            scope: uIPlacementScope("global"),
+            entries: [{ id: promptId, visibility: "more", binding: { hosts: ["web"] } }],
+          },
+        ],
+      },
+    };
+
+    const publicPatches: UIPlacementPatch[] = [];
+    const privatePatches: UIPlacementPatch[] = [];
+    setPairedToken("test-token");
+    setRoster({
+      default: "m-owner",
+      managers: [{ id: "m-owner", name: "Persona", online: true, default: true, ui_placements_v1: true } as Manager],
+    });
+    setRosterDefault("m-owner");
+    chooseManager("m-owner");
+    adoptSidebarPrefs({
+      order: ["home", "inbox", "kb"],
+      groups: [{ id: "u:work", title: "Work" }],
+      assign: { kb: "u:work" },
+    });
+    adoptOverview([{ section: "computers", hidden: true }]);
+    const savedOverview: OverviewEntry[][] = [];
+    onOverviewSaved((list) => savedOverview.push(list));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const pathname = new URL(String(input), window.location.origin).pathname;
+        if (pathname === "/api/v1/managers") {
+          return Response.json({
+            default: "m-owner",
+            managers: [{ id: "m-owner", name: "Persona", online: true, ui_placements_v1: true }],
+          });
+        }
+        if (pathname === "/api/v1/assistant/saved-prompts") {
+          return Response.json({
+            prompts: [{ id: "prompt-summary", name: "summary", text: "Summarize this" }],
+          });
+        }
+        if (pathname === PLACEMENTS_PATH) {
+          if (init?.method === "PATCH") {
+            const body = JSON.parse(String(init.body)) as UIPlacementPatch;
+            publicPatches.push(body);
+            currentPublic = {
+              ...currentPublic,
+              layout: {
+                ...currentPublic.layout,
+                revision: uIPlacementRevision(`rev-${publicPatches.length + 1}`),
+                overrides: [],
+              },
+            };
+            return Response.json({ layout: currentPublic.layout });
+          }
+          return Response.json(currentPublic);
+        }
+        if (pathname === "/api/v1/managers/m-owner/navigation/placements") {
+          if (init?.method === "PATCH") {
+            const body = JSON.parse(String(init.body)) as UIPlacementPatch;
+            privatePatches.push(body);
+            currentPrivate = {
+              ...currentPrivate,
+              layout: {
+                ...currentPrivate.layout,
+                revision: uIPlacementRevision(`priv-rev-${privatePatches.length + 1}`),
+                overrides: [],
+              },
+            };
+            return Response.json({ layout: currentPrivate.layout });
+          }
+          return Response.json(currentPrivate);
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    FakeSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE],
+      ui_placements_owner: OWNER,
+      ui_placements_readable: true,
+    });
+    await flush(12);
+
+    const restoreBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-trigger"]')!;
+    expect(restoreBtn.disabled).toBe(false);
+
+    await act(async () => restoreBtn.click());
+    await flush();
+
+    const dialog = host.querySelector<HTMLElement>('[data-testid="uil-restore-all-dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector('[data-testid="uil-restore-public-summary"]')?.textContent).toContain("2");
+    expect(dialog.querySelector('[data-testid="uil-restore-public-summary"]')?.textContent).toContain("3");
+
+    const privateCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-private"]')!;
+    const sidebarCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-sidebar"]')!;
+    const overviewCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-overview"]')!;
+    expect(privateCheck.checked).toBe(false);
+    expect(sidebarCheck.checked).toBe(false);
+    expect(overviewCheck.checked).toBe(false);
+
+    await act(async () => {
+      privateCheck.click();
+      sidebarCheck.click();
+      overviewCheck.click();
+    });
+    await flush();
+
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-confirm"]')!.click();
+    });
+    await flush(12);
+
+    // Pre-reset snapshot captured in Local Layout History before clearing!
+    const historyAfterRestore = layoutHistoryStore.getEntries("web:regular");
+    expect(historyAfterRestore).toHaveLength(1);
+    expect(historyAfterRestore[0]?.reason).toBe("before_restore");
+    expect(historyAfterRestore[0]?.summary.publicRegions).toBe(2);
+    expect(historyAfterRestore[0]?.summary.hasPrivateOverrides).toBe(true);
+    expect(historyAfterRestore[0]?.summary.hasSidebarCustom).toBe(true);
+    expect(historyAfterRestore[0]?.summary.hasOverviewCustom).toBe(true);
+
+    // Exactly ONE atomic public PATCH clearing all 3 public overrides across both regions.
+    expect(publicPatches).toHaveLength(1);
+    expect(publicPatches[0].operations).toEqual([
+      {
+        op: "clear_override",
+        target: { region_id: "core/navigation.sidebar-header", scope: "web:regular", id: "core/navigation.search-chats" },
+        leaf: "visibility",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: TASKS_ID },
+        leaf: "visibility",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular" },
+        leaf: "limit",
+      },
+    ]);
+    for (const op of publicPatches[0].operations) assertValidWireOp(op);
+
+    // Separate private PATCH for assistant-private saved prompts.
+    expect(privatePatches).toHaveLength(1);
+    expect(privatePatches[0].operations).toEqual([
+      {
+        op: "clear_override",
+        target: { region_id: COMPOSER_SAVED_PROMPTS_REGION, scope: "web:regular", id: promptId },
+        leaf: "visibility",
+      },
+    ]);
+    for (const op of privatePatches[0].operations) assertValidWireOp(op);
+
+    // Sidebar groups & overview cards reset cleanly via their single-writer stores.
+    expect(getSidebarPrefs().groups).toBeUndefined();
+    expect(getOverviewPrefs()).toEqual([]);
+    expect(savedOverview.at(-1)).toEqual([]);
+  });
+
+  it("coalesces rapid edits into anti-churn history snapshots, isolates scopes, and rolls back atomically with conflict retry", async () => {
+    const scope = uIPlacementScope("web:regular");
+    const baseSnap = makeSnapshot({ withSecondEntry: true });
+    let current = baseSnap;
+    const patches: UIPlacementPatch[] = [];
+    let forceNextConflict = false;
+    setPairedToken("test-token");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const pathname = new URL(String(input), window.location.origin).pathname;
+        if (pathname !== PLACEMENTS_PATH) return Response.json({});
+        if (init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body)) as UIPlacementPatch;
+          patches.push(body);
+          if (forceNextConflict) {
+            forceNextConflict = false;
+            current = {
+              ...current,
+              layout: {
+                ...current.layout,
+                revision: uIPlacementRevision("rev-stale-bumped"),
+              },
+            };
+            return Response.json({ code: "revision_conflict", reread: true }, { status: 409 });
+          }
+          const nextOverrides = current.layout.overrides.map((b) => ({
+            ...b,
+            entries: b.entries ? [...b.entries] : undefined,
+          }));
+          for (const op of body.operations) {
+            if (op.op === "set_visibility" && op.target.id) {
+              let bucket = nextOverrides.find(
+                (b) => b.region_id === op.target.region_id && b.scope === op.target.scope,
+              );
+              if (!bucket) {
+                bucket = { region_id: op.target.region_id, scope: op.target.scope, entries: [] };
+                nextOverrides.push(bucket);
+              }
+              bucket.entries = (bucket.entries ?? []).filter((e) => e.id !== op.target.id);
+              bucket.entries.push({ id: op.target.id, visibility: op.visibility });
+            } else if (op.op === "clear_override" && op.leaf === "visibility" && op.target.id) {
+              const bucket = nextOverrides.find(
+                (b) => b.region_id === op.target.region_id && b.scope === op.target.scope,
+              );
+              if (bucket?.entries) {
+                bucket.entries = bucket.entries.filter((e) => e.id !== op.target.id);
+              }
+            }
+          }
+          current = {
+            ...current,
+            layout: {
+              ...current.layout,
+              revision: uIPlacementRevision(`rev-${patches.length + 1}`),
+              overrides: nextOverrides.filter((b) => (b.entries?.length ?? 0) > 0),
+            },
+          };
+          return Response.json({ layout: current.layout });
+        }
+        return Response.json(current);
+      }),
+    );
+
+    connect();
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    FakeSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE],
+      ui_placements_owner: OWNER,
+      ui_placements_readable: true,
+    });
+    await flush(12);
+
+    // Rapid consecutive edits in web:regular (hide tasks, then hide files) must produce ONLY 1 pre_edit baseline (no intermediate spam).
+    const hideTasksBtn = host.querySelector<HTMLButtonElement>('[data-vis-btn="core/conversation.tasks:hidden"]')!;
+    const hideFilesBtn = host.querySelector<HTMLButtonElement>('[data-vis-btn="core/conversation.files:hidden"]')!;
+    await act(async () => hideTasksBtn.click());
+    await flush(10);
+    await act(async () => hideFilesBtn.click());
+    await flush(10);
+
+    expect(patches).toHaveLength(2);
+    expect(layoutHistoryStore.getEntries(scope)).toHaveLength(1);
+    expect(layoutHistoryStore.getEntries(scope)[0]?.reason).toBe("pre_edit");
+
+    // Switching scope to global seals web:regular's settled layout (2 entries total) and keeps global history isolated (0 entries).
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-option="global"]')!.click();
+    });
+    await flush(8);
+
+    expect(layoutHistoryStore.getEntries(scope)).toHaveLength(2);
+    expect(layoutHistoryStore.getEntries(scope)[0]?.reason).toBe("settled");
+    expect(layoutHistoryStore.getEntries(scope)[0]?.summary.publicOverrides).toBe(2);
+    expect(layoutHistoryStore.getEntries("global")).toHaveLength(0);
+
+    // Switch back to web:regular and open Layout History popover.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-option="client"]')!.click();
+    });
+    await flush(8);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click();
+    });
+    await flush();
+
+    const historyPopover = host.querySelector<HTMLElement>('[data-testid="uil-history-popover"]')!;
+    expect(historyPopover).not.toBeNull();
+    const items = historyPopover.querySelectorAll<HTMLElement>("[data-history-entry]");
+    expect(items).toHaveLength(2);
+    expect(items[0]?.dataset.current).toBe("true");
+    expect(items[1]?.dataset.historyReason).toBe("pre_edit");
+
+    // Trigger rollback to the pre_edit baseline with a simulated 409 stale revision conflict on first attempt.
+    forceNextConflict = true;
+    const baselineId = items[1]!.dataset.historyEntry!;
+    await act(async () => {
+      historyPopover.querySelector<HTMLButtonElement>(`[data-history-restore="${baselineId}"]`)!.click();
+    });
+    await flush(16);
+
+    // Verify rollback succeeded after automatic stale-revision retry and cleared both visibility overrides.
+    const lastPatch = patches.at(-1)!;
+    expect(lastPatch.revision).toBe("rev-stale-bumped");
+    expect(lastPatch.operations).toEqual([
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: "core/conversation.files" },
+        leaf: "visibility",
+      },
+      {
+        op: "clear_override",
+        target: { region_id: "core/conversation.header", scope: "web:regular", id: "core/conversation.tasks" },
+        leaf: "visibility",
+      },
+    ]);
+    for (const op of lastPatch.operations) assertValidWireOp(op);
+
+    // Current state before rollback was preserved (deduplicated against the identical already-latest settled snapshot).
+    expect(layoutHistoryStore.getEntries(scope)).toHaveLength(2);
+
+    // Open history popover again and test deleting an entry + clearing history.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click();
+    });
+    await flush();
+    const reopened = host.querySelector<HTMLElement>('[data-testid="uil-history-popover"]')!;
+    const firstDeleteBtn = reopened.querySelector<HTMLButtonElement>("[data-history-delete]")!;
+    await act(async () => firstDeleteBtn.click());
+    await flush();
+    expect(layoutHistoryStore.getEntries(scope)).toHaveLength(1);
+
+    await act(async () => {
+      reopened.querySelector<HTMLButtonElement>('[data-testid="uil-history-clear"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      reopened.querySelector<HTMLButtonElement>('[data-testid="uil-history-clear-confirm"]')!.click();
+    });
+    await flush();
+    expect(layoutHistoryStore.getEntries(scope)).toHaveLength(0);
+    expect(reopened.querySelector('[data-testid="uil-history-empty"]')).not.toBeNull();
   });
 });

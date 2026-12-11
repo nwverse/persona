@@ -8430,17 +8430,29 @@ the current Manager cannot serve the contract.
   subscriptions, Devices, Spaces, Messages and link previews. The catalog reuses Web registry IDs and binds existing
   native controls in Inbox, Tasks, Agents, Terminal, Files and generic Web and document previews. Independent module
   controls stay with their modules.
-  The catalog also describes native conversation header, message footer, composer and mobile tab controls where clients
-  implement them. A host binding records that the client implements the control in that region. Clients apply the
-  control's existing contextual availability rules and preserve their native presentation.
+  The catalog also describes native conversation header, message footer, composer and mobile tab controls. A host
+  binding identifies the clients a recommendation targets. Clients apply entries they support with their existing
+  contextual availability rules and native presentation.
   Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
   defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
   widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
-  The Web sidebar catalog includes the conversation status counts, row hover preview and View all chats in
-  `core/navigation.sidebar-conversations`. The Agents section, its header controls and the History and Terminal
+  The Web sidebar catalog includes the conversation status counts, row hover preview, View all chats, list sections,
+  direction disclosure and details link, and row metadata in `core/navigation.sidebar-conversations`.
+  `core/navigation.sidebar-hover-card` covers the preview text, chips, activity time, computer, workspace, branch,
+  source and bound to-do in the hover card. The Agents section, its header controls and the History and Terminal
   shortcuts are in `core/navigation.sidebar-agents`. The Spaces section and model usage bar are in
-  `core/navigation.sidebar-footer`. These entries bind only Web and default to `pinned` at both widths. The assistant
-  switcher, main conversation and sidebar collapse button remain host-protected.
+  `core/navigation.sidebar-footer`. The assistant switcher, main conversation and sidebar collapse button remain
+  host-protected.
+  The Web recommendation includes Move to direction and Background activity in `core/conversation.header`. The current
+  Web registry lists both in `core/conversation.header-overflow`, where they appear in the header menu.
+  The permission picker is in `core/composer.actions`. `core/composer.status-bar` covers the source, workspace and
+  quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
+  rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
+  and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
+  controls, pinned accounts bar, reset timeline and unconnected providers. `core/message.process-blocks` covers
+  thinking, work steps, turn sources and changed files. Web keeps tool execution collapsed by default and shows changed
+  files according to the existing Changed files after each reply setting.
+  These entries bind only Web and default to `pinned` at both widths.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named

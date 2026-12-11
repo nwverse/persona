@@ -1427,8 +1427,10 @@ before the upgrade. The call's token is a capability for its video: no log carri
   `persona-call-<random>` with RoomService `CreateRoom`, `empty_timeout` and `departure_timeout` 4 hours (LiveKit
   closes a room that holds only agents once its empty timeout passes, about 5 minutes by default), signs its own token
   (`kind` agent) and the avatar's (`kind` agent, attribute `lk.publish_on_behalf` = the extension's identity, may
-  publish and subscribe and send data, valid 4 hours), joins, and starts the avatar with the dialect. The room is
-  deleted when the session ends.
+  publish and subscribe and send data, valid 4 hours), joins, and starts the avatar with the dialect. Once both have
+  returned, a background goroutine warms the reliable data channel out of SCTP slow start by sending 256,000 bytes of
+  reliable user packets (at most 15,000 bytes each) to the avatar on topic `persona.warmup`, stopping if the session
+  closes. The room is deleted when the session ends.
 - `generic` dialect: `POST <avatar_url>` with `Authorization: Bearer <avatar_key>` when set and JSON
   `{"room_name","url","token","agent_identity","avatar_id","audio":{"sample_rate","channels":1},"video":{"max_side","fps","codec":"h264"}}`;
   2xx with an optional `{"session_id"}`. It ends with `DELETE <avatar_url>/<session_id>` when a session id came

@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { enabledNavItems, useModuleStates } from "../../core/module-host";
-import { t } from "../../i18n";
+import { formatLocale, t } from "../../i18n";
 import { useLoadedArtifactsEnabled } from "../../lib/artifacts-availability";
 import { useLoadedExtensionSlot } from "../../lib/extension-slots";
 import { colorOf, type UIColor } from "../../lib/extension-ui-colors";
@@ -23,10 +23,12 @@ import {
   addPageGroup,
   arrangeSections,
   chosen,
+  getSidebarPrefs,
   movePage,
   removePageGroup,
   renamePageGroup,
   resetSidebarPrefs,
+  restoreSidebarPrefs,
   useSidebarPrefs,
 } from "../../lib/sidebar-pages";
 import { useLoadedStarredCount, useStarredSetting } from "../../lib/starred-summary";
@@ -90,6 +92,7 @@ import {
   buildOverviewVisibilityPrefs,
   buildReorderOps,
   buildResetRegionOps,
+  buildScopeResetPlan,
   buildSetVariantOp,
   COPY_TARGET_OPTIONS,
   hasRecommendedPrivateSavedPrompts,
@@ -102,6 +105,18 @@ import {
   type ResolvedWorkbenchRegion,
   type TargetScopeMode,
 } from "./interface-layout-model";
+import {
+  buildPrivateRollbackOps,
+  buildRollbackOps,
+  canonicalizeOverviewPrefs,
+  canonicalizeSidebarPrefs,
+  captureLayoutHistoryPayload,
+  fingerprintLayoutPayload,
+  layoutHistoryStore,
+  type LayoutHistoryEntry,
+  type LayoutHistoryPayload,
+  type LayoutSnapshotReason,
+} from "./interface-layout-history";
 import "./interface-layout.css";
 
 export interface InterfaceLayoutPageProps {
@@ -135,6 +150,85 @@ const FULLSCREEN_MAX_SCALE = 0.88;
 const MIN_SCALE = 0.34;
 const MAX_SCALE = 1.0;
 const ZOOM_STEP = 0.06;
+
+const PUBLIC_WORKBENCH_REGION_IDS = new Set<string>(
+  WORKBENCH_REGIONS.filter((region) => region.owner === "ui_placements").map((region) => region.id),
+);
+
+function historyReasonLabel(reason: LayoutSnapshotReason): string {
+  switch (reason) {
+    case "pre_edit":
+      return t("settings-ui-layout.history_reason_pre_edit");
+    case "settled":
+      return t("settings-ui-layout.history_reason_settled");
+    case "before_restore":
+      return t("settings-ui-layout.history_reason_before_restore");
+    case "before_rollback":
+      return t("settings-ui-layout.history_reason_before_rollback");
+  }
+}
+
+function formatHistoryRelativeTime(createdAt: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - createdAt) / 1000));
+  if (diffSec < 60) return t("settings-ui-layout.history_time_just_now");
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return t("settings-ui-layout.history_time_minutes_ago", { count: diffMin });
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return t("settings-ui-layout.history_time_hours_ago", { count: diffHr });
+  const diffDays = Math.floor(diffHr / 24);
+  return t("settings-ui-layout.history_time_days_ago", { count: diffDays });
+}
+
+function formatHistoryExactTime(createdAt: number, nowMs: number): { short: string; full: string } {
+  const date = new Date(createdAt);
+  const nowDate = new Date(nowMs);
+  const sameDay =
+    date.getFullYear() === nowDate.getFullYear() &&
+    date.getMonth() === nowDate.getMonth() &&
+    date.getDate() === nowDate.getDate();
+  try {
+    const loc = formatLocale();
+    const short = new Intl.DateTimeFormat(
+      loc,
+      sameDay
+        ? { hour: "2-digit", minute: "2-digit", hour12: false }
+        : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false },
+    ).format(date);
+    const full = new Intl.DateTimeFormat(loc, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date);
+    return { short, full };
+  } catch {
+    const iso = date.toISOString();
+    return { short: iso.slice(11, 16), full: iso };
+  }
+}
+
+function formatHistorySummary(entry: LayoutHistoryEntry): string {
+  const parts: string[] = [];
+  if (entry.summary.publicRegions > 0) {
+    parts.push(
+      t("settings-ui-layout.history_summary_regions", { count: entry.summary.publicRegions }),
+      t("settings-ui-layout.history_summary_overrides", { count: entry.summary.publicOverrides }),
+    );
+  }
+  if (entry.summary.hasPrivateOverrides) {
+    parts.push(t("settings-ui-layout.history_summary_private"));
+  }
+  if (entry.summary.hasSidebarCustom) {
+    parts.push(t("settings-ui-layout.history_summary_sidebar"));
+  }
+  if (entry.summary.hasOverviewCustom) {
+    parts.push(t("settings-ui-layout.history_summary_overview"));
+  }
+  return parts.length > 0 ? parts.join(" · ") : t("settings-ui-layout.history_summary_default");
+}
 
 function visibilityModesFor(region: WorkbenchRegionDef): readonly UIPlacementVisibility[] {
   if (region.containerKind === "ordered_with_more") return ["pinned", "more", "hidden"];
@@ -354,6 +448,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const [locateOpen, setLocateOpen] = useState(false);
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyAlignRight, setHistoryAlignRight] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [restoringHistoryId, setRestoringHistoryId] = useState<string | null>(null);
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreAlignRight, setRestoreAlignRight] = useState(false);
+  const [restoreIncludePrivate, setRestoreIncludePrivate] = useState(false);
+  const [restoreIncludeSidebar, setRestoreIncludeSidebar] = useState(false);
+  const [restoreIncludeOverview, setRestoreIncludeOverview] = useState(false);
+  const [restoringAll, setRestoringAll] = useState(false);
+  const [, setHistoryClockTick] = useState(0);
   const [openInfoRegionId, setOpenInfoRegionId] = useState<string | null>(null);
   const [activeRegionId, setActiveRegionId] = useState<string>("core/conversation.header");
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
@@ -384,6 +489,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const locateRef = useRef<HTMLDivElement>(null);
   const scopeRef = useRef<HTMLDivElement>(null);
   const copyRef = useRef<HTMLDivElement>(null);
+  const historyRef = useRef<HTMLDivElement>(null);
+  const restoreRef = useRef<HTMLDivElement>(null);
   const floatBarRef = useRef<HTMLDivElement>(null);
   const regionPopoverRef = useRef<HTMLDivElement>(null);
   const feedCardRefs = useRef<Map<string, HTMLElement | null>>(new Map());
@@ -394,12 +501,13 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   );
   const explicitPatchScope = scopeMode === "client" ? undefined : scopeMode;
 
-  const canWritePlacements = !readOnlyReason && Boolean(snapshot) && !saving;
-  const canWritePrivate =
+  const publicWritable = !readOnlyReason && Boolean(snapshot);
+  const privateWritable =
     !privateReadOnlyReason &&
     Boolean(privateSnapshot) &&
-    privateSnapshot?.layout.owner.manager_id === shownManagerId &&
-    !privateSaving;
+    privateSnapshot?.layout.owner.manager_id === shownManagerId;
+  const canWritePlacements = publicWritable && !saving && !restoringAll && restoringHistoryId === null;
+  const canWritePrivate = privateWritable && !privateSaving && !restoringAll && restoringHistoryId === null;
 
   useEffect(() => {
     setPrivateConflictNotice(null);
@@ -494,14 +602,106 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   );
   const activeRegion = activeResolved.region;
 
+  // Local Layout History snapshot, fingerprint, and anti-churn session lifecycle (per scope).
+  const currentPayload = useMemo(
+    () =>
+      captureLayoutHistoryPayload({
+        publicSnapshot: snapshot,
+        privateSnapshot,
+        scope: effectiveScope,
+        managerId: shownManagerId,
+        sidebarPrefs,
+        overviewPrefs,
+      }),
+    [effectiveScope, overviewPrefs, privateSnapshot, shownManagerId, sidebarPrefs, snapshot],
+  );
+  const currentPayloadFingerprint = useMemo(
+    () => fingerprintLayoutPayload(currentPayload),
+    [currentPayload],
+  );
+  const historyEntries = useSyncExternalStore(
+    layoutHistoryStore.subscribe,
+    () => layoutHistoryStore.getEntries(effectiveScope),
+    () => layoutHistoryStore.getEntries(effectiveScope),
+  );
+  const latestSessionRef = useRef<{ scope: string; payload: LayoutHistoryPayload }>({
+    scope: effectiveScope,
+    payload: currentPayload,
+  });
+
+  useEffect(() => {
+    const prev = latestSessionRef.current;
+    if (prev.scope !== effectiveScope) {
+      layoutHistoryStore.sealSession(prev.scope, prev.payload, "settled");
+    }
+    latestSessionRef.current = { scope: effectiveScope, payload: currentPayload };
+    if (layoutHistoryStore.hasActiveSession(effectiveScope)) {
+      layoutHistoryStore.updatePending(effectiveScope, currentPayload);
+    }
+  }, [currentPayload, currentPayloadFingerprint, effectiveScope]);
+
+  useEffect(() => {
+    const sealCurrent = () => {
+      const cur = latestSessionRef.current;
+      layoutHistoryStore.sealSession(cur.scope, cur.payload, "settled");
+    };
+    window.addEventListener("pagehide", sealCurrent);
+    return () => {
+      window.removeEventListener("pagehide", sealCurrent);
+      sealCurrent();
+    };
+  }, []);
+
+  useEffect(() => {
+    setRestoreOpen(false);
+    setConfirmClearHistory(false);
+  }, [effectiveScope]);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const timer = window.setInterval(() => setHistoryClockTick((v) => v + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, [historyOpen]);
+
+  const resetPlan = useMemo(
+    () =>
+      buildScopeResetPlan({
+        regions: WORKBENCH_REGIONS,
+        publicSnapshot: snapshot,
+        canWritePublic: publicWritable,
+        privateSnapshot,
+        canWritePrivate: privateWritable,
+        privateItemIds: privateResolved.items.map((item) => item.id),
+        scope: effectiveScope,
+        sidebarCustomized: sidebarNavModified,
+        overviewCustomized: overviewModified,
+      }),
+    [
+      effectiveScope,
+      overviewModified,
+      privateResolved.items,
+      privateSnapshot,
+      privateWritable,
+      publicWritable,
+      sidebarNavModified,
+      snapshot,
+    ],
+  );
+
   // Submit real atomic PATCH operations via ui-placements-client.ts (never fakes a write).
   const runPlacementPatch = useCallback(
     async (
       operations: readonly UIPlacementEdit[],
-      opts?: { scope?: "global" | UIPlacementFormFactor | UIPlacementScope; successToast?: string },
+      opts?: {
+        scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+        successToast?: string;
+        skipHistory?: boolean;
+        baseOverride?: typeof snapshot;
+      },
     ): Promise<PublicPlacementPatchResult | null> => {
       if (!operations.length) return null;
-      if (!snapshot || readOnlyReason) {
+      const baseSnap = opts?.baseOverride ?? snapshot;
+      if (!baseSnap || readOnlyReason) {
         toast(
           t(
             readOnlyReason === "owner_unavailable"
@@ -512,16 +712,21 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         );
         return null;
       }
+      const preEditPayload = latestSessionRef.current.payload;
+      const targetScope = opts?.scope !== undefined ? opts.scope : effectiveScope;
       setSaving(true);
       setConflictNotice(null);
       try {
         const result = await patchPublicUIPlacements({
-          base: snapshot,
+          base: baseSnap,
           formFactor,
           scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
           operations,
         });
         if (result.status === "saved") {
+          if (!opts?.skipHistory && targetScope === effectiveScope) {
+            layoutHistoryStore.recordEdit(effectiveScope, preEditPayload);
+          }
           if (opts?.successToast) toast(opts.successToast, "ok");
         } else if (result.status === "conflict") {
           const msg = t("settings-ui-layout.conflict_refreshed");
@@ -542,17 +747,18 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         setSaving(false);
       }
     },
-    [explicitPatchScope, formFactor, readOnlyReason, snapshot],
+    [effectiveScope, explicitPatchScope, formFactor, readOnlyReason, snapshot],
   );
 
   // Submit real atomic PATCH operations for the active assistant's private placements (isolated from public layout).
   const runPrivatePlacementPatch = useCallback(
     async (
       operations: readonly UIPlacementEdit[],
-      opts?: { successToast?: string },
+      opts?: { successToast?: string; skipHistory?: boolean; baseOverride?: typeof privateSnapshot },
     ): Promise<PrivatePlacementPatchResult | null> => {
       if (!operations.length) return null;
-      if (!privateSnapshot || privateReadOnlyReason || privateSnapshot.layout.owner.manager_id !== shownManagerId) {
+      const baseSnap = opts?.baseOverride ?? privateSnapshot;
+      if (!baseSnap || privateReadOnlyReason || baseSnap.layout.owner.manager_id !== shownManagerId) {
         toast(
           t(
             privateReadOnlyReason === "owner_unavailable"
@@ -564,16 +770,20 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         );
         return null;
       }
+      const preEditPayload = latestSessionRef.current.payload;
       setPrivateSaving(true);
       setPrivateConflictNotice(null);
       try {
         const result = await patchPrivateUIPlacements({
-          base: privateSnapshot,
+          base: baseSnap,
           formFactor,
           scope: explicitPatchScope,
           operations,
         });
         if (result.status === "saved") {
+          if (!opts?.skipHistory) {
+            layoutHistoryStore.recordEdit(effectiveScope, preEditPayload);
+          }
           if (opts?.successToast) toast(opts.successToast, "ok");
         } else if (result.status === "conflict") {
           const msg = t("settings-ui-layout.private_conflict_refreshed", { assistant: assistantName });
@@ -595,7 +805,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         setPrivateSaving(false);
       }
     },
-    [assistantName, explicitPatchScope, formFactor, privateReadOnlyReason, privateSnapshot, shownManagerId],
+    [assistantName, effectiveScope, explicitPatchScope, formFactor, privateReadOnlyReason, privateSnapshot, shownManagerId],
   );
 
   // Proportional scaling (same geometry math accepted in v3.5).
@@ -678,6 +888,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         setScopeMenuOpen(false);
         return;
       }
+      if (restoreOpen) {
+        e.preventDefault();
+        setRestoreOpen(false);
+        return;
+      }
+      if (historyOpen) {
+        e.preventDefault();
+        setHistoryOpen(false);
+        setConfirmClearHistory(false);
+        return;
+      }
       if (copyMenuOpen) {
         e.preventDefault();
         setCopyMenuOpen(false);
@@ -703,6 +924,13 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       }
       if (copyMenuOpen && copyRef.current && target && !copyRef.current.contains(target)) {
         setCopyMenuOpen(false);
+      }
+      if (historyOpen && historyRef.current && target && !historyRef.current.contains(target)) {
+        setHistoryOpen(false);
+        setConfirmClearHistory(false);
+      }
+      if (restoreOpen && restoreRef.current && target && !restoreRef.current.contains(target)) {
+        setRestoreOpen(false);
       }
       if (openInfoRegionId && target instanceof Element && !target.closest(".uil-info-wrap")) {
         setOpenInfoRegionId(null);
@@ -730,7 +958,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [copyMenuOpen, floatBar, fullscreen, locateOpen, openInfoRegionId, regionPopover, scopeMenuOpen]);
+  }, [copyMenuOpen, floatBar, fullscreen, historyOpen, locateOpen, openInfoRegionId, regionPopover, restoreOpen, scopeMenuOpen]);
 
   // Lock body scroll while fullscreen workbench is open.
   useEffect(() => {
@@ -936,36 +1164,70 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     [runPlacementPatch],
   );
 
+  const recordSyncEdit = useCallback(
+    (preEditPayload: LayoutHistoryPayload) => {
+      const postPayload = captureLayoutHistoryPayload({
+        publicSnapshot: snapshot,
+        privateSnapshot,
+        scope: effectiveScope,
+        managerId: shownManagerId,
+        sidebarPrefs: getSidebarPrefs(),
+        overviewPrefs: getOverviewPrefs(),
+      });
+      layoutHistoryStore.recordEdit(effectiveScope, preEditPayload, postPayload);
+    },
+    [effectiveScope, privateSnapshot, shownManagerId, snapshot],
+  );
+
   // Overview cards single-writer handlers (exclusively delegates to overview-cards.ts / `/navigation.overview`, zero ui_placements writes).
-  const handleOverviewVisibilityChange = useCallback((itemId: string, visibility: UIPlacementVisibility) => {
-    const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
-    if (!section) return;
-    saveOverview(buildOverviewVisibilityPrefs(getOverviewPrefs(), section, visibility === "hidden"));
-  }, []);
+  const handleOverviewVisibilityChange = useCallback(
+    (itemId: string, visibility: UIPlacementVisibility) => {
+      const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+      if (!section) return;
+      const pre = latestSessionRef.current.payload;
+      saveOverview(buildOverviewVisibilityPrefs(getOverviewPrefs(), section, visibility === "hidden"));
+      recordSyncEdit(pre);
+    },
+    [recordSyncEdit],
+  );
 
-  const handleOverviewReorder = useCallback((itemId: string, direction: -1 | 1) => {
-    const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
-    if (!section) return;
-    saveOverview(buildOverviewStepPrefs(getOverviewPrefs(), section, direction));
-  }, []);
+  const handleOverviewReorder = useCallback(
+    (itemId: string, direction: -1 | 1) => {
+      const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+      if (!section) return;
+      const pre = latestSessionRef.current.payload;
+      saveOverview(buildOverviewStepPrefs(getOverviewPrefs(), section, direction));
+      recordSyncEdit(pre);
+    },
+    [recordSyncEdit],
+  );
 
-  const handleOverviewMoveItem = useCallback((fromId: string, toId: string, pos: "before" | "after") => {
-    const fromSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[fromId];
-    const toSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[toId];
-    if (!fromSection || !toSection || fromSection === toSection) return;
-    saveOverview(buildOverviewMovePrefs(getOverviewPrefs(), fromSection, toSection, pos));
-  }, []);
+  const handleOverviewMoveItem = useCallback(
+    (fromId: string, toId: string, pos: "before" | "after") => {
+      const fromSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[fromId];
+      const toSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[toId];
+      if (!fromSection || !toSection || fromSection === toSection) return;
+      const pre = latestSessionRef.current.payload;
+      saveOverview(buildOverviewMovePrefs(getOverviewPrefs(), fromSection, toSection, pos));
+      recordSyncEdit(pre);
+    },
+    [recordSyncEdit],
+  );
 
   const handleResetRegion = useCallback(
     (resolved: ResolvedWorkbenchRegion) => {
       const { region } = resolved;
       if (region.id === "core/navigation.sidebar-pages") {
+        const pre = latestSessionRef.current.payload;
         resetSidebarPrefs();
+        recordSyncEdit(pre);
         toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
         return;
       }
       if (region.id === "core/overview.cards-and-sections") {
+        const pre = latestSessionRef.current.payload;
         saveOverview(buildOverviewResetPrefs(getOverviewPrefs()));
+        recordSyncEdit(pre);
         toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
         return;
       }
@@ -977,7 +1239,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         successToast: t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }),
       });
     },
-    [effectiveScope, runPlacementPatch, snapshot],
+    [effectiveScope, recordSyncEdit, runPlacementPatch, snapshot],
   );
 
   const handleCopyToScope = useCallback(
@@ -1060,31 +1322,261 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   // Sidebar grouped_nav real edit handlers (100% delegated to sidebar-pages.ts).
   const handleMoveNavPageToGroup = useCallback(
     (pageKey: string, targetGroupId: string) => {
+      const pre = latestSessionRef.current.payload;
       movePageIn(navArrangement, pageKey, { to: targetGroupId });
+      recordSyncEdit(pre);
     },
-    [navArrangement],
+    [navArrangement, recordSyncEdit],
   );
 
   const handleCreateNavGroup = useCallback(() => {
     const trimmed = newGroupName.trim();
     if (!trimmed) return;
+    const pre = latestSessionRef.current.payload;
     addPageGroup(navArrangement.ids, trimmed);
+    recordSyncEdit(pre);
     setNewGroupName("");
     setCreatingGroup(false);
-  }, [navArrangement.ids, newGroupName]);
+  }, [navArrangement.ids, newGroupName, recordSyncEdit]);
 
   const handleCommitRenameGroup = useCallback(
     (groupId: string) => {
+      const pre = latestSessionRef.current.payload;
       renamePageGroup(navArrangement.ids, groupId, renameGroupValue);
+      recordSyncEdit(pre);
       setRenamingGroupId(null);
       setRenameGroupValue("");
     },
-    [navArrangement.ids, renameGroupValue],
+    [navArrangement.ids, recordSyncEdit, renameGroupValue],
   );
 
-  const handleDeleteNavGroup = useCallback((groupId: string) => {
-    removePageGroup(groupId);
+  const handleDeleteNavGroup = useCallback(
+    (groupId: string) => {
+      const pre = latestSessionRef.current.payload;
+      removePageGroup(groupId);
+      recordSyncEdit(pre);
+    },
+    [recordSyncEdit],
+  );
+
+  const openRestoreDialog = useCallback(() => {
+    if (!resetPlan.hasAnyCustomized) return;
+    const onlyExtrasCustomized = resetPlan.publicOps.length === 0;
+    setRestoreIncludePrivate(onlyExtrasCustomized && resetPlan.privateOps.length > 0);
+    setRestoreIncludeSidebar(onlyExtrasCustomized && resetPlan.sidebarCustomized);
+    setRestoreIncludeOverview(onlyExtrasCustomized && resetPlan.overviewCustomized);
+    setHistoryOpen(false);
+    setConfirmClearHistory(false);
+    setCopyMenuOpen(false);
+    setScopeMenuOpen(false);
+    setLocateOpen(false);
+    setFloatBar(null);
+    setRegionPopover(null);
+    const rect = restoreRef.current?.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    setRestoreAlignRight(Boolean(rect && rect.left + 360 > vw - 12));
+    setRestoreOpen((prev) => !prev);
+  }, [resetPlan]);
+
+  const toggleHistoryPopover = useCallback(() => {
+    setRestoreOpen(false);
+    setCopyMenuOpen(false);
+    setScopeMenuOpen(false);
+    setLocateOpen(false);
+    setFloatBar(null);
+    setRegionPopover(null);
+    setConfirmClearHistory(false);
+    const rect = historyRef.current?.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    setHistoryAlignRight(Boolean(rect && rect.left + 372 > vw - 12));
+    setHistoryOpen((prev) => !prev);
   }, []);
+
+  const canConfirmRestoreAll =
+    !restoringAll &&
+    !saving &&
+    !privateSaving &&
+    (resetPlan.publicOps.length > 0 ||
+      (restoreIncludePrivate && resetPlan.privateOps.length > 0) ||
+      (restoreIncludeSidebar && resetPlan.sidebarCustomized) ||
+      (restoreIncludeOverview && resetPlan.overviewCustomized));
+
+  const handleConfirmRestoreAll = useCallback(async () => {
+    const doPublic = resetPlan.publicOps.length > 0;
+    const doPrivate = restoreIncludePrivate && resetPlan.privateOps.length > 0 && privateWritable;
+    const doSidebar = restoreIncludeSidebar && resetPlan.sidebarCustomized;
+    const doOverview = restoreIncludeOverview && resetPlan.overviewCustomized;
+    if (!doPublic && !doPrivate && !doSidebar && !doOverview) return;
+
+    setRestoringAll(true);
+    try {
+      // Seal/capture current state first so the user can undo back with one click from Layout History.
+      layoutHistoryStore.captureBeforeAction(effectiveScope, currentPayload, "before_restore");
+
+      if (doPublic) {
+        const pubResult = await runPlacementPatch(resetPlan.publicOps, { skipHistory: true });
+        if (!pubResult || pubResult.status !== "saved") return;
+      }
+
+      if (doPrivate) {
+        const privResult = await runPrivatePlacementPatch(resetPlan.privateOps, { skipHistory: true });
+        if (!privResult || privResult.status !== "saved") return;
+      }
+
+      if (doSidebar) {
+        resetSidebarPrefs();
+      }
+      if (doOverview) {
+        saveOverview(buildOverviewResetPrefs(getOverviewPrefs()));
+      }
+
+      setRestoreOpen(false);
+      toast(t("settings-ui-layout.restore_all_done", { scope: scopeLabelFor(effectiveScope) }), "ok");
+    } finally {
+      setRestoringAll(false);
+    }
+  }, [
+    currentPayload,
+    effectiveScope,
+    privateWritable,
+    resetPlan,
+    restoreIncludeOverview,
+    restoreIncludePrivate,
+    restoreIncludeSidebar,
+    runPlacementPatch,
+    runPrivatePlacementPatch,
+  ]);
+
+  const handleRollbackSnapshot = useCallback(
+    async (entry: LayoutHistoryEntry) => {
+      if (entry.fingerprint === currentPayloadFingerprint) {
+        toast(t("settings-ui-layout.history_rollback_noop"), "info");
+        return;
+      }
+
+      const publicOps = snapshot
+        ? buildRollbackOps(snapshot, effectiveScope, entry.payload.publicOverrides, PUBLIC_WORKBENCH_REGION_IDS)
+        : [];
+      const privateApplicable = Boolean(
+        entry.payload.privateSavedPrompts &&
+          entry.payload.privateSavedPrompts.managerId === shownManagerId &&
+          privateSnapshot &&
+          privateSnapshot.layout.owner.manager_id === shownManagerId,
+      );
+      const privateOps = privateApplicable
+        ? buildPrivateRollbackOps(privateSnapshot!, effectiveScope, entry.payload.privateSavedPrompts!.override)
+        : [];
+
+      const targetSidebarCanon = canonicalizeSidebarPrefs(entry.payload.sidebarPrefs);
+      const currentSidebarCanon = canonicalizeSidebarPrefs(getSidebarPrefs());
+      const sidebarChanged = JSON.stringify(targetSidebarCanon ?? null) !== JSON.stringify(currentSidebarCanon ?? null);
+
+      const targetOverviewCanon = canonicalizeOverviewPrefs(entry.payload.overviewPrefs);
+      const currentOverviewCanon = canonicalizeOverviewPrefs(getOverviewPrefs());
+      const overviewChanged = JSON.stringify(targetOverviewCanon ?? null) !== JSON.stringify(currentOverviewCanon ?? null);
+
+      if (!publicOps.length && !privateOps.length && !sidebarChanged && !overviewChanged) {
+        toast(t("settings-ui-layout.history_rollback_noop"), "info");
+        return;
+      }
+
+      if (publicOps.length > 0 && !publicWritable) {
+        toast(
+          t(
+            readOnlyReason === "owner_unavailable"
+              ? "settings-ui-layout.readonly_offline_short"
+              : "settings-ui-layout.readonly_unsupported_short",
+          ),
+          "info",
+        );
+        return;
+      }
+      if (privateOps.length > 0 && !privateWritable) {
+        toast(
+          t(
+            privateReadOnlyReason === "owner_unavailable"
+              ? "settings-ui-layout.private_readonly_offline_short"
+              : "settings-ui-layout.readonly_unsupported_short",
+            { assistant: assistantName },
+          ),
+          "info",
+        );
+        return;
+      }
+
+      setRestoringHistoryId(entry.id);
+      try {
+        // Record current state first so rollback itself is reversible.
+        layoutHistoryStore.captureBeforeAction(effectiveScope, currentPayload, "before_rollback");
+
+        if (publicOps.length > 0) {
+          let pubResult = await runPlacementPatch(publicOps, { skipHistory: true });
+          if (pubResult?.status === "conflict" && pubResult.latest) {
+            const retryOps = buildRollbackOps(
+              pubResult.latest,
+              effectiveScope,
+              entry.payload.publicOverrides,
+              PUBLIC_WORKBENCH_REGION_IDS,
+            );
+            if (retryOps.length > 0) {
+              pubResult = await runPlacementPatch(retryOps, { skipHistory: true, baseOverride: pubResult.latest });
+            } else {
+              pubResult = { status: "saved", revision: pubResult.latest.layout.revision };
+            }
+          }
+          if (!pubResult || pubResult.status !== "saved") return;
+        }
+
+        if (privateOps.length > 0) {
+          let privResult = await runPrivatePlacementPatch(privateOps, { skipHistory: true });
+          if (privResult?.status === "conflict" && privResult.latest) {
+            const retryPrivateOps = buildPrivateRollbackOps(
+              privResult.latest,
+              effectiveScope,
+              entry.payload.privateSavedPrompts!.override,
+            );
+            if (retryPrivateOps.length > 0) {
+              privResult = await runPrivatePlacementPatch(retryPrivateOps, {
+                skipHistory: true,
+                baseOverride: privResult.latest,
+              });
+            } else {
+              privResult = { status: "saved", revision: privResult.latest.layout.revision };
+            }
+          }
+          if (!privResult || privResult.status !== "saved") return;
+        }
+
+        if (sidebarChanged) {
+          if (targetSidebarCanon) restoreSidebarPrefs(targetSidebarCanon);
+          else resetSidebarPrefs();
+        }
+        if (overviewChanged) {
+          saveOverview(targetOverviewCanon ? [...targetOverviewCanon] : []);
+        }
+
+        setHistoryOpen(false);
+        toast(t("settings-ui-layout.history_rollback_done", { scope: scopeLabelFor(effectiveScope) }), "ok");
+      } finally {
+        setRestoringHistoryId(null);
+      }
+    },
+    [
+      assistantName,
+      currentPayload,
+      currentPayloadFingerprint,
+      effectiveScope,
+      privateReadOnlyReason,
+      privateSnapshot,
+      privateWritable,
+      publicWritable,
+      readOnlyReason,
+      runPlacementPatch,
+      runPrivatePlacementPatch,
+      shownManagerId,
+      snapshot,
+    ],
+  );
 
   // Aggregate counts for topbar & feed filters.
   const privateHiddenCount = useMemo(
@@ -1427,7 +1919,11 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
             aria-expanded={copyMenuOpen}
             aria-haspopup="menu"
             title={t("settings-ui-layout.copy_scope_title")}
-            onClick={() => setCopyMenuOpen((v) => !v)}
+            onClick={() => {
+              setHistoryOpen(false);
+              setRestoreOpen(false);
+              setCopyMenuOpen((v) => !v);
+            }}
           >
             <Icon name="copy" size={12} />
             <span>{t("settings-ui-layout.copy_scope_short")}</span>
@@ -1449,6 +1945,297 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                   <span className="uil-locate-item-label">{t(opt.labelKey)}</span>
                 </button>
               ))}
+            </div>
+          )}
+        </div>
+
+        {/* Local Layout History popover */}
+        <div className="uil-locate-wrap" ref={historyRef}>
+          <button
+            type="button"
+            className="uil-subtle-btn uil-history-btn"
+            data-testid="uil-history-trigger"
+            data-active={historyOpen ? "true" : undefined}
+            aria-expanded={historyOpen}
+            aria-haspopup="dialog"
+            title={t("settings-ui-layout.history_title")}
+            onClick={toggleHistoryPopover}
+          >
+            <Icon name="history" size={12} />
+            <span>{t("settings-ui-layout.history_trigger")}</span>
+            {historyEntries.length > 0 && (
+              <span className="uil-toolbar-count" data-testid="uil-history-count">
+                {historyEntries.length}
+              </span>
+            )}
+          </button>
+          {historyOpen && (() => {
+            const nowMs = Date.now();
+            return (
+              <div
+                className="uil-locate-menu uil-history-popover"
+                data-testid="uil-history-popover"
+                data-align={historyAlignRight ? "right" : undefined}
+                role="dialog"
+                aria-label={t("settings-ui-layout.history_title")}
+              >
+                <div className="uil-pop-header">
+                  <div className="uil-pop-title-group">
+                    <Icon name="history" size={13} stroke={1.9} />
+                    <span className="uil-pop-title">{t("settings-ui-layout.history_title")}</span>
+                    <span className="uil-pop-scope-pill">{scopeLabelFor(effectiveScope)}</span>
+                  </div>
+                  <div className="uil-pop-header-actions">
+                    {historyEntries.length > 0 && (
+                      confirmClearHistory ? (
+                        <>
+                          <button
+                            type="button"
+                            className="uil-pop-danger-link"
+                            data-testid="uil-history-clear-confirm"
+                            onClick={() => {
+                              layoutHistoryStore.clearScope(effectiveScope);
+                              setConfirmClearHistory(false);
+                              toast(
+                                t("settings-ui-layout.history_cleared", { scope: scopeLabelFor(effectiveScope) }),
+                                "info",
+                              );
+                            }}
+                          >
+                            {t("settings-ui-layout.history_clear_confirm")}
+                          </button>
+                          <button
+                            type="button"
+                            className="uil-subtle-btn"
+                            onClick={() => setConfirmClearHistory(false)}
+                          >
+                            {t("settings-ui-layout.nav_group_cancel")}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="uil-subtle-btn"
+                          data-testid="uil-history-clear"
+                          onClick={() => setConfirmClearHistory(true)}
+                        >
+                          {t("settings-ui-layout.history_clear_btn")}
+                        </button>
+                      )
+                    )}
+                    <button
+                      type="button"
+                      className="uil-float-close"
+                      aria-label={t("settings-ui-layout.popover_close")}
+                      onClick={() => {
+                        setHistoryOpen(false);
+                        setConfirmClearHistory(false);
+                      }}
+                    >
+                      <Icon name="x" size={12} stroke={2.1} />
+                    </button>
+                  </div>
+                </div>
+
+                <p className="uil-pop-hint">
+                  {t("settings-ui-layout.history_hint", { scope: scopeLabelFor(effectiveScope) })}
+                </p>
+
+                {historyEntries.length === 0 ? (
+                  <p className="uil-pop-empty" data-testid="uil-history-empty">
+                    {t("settings-ui-layout.history_empty", { scope: scopeLabelFor(effectiveScope) })}
+                  </p>
+                ) : (
+                  <div className="uil-history-list" role="list" data-testid="uil-history-list">
+                    {historyEntries.map((entry) => {
+                      const isCurrent = entry.fingerprint === currentPayloadFingerprint;
+                      const exact = formatHistoryExactTime(entry.createdAt, nowMs);
+                      const rel = formatHistoryRelativeTime(entry.createdAt, nowMs);
+                      const summaryText = formatHistorySummary(entry);
+                      const busy = saving || privateSaving || restoringAll || restoringHistoryId !== null;
+                      return (
+                        <div
+                          key={entry.id}
+                          role="listitem"
+                          className="uil-history-item"
+                          data-history-entry={entry.id}
+                          data-history-reason={entry.reason}
+                          data-current={isCurrent ? "true" : undefined}
+                        >
+                          <div className="uil-history-item-main">
+                            <div className="uil-history-item-top">
+                              <span className="uil-history-reason">{historyReasonLabel(entry.reason)}</span>
+                              <span className="uil-history-time" title={exact.full}>
+                                {rel} · {exact.short}
+                              </span>
+                            </div>
+                            <div className="uil-history-summary" title={summaryText}>{summaryText}</div>
+                          </div>
+                          <div className="uil-history-item-actions">
+                            {isCurrent ? (
+                              <span className="uil-history-current-pill">
+                                {t("settings-ui-layout.history_current_badge")}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="uil-history-restore-btn"
+                                data-history-restore={entry.id}
+                                disabled={busy}
+                                onClick={() => void handleRollbackSnapshot(entry)}
+                              >
+                                {t("settings-ui-layout.history_restore_btn")}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="uil-history-del-btn"
+                              data-history-delete={entry.id}
+                              aria-label={t("settings-ui-layout.history_delete_entry")}
+                              title={t("settings-ui-layout.history_delete_entry")}
+                              disabled={busy}
+                              onClick={() => layoutHistoryStore.removeEntry(effectiveScope, entry.id)}
+                            >
+                              <Icon name="trash" size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+
+        {/* One-Click Restore All Defaults (Active Scope) */}
+        <div className="uil-locate-wrap" ref={restoreRef}>
+          <button
+            type="button"
+            className="uil-subtle-btn uil-restore-all-btn"
+            data-testid="uil-restore-all-trigger"
+            data-active={restoreOpen ? "true" : undefined}
+            disabled={!resetPlan.hasAnyCustomized || saving || privateSaving || restoringAll || restoringHistoryId !== null}
+            aria-expanded={restoreOpen}
+            aria-haspopup="dialog"
+            title={
+              resetPlan.hasAnyCustomized
+                ? t("settings-ui-layout.restore_all_title", { scope: scopeLabelFor(effectiveScope) })
+                : t("settings-ui-layout.restore_all_already_default")
+            }
+            onClick={openRestoreDialog}
+          >
+            <Icon name="rotateLeft" size={12} />
+            <span>{t("settings-ui-layout.restore_all_trigger")}</span>
+          </button>
+          {restoreOpen && (
+            <div
+              className="uil-locate-menu uil-restore-popover"
+              data-testid="uil-restore-all-dialog"
+              data-align={restoreAlignRight ? "right" : undefined}
+              role="dialog"
+              aria-label={t("settings-ui-layout.restore_all_dialog_title", {
+                scope: scopeLabelFor(effectiveScope),
+              })}
+            >
+              <div className="uil-pop-header">
+                <div className="uil-pop-title-group">
+                  <Icon name="rotateLeft" size={13} stroke={1.9} />
+                  <span className="uil-pop-title">
+                    {t("settings-ui-layout.restore_all_dialog_title", {
+                      scope: scopeLabelFor(effectiveScope),
+                    })}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="uil-float-close"
+                  aria-label={t("settings-ui-layout.popover_close")}
+                  onClick={() => setRestoreOpen(false)}
+                >
+                  <Icon name="x" size={12} stroke={2.1} />
+                </button>
+              </div>
+
+              <div className="uil-restore-body">
+                <p className="uil-restore-summary" data-testid="uil-restore-public-summary">
+                  {resetPlan.publicOps.length > 0
+                    ? t("settings-ui-layout.restore_all_public_summary", {
+                        regions: t("settings-ui-layout.history_summary_regions", { count: resetPlan.publicRegionCount }),
+                        overrides: t("settings-ui-layout.history_summary_overrides", { count: resetPlan.publicOverrideCount }),
+                      })
+                    : t("settings-ui-layout.restore_all_public_none")}
+                </p>
+
+                {(resetPlan.privateOps.length > 0 || resetPlan.sidebarCustomized || resetPlan.overviewCustomized) && (
+                  <div className="uil-restore-options">
+                    {resetPlan.privateOps.length > 0 && (
+                      <label className="uil-restore-check">
+                        <input
+                          type="checkbox"
+                          data-testid="uil-restore-opt-private"
+                          checked={restoreIncludePrivate}
+                          onChange={(e) => setRestoreIncludePrivate(e.target.checked)}
+                        />
+                        <span>
+                          {t("settings-ui-layout.restore_all_opt_private", {
+                            assistant: assistantName,
+                            count: resetPlan.privateOverrideCount,
+                          })}
+                        </span>
+                      </label>
+                    )}
+                    {resetPlan.sidebarCustomized && (
+                      <label className="uil-restore-check">
+                        <input
+                          type="checkbox"
+                          data-testid="uil-restore-opt-sidebar"
+                          checked={restoreIncludeSidebar}
+                          onChange={(e) => setRestoreIncludeSidebar(e.target.checked)}
+                        />
+                        <span>{t("settings-ui-layout.restore_all_opt_sidebar")}</span>
+                      </label>
+                    )}
+                    {resetPlan.overviewCustomized && (
+                      <label className="uil-restore-check">
+                        <input
+                          type="checkbox"
+                          data-testid="uil-restore-opt-overview"
+                          checked={restoreIncludeOverview}
+                          onChange={(e) => setRestoreIncludeOverview(e.target.checked)}
+                        />
+                        <span>{t("settings-ui-layout.restore_all_opt_overview")}</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                <div className="uil-restore-reassurance">
+                  <Icon name="info" size={12} className="shrink-0" />
+                  <span>{t("settings-ui-layout.restore_all_history_note")}</span>
+                </div>
+              </div>
+
+              <div className="uil-restore-footer">
+                <button
+                  type="button"
+                  className="uil-subtle-btn"
+                  data-testid="uil-restore-all-cancel"
+                  onClick={() => setRestoreOpen(false)}
+                >
+                  {t("settings-ui-layout.nav_group_cancel")}
+                </button>
+                <button
+                  type="button"
+                  className="uil-restore-confirm-btn"
+                  data-testid="uil-restore-all-confirm"
+                  disabled={!canConfirmRestoreAll}
+                  onClick={() => void handleConfirmRestoreAll()}
+                >
+                  {t("settings-ui-layout.restore_all_confirm")}
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1932,7 +2719,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                       const sourceKey = dragId || e.dataTransfer.getData("text/plain");
                       if (sourceKey && !dropTarget) {
                         syncCanvasToRegion(region.id);
+                        const pre = latestSessionRef.current.payload;
                         movePageIn(navArrangement, sourceKey, { to: group.id, first: true });
+                        recordSyncEdit(pre);
                       }
                       setDragId(null);
                       setDropTarget(null);
@@ -2047,10 +2836,12 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                                 const sourceKey = dragId || e.dataTransfer.getData("text/plain");
                                 if (sourceKey && sourceKey !== page.k) {
                                   syncCanvasToRegion(region.id);
+                                  const pre = latestSessionRef.current.payload;
                                   movePageIn(navArrangement, sourceKey, {
                                     near: page.k,
                                     after: dropPos === "after",
                                   });
+                                  recordSyncEdit(pre);
                                 }
                                 setDragId(null);
                                 setDropTarget(null);
@@ -2072,11 +2863,15 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                                     if (e.key === "ArrowUp") {
                                       e.preventDefault();
                                       syncCanvasToRegion(region.id);
+                                      const pre = latestSessionRef.current.payload;
                                       movePage(navArrangement.keys, page.k, -1);
+                                      recordSyncEdit(pre);
                                     } else if (e.key === "ArrowDown") {
                                       e.preventDefault();
                                       syncCanvasToRegion(region.id);
+                                      const pre = latestSessionRef.current.payload;
                                       movePage(navArrangement.keys, page.k, 1);
+                                      recordSyncEdit(pre);
                                     }
                                   }}
                                 >

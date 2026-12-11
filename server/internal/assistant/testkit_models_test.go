@@ -671,11 +671,6 @@ func (st *settingsFaultStore) setOnRead(fn func(st *settingsFaultStore, key stri
 	st.onRead = fn
 	st.mu.Unlock()
 }
-func (st *settingsFaultStore) readCount(key string) int {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.reads[key]
-}
 
 // Fake aliases only: no real gateway, key or header.
 const (
