@@ -15,20 +15,23 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
         "questions"
       ],
       "properties": {
+        "todo_id": {
+          "type": "string"
+        },
         "decision_scope": {
           "type": "string",
           "enum": [
             "internal",
             "owner"
           ],
-          "description": "Supply decision rights for each call."
+          "description": "Decision rights for this call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +42,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Owner-only reason. Omit for internal questions."
+          "description": "Owner-only reason; omit for internal."
         },
         "owner_action": {
           "type": "string",
@@ -50,7 +53,7 @@
             "experience_check",
             "spending"
           ],
-          "description": "Owner-only action. Omit for internal questions. No credentials."
+          "description": "Owner-only action; omit for internal. No credentials."
         },
         "wait": {
           "type": "boolean",
@@ -58,15 +61,15 @@
         },
         "deadline": {
           "type": "string",
-          "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+          "description": "Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+          "description": "True permits the default; false for deletion, external sends, spending or production changes."
         },
         "context_view": {
           "type": "object",
-          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+          "description": "Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.",
           "required": [
             "fallback"
           ],
@@ -5783,6 +5786,33 @@
         "updated_at": {
           "type": "string",
           "description": "Runner state time (RFC 3339). Required for link and update."
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_evidence_add",
+    "description": "Import one image as private task evidence. Requires review permission. Path must be in the task workspace, artifact root or manager scratch. Returns evidence_id for task_review(needs_user) visual_evidence.screenshots.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "todo_id",
+        "path"
+      ],
+      "properties": {
+        "todo_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
         }
       },
       "additionalProperties": false

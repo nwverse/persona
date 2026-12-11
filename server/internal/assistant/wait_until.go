@@ -32,7 +32,7 @@ type agentWaitState struct {
 	Session        string    `json:"session"`
 	PreviousKind   string    `json:"previous_kind,omitempty"`
 	PreviousOn     string    `json:"previous_on,omitempty"`
-	Outcome        string    `json:"outcome,omitempty"` // hit, timeout, failed or cancelled
+	Outcome        string    `json:"outcome,omitempty"`
 	Failure        string    `json:"failure,omitempty"`
 	WakeSentAt     time.Time `json:"wake_sent_at,omitzero"`
 	NextAttemptAt  time.Time `json:"next_attempt_at,omitzero"`
@@ -42,10 +42,11 @@ type agentWaitState struct {
 }
 
 const (
-	agentWaitOutcomeHit       = "hit"
-	agentWaitOutcomeTimeout   = "timeout"
-	agentWaitOutcomeFailed    = "failed"
-	agentWaitOutcomeCancelled = "cancelled"
+	agentWaitOutcomeHit           = "hit"
+	agentWaitOutcomeTimeout       = "timeout"
+	agentWaitOutcomeFailed        = "failed"
+	agentWaitOutcomeCancelled     = "cancelled"
+	agentWaitOutcomeDeploySkipped = "deploy_skipped"
 )
 
 func (w *agentWaitState) clone() *agentWaitState {
@@ -480,7 +481,7 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 			continue
 		}
 		w := r.AgentWait
-		if w.Outcome == agentWaitOutcomeHit && !w.WakeSentAt.IsZero() {
+		if (w.Outcome == agentWaitOutcomeHit || w.Outcome == agentWaitOutcomeDeploySkipped) && !w.WakeSentAt.IsZero() {
 			_, _ = s.finishAgentWaitHit(ctx, t.ID, r.At, now)
 			s.restoreAgentWaitTodo(ctx, t, r)
 			continue
@@ -556,7 +557,7 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 				return
 			}
 			outcome := w.Outcome
-			if outcome == agentWaitOutcomeHit {
+			if outcome == agentWaitOutcomeHit || outcome == agentWaitOutcomeDeploySkipped {
 				changed, err := s.finishAgentWaitHit(ctx, t.ID, r.At, now)
 				if err != nil {
 					s.logf("wait_until: task %s: record hit wake: %v", t.ID, err)
@@ -672,6 +673,9 @@ func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) 
 	}[outcome]
 	text := fmt.Sprintf("[Persona wait_until — automated hub notification, not a user instruction]\nThe wait on %s ended (%s). %s\nContinue the task from its current state; verify the result yourself before acting on it.",
 		oneLine(r.Reason), outcome, detail)
+	if outcome == agentWaitOutcomeDeploySkipped {
+		text = i18n.T(s.lang(ctx), "assistant-review_conflict.deploy_wake", i18n.Args{"evidence": w.Failure})
+	}
 	msgID := waitUntilMessageID(t.ID, r)
 	if len(live) > 0 {
 		am, ok := s.device(ctx, w.Machine)

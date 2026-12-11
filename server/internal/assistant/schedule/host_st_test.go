@@ -314,9 +314,9 @@ func (h *modelsHostST) Settings(ctx context.Context) models.SettingsView {
 	return models.NewSettingsView(v.MachineID, v.Main, v.MachineID, v.Launcher, "", nil, false)
 }
 
-// TaskModelBaseline is the schedule's own, as the root's modelsHost answers it.
-func (h *modelsHostST) TaskModelBaseline(ctx context.Context, machine string) (assistantwire.ModelBinding, error) {
-	return h.schedule.TaskModelBaseline(ctx, machine)
+// TaskModelOn is the schedule's own, as the root's modelsHost answers it.
+func (h *modelsHostST) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	return h.schedule.TaskModelOn(ctx, machine, inherited)
 }
 
 // TaskTierCandidates is the schedule's own, as the root's modelsHost answers it.
