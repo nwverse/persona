@@ -23,8 +23,9 @@
 # - spaceOf, from the root's health.go, is copied into infotag/shared.go.
 # - conversationCategories (no caller in production), the tagInfoWith wrapper (its call is infotagcap.TagInfoWith on
 #   the Host's categories) and infoTaggedByAgent (no use in production) go; info_use.go's infoNoneTagged becomes
-#   infotag.NoneTagged, and the body of its infoTagTurnStart becomes TurnStart. infoTagResolved and infoTagCacheMax are
-#   tagResolved and cacheMax.
+#   infotag.NoneTagged, and the body of its infoTagTurnStart becomes TurnStart, so infoTagTurnStart is a one-line
+#   forwarder that stays in info_use.go for service.go's turnEnded. infoTagResolved and infoTagCacheMax are tagResolved
+#   and cacheMax.
 # - The root's modelUnconfigured and modelPaused (inbox_hub.go) become what they wrap, ai.IsNotConfigured and
 #   errors.As on *ai.PausedError, so no root helper is copied for them.
 # - The turn's budget is the component's knob, and the root's tests reach it and tagConversation through the two hooks
@@ -37,10 +38,13 @@
 #   turn's budget of a minute are checked in infotag/host_test.go, on the platform's fake, instead.
 #
 # What stays in the root, and why: the tagging's tests that run it through a whole Service (the fake hub's sessions and
-# transcripts, the models, the track registry, the sends that settle a wait). The debt: the five forwarders and the
-# kit, until service.go, memory_assemble_entry.go and the track tests call the component themselves; the comments that
-# still name info_tag.go (service.go, fake_test.go, models/models.go), visual_evidence.go's infoTagTurnText and
-# views/host.go's infoTagFailure.
+# transcripts, the models, the track registry, the sends that settle a wait). The debt: the six forwarders (the five
+# in infotag_wire.go and info_use.go's infoTagTurnStart) and the kit, until service.go, memory_assemble_entry.go and
+# the track tests call the component themselves; the comments that still name info_tag.go (service.go, fake_test.go,
+# models/models.go, and modules/recording/fakehub_test.go, which copies fake_test.go's); visual_evidence.go's
+# infoTagTurnText and views/host.go's infoTagFailure. The header of the manager migration
+# 20261128153656_assistant_info_categories_check.sql names info_tag.go, tagConversation and keepTurnTags too; it stays
+# as it is, because an applied migration is not edited.
 
 # The Service members the component reaches through its Host, under the names it gives them.
 host infoTags Answers

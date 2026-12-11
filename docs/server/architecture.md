@@ -2085,10 +2085,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   conversation's track, a track's floor and its focus (two values of the registry's entry rather than the entry), the
   models and the two books. The root keeps its own normalization of categories (`normalCategories`, which a dozen of
   its files call, `start.go` and `track_kinds.go` among them) and the uses of what was tagged (`info_use.go`);
-  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders in the wire file. The
-  root's integration tests run the tagging through a whole `Service` and reach the turn's budget and a direct tagging
-  through `hooks.go`; the failure text and the budget's default are the component's own tests, on a
-  `platformtest.FakeBase`.
+  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders, in the wire file and
+  `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
+  the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
+  component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
