@@ -499,7 +499,7 @@ export default function ReviewShareDialog({
         <div className="share-link-row">
           <div className="review-share-row-head">
             <strong className="review-share-row-title">{selected.review.title}</strong>
-            <Pill tone={snapshotTone(selected.review.status)}>{label(`status_${selected.review.status}`)}</Pill>
+            {selected.review.status !== "active" && <Pill tone={snapshotTone(selected.review.status)}>{label(`status_${selected.review.status}`)}</Pill>}
           </div>
           <span className="share-label">
             {label("meta_summary", { comments: selected.comments.length, assets: selected.assets.length })}
@@ -711,7 +711,7 @@ function SnapshotRow({ review: rev, disabled, onOpen }: { review: ReviewSnapshot
         <span className="review-share-row-head">
           <strong className="review-share-row-title">{rev.title}</strong>
           {unread > 0 && <Pill tone="orange" data-review-unread-badge="">{label("unread_comments", { count: unread })}</Pill>}
-          <Pill tone={snapshotTone(rev.status)}>{label(`status_${rev.status}`)}</Pill>
+          {rev.status !== "active" && <Pill tone={snapshotTone(rev.status)}>{label(`status_${rev.status}`)}</Pill>}
           <Icon name="chevronRight" size={14} className="review-share-row-chevron" />
         </span>
         <span className="share-label">{meta}</span>
