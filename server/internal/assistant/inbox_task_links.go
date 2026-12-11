@@ -77,12 +77,8 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 		if view.listed {
 			tasks[row.ID] = view.summary
 			listedIDs = append(listedIDs, row.ID)
-			sup := ""
-			if row.Supervision != nil {
-				sup = row.Supervision.Supervisor
-			}
 			agentMID, agentSID := activeTaskAgent(row.Agents)
-			hints[row.ID] = inboxview.NewTaskOwnerHints(row.DirectionID, sup, row.Origin, agentMID, agentSID)
+			hints[row.ID] = inboxview.TaskHintsFromFacts(row.DirectionID, agentMID, agentSID, &views.facts[i], view.view, view.wait, view.summary)
 		}
 		if captured, ok := backlinks[row.ID]; ok && checklist && !isAskTodo(row.ID) && !row.isConcern() && personalTodoMember(row.Todo, view.listed, captured) {
 			personal[row.ID] = assistantwire.InboxLinkedPersonalTodo{ID: wireids.TodoID(row.ID), Title: row.Title, Done: row.DoneAt != nil}
