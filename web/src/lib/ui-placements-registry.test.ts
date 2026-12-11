@@ -1,13 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
+import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
+import { devicesActionsPlacementBinding } from "../views/machines/devices-actions-placements";
+import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
 import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
+import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
 const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
@@ -31,6 +36,11 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/composer.actions:web/src/views/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
   "core/conversation.header:web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+  "core/devices.actions:web/src/views/ConnectionPill.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/AddComputer.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/AddComputerEntry.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/settings/Devices.tsx": devicesActionsPlacementBinding,
   "core/files.preview-toolbar:web/src/views/session/files/FileView.tsx": filePreviewToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/Inbox.tsx": inboxListToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/InboxFolders.tsx": inboxListToolbarPlacementBinding,
@@ -41,6 +51,8 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
+  "core/messages.workspace-toolbar:web/src/views/messages/CollabThread.tsx": messagesWorkspaceToolbarPlacementBinding,
+  "core/messages.workspace-toolbar:web/src/views/messages/Messages.tsx": messagesWorkspaceToolbarPlacementBinding,
   "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/Sidebar.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
@@ -51,6 +63,14 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-header:web/src/views/SidebarDerived.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/SidebarFullscreenButton.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/SidebarRail.tsx": sidebarHeaderPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/SpaceMenu.tsx": projectsSpacesActionsPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/SpacePage.tsx": projectsSpacesActionsPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/spaces/Space.tsx": projectsSpacesActionsPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/assistant/ExternalWatches.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/assistant/Routines.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/subscriptions/SourcesGraph.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/subscriptions/SubscriptionsPage.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/web-and-document-preview.toolbar:web/src/views/link/LinkPanel.tsx": webPreviewToolbarPlacementBinding,
 };
 
 describe("Web placement composition root", () => {

@@ -362,7 +362,16 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(13);
+    expect(WORKBENCH_REGIONS.length).toBe(18);
+    for (const id of [
+      "core/schedules.automation-toolbar",
+      "core/devices.actions",
+      "core/projects.spaces-actions",
+      "core/messages.workspace-toolbar",
+      "core/web-and-document-preview.toolbar",
+    ]) {
+      expect(WORKBENCH_REGIONS.some((r) => r.id === id), `workbench includes ${id}`).toBe(true);
+    }
     for (const region of WORKBENCH_REGIONS) {
       const reg = registryRegions.get(region.id);
       expect(reg, `region ${region.id} must exist in WEB_UI_PLACEMENT_REGISTRY`).toBeDefined();
@@ -833,14 +842,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 13 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "workspace" narrows to 3 regions
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(14);
+    // Non-fullscreen Feed shows all 18 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "workspace" narrows to 7 regions
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(19);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(3);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(7);
 
     // Click an item in preview -> opens Notion 36px FloatBar portaled to document.body
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
