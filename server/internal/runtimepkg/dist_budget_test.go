@@ -497,7 +497,11 @@ func TestDistBudget(t *testing.T) {
 	// misclassifying verified Persona MCP envelopes as shell commands on `kind: "execute"` while validating
 	// `agy 1.5.29` `toolCall.args` consistently across Inbox and Guest gates) measures 454,907 B packed on main
 	// b9c15936bd (+404 B over clean base 454,503 B; +377 B over the 454,530 B ceiling, Go 1.27.1).
-	const budget = 454_907
+	// Distinguishing the same-value set_mode acknowledgement echo from a differing native mode update and keeping
+	// the requested explicit mode across a real drift in `integrations/antigravity/lib/runtime.js` (regression of
+	// #29431) adds 101 B packed on clean main 99e83f91dc (454,826 B -> 454,927 B, Go 1.27.1). The previous ceiling
+	// had 81 B of headroom, so raise it by the measured 20 B rather than weakening the check.
+	const budget = 454_927
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
