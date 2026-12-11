@@ -1109,7 +1109,12 @@ func TestBackgroundSupervisorModelPurpose(t *testing.T) {
 	if len(listed) != 1 || catalog.Purposes[len(catalog.Purposes)-6].ID != models.PurposeSupervise || catalog.Purposes[len(catalog.Purposes)-5].ID != purposeMeetingRoom {
 		t.Fatalf("the catalog's rows for it: %+v", listed)
 	}
-	if own := purposeOf(t, s, models.PurposeSupervise); !reflect.DeepEqual(listed[0], own) || own.Description == "" || own.Launch != "headless" {
+	own := purposeOf(t, s, models.PurposeSupervise)
+	if own.Inheritance == nil || own.Inheritance.ParentID != "assistant" {
+		t.Fatalf("supervision inheritance: %+v", own.Inheritance)
+	}
+	own.Inheritance = nil
+	if !reflect.DeepEqual(listed[0], own) || own.Description == "" || own.Launch != "headless" {
 		t.Fatalf("listed %+v, by its id %+v", listed[0], own)
 	}
 }
