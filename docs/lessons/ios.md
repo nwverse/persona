@@ -3433,6 +3433,45 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   the finger and closed the menu. Swipe the menu's own list (`app.collectionViews.containing(.button, identifier: <an item>)`).
 
 
+## A menu island the page's traits still reach: the composer's model menu (2026-12-11, #29052)
+
+- The chat composer's model menu (models, thinking effort, ultracode, permission mode; long enough to scroll on a phone with the
+  keyboard up) jumped back to its first item, next to the button, while a working agent's pushes came in: scrolled up from the
+  models toward the effort, it snapped back to the models. `LiveUpdateTests/testComposerModelMenuHoldsStillThroughUpdates`
+  scrolls it and pushes `/mock/churn`.
+- In the page's graph the menu was handed to UIKit again on every push, as #10738's was. In a `MenuIsland` it still was: with
+  lldb on `-[UIContextMenuInteraction updateVisibleMenuWithBlock:]`, `replaceVisibleMenu` and `scrollToFirstSignificantAction`,
+  each push replaced the open menu while the island's root was never set again (`updateUIViewController` returned early), no
+  body inside it ran, an `@Environment(\.self)` probe inside it saw no change, its bounds and window frame stayed put, and
+  remembering its measured sizes changed nothing. What reached it: a `traitCollectionDidChange` on the island's hosting
+  controller on every push, from SwiftUI's own `setOverrideTraitCollection:forChildViewController:` on the representable,
+  set again whenever the environment where the representable sits changes (a chat's composer: every push). The trait
+  collection's description showed no difference, only a new order. The Sidebar heading's island was not reached: its
+  environment does not change with the pushes.
+- `MenuIslandController` now holds the traits it hands to the island's hosting controller as a whole collection
+  (`setOverrideTraitCollection(_:forChild:)`, deprecated, but `traitOverrides` can only set traits it names) and takes them
+  again only when a trait that changes the drawing does.
+- The held traits carry the page's environment as it was when the island last took them (SwiftUI hands its environment
+  to a nested hosting controller with the traits): when it appeared (Clay's rounded `.fontDesign` came that way) and on a
+  drawing trait's change, which leaving the app for the home screen makes too. Changes in between do not reach it. What
+  can change while the island is on screen comes in its root (`IslandLook`, `IslandEnvironment`), set both ways. Without it
+  the model button stayed enabled when the composer was disabled; with `.disabled(!isEnabled)` in the root it stayed
+  disabled once the chat could send again, when the island had taken the environment while it could not (opened then, or
+  the app left meanwhile, or a launch with a saved draft, the composer disabled until the hub answers): `.disabled` only
+  takes away. The root sets `.environment(\.isEnabled, …)` (`ComposerModelButtonTests`, `ComposerModesMenuTests`), and the
+  style's `.fontDesign` (RootView's; `EnvironmentValues` has no way to read it), so a change of style reaches it too.
+  Anything else the page sets around an island goes there too.
+- Against the mock, a chat opened while its manager was offline stayed unable to send after the manager came back until
+  the app connected again: the hub's `managers` event did not have the app read the manager list again (no
+  `GET /api/v1/managers` followed it; #29387), so `ComposerModelButtonTests` leaves the app and comes back.
+- The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
+  (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
+  a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the
+  storage as it is now): `StarterModesMenu` compares the picks as they were when it was made.
+- Probing a test-launched app: `Logger` lines read with `xcrun simctl spawn <udid> log stream --predicate 'subsystem == "…"'`
+  (an app launched by XCUITest has no console for `_printChanges`); a breakpoint on a method the app calls hundreds of times a
+  second (`sizeThatFits` during the keyboard's animation) slows it until the test's own waits time out.
+
 ## Foreground SSH recovery owns its route and pending work (#11671)
 
 - Closing an authenticated SSH session is not enough: a pre-authentication TCP channel has not yet become the saved
