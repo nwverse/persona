@@ -2178,3 +2178,13 @@ assistant's capability catalog before making the detail request. A registered pr
 the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
 catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
 review on `/reviews/<id>` when the weekly review module is off.
+
+## State a reply keeps in the browser survives the tests that draw it (#29428)
+
+Remembering a reply's translation by its item id (`lib/reply-translation-memory.ts`) made the paged-answer translation
+tests restore and request a translation the previous test left showing: they draw the same `m/s/paged-reply#0`, and
+jsdom's localStorage lasts for the whole file. Tests that start from an untouched reply clear the storage in
+`beforeEach`. To test a reload, load the page's modules afresh (`vi.resetModules()` and dynamic imports of i18n, api,
+the contexts and the component) and keep localStorage: React and the other packages are not reloaded, so the fresh
+components still render with the test's `createRoot` and `act`. Check that such a test fails with the old code before
+trusting it: the "behaves as before" cases (another language, Show original, failing storage) pass either way.
