@@ -180,6 +180,15 @@ const CodeNoLauncher = "no_launcher"
 // CodeNoGateway: models.launcher_http's launcher has no gateway address of its own (it uses the official API).
 const CodeNoGateway = "no_gateway"
 
+const (
+	ModelOverrideResetPath      = "/api/v1/model-config/overrides/reset"
+	ModelOverrideRestorePath    = "/api/v1/model-config/overrides/restore"
+	RouteModelOverrideReset     = "POST " + ModelOverrideResetPath
+	RouteModelOverrideRestore   = "POST " + ModelOverrideRestorePath
+	ModelOverrideResetBodyMax   = 4096
+	ModelOverrideRestoreBodyMax = 4 << 20
+)
+
 // modelRoutes are the model configuration's routes the assistant answers (models_routes.go,
 // models_launchers_routes.go there).
 var modelRoutes = []string{

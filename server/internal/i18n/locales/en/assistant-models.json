@@ -1,4 +1,9 @@
 {
+  "err_override_reset_request": "Choose a reset scope, include the current revision, and specify whether to preview the reset.",
+  "err_override_undo_invalid": "This undo receipt is invalid for this Manager.",
+  "err_override_undo_expired": "The time to undo this reset has passed.",
+  "err_override_undo_unavailable": "Persona could not prepare an undo receipt for this reset.",
+  "err_override_undo_purpose": "This model setting is no longer available to restore.",
   "name_assistant": "Conversation defaults",
   "name_agent_new": "Agents",
   "name_kb": "Processing",
