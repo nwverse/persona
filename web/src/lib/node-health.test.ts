@@ -51,14 +51,14 @@ describe("deriveFeatures", () => {
 
   it("takes the worst state among a feature's checks", () => {
     const r = report({
-      "node.sock": { status: "fail", detail: "不存在", hint: "确认 hub 已连上这台电脑" },
+      "node.sock": { status: "fail", detail: "不存在", hint: "确认 Persona 服务器已连上这台电脑" },
       "mcp.json": { status: "warn", state: "stale", detail: "过期" },
     });
     // node.sock is under approvals, status and mcp: all three break; the note is the worst check's hint.
     expect(state(r, "approvals")).toBe("broken");
     expect(state(r, "status")).toBe("broken");
     expect(state(r, "mcp")).toBe("broken");
-    expect(deriveFeatures(r).find((f) => f.id === "approvals")?.note).toBe("确认 hub 已连上这台电脑");
+    expect(deriveFeatures(r).find((f) => f.id === "approvals")?.note).toBe("确认 Persona 服务器已连上这台电脑");
     // a generated file that is stale or missing points at "Fix", not at a command line
     const stale = report({ "mcp.json": { status: "warn", state: "stale", hint: "重启这台电脑上的 Persona 会重写；或运行 personad node doctor --fix" } });
     expect(deriveFeatures(stale).find((f) => f.id === "mcp")?.note).toContain("修复");
