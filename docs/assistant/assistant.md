@@ -2446,6 +2446,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
   Each refusal for good is logged once; no work event records it yet (#11399), which is why Persona's own notices
   end with a push. A queued hand-over dropped because its receiver is gone becomes `not_delivered` with `gone`.
 
+- **Stuck supervision.** The watch escalates an unresolved incident to the main conversation once, 30 minutes after
+  issuing the original reminder. The escalation reports whether the supervisor received it, it remains queued, or
+  delivery is unconfirmed. It includes the wait for delivery and the blocker when known. The supervisor or owner
+  can inspect or resume a blocked conversation. Escalation sends a reminder and leaves process control with the owner.
+
 ### Messages to an Agent whose computer is away (#10661)
 
 A laptop connected through Persona Link is often closed. A message to one of its Agents (Claude Code, Codex…; not a

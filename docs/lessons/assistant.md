@@ -1010,7 +1010,8 @@ keyed to the event that told of the turn, not to the turn.
   not by reading the code.
 
 When the node replies with `queued: true`, keep that exact attempt in the durable queue and check for its transcript
-item before retiring it (#29501).
+item before retiring it (#29501). An escalation for the original supervision reminder uses a confirmed transcript
+receipt to say the supervisor received it. Without a receipt, report the observed queue or the uncertainty.
 
 ## Reconciling a lost start needs an exact id, not a shape match (2026-11-13, #6908)
 
