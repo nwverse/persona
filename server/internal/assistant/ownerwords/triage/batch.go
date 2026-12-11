@@ -279,6 +279,10 @@ func (b *batch) line(ctx context.Context, g ground, r db.OwnerUtteranceRow, hint
 	line := prompts.OwnerWordsTriageLine{ID: id, At: r.At.UTC().Format(time.RFC3339), Channel: r.Channel,
 		Tab: r.TabTitle, Directory: r.Directory, Conversation: r.ConversationTitle, Text: textfmt.Clip(r.Text, textMax)}
 	rule := evidenceRule(r.Evidence)
+	if r.Channel == db.UtteranceChannelTerminal && strings.TrimSpace(r.Reply) != "" {
+		// What the Agent said right before a terminal line, its end: what a short answer such as "ok" answers (#29254).
+		line.Before = []prompts.OwnerWordsTriageTurn{{Role: "assistant", Text: textfmt.TailClip(textfmt.OneLine(r.Reply), replyMax)}}
+	}
 	if rule == ruleChatSearch {
 		before, after, err := g.around(ctx, r.MachineID, r.SessionID, r.ItemID)
 		if err != nil {

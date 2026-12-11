@@ -42,7 +42,9 @@ import (
 // owner left out (a blocked folder or herdr session never reaches the list; with "Persona-started sessions only" on,
 // only those). Each carries its masked text, whether the transcript counts it as a typed turn, the marks the line
 // itself has about its sender (ownerMarks) and, for a line Persona's send route wrote, the client_msg_id the node's
-// echo ties it to. A typed line with none of these is looked up with the node's one sender matcher (findSenders,
+// echo ties it to, and the end of the Agent's latest reply before it (#29254: what a short answer such as "ok" answers;
+// the reader keeps it as it reads, so a reader that starts over from a saved position has none until the Agent writes
+// again). A typed line with none of these is looked up with the node's one sender matcher (findSenders,
 // senders.go, #22324): the session whose tool call carried its words just before it. The query holds only the runs of
 // the line's words the matcher compares (proto.LineSenderQueryFor, from the text before masking; a line under six runes,
 // an owner's "ok", whole, against the calls that may have gone to its session, #28730), and only until the line
@@ -134,7 +136,8 @@ type ownerRow struct {
 type ownerHeld struct {
 	row   ownerRow
 	item  proto.Item
-	typed bool // the transcript counts it as a typed turn
+	typed bool   // the transcript counts it as a typed turn
+	reply string // the end of the Agent's latest reply before it, unmasked
 }
 
 // ownerTail reads one transcript as it grows.
@@ -147,6 +150,31 @@ type ownerTail struct {
 	meta    transcript.Meta
 	cold    bool // read from a position no file named: its lines count only after Since and within the backfill
 	seen    time.Time
+	// reply is the end of the Agent's latest reply read so far (its text items since the user line before them, at
+	// most ownerReplyKeep bytes, unmasked); replied: a user line came after it, so the Agent's next text starts another.
+	reply   []byte
+	replied bool
+}
+
+// ownerReplyKeep is how much of a reply a reader keeps before masking: room for what masking takes away.
+const ownerReplyKeep = 2 * assistantwire.OwnerLineReplyMax
+
+// noteReply adds an Agent's text item to the reply it belongs to: the latest, or a new one after a user line.
+func (t *ownerTail) noteReply(text string) {
+	if t.replied {
+		t.reply, t.replied = t.reply[:0], false
+	}
+	if len(t.reply) > 0 {
+		t.reply = append(t.reply, '\n')
+	}
+	t.reply = append(t.reply, text...)
+	if len(t.reply) > ownerReplyKeep {
+		cut := len(t.reply) - ownerReplyKeep
+		for cut < len(t.reply) && !utf8.RuneStart(t.reply[cut]) {
+			cut++
+		}
+		t.reply = append(t.reply[:0], t.reply[cut:]...)
+	}
 }
 
 // ownerRound is what a round reads, and how it sends and ties lines to Persona's sends.
@@ -349,11 +377,19 @@ func (r *ownerLineReport) read(round *ownerRound, now time.Time) []ownerHeld {
 			typed[ownerItemStem(p.ID)] = true
 		}
 		for _, it := range items {
-			if it.Role != "user" || it.Kind != proto.KindText || it.ToolUseID != "" || strings.TrimSpace(it.Text) == "" ||
-				it.TS.IsZero() || !it.TS.After(after) {
+			if it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" {
+				t.noteReply(strings.TrimSpace(it.Text))
 				continue
 			}
-			held = append(held, ownerHeld{row: row, item: it, typed: typed[ownerItemStem(it.ID)]})
+			if it.Role != "user" || it.Kind != proto.KindText || it.ToolUseID != "" || strings.TrimSpace(it.Text) == "" {
+				continue
+			}
+			reply := string(t.reply)
+			t.replied = true
+			if it.TS.IsZero() || !it.TS.After(after) {
+				continue
+			}
+			held = append(held, ownerHeld{row: row, item: it, typed: typed[ownerItemStem(it.ID)], reply: reply})
 		}
 	}
 	return held
@@ -430,7 +466,8 @@ func (r *ownerLineReport) line(h ownerHeld) assistantwire.OwnerLine {
 	return assistantwire.OwnerLine{
 		SessionID: wireids.SessionID(h.row.session), Item: assistantwire.TranscriptItemID(it.ID), At: it.TS.UTC(),
 		Runtime: h.row.runtime, Workspace: h.row.workspace, Tab: h.row.tab, Cwd: h.row.cwd, Title: h.row.title,
-		Text: text, Clipped: clipped, TypedTurn: h.typed, Marks: ownerMarks(it), From: it.From,
+		Text: text, Clipped: clipped, Reply: tailBytes(transcript.MaskSecrets(h.reply), assistantwire.OwnerLineReplyMax),
+		TypedTurn: h.typed, Marks: ownerMarks(it), From: it.From,
 		ClientMsgID: wireids.ClientMsgID(it.ClientMsgID),
 	}
 }
@@ -618,7 +655,7 @@ func ownerBatch(q []ownerQueued) []assistantwire.OwnerLine {
 
 // ownerLineSize is about what a line takes in the file and on the wire.
 func ownerLineSize(l assistantwire.OwnerLine) int {
-	return len(l.Text) + len(l.Cwd) + len(l.Title) + 256
+	return len(l.Text) + len(l.Reply) + len(l.Cwd) + len(l.Title) + 256
 }
 
 // readNew parses what was appended since the last read (at most ownerLinesReadMost of it), starting over when the
@@ -758,6 +795,18 @@ func clipBytes(s string, most int) (string, bool) {
 		end--
 	}
 	return s[:end], true
+}
+
+// tailBytes is s's last most bytes, cut on a rune boundary, trimmed.
+func tailBytes(s string, most int) string {
+	if len(s) > most {
+		cut := len(s) - most
+		for cut < len(s) && !utf8.RuneStart(s[cut]) {
+			cut++
+		}
+		s = s[cut:]
+	}
+	return strings.TrimSpace(s)
 }
 
 func latest(a, b time.Time) time.Time {

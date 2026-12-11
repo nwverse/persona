@@ -545,6 +545,47 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	}
 }
 
+// A terminal line brings the end of the Agent's reply before it (#29254): a short answer typed into an Agent ("merge")
+// is shown with what the Agent had just asked, its end kept when it is long. A terminal line without one, and a
+// Persona conversation's line, are shown as before.
+func TestATerminalLineShowsTheReplyItAnswers(t *testing.T) {
+	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
+		var out []string
+		for _, l := range in.Lines {
+			out = append(out, `{"id":"`+l.ID+`","decision":"not_task","reason":"Answered."}`)
+		}
+		return rows(out...)
+	})
+	w.run(t)
+	terminal := func(ago time.Duration, session, text, reply string) int64 {
+		return w.st.Put(db.OwnerUtteranceRow{At: time.Now().Add(-ago).UTC(), Channel: db.UtteranceChannelTerminal,
+			MachineID: "mac-1", SessionID: session, ItemID: fmt.Sprintf("item-%d", ago), Text: text, Reply: reply,
+			Source: db.UtteranceSourceOwnerTyped, Evidence: []byte(`{"rule":"node_report"}`), Directory: "/work/" + session})
+	}
+	ask := strings.Repeat("The slim version is twice as fast. ", 40) + "Reply \"merge\" and I open the MR."
+	merge := terminal(3*time.Minute, "agent-1", "merge", ask)
+	bare := terminal(2*time.Minute, "agent-2", "status?", "")
+	if _, err := w.t.Now(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	calls := w.model.calls()
+	if len(calls) != 1 {
+		t.Fatalf("%d calls, want 1", len(calls))
+	}
+	byID := map[string]prompts.OwnerWordsTriageLine{}
+	for _, l := range calls[0].in.Lines {
+		byID[l.ID] = l
+	}
+	got := byID[fmt.Sprintf("m%d", merge)]
+	if len(got.Before) != 1 || got.Before[0].Role != "assistant" || !strings.HasSuffix(got.Before[0].Text, `Reply "merge" and I open the MR.`) ||
+		len([]rune(got.Before[0].Text)) > triage.ReplyMax+1 || !strings.HasPrefix(got.Before[0].Text, "…") {
+		t.Errorf("the short answer's before = %+v, want the end of the Agent's reply, at most %d characters", got.Before, triage.ReplyMax)
+	}
+	if l := byID[fmt.Sprintf("m%d", bare)]; len(l.Before) != 0 {
+		t.Errorf("a terminal line without a reply shows %+v", l.Before)
+	}
+}
+
 // A round renews its lease while it runs, so a round of slow batches never outlives it and lets another holder in.
 func TestARoundRenewsItsLeaseWhileItRuns(t *testing.T) {
 	renewed := make(chan struct{}, 1)
