@@ -21,6 +21,8 @@
   "proxy_connect_failed": "出站代理没有建立到 Persona 服务器的连接",
   "proxy_rejected": "出站代理拒绝连接 Persona 服务器（HTTP {status}）",
   "proxy_only_none": "已设总是走代理，但没有可用于 Persona 服务器地址的出站代理",
+  "proxy_first_needs_url": "请用 persona-link proxy <地址> --first 保存要优先使用的代理地址",
+  "proxy_first_ssh_always": "优先走代理和只走 SSH 不能同时启用。请用 persona-link proxy --no-first 或 persona-link ssh --no-always 关闭其中一项。",
   "proxy_always_needs_url": "先保存代理地址（persona-link proxy <url> --always）：后台服务很少带 HTTPS_PROXY 或 ALL_PROXY",
   "proxy_always_ssh_always": "已设总是走 SSH：先用 persona-link ssh --no-always 关掉",
   "ssh_always_proxy_always": "已设总是走代理：先用 persona-link proxy --no-always 关掉",
