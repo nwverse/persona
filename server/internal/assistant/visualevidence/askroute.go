@@ -36,8 +36,8 @@ func asksForOutputInspection(text string) bool {
 		"review the screenshot", "check the screenshot", "verify the screenshot", "screenshot review",
 		"visual verification", "verify the ui", "verify the visual", "review the ui", "check the ui",
 		"does it look", "ready for acceptance", "accept the task", "verify the task", "task acceptance",
-		"验收", "确认截图", "查看截图", "看一下截图", "检查截图", "视觉验收", "界面验收", "验收任务", "确认效果",
-		"スクリーンショット", "見た目を確認", "画面を確認", "UIを確認", "受け入れ確認", "タスクを検証",
+		"验收", "确认截图", "查看截图", "看一下截图", "检查截图", "视觉验收", "界面验收", "验收任务", "确认效果", // i18n-ignore: matches owner input
+		"スクリーンショット", "見た目を確認", "画面を確認", "UIを確認", "受け入れ確認", "タスクを検証", // i18n-ignore: matches owner input
 	}
 	for _, p := range phrases {
 		if strings.Contains(text, p) {
@@ -51,7 +51,7 @@ func asksForDeliveryDecision(text string) bool {
 	text = strings.ToLower(text)
 	for _, p := range []string{
 		"ready to ship", "ready for release", "ready to release", "ship it", "release it", "approve delivery",
-		"可以上线", "是否上线", "发布吗", "交付验收", "リリースして", "出荷して",
+		"可以上线", "是否上线", "发布吗", "交付验收", "リリースして", "出荷して", // i18n-ignore: matches owner input
 	} {
 		if strings.Contains(text, p) {
 			return true
