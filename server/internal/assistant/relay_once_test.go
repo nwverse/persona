@@ -707,7 +707,10 @@ func TestConversationSendReportsNodeReceipt(t *testing.T) {
 				msg := savedRelay(t, store, "conv2")
 				if msg.Interject || msg.DeliveryQueued != tc.queued || relayMsgID("conv2", msg) != ids[0] ||
 					((tc.queued || relayInDoubt(tc.err)) && msg.TriedAt.IsZero()) {
-					t.Fatalf("saved relay = %+v", q)
+					t.Fatalf("saved relay = %+v", msg)
+				}
+				if relayInDoubt(tc.err) && !msg.LookAfter.IsZero() {
+					t.Fatal("a lost reply should be eligible for an immediate transcript check")
 				}
 			} else if len(q) != 0 {
 				t.Fatalf("delivered relay still queued: %+v", q)

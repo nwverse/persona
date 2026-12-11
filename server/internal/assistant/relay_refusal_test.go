@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -610,7 +611,12 @@ func TestRelayRefusedLineInTheOwnersLanguage(t *testing.T) {
 			s.queueRelay("side1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please check\nthe build", At: time.Now().UTC()})
 			drainSettled(t, s, side1)
 			waitFor(t, "the line to the sender", func() bool { return f.sentTo("conv2") == 1 })
-			golden(t, tc.golden, f.sentTexts("conv2")[0])
+			sent := f.lastSend(t)
+			text, id := sent["text"].(string), sent["once_id"].(string)
+			if id == "" || prompts.RelayMessageID(text) != id {
+				t.Fatalf("the refusal notice is missing its delivery ID %q", id)
+			}
+			golden(t, tc.golden, strings.Replace(text, id, "relay-example", 1))
 		})
 	}
 }

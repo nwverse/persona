@@ -282,7 +282,7 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 			err = errRelayQueued
 			s.deferSupervisionHoldLease(to, res.holdLease, true)
 		case relayInDoubt(err):
-			msg.TriedAt, msg.LookAfter = tried, tried.Add(relayLookGap)
+			msg.TriedAt = tried // a session update can confirm a lost reply immediately
 			s.deferSupervisionHoldLease(to, res.holdLease, false)
 		}
 		return false, err

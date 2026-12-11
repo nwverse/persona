@@ -2028,7 +2028,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
 		return "", err
 	}
-	if !interject && msg.LookAfter.IsZero() {
+	if !interject && msg.TriedAt.IsZero() {
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil {
@@ -2045,8 +2045,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	fanoutAccepted = true
 	s.spawnReported(self, c.SessionID)
 	s.publish(ctx)
-	if !msg.LookAfter.IsZero() {
-		s.drainAfter(c.MachineID, c.SessionID, max(time.Until(msg.LookAfter), 0))
+	if !msg.TriedAt.IsZero() {
+		s.drainAfter(c.MachineID, c.SessionID, relayLookGap)
 		lang := s.lang(ctx)
 		if msg.DeliveryQueued {
 			return i18n.T(lang, "assistant-conversations.relay_queued_at_receiver", i18n.Args{
