@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
+import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
+import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
+import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
+import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
 const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
@@ -13,10 +17,20 @@ const schema = readJSON("schema/wire/ui-placements.schema.json").$defs;
 const regionIDPattern = new RegExp(schema.UIPlacementRegionID.pattern);
 const entryIDPattern = new RegExp(schema.UIPlacementID.pattern);
 const entryID = (entry: string | { id: string }) => typeof entry === "string" ? entry : entry.id;
+const allRegistryEntryIDs = new Set(
+  regions.flatMap((region) => ("entries" in region ? region.entries.map(entryID) : [])),
+);
 
 // Keep the composition root tied to the declarations the hosts actually consume.
-const boundHosts = {
-  "web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Record<string, unknown>> }>> = {
+  "core/conversation.header:web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+  "core/files.preview-toolbar:web/src/views/session/files/FileView.tsx": filePreviewToolbarPlacementBinding,
+  "core/inbox.list-toolbar:web/src/views/inbox/Inbox.tsx": inboxListToolbarPlacementBinding,
+  "core/inbox.list-toolbar:web/src/views/inbox/InboxList.tsx": inboxListToolbarPlacementBinding,
+  "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/Sidebar.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/AssistantSwitcherMenu.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/Sidebar.tsx": sidebarHeaderPlacementBinding,
 };
 
 describe("Web placement composition root", () => {
@@ -41,25 +55,46 @@ describe("Web placement composition root", () => {
   });
 
   it("reconciles ratcheted hosts and each bound entry in both directions", () => {
-    const migrated = new Map<string, { region: string; entries: string[] }>();
+    const migrated = new Map<string, { region: string; entries?: string[]; status: "pending" | "migrated" }>();
     for (const [area, containers] of Object.entries(WEB_UI_PLACEMENT_REGISTRY)) {
+      const audit = inventory[area];
+      const auditedHosts = new Set(audit.hosts.web ?? []);
       const declaredHosts: string[] = [];
       for (const region of containers) {
-        if (!("migratedHosts" in region)) continue;
+        if (!("migratedHosts" in region) || !region.migratedHosts) continue;
         for (const path of region.migratedHosts) {
-          expect(migrated.has(path), `Duplicate consumer ${path}`).toBe(false);
-          migrated.set(path, { region: region.id, entries: region.entries.map(entryID) });
+          const key = `${region.id}:${path}`;
+          expect(migrated.has(key), `Duplicate consumer ${key}`).toBe(false);
+          expect(auditedHosts.has(path), `${path} must belong to audited area ${area}`).toBe(true);
+          expect(existsSync(repoFile(path)), path).toBe(true);
+          migrated.set(key, {
+            region: region.id,
+            entries: "entries" in region ? region.entries.map(entryID) : undefined,
+            status: audit.status,
+          });
           declaredHosts.push(path);
         }
       }
-      const audit = inventory[area];
-      expect(declaredHosts.sort(), area).toEqual(audit.status === "migrated" ? [...audit.hosts.web!].sort() : []);
+      if (audit.status === "migrated") {
+        expect(declaredHosts.sort(), area).toEqual([...audit.hosts.web!].sort());
+      }
     }
     expect([...migrated.keys()].sort()).toEqual(Object.keys(boundHosts).sort());
-    for (const [path, binding] of Object.entries(boundHosts)) {
-      const declaration = migrated.get(path);
-      expect(declaration?.region, path).toBe(binding.region);
-      expect(declaration?.entries.sort(), path).toEqual(Object.keys(binding.entries).sort());
+    for (const [key, binding] of Object.entries(boundHosts)) {
+      const declaration = migrated.get(key);
+      expect(declaration?.region, key).toBe(binding.region);
+      const boundEntries = Object.keys(binding.entries).sort();
+      if (declaration?.status === "migrated" && declaration.entries) {
+        expect(declaration.entries.sort(), key).toEqual(boundEntries);
+      } else if (declaration?.entries) {
+        for (const id of boundEntries) {
+          expect(declaration.entries, `${key} missing entry ${id}`).toContain(id);
+        }
+      } else {
+        for (const id of boundEntries) {
+          expect(allRegistryEntryIDs.has(id), `${key} unregistered entry ${id}`).toBe(true);
+        }
+      }
     }
   });
 
