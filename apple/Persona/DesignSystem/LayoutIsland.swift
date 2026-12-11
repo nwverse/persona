@@ -171,9 +171,9 @@ final class MenuIslandController: UIViewController {
         keepTraits()
     }
 
-    /// The traits that change how the island draws: when one of these changes, the island takes the traits again. Not
-    /// the active appearance: the open menu itself turns the window behind it inactive, and taking the traits again then
-    /// replaced the menu just opened, scrolled back to its first item (#29052).
+    /// The traits that change how the island draws: when one of these changes, the island takes the traits again, which
+    /// replaces a menu that is open. Not the active appearance: nothing the island draws depends on it, and it can change
+    /// while the user is in the menu (#29052).
     private static let drawingTraits: [UITrait] = [
         UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, UITraitUserInterfaceLevel.self,
         UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self, UITraitLayoutDirection.self,
