@@ -319,8 +319,7 @@
               "description": "needs findings"
             },
             "readonly": {
-              "type": "boolean",
-              "description": "true: no writes"
+              "type": "boolean"
             },
             "work_mode": {
               "type": "string",
@@ -344,7 +343,7 @@
             },
             "user_requested": {
               "type": "boolean",
-              "description": "only if the user's last message asked"
+              "description": "only if user's last message asked"
             },
             "owner_step": {
               "type": "string",
@@ -438,7 +437,7 @@
             },
             "audience": {
               "type": "string",
-              "description": "autonomous for caller, human for owner review",
+              "description": "autonomous: caller; human: owner review",
               "enum": [
                 "human",
                 "autonomous"
@@ -476,7 +475,8 @@
                 "standard",
                 "fast",
                 "ultrafast"
-              ]
+              ],
+              "description": "speed: standard/fast/ultrafast"
             },
             "effort": {
               "type": "string",

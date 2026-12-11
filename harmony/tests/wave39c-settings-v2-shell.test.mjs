@@ -347,7 +347,10 @@ test('modified only detects customized assistant and device settings with zero d
   assert.ok(modifiedSettingsV2Categories({ start_requested_tasks: false }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ main_supervises_own_tasks: true }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agent_tasks: true }, {}).has('automation'));
-  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
+  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'autonomous' }, {}).has('automation'));
+  // Two tiers (#29028): only Autonomous counts as modified; the default and a retired model_led do not.
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'guided' }, {}).has('automation'));
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agents_highlights: true }, {}).has('labs'));
   assert.ok(modifiedSettingsV2Categories({ todos_v2: false }, {}).has('labs'));
 

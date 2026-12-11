@@ -1573,12 +1573,12 @@ esac
 		}
 	})
 
-	// 4. outboundtext.ParseLarkCLIDegradedHint & larkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
+	// 4. outboundtext.ParseLarkCLIDegradedHint & outboundtext.LarkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
 	t.Run("hint_parser_truncation_and_special_names", func(t *testing.T) {
 		opt := func(hint string) assistantwire.InboxOutboundOption {
 			return assistantwire.InboxOutboundOption{Connector: "larkcli", ChatScope: connectorwire.OutboundChatScopeGroup, Hint: hint}
 		}
-		b1, p1 := larkCLIOptionPreviewMentions(opt("Cross-channel reply will be sent as a new message in this chat. Sent as plain text via lark-cli (no real mention): @Dr. Bob, @LongName…"), []outboundtext.Binding{
+		b1, p1 := outboundtext.LarkCLIOptionPreviewMentions(opt("Cross-channel reply will be sent as a new message in this chat. Sent as plain text via lark-cli (no real mention): @Dr. Bob, @LongName…"), []outboundtext.Binding{
 			{UserID: "7000000000000000001", Token: "Dr. Bob"}, {UserID: "7000000000000000002", Token: "LongNameExtra"}, {UserID: "ou_syn_ok", Token: "ValidOU", SupportsLarkAt: true},
 		})
 		if len(b1) != 1 || b1[0] != "@ValidOU" || len(p1) != 2 {
@@ -1590,7 +1590,7 @@ esac
 			{"Sent as plain text via lark-cli (no real mention): @Team +1. " + i18n.T(i18n.En, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
 			{i18n.T(i18n.ZhHans, "assistant-outbound.larkcli_mentions_plain_text", i18n.Args{"mentions": "@Team +1"}) + " " + i18n.T(i18n.ZhHans, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
 		} {
-			b, p := larkCLIOptionPreviewMentions(opt(tc.hint), []outboundtext.Binding{
+			b, p := outboundtext.LarkCLIOptionPreviewMentions(opt(tc.hint), []outboundtext.Binding{
 				{UserID: "7000000000000000001", Token: "Alice Chen"}, {UserID: "7000000000000000002", Token: tc.plainTok},
 			})
 			if len(b) != 1 || b[0] != "@Alice Chen" || len(p) != 1 || p[0] != "@"+tc.plainTok {

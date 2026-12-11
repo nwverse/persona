@@ -312,6 +312,7 @@ go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
 go server/internal/assistant/sidebar core
+go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
 go server/internal/assistant/spaceborrow core
 go server/internal/assistant/spaceorder core

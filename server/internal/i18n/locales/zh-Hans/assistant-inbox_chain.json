@@ -10,8 +10,10 @@
   "tier_noise": "已折叠",
   "triaged": "分拣：{tier}",
   "triaged_urgent": "分拣：{tier}（急）",
+  "triaged_notify_only": "分拣：{tier}（仅提醒，待手动起草）",
   "triaged_detail": "{tier} · {reason}",
   "handling": "助手处理",
+  "handling_reused": "沿用同会话分身上下文",
   "sent_lark": "发了飞书消息",
   "sent_mail": "发了邮件",
   "sent_comment": "发了评论",
@@ -79,6 +81,7 @@
   "task_event_failed_start": "关联任务启动失败，需确认后续跟进",
   "task_event_blocked": "关联任务受阻，需确认后续跟进",
   "task_event_needs_owner": "关联任务等待你确认",
+  "task_event_resumed": "关联任务已恢复推进，继续跟进",
   "done_superseded": "对象已有终态，旧提醒已自动归档",
   "entity_event_terminal": "关注的外部对象{state}，需确认后续跟进"
 }

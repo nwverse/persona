@@ -760,6 +760,7 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 :root { --selection-fill: var(--comment-pending); }
 .dark { --selection-fill: var(--accent-tint); }
 ::selection { background-color: var(--selection-fill); color: var(--ink); }
+.role-activity::selection, .role-activity :where(*)::selection { background-color: var(--accent-tint); color: var(--ink); }
 /* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
    tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
    badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`

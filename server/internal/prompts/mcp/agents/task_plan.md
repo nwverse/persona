@@ -134,8 +134,7 @@ wait_seconds only observes one immediate dispatch for up to 50s: completed(reply
           },
           "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true: no writes"
+            "type": "boolean"
           },
           "work_mode": {
             "type": "string",
@@ -149,7 +148,7 @@ wait_seconds only observes one immediate dispatch for up to 50s: completed(reply
           },
           "user_requested": {
             "type": "boolean",
-            "description": "only if the user's last message asked"
+            "description": "only if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
@@ -233,7 +232,7 @@ wait_seconds only observes one immediate dispatch for up to 50s: completed(reply
           },
           "audience": {
             "type": "string",
-            "description": "autonomous for caller, human for owner review",
+            "description": "autonomous: caller; human: owner review",
             "enum": [
               "human",
               "autonomous"
@@ -267,7 +266,8 @@ wait_seconds only observes one immediate dispatch for up to 50s: completed(reply
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"]
+            "enum": ["standard", "fast", "ultrafast"],
+            "description": "speed: standard/fast/ultrafast"
           },
           "effort": {
             "type": "string",
