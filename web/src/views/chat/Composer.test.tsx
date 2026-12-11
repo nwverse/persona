@@ -8,6 +8,8 @@ import { clearConversationDeletions, rememberConversationDeleted } from "../../l
 import { applyAssistantDictationConfig } from "../../lib/dictation-config";
 import { loadPages } from "../../lib/lazy-page";
 import { addQuote, getQuotes, parseQuotes, sendDraft, setQuotes, splitQuotes, storedQuotes } from "../../lib/drafts";
+import { addContext, newContext, removeContext } from "../../lib/links";
+import { addComposerPasted, getComposerPasted, removeComposerPasted } from "../../lib/composer-pasted";
 import { toast } from "../../ui/atoms";
 import { Composer, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
@@ -633,10 +635,12 @@ describe("Composer files", () => {
     expect(strip()).toBeNull();
   });
 
-  it("stages comments with pictures and files and gives a message quote its own row", async () => {
+  it("stages pictures and files first, then the quote, then the comments, each on a row of its own (#29430)", async () => {
     const draftKey = "a";
+    const area = () => host.querySelector<HTMLElement>("[data-composer-staged-area]")!;
     const strip = () => host.querySelector("[data-composer-attachments]")!;
     const comments = () => host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
+    const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
     const comment = { id: "note", text: "Selected words", comment: { body: "Add this detail" } };
     renderOn(draftKey);
     try {
@@ -646,20 +650,25 @@ describe("Composer files", () => {
       await until(() => expect(tiles()).toHaveLength(1));
       await until(() => expect(comments()).not.toBeNull());
 
-      const quoteSlot = comments().closest("[data-quotes]")?.parentElement;
-      expect(quoteSlot?.parentElement).toBe(strip());
-      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
-      expect(strip().classList.contains("flex-wrap")).toBe(true);
+      // the attachments are the area's first row; the references come after it and never share it
+      expect(area().firstElementChild?.firstElementChild).toBe(strip());
+      expect(strip().contains(comments())).toBe(false);
+      expect(before(strip(), comments())).toBe(true);
       expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
       expect(tiles()[0].parentElement).toBe(strip());
+      // one comment: the list is the bar's heading, not a line of its own
+      expect(comments().closest("[data-comment-chip-row]")?.querySelector("[data-reference-heading]")?.contains(comments())).toBe(true);
 
       act(() => comments().click());
       expect(comments().getAttribute("aria-expanded")).toBe("true");
       act(() => void addQuote(draftKey, { text: "A message quote that needs its own row" }));
-      expect(quoteSlot?.classList.contains("w-full")).toBe(true);
+      const quoteBar = () => host.querySelector("[data-quote-bar]");
+      expect(quoteBar()).not.toBeNull();
+      expect(before(strip(), quoteBar()!)).toBe(true);
+      expect(before(quoteBar()!, comments())).toBe(true);
       expect(comments().getAttribute("aria-expanded")).toBe("true");
-      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-quote.remove")}"]`)!.click());
-      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
+      act(() => area().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-quote.remove")}"]`)!.click());
+      expect(quoteBar()).toBeNull();
       expect(document.activeElement).toBe(box());
       expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
 
@@ -669,6 +678,44 @@ describe("Composer files", () => {
       expect(comments().closest("[data-quotes]")).not.toBeNull();
     } finally {
       act(() => setQuotes(draftKey, []));
+    }
+  });
+
+  it("keeps one order with every kind staged: attachments, chips, forwards, the quote, comments, pasted text (#29430)", async () => {
+    const draftKey = "a";
+    const comments = Array.from({ length: 4 }, (_, i) => ({ id: `note-${i}`, text: `Words ${i}`, comment: { body: `Note ${i}` } }));
+    const context = newContext("context", "A reply", "", "Context words");
+    const forward = { ...newContext("forward", "Claude", "", "Forwarded words"), attrs: { author: "Claude" } };
+    renderOn(draftKey);
+    try {
+      act(() => {
+        setQuotes(draftKey, comments);
+        addContext(draftKey, context);
+        addContext(draftKey, forward);
+        addComposerPasted(draftKey, "pasted ".repeat(400));
+      });
+      act(() => void addQuote(draftKey, { text: "The message quote" }));
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      const marks = ["[data-composer-attachments]", "[data-context-chips]", "[data-forward-bar]", "[data-quote-bar]", "[data-comment-chip-row]", "[data-pasted-chip]"];
+      await until(() => marks.forEach((m) => expect(host.querySelector(m), m).not.toBeNull()));
+      const shown = marks.map((m) => host.querySelector(m)!);
+      shown.slice(1).forEach((el, i) => expect(shown[i].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING, marks[i + 1]).toBeTruthy());
+      // all of it sits above the field, inside the area that scrolls past its cap
+      const area = host.querySelector("[data-composer-staged-area]")!;
+      shown.forEach((el) => expect(area.contains(el)).toBe(true));
+      expect(area.compareDocumentPosition(box()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // past three comments the bar's heading says how many more the list holds
+      expect(host.querySelector("[data-comment-chip]")!.textContent).toContain(t("chat-comments.more", { count: 1 }));
+      expect(host.querySelectorAll("[data-comment-preview]")).toHaveLength(3);
+    } finally {
+      act(() => {
+        setQuotes(draftKey, []);
+        removeContext(draftKey, context.id);
+        removeContext(draftKey, forward.id);
+        for (const b of getComposerPasted(draftKey)) removeComposerPasted(draftKey, b.id);
+      });
     }
   });
 
