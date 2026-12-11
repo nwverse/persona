@@ -446,7 +446,10 @@ func (s *Service) validateFollowTaskTarget(ctx context.Context, itemID, currentT
 	return nil
 }
 
-func (s *Service) waitInboxTaskTerminal() { s.inbox.taskTerm.CloseAndWait() }
+func (s *Service) waitInboxTaskTerminal() {
+	s.inbox.deliveryWake.Stop()
+	s.inbox.taskTerm.CloseAndWait()
+}
 
 func followTaskID(it *InboxItem) string {
 	if it != nil && it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetTask {
