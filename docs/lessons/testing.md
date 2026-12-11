@@ -699,6 +699,10 @@ The iPhone's Add to To-Dos decoded `todos[].item` as `{"id": …}` while the hub
 
 A new `schema/wire` definition's name must be new in every language the schema generates or guards, Go included: `scripts/test/test_wire_schema.py`'s hand-copy guard reads every tracked file, so a hand-written type of the same name anywhere (`assistant.InboxHandoff`, `prompts.InboxHandoffTarget`) fails it, one hit at a time (2026-12-01, #19151). List every hit with its `hand_copies` before choosing the names.
 
+Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture checks for new Go wire fields (#29753).
+The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
+Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
+
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
 Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helper signature change can leave live-only callers uncompilable while every default test stays green. After changing such a signature, compile the whole node test package with `go test -c -tags herdrlive -o /tmp/node-live.test ./internal/node`; `-run` selects which test executes but does not reduce which source files must compile. Run the live tests themselves only on demand in an isolated herdr session, never against the working one.

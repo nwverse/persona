@@ -307,7 +307,7 @@ export function resolveWorkbenchRegion(
     if (liveVis !== undefined) {
       return {
         item,
-        visibility: liveVis,
+        visibility: item.visibilityLocked ? "pinned" : liveVis,
         source: "live",
         overridden: overriddenEntryIds.has(uIPlacementID(item.id)),
       };
@@ -316,20 +316,22 @@ export function resolveWorkbenchRegion(
     if (rec && rec.hosts.includes("web")) {
       return {
         item,
-        visibility: adoptableVisibilityOf(
-          region.id,
-          item,
-          rec.visibility,
-          projectedBucket !== undefined,
-          formFactor,
-        ),
+        visibility: item.visibilityLocked
+          ? "pinned"
+          : adoptableVisibilityOf(
+              region.id,
+              item,
+              rec.visibility,
+              projectedBucket !== undefined,
+              formFactor,
+            ),
         source: "adoptable",
         overridden: false,
       };
     }
     return {
       item,
-      visibility: bundledVisibilityOf(item, formFactor),
+      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(item, formFactor),
       source: "bundled",
       overridden: false,
     };
@@ -551,6 +553,30 @@ export function buildAdoptEntryOps(
     ops.push({ op: "set_visibility", target: { region_id: regionId, id: entryId }, visibility: desiredVisibility });
   }
   return ops;
+}
+
+/** Build an atomic adoption + reorder batch when reordering a region that still contains adoptable entries. */
+export function buildAdoptAndReorderOps(
+  snapshot: PublicPlacements,
+  regionId: UIPlacementRegionID,
+  currentOrder: readonly UIPlacementID[],
+  adoptableIds: readonly UIPlacementID[],
+  fromId: UIPlacementID,
+  toId: UIPlacementID,
+  position: "before" | "after" = "before",
+): UIPlacementEdit[] {
+  const moveOps = buildReorderOps(regionId, currentOrder, fromId, toId, position);
+  if (!moveOps.length) return [];
+  if (!adoptableIds.length) return moveOps;
+  return [
+    {
+      op: "adopt_recommendation",
+      revision: snapshot.layout.revision,
+      recommendation_digest: snapshot.recommendation.digest,
+      confirmed: adoptableIds.map((id) => ({ target: { region_id: regionId, id }, leaf: "binding" })),
+    },
+    ...moveOps,
+  ];
 }
 
 /** Build a `set_variant` edit for a server-offered region variant. */

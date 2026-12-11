@@ -58,6 +58,7 @@
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `n/a` |
 | [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
@@ -863,6 +864,27 @@
 6. **Evidence**:
    - Issues: [#26534](https://github.com/nwverse/persona/issues/26534), [#26575](https://github.com/nwverse/persona/issues/26575), [#26576](https://github.com/nwverse/persona/issues/26576)
    - Paths: `spec/fixtures/model-names/names.json`, `server/internal/modelname/modelname.go`, `server/internal/transcript/user_text.go`, `server/internal/devices/sharing.go`, `web/src/lib/model-display.ts`, `web/src/views/chat/ReplyModel.tsx`, `docs/assistant/model-config.md`
+
+### model-inheritance-catalog
+
+**Title:** Read-only model inheritance and reset previews · **Priority:** `P2` · **Kind:** `api-migration`
+
+1. **Client changes** (`api-migration`):
+   - Use `layout_version` from the selected Manager to identify the inheritance catalog.
+   - Share model roots, override counts and reset previews through the generated contract.
+   - Keep the six legacy slots, detail redirects and platform grouping compatible.
+2. **Impact**: Model Settings can explain what a use follows and preview its reset from the same Manager-owned facts on each client.
+3. **Rollout**: Clients that request the inheritance view can use version 1. An older Manager omits the version.
+4. **Client status**:
+   - **Server** (`shipped`): Projects the opt-in catalog and purpose detail from saved settings and capability snapshots.
+   - **Web** (`shipped`): Optional types and legacy-selector fixtures for the read contract.
+   - **iOS** (`shipped`): PersonaWire types and compatibility fixtures for the existing decoder and Settings grouping.
+   - **Android** (`shipped`): Generated contract and compatibility fixtures for the existing decoder and Settings grouping.
+   - **Harmony** (`n/a`): This change introduces no Harmony client reader for the opt-in catalog.
+5. **Exit bar**: The shared fixture reads through the legacy selectors and the generated types preserve verified, incompatible and unknown reset targets.
+6. **Evidence**:
+   - Issues: [#29747](https://github.com/nwverse/persona/issues/29747), [#29753](https://github.com/nwverse/persona/issues/29753)
+   - Paths: `schema/wire/model-inheritance.schema.json`, `spec/fixtures/model-inheritance/catalogs.json`, `docs/assistant/model-config.md`
 
 ### share-first-use-and-one-dialog
 

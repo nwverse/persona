@@ -29,6 +29,11 @@ final class AppController {
     private(set) var counts = CountsBook()
     private(set) var link: HubLink = .signedOut
     private(set) var sessions: [Value] = []
+    private var sidebarTrees: [Bool: Value] = [:]
+    private var sidebarTreeRead: Task<Void, Never>?
+    private var sidebarTreeRefreshPending = false
+    private var sidebarAssistantRead: Task<Void, Never>?
+    private var sidebarAssistant: ConversationSidebar.AssistantRoster?
     private(set) var sessionTerminalPlacement: UIPlacementVisibility = .pinned
     private var placementHello: UIPlacementHello?
     private var promptManagerRead: Task<Void, Never>?
@@ -43,9 +48,11 @@ final class AppController {
     }()
 
     private lazy var uiPlacements: UIPlacementReader = {
-        let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region)
+        let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region,
+                                       additionalRegions: SecondaryPlacementRegion.registrations(on: .mac))
         reader.onProjectionChanged = { [weak self] in
             guard let self else { return }
+            self.window.secondaryLayoutChanged()
             let placement = ConversationHeaderPlacement.terminal.visibility(in: self.uiPlacements.projection, on: .mac)
             guard placement != self.sessionTerminalPlacement else { return }
             self.sessionTerminalPlacement = placement
@@ -54,6 +61,7 @@ final class AppController {
         reader.onEditorChanged = { [weak self] in
             guard let self else { return }
             self.window.placementEditorChanged(self.placementEditorValue())
+            self.window.secondaryLayoutChanged()
         }
         return reader
     }()
@@ -87,7 +95,16 @@ final class AppController {
     }
 
     func start() {
-        settings.onChange = { [weak self] _ in self?.applySettings() }
+        settings.onChange = { [weak self] setting in
+            guard let self else { return }
+            if setting == MacSettings.conversationTreeSetting {
+                self.updateConversationSidebar()
+                self.refreshSidebarTree(replaceInFlight: true)
+                self.refreshSidebarAssistant()
+            } else {
+                self.applySettings()
+            }
+        }
         statusMenu.install()
         notifier.start()
         if account == nil { window.showSetup() } else { connect(); window.show(route: .persona) }
@@ -141,6 +158,8 @@ final class AppController {
     private func received(_ event: HubEvent) {
         switch event.type {
         case "hello":
+            refreshSidebarTree()
+            refreshSidebarAssistant()
             if let client, let hello = try? JSON.decoder.decode(UIPlacementHello.self, from: event.json) {
                 uiPlacements.hello(hello, write: { try await client.placements($0) }) { try await client.placements() }
                 if let previous = placementHello, previous.owner?.hubScope != hello.owner?.hubScope {
@@ -150,6 +169,10 @@ final class AppController {
                 followPromptAssistant(reconnect: true)
                 refreshPromptManagers()
             }
+        case "directions":
+            refreshSidebarTree()
+        case "assistant_settings":
+            refreshSidebarAssistant()
         case UIPlacementHello.invalidationType:
             if let change = try? JSON.decoder.decode(UIPlacementInvalidation.self, from: event.json) {
                 switch change.owner.kind {
@@ -223,12 +246,81 @@ final class AppController {
 
     func refreshSessions() {
         guard let client else { return }
-        Task { @MainActor in
+        Task { [weak self] in
             guard let data = try? await client.get("/api/v1/sessions"),
-                  case let .record(r) = (try? ValueJSON.value(data: data)) ?? .null else { return }
-            sessions = r["sessions"]?.asList ?? []
-            countsChanged()
+                  case let .record(r) = (try? ValueJSON.value(data: data)) ?? .null,
+                  let self, self.client === client else { return }
+            self.sessions = r["sessions"]?.asList ?? []
+            self.countsChanged()
+            self.updateConversationSidebar()
         }
+    }
+
+    private func refreshSidebarTree(replaceInFlight: Bool = false) {
+        guard let client else { return }
+        if sidebarTreeRead != nil, !replaceInFlight {
+            sidebarTreeRefreshPending = true
+            return
+        }
+        sidebarTreeRead?.cancel()
+        sidebarTreeRefreshPending = false
+        let requested = settings.conversationTree
+        sidebarTreeRead = Task { [weak self] in
+            let path = ConversationSidebar.treePath(expandingConversations: requested)
+            let response: Value?
+            do {
+                let value = try await ConversationSidebar.decode(client.get(path))
+                response = ConversationSidebar.isTree(value) ? value : .null
+            } catch HubError.http(status: 404, code: _, message: _) {
+                response = .null
+            } catch {
+                response = nil
+            }
+            guard let self, !Task.isCancelled, self.client === client, self.settings.conversationTree == requested else { return }
+            self.sidebarTreeRead = nil
+            if let response {
+                if response.isNull { self.sidebarTrees.removeAll() }
+                else { self.sidebarTrees[requested] = response }
+                self.updateConversationSidebar()
+            }
+            if self.sidebarTreeRefreshPending { self.refreshSidebarTree() }
+        }
+    }
+
+    private func refreshSidebarAssistant() {
+        sidebarAssistantRead?.cancel()
+        guard let client, settings.conversationTree else { return }
+        sidebarAssistantRead = Task { [weak self] in
+            guard let data = try? await client.get("/api/v1/assistant"),
+                  let metadata = try? await ConversationSidebar.decode(data), case .record = metadata,
+                  let self, !Task.isCancelled, self.client === client else { return }
+            self.sidebarAssistant = ConversationSidebar.AssistantRoster(metadata)
+            self.updateConversationSidebar()
+        }
+    }
+
+    func sidebarConversation(_ id: String) -> Value? {
+        settings.conversationTree ? sidebarAssistant?.conversation(id) : nil
+    }
+
+    func updateConversationSidebar() {
+        let projection = ConversationSidebar.project(
+            classic: sidebarTrees[false], expanded: sidebarTrees[true], enabled: settings.conversationTree,
+            sessions: sessions, current: window.currentRoute.params["sid"], assistant: sidebarAssistant
+        )
+        window.conversationsChanged(projection)
+    }
+
+    private func resetConversationSidebar() {
+        sidebarTreeRead?.cancel()
+        sidebarTreeRead = nil
+        sidebarTreeRefreshPending = false
+        sidebarAssistantRead?.cancel()
+        sidebarAssistantRead = nil
+        sidebarAssistant = nil
+        sidebarTrees.removeAll()
+        window.resetConversationSidebar()
+        updateConversationSidebar()
     }
 
     private func state(of session: Value) -> String {
@@ -252,6 +344,7 @@ final class AppController {
         socket?.stop()
         uiPlacements.reset()
         resetSavedPrompts()
+        resetConversationSidebar()
         window.showSetup()
     }
 
@@ -267,6 +360,8 @@ final class AppController {
             let account = try await Pairing(store: store).pair(link)
             uiPlacements.reset()
             resetSavedPrompts()
+            sessions = []
+            resetConversationSidebar()
             self.account = account
             client = HubClient(account: account)
             connect()
@@ -288,6 +383,7 @@ final class AppController {
         account = nil
         client = nil
         sessions = []
+        resetConversationSidebar()
         counts = CountsBook()
         countsChanged()
         window.showSetup()
@@ -300,6 +396,49 @@ final class AppController {
     func placementEditorValue() -> Value {
         let terminal = ConversationHeaderPlacement.terminal
         return .record(placementEditorValue(uiPlacements.editor(for: terminal.id), fallback: terminal.defaultVisibility(on: .mac)))
+    }
+
+    func secondaryPlacementValue(in region: SecondaryPlacementRegion) -> Value {
+        let projection = uiPlacements.currentProjection(in: region.id)
+        func value(_ action: some SecondaryPlacementAction) -> Value {
+            .string(action.visibility(in: projection, native: .pinned).rawValue)
+        }
+        switch region {
+        case .inboxList: return .record(["history": value(InboxListPlacement.history)])
+        case .agentDirectory:
+            return .record(["search": value(AgentDirectoryPlacement.search), "filters": value(AgentDirectoryPlacement.filters)])
+        default: return .null
+        }
+    }
+
+    func secondaryEditorValue() -> Value {
+        let groups: [(SecondaryPlacementRegion, String)] = [(.inboxList, "Nav.Inbox"), (.agentDirectory, "Nav.Agents")]
+        return .list(groups.map { region, title in
+            var group = placementEditorValue(uiPlacements.editor(in: region.id), fallback: .pinned)
+            group["id"] = .string(region.rawValue)
+            group["title"] = .string(title)
+            group["actions"] = .list(region.actions(on: .mac).map { action in
+                let editor = uiPlacements.editor(for: action.id, in: region.id)
+                var row = placementEditorValue(editor, fallback: action.defaultVisibility(on: .mac))
+                row["id"] = .string(action.rawValue)
+                if !editor.hasOverride { row["visibility"] = .string("default") }
+                return .record(row)
+            })
+            return .record(group)
+        })
+    }
+
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        guard let region = SecondaryPlacementRegion(rawValue: key) else { return }
+        let actions = region.actions(on: .mac)
+        guard !actions.isEmpty else { return }
+        switch choice {
+        case "retry": uiPlacements.retry()
+        case "restore": await uiPlacements.restoreDefaults(in: region.id)
+        default:
+            guard let action = actions.first(where: { $0.rawValue == id }) else { return }
+            await uiPlacements.edit(.setVisibility(UIPlacementVisibility(rawValue: choice)), entry: action.id, in: region.id)
+        }
     }
 
     func savedPromptEditorValue() -> Value {

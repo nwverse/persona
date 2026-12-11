@@ -56,6 +56,7 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 		{kb.PurposeMeetingMinutes, "api", "", "kb", "group_processing", "server", purposeOf(t, s, "kb").Fields},
 	} {
 		p, own := rows[c.id], purposeOf(t, s, c.id)
+		own.Inheritance = nil // Purpose detail also publishes the additive model hierarchy.
 		if !reflect.DeepEqual(p, own) {
 			t.Fatalf("%s listed %+v, by its id %+v", c.id, p, own)
 		}
