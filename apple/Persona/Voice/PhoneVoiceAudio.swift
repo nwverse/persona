@@ -376,6 +376,8 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
             return
         }
         guard let engine else { return }
+        // A clear's stop still running off the main actor finishes before the engine stops under it (#29298).
+        settleFlush()
         engine.stop()
         try rewire(engine)
     }
@@ -501,6 +503,8 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         guard let engine else { return }
         // Running again by itself, and at the rates it runs at: nothing to do.
         guard !engine.isRunning || newRates else { return }
+        // A clear's stop still running off the main actor finishes before the engine stops under it (#29298).
+        settleFlush()
         engine.stop()
         do {
             try rewire(engine)
@@ -572,10 +576,12 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     }
 
     #if DEBUG
-    /// Tests: a graph for `stop` to take down, with no session, engine wiring or microphone.
-    func adoptForTesting(engine: AVAudioEngine, player: AVAudioPlayerNode) {
+    /// Tests: a graph for `stop` to take down, with no session, engine wiring or microphone; `format`, the voice's to
+    /// play through it.
+    func adoptForTesting(engine: AVAudioEngine, player: AVAudioPlayerNode, format: AVAudioFormat? = nil) {
         self.engine = engine
         self.player = player
+        playFormat = format
     }
     #endif
 
@@ -750,21 +756,17 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     private func schedulePause(_ pause: TimeInterval, before stamp: VoiceMediaStamp, on player: AVAudioPlayerNode,
                                format: AVAudioFormat) {
         let now = ProcessInfo.processInfo.systemUptime
-        let holding = playout.isHolding
-        let ahead = holding ? pause : VoicePlayerClock.pauseAhead(pause, left: playerLeft(player))
+        let (ahead, held) = playout.pause(pause, left: playerLeft(player), at: now)
         let frames = Int((ahead * format.sampleRate).rounded())
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
-            return playout.paused(pause, at: now)
-        }
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
         for channel in 0..<Int(format.channelCount) { buffer.floatChannelData?[channel].update(repeating: 0, count: frames) }
         let silence = Piece(buffer: buffer, level: 0, stamp: stamp.advanced(by: -ahead))
-        if holding {
+        if held {
             for piece in playout.add(silence, frames: frames, left: nil, at: now) {
                 enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player)
             }
         } else {
-            playout.paused(pause, at: now)
             enqueue(buffer, level: 0, stamp: silence.stamp, on: player)
         }
     }

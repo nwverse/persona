@@ -753,8 +753,14 @@ box and building the stage taught:
   wrong the other way: the pause had already passed in real time while the player ran dry, so every word after it
   played late by up to the pause (on the web, 550 ms instead of 130 ms after a 500 ms pause) until the reply ended,
   pulling the pictures and the hub's real-time accounting off. The player schedules only what of the pause is still
-  ahead of it (`VoicePlayerClock.pauseAhead`; holes between 30 ms and 2 s, longer is a new timeline), and the pause is
-  no stall of the jitter buffer (`VoicePlayout.paused`).
+  ahead of it (`VoicePlayout.pause`, `VoicePlayerClock.pauseAhead`), and the pause is no stall of the jitter buffer.
+  Every hole over 30 ms inside one reply is such a pause, however long: a reply is one timeline whose times only grow
+  (5.13). Taking a hole over 2 s for a new timeline made it a stall, which raised the lead for the rest of the call and,
+  through `VoiceLeadMemory`, for the calls after it.
+- **A reconnect is a new conversation.** The extension makes a new conversation and avatar stage for every `/ws`
+  connection, so reply generations start again at 1. Keeping what a clear cut across a reconnect dropped the new
+  connection's first replies as cut: nothing was heard after an interrupt and a network handover. Every `ready` starts
+  the generation-keyed state afresh (`VoiceAvatar.newConversation`); a new avatar session within a connection does not.
 - **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
   the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
   both, read when the player is wired, or the mouth moves before the sound.
@@ -763,7 +769,9 @@ box and building the stage taught:
   hang-up: on a loaded simulator it held the main thread for 9.2 s after Interrupt Voice (timed around the call), with
   the call screen and the avatar's picture frozen on the cut reply and every socket message queued behind it. The clear
   now mutes the player, stops it on `VoiceAudioTeardown.queue` and plays what came meanwhile once it is down
-  (`PhoneVoiceAudio.flush`); a new route or engine waits for such a stop before it touches the node.
+  (`PhoneVoiceAudio.flush`); a new route or engine waits for such a stop before it touches the node, the engine's own
+  stop included (`reconfigure` and `resume` settle it first: they once stopped the engine while the player still
+  stopped). This is every voice call's player, not only the avatar's.
 - **A reply's PCM can still be playing when the avatar's next reply arrives.** The extension sends PCM ahead of time,
   and a reply begun as PCM stays PCM to its end (5.13), so the next reply's Opus can come while seconds of that PCM are
   still queued in the player. Taking "the avatar's voice came" as the end of the PCM reply brought the video back over

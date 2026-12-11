@@ -17,10 +17,9 @@ import os
 nonisolated final class VoiceOpusDecoder {
     nonisolated static let log = Logger(subsystem: "persona", category: "voice")
 
-    /// A hole in a reply's times shorter than this is not filled (a packet's own jitter).
+    /// A hole in a reply's times shorter than this is no pause (a packet's own jitter). Any longer one inside a reply is
+    /// a pause, however long: a reply is one timeline whose times only grow (5.13).
     static let gapTolerance: TimeInterval = 0.03
-    /// A hole longer than this is not a pause in a reply: nothing is filled (a packet lost for good, a new timeline).
-    static let longestGap: TimeInterval = 2
 
     /// One piece for the player: PCM16 at the output rate, where it starts on the avatar's timeline, and the pause in
     /// its reply right before it (0: none).
@@ -59,7 +58,7 @@ nonisolated final class VoiceOpusDecoder {
         var pause: TimeInterval = 0
         if let next, next.generation == packet.stamp.generation {
             let gap = Double(packet.stamp.micros - next.micros) / 1_000_000
-            if gap > Self.gapTolerance, gap < Self.longestGap { pause = gap }
+            if gap > Self.gapTolerance { pause = gap }
         } else if next != nil {
             // Another reply: the decoder starts it from silence, not from the last one's tail.
             converter?.reset()

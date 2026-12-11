@@ -1758,7 +1758,8 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
   between words) comes with the packet after it, and the player schedules as silence only what of it is still ahead of
   it (`VoicePlayerClock.pauseAhead`: the pause less what the player already spent silent waiting for it), so the words
   after it are heard the reply's lead after they come, as the hub's real-time accounting assumes, and stay on the
-  pictures' timeline; such a pause is no stall of the jitter buffer.
+  pictures' timeline; such a pause, however long within one reply, is no stall of the jitter buffer. A new connection
+  is a new conversation: the generations count from 1 again, and nothing a clear cut on the last one carries over.
 - **The clock**: the player keeps where each timed buffer starts on its timeline (`VoicePlayerClock.marks`), and reads
   the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
   timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.

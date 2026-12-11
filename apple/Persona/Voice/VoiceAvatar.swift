@@ -17,7 +17,7 @@ nonisolated enum VoiceAvatarPreference {
 
 /// What a call's avatar needs from the call (`VoiceConversation` gives it; the tests their own).
 @MainActor struct VoiceAvatarDeps {
-    /// The avatar's own socket (`/avatar/ws?token=`), to the extension the call's socket went to; nil while there is no
+    /// The avatar's own socket (`/avatar/ws?call=`), to the extension the call's socket went to; nil while there is no
     /// route.
     var open: @MainActor (_ token: String) -> (any VoiceSocket)?
     /// A text frame on the call's socket (`avatar_view`).

@@ -52,6 +52,27 @@ import Testing
         VoiceAudioTeardown.queue.sync {}
     }
 
+    /// The voice that comes while a clear still stops the player (off the main actor) waits, and plays once the player
+    /// is down, at full volume again: the clear's mute does not outlast it.
+    @Test func voiceDuringAClearPlaysOnceThePlayerIsDown() async throws {
+        let audio = PhoneVoiceAudio(session: .system)
+        let engine = StopWitness.Engine(running: true)
+        let player = StopWitness.Player(delay: 0.3)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1))
+        audio.adoptForTesting(engine: engine, player: player, format: format)
+        audio.clear()
+        #expect(player.volume == 0)
+        audio.play(.pcm(4800)) // 200 ms: the jitter buffer's lead, so it goes to the player at once
+        #expect(player.scheduled.value == 0, "nothing goes to a player while it stops")
+        try await waitUntil { player.scheduled.value > 0 }
+        #expect(player.stopped.value == .background)
+        #expect(player.scheduled.value == 1, "the voice that came meanwhile")
+        #expect(player.volume == 1, "at full volume again")
+        #expect(player.isPlaying)
+        audio.stop()
+        VoiceAudioTeardown.queue.sync {}
+    }
+
     private func waitUntil(_ done: () -> Bool) async throws {
         let deadline = Date.now.addingTimeInterval(5)
         while !done(), Date.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -67,6 +88,15 @@ private enum StopWitness {
 
     final class Engine: AVAudioEngine, @unchecked Sendable {
         let stopped = OSAllocatedUnfairLock<Place?>(initialState: nil)
+        private let runs: Bool
+
+        /// `running`: says it runs, so the voice is scheduled on its player.
+        init(running: Bool = false) {
+            runs = running
+            super.init()
+        }
+
+        override var isRunning: Bool { runs }
         override func stop() { stopped.withLock { $0 = StopWitness.here() } }
     }
 
@@ -83,6 +113,19 @@ private enum StopWitness {
         override func stop() {
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             stopped.withLock { $0 = StopWitness.here() }
+            plays.withLock { $0 = false }
+        }
+
+        /// The buffers scheduled on it, and whether it was told to play, without touching the hardware.
+        let scheduled = OSAllocatedUnfairLock(initialState: 0)
+        private let plays = OSAllocatedUnfairLock(initialState: false)
+        override var isPlaying: Bool { plays.value }
+        /// Nothing rendered yet (a real node asks its engine, which this one has none of).
+        override var lastRenderTime: AVAudioTime? { nil }
+        override func play() { plays.withLock { $0 = true } }
+        override func scheduleBuffer(_ buffer: AVAudioPCMBuffer, completionCallbackType callbackType: AVAudioPlayerNodeCompletionCallbackType,
+                                     completionHandler: AVAudioPlayerNodeCompletionHandler? = nil) {
+            scheduled.withLock { $0 += 1 }
         }
     }
 }

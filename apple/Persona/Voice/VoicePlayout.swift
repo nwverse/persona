@@ -191,11 +191,16 @@ nonisolated struct VoicePlayout<Piece> {
         return heldFrames >= leadFrames ? release() : []
     }
 
-    /// A pause `seconds` long inside a timed voice's reply (#29298, `VoicePlayerClock.pauseAhead`), scheduled as silence
-    /// beside the playout: counted with the reply's audio, so a voice that pauses is not taken for one that comes slow,
-    /// and never a stall.
-    mutating func paused(_ seconds: TimeInterval, at now: TimeInterval) {
-        arrived(seconds, at: now, left: nil)
+    /// A pause `pause` long inside a timed voice's reply (#29298: the avatar's Opus sends nothing for silence) before the
+    /// piece after it, as that piece comes with `left` to play (`VoicePlayerClock.left`): the silence to schedule first.
+    /// While the lead gathers, all of it, held with the rest (`held`: add it as a piece); otherwise only what of it is
+    /// still ahead of the player (`VoicePlayerClock.pauseAhead`), counted with the reply's audio, so a voice that pauses,
+    /// however long, is neither taken for one that comes slow nor a stall.
+    mutating func pause(_ pause: TimeInterval, left: TimeInterval?, at now: TimeInterval) -> (silence: TimeInterval, held: Bool) {
+        guard pause > 0 else { return (0, false) }
+        if isHolding { return (pause, true) }
+        arrived(pause, at: now, left: nil)
+        return (VoicePlayerClock.pauseAhead(pause, left: left), false)
     }
 
     /// What is held, to play now (`due` came); nothing is held afterwards.

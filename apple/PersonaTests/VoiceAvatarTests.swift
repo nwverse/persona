@@ -122,19 +122,21 @@ struct VoiceAvatarTests {
         #expect(abs(after.pause - 0.2) < 0.001)
         #expect(after.stamp.micros == end.micros + 200_000)
         #expect(after.pcm.contains { $0 != 0 }, "the packet's own sound, no silence before it")
-        // Another reply, or a hole too long for a pause: none.
+        // Another reply: no pause. Inside one, a hole of any length is a pause (its times only grow).
         #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 9_000_000), data: packets[6]))?.pause == 0)
-        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_000_000), data: packets[7]))?.pause == 0)
+        let long = try #require(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_000_000), data: packets[7])))
+        #expect(long.pause > 2.9 && long.pause < 3, "a 3 s pause is a pause: \(long.pause)")
         decoder.reset()
         #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_500_000), data: packets[8]))?.pause == 0)
         #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 13_000_000), data: Data())) == nil,
                 "an empty packet")
     }
 
-    /// A pause in the avatar's reply (Opus DTX) plays at its time: the words after a 500 ms pause are heard the reply's
-    /// lead after they come, as at its start, not the pause later; it is no stall and raises no lead. The player here
-    /// runs in real time from its first piece, and the packets come at their times, 20 ms each, as `PhoneVoiceAudio`
-    /// schedules them (`VoicePlayerClock.pauseAhead`, `VoicePlayout.paused`).
+    /// A pause in the avatar's reply (Opus DTX) plays at its time: the words after a 500 ms pause, and after a 2.5 s one,
+    /// are heard the reply's lead after they come, as at its start, not the pause later; neither is a stall nor raises
+    /// the lead (for this call or, through `VoiceLeadMemory`, the next). The player here runs in real time from its first
+    /// piece and the packets come at their times, 20 ms each; what to schedule for a pause is `VoicePlayout.pause`, as
+    /// `PhoneVoiceAudio.schedulePause` asks it.
     @Test func aPauseKeepsTheRepliesLead() throws {
         struct Piece { var ms: Int; var seconds: TimeInterval }
         var playout = VoicePlayout<Piece>(rate: 24000)
@@ -151,18 +153,18 @@ struct VoiceAvatarTests {
         }
         playout.replyBegan()
         let times = Array(stride(from: 0, to: 1000, by: 20)) + Array(stride(from: 1500, to: 2000, by: 20))
+            + Array(stride(from: 4500, to: 5000, by: 20))
         var end: Int?
         for ms in times {
             let now = Double(ms) / 1000
-            let pause = end.map { Double(ms - $0) / 1000 } ?? 0
-            if pause > VoiceOpusDecoder.gapTolerance {
-                if playout.isHolding {
-                    let silence = Piece(ms: ms - Int((pause * 1000).rounded()), seconds: pause)
-                    for ready in playout.add(silence, frames: Int(pause * 24000), left: nil, at: now) { put(ready, at: now) }
-                } else {
-                    let ahead = VoicePlayerClock.pauseAhead(pause, left: clock.left(rendered: rendered(now)))
-                    playout.paused(pause, at: now)
-                    if ahead > 0 { put(Piece(ms: ms - Int((ahead * 1000).rounded()), seconds: ahead), at: now) }
+            let gap = end.map { Double(ms - $0) / 1000 } ?? 0
+            if gap > VoiceOpusDecoder.gapTolerance {
+                let (silence, held) = playout.pause(gap, left: clock.left(rendered: rendered(now)), at: now)
+                let piece = Piece(ms: ms - Int((silence * 1000).rounded()), seconds: silence)
+                if held {
+                    for ready in playout.add(piece, frames: Int(silence * 24000), left: nil, at: now) { put(ready, at: now) }
+                } else if silence > 0 {
+                    put(piece, at: now)
                 }
             }
             for ready in playout.add(Piece(ms: ms, seconds: 0.02), frames: 480, left: clock.left(rendered: rendered(now)), at: now) {
@@ -171,13 +173,15 @@ struct VoiceAvatarTests {
             end = ms + 20
         }
         let lead = try #require(late[0])
-        let afterPause = try #require(late[1500])
         #expect(lead > 0.15 && lead < 0.25, "the reply's lead: \(lead) s")
-        #expect(abs(afterPause - lead) < 0.005, "after a 500 ms pause \(afterPause) s late, the reply's lead \(lead) s")
-        #expect(abs(try #require(late[1980]) - lead) < 0.005, "and to the reply's end")
-        #expect(playout.stalls == 0, "a pause is no stall")
+        for ms in [1500, 1980, 4500, 4980] {
+            let heard = try #require(late[ms])
+            #expect(abs(heard - lead) < 0.005, "at \(ms) ms, after a pause: \(heard) s late, the reply's lead \(lead) s")
+        }
+        #expect(playout.stalls == 0, "a pause, even of 2.5 s, is no stall")
         #expect(playout.leadNow == VoicePlayout<Piece>.lead, "nor raises the lead")
-        // Without it (all of the pause as silence) the words after it were 300 ms later still.
+        #expect(playout.lead.level == 0, "nor what the next call starts from")
+        // Without it (all of a pause as silence) the words after the first were 300 ms later still.
         #expect(abs(VoicePlayerClock.pauseAhead(0.5, left: -0.32) - 0.18) < 1e-9)
         #expect(VoicePlayerClock.pauseAhead(0.1, left: 0.12) == 0.1, "a pause the player still had the lead for: all of it")
         #expect(VoicePlayerClock.pauseAhead(0.5, left: -0.7) == 0, "a pause the player waited out: none")
@@ -294,6 +298,19 @@ struct VoiceAvatarTests {
         #expect(!cutToo)
         s.reset()
         #expect(s.queue.isEmpty && s.cut == 6, "what a clear cut stays cut")
+    }
+
+    /// The pictures kept waiting are bounded in time (the voice's longest lead and a little more), not in number: a
+    /// reply whose voice a raised lead holds 3.5 s back still has its first pictures when that voice plays.
+    @Test func picturesWaitAsLongAsTheVoiceCanBeHeldBack() {
+        var s = VoiceAvatarSchedule<Int>()
+        for i in 0..<100 { s.add(stamp(1, Int64(i) * 40), i) }
+        #expect(s.queue.count == 100, "3.96 s of a 25 fps reply: all kept")
+        #expect(s.next(voice: stamp(1, 0), at: 0).show?.picture == 0, "its first picture shows with its voice")
+        for i in 100..<130 { s.add(stamp(1, Int64(i) * 40), i) }
+        let span = (s.queue.last?.stamp.micros ?? 0) - (s.queue.first?.stamp.micros ?? 0)
+        #expect(span <= Int64(VoiceAvatarSchedule<Int>.aheadMost * 1_000_000), "past the bound the oldest go")
+        #expect(s.queue.last?.picture == 129)
     }
 
     // MARK: When the video comes
@@ -706,6 +723,31 @@ struct VoiceAvatarTests {
         rig.audio.playhead = VoiceMediaStamp(generation: 1, micros: 40000)
         #expect(avatar.picture() == nil, "nothing of the old connection's video")
         #expect(avatar.schedule.queue.isEmpty)
+        call.end(.user)
+    }
+
+    /// The review's probe (#29467), kept: a clear on one connection never silences the next, whose replies count from 1.
+    @Test func aClearBeforeAReconnectDoesNotSilenceTheNextConnection() async throws {
+        let rig = VoiceRig()
+        let call = rig.call(surface: .call)
+        await call.begin()
+        let socket = try #require(rig.socket)
+        func ready(_ token: String) -> String {
+            #"{"type":"ready","protocol":2,"features":["target","avatar"],"input_rate":16000,"output_rate":24000,"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"live","token":"\#(token)"}}"#
+        }
+        socket.deliver(ready(Self.token))
+        let packets = try Synthetic.opus(seconds: 0.06)
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 0), data: packets[0])))
+        socket.deliver(#"{"type":"clear","gen":3}"#)
+        #expect(call.avatar?.cut == 3)
+        socket.drop()
+        await rig.advance(1, sleepers: 2)
+        await rig.waitUntil { rig.sockets.count == 2 }
+        let next = try #require(rig.socket)
+        next.deliver(ready("fedcba9876543210fedcba9876543210"))
+        let before = rig.audio.stamped.count
+        next.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 0), data: packets[1])))
+        #expect(rig.audio.stamped.count == before + 1, "the new connection's reply 1 must be heard; cut is still \(call.avatar?.cut ?? 0)")
         call.end(.user)
     }
 

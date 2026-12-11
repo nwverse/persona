@@ -151,12 +151,19 @@ Every state's frames are decoded once, off the main actor, when the call screen 
 ## The avatar's video (#29298)
 
 A call whose voice extension has a talking-head avatar (protocol: `docs/assistant/voice.md` 5.13; the app's side:
-"6.13 The avatar on the call screen") shows the avatar's video in the assistant's place. While its pictures show it is large (`CallAvatar.stage`,
-`CallScreen.videoSide`): a square as wide as the page less its margins and as tall as the name, the line and the
-caption leave (the caption then keeps two lines' room, `Theme.Call.captionLinesFilmed`, instead of four), at most `Theme.Size.callVideoMax` (never stretched; the call screen is the iPhone's, in portrait), the whole picture in it
-(aspect-fit, the face never cut) with `Theme.Radius.panel` continuous corners; the words move down under it and the
-controls never move (the middle's height is the page's). The size change animates (`Theme.Motion.layout`); with Reduce
-Motion the round head and the video cross-fade. Every other time the round head stays, unchanged. Only a system call (`.call`) offers it: its `start` carries `avatar: {video: ["h264"], audio: ["opus"]}`, and
+"6.13 The avatar on the call screen") shows the avatar's video in the assistant's place. While its pictures show it is
+large (`CallAvatar.stage`, `CallScreen.videoSide`): a square as wide as the page less its margins and as tall as the
+name, the line and the caption leave (the caption then keeps two lines' room, `Theme.Call.captionLinesFilmed`, instead
+of four), at most `Theme.Size.callVideoMax` (never stretched: an iPad, turned or not, and a Pro Max get at most that),
+the whole picture in it (aspect-fit, the face never cut) with `Theme.Radius.panel` continuous corners; the words move
+down under it and the controls never move (the middle's height is the page's). The size change animates
+(`Theme.Motion.layout`), growing from the round head's place and shrinking back into it: the display layer stays
+mounted for the whole call with an avatar and fades there, so a video that goes (Show Avatar off, the avatar off) never
+passes over the name. The video only shows with motion allowed, so Reduce Motion never sees the change. While it
+shows, VoiceOver says it ("Avatar video", as a picture, or as Interrupt Voice's value while the assistant speaks); Show
+Avatar is a switch to VoiceOver. Every other time the round head stays, unchanged. The iPad has the same call screen
+for a system call placed by Siri, Shortcuts or Spotlight ("Call Persona"), a redial from Recents or an urgent call
+(its composer's phone icon is the voice chat in the app, which offers no avatar). Only a system call (`.call`) offers it: its `start` carries `avatar: {video: ["h264"], audio: ["opus"]}`, and
 only a `ready` that lists `avatar` makes anything new happen (`VoiceAvatar.negotiated`). Against an older hub the call is
 as before: no Show Avatar, no second socket, the binary frames are the extension's PCM.
 

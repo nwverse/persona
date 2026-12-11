@@ -486,12 +486,10 @@ struct CallAvatar: View {
                                        level: step.heard, box: box)
                             .opacity(large == nil ? 1 : 0)
                         ZStack {
-                            // With Reduce Motion the picture and the video cross-fade where the size would change.
                             CallAvatarPicture(look: look, assistant: assistant, agent: agent, size: face, mouth: step.mouth)
-                                .animation(reduceMotion ? Theme.Motion.state : nil) { $0.opacity(filmed ? 0 : 1) }
+                                .opacity(filmed ? 0 : 1)
                             if let video {
-                                CallAvatarFilm(avatar: video, side: large ?? face, large: large != nil, shown: filmed,
-                                               fade: reduceMotion ? Theme.Motion.state : nil)
+                                CallAvatarFilm(avatar: video, side: large ?? face, large: large != nil, shown: filmed)
                             }
                             if let mark = look.mark {
                                 CallAvatarMark(mark: mark, side: badge)
@@ -511,13 +509,18 @@ struct CallAvatar: View {
             .frame(width: large ?? box, height: large ?? box)
             .contentShape(large == nil ? AnyShape(.circle) : AnyShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous)))
         }
+        // The video only shows with motion allowed (`CallMotionPolicy`): Reduce Motion never sees this change of size.
         .animation(reduceMotion ? nil : Theme.Motion.layout, value: large)
         .buttonStyle(Press())
-        .disabled(!isButton)
         .allowsHitTesting(isButton)
-        .accessibilityHidden(!isButton)
-        .accessibilityLabel("Interrupt Voice")
-        .accessibilityHint("Stops only the voice; the work in progress carries on")
+        // Decoration while it neither stops the voice nor shows the avatar's video; the video is said (it is not the
+        // assistant's own picture), as a picture, or as the value of Interrupt Voice while the assistant speaks.
+        .accessibilityHidden(!isButton && !filmed)
+        .accessibilityLabel(isButton ? Text("Interrupt Voice") : Text("Avatar Video [Call Screen]"))
+        .accessibilityValue(isButton && filmed ? Text("Avatar Video [Call Screen]") : Text(verbatim: ""))
+        .accessibilityHint(isButton ? Text("Stops only the voice; the work in progress carries on") : Text(verbatim: ""))
+        .accessibilityRemoveTraits(isButton ? [] : .isButton)
+        .accessibilityAddTraits(isButton ? [] : .isImage)
         .accessibilityIdentifier("call-avatar")
     }
 
@@ -529,23 +532,23 @@ struct CallAvatar: View {
     }
 }
 
-/// The avatar's video in the picture's place (#29298): the display layer, mounted while the video is wanted and in front
-/// of the picture once a picture of it shows (`shown`); `large`, a rounded square with the whole picture in it (aspect-fit,
-/// the face never cut), otherwise round as the picture.
+/// The avatar's video in the picture's place (#29298): the display layer, in front of the picture once a picture of it
+/// shows (`shown`); `large`, a rounded square with the whole picture in it (aspect-fit, the face never cut), otherwise
+/// round as the picture. Mounted for the whole of a call with an avatar, its display link running only while the video
+/// is wanted: when it stops being wanted (Show Avatar off, the avatar off) it shrinks into the round head's place and
+/// fades there with the layout, rather than leaving at its large size over the name.
 private struct CallAvatarFilm: View {
     let avatar: VoiceAvatar
     let side: CGFloat
     let large: Bool
     let shown: Bool
-    /// How it fades in and out with Reduce Motion (the size then does not animate).
-    var fade: Animation?
 
     var body: some View {
-        if avatar.wanted {
+        if avatar.negotiated {
             CallAvatarVideo(avatar: avatar, runs: avatar.runs, fills: !large)
                 .frame(width: side, height: side)
                 .clipShape(large ? AnyShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous)) : AnyShape(.circle))
-                .animation(fade) { $0.opacity(shown ? 1 : 0) }
+                .opacity(shown ? 1 : 0)
                 .accessibilityHidden(true)
         }
     }

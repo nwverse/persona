@@ -120,9 +120,13 @@ struct CallAvatarSwitch: View {
                     .contentShape(.circle)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Show Avatar [Call Control]")
+            // A switch to VoiceOver ("Show Avatar, switch button, on"), whatever it looks like.
+            .accessibilityRepresentation {
+                Toggle(isOn: Binding(get: { avatar.enabled }, set: { avatar.setEnabled($0) })) {
+                    Text("Show Avatar [Call Control]")
+                }
+            }
             .accessibilityHint("Shows the assistant's talking avatar during calls")
-            .accessibilityAddTraits(on ? .isSelected : [])
             .accessibilityIdentifier("call-avatar-switch")
             .accessibilityShowsLargeContentViewer {
                 ThemedIcon(Theme.Icon.callAvatarVideo)

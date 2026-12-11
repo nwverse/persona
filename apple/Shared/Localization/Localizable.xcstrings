@@ -40043,6 +40043,30 @@
       },
       "extractionState": "manual"
     },
+    "Avatar Video [Call Screen]": {
+      "comment": "VoiceOver: the call screen's avatar while it shows the avatar's live video (#29298).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avatar video"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アバター映像"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字人视频"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Avatar [Agent Row Style]": {
       "extractionState": "manual",
       "localizations": {

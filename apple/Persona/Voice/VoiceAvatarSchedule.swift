@@ -20,8 +20,11 @@ nonisolated struct VoiceAvatarSchedule<Picture> {
     static var idleLag: TimeInterval { 0.12 }
     /// The idle clock catches up when it falls further behind the newest picture than this.
     static var catchUp: TimeInterval { 0.3 }
-    /// The most pictures kept waiting (three seconds of a 25 fps avatar): the oldest go first.
-    static var most: Int { 75 }
+    /// The most of the avatar's timeline kept waiting, from the oldest picture to the newest: as far as its voice can be
+    /// held back (the jitter buffer's longest lead, `VoicePlayout.raisedLeads`) and a little more, so a reply's first
+    /// pictures are still there when a raised lead plays its voice; past it the oldest go. A bound in time, not in
+    /// pictures: it holds whatever the avatar's frame rate, and no more than the voice can need.
+    static var aheadMost: TimeInterval { (VoicePlayout<Int>.raisedLeads.last ?? 2) + 0.5 }
 
     struct Frame {
         var stamp: VoiceMediaStamp
@@ -73,7 +76,8 @@ nonisolated struct VoiceAvatarSchedule<Picture> {
         } else {
             queue.append(frame)
         }
-        if queue.count > Self.most { queue.removeFirst(queue.count - Self.most) }
+        let span = Int64(Self.aheadMost * 1_000_000)
+        while let first = queue.first, let last = queue.last, last.stamp.micros - first.stamp.micros > span { queue.removeFirst() }
         newest = max(newest ?? stamp.micros, stamp.micros)
         return true
     }
