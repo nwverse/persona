@@ -36,8 +36,8 @@ interface TurnActivity {
   pendingDetach?: boolean;
 }
 
-export function explicitInput(step: TurnStep): boolean {
-  return step.type === "USER_INPUT" && (!step.source || step.source === "USER_EXPLICIT");
+export function explicitInput(step: TurnStep | null | undefined): boolean {
+  return step?.type === "USER_INPUT" && (!step.source || step.source === "USER_EXPLICIT");
 }
 
 const inputCounts = new WeakMap<readonly TurnStep[], number>();
