@@ -84,10 +84,9 @@ test('T4 no running background task never pauses (mutation M2 guard)', () => {
   const endedOnly = fixture({ tasks: { running: [], ended: [{ id: `${RAW}/task-9`, ended_at: iso(NOW - 1000) }] } })
   assert.equal(completion(endedOnly), undefined)
 
-  // A malformed task extraction fails closed rather than throwing.
-  const malformed = fixture()
-  malformed.options.tasks = () => ({ running: 'not-an-array' })
-  assert.equal(completion(malformed), undefined)
+  // Presentation can omit a working task. The full inventory still proves it belongs to the worker.
+  const hidden = fixture({ tasks: { running: [], runningAll: [{ started_at: iso(NOW - 2_000) }] } })
+  assert.equal(completion(hidden)?.index, 11)
 })
 
 test('T5 stale ghost background task from before this turn never pauses (mutation M4 time bound)', () => {

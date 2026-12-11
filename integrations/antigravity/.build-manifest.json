@@ -79,9 +79,9 @@
       "outSha256": "cdf38334c3d61d486994960cf083e489e1f263774066bade9002ab0570253a60"
     },
     "src/turn-lifecycle.ts": {
-      "srcSha256": "7ac82f2e68e6e94e7eb45b330851040e599fd9e5c0286297f38e0aa97337a2df",
+      "srcSha256": "c2041d755f2f4631035b436d5a2fa06d38c64ac1bfee631e0f7e9dcd6499ca90",
       "out": "lib/turn-lifecycle.js",
-      "outSha256": "2070ca98ddcb2837fcc356d54f3ba66556e394ffcbdd6bf14d8df388a0e31817"
+      "outSha256": "75f69d90825e5151034376e3c34ecd223df7414adedb88b9f990a1fc72a2f709"
     },
     "src/usage.ts": {
       "srcSha256": "1a7fb50749675238bb31cc9a21e700035df0d961cf9e060cbc4c4c8d26a90cbe",

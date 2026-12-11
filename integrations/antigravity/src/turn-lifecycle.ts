@@ -107,7 +107,8 @@ function canSettle(turn: TurnActivity): boolean {
 }
 
 export function completionDue(turn: TurnActivity, elapsed: number, grace: number, quiet: number) {
-  return canSettle(turn) && (quiet > 0 && elapsed >= quiet || elapsed >= grace && !!turn.streamingText.trim());
+  return canSettle(turn) && (quiet > 0 && elapsed >= quiet || elapsed >= grace && !!turn.streamingText.trim()) &&
+    !hasForegroundWork(turn);
 }
 
 interface BackgroundTasks {
@@ -156,8 +157,9 @@ export function selectForegroundCompletion(turn: TurnActivity & { inputCount: nu
     branch: turn.exportBranch,
   };
   const last = lastRelevantStep(exported.steps);
-  if (!last || !completedReply(last) || !alignedStep(last, exported, cursor)) return undefined;
-  if (hasForegroundWork(turn) && !(Date.parse(last.created_at ?? "") > (options.forceAfter ?? Infinity))) return undefined;
+  if (!last || !completedReply(last) ||
+      hasForegroundWork(turn) && !(Date.parse(last.created_at ?? "") > (options.forceAfter ?? Infinity)) ||
+      !alignedStep(last, exported, cursor)) return undefined;
 
   const streamMatches = !!stream && replyMatchesStep(last, stream);
   if (!quietDue) {
