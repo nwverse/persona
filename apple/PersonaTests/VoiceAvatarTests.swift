@@ -665,6 +665,50 @@ struct VoiceAvatarTests {
         call.end(.user)
     }
 
+    /// A new connection is a new conversation at the extension: its replies count from 1 again (5.13). What a clear cut
+    /// on the old one (reply 3) is no watermark for it: the new connection's reply 1 is heard and its pictures show by it;
+    /// the old connection's pictures still on their way never show.
+    @Test func aReconnectCountsTheRepliesAgain() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let avatar = try #require(call.avatar)
+        avatar.setSeen(true)
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        let oldDecoder = try #require(rig.decoders.last)
+        let packets = try Synthetic.opus(seconds: 0.06)
+        // Reply 3 speaks; Interrupt Voice cuts it and the extension's clear follows.
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 2_000_000), data: packets[0])))
+        oldDecoder.picture(VoiceMediaStamp(generation: 3, micros: 2_000_000))
+        call.interruptSpeech()
+        socket.deliver(#"{"type":"clear","gen":3}"#)
+        #expect(avatar.cut == 3)
+        // The connection drops; the next one is a new conversation, its replies from 1.
+        socket.drop()
+        await rig.advance(1)
+        await rig.waitUntil { rig.sockets.contains { $0 !== socket && $0.start != nil } }
+        let second = try #require(rig.sockets.last { $0 !== socket && $0.start != nil })
+        second.deliver(#"{"type":"ready","protocol":2,"features":["target","avatar"],"input_rate":16000,"output_rate":24000,"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"live","token":"fedcba9876543210fedcba9876543210"}}"#)
+        #expect(avatar.cut == 0, "the old conversation's clear is not the new one's")
+        let heard = rig.audio.stamped.count
+        second.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 0), data: packets[1])))
+        #expect(rig.audio.stamped.count == heard + 1, "the new connection's reply 1 is heard")
+        #expect(rig.audio.stamped.last?.stamp == VoiceMediaStamp(generation: 1, micros: 0))
+        #expect(rig.audio.stamped.last?.pause == 0, "nothing of the old timeline before it")
+        // Its pictures show by its voice; the old connection's late ones never do.
+        let decoder = try #require(rig.decoders.last)
+        #expect(decoder !== oldDecoder, "a video socket of the new connection's own")
+        decoder.picture(VoiceMediaStamp(generation: 1, micros: 0))
+        rig.audio.playhead = VoiceMediaStamp(generation: 1, micros: 500)
+        #expect(avatar.picture() != nil, "the new reply 1's picture shows")
+        #expect(avatar.showing)
+        oldDecoder.picture(VoiceMediaStamp(generation: 3, micros: 2_040_000))
+        oldDecoder.picture(VoiceMediaStamp(generation: 1, micros: 30000))
+        rig.audio.playhead = VoiceMediaStamp(generation: 1, micros: 40000)
+        #expect(avatar.picture() == nil, "nothing of the old connection's video")
+        #expect(avatar.schedule.queue.isEmpty)
+        call.end(.user)
+    }
+
     // MARK: H.264 in VideoToolbox
 
     @Test func theDecoderStartsAtAKeyframe() async throws {

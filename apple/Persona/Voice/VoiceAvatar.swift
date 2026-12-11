@@ -132,6 +132,7 @@ nonisolated enum VoiceAvatarPreference {
     func connected(_ ready: VoiceReady) {
         if !connected { connected = true }
         viewSent = nil
+        newConversation()
         let has = ready.features.contains(VoiceAvatarWire.feature)
         if negotiated != has { negotiated = has }
         token = has ? ready.avatar?.token : nil
@@ -141,11 +142,22 @@ nonisolated enum VoiceAvatarPreference {
             Self.log.notice("avatar: negotiated (\(said, privacy: .public))")
             let next = ready.avatar?.state ?? .starting
             if state != next { state = next }
-            // A new connection is a new session on a timeline of its own.
-            schedule.reset()
-            restPicture = nil
         }
         update()
+    }
+
+    /// A new connection is a new conversation at the extension, with an avatar stage of its own: its replies count from 1
+    /// again and its times start again (5.13). Nothing keyed by the last one's generations stays: what its clears cut
+    /// (else the new one's first replies would be dropped as cut), its newest reply, the pictures held and the reply
+    /// waiting to be heard, the last idle picture, the reply whose first picture was logged, a reply as PCM. Within a
+    /// connection a new avatar session (`starting` again) goes on counting, and what a clear cut stays cut.
+    private func newConversation() {
+        schedule = VoiceAvatarSchedule()
+        restPicture = nil
+        loggedReply = nil
+        clearedAt = nil
+        voiceAsPCM = false
+        pcmReplyEnded = false
     }
 
     /// The call's connection went (a drop, a new connection, the end): the video goes with it; the next `ready` says

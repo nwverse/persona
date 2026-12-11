@@ -1273,6 +1273,9 @@ private enum VoiceRouteResult {
         // Still on hold after a reconnect: the new connection's extension hears it again, before any audio goes up.
         if held { sendHold() }
         uplink.open(rate: r.inputRate) { @Sendable pcm in socket.send(data: pcm) }
+        // A new connection is a new conversation: the avatar's replies count from 1 again and its times start again
+        // (#29298), so the decoder keeps nothing of the last one's.
+        opus?.reset()
         if opus?.outputRate != r.outputRate { opus = nil }
         avatar?.connected(r)
         lastActivity = deps.clock.now
