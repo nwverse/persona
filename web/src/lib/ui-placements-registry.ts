@@ -17,6 +17,7 @@ type Region = { id: StableID } & (
   | {
     kind: "ordered_items"; access: "editable"; owner: "ui_placements"; entries: readonly Entry[];
     migratedHosts?: readonly string[];
+    pendingEntries?: readonly StableID[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
   | { kind: "content_surface"; access: "editable"; views: "authorized"; entries?: readonly Entry[]; migratedHosts?: readonly string[] }
@@ -44,6 +45,7 @@ function managed<const ID extends StableID>(
 /**
  * The Web composition inventory, keyed by the region rows in scripts/ci/ui_placement_regions.json.
  * Pending regions describe the existing host's composition. Only migratedHosts identifies a live placements consumer.
+ * A migrated region can declare pending entries ahead of their Web host bindings.
  * Named entries represent controls or source families, such as conversation references. The host supplies the actual
  * resources, extension contributions and authorized views. Host-protected paths share one policy and stay reachable
  * through the host in both editable chrome and protected surfaces.
@@ -244,6 +246,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
         "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history"),
       migratedHosts: ["web/src/views/session/files/FileView.tsx"],
+      pendingEntries: ["core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"],
     },
   ],
   "files.workspace-tabs-and-git": [
@@ -261,6 +264,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
         "core/inbox.source-scopes"),
+      pendingEntries: ["core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"],
       migratedHosts: [
         "web/src/views/inbox/Inbox.tsx",
         "web/src/views/inbox/InboxFolders.tsx",
@@ -444,5 +448,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
 export type WebUIPlacementInventoryID = keyof typeof WEB_UI_PLACEMENT_REGISTRY;
 export type WebUIPlacementRegion = (typeof WEB_UI_PLACEMENT_REGISTRY)[WebUIPlacementInventoryID][number];
 export type WebUIPlacementRegionID = WebUIPlacementRegion["id"];
-type WebUIPlacementEntry = Extract<WebUIPlacementRegion, { entries: readonly Entry[] }>["entries"][number];
+type WebUIPlacementEntry =
+  | Extract<WebUIPlacementRegion, { entries: readonly Entry[] }>["entries"][number]
+  | Extract<WebUIPlacementRegion, { pendingEntries: readonly StableID[] }>["pendingEntries"][number];
 export type WebUIPlacementEntryID = Exclude<WebUIPlacementEntry, ManagedEntry> | Extract<WebUIPlacementEntry, ManagedEntry>["id"];
