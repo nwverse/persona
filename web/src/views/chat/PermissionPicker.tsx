@@ -90,6 +90,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
       <button
         type="button"
         data-testid="permission-picker"
+        data-ui-placement="core/composer.permission-mode"
         data-mode={mode || undefined}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
