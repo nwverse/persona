@@ -26,7 +26,6 @@ import (
 
 // Space noting keeps ordinary tasks visible and Health hidden when their computer no longer lists them; unknown stays hidden.
 
-// quietSessions: main conv1, ordinary conv2, direction lead conv_lead, Health h0 and an outside run s1.
 func quietSessions() (main, chat, lead, health, run proto.Session) {
 	main, chat = scopeSession("conv1", "Persona", ""), scopeSession("conv2", "Moving house", "")
 	lead, health = scopeSession("conv_lead", "Home", ""), scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
@@ -58,7 +57,6 @@ func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
 	return q
 }
 
-// extensionSees says which of ids GET /api/v1/todos answers an extension's token.
 func extensionSees(t *testing.T, e *todoEnv, ids ...string) map[string]bool {
 	t.Helper()
 	w := e.doAs(roleExtension, "GET", "/api/v1/todos", "")
@@ -72,8 +70,6 @@ func extensionSees(t *testing.T, e *todoEnv, ids ...string) map[string]bool {
 	return seen
 }
 
-// wantUntold fails unless an extension's GET of to-do id and of its timeline answer 503 todo_not_told_yet with
-// Retry-After, a to-do whose verdict cannot be told yet (#12216 item 12), and unless neither answer carries any of words.
 func wantUntold(t *testing.T, e *todoEnv, when, id string, words ...string) {
 	t.Helper()
 	for _, path := range []string{"/api/v1/todos/" + id, "/api/v1/todos/" + id + "/timeline"} {
@@ -87,7 +83,6 @@ func wantUntold(t *testing.T, e *todoEnv, when, id string, words ...string) {
 	}
 }
 
-// wantShown fails unless an extension's list has exactly the to-dos of shown among those of all.
 func wantShown(t *testing.T, e *todoEnv, when string, all []Todo, shown ...Todo) {
 	t.Helper()
 	ids := make([]string, len(all))
@@ -396,8 +391,6 @@ func (c *backfillTimers) fire() {
 	}
 }
 
-// keeps says which of ids the profile has the assistant's computer list however quiet, once the backfill's read of the
-// to-dos a profile sets off (spaceBackfillScanSoon) is done.
 func keeps(t *testing.T, s *Service, ids ...string) map[string]bool {
 	t.Helper()
 	s.profile(context.Background(), []TaskView{}, &TodoReport{})
