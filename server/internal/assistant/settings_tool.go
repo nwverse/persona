@@ -462,15 +462,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.task_lessons", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.taskLessons(ctx)), nil },
 			set: s.setTaskLessons},
-		{Setting: settings.ManagerEntry("assistant.accept_goal_landing_check", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.acceptGoalLandingCheckOn(ctx)), nil },
-			set: s.setAcceptGoalLandingCheck},
-		{Setting: settings.ManagerEntry("assistant.accept_unlanded_followup_required", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.acceptUnlandedFollowupOn(ctx)), nil },
-			set: s.setAcceptUnlandedFollowupRequired},
-		{Setting: settings.ManagerEntry("assistant.handoff_requires_structure", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.handoffStructureRequiredOn(ctx)), nil },
-			set: s.setHandoffRequiresStructure},
+		s.offByDefaultBoolSetting("assistant.accept_goal_landing_check", "assistant-settings_tool.change_accept_goal_landing_check", getSet, func(v *Settings) **bool { return &v.AcceptGoalLandingCheck }),
+		s.offByDefaultBoolSetting("assistant.accept_unlanded_followup_required", "assistant-settings_tool.change_accept_unlanded_followup_required", getSet, func(v *Settings) **bool { return &v.AcceptUnlandedFollowupRequired }),
+		s.offByDefaultBoolSetting("assistant.handoff_requires_structure", "assistant-settings_tool.change_handoff_requires_structure", getSet, func(v *Settings) **bool { return &v.HandoffRequiresStructure }),
 		{Setting: settings.ManagerEntry("assistant.memory_dreaming", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.memoryDreaming(ctx)), nil },
 			set: s.setMemoryDreaming},
@@ -1862,27 +1856,6 @@ func (s *Service) setTaskLessons(ctx context.Context, v json.RawMessage) (*ownCh
 		return i18n.T(l, "assistant-settings_tool.change_task_lessons", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.TaskLessons },
 		"assistant.task_lessons is %v from the next accepted task and the next new Agent on (lessons already learned stay on the project's page).")
-}
-
-func (s *Service) setAcceptGoalLandingCheck(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.acceptGoalLandingCheckOn, "assistant.accept_goal_landing_check is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_accept_goal_landing_check", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AcceptGoalLandingCheck },
-		"assistant.accept_goal_landing_check is %v from the next task review on.")
-}
-
-func (s *Service) setAcceptUnlandedFollowupRequired(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.acceptUnlandedFollowupOn, "assistant.accept_unlanded_followup_required is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_accept_unlanded_followup_required", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AcceptUnlandedFollowupRequired },
-		"assistant.accept_unlanded_followup_required is %v from the next task review on.")
-}
-
-func (s *Service) setHandoffRequiresStructure(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.handoffStructureRequiredOn, "assistant.handoff_requires_structure is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_handoff_requires_structure", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.HandoffRequiresStructure },
-		"assistant.handoff_requires_structure is %v from the next task review on.")
 }
 
 func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ownChange, error) {
