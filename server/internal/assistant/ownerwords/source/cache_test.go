@@ -2,12 +2,14 @@ package source
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func finishTestScan(r *Reader, n int, bytes int, limited bool) *ownerScan {
@@ -21,14 +23,17 @@ func finishTestScan(r *Reader, n int, bytes int, limited bool) *ownerScan {
 	return sc
 }
 
-func TestOwnerCacheRejectsOversizedAndLimitedScans(t *testing.T) {
+func TestOwnerCacheMovesOversizedAndLimitedScansToHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := New(nil)
 		defer r.Close()
 		finishTestScan(r, 0, ownerRetainBytes+1, false)
 		finishTestScan(r, 1, 32, true)
-		if len(r.scans) != 0 || r.timer != nil {
-			t.Fatalf("oversized/limited results retained: %d", len(r.scans))
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.scans) != 0 || len(r.handoffs) != ownerHandoffMax || r.timer == nil {
+			t.Fatalf("oversized/limited results did not get one handoff: scans=%d handoffs=%d timer=%v",
+				len(r.scans), len(r.handoffs), r.timer)
 		}
 	})
 }
@@ -122,7 +127,7 @@ func TestOwnerCacheStopsAndCancelsReads(t *testing.T) {
 		}()
 		r.Close()
 		synctest.Wait()
-		if !r.closed || len(r.scans) != 0 || r.timer != nil || ctx.Err() == nil {
+		if !r.closed || len(r.scans) != 0 || len(r.handoffs) != 0 || r.timer != nil || ctx.Err() == nil {
 			t.Fatal("service shutdown did not release the reader")
 		}
 		r.Close()
@@ -150,4 +155,74 @@ func TestOwnerModuleUsesSynchronousStopHook(t *testing.T) {
 			t.Fatalf("stop hook did not close reader: %v, %v", ok, err)
 		}
 	})
+}
+
+func TestOwnerHandoffRenewalNeverExtendsPastAbsoluteAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(nil)
+		defer r.Close()
+		key := ownerScanKey{from: ownerT0}
+		sc := finishTestScan(r, 0, ownerRetainBytes+1, false)
+		for range 4 {
+			time.Sleep(2 * time.Minute) // sleep-ok: advances only the synctest clock, never wall time
+			got, err := r.scanCached(context.Background(), key, func() []ownerTarget {
+				t.Fatal("a renewed handoff listed the fleet again")
+				return nil
+			})
+			if err != nil || got != sc {
+				t.Fatalf("handoff retry: %v %v", got, err)
+			}
+		}
+		// Repeated use renewed the idle lease through minute 8; the absolute deadline is minute 10.
+		time.Sleep(3 * time.Minute) // sleep-ok: advances only the synctest clock, never wall time
+		synctest.Wait()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.handoffs) != 0 {
+			t.Fatal("a handoff outlived its absolute age because callers kept renewing it")
+		}
+	})
+}
+
+func TestOwnerTimedOutCallerRetriesAndPagesFromHandoff(t *testing.T) {
+	from := ownerT0
+	hold := make(chan struct{})
+	h := (&fakeHost{owners: true,
+		machines: []fakeMachine{{id: "mac", name: "Mac", reachable: true,
+			sessions: []proto.Session{{SessionID: "s", Title: "S", UpdatedAt: from.Add(time.Hour)}}}},
+		pages: &ownerPages{items: map[string][]proto.Item{
+			"mac/s": {ownerText(1, from.Add(time.Minute), "A complete owner line for the retry test.")},
+		}, hold: hold},
+		senders: map[string]func(proto.SendersRequest) (proto.SendersResult, error){"mac": completeSearch},
+	}).start(t)
+	r := New(h)
+	defer r.Close()
+	r.retainBytes = 1 // force the finished scan into the handoff without a large fixture
+	key := ownerScanKey{from: from, until: from.Add(24 * time.Hour)}
+	targets := func() []ownerTarget { return r.targets(context.Background(), from) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := r.scanCached(ctx, key, targets); !errors.Is(err, errStillReading) {
+		t.Fatalf("the first call did not time out into the background read: %v", err)
+	}
+	r.mu.Lock()
+	sc := r.scans[key]
+	r.mu.Unlock()
+	if sc == nil {
+		t.Fatal("the background scan is missing")
+	}
+	close(hold)
+	<-sc.done
+
+	reads := h.pages.calls.Load()
+	for range 2 { // the timed-out caller's retry and the following page request
+		got, err := r.scanCached(context.Background(), key, targets)
+		if err != nil || got != sc {
+			t.Fatalf("retry did not reuse the handoff: got %p want %p, err %v", got, sc, err)
+		}
+	}
+	if h.pages.calls.Load() != reads {
+		t.Fatalf("the handoff reread the fleet: %d page calls before, %d after", reads, h.pages.calls.Load())
+	}
 }

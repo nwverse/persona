@@ -172,6 +172,11 @@ type ownerScan struct {
 	cancel     context.CancelFunc
 	limited    bool
 	bytes      int
+	readPeak   int // largest page payload held by the in-flight semaphore, for tests and diagnostics
+	// handoffUntil is the absolute end of an oversized result's short second life. Renewing its idle lease never
+	// moves this deadline. Both fields are read under Reader.mu once the scan has finished.
+	handoffIdle  time.Time
+	handoffUntil time.Time
 }
 
 // ownerGap is one entry of unread or incomplete: the computer it is about and the words a result gives it.
@@ -215,16 +220,20 @@ type Host interface {
 // Reader answers owner_messages over its host, keeping the last few reads so the pages of one answer come from one
 // read. The zero Reader is not one: New makes it.
 type Reader struct {
-	host   Host
-	mu     sync.Mutex
-	scans  map[ownerScanKey]*ownerScan
-	timer  *time.Timer
-	closed bool
-	reads  sync.WaitGroup
+	host        Host
+	mu          sync.Mutex
+	scans       map[ownerScanKey]*ownerScan
+	handoffs    map[ownerScanKey]*ownerScan
+	timer       *time.Timer
+	closed      bool
+	reads       sync.WaitGroup
+	retainBytes int // test override for ownerRetainBytes; zero uses the default
 }
 
 // New is a Reader over h.
-func New(h Host) *Reader { return &Reader{host: h, scans: map[ownerScanKey]*ownerScan{}} }
+func New(h Host) *Reader {
+	return &Reader{host: h, scans: map[ownerScanKey]*ownerScan{}, handoffs: map[ownerScanKey]*ownerScan{}}
+}
 
 // Answer answers an owner_messages call with these arguments. Who may call it is the caller's to decide.
 func (r *Reader) Answer(ctx context.Context, raw json.RawMessage) (string, error) {

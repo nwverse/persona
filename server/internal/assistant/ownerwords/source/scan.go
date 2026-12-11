@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"time"
@@ -13,12 +14,13 @@ import (
 )
 
 const (
-	ownerReadPageBytes = 16 << 20
-	ownerInspectBytes  = 64 << 20
-	ownerRetainBytes   = 16 << 20
+	ownerReadPageBytes     = 16 << 20 // one raw session.items response; oversized responses stop only that session's page
+	ownerReadInFlightBytes = 64 << 20 // item payload processed at once across the fleet, returned after each page
+	ownerReadMaxItemBytes  = 1 << 20  // one item larger than this is skipped on its own
+	ownerRetainBytes       = 16 << 20 // a finished result above this is not admitted to the normal cache
 )
 
-var errOwnerPageBytes = errors.New("owner_messages: a page exceeds the fleet byte budget")
+var errOwnerPageBytes = errors.New("owner_messages: a page exceeds the response limit")
 
 // UnmarshalJSON refuses a large response before allocating its item tree; the transport still owns the raw frame.
 func (p *ownerPage) UnmarshalJSON(raw []byte) error {
@@ -35,15 +37,77 @@ type ownerReadState struct {
 	before, pages int
 	done          bool
 	err           error
+	pageTooLarge  bool // this session stopped at a page that could not be decoded or charged
+	largeItems    int  // items skipped individually for being over ownerReadMaxItemBytes
+}
+
+// ownerInflight bounds page payload being processed at once. A permit is released after the page, so it is a
+// concurrency bound, not a cumulative amount deducted from the window's read coverage.
+type ownerInflight struct {
+	mu      sync.Mutex
+	changed chan struct{}
+	used    int
+	limit   int
+	peak    int
+}
+
+func newOwnerInflight(limit int) *ownerInflight {
+	return &ownerInflight{limit: limit, changed: make(chan struct{})}
+}
+
+func (s *ownerInflight) acquire(ctx context.Context, n int) bool {
+	if s == nil || n <= 0 {
+		return true
+	}
+	for {
+		s.mu.Lock()
+		if s.used+n <= s.limit {
+			s.used += n
+			s.peak = max(s.peak, s.used)
+			s.mu.Unlock()
+			return true
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (s *ownerInflight) release(n int) {
+	if s == nil || n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.used -= n
+	if s.used < 0 {
+		s.used = 0
+	}
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+}
+
+func (s *ownerInflight) peakBytes() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peak
 }
 
 func ownerScanTargets(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages int) *ownerScan {
-	return ownerScanBounded(ctx, targets, from, until, read, offline, pages, ownerReaders, ownerInspectBytes, ownerRetainBytes)
+	return ownerScanBounded(ctx, targets, from, until, read, offline, pages, ownerReaders, ownerReadInFlightBytes, ownerReadMaxItemBytes)
 }
 
 // ownerScanBounded reads deterministic rounds: one page per active session, with a fleet-wide worker limit.
-// Responses are consumed in target order, not completion order, so budgets and equal-time evidence agree with serial reads.
-func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages, readers, inspect, retain int) *ownerScan {
+// Responses are consumed in target order, not completion order, so equal-time evidence agrees with serial reads.
+// inFlight limits the page payload processed at once and is returned page by page; maxItem skips one oversized item.
+func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages, readers, inFlight, maxItem int) *ownerScan {
 	ctx, cancel := context.WithTimeout(ctx, ownerReadTimeout)
 	defer cancel()
 	sc := &ownerScan{}
@@ -57,7 +121,8 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 		}
 	}
 	used := map[string]int{}
-	for !sc.limited && ctx.Err() == nil {
+	slots := newOwnerInflight(inFlight)
+	for ctx.Err() == nil {
 		var round []int
 		for i := range states {
 			s := &states[i]
@@ -69,7 +134,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 		if len(round) == 0 {
 			break
 		}
-		for start := 0; start < len(round) && !sc.limited && ctx.Err() == nil; start += readers {
+		for start := 0; start < len(round) && ctx.Err() == nil; start += readers {
 			batch := round[start:min(start+readers, len(round))]
 			results := make([]ownerPage, len(batch))
 			errs := make([]error, len(batch))
@@ -83,34 +148,37 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 			wg.Wait()
 			for j, i := range batch {
 				s := &states[i]
-				if sc.limited {
-					break
-				}
 				if errs[j] != nil {
 					if errors.Is(errs[j], errOwnerPageBytes) {
-						sc.limited = true
-						break
+						// The raw page could not be decoded into items, so there is no older position to continue
+						// from. Stop this session only and name the gap; other computers keep reading.
+						s.pageTooLarge, s.done = true, true
+						continue
 					}
 					if ctx.Err() == nil {
 						s.err = errs[j]
 					}
 					continue
 				}
-				n := ownerSize(results[j], inspect)
-				if n > inspect {
-					sc.limited = true
-					break
+				n := ownerSize(results[j], inFlight)
+				if n > inFlight {
+					// A decoded page over the transient share is likewise skipped for this session, not the fleet.
+					s.pageTooLarge, s.done = true, true
+					results[j] = ownerPage{}
+					continue
 				}
-				inspect -= n
+				if !slots.acquire(ctx, n) {
+					results[j] = ownerPage{}
+					continue
+				}
 				s.pages++
-				s.consume(sc, results[j], from, until, &retain)
+				s.consume(sc, results[j], from, until, maxItem)
+				slots.release(n)
 				results[j] = ownerPage{}
-				if inspect == 0 {
-					sc.limited = true
-				}
 			}
 		}
 	}
+	sc.readPeak = slots.peakBytes()
 	sc.readGaps(states)
 	sortGaps(sc.unread)
 	sortGaps(sc.incomplete)
@@ -118,7 +186,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 	return sc
 }
 
-func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time.Time, retain *int) {
+func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time.Time, maxItem int) {
 	t := s.target
 	typed := map[int]bool{}
 	for _, pos := range transcript.UserInputPositions(page.Items) {
@@ -139,6 +207,11 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 		if !it.TS.Before(until) {
 			continue
 		}
+		if maxItem > 0 && ownerSize(it, maxItem+1) > maxItem {
+			// Only this item is omitted. The page's sequence/time still advances the session's read position.
+			s.largeItems++
+			continue
+		}
 		var calls ownerEvidence
 		var lines []ownerScanned
 		if it.Kind == proto.KindToolUse {
@@ -155,13 +228,6 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 		if len(lines) == 0 && len(calls.calls) == 0 {
 			continue
 		}
-		// Charge spare slice capacity as well; this deliberately overcounts shared target strings.
-		n := 2*ownerSize(lines, *retain) + 2*ownerSize(calls.calls, *retain)
-		if n > *retain {
-			sc.limited = true
-			return
-		}
-		*retain -= n
 		sc.lines = append(sc.lines, lines...)
 		sc.evidence.calls = append(sc.evidence.calls, calls.calls...)
 	}
@@ -172,6 +238,7 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 func (sc *ownerScan) readGaps(states []ownerReadState) {
 	type counts struct {
 		total, failed, skipped int
+		largePage              int
 		name                   string
 	}
 	machines := map[string]counts{}
@@ -183,6 +250,14 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 		where := t.machineName + " / " + t.title + " (" + t.session + "): "
 		why := ""
 		switch {
+		case s.pageTooLarge:
+			if s.pages == 0 {
+				c.skipped++
+				c.largePage++
+				why = "not read (a page larger than the read limit was skipped)"
+			} else {
+				why = "not read back to the window's start (a page larger than the read limit was skipped)"
+			}
 		case s.err != nil:
 			why = s.err.Error()
 			if s.pages == 0 {
@@ -195,9 +270,6 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 			} else {
 				why = "not read back to the window's start (the read's time or page budget ran out)"
 			}
-			if sc.limited {
-				why += "; the fleet byte budget ran out"
-			}
 		}
 		if why != "" {
 			gap := ownerGap{machine: t.machine, text: where + why}
@@ -206,6 +278,10 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 			} else {
 				sc.incomplete = append(sc.incomplete, gap)
 			}
+		}
+		if s.largeItems > 0 {
+			sc.incomplete = append(sc.incomplete, ownerGap{machine: t.machine, text: where +
+				fmt.Sprintf("%d item(s) larger than the read limit were skipped", s.largeItems)})
 		}
 		machines[t.machine] = c
 	}
@@ -221,13 +297,13 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 		}
 		sc.unread = kept
 		why := "no session could be read"
-		if c.skipped == 0 {
+		switch {
+		case c.skipped == 0:
 			why = "every read failed"
-		} else if c.failed == 0 {
+		case c.failed == 0 && c.largePage == c.skipped:
+			why = "not read (a page larger than the read limit was skipped)"
+		case c.failed == 0:
 			why = "not read (the read's time or page budget ran out first)"
-		}
-		if sc.limited && c.skipped > 0 {
-			why += "; the fleet byte budget ran out"
 		}
 		sc.unread = append(sc.unread, ownerGap{machine: m, text: c.name + ": " + why})
 	}
