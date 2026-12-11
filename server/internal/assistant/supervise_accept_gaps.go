@@ -92,7 +92,6 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 	}
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }
-
 func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck) error {
 	cfg := s.settings(ctx)
 	on := func(p *bool) bool { return p != nil && *p }
