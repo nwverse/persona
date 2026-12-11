@@ -11,6 +11,7 @@ import { devicesActionsPlacementBinding } from "../views/machines/devices-action
 import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
+import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
 import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
@@ -54,6 +55,9 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/messages.workspace-toolbar:web/src/views/messages/CollabThread.tsx": messagesWorkspaceToolbarPlacementBinding,
   "core/messages.workspace-toolbar:web/src/views/messages/Messages.tsx": messagesWorkspaceToolbarPlacementBinding,
   "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
+  "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/Sidebar.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,

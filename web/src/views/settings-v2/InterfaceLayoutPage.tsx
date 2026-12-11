@@ -8,6 +8,7 @@ import { enabledNavItems, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { useShownManager } from "../../lib/manager-choice";
 import { currentRoster, managerOf, onRoster } from "../../lib/managers";
+import { getOverviewPrefs, saveOverview, useOverviewPrefs } from "../../lib/overview-cards";
 import { parse } from "../../lib/router";
 import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { SettingsV2Route } from "../../lib/settings/compat-routes";
@@ -58,6 +59,7 @@ import {
 import {
   getWorkbenchItem,
   getWorkbenchRegion,
+  OVERVIEW_SECTION_BY_PLACEMENT_ID,
   SIDEBAR_PAGE_MANAGEMENT,
   WORKBENCH_DOMAINS,
   WORKBENCH_REGIONS,
@@ -70,12 +72,17 @@ import {
 import {
   buildAdoptEntryOps,
   buildCopyScopeBatch,
+  buildOverviewMovePrefs,
+  buildOverviewResetPrefs,
+  buildOverviewStepPrefs,
+  buildOverviewVisibilityPrefs,
   buildReorderOps,
   buildResetRegionOps,
   buildSetVariantOp,
   COPY_TARGET_OPTIONS,
   hasRecommendedPrivateSavedPrompts,
   resolveEffectiveScope,
+  resolveOverviewWorkbenchRegion,
   resolvePrivateSavedPromptsRegion,
   resolveWorkbenchRegion,
   type ResolvedSavedPromptPlacement,
@@ -223,6 +230,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const privateSnapshot = usePrivateUIPlacements();
   const privateReadOnlyReason = usePrivateUIPlacementsReadOnly();
   const sidebarPrefs = useSidebarPrefs();
+  const overviewPrefs = useOverviewPrefs();
   const roster = useSyncExternalStore(onRoster, currentRoster);
   const shownManagerId = useShownManager();
   const assistantName = managerOf(roster, shownManagerId)?.name || "Persona";
@@ -352,17 +360,25 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
   const sidebarNavModified = useMemo(() => chosen(sidebarPrefs), [sidebarPrefs]);
 
-  // Project all 13 workbench regions against canonical PublicPlacements (or bundled defaults).
+  // Project all workbench regions against canonical PublicPlacements, sidebar-pages.ts, and overview-cards.ts.
   const resolvedRegions = useMemo<ResolvedWorkbenchRegion[]>(
     () =>
       WORKBENCH_REGIONS.map((region) => {
+        if (region.id === "core/overview.cards-and-sections") {
+          return resolveOverviewWorkbenchRegion(region, overviewPrefs);
+        }
         const res = resolveWorkbenchRegion(region, snapshot, effectiveScope, formFactor);
         if (region.id === "core/navigation.sidebar-pages") {
           return { ...res, modified: sidebarNavModified };
         }
         return res;
       }),
-    [effectiveScope, formFactor, sidebarNavModified, snapshot],
+    [effectiveScope, formFactor, overviewPrefs, sidebarNavModified, snapshot],
+  );
+
+  const overviewModified = useMemo(
+    () => resolvedRegions.find((r) => r.region.id === "core/overview.cards-and-sections")?.modified ?? false,
+    [resolvedRegions],
   );
 
   const regionsById = useMemo(
@@ -617,6 +633,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     if (region.id === "core/navigation.mobile-tab-bar") {
       setFormFactor("compact");
       setScene("chat");
+    } else if (region.id === "core/navigation.sidebar-conversation-menu") {
+      setScene("chat");
     } else if (region.id.startsWith("core/navigation.sidebar")) {
       setFormFactor("regular");
       setScene("chat");
@@ -782,11 +800,36 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     [runPlacementPatch],
   );
 
+  // Overview cards single-writer handlers (exclusively delegates to overview-cards.ts / `/navigation.overview`, zero ui_placements writes).
+  const handleOverviewVisibilityChange = useCallback((itemId: string, visibility: UIPlacementVisibility) => {
+    const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+    if (!section) return;
+    saveOverview(buildOverviewVisibilityPrefs(getOverviewPrefs(), section, visibility === "hidden"));
+  }, []);
+
+  const handleOverviewReorder = useCallback((itemId: string, direction: -1 | 1) => {
+    const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+    if (!section) return;
+    saveOverview(buildOverviewStepPrefs(getOverviewPrefs(), section, direction));
+  }, []);
+
+  const handleOverviewMoveItem = useCallback((fromId: string, toId: string, pos: "before" | "after") => {
+    const fromSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[fromId];
+    const toSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[toId];
+    if (!fromSection || !toSection || fromSection === toSection) return;
+    saveOverview(buildOverviewMovePrefs(getOverviewPrefs(), fromSection, toSection, pos));
+  }, []);
+
   const handleResetRegion = useCallback(
     (resolved: ResolvedWorkbenchRegion) => {
       const { region } = resolved;
       if (region.id === "core/navigation.sidebar-pages") {
         resetSidebarPrefs();
+        toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
+        return;
+      }
+      if (region.id === "core/overview.cards-and-sections") {
+        saveOverview(buildOverviewResetPrefs(getOverviewPrefs()));
         toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
         return;
       }
@@ -1064,7 +1107,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
         {/* Scene switcher */}
         <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
-          {(["chat", "files", "inbox"] as const).map((sc) => (
+          {(["chat", "files", "inbox", "overview"] as const).map((sc) => (
             <button
               key={sc}
               type="button"
@@ -1350,15 +1393,19 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     const visibleItems = showOnlyHidden ? items.filter((e) => e.visibility === "hidden") : items;
     const modes = visibilityModesFor(region);
 
+    const isOverviewCards = region.containerKind === "overview_cards";
+
     const renderActionRow = (entry: ResolvedWorkbenchItem) => {
       const { item, visibility, source } = entry;
       const isFocused = focusedItemId === item.id;
       const isLive = source === "live";
       const isAdoptable = source === "adoptable";
-      const isDraggable = isLive && canWritePlacements && liveEntryIds.length > 1;
+      const isDraggable = isOverviewCards
+        ? items.length > 1
+        : isLive && canWritePlacements && liveEntryIds.length > 1;
       const isDragging = dragId === item.id;
       const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
-      const canEditRow = canWritePlacements && (isLive || isAdoptable);
+      const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
 
       return (
         <div
@@ -1391,7 +1438,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
             const sourceId = dragId || e.dataTransfer.getData("text/plain");
             if (sourceId && sourceId !== item.id) {
               syncCanvasToRegion(region.id);
-              handleMoveItem(resolved, sourceId, item.id, dropPos ?? "before");
+              if (isOverviewCards) handleOverviewMoveItem(sourceId, item.id, dropPos ?? "before");
+              else handleMoveItem(resolved, sourceId, item.id, dropPos ?? "before");
             }
             setDragId(null);
             setDropTarget(null);
@@ -1414,11 +1462,13 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                 if (e.key === "ArrowUp") {
                   e.preventDefault();
                   syncCanvasToRegion(region.id);
-                  handleReorder(resolved, item.id, -1);
+                  if (isOverviewCards) handleOverviewReorder(item.id, -1);
+                  else handleReorder(resolved, item.id, -1);
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
                   syncCanvasToRegion(region.id);
-                  handleReorder(resolved, item.id, 1);
+                  if (isOverviewCards) handleOverviewReorder(item.id, 1);
+                  else handleReorder(resolved, item.id, 1);
                 }
               }}
             >
@@ -1467,7 +1517,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                     aria-pressed={visibility === mode}
                     onClick={() => {
                       syncCanvasToRegion(region.id);
-                      handleVisibilityChange(region, entry, mode);
+                      if (isOverviewCards) handleOverviewVisibilityChange(item.id, mode);
+                      else handleVisibilityChange(region, entry, mode);
                     }}
                   >
                     {visibilityLabelFor(region, mode)}
@@ -2159,7 +2210,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     ? canWritePrivate && privateResolved.modified
     : activeRegion.id === "core/navigation.sidebar-pages"
       ? sidebarNavModified
-      : canWritePlacements && activeResolved.modified;
+      : activeRegion.id === "core/overview.cards-and-sections"
+        ? overviewModified
+        : canWritePlacements && activeResolved.modified;
 
   const inspectorEl = (
     <section
@@ -2365,7 +2418,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                 const canResetCard =
                   region.id === "core/navigation.sidebar-pages"
                     ? sidebarNavModified
-                    : canWritePlacements && modified;
+                    : region.id === "core/overview.cards-and-sections"
+                      ? overviewModified
+                      : canWritePlacements && modified;
 
                 return (
                   <section
@@ -2629,9 +2684,11 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                 aria-label={t("settings-ui-layout.inspector_placement")}
               >
                 {visibilityModesFor(floatResolvedRegion.region).map((mode) => {
-                  const enabled =
-                    canWritePlacements &&
-                    (floatResolvedItem.source === "live" || floatResolvedItem.source === "adoptable");
+                  const isOverviewFloat = floatResolvedRegion.region.id === "core/overview.cards-and-sections";
+                  const enabled = isOverviewFloat
+                    ? true
+                    : canWritePlacements &&
+                      (floatResolvedItem.source === "live" || floatResolvedItem.source === "adoptable");
                   return (
                     <button
                       key={mode}
@@ -2641,7 +2698,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                       data-popover-vis={mode}
                       aria-pressed={floatResolvedItem.visibility === mode}
                       onClick={() =>
-                        handleVisibilityChange(floatResolvedRegion.region, floatResolvedItem, mode)
+                        isOverviewFloat
+                          ? handleOverviewVisibilityChange(floatResolvedItem.item.id, mode)
+                          : handleVisibilityChange(floatResolvedRegion.region, floatResolvedItem, mode)
                       }
                     >
                       {visibilityLabelFor(floatResolvedRegion.region, mode)}

@@ -145,7 +145,11 @@ function makeMenuItems(
     key: entry.item.id,
     label: t(entry.item.titleKey),
     icon: entry.item.icon,
-    danger: entry.item.id === "core/conversation.archive",
+    danger:
+      entry.item.id === "core/conversation.archive" ||
+      entry.item.id === "core/conversation.delete" ||
+      entry.item.id === "core/message.rewind-code" ||
+      entry.item.id === "core/message.delete",
     onSelect: () => onSelectItem(regionId, entry.item.id, triggerAnchor),
   }));
 }
@@ -172,6 +176,7 @@ export function InterfaceLayoutPreview({
 
   const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
   const sidebarConvRegion = regionsById.get("core/navigation.sidebar-conversations")!;
+  const sidebarConvMenuRegion = regionsById.get("core/navigation.sidebar-conversation-menu")!;
   const phoneTabsRegion = regionsById.get("core/navigation.mobile-tab-bar")!;
   const chatHeaderRegion = regionsById.get("core/conversation.header")!;
   const messageFooterRegion = regionsById.get("core/message.footer")!;
@@ -179,6 +184,7 @@ export function InterfaceLayoutPreview({
   const interactionRegion = regionsById.get("core/conversation.interactive-cards")!;
   const composerRegion = regionsById.get("core/composer.actions")!;
   const overlayRegion = regionsById.get("core/conversation.overlay")!;
+  const overviewCardsRegion = regionsById.get("core/overview.cards-and-sections")!;
   const fileToolbarRegion = regionsById.get("core/files.preview-toolbar")!;
   const filePreviewRegion = regionsById.get("core/files.preview")!;
   const inboxRegion = regionsById.get("core/inbox.list-toolbar")!;
@@ -489,13 +495,30 @@ export function InterfaceLayoutPreview({
               <div
                 key={chat.id}
                 className={cx(
-                  "flex items-center justify-between gap-2 rounded-row px-2 text-label text-ink-2",
+                  "flex items-center justify-between gap-1.5 rounded-row px-2 text-label text-ink-2",
                   sidebarConvRegion.variant === "compact" ? "py-1" : "py-1.5",
                   chat.active && "bg-hover-2 text-ink",
                 )}
               >
-                <span className="min-w-0 truncate">{chat.title}</span>
-                <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{chat.time}</span>
+                <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+                {chat.active ? (
+                  <button
+                    type="button"
+                    className="uil-preview-row-more"
+                    data-testid="uil-preview-conv-menu-trigger"
+                    data-active={activeRegionId === "core/navigation.sidebar-conversation-menu" ? "true" : undefined}
+                    aria-label={t("settings-ui-layout.slot_sidebar_conv_menu")}
+                    title={t("settings-ui-layout.slot_sidebar_conv_menu")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectZone("core/navigation.sidebar-conversation-menu");
+                    }}
+                  >
+                    <Icon name="more" size={12} />
+                  </button>
+                ) : (
+                  <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{chat.time}</span>
+                )}
               </div>
             ))}
           </div>
@@ -1070,6 +1093,114 @@ export function InterfaceLayoutPreview({
     </div>
   );
 
+  // ── Sidebar Conversation Context Menu Preview (floats cleanly beside sidebar row when active) ──
+  const convMenuPinned = sidebarConvMenuRegion.items.filter((e) => e.visibility === "pinned");
+  const convMenuMore = sidebarConvMenuRegion.items.filter((e) => e.visibility === "more");
+  const convMenuHidden = showHidden ? sidebarConvMenuRegion.items.filter((e) => e.visibility === "hidden") : [];
+  const convMenuVisibleEntries = [...convMenuPinned, ...convMenuMore, ...convMenuHidden];
+  const convMenuPreviewOverlay = activeRegionId === "core/navigation.sidebar-conversation-menu" && scene === "chat" ? (
+    <PreviewZone
+      regionId="core/navigation.sidebar-conversation-menu"
+      activeRegionId={activeRegionId}
+      focusedItemId={focusedItemId}
+      onSelectZone={onSelectZone}
+      className={cx(
+        "uil-conv-menu-preview",
+        formFactor === "compact" && "uil-conv-menu-preview-phone",
+        sidebarAsRail && formFactor === "regular" && "uil-conv-menu-preview-rail",
+      )}
+    >
+      <div className="uil-conv-menu-preview-card" data-testid="uil-preview-conv-menu">
+        {convMenuVisibleEntries.length === 0 ? (
+          <div className="uil-conv-menu-preview-empty">{t("settings-ui-layout.conv_menu_preview_empty")}</div>
+        ) : (
+          convMenuVisibleEntries.map((entry, idx) => {
+            const dividerBefore =
+              (convMenuPinned.length > 0 && idx === convMenuPinned.length) ||
+              (convMenuHidden.length > 0 && idx === convMenuPinned.length + convMenuMore.length) ||
+              (idx > 0 && entry.item.id === "core/navigation.conversation-delete");
+            const isDanger = entry.item.id === "core/navigation.conversation-delete";
+            return (
+              <div key={entry.item.id}>
+                {dividerBefore && <div className="uil-conv-menu-preview-div" aria-hidden="true" />}
+                <button
+                  type="button"
+                  className={cx("uil-conv-menu-preview-row", isDanger && "uil-conv-menu-preview-danger")}
+                  data-ui-placement={entry.item.id}
+                  data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                  data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/navigation.sidebar-conversation-menu", entry.item.id)}
+                >
+                  <Icon name={entry.item.icon} size={13} className="shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{t(entry.item.titleKey)}</span>
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </PreviewZone>
+  ) : null;
+
+  // ── Overview Scene Preview (live from overview-cards.ts, zero fetches) ──
+  const overviewMetricKeyFor = (id: string): string => {
+    switch (id) {
+      case "core/overview.computers":
+        return "settings-ui-layout.sample_overview_computers_metric";
+      case "core/overview.tokens":
+        return "settings-ui-layout.sample_overview_tokens_metric";
+      case "core/overview.knowledge":
+        return "settings-ui-layout.sample_overview_knowledge_metric";
+      default:
+        return "settings-ui-layout.sample_overview_persona_metric";
+    }
+  };
+  const visibleOverviewCards = overviewCardsRegion.items.filter(
+    (entry) => entry.visibility !== "hidden" || showHidden,
+  );
+  const overviewPane = (
+    <div className="uil-real-overview-pane" data-testid="uil-preview-overview">
+      <div className="uil-real-overview-head">
+        <h3 className="m-0 text-base font-semibold text-ink">{t("settings-ui-layout.overview_preview_greeting")}</h3>
+        <p className="m-0 text-label text-ink-2">{t("settings-ui-layout.overview_preview_summary")}</p>
+      </div>
+      <PreviewZone
+        regionId="core/overview.cards-and-sections"
+        activeRegionId={activeRegionId}
+        focusedItemId={focusedItemId}
+        onSelectZone={onSelectZone}
+        className="uil-overview-cards-grid"
+      >
+        {visibleOverviewCards.length === 0 ? (
+          <div className="uil-overview-preview-empty">{t("settings-ui-layout.overview_preview_empty")}</div>
+        ) : (
+          visibleOverviewCards.map((entry) => (
+            <button
+              key={entry.item.id}
+              type="button"
+              className="uil-overview-preview-card"
+              data-ui-placement={entry.item.id}
+              data-overview-preview-card={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/overview.cards-and-sections", entry.item.id)}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Icon name={entry.item.icon} size={14} className="shrink-0 text-ink-2" />
+                  <span className="truncate text-meta font-semibold text-ink">{t(entry.item.titleKey)}</span>
+                </div>
+                <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" />
+              </div>
+              <div className="text-label font-medium text-ink-2">{t(overviewMetricKeyFor(entry.item.id))}</div>
+              <div className="text-submeta text-ink-3">{t(entry.item.descKey)}</div>
+            </button>
+          ))
+        )}
+      </PreviewZone>
+    </div>
+  );
+
   // Desktop Files mirrors real Persona 3-column coexistence: [ Sidebar | Chat | Right FileView SidePanel ].
   const mainScene =
     scene === "files"
@@ -1085,13 +1216,16 @@ export function InterfaceLayoutPreview({
         : <div className="uil-real-phone-file">{filePanelBody}</div>
       : scene === "inbox"
         ? inboxPane
-        : chatPane;
+        : scene === "overview"
+          ? overviewPane
+          : chatPane;
 
   if (formFactor === "regular") {
     return (
       <div className="uil-real-desktop-shell">
         {sidebarPreview}
         {mainScene}
+        {convMenuPreviewOverlay}
       </div>
     );
   }
@@ -1107,6 +1241,7 @@ export function InterfaceLayoutPreview({
   return (
     <div className="uil-phone-frame">
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{mainScene}</div>
+      {convMenuPreviewOverlay}
       <PreviewZone
         regionId="core/navigation.mobile-tab-bar"
         activeRegionId={activeRegionId}

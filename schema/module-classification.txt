@@ -133,7 +133,7 @@ go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/channelimages core
 go server/internal/assistant/channelroute core
-go server/internal/assistant/chatsearch core
+go server/internal/chatsearch core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexq core
@@ -195,6 +195,7 @@ go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
 go server/internal/assistant/inboxvisibility core
+go server/internal/assistant/infotag core
 go server/internal/assistant/infotagwait core
 go server/internal/assistant/instprep core
 go server/internal/assistant/instprep/integration core
@@ -207,6 +208,7 @@ go server/internal/assistant/keptwatch/integration core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
 go server/internal/assistant/knowledge core
+go server/internal/assistant/larkfamily core
 go server/internal/assistant/launch core
 go server/internal/assistant/launcherkey core
 go server/internal/assistant/launcherlist core
@@ -308,6 +310,7 @@ go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
+go server/internal/assistant/suggestnext core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisequeue/integration core
 go server/internal/assistant/supervisionrole core

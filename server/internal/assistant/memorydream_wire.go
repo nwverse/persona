@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -258,8 +259,8 @@ func (s *Service) checkDreamStyleOriginBlocked(
 
 	// If durable conversation categories exist, reject any conversation carrying sensitive categories
 	// (or fail closed if the category store cannot be read).
-	if st, durable := s.store().(infoCategoryStore); durable {
-		rctx, cancel := context.WithTimeout(ctx, infoCategoryStoreTimeout)
+	if st, durable := s.store().(infotag.CategoryStore); durable {
+		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
 		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
 		cancel()
 		if catErr != nil {

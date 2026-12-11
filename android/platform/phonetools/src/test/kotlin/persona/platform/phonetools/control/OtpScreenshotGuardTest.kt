@@ -69,6 +69,28 @@ class OtpScreenshotGuardTest {
     }
 
     @Test
+    fun aBannerWithTheWholeCodeDoesNotHideTheBoxesFromTheCheck() {
+        // "Your code is 640512" at the top, and the same code typed one character per box below it.
+        val banner = element("@e1", "Your code is $code", listOf(40, 120, 1040, 220))
+        val boxes = code.mapIndexed { i, c -> element("@b$i", c.toString(), listOf(100 + i * 120, 900, 200 + i * 120, 1000)) }
+        val texts = listOf("Your code is $code") + code.map { it.toString() }
+        assertEquals(
+            "covering the banner alone would leave the code readable in the boxes",
+            ScreenshotGuardPlan.Omit(OtpScreenshotGuard.OMIT_REASON),
+            OtpScreenshotGuard.plan(screen(listOf(banner) + boxes, texts), setOf(code)),
+        )
+
+        // Boxes holding another number do not stop the banner from being covered.
+        val other = "917263"
+        val otherBoxes = other.mapIndexed { i, c -> element("@b$i", c.toString(), listOf(100 + i * 120, 900, 200 + i * 120, 1000)) }
+        val plan = OtpScreenshotGuard.plan(
+            screen(listOf(banner) + otherBoxes, listOf("Your code is $code") + other.map { it.toString() }),
+            setOf(code),
+        )
+        assertEquals(ScreenshotGuardPlan.Cover(listOf(PixelRect(16, 48, 528, 128))), plan)
+    }
+
+    @Test
     fun anElementWithoutUsableBoundsMeansOmit() {
         val field = element("@e2", code, listOf(100, 850))
         assertEquals(
