@@ -1,5 +1,7 @@
 package proto
 
+import "path/filepath"
+
 // LarkRule is one rule of the assistant's Feishu write gate (node/larkgate.go): a Lark gateway agent API call matching
 // Method ("*" for any), Path (segments; "*" one segment, "**" the rest) and, when set, the top-level fields of its
 // JSON body, gets Action: "allow" (run it), "confirm" (the user approves it on the phone first) or "deny".
@@ -78,6 +80,8 @@ type AssistantLark struct {
 	// OutboundVoiceGate propagates the active outbound voice gate mode ("advisory" or "strict") to nodes.
 	// Omitted on the wire when "off" or unset so default behavior stays unchanged.
 	OutboundVoiceGate OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	// LarkSelfDMAutoApprove enables opt-in auto-approval for strictly verified 1:1 Lark self-DM writes.
+	LarkSelfDMAutoApprove bool `json:"lark_self_dm_auto_approve,omitempty"`
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools
@@ -153,4 +157,24 @@ type GateTool struct {
 type LarkCLI struct {
 	Bin     string `json:"bin,omitempty"`
 	Profile string `json:"profile,omitempty"`
+}
+
+// ForOtherMachine returns credential-free gate configuration for another personal computer.
+// Relay gates keep their routing metadata; the CLI uses that computer's default profile.
+func (cfg AssistantLark) ForOtherMachine() AssistantLark {
+	out := AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy, LarkSelfDMAutoApprove: cfg.LarkSelfDMAutoApprove}
+	for _, g := range cfg.Gates {
+		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
+			continue
+		}
+		g.Env, g.Auth = nil, nil
+		out.Gates = append(out.Gates, g)
+	}
+	if cfg.CLI != nil {
+		out.CLI = &LarkCLI{Bin: cfg.CLI.Bin}
+		if out.CLI.Bin != "" {
+			out.CLI.Bin = filepath.Base(out.CLI.Bin)
+		}
+	}
+	return out
 }

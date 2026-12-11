@@ -528,6 +528,9 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		}
 		return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
 	}
+	if outcome, ok := n.tryAutoApproveLarkSelfDM(ctx, cfg, session, mode, origin, command, confirmWrites, gatewayTier2 != nil, v, ask, covered, bypassed); ok {
+		return outcome, nil
+	}
 	title := callTitle(cfg.Gates, ask[0])
 	ix.Kind, ix.ToolName = proto.IxPermission, cmp.Or(title, "Bash")
 	ix.GatedCommand = summarizeGatedCommand(cfg.Gates, v, command)

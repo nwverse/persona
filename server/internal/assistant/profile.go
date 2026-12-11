@@ -122,9 +122,10 @@ type Settings struct {
 	PromptWorkerSlim *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
-	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
-	ApprovalPlainExplain *bool `json:"approval_plain_explain,omitempty"`
-	CrossSpaceBorrow     *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
+	ApprovalMirrorMain    *bool `json:"approval_mirror_main,omitempty"`
+	ApprovalPlainExplain  *bool `json:"approval_plain_explain,omitempty"`
+	LarkSelfDMAutoApprove *bool `json:"lark_self_dm_auto_approve,omitempty"`
+	CrossSpaceBorrow      *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
 	// ApprovalMirrorTools replaces the write-tool allowlist for new main-conversation and direct-bot
 	// copies. Nil uses the default; an empty list disables both routes. Existing copies still finish.
 	ApprovalMirrorTools    *[]string `json:"approval_mirror_tools,omitempty"`
@@ -1302,6 +1303,7 @@ type assistantView struct {
 	ApprovalPlainExplain      bool                             `json:"approval_plain_explain"`
 	PromptWorkerSlim          bool                             `json:"prompt_worker_slim"`
 	ApprovalMirrorMain        bool                             `json:"approval_mirror_main"`
+	LarkSelfDMAutoApprove     bool                             `json:"lark_self_dm_auto_approve"`
 	ApprovalMirrorTools       []string                         `json:"approval_mirror_tools"`
 	IdleAutoCompact           bool                             `json:"idle_auto_compact"`
 	IdleAutoCompactMinutes    int                              `json:"idle_auto_compact_minutes"`
@@ -1511,6 +1513,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
 		PromptWorkerSlim:      v.promptWorkerSlimOn(),
 		ApprovalMirrorMain:    quietOn(v.ApprovalMirrorMain),
+		LarkSelfDMAutoApprove: v.LarkSelfDMAutoApprove != nil && *v.LarkSelfDMAutoApprove,
 		ApprovalMirrorTools:   approvalMirrorToolNames(v),
 		StartRequestedTasks:   quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      quietOn(v.HerdrTerminalReclaim),

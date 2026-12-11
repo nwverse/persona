@@ -68,6 +68,8 @@
   "quiet_tasks": "Notify main chat tasks in the main chat only",
   "approval_mirror_main": "Show approvals in the main chat",
   "approval_mirror_main_hint": "Approvals for changes from your other Assistant chats also appear here. Read-only requests stay in their original chat. Allow or Deny in either place answers the same request. Private chats stay private.",
+  "lark_self_dm_auto_approve": "Auto-approve Lark messages to yourself",
+  "lark_self_dm_auto_approve_hint": "Off by default. When on, skips confirmation cards only for verified 1:1 Lark direct messages to your own account. Group chats, direct messages to others, and bot chats still require approval.",
   "start_title": "Starting tasks",
   "start_requested": "Start what I asked for in the chat right away",
   "trust_title": "Remembered auto-start rules",
