@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -143,4 +144,33 @@ func (n *Node) oneShotRun(id, base, p string, st os.FileInfo, persona []string) 
 	}
 	first, last := transcriptEntrypoints(p, st)
 	return transcript.ClaudeOneShot(first) && transcript.ClaudeOneShot(last)
+}
+
+// oneShotIsProgram: a line a one-shot run of Claude Code wrote into the transcript at p of the listed session s is a
+// program's prompt, for the report of the owner's lines (ownerlines.go, #29255). The exceptions are the offline list's,
+// row by row: a runtime's row (Paseo runs the command line itself and its user types there), the desktop app's (a
+// session New Agent starts there is written by `claude -p`, #15522), a transcript a runtime names as its own (unlisted),
+// a fork Persona made (forked), and whatever Persona has a hand in (started under its state directory, or a session the
+// node keeps state for; none while that state still loads).
+func (n *Node) oneShotIsProgram(s *proto.Session, p string, unlisted, forked map[string]bool, persona []string) bool {
+	id := s.SessionID
+	if s.SourceKind == proto.SourceRuntime || s.SourceKind == proto.SourceClaudeDesktop || s.StartedByPersona ||
+		unlisted[id] || forked[id] {
+		return false
+	}
+	base := filepath.Base(filepath.Dir(p))
+	for _, prefix := range persona {
+		if strings.HasPrefix(base, prefix) {
+			return false
+		}
+	}
+	if n.state != nil {
+		if n.state.isLoading() {
+			return false
+		}
+		if _, ok := n.state.get(id); ok {
+			return false
+		}
+	}
+	return true
 }

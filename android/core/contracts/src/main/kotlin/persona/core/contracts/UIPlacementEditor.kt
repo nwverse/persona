@@ -1,6 +1,7 @@
 package persona.core.contracts
 
 import kotlinx.coroutines.flow.StateFlow
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.generated.UIPlacementAdoptRecommendation
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementConfirmation
@@ -16,6 +17,7 @@ enum class UIPlacementAccess { Loading, Ready, Saving, Unsupported, ReadOnly, Un
 data class UIPlacementEditorState(
     val snapshot: UIPlacementSnapshot? = null,
     val access: UIPlacementAccess = UIPlacementAccess.Unavailable,
+    val assistant: AssistantManagerChoice.Choice? = null,
 )
 
 enum class UIPlacementEditResult { Saved, Conflict, Unavailable, Failed }

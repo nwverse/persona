@@ -3,6 +3,7 @@ package ownerwordstest
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -171,12 +172,23 @@ func (s *Store) OwnerUtteranceCorrections(_ context.Context, limit int) ([]db.Ow
 
 // TriageTasks are Tasks, the most recently updated first, whatever the span (the fake keeps no times of its tasks;
 // db.TriageTasks holds to the span).
-func (s *Store) TriageTasks(_ context.Context, _ db.TriageTaskSpan, limit int) ([]db.TriageTask, error) {
+func (s *Store) TriageTasks(_ context.Context, span db.TriageTaskSpan, limit int) ([]db.TriageTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := slices.Clone(s.Tasks)
+	out := slices.DeleteFunc(slices.Clone(s.Tasks), func(t db.TriageTask) bool { return span.Direction != "" && t.DirectionID != span.Direction })
 	slices.SortStableFunc(out, func(a, b db.TriageTask) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	return out[:min(len(out), limit)], nil
+}
+
+// Setting reads Settings[key] into out; false when there is none.
+func (s *Store) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	raw, ok := s.Settings[key]
+	s.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, out)
 }
 
 // LatestTaskWords are each task's perTask latest linked lines, newest first.

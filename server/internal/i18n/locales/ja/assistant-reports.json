@@ -1,4 +1,5 @@
 {
+  "condition_cleared": "条件は解消しました。引き続き所有者の確認が必要です。",
   "acceptance_recheck_stale": "最新の再確認依頼を読み、その delivery_review_key を指定して承認してください。",
   "manual_terminal_resume": "エージェントのターミナルを開いて「再開」を選んでください。決定は保留中です。",
   "title": "タスクの進捗：{n} 件",
@@ -120,6 +121,7 @@
   "decision_from_hub": "Persona が {date} に{where}で開始",
   "decision_stands": "現状：{stands}",
   "decision_option": "{n}. {label}：{leads_to}",
+  "decision_executes": "default 権限モードでの書き込み可能な作業の続行を承認します。",
   "decision_option_short": "{n}. {label}",
   "decision_option_recommended": "{n}. おすすめ：{label} — {leads_to}",
   "decision_option_recommended_short": "{n}. おすすめ：{label}",

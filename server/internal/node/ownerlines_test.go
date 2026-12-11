@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -379,9 +380,13 @@ func TestOwnerMarksSayWhatTheLineCarries(t *testing.T) {
 			[]assistantwire.OwnerLineMark{assistantwire.OwnerLineMarkEnvelope}},
 	} {
 		tc.item.Role, tc.item.Kind = "user", proto.KindText
-		if got := ownerMarks(tc.item); !slices.Equal(got, tc.want) {
+		if got := ownerMarks(tc.item, false); !slices.Equal(got, tc.want) {
 			t.Errorf("ownerMarks(%+v) = %v, want %v", tc.item, got, tc.want)
 		}
+	}
+	program := proto.Item{Role: "user", Kind: proto.KindText, Text: "score the two answers"}
+	if got := ownerMarks(program, true); !slices.Equal(got, []assistantwire.OwnerLineMark{assistantwire.OwnerLineMarkProgram}) {
+		t.Errorf("a program's prompt: ownerMarks = %v, want program", got)
 	}
 }
 
@@ -630,5 +635,161 @@ func TestOwnerLinesTellAReworkFromTheOwnersTyping(t *testing.T) {
 		if src, why, skip := source.ReportedLine(l); skip || src != want {
 			t.Errorf("%s (%q): the manager judges it %q (%s), want %q", item, l.Text, src, why, want)
 		}
+	}
+}
+
+// olRun is a line as Claude Code writes it for a run of its command line (`claude -p`, entrypoint sdk-cli; the fields of
+// a real run's prompt, its ids made up), or for a terminal session (entrypoint cli) when typed.
+func olRun(uuid string, at time.Time, text, entrypoint string, typed bool) string {
+	source, origin := "sdk", "sdk"
+	if typed {
+		source, origin = "typed", "human"
+	}
+	b, _ := json.Marshal(map[string]any{"parentUuid": nil, "isSidechain": false, "promptId": "prompt-" + uuid, "type": "user",
+		"message": map[string]any{"role": "user", "content": text}, "uuid": uuid, "timestamp": at.Format(time.RFC3339Nano),
+		"permissionMode": "bypassPermissions", "promptSource": source, "turnOrigin": origin, "userType": "external",
+		"entrypoint": entrypoint, "cwd": "/code/judge", "sessionId": olReceiver, "version": "2.1.321"})
+	return string(b)
+}
+
+// A replay script asked a judge model about each case with `claude -p` (#29255): the run's prompt is a typed turn with
+// no mark of another sender, so the manager kept it as the owner's. Its own line says sdk-cli, and the node now marks it
+// program, which the manager reads as another sender's. A line the owner typed when they went on with the run in a
+// terminal (`claude -c`, entrypoint cli) is not marked, nor is a one-shot line in a session where that entrypoint is the
+// owner's (a runtime's row, the desktop app's: ownerRow.program false).
+func TestOwnerLinesMarkAProgramsOneShotPrompt(t *testing.T) {
+	f := newOwnerLinesFixture(t, olReceiver, olSender)
+	f.rows[0].program = true // a transcript no runtime, desktop app or Persona runs
+	f.round()
+	t1 := f.clock.Add(time.Second)
+	f.append(olReceiver,
+		`{"type":"queue-operation","operation":"enqueue","timestamp":"`+t1.Format(time.RFC3339Nano)+`","sessionId":"`+olReceiver+`","content":"You are the judge: score answers X and Y."}`,
+		olRun("p1", t1, "You are the judge: score answers X and Y.", "sdk-cli", false),
+		olAssistant(t1.Add(5*time.Second)),
+		olRun("u1", t1.Add(10*time.Second), "why did Y lose a point?", "cli", true))
+	f.append(olSender, olRun("h1", t1, "Look at the failing test in the parser.", "sdk-cli", false))
+	f.clock = t1.Add(11 * time.Second)
+	f.round()
+	f.round()
+	got := map[string]assistantwire.OwnerLine{}
+	for _, l := range f.all() {
+		got[string(l.SessionID)+" "+string(l.Item)] = l
+	}
+	if len(got) != 3 {
+		t.Fatalf("taken %+v, want 3 lines", f.all())
+	}
+	prompt := got[olReceiver+" p1#0"]
+	if !slices.Equal(prompt.Marks, []assistantwire.OwnerLineMark{assistantwire.OwnerLineMarkProgram}) {
+		t.Errorf("the run's prompt: marks %v, want program", prompt.Marks)
+	}
+	if src, why, skip := source.ReportedLine(prompt); skip || src != "agent" {
+		t.Errorf("the run's prompt: the manager judges it %q (%s), want another sender's (agent)", src, why)
+	}
+	for _, key := range []string{olReceiver + " u1#0", olSender + " h1#0"} {
+		if l := got[key]; len(l.Marks) != 0 || !l.TypedTurn {
+			t.Errorf("%s: marks %v, typed %v; want no mark, a typed turn", key, l.Marks, l.TypedTurn)
+		}
+	}
+}
+
+// Whose one-shot lines are a program's: not a runtime's row, the desktop app's, a session Persona started, forked, keeps
+// state for or started under its state directory, nor a transcript a runtime names as its own; none while the node's
+// state still loads.
+func TestOneShotIsProgramKeepsTheOfflineListsExceptions(t *testing.T) {
+	t.Setenv("PERSONA_HOME", "")
+	n, home := testNode(t)
+	const (
+		plain    = "5d500000-0000-4000-8000-0000000000a1"
+		runtime  = "5d500000-0000-4000-8000-0000000000a2"
+		desktop  = "5d500000-0000-4000-8000-0000000000a3"
+		started  = "5d500000-0000-4000-8000-0000000000a4"
+		unlisted = "5d500000-0000-4000-8000-0000000000a5"
+		forked   = "5d500000-0000-4000-8000-0000000000a6"
+		driven   = "5d500000-0000-4000-8000-0000000000a7"
+		under    = "5d500000-0000-4000-8000-0000000000a8"
+	)
+	n.state.Sessions[driven] = sessionState{Cwd: "/src/app"}
+	projects := filepath.Join(home, ".claude", "projects")
+	app := func(id string) string { return filepath.Join(projects, "-src-app", id+".jsonl") }
+	persona := n.personaProjectDirs()
+	stateDir := filepath.Join(projects, nonAlnum.ReplaceAllString(filepath.Join(identity.DataDir(home), "guest"), "-"), under+".jsonl")
+	for _, tc := range []struct {
+		s    proto.Session
+		path string
+		want bool
+	}{
+		{proto.Session{SessionID: plain}, app(plain), true},
+		{proto.Session{SessionID: runtime, SourceKind: proto.SourceRuntime}, app(runtime), false},
+		{proto.Session{SessionID: desktop, SourceKind: proto.SourceClaudeDesktop}, app(desktop), false},
+		{proto.Session{SessionID: started, StartedByPersona: true}, app(started), false},
+		{proto.Session{SessionID: unlisted}, app(unlisted), false},
+		{proto.Session{SessionID: forked}, app(forked), false},
+		{proto.Session{SessionID: driven}, app(driven), false},
+		{proto.Session{SessionID: under}, stateDir, false},
+	} {
+		got := n.oneShotIsProgram(&tc.s, tc.path, map[string]bool{unlisted: true}, map[string]bool{forked: true}, persona)
+		if got != tc.want {
+			t.Errorf("%s: a program's = %v, want %v", tc.s.SessionID, got, tc.want)
+		}
+	}
+	n.state.beginLoad()
+	if n.oneShotIsProgram(&proto.Session{SessionID: plain}, app(plain), nil, nil, persona) {
+		t.Error("taken for a program's while the state loads")
+	}
+}
+
+// olSaid is an Agent's reply line with these text items (and a tool call between them, as a turn has).
+func olSaid(uuid string, at time.Time, texts ...string) string {
+	content := []map[string]any{}
+	for i, t := range texts {
+		if i > 0 {
+			content = append(content, map[string]any{"type": "tool_use", "id": "tool-" + uuid, "name": "Bash", "input": map[string]any{"command": "true"}})
+		}
+		content = append(content, map[string]any{"type": "text", "text": t})
+	}
+	b, _ := json.Marshal(map[string]any{"type": "assistant", "uuid": uuid, "timestamp": at.Format(time.RFC3339Nano),
+		"message": map[string]any{"role": "assistant", "content": content}})
+	return string(b)
+}
+
+// A line carries the end of the Agent's reply before it (#29254): "合" answers the question that reply ends with. The
+// reply is the Agent's text since the user line before it, joined; a second line with no reply between gets the same
+// one; a long reply keeps its end, masked; a line nothing of the Agent's came before carries none.
+func TestOwnerLinesCarryTheReplyTheyAnswer(t *testing.T) {
+	f := newOwnerLinesFixture(t, olReceiver, olSender)
+	f.round()
+	t1 := f.clock.Add(time.Second)
+	long := strings.Repeat("measured again, ", 300) + "token sk-ant-api03-" + strings.Repeat("A", 40) + " Reply merge to open the MR."
+	f.append(olReceiver,
+		olUser("u0", t1, "run the replay"),
+		olSaid("a1", t1.Add(time.Second), "The slim version is twice as fast.", "Merge it? Reply 合 and I open the MR."),
+		olUser("u1", t1.Add(2*time.Second), "合"),
+		olUser("u2", t1.Add(3*time.Second), "and keep an eye on it for a week"),
+		olSaid("a2", t1.Add(4*time.Second), long),
+		olUser("u3", t1.Add(5*time.Second), "merge"))
+	f.append(olSender, olUser("s1", t1, "first words here"))
+	f.clock = t1.Add(6 * time.Second)
+	f.round()
+	f.round()
+	got := map[string]assistantwire.OwnerLine{}
+	for _, l := range f.all() {
+		got[string(l.Item)] = l
+	}
+	if r := got["u0#0"].Reply; r != "" {
+		t.Errorf("the first line carries %q, want no reply", r)
+	}
+	want := "The slim version is twice as fast.\nMerge it? Reply 合 and I open the MR."
+	if r := got["u1#0"].Reply; r != want {
+		t.Errorf("合 carries %q, want %q", r, want)
+	}
+	if r := got["u2#0"].Reply; r != want {
+		t.Errorf("the next line carries %q, want the same reply", r)
+	}
+	r := got["u3#0"].Reply
+	if len(r) > assistantwire.OwnerLineReplyMax || !strings.HasSuffix(r, "Reply merge to open the MR.") || strings.Contains(r, "AAAAAAAAAAAAAAAA") {
+		t.Errorf("a long reply: %d bytes, %q; want its end, at most %d bytes, the key masked", len(r), r, assistantwire.OwnerLineReplyMax)
+	}
+	if r := got["s1#0"].Reply; r != "" {
+		t.Errorf("a line with no reply before it carries %q", r)
 	}
 }

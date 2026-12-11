@@ -1,5 +1,13 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Antigravity keepalive follows the runtime path (#20918)
+
+Antigravity Assistant sessions use the runtime companion, not the Claude process starter. A cache proxy gate alone
+does not inject its endpoint into that worker. Pass the per-conversation environment through runtime start/send,
+keep channel overrides consistent, and bind a new proxy only after the runtime returns its session id. Cloud Code
+reports usage near the stream tail; scan bounded lines through the response instead of stopping at message_start.
+
+
 ## Check Persona tool discovery after Antigravity loads a session (#28905)
 
 Antigravity can acknowledge an ACP session while Persona MCP discovery is still failing. The local companion
