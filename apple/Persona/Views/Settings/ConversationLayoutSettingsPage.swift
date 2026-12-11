@@ -9,30 +9,38 @@ struct ConversationLayoutSettingsPage: View {
     var body: some View {
         let scope = HubLink.placementScope
         SettingsForm {
-            Section {
-                if let hub = model.hub, model.isMultiHub {
+            if let hub = model.hub, model.isMultiHub {
+                Section {
                     LabeledContent("Hub", value: model.groupName(hub.group))
                 }
+            }
+            Section("Conversation [Interface Layout]") {
                 group(.header)
                 group(.messages)
                 group(.composer)
                 if scope == .iPhone { group(.phoneTabs) }
-            } footer: {
-                Text(scope == .iPad ? "Changes apply to iPads on this hub." : "Changes apply to iPhones on this hub.")
-            }
-            Section {
                 NavigationLink {
                     SavedPromptLayoutSettings()
                 } label: {
                     Text("Saved Prompts")
                 }
                 .accessibilityIdentifier("conversation-layout-saved-prompts")
+            }
+            Section {
+                ForEach(SecondaryLayoutPage.allCases) { page in
+                    NavigationLink {
+                        SecondaryLayoutPageView(page: page)
+                    } label: {
+                        Text(page.title)
+                    }
+                    .accessibilityIdentifier("interface-layout-\(page.rawValue)")
+                }
             } footer: {
-                Text("Customize the current assistant’s shortcuts.")
+                Text(scope == .iPad ? "Changes apply to iPads on this hub." : "Changes apply to iPhones on this hub.")
             }
         }
         .themedGroupedPage()
-        .detailTitle(String(localized: "Conversation Layout"))
+        .detailTitle(String(localized: "Interface Layout"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -174,13 +182,14 @@ private struct SavedPromptLayoutSettings: View {
     }
 }
 
-private struct LayoutPlacementRow: View {
+struct LayoutPlacementRow: View {
     let title: String
     let id: UIPlacementID
     let reader: UIPlacementReader?
     let defaultVisibility: UIPlacementVisibility
     var region: UIPlacementRegionID? = nil
     var showsDeviceChoice = false
+    var showsNativeDefault = false
     var isCurrent: () -> Bool = { true }
 
     private enum Choice: Hashable {
@@ -191,7 +200,9 @@ private struct LayoutPlacementRow: View {
     var body: some View {
         let editor = reader?.editor(for: id, in: region)
         let selected = showsDeviceChoice && editor?.hasOverride != true ? defaultVisibility : editor?.visibility ?? defaultVisibility
-        let selection = Binding<Choice>(get: { .visibility(selected) }, set: { choice in
+        let selection = Binding<Choice>(get: {
+            showsNativeDefault && editor?.hasOverride != true ? .restore : .visibility(selected)
+        }, set: { choice in
             guard let reader else { return }
             Task {
                 guard isCurrent() else { return }
@@ -208,6 +219,8 @@ private struct LayoutPlacementRow: View {
             Text("Hide").tag(Choice.visibility(.hidden))
             if editor?.hasOverride == true {
                 Text("Restore Default").tag(Choice.restore)
+            } else if showsNativeDefault {
+                Text("Default").tag(Choice.restore)
             }
         } label: {
             Text(title)
@@ -218,7 +231,7 @@ private struct LayoutPlacementRow: View {
     }
 }
 
-private struct LayoutPlacementStatus: View {
+struct LayoutPlacementStatus: View {
     let editor: UIPlacementReader.Editor?
     let id: String
 

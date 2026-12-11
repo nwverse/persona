@@ -320,9 +320,11 @@ the legacy presentation and the retained detail actions; they do not require dup
 **A row opens onto its steps; the Agent's own words stay there (web, #24551).** The web's In progress tray is one list
 (the Overview / Details switch of #18327 is gone). A row with subtasks or an Agent checklist, or with the Agent's own words
 (its checklist's current step, what its session is running, what it last said), opens in place onto them, marked as the
-original, with Open task and the row's Agent; the folded row's second line says only the step count ("Step 2/4", once,
-the bar keeping no label of its own) until the hub sends a line in the owner's language for the Agent's step. Persona's
-own words (the report line, a wait, a limit, a stop reason) stay on the line as before. A parent row says how many of its
+original, with Open task and the row's Agent; the folded row's second line says the count once (the bar keeping no label
+of its own), in the words for what it counts: a progress report's step ("Step 2/4"), or the items its Agent's checklist
+has done ("1/8 done") followed by the item under way (`plan.current`), the part cut to keep the line to one line. The
+Agent's other words wait there for the hub's line in the owner's language. Persona's own words (the report line, a wait,
+a limit, a stop reason) stay on the line as before. A parent row says how many of its
 displayed subtasks are complete. Its open steps include nested subtasks and link to each task and its live worker.
 Steps: `buildRowSteps` in
 `web/src/lib/assistant-overview.ts`; the opened part: `web/src/views/assistant/RowSteps.tsx`.

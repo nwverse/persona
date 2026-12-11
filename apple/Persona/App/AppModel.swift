@@ -828,6 +828,17 @@ final class AppModel {
     /// state and Agents, for the sidebar's Pinned rows, the To-dos page and the Agents page. Read with the assistant, on
     /// every connect and on the `directions` event; nil from a hub without it (404) or before it is read.
     private(set) var directionTree: DirectionTree?
+    @ObservationIgnored private lazy var sidebarConversationTreePreference = StoredValue(
+        wrappedValue: SidebarConversationTreePrefs.enabledByDefault, SidebarConversationTreePrefs.enabledKey,
+        store: hubSelectionDefaults
+    )
+    var sidebarConversationTreeEnabled: Bool { sidebarConversationTreePreference.wrappedValue }
+    private var directionTreeReadConversationHomes = false
+    /// The ordinary and Main Chat sidebar rows wait for an answer in the current mode. An opt-in answer may omit
+    /// `conversations` when there are no ordinary homes. Pinned and other tree readers keep the last good answer.
+    var sidebarConversationTree: DirectionTree? {
+        directionTreeReadConversationHomes && sidebarConversationTreeEnabled ? directionTree : nil
+    }
     /// Counts the current hub's hellos (its socket connecting again): a page that reads on reconnect follows it, so it
     /// reads on that alone and not on every push (#11516's page).
     private(set) var hubHellos = 0
@@ -2288,6 +2299,14 @@ final class AppModel {
         } catch { show(error) }
     }
 
+    func setSidebarConversationTreeEnabled(_ enabled: Bool) {
+        guard sidebarConversationTreeEnabled != enabled else { return }
+        directionTreeReadConversationHomes = false
+        directionTreeLanded = directionTreeAsk
+        sidebarConversationTreePreference.wrappedValue = enabled
+        Task { await refreshDirectionTree() }
+    }
+
     /// Reads the hub's direction tree again (#4352, `directionTree`, the one copy every page draws): on the hub's
     /// `directions` push, on every (re)connect and with the assistant. It also carries the directions' order and names.
     /// The tree answers for the default manager alone, so another manager's page keeps what
@@ -2300,14 +2319,20 @@ final class AppModel {
         guard let api = from ?? api, assistantShows(nil), showsPage(of: api) else { return }
         directionTreeAsk += 1
         let ask = directionTreeAsk
+        let conversationHomes = sidebarConversationTreeEnabled
         let read: DirectionTree?
-        do { read = try await api.directionsTree() } catch { return }
-        guard ask > directionTreeLanded, assistantShows(nil), showsPage(of: api) else { return }
+        do { read = try await api.directionsTree(conversationHomes: conversationHomes) } catch { return }
+        guard ask > directionTreeLanded, conversationHomes == sidebarConversationTreeEnabled,
+              assistantShows(nil), showsPage(of: api) else { return }
         directionTreeLanded = ask
         // The filed sessions (#11516) go to their own boxes: the tree's readers redraw only when the tree they draw
         // changed, not on a filed session's turn.
         let taken = read.map { DirectionFilings.shared.takeFiled($0) }
         if taken != directionTree { directionTree = taken }
+        let showConversationHomes = conversationHomes && taken != nil
+        if showConversationHomes != directionTreeReadConversationHomes {
+            directionTreeReadConversationHomes = showConversationHomes
+        }
         let outside = outsideDirectionFallback.merging(taken?.outsideDirections ?? [:]) { _, tree in tree }
         if outside != outsideDirections { outsideDirections = outside }
         // A 404 rolls back to the flat endpoint's names and targets only; a transport failure above keeps both copies.
@@ -7017,6 +7042,7 @@ final class AppModel {
             assistantConfig = heldAssistant(g)
         }
         directionTree = nil // the other hub's to-dos and sessions; `refreshAssistant` below reads this one's
+        directionTreeReadConversationHomes = false
         textLookup.reset() // the other hub's lookup extension, or none; nothing of the last hub's carries over
         outsideDirections = [:]
         outsideDirectionFallback = [:]
@@ -7086,6 +7112,7 @@ final class AppModel {
         if switched || !assistantShows(nil) {
             directionNames = [:]
             directionTree = nil // the other manager's; `refreshAssistant` below reads this one's
+            directionTreeReadConversationHomes = false
             outsideDirections = [:]
             outsideDirectionFallback = [:]
             directionTreeLanded = directionTreeAsk // and a read already under way answers for the other one

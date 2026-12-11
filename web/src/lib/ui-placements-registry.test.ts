@@ -5,9 +5,13 @@ import { agentsDirectoryPlacementBinding } from "../views/agents/agents-director
 import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
 import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
+import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
+import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
+import { messageProcessBlocksPlacementBinding } from "../views/chat/message-process-blocks-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
+import { conversationTaskTrayPlacementBinding } from "../views/assistant/conversation-task-tray-placements";
 import { inboxDetailToolbarPlacementBinding } from "../views/inbox/inbox-detail-toolbar-placements";
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
 import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
@@ -19,12 +23,14 @@ import { fileBrowserToolbarPlacementBinding } from "../views/session/files/file-
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
 import { workspaceTabsPlacementBinding } from "../views/session/files/workspace-tabs-placements";
 import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
+import { sidebarHoverCardPlacementBinding } from "../views/sidebar-hover-card-placements";
 import {
   sidebarAgentsPlacementBinding,
   sidebarConversationsPlacementBinding,
   sidebarFooterPlacementBinding,
   sidebarHeaderPlacementBinding,
 } from "../views/sidebar-placements";
+import { usagePopoverPlacementBinding } from "../views/usage-popover-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
@@ -221,8 +227,17 @@ describe("Web placement composition root", () => {
     ]);
   });
 
-  it("reconciles Phase 7-0 sidebar-agents and sidebar-footer bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
-    for (const binding of [sidebarAgentsPlacementBinding, sidebarFooterPlacementBinding]) {
+  it("reconciles Phase 7-0, Phase 8-1, and Phase 8-2 bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
+    for (const binding of [
+      sidebarAgentsPlacementBinding,
+      sidebarFooterPlacementBinding,
+      sidebarHoverCardPlacementBinding,
+      usagePopoverPlacementBinding,
+      conversationChromePlacementBinding,
+      conversationTaskTrayPlacementBinding,
+      composerStatusBarPlacementBinding,
+      messageProcessBlocksPlacementBinding,
+    ]) {
       const region = regions.find((r) => r.id === binding.region);
       expect(region, binding.region).toBeDefined();
       expect("entries" in region! && region.entries.map(entryID).sort()).toEqual(

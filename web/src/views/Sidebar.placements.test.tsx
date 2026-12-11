@@ -46,7 +46,10 @@ vi.mock("../lib/viewport", async (original) => ({
   useMedia: (query: string) => (query === "(display-mode: standalone)" ? false : placementsState.narrow),
 }));
 
-const MOCK_MACHINES = [{ id: "m1", name: "Hub", online: true }] as never[];
+const MOCK_MACHINES = [
+  { id: "m1", name: "Hub", online: true },
+  { id: "m2", name: "Studio Mac", online: true },
+] as never[];
 
 vi.mock("../lib/store", async (original) => {
   const real = await original<typeof import("../lib/store")>();
@@ -69,18 +72,34 @@ vi.mock("../lib/store", async (original) => {
 
 import { initI18n, t } from "../i18n";
 import { applyLeadersEvent, resetDirectionNames } from "../lib/direction-names";
+import { resetDirectionTree } from "../lib/direction-tree";
+import { DEFAULT_ROW_DISPLAY, resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { HOME_FEATURE, setShellEntry } from "../lib/shell-entry";
 import { AssistantSwitcherMenu } from "./AssistantSwitcherMenu";
 import { Sidebar, SidebarRail } from "./Sidebar";
+import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
+import { SessionRow, SidebarConversationsPlacementContext } from "./SidebarRows";
+import { personaChatOrder, personaTargetGroups } from "./sidebar-persona-order";
 import { UsageBars } from "./UsageBars";
 import {
   NAV_CONVERSATION_CREATE,
+  NAV_CONVERSATION_DIRECTION_DETAILS,
+  NAV_CONVERSATION_DIRECTION_TODOS,
   NAV_CONVERSATION_DISPLAY,
   NAV_CONVERSATION_HOVER_CARD,
+  NAV_CONVERSATION_PINNED_SECTION,
+  NAV_CONVERSATION_RECENT_SECTION,
+  NAV_CONVERSATION_ROW_MACHINE,
+  NAV_CONVERSATION_ROW_ORIGIN,
+  NAV_CONVERSATION_ROW_SECONDARY_HINTS,
+  NAV_CONVERSATION_ROW_TIMESTAMP,
+  NAV_CONVERSATION_ROW_TODO_TAG,
   NAV_CONVERSATION_STATUS_COUNTS,
+  NAV_CONVERSATION_TAG_GROUPS,
   NAV_CONVERSATION_VIEW_ALL,
+  NAV_CONVERSATION_WAITING_SECTION,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
@@ -98,6 +117,7 @@ import {
   SIDEBAR_CONVERSATIONS_REGION,
   SIDEBAR_FOOTER_REGION,
   SIDEBAR_HEADER_REGION,
+  effectiveSidebarRowDisplay,
   projectSidebarAgents,
   projectSidebarConversations,
   projectSidebarFooter,
@@ -162,8 +182,21 @@ const defaultFooterBucket: UIPlacementBucket = {
   ],
 };
 
-function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase7?: boolean }): PublicPlacements {
-  const convBucket: UIPlacementBucket = opts?.includePhase7
+function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase7?: boolean; includePhase8?: boolean }): PublicPlacements {
+  const phase8Entries = [
+    webEntry(NAV_CONVERSATION_PINNED_SECTION, "pinned"),
+    webEntry(NAV_CONVERSATION_TAG_GROUPS, "pinned"),
+    webEntry(NAV_CONVERSATION_WAITING_SECTION, "pinned"),
+    webEntry(NAV_CONVERSATION_RECENT_SECTION, "pinned"),
+    webEntry(NAV_CONVERSATION_DIRECTION_TODOS, "pinned"),
+    webEntry(NAV_CONVERSATION_DIRECTION_DETAILS, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_TODO_TAG, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_MACHINE, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_ORIGIN, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_TIMESTAMP, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_SECONDARY_HINTS, "pinned"),
+  ];
+  const convBucket: UIPlacementBucket = opts?.includePhase7 || opts?.includePhase8
     ? {
         ...defaultConvBucket,
         entries: [
@@ -171,10 +204,11 @@ function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase
           webEntry(NAV_CONVERSATION_STATUS_COUNTS, "pinned"),
           webEntry(NAV_CONVERSATION_HOVER_CARD, "pinned"),
           webEntry(NAV_CONVERSATION_VIEW_ALL, "pinned"),
+          ...(opts?.includePhase8 ? phase8Entries : []),
         ],
       }
     : defaultConvBucket;
-  const baseline = opts?.includePhase7
+  const baseline = opts?.includePhase7 || opts?.includePhase8
     ? [defaultHeaderBucket, convBucket, defaultAgentsBucket, defaultFooterBucket]
     : [defaultHeaderBucket, defaultConvBucket];
   return {
@@ -195,6 +229,7 @@ function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase
             webEntry(NAV_CONVERSATION_STATUS_COUNTS, "pinned"),
             webEntry(NAV_CONVERSATION_HOVER_CARD, "pinned"),
             webEntry(NAV_CONVERSATION_VIEW_ALL, "pinned"),
+            ...phase8Entries,
           ],
         },
         defaultAgentsBucket,
@@ -354,6 +389,84 @@ describe("sidebar placement pure projections", () => {
     expect(projectSidebarAgents(hiddenRegular, "compact").showSection).toBe(true);
     expect(projectSidebarFooter(hiddenRegular, "compact")).toEqual({ showSpaces: true, showUsage: true });
   });
+
+  it("projects all 11 Phase 8-1 sidebar-conversations entries, preserves unadopted pinned fallback, reorders sections, and reconciles legacy sidebar-display opt-outs", () => {
+    // Unadopted pre-Phase-8 snapshot keeps all 11 entries visible in canonical section order.
+    const unadopted = projectSidebarConversations(makeSnapshot([], { includePhase7: true }), "regular", 5);
+    expect(unadopted.sectionOrder).toEqual([
+      NAV_CONVERSATION_PINNED_SECTION,
+      NAV_CONVERSATION_TAG_GROUPS,
+      NAV_CONVERSATION_WAITING_SECTION,
+      NAV_CONVERSATION_RECENT_SECTION,
+    ]);
+    expect(unadopted.showPinnedSection).toBe(true);
+    expect(unadopted.showTagGroups).toBe(true);
+    expect(unadopted.showWaitingSection).toBe(true);
+    expect(unadopted.showRecentSection).toBe(true);
+    expect(unadopted.showDirectionTodos).toBe(true);
+    expect(unadopted.showDirectionDetails).toBe(true);
+    expect(unadopted.showRowTodoTag).toBe(true);
+    expect(unadopted.showRowMachine).toBe(true);
+    expect(unadopted.showRowOrigin).toBe(true);
+    expect(unadopted.showRowTimestamp).toBe(true);
+    expect(unadopted.showRowSecondaryHints).toBe(true);
+
+    // Legacy local opt-out stays honored when unadopted/pinned.
+    expect(
+      effectiveSidebarRowDisplay({ ...DEFAULT_ROW_DISPLAY, machineBadge: false, timestamp: false }, unadopted),
+    ).toEqual({
+      machineBadge: false,
+      originMark: true,
+      timestamp: false,
+      secondaryHints: true,
+    });
+
+    // Adopted snapshot reordering Recent before Pinned and hiding waiting + direction details + origin/secondary hints.
+    const customized = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          order: [
+            uIPlacementID(NAV_CONVERSATION_RECENT_SECTION),
+            uIPlacementID(NAV_CONVERSATION_PINNED_SECTION),
+            uIPlacementID(NAV_CONVERSATION_TAG_GROUPS),
+            uIPlacementID(NAV_CONVERSATION_WAITING_SECTION),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_DIRECTION_DETAILS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_TODO_TAG), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_SECONDARY_HINTS), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase8: true },
+    );
+    const reg = projectSidebarConversations(customized, "regular", 5);
+    expect(reg.sectionOrder).toEqual([
+      NAV_CONVERSATION_RECENT_SECTION,
+      NAV_CONVERSATION_PINNED_SECTION,
+      NAV_CONVERSATION_TAG_GROUPS,
+    ]);
+    expect(reg.showWaitingSection).toBe(false);
+    expect(reg.showDirectionTodos).toBe(true);
+    expect(reg.showDirectionDetails).toBe(false);
+    expect(reg.showRowTodoTag).toBe(false);
+    expect(effectiveSidebarRowDisplay(DEFAULT_ROW_DISPLAY, reg)).toEqual({
+      machineBadge: true,
+      originMark: false,
+      timestamp: true,
+      secondaryHints: false,
+    });
+
+    // Compact scope stays untouched.
+    const cmp = projectSidebarConversations(customized, "compact", 5);
+    expect(cmp.showWaitingSection).toBe(true);
+    expect(cmp.showDirectionDetails).toBe(true);
+    expect(cmp.showRowOrigin).toBe(true);
+  });
 });
 
 describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
@@ -400,6 +513,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     placementsState.pins = undefined;
     placementsState.sessions = undefined;
     resetDirectionNames();
+    resetDirectionTree();
+    resetSidebarRowDisplay();
     setShellEntry(true);
     setRecentCount(5);
     Reflect.deleteProperty(document, "fullscreenEnabled");
@@ -585,7 +700,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
           <SidebarRowHoverHost />
         </>,
       );
-      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
       await Promise.resolve();
     });
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_STATUS_COUNTS}"]`)).not.toBeNull();
@@ -710,5 +827,305 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       );
     });
     expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_USAGE}"]`)).not.toBeNull();
+  });
+
+  it("wires Phase 8-1 conversation sections, direction to-dos/details, row todo tag, and synced row metadata with SidebarRowDisplayMenu compatibility", async () => {
+    localStorage.clear();
+    resetSidebarRowDisplay();
+    placementsState.assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: ["leader-1"],
+      conversation_groups: [{ tag: "Launch", color: "blue" }],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        { machine_id: "m1", execution_machine_id: "m2", session_id: "leader-1", title: "Project Alpha", cwd: "/work", status: "idle", state: "idle", assistant: true, origin: "spawned" },
+        { machine_id: "m1", session_id: "tagged-1", title: "Tagged Chat", cwd: "/work", status: "idle", state: "idle", assistant: true, tags: ["Launch"], updated_at: "2026-12-10T12:00:55Z" },
+        { machine_id: "m1", session_id: "waiting-1", title: "Waiting Chat", cwd: "/work", status: "needs_you", state: "needs_you", assistant: true, pending_interactions: 1, updated_at: "2026-12-10T12:00:54Z" },
+        { machine_id: "m1", execution_machine_id: "m2", session_id: "recent-1", title: "Recent Chat", cwd: "/work", status: "idle", state: "idle", assistant: true, origin: "spawned", updated_at: "2026-12-10T12:00:53Z" },
+      ],
+    };
+    applyLeadersEvent([
+      { id: "leader-1", name: "Project Alpha", counts: { working: 1, needs_you: 1 }, running: true } as never,
+    ]);
+
+    // 1. Default unadopted renders Pinned, Tag Groups, Waiting, and Recent sections plus row metadata.
+    placementsState.value = makeSnapshot([], { includePhase8: true });
+    await act(async () => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_PINNED_SECTION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_TAG_GROUPS}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_WAITING_SECTION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_MACHINE}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_ORIGIN}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TIMESTAMP}"]`)).not.toBeNull();
+
+    // 2. Reordering Recent before Pinned, hiding Waiting & Tag Groups & row machine/origin/timestamp, and keeping View all chats visible when Recent is hidden.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          order: [
+            uIPlacementID(NAV_CONVERSATION_RECENT_SECTION),
+            uIPlacementID(NAV_CONVERSATION_PINNED_SECTION),
+            uIPlacementID(NAV_CONVERSATION_TAG_GROUPS),
+            uIPlacementID(NAV_CONVERSATION_WAITING_SECTION),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_TAG_GROUPS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase8: true },
+    );
+    await act(async () => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      await Promise.resolve();
+    });
+    const sectionIds = [
+      ...host.querySelectorAll<HTMLElement>(
+        `[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"], [data-ui-placement="${NAV_CONVERSATION_PINNED_SECTION}"]`,
+      ),
+    ].map((el) => el.dataset.uiPlacement);
+    expect(sectionIds).toEqual([NAV_CONVERSATION_RECENT_SECTION, NAV_CONVERSATION_PINNED_SECTION]);
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_TAG_GROUPS}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_WAITING_SECTION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_MACHINE}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_ORIGIN}"]`)).toBeNull();
+
+    // SidebarRowDisplayMenu reflects synced hidden state cleanly (checked=false, disabled) without conflicting writes.
+    setSidebarRowDisplayOption("timestamp", false);
+    const displayBtn = host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
+    act(() => displayBtn.click());
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+    const checks = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitemcheckbox"]')];
+    const machineCheck = checks.find((c) => c.textContent?.includes(t("sidebar-display.machine_badge")))!;
+    const timestampCheck = checks.find((c) => c.textContent?.includes(t("sidebar-display.timestamp")))!;
+    expect(machineCheck.getAttribute("aria-checked")).toBe("false");
+    expect(machineCheck.disabled).toBe(true);
+    // Browser-local timestamp opt-out remains toggleable while placement keeps it pinned.
+    expect(timestampCheck.getAttribute("aria-checked")).toBe("false");
+    expect(timestampCheck.disabled).toBe(false);
+
+    // Hiding Recent section still keeps View all chats visible.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [{ id: uIPlacementID(NAV_CONVERSATION_RECENT_SECTION), visibility: "hidden" }],
+        },
+      ],
+      { includePhase8: true },
+    );
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_VIEW_ALL}"]`)).not.toBeNull();
+
+    // 3. Direction bound to-dos, Direction details link, and row bound to-do tag badge.
+    const dirTree = {
+      directions: [
+        {
+          id: "leader-1",
+          name: "Project Alpha",
+          running: false,
+          counts: { doing: 0, needs_you: 1, user_check: 0 },
+          tasks: [{ id: "td-1", title: "Ship Phase 8-1", state: "needs_you", agents: [] }],
+          sessions: [],
+        },
+      ],
+    } as never;
+    const renderDirections = () =>
+      act(() => {
+        root.render(
+          <SidebarConversationsPlacementContext.Provider value={projectSidebarConversations(placementsState.value, "regular", 5)}>
+            <SidebarDirectionsSection
+              directions={[{ id: "leader-1", conversation: { machine_id: "m1", session_id: "leader-1", title: "Project Alpha", cwd: "/work", status: "idle", state: "idle", assistant: true } }]}
+              nameOf={() => "Project Alpha"}
+              renderRow={() => (leading) => <div>{leading}<span>Project Alpha</span></div>}
+              reg={() => () => {}}
+              hover={() => {}}
+              go={() => () => {}}
+              directionTree={dirTree}
+              agentSessions={[]}
+              features={["direction_sessions"]}
+            />
+            <SessionRow
+              s={{ machine_id: "m1", session_id: "todo-row", title: "Todo Chat", cwd: "/work", status: "idle", state: "idle", assistant: true, todo: { id: "td-1", title: "Ship Phase 8-1" } }}
+              k="j:todo-row"
+              reg={() => () => {}}
+              hover={() => {}}
+              active={false}
+              to={{ name: "persona", sid: "todo-row" }}
+              go={() => () => {}}
+              showState={false}
+              showTodoTag
+            />
+          </SidebarConversationsPlacementContext.Provider>,
+        );
+      });
+
+    placementsState.value = makeSnapshot([], { includePhase8: true });
+    renderDirections();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TODO_TAG}"]`)).not.toBeNull();
+    const disclosureBtn = host.querySelector<HTMLButtonElement>(`button[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)!;
+    expect(disclosureBtn).not.toBeNull();
+    act(() => disclosureBtn.click());
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).not.toBeNull();
+
+    // Hiding direction-details removes only the footer link while keeping the bound to-do subtree.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_DIRECTION_DETAILS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_TODO_TAG), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase8: true },
+    );
+    renderDirections();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_DETAILS}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TODO_TAG}"]`)).toBeNull();
+
+    // Hiding direction-todos removes the disclosure button and bound-todos subtree completely.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [{ id: uIPlacementID(NAV_CONVERSATION_DIRECTION_TODOS), visibility: "hidden" }],
+        },
+      ],
+      { includePhase8: true },
+    );
+    renderDirections();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)).toBeNull();
+  });
+
+  it("folds waiting and tagged chats into Recent when those sections are hidden and mirrors section order in personaTargetGroups", async () => {
+    const waitingChat = {
+      machine_id: "m1",
+      session_id: "waiting-needs-you",
+      title: "Waiting Approval Chat",
+      cwd: "/work",
+      status: "needs_you",
+      state: "needs_you",
+      assistant: true,
+      unread: true,
+    };
+    const taggedChat = {
+      machine_id: "m1",
+      session_id: "tagged-chat",
+      title: "Tagged Launch Chat",
+      cwd: "/work",
+      status: "idle",
+      state: "idle",
+      assistant: true,
+      tags: ["Launch"],
+    };
+    const leaderChat = {
+      machine_id: "m1",
+      session_id: "leader-1",
+      title: "Project Alpha",
+      cwd: "/work",
+      status: "idle",
+      state: "idle",
+      assistant: true,
+    };
+    const assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: ["leader-1"],
+      conversation_groups: [{ tag: "Launch", pinned: true }],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        leaderChat,
+        waitingChat,
+        taggedChat,
+        ...chats.slice(0, 2),
+      ],
+    };
+    placementsState.assistant = assistant;
+
+    // Hide Waiting and Tag Groups and reorder Recent before Pinned.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          order: [
+            uIPlacementID(NAV_CONVERSATION_RECENT_SECTION),
+            uIPlacementID(NAV_CONVERSATION_PINNED_SECTION),
+            uIPlacementID(NAV_CONVERSATION_TAG_GROUPS),
+            uIPlacementID(NAV_CONVERSATION_WAITING_SECTION),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_TAG_GROUPS), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase8: true },
+    );
+    const projected = projectSidebarConversations(placementsState.value, "regular", 5);
+
+    // Pure order + Forward target groups mirror section visibility/order and preserve waiting & tagged chats in Recent.
+    const order = personaChatOrder({
+      assistant: assistant as never,
+      conversations: assistant.conversations as never,
+      pendingTags: new Map(),
+      recentCount: projected.recentLimit,
+      mutes: { spaces: [], sessions: [] },
+      sections: projected,
+    });
+    expect(order.plan.waiting).toEqual([]);
+    expect(order.tagGroups).toEqual([]);
+    expect(order.plan.recent.map((c) => c.session_id)).toContain("waiting-needs-you");
+    expect(order.plan.recent.map((c) => c.session_id)).toContain("tagged-chat");
+
+    const targets = personaTargetGroups(order, projected);
+    expect(targets.groups.map((g) => g.id)).toEqual(["recent", "directions"]);
+    expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("waiting-needs-you");
+    expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("tagged-chat");
+
+    // Live Sidebar renders no separate Waiting or Tag Groups wrapper, yet keeps Waiting Approval Chat visible inside Recent.
+    await act(async () => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_WAITING_SECTION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_TAG_GROUPS}"]`)).toBeNull();
+    const recentSection = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`);
+    expect(recentSection).not.toBeNull();
+    expect(recentSection?.textContent).toContain("Waiting Approval Chat");
+    expect(recentSection?.textContent).toContain("Tagged Launch Chat");
   });
 });

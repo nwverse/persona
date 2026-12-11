@@ -73,6 +73,10 @@ export interface WorkProps {
   foldFailed?: boolean;
   /** Semantic stage label for a live foreground turn header, passed from ChatView's current RunStep. */
   liveLabel?: string;
+  /** Suppress live thinking indicator when `core/message.thinking-block` is hidden or rendered in its own block. */
+  hideThinking?: boolean;
+  /** Render a top-level thinking-only group using the Thinking heading. */
+  thinkingBlock?: boolean;
 }
 
 /** A Workflow call that draws its run's card (the hub lists the run); one that does not is the row it always was. */
@@ -183,7 +187,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   // A finished nested run of only thinking steps gets the static Thinking label
   // instead of the duration title, avoiding a redundant "Worked for Ns" wrapper
   // under a live "Working…" capsule (#20097).
-  const thinkingOnly = p.nested && isThinkingOnlyGroup(g);
+  const thinkingOnly = (p.nested || p.thinkingBlock) && isThinkingOnlyGroup(g);
   const thinkingOnlyHeading = thinkingOnly ? thinkingOnlyTitle() : "";
   const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : thinkingOnlyHeading || groupTitle(g);
   const [loading, setLoading] = useState(false);
@@ -264,7 +268,12 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
       : thinkingOnly ? <Icon name="light" size={14} /> : null;
   const titleText = p.nested && actions?.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
   return (
-    <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
+    <div
+      className="flex w-full min-w-0 flex-col"
+      data-work-group={g.live ? "live" : "done"}
+      data-group-id={g.id}
+      data-ui-placement={!p.nested ? (p.thinkingBlock ? "core/message.thinking-block" : "core/message.work-steps") : undefined}
+    >
       {topLiveCapsule ? (
         <TurnStatusCapsule
           mode={style === "assistant" ? "assistant" : "agents"}
@@ -309,7 +318,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
             <div className={cx("flex min-w-0 flex-col gap-2 pl-3", liveAnswerTarget ? "pt-1 pb-[2px]" : "mt-1 py-[2px]", !p.nested && !liveAnswerTarget && WORK_RAIL)} data-work-detail={!liveAnswerTarget || undefined}>
               <WorkNodes nodes={g.children} p={inside} live={rowsLive} limit={drawn} />
               {/* once, in the innermost live group: a live timeline's last run is live too */}
-              {g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
+              {!p.hideThinking && g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
             </div>
           </Collapse>
           {/* Keep the current words visible while the earlier steps expand above them. */}

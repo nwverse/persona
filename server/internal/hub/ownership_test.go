@@ -57,7 +57,7 @@ func connectFakeManager(t *testing.T, h *Hub, srv *httptest.Server, id string) *
 			default:
 			}
 			item := []map[string]any{{"id": "item-" + id}}
-			body, _ := json.Marshal(map[string]any{"who": id, "items": item, "todos": item, "as_of": "t"})
+			body, _ := json.Marshal(map[string]any{"who": id, "items": item, "todos": item, "as_of": "t", "query": req.Query})
 			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: body}, nil
 		case devicewire.MethodCall:
 			return map[string]any{"who": id}, nil
@@ -140,12 +140,16 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 			t.Fatalf("%s %v: %d %v, want %s's", tc.path, tc.header, code, out, tc.want)
 		}
 	}
+	code, out := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/model-config?view=inheritance", map[string]string{ManagerHeader: "m-0a0b0c"})
+	if code != http.StatusOK || out["who"] != "m-0a0b0c" || out["query"] != "view=inheritance" {
+		t.Fatalf("inheritance view must reach the selected manager: %d %v", code, out)
+	}
 	if code, out := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/assistant", map[string]string{ManagerHeader: "m-ffffff"}); code != http.StatusNotFound || out["code"] != "no_manager" {
 		t.Fatalf("unknown manager: %d %v", code, out)
 	}
 
 	// A list merges every manager's, the default's first, each item with its manager.
-	code, out := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/inbox", nil)
+	code, out = ownershipGet(t, h, srv, http.MethodGet, "/api/v1/inbox", nil)
 	items, _ := out["items"].([]any)
 	if code != http.StatusOK || len(items) != 2 || out["as_of"] != "t" {
 		t.Fatalf("merged inbox: %d %v", code, out)

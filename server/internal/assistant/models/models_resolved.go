@@ -219,6 +219,9 @@ func (c *Component) launcherLocalDefault(ctx context.Context, machine, launcherN
 	if hit, ok := c.cachedLocalDefault(machine, launcherName, agent); ok {
 		return hit
 	}
+	if _, snapshot := inheritanceSnapshotFrom(ctx); snapshot {
+		return nil
+	}
 	memo, probeEnabled := ctx.Value(localDefaultMemoKey{}).(*localDefaultMemo)
 	if !probeEnabled || machine == "" {
 		return nil
