@@ -18,6 +18,7 @@ func TestPublicWebRecommendationKeepsAcceptedLayoutUntilScopedAdoption(t *testin
 		hub                                             = "example-hub"
 		conversations assistantwire.UIPlacementRegionID = "core/navigation.sidebar-conversations"
 		hoverCard     assistantwire.UIPlacementRegionID = "core/navigation.sidebar-hover-card"
+		processBlocks assistantwire.UIPlacementRegionID = "core/message.process-blocks"
 		regular       assistantwire.UIPlacementScope    = "web:regular"
 		compact       assistantwire.UIPlacementScope    = "web:compact"
 		create        assistantwire.UIPlacementID       = "core/navigation.conversation-create"
@@ -72,6 +73,7 @@ func TestPublicWebRecommendationKeepsAcceptedLayoutUntilScopedAdoption(t *testin
 		Confirmed: []assistantwire.UIPlacementConfirmation{
 			{Target: assistantwire.UIPlacementTarget{Scope: regular, RegionID: conversations, ID: "core/navigation.conversation-row-machine"}, Leaf: assistantwire.UIPlacementLeafBinding},
 			{Target: assistantwire.UIPlacementTarget{Scope: compact, RegionID: hoverCard, ID: "core/navigation.hover-preview"}, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: assistantwire.UIPlacementTarget{Scope: compact, RegionID: processBlocks, ID: "core/message.work-steps"}, Leaf: assistantwire.UIPlacementLeafBinding},
 		},
 	}}}
 	send := func() *httptest.ResponseRecorder {
@@ -109,6 +111,7 @@ func TestPublicWebRecommendationKeepsAcceptedLayoutUntilScopedAdoption(t *testin
 	}{
 		{regular, conversations, oldOrder, append(slices.Clone(oldOrder), "core/navigation.conversation-row-machine=pinned")},
 		{compact, hoverCard, nil, []string{"core/navigation.hover-preview=pinned"}},
+		{compact, processBlocks, nil, []string{"core/message.work-steps=pinned"}},
 	} {
 		if got := placementsOn(before.Effective, tc.scope, tc.region, "web"); !slices.Equal(got, tc.before) {
 			t.Errorf("%s %s before adoption = %v, want %v", tc.scope, tc.region, got, tc.before)
@@ -120,10 +123,10 @@ func TestPublicWebRecommendationKeepsAcceptedLayoutUntilScopedAdoption(t *testin
 	unconfirmed := func(buckets []assistantwire.UIPlacementBucket) []assistantwire.UIPlacementBucket {
 		return slices.DeleteFunc(slices.Clone(buckets), func(bucket assistantwire.UIPlacementBucket) bool {
 			return (bucket.Scope == regular && bucket.RegionID == conversations) ||
-				(bucket.Scope == compact && bucket.RegionID == hoverCard)
+				(bucket.Scope == compact && (bucket.RegionID == hoverCard || bucket.RegionID == processBlocks))
 		})
 	}
 	if !reflect.DeepEqual(unconfirmed(before.Effective), unconfirmed(after.Effective)) {
-		t.Error("adoption changed the projection outside the two confirmed buckets")
+		t.Error("adoption changed the projection outside the confirmed buckets")
 	}
 }
