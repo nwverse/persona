@@ -33,14 +33,10 @@ func postQuietHTTP(s *Service, id, body string, headers map[string]string) *http
 	return rec
 }
 
-// quietMessagesTestNow starts the injected clock at the current hour: the prune paths in relay_later.go read the
-// real clock, so a fixed date fails once it is more than relayLaterKeep in the past (#29507).
-func quietMessagesTestNow() time.Time { return time.Now().UTC().Truncate(time.Hour) }
-
 func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := quietMessagesTestNow()
+	now := time.Now().UTC().Truncate(time.Hour) // relay_later.go prunes on the real clock (#29507)
 	s.quietMessages.SetClock(func() time.Time { return now })
 
 	f.setSessions("server",
@@ -145,7 +141,7 @@ func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := quietMessagesTestNow()
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -174,7 +170,7 @@ func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
 func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := quietMessagesTestNow()
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -272,7 +268,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 func TestQuietMessagesRateLimitPairAndCaller(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := quietMessagesTestNow()
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server",
 		proto.Session{SessionID: "c1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
