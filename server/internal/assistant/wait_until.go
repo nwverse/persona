@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -142,7 +143,7 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 		}
 		return waitUntilExistingAnswer(t.ID, p), nil
 	}
-	if workerWaitHeld(t) {
+	if taskapp.OwnerActionHeld(t.Supervision.state(t)) {
 		return "", errors.New("the task is already waiting for supervisor review or an owner decision; wait for that outcome instead of registering another external wait")
 	}
 	if r := latestAgentWaitReview(t); r != nil && s.canonical(r.AgentWait.Machine) == machine && r.AgentWait.Session == session && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {

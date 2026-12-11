@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -383,17 +384,6 @@ func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
 	}()
 }
 
-// workerWaitHeld reports whether an owner decision or verification is the current action: a pending review,
-// an owner-only decision, or the owner's personal verification. Worker wait and watch admissions must not install a
-// competing park while one of these holds the task.
-func workerWaitHeld(t Todo) bool {
-	switch t.Supervision.state(t) {
-	case reviewPending, reviewNeedsUser, reviewUserCheck:
-		return true
-	}
-	return false
-}
-
 // agentParkWatchRequest admits a monitor only for the reporting agent's own task.
 type agentParkWatchRequest struct {
 	Condition parkWatch `json:"condition"`
@@ -403,7 +393,7 @@ type agentParkWatchRequest struct {
 }
 
 func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
-	if t.DoneAt != nil || t.Supervision == nil || workerWaitHeld(t) {
+	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerActionHeld(t.Supervision.state(t)) {
 		return "", errors.New("watch requires your open supervised task without a pending review or owner decision")
 	}
 	evidence := &ParkEvidence{Kind: "watch", Target: input.Target, Wake: input.Wake, NextActor: nextActorExternal, Watch: &input.Condition}
@@ -418,7 +408,7 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	var admissionErr error
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
 		bound, ok := s.taskOf(ctx, machine, session)
-		return ok && bound.ID == current.ID && current.DoneAt == nil && !workerWaitHeld(current)
+		return ok && bound.ID == current.ID && current.DoneAt == nil && !taskapp.OwnerActionHeld(current.Supervision.state(current))
 	}, func(v *Supervision) bool {
 		var reading *parkWaitReading
 		reading, admissionErr = v.nextParkReading(p, nil)
