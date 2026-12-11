@@ -290,6 +290,7 @@ test('a late reply to the held first ACP prompt cannot settle or displace the ha
   assert.equal(fx.row().turn_error, undefined)
   assert.equal(fx.row().queued, undefined)
   assert.deepEqual(history.prompts(), ordered)
+  await assert.rejects(fx.n.peer.call('session.queue.send_now', { session_id: fx.pid }), { code: 'nothing_queued' })
 
   history.input('Second queued message')
   history.reply('Reply to the second head.')
