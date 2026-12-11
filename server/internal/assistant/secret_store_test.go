@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -52,7 +53,7 @@ func TestSecretStorageRequiresExplicitVouchedCardAndConsumesApproval(t *testing.
 			f := &storeFake{handoffSecretsFake: r.secrets}
 			r.s.refs = f
 			target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Test item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
-			args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
+			args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
 			done := make(chan proto.ToolResult, 1)
 			go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 			ix := r.card()
@@ -82,7 +83,7 @@ func TestSecretStorageRequiresExplicitVouchedCardAndConsumesApproval(t *testing.
 				return
 			}
 			// Another identity cannot use or invalidate this operation.
-			commit, _ := json.Marshal(storeToolArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
+			commit, _ := json.Marshal(secrets.StoreArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
 			r.devs.setSessions("box", []proto.Session{{MachineID: "box", SessionID: "writer", Title: "Write test"}, {MachineID: "box", SessionID: "other", Title: "Other"}})
 			if !r.s.toolSecretStoreFor(context.Background(), "box", "other", commit, false).IsError {
 				t.Fatal("foreign session committed")
@@ -111,7 +112,7 @@ func TestSecretStorageEditOTPAndDelete(t *testing.T) {
 			{Name: "dup_field", Delete: true},
 		},
 	}
-	args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
+	args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
 	done := make(chan proto.ToolResult, 1)
 	go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 	ix := r.card()
@@ -128,7 +129,7 @@ func TestSecretStorageEditOTPAndDelete(t *testing.T) {
 	if got.IsError {
 		t.Fatalf("prepare failed: %+v", got)
 	}
-	commit, _ := json.Marshal(storeToolArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
+	commit, _ := json.Marshal(secrets.StoreArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
 	res := r.s.toolSecretStoreFor(context.Background(), "box", "writer", commit, false)
 	if res.IsError {
 		t.Fatalf("commit failed: %+v", res)
@@ -168,7 +169,7 @@ func TestSecretStorageDescribeSurfacesActionableLockAndOfflineErrors(t *testing.
 			r.devs.setSessions("box", []proto.Session{{MachineID: "box", SessionID: "writer", Title: "Write test"}})
 			r.s.refs = &storeErrFake{handoffSecretsFake: r.secrets, err: &extmgr.SecretError{Code: tc.code}}
 			target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Test item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
-			args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
+			args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
 			res := r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false)
 			if !res.IsError {
 				t.Fatalf("want error for %s, got %+v", tc.code, res)
@@ -187,30 +188,12 @@ func TestSecretStorageDescribeSurfacesActionableLockAndOfflineErrors(t *testing.
 	}
 }
 
-func TestSecretStoreAuthorizationRequiredMessageDoesNotClaimADesktopPrompt(t *testing.T) {
-	msg := secretStoreErrMessage(&extmgr.SecretError{Code: "authorization_required"}, "fallback", false)
-	for _, want := range []string{
-		"Settings › Extensions › 1Password › Connection",
-		"Check again",
-		"approve the 1Password prompt",
-		"no desktop prompt was triggered by the store check",
-		"nothing was written",
-	} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("message %q missing %q", msg, want)
-		}
-	}
-	if strings.Contains(msg, "desktop prompt was shown") || strings.Contains(msg, "already prompted") {
-		t.Fatalf("message falsely reports a desktop prompt: %q", msg)
-	}
-}
-
 func TestSecretStorageCardDeclineReturnsDeclinedKind(t *testing.T) {
 	r := newHandoffRig(t)
 	r.devs.setSessions("box", []proto.Session{{MachineID: "box", SessionID: "writer", Title: "Write test"}})
 	r.s.refs = &storeFake{handoffSecretsFake: r.secrets}
 	target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Declined item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
-	args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
+	args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
 	done := make(chan proto.ToolResult, 1)
 	go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 	ix := r.card()
@@ -232,7 +215,7 @@ func TestSecretStorageVerifiedAssistantOutsideListedSessions(t *testing.T) {
 	setSettings(t, r.s, func(v *Settings) { v.MachineID = "server" })
 	r.s.refs = &storeFake{handoffSecretsFake: r.secrets}
 	target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Assistant item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
-	args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
+	args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
 
 	// Non-assistant unlisted session is still rejected.
 	if res := r.s.toolSecretStoreFor(context.Background(), "server", "asst-unlisted", args, false); !res.IsError {
@@ -256,7 +239,7 @@ func TestSecretStorageVerifiedAssistantOutsideListedSessions(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("card did not finish")
 	}
-	commit, _ := json.Marshal(storeToolArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
+	commit, _ := json.Marshal(secrets.StoreArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
 	if res := r.s.toolSecretStoreFor(context.Background(), "server", "asst-unlisted", commit, true); res.IsError || !strings.Contains(res.Content[0].Text, "op://") {
 		t.Fatalf("verified assistant commit failed: %+v", res)
 	}

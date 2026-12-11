@@ -1,4 +1,4 @@
-package assistant
+package secrets
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,8 +26,9 @@ import (
 // The password lives only in this call while it waits on the node: it is never logged, put in an error, kept for
 // another try (askOnPhone) or written to the history (redacted), and the byte slice handed to the node is zeroed.
 
-// errSecretRunEnv refuses an approval whose client did not prove it rendered the env warning.
-var errSecretRunEnv = i18n.Err("assistant-secret_run.env_elsewhere")
+// ErrEnvElsewhere refuses an approval of an env delivery card whose client did not prove it rendered the env warning
+// (the root's answer path returns it).
+var ErrEnvElsewhere = i18n.Err("assistant-secret_run.env_elsewhere")
 
 const (
 	secretRunDefaultTimeout = 300 * time.Second
@@ -64,7 +66,10 @@ type secretRunOutcome struct {
 	Results []proto.SecretRunResult `json:"results,omitempty"`
 }
 
-func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+// Run is the secret_run tool, which session self on machine calls with args: the checks before any card, the
+// password card, and the run on the target computer's node. It answers the outcome as JSON text (secretRunOutcome),
+// or an error when the call is refused before any card or the wait for the card's answer fails.
+func (c *Component) Run(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a secretRunArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("invalid arguments: %v", err)
@@ -77,16 +82,16 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 	if a.Delivery == "" {
 		a.Delivery = proto.SecretRunDeliveryStdin
 	}
-	m, ok := s.machineByName(ctx, a.Machine)
+	m, ok := c.host.MachineByName(ctx, a.Machine)
 	if !ok {
-		return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
+		return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, c.host.MachineIDs(ctx))
 	}
 	// Before the user types anything: an offline computer, a node too old for it or a Windows one refuses here.
 	cctx, cancel := context.WithTimeout(ctx, secretRunCheckTimeout)
 	var check struct {
 		OK bool `json:"ok"`
 	}
-	err = s.call(cctx, m.ID, proto.MethodSecretRun, proto.SecretRunParams{Check: true, Delivery: a.Delivery}, &check)
+	err = c.host.Call(cctx, m.ID, proto.MethodSecretRun, proto.SecretRunParams{Check: true, Delivery: a.Delivery}, &check)
 	cancel()
 	if err == nil && !check.OK {
 		err = errors.New("its node did not confirm it can")
@@ -94,17 +99,17 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 	if err != nil {
 		return "", fmt.Errorf("%s cannot run commands with a password now: %v. Nothing was asked of the user", m.Name, err)
 	}
-	l := s.lang(ctx)
-	name := secretRunMachineLabel(m, s.devices(ctx))
+	l := c.host.Lang(ctx)
+	name := secretRunMachineLabel(m, c.host.DeviceList(ctx))
 	input, _ := json.Marshal(map[string]any{"machine": m.ID, "machine_name": name, "purpose": a.Purpose, "commands": a.Commands,
 		"delivery": a.Delivery})
 	now := time.Now().UTC()
-	expires := now.Add(ownerCardMaxWait)
-	r, err := s.askSecretForm(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, SessionTitle: "Persona",
+	expires := now.Add(c.host.OwnerCardMaxWait())
+	r, err := c.host.AskSecretForm(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, SessionTitle: "Persona",
 		Kind: proto.IxPermission, ToolName: proto.SecretRunTool, ToolInput: input, Summary: secretRunSummary(l, name, a.Purpose, a.Delivery, a.Commands),
 		Fields: []proto.Field{{Key: secretRunField, Label: i18n.T(l, "assistant-secret_run.password"),
 			Placeholder: i18n.T(l, "assistant-secret_run.password_hint"), Secret: true}},
-		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(secretRunCardWait)})
+		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(c.host.RunCardWait())})
 	if err != nil {
 		return "", err
 	}
@@ -117,7 +122,7 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 	case r.Allow != nil && !*r.Allow:
 		out.Status, out.Message = secretDeclined, "The user declined on the phone: nothing ran."
 	case r.Dismiss:
-		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires, secretRunCardWait)
+		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires, c.host.RunCardWait())
 	case r.Allow == nil, strings.TrimSpace(password) == "", password == redactedValue: // a replay only ever has the marker
 		out.Status, out.Message = secretRefused, secretRefusedText
 	case strings.ContainsFunc(password, unicode.IsControl): // sudo would read up to a line break, the rest left on stdin
@@ -127,7 +132,7 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 		out.Status, out.Message = secretRefused, fmt.Sprintf("The password the user typed is longer than %d bytes, more "+
 			"than a run takes: nothing ran.", proto.SecretRunMaxPassword)
 	default:
-		ans, err := s.runSecret(ctx, m.ID, a.Commands, a.Delivery, password, timeout)
+		ans, err := c.runSecret(ctx, m.ID, a.Commands, a.Delivery, password, timeout)
 		if err != nil {
 			out.Status = secretFailed
 			out.Message = fmt.Sprintf("The run on %s failed after the user approved: %v. Some commands may have run; check "+
@@ -174,13 +179,13 @@ func secretRunDismissal(r proto.Resolution, now, expires time.Time, wait time.Du
 // runSecret has machine's node run commands with password. The wait is not detached from the tool call: the node is
 // not told when this call stops waiting (secret.run sends no rpc cancel) and stops the commands at the run's timeout
 // itself, while giving up with the call drops this side's reference to the password at once.
-func (s *Service) runSecret(ctx context.Context, machine string, commands []string, delivery, password string, timeout time.Duration) (proto.SecretRunAnswer, error) {
+func (c *Component) runSecret(ctx context.Context, machine string, commands []string, delivery, password string, timeout time.Duration) (proto.SecretRunAnswer, error) {
 	pw := []byte(password)
 	defer clear(pw)
 	rctx, cancel := context.WithTimeout(ctx, timeout+secretRunMargin)
 	defer cancel()
 	var ans proto.SecretRunAnswer
-	err := s.call(rctx, machine, proto.MethodSecretRun, proto.SecretRunParams{Commands: commands, Delivery: delivery, Password: pw,
+	err := c.host.Call(rctx, machine, proto.MethodSecretRun, proto.SecretRunParams{Commands: commands, Delivery: delivery, Password: pw,
 		TimeoutMS: timeout.Milliseconds()}, &ans)
 	return ans, err
 }
@@ -230,7 +235,7 @@ func checkSecretRunArgs(a secretRunArgs) (time.Duration, error) {
 
 // secretRunMachineLabel is how the card names m: its name, with its id when another computer of this manager has the
 // same name (any case) or that name for its id or ssh alias, so the user can tell which one gets the password.
-func secretRunMachineLabel(m Device, all []Device) string {
+func secretRunMachineLabel(m assistantwire.Device, all []assistantwire.Device) string {
 	for _, d := range all {
 		if d.ID != m.ID && (strings.EqualFold(d.Name, m.Name) || strings.EqualFold(d.ID, m.Name) ||
 			d.SSHHost != "" && strings.EqualFold(d.SSHHost, m.Name)) {
