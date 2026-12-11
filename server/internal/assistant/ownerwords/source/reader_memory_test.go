@@ -52,7 +52,13 @@ func TestOwnerOversizedScanDoesNotEnterCache(t *testing.T) {
 		t.Fatalf("the fixture is %d bytes, under the %d-byte entry limit", sc.bytes, r.limits.cacheEntryBytes)
 	}
 	if _, kept := cachedScan(r, key); kept {
-		t.Fatal("a scan over the entry byte limit stayed in the cache")
+		t.Fatal("a scan over the entry byte limit stayed in the byte-bounded cache")
+	}
+	r.mu.Lock()
+	_, handoff := r.handoff[key]
+	r.mu.Unlock()
+	if !handoff {
+		t.Fatal("the oversized read did not get its short handoff slot")
 	}
 	select {
 	case <-sc.done:
@@ -127,36 +133,118 @@ func TestOwnerCacheEvictsTheOldestPastItsTotalBytes(t *testing.T) {
 	}
 }
 
-func TestOwnerReadByteBudgetBoundsTheWholeFleet(t *testing.T) {
+func TestOwnerInFlightBytesAreReturnedSoEverySessionIsRead(t *testing.T) {
 	from, until := ownerT0, ownerT0.Add(24*time.Hour)
-	items := make([]proto.Item, 0, 10)
-	for i := 1; i <= 10; i++ {
-		at := from.Add(time.Duration(i) * time.Minute)
-		items = append(items, ownerText(i, at, fmt.Sprintf("Owner message %d %s", i, strings.Repeat("about the release plan ", 20))))
-	}
 	pages := &ownerPages{items: map[string][]proto.Item{}}
 	var targets []ownerTarget
-	for _, m := range []string{"alpha", "beta", "gamma", "delta"} {
+	const messages = 12
+	for _, m := range []string{"alpha", "beta"} {
+		var items []proto.Item
+		for i := 1; i <= messages; i++ {
+			at := from.Add(time.Duration(i) * time.Minute)
+			items = append(items, ownerText(i, at, fmt.Sprintf("Owner message %02d %s", i, strings.Repeat("about the release plan ", 20))))
+		}
 		pages.items[m+"/s"] = items
 		targets = append(targets, ownerTarget{machine: m, machineName: m, session: "s", title: "Session"})
 	}
-	oneItem := ownerItemBytes(items[0])
-	limit := 2 * oneItem // exactly the fake's two-item page
+	oneItem := ownerItemBytes(pages.items["alpha/s"][0])
 
+	// One fake page uses two of these permits. Permits are returned after each page, so the small share limits
+	// concurrency without becoming a cumulative allowance that stops the read after the first page.
 	sc := ownerScanTargetsWith(context.Background(), targets, from, until, pages.read, nil, 1000,
-		ownerReadOptions{maxBytes: limit, maxItemBytes: 1 << 20, readers: 2, machines: 2})
-	if sc.readBytes > limit {
-		t.Fatalf("the fleet read took %d bytes over its %d-byte budget", sc.readBytes, limit)
+		ownerReadOptions{inFlightBytes: 2 * oneItem, maxItemBytes: 2 * oneItem, readers: 1, machines: 1})
+	if len(sc.lines) != 2*messages {
+		t.Fatalf("read %d lines of %d: the in-flight budget was not returned between pages", len(sc.lines), 2*messages)
 	}
-	gaps := append([]ownerGap{}, sc.unread...)
-	gaps = append(gaps, sc.incomplete...)
-	var text strings.Builder
-	for _, g := range gaps {
-		text.WriteString(g.text)
-		text.WriteByte('\n')
+	byMachine := map[string]int{}
+	for _, l := range sc.lines {
+		byMachine[l.line.machine]++
 	}
-	if !strings.Contains(text.String(), "byte budget") {
-		t.Fatalf("the stopped read did not name its byte budget: %q", text.String())
+	if byMachine["alpha"] != messages || byMachine["beta"] != messages {
+		t.Fatalf("lines by machine %v", byMachine)
+	}
+	if len(sc.unread)+len(sc.incomplete) != 0 {
+		t.Fatalf("a complete read was marked partial: unread %q incomplete %q", sc.unread, sc.incomplete)
+	}
+}
+
+func TestOwnerOversizedItemIsSkippedOnlyForItsSession(t *testing.T) {
+	from, until := ownerT0, ownerT0.Add(24*time.Hour)
+	huge := ownerText(2, from.Add(2*time.Minute), strings.Repeat("x", 8192))
+	pages := &ownerPages{items: map[string][]proto.Item{
+		"big/s": {
+			ownerText(1, from.Add(time.Minute), "First ordinary message in the big session."),
+			huge,
+			ownerText(3, from.Add(3*time.Minute), "Third ordinary message after the oversized one."),
+		},
+		"quiet/s": {ownerText(1, from.Add(time.Minute), "Quiet computer still read completely.")},
+	}}
+	targets := []ownerTarget{
+		{machine: "big", machineName: "Big", session: "s", title: "Session"},
+		{machine: "quiet", machineName: "Quiet", session: "s", title: "Session"},
+	}
+	sc := ownerScanTargetsWith(context.Background(), targets, from, until, pages.read, nil, 1000,
+		ownerReadOptions{inFlightBytes: 1 << 20, maxItemBytes: 2048, readers: 1, machines: 1})
+
+	var big, quiet []string
+	for _, l := range sc.lines {
+		if l.line.machine == "big" {
+			big = append(big, l.line.item.Text)
+		} else {
+			quiet = append(quiet, l.line.item.Text)
+		}
+	}
+	if len(big) != 2 || !strings.Contains(strings.Join(big, "|"), "First ordinary") ||
+		!strings.Contains(strings.Join(big, "|"), "Third ordinary") {
+		t.Fatalf("the oversized item stopped its own session's other lines: %q", big)
+	}
+	if len(quiet) != 1 || !strings.Contains(quiet[0], "Quiet computer") {
+		t.Fatalf("another computer was stopped by the oversized item: %q", quiet)
+	}
+	var bigGap, quietGap bool
+	for _, g := range sc.incomplete {
+		if g.machine == "big" && strings.Contains(g.text, "1 item(s) larger than the read limit were skipped") {
+			bigGap = true
+		}
+		if g.machine == "quiet" {
+			quietGap = true
+		}
+	}
+	if !bigGap {
+		t.Fatalf("the skipped item was not reported for its session: %q", sc.incomplete)
+	}
+	if quietGap || len(sc.unread) != 0 {
+		t.Fatalf("the skip leaked to another computer: unread %q incomplete %q", sc.unread, sc.incomplete)
+	}
+}
+
+func TestOwnerOversizedHandoffDoesNotReadTheFleetAgain(t *testing.T) {
+	r := memoryTestReader()
+	r.limits.cacheEntryBytes = 1024
+	r.limits.handoffTTL = time.Hour
+	key := ownerScanKey{from: ownerT0, until: ownerT0.Add(time.Hour)}
+	done := make(chan struct{})
+	close(done)
+	sc := &ownerScan{done: done, at: time.Now(),
+		lines: []ownerScanned{{line: ownerLine{item: ownerText(1, ownerT0, strings.Repeat("x", 4096))}}}}
+
+	r.mu.Lock()
+	r.keepScan(key, sc)
+	r.mu.Unlock()
+
+	targetCalls := 0
+	targets := func() []ownerTarget {
+		targetCalls++
+		return nil
+	}
+	for range 2 { // the timed-out caller's retry and the first page after it
+		got, err := r.scanCached(context.Background(), key, targets)
+		if err != nil || got != sc {
+			t.Fatalf("the handoff read: got %p err %v, want the finished scan %p", got, err, sc)
+		}
+	}
+	if targetCalls != 0 {
+		t.Fatalf("the fleet was listed/read again %d times from the handoff", targetCalls)
 	}
 }
 
