@@ -252,6 +252,13 @@ var movedClusters = []struct {
 	// todo_blockers_routes.go, todo_readiness.go) stay in the root and match neither prefix; the root's integration
 	// tests keep their files' names.
 	{"assistant", "assistant/task/gates", []string{"todo_blockers_engine", "todo_repo_gate"}, nil},
+	// The supervised task's restart recovery (#7891, #16099; step 4 of the move plan on #19908): the checkpoint of a
+	// working supervised Agent, its reset, and the sweep that resumes or reports a task a restart interrupted.
+	// taskrecovery_wire.go (the Host, what it reads of the to-do book, the boot epoch, and the forwarders that the
+	// supervision sweep, the task starts, the reviews and the to-do tools call) is the root's side and matches no
+	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
+	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
+	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
