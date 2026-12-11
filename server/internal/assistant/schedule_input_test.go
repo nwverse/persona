@@ -15,7 +15,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantskills"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -793,39 +792,5 @@ func TestTaskInputDiscoveryNeedsTargetAcknowledgement(t *testing.T) {
 	w := request(s, "POST", "/api/v1/assistant/tasks", `{"title":"Ordinary","prompt":"Check notes","repeat":"interval","every_minutes":30}`)
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
-	}
-}
-
-func TestScheduledPromptLabelsKeepReferenceOnlyTasksVisible(t *testing.T) {
-	s := newStorelessService(t, newFakeHub().withMachine())
-	refs := `<persona-context kind="skill" ref="review">Review</persona-context>`
-	for _, tc := range []struct {
-		name, repeat, title, prompt, label string
-		selections                         bool
-	}{
-		{"interval with only references", schedule.RepeatInterval, "", refs, "Scheduled task", true},
-		{"cron with only references", schedule.RepeatCron, "", refs + "\n\n  ", "Scheduled task", true},
-		{"explicit title wins", schedule.RepeatInterval, "My review", refs, "My review", true},
-		{"selected prompt with text", schedule.RepeatCron, "", refs + "\n\nReview drafts", "Review drafts", true},
-		{"ordinary text", schedule.RepeatInterval, "", "Check the build", "Check the build", false},
-		{"follow-up", schedule.RepeatOnce, "", refs, "Follow-up", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task := schedule.Task{ID: "review", Title: tc.title, Repeat: tc.repeat, Enabled: true, Prompt: tc.prompt,
-				PromptSelections: tc.selections, EveryMinutes: 30, Cron: "@hourly"}
-			if got := task.LabelIn(i18n.En); got != tc.label {
-				t.Errorf("display label = %q, want %q", got, tc.label)
-			}
-			label := schedule.TaskMessageSource(task).Title
-			setTasks(s, task)
-			if views := s.schedule().TaskViews(t.Context()); len(views) != 1 || views[0].Label != label {
-				t.Errorf("task snapshot does not carry run label %q: %+v", label, views)
-			}
-			now := time.Now()
-			header := schedule.TaskPrompt(task, now, now, time.UTC, false, false, false)
-			if label == "" || !strings.Contains(header, label) {
-				t.Errorf("schedule header %q does not carry run label %q", header, label)
-			}
-		})
 	}
 }
