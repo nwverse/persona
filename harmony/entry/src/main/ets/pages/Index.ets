@@ -191,14 +191,15 @@ import { clipboardOfferWatcher, NativeClipboardOfferWatcher } from '../platform/
 import { DocumentScanner, DocumentScannerConfig, DocType, SaveOption } from '@kit.VisionKit';
 import type { DocumentScanRequest, InteractiveDocumentScannerHandler } from '../platform/NativeVisionTools';
 import { documentScanBridge, NativeVisionTools } from '../platform/NativeVisionTools';
-import { ConversationTopicsHeaderBadge, ConversationTopicsSection } from '../components/ConversationTopicsSection';
+import { ConversationTopicsSection } from '../components/ConversationTopicsSection';
 import { conversationTopicsStore } from '../models/ConversationTopicsStore';
-import { conversationHeaderBinding, conversationHeaderLayout, NEW_CHAT_PLACEMENT, TOPICS_PLACEMENT } from '../core/ConversationPlacements';
-import type { ConversationHeaderAction, ConversationHeaderLayout } from '../core/ConversationPlacements';
+import { conversationHeaderLayout, NEW_CHAT_PLACEMENT } from '../core/ConversationPlacements';
+import type { ConversationHeaderLayout } from '../core/ConversationPlacements';
 import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { toastCenter } from '../models/ToastCenter';
 import { SessionReviewMenuState } from '../models/SessionReviewMenuState';
-import { CHAT_MENU_GROUPS, ChatActionEntry, ChatMenuGroup, chatMenuGroupTitle, chatMenuItemsForGroup, SessionReviewerSubmenu } from '../components/SessionReviewMenu';
+import { ChatActionEntry, TitleSessionActionsMenu } from '../components/SessionReviewMenu';
+import { ConversationHeaderShortcuts, guardConversationLayoutActions, overflowConversationActions, pinnedConversationActions } from '../components/ConversationHeaderShortcuts';
 import { isHubStateKey } from '../core/StorageOwnership';
 import { isHubPageHidden, parseHiddenHubPages } from '../core/HubModules';
 import { arrangeHarmonyNavigationPages, DEFAULT_HARMONY_SIDEBAR_KEYS, harmonySpaceForPageKey, isCanonicalPageHidden } from '../core/SidebarNavigation';
@@ -4426,12 +4427,6 @@ struct Index {
   private chatMenuOptions(revision: number): MenuOptions {
     return { onDisappear: () => this.closeChatActions(revision) };
   }
-  @Builder chatMenuGroupHeader(group: ChatMenuGroup) {
-    Text(chatMenuGroupTitle(group))
-      .fontSize(Tokens.typeSize('sectionHeader', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
-      .lineHeight(Tokens.typeLineHeightVp('sectionHeader', this.environment.fontScale, this.environment.isCompactSlab)).fontWeight(600).fontColor(Colors.secondary).padding({ left: 16, right: 16, top: 8, bottom: 4 }).width('100%')
-  }
-  @Builder sessionReviewSubmenu() { SessionReviewerSubmenu({ model: this.detailModel, reviewMenu: this.sessionReviewMenu }) }
   @Computed get chatHeaderLayout(): ConversationHeaderLayout {
     return conversationHeaderLayout(this.detailModel.publicPlacementRead, this.placementFormFactor());
   }
@@ -4444,82 +4439,21 @@ struct Index {
     return this.wide() ? !this.hideChatTitle(name, param) : this.compactChatMenu(name);
   }
   private pinnedChatActions(name: string, param: Object): ChatActionEntry[] {
-    const ids = this.chatHeaderLayout.pinned;
-    if (!ids.some((id: ConversationHeaderAction) => id !== NEW_CHAT_PLACEMENT) ||
-      !this.hasChatActionTitle(name, param)) return [];
-    const candidates = this.collectChatActions(name, param);
-    const pinned: ChatActionEntry[] = [];
-    for (const id of ids) {
-      if (id === NEW_CHAT_PLACEMENT) continue;
-      const action = candidates.find((item: ChatActionEntry) => conversationHeaderBinding(item.identity || '')?.id === id);
-      if (action) pinned.push(action);
-    }
-    return pinned.slice(0, this.chatHeaderLayout.limit);
-  }
-  private topicsInTitle(name: string, param: Object): boolean {
-    return this.pinnedChatActions(name, param).some((item: ChatActionEntry) =>
-      conversationHeaderBinding(item.identity || '')?.id === TOPICS_PLACEMENT);
+    return this.hasChatActionTitle(name, param) ?
+      pinnedConversationActions(this.chatHeaderLayout, () => this.collectChatActions(name, param)) : [];
   }
   @Builder placedChatTitleActions(name: string, param: Object, diameter: number, showTopicsBadge: boolean = true) {
-    if (this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id) &&
-      this.chatHeaderLayout.visibility.get(TOPICS_PLACEMENT) !== 'hidden' &&
-      (showTopicsBadge || this.topicsInTitle(name, param))) {
-      ConversationTopicsHeaderBadge({
-        model: this.detailModel, conversationId: this.detailModel.selected.session || this.detailModel.selected.id,
-        pinned: this.topicsInTitle(name, param),
-        onOpen: () => {
-          if (this.chatHeaderLayout.visibility.get(TOPICS_PLACEMENT) !== 'hidden') {
-            this.topicsConversationId = this.detailModel.selected.session || this.detailModel.selected.id;
-            this.topicsSheetShown = true;
-          }
-        }
-      })
-    }
-    ForEach(this.pinnedChatActions(name, param), (item: ChatActionEntry) => {
-      if (conversationHeaderBinding(item.identity || '')?.id !== TOPICS_PLACEMENT) {
-        PhoneIconButton({ symbol: item.symbol || Symbols.document, label: item.title, controlDiameter: diameter,
-          identity: 'chat.title.' + item.identity, action: () => {
-            if (this.pinnedChatActions(name, param).some((action: ChatActionEntry) => action.identity === item.identity)) item.action();
-          } })
-      }
-    }, (item: ChatActionEntry) => JSON.stringify([this.detailModel.scope(), this.detailModel.connectionGeneration(),
-      this.detailModel.target(), name, item.identity]))
+    ConversationHeaderShortcuts({ model: this.detailModel, layout: this.chatHeaderLayout, actions: this.pinnedChatActions(name, param),
+      diameter: diameter, showTopicsBadge: showTopicsBadge,
+      onTopics: () => { this.topicsConversationId = this.detailModel.selected.session || this.detailModel.selected.id; this.topicsSheetShown = true; },
+      canRun: (menuID: string) => this.pinnedChatActions(name, param).some((action: ChatActionEntry) => action.identity === menuID) })
   }
   @Computed get placedChatMenuActions(): ChatActionEntry[] {
-    const pinned = this.pinnedChatActions(this.shownName, this.shownParam);
-    return this.chatMenuActions.filter((item: ChatActionEntry) => {
-      const binding = conversationHeaderBinding(item.identity || '');
-      if (!binding) return true;
-      const visibility = this.chatHeaderLayout.visibility.get(binding.id);
-      if (binding.id === NEW_CHAT_PLACEMENT) return visibility === 'more';
-      return visibility !== undefined && visibility !== 'hidden' &&
-        !pinned.some((action: ChatActionEntry) => action.identity === item.identity);
-    });
+    return overflowConversationActions(this.chatMenuActions, this.chatHeaderLayout, this.pinnedChatActions(this.shownName, this.shownParam));
   }
   private placementFormFactor(): UIPlacementFormFactor { return this.wide() ? 'regular' : 'compact'; }
   @Builder chatActionsMenu() {
-    Menu() {
-      ForEach(CHAT_MENU_GROUPS, (group: ChatMenuGroup) => {
-        if (chatMenuItemsForGroup(this.placedChatMenuActions, group).length > 0) {
-          MenuItemGroup({ header: (): void => this.chatMenuGroupHeader(group) }) {
-            ForEach(chatMenuItemsForGroup(this.placedChatMenuActions, group), (item: ChatActionEntry) => {
-              MenuItem({ content: item.title, symbolStartIcon: item.symbol ? new SymbolGlyphModifier(item.symbol) : undefined })
-                .constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action()).id(item.identity || '')
-            }, (item: ChatActionEntry, index: number) => String(this.chatMenuRevision) + ':' + group + ':' + String(index) + ':' + (item.identity || ''))
-          }
-        }
-      }, (group: ChatMenuGroup) => String(this.chatMenuRevision) + ':' + group)
-      if (this.sessionReviewMenu.eligible(this.detailModel)) {
-        MenuItemGroup() {
-          MenuItem({ content: tr('session_review_this_work'), labelInfo: this.sessionReviewMenu.disabledReason(this.detailModel), symbolStartIcon: new SymbolGlyphModifier(Symbols.document) })
-            .constraintSize({ minHeight: Tokens.touch }).enabled(this.sessionReviewMenu.canTrigger(this.detailModel)).onClick(() => { void this.sessionReviewMenu.startReview(this.detailModel); }).id('chat.actions.session_review')
-          if (this.sessionReviewMenu.showPicker(this.detailModel)) {
-            MenuItem({ content: tr('session_review_with'), symbolStartIcon: new SymbolGlyphModifier(Symbols.agents), builder: (): void => this.sessionReviewSubmenu() })
-              .constraintSize({ minHeight: Tokens.touch }).enabled(this.sessionReviewMenu.canTrigger(this.detailModel)).id('chat.actions.session_review_with')
-          }
-        }
-      }
-    }
+    TitleSessionActionsMenu({ model: this.detailModel, reviewMenu: this.sessionReviewMenu, actions: this.placedChatMenuActions, revision: this.chatMenuRevision })
   }
   private closeChatActions(revision: number): void {
     if (revision !== this.chatMenuRevision) return;
@@ -4666,16 +4600,7 @@ struct Index {
       return;
     }
     this.chatMenuRevision++;
-    this.chatMenuActions = this.collectChatActions(name, param).map((item: ChatActionEntry): ChatActionEntry => {
-      const binding = conversationHeaderBinding(item.identity || '');
-      if (!binding) return item;
-      return {
-        title: item.title, identity: item.identity, group: item.group, symbol: item.symbol,
-        action: () => {
-          if (this.placedChatMenuActions.some((action: ChatActionEntry) => action.identity === item.identity)) item.action();
-        }
-      };
-    });
+    this.chatMenuActions = guardConversationLayoutActions(this.collectChatActions(name, param), () => this.placedChatMenuActions);
     this.sessionReviewMenu?.syncTarget(this.detailModel);
     if (this.sessionReviewMenu?.eligible(this.detailModel)) { void this.sessionReviewMenu.refresh(this.detailModel); }
     const body = this.mainDestination(name, param) || this.hideChatTitle(name, param);
