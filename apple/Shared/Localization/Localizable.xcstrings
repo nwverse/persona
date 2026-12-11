@@ -132025,6 +132025,28 @@
       },
       "extractionState": "manual"
     },
+    "Mention a File": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a File"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用文件"
+          }
+        }
+      }
+    },
     "Mention a File or Session": {
       "extractionState": "manual",
       "localizations": {
@@ -132044,6 +132066,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "提及文件或会话"
+          }
+        }
+      }
+    },
+    "Mention a Session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a Session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用会话"
           }
         }
       }
@@ -135922,6 +135966,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "More Composer Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Composer Tools"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の入力ツール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多输入框工具"
+          }
+        }
+      }
     },
     "Move to More": {
       "extractionState": "manual",
