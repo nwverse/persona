@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
@@ -77,7 +76,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn()}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {

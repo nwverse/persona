@@ -250,6 +250,14 @@ setting (`familiar`, `large_group`, `public_professional`) and conversation or c
   identity, through the manager's hello, with or without a card (the design asks for the name in every prompt); the
   default name and look keep them byte-identical ([tone cards](tone-cards.md), "The assistant's name").
 
+### Prompt-slimming switches under Autonomous (RFC #29028)
+
+Three prompt-slimming switches keep their own stored settings in the catalog, `persona_settings` and `GET`/`PUT /api/v1/assistant`: `assistant.prompt_runtime_slim` (#24135), `assistant.prompt_context_dedup` (#24136) and `assistant.prompt_worker_slim` (#24151). Their effective value is `stored || orchestration_policy == autonomous` (`autonomy.PromptSlimSetting`), read by the main conversation's instructions (`start.go`), the supervision wakeup and compaction recovery (`promptContextDedupOn`), a task worker's first instruction (`promptWorkerSlimOn`) and the `GET /api/v1/assistant` view. A tier change never rewrites what is stored, so under `guided` each switch is exactly what is stored, and with all three unset or stored `false` every output is byte for byte what it was before (`TestPromptSlimTierByteParityAndOr`). Switching the tier changes the prepared instructions, so the node's instruction digest moves at once (`TestPromptSlimPersonaSettingsAndStoredValues`).
+
+This replaces #26381's rule for these switches ("an unset switch is on under `autonomous`, a saved value always wins", which also left `prompt_context_dedup` out): under `autonomous` all three are on, even one stored `false`, and going back to `guided` restores the stored values. Other autonomous defaults (`assistant.pr_events_route_to_agent`, `assistant.max_rework_rounds` and the rest of `autonomy/defaults.go`) keep the saved-value-wins rule.
+
+`persona_settings` `get` on one of them answers with the effective value first, then where it comes from and what is stored, for example `true (effective: true, source: orchestration_policy=autonomous, stored: false)`; the sources are `default`, `setting`, `orchestration_policy=autonomous` and `setting+orchestration_policy=autonomous`. `set` compares and writes the stored value, so under `autonomous` a change from stored `true` to `false` (or from unset to `true`) is stored, and its card and reply say that the switch stays on until the tier is `guided` again (`TestPromptSlimPersonaSettingsAndStoredValues`). The model still cannot raise the tier to `autonomous`.
+
 ## Per-criterion acceptance progress (#3635)
 
 `todo_supervision.done_when` remains the ordered list of criterion text. The additive

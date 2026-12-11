@@ -1,4 +1,4 @@
-package assistant
+package categories
 
 import (
 	"context"
@@ -9,38 +9,40 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func (s *Service) todoCategoryRoutes() {
-	s.handle(assistantwire.RouteTodoCategories, func(w http.ResponseWriter, r *http.Request) {
+// Routes serves the owner's routes: the catalog's read and save, a to-do's correction and the rule learned from it.
+func (c *Component) Routes() {
+	c.host.Handle(assistantwire.RouteTodoCategories, func(w http.ResponseWriter, r *http.Request) {
 		if !todoCategoryOwner(w, r) {
 			return
 		}
-		cfg, err := s.readTodoCategorySettings(r.Context())
+		cfg, err := c.Catalog(r.Context())
 		if err != nil {
 			writeTodoCategoryError(w, errTodoCategoriesUnavailable)
 			return
 		}
 		apierr.WriteJSON(w, cfg)
 	})
-	s.handle(assistantwire.RoutePutTodoCategories, func(w http.ResponseWriter, r *http.Request) {
+	c.host.Handle(assistantwire.RoutePutTodoCategories, func(w http.ResponseWriter, r *http.Request) {
 		var in assistantwire.TodoCategorySettings
 		if !todoCategoryBody(w, r, &in) {
 			return
 		}
-		s.categories.mu.Lock()
-		out, err := s.saveTodoCategorySettingsLocked(r.Context(), in)
-		s.categories.mu.Unlock()
+		c.categories.mu.Lock()
+		out, err := c.saveTodoCategorySettingsLocked(r.Context(), in)
+		c.categories.mu.Unlock()
 		if err != nil {
 			writeTodoCategoryError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, out)
 	})
-	s.handle(assistantwire.RoutePutTodoCategory, func(w http.ResponseWriter, r *http.Request) {
+	c.host.Handle(assistantwire.RoutePutTodoCategory, func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			CategoryID *assistantwire.TodoCategoryID `json:"category_id"`
 		}
@@ -51,14 +53,14 @@ func (s *Service) todoCategoryRoutes() {
 			writeTodoCategoryError(w, errors.New("category_id is required"))
 			return
 		}
-		out, err := s.correctTodoCategory(r.Context(), r.PathValue("id"), *in.CategoryID)
+		out, err := c.correctTodoCategory(r.Context(), r.PathValue("id"), *in.CategoryID)
 		if err != nil {
 			writeTodoCategoryError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, out)
 	})
-	s.handle(assistantwire.RouteLearnTodoCategory, func(w http.ResponseWriter, r *http.Request) {
+	c.host.Handle(assistantwire.RouteLearnTodoCategory, func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			CategoryID assistantwire.TodoCategoryID   `json:"category_id"`
 			Rule       assistantwire.TodoCategoryRule `json:"rule"`
@@ -66,7 +68,7 @@ func (s *Service) todoCategoryRoutes() {
 		if !todoCategoryBody(w, r, &in) {
 			return
 		}
-		out, err := s.learnTodoCategory(r.Context(), r.PathValue("id"), in.CategoryID, in.Rule)
+		out, err := c.learnTodoCategory(r.Context(), r.PathValue("id"), in.CategoryID, in.Rule)
 		if err != nil {
 			writeTodoCategoryError(w, err)
 			return
@@ -76,7 +78,7 @@ func (s *Service) todoCategoryRoutes() {
 }
 
 func todoCategoryOwner(w http.ResponseWriter, r *http.Request) bool {
-	if fullRole(r) {
+	if requestrole.Full(r) {
 		return true
 	}
 	apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-todos.categories_owner"))
@@ -112,19 +114,19 @@ func writeTodoCategoryError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Service) correctTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID) (assistantwire.TodoCategoryCorrection, error) {
+func (c *Component) correctTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID) (assistantwire.TodoCategoryCorrection, error) {
 	var out assistantwire.TodoCategoryCorrection
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
 		return out, errTodoCategoriesUnavailable
 	}
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil {
 		return out, errTodoCategoriesUnavailable
 	}
-	todo, ok := s.todoNow(id)
-	if !ok || todo.isConcern() {
+	todo, ok := c.host.TodoNow(id)
+	if !ok || todo.Concern() {
 		return out, db.ErrTodoNotFound
 	}
 	category, known := cfg.Category(categoryID)
@@ -132,43 +134,43 @@ func (s *Service) correctTodoCategory(ctx context.Context, id string, categoryID
 		return out, errTodoCategoryUnknown
 	}
 	out.TodoCategoryAssignment = assistantwire.TodoCategoryAssignment{CategoryID: categoryID, CategorySource: assistantwire.TodoCategoryManual}
-	if err := s.setTodoCategoryLocked(ctx, id, out.TodoCategoryAssignment); err != nil {
+	if err := c.setTodoCategoryLocked(ctx, id, out.TodoCategoryAssignment); err != nil {
 		return assistantwire.TodoCategoryCorrection{}, errTodoCategoriesUnavailable
 	}
 	if known && !category.Paused {
-		if signals, err := s.todoCategorySignals(ctx, todo); err == nil {
+		if signals, err := todo.Signals(ctx); err == nil {
 			out.Rule = signals.SuggestedRule()
 		}
 	}
 	return out, nil
 }
 
-func (s *Service) learnTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID, rule assistantwire.TodoCategoryRule) (assistantwire.TodoCategorySettings, error) {
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+func (c *Component) learnTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID, rule assistantwire.TodoCategoryRule) (assistantwire.TodoCategorySettings, error) {
+	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
-	todo, ok := s.todoNow(id)
-	if !ok || todo.isConcern() {
+	todo, ok := c.host.TodoNow(id)
+	if !ok || todo.Concern() {
 		return assistantwire.TodoCategorySettings{}, db.ErrTodoNotFound
 	}
 	category, ok := cfg.Category(categoryID)
 	if !ok || category.Paused {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoryUnknown
 	}
-	rows, err := s.todoCategoryRowsLocked(ctx, []string{id})
+	rows, err := c.todoCategoryRowsLocked(ctx, []string{id})
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
 	if a := rows[id]; a.CategorySource != assistantwire.TodoCategoryManual || a.CategoryID != categoryID {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoryRuleGone
 	}
-	signals, err := s.todoCategorySignals(ctx, todo)
+	signals, err := todo.Signals(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
@@ -179,19 +181,19 @@ func (s *Service) learnTodoCategory(ctx context.Context, id string, categoryID a
 	next.Categories = slices.Clone(next.Categories)
 	changed := false
 	for i := range next.Categories {
-		c := &next.Categories[i]
-		has := slices.Contains(c.Rules, rule)
+		entry := &next.Categories[i]
+		has := slices.Contains(entry.Rules, rule)
 		switch {
-		case c.ID == categoryID && !has:
-			c.Rules = append(slices.Clone(c.Rules), rule)
+		case entry.ID == categoryID && !has:
+			entry.Rules = append(slices.Clone(entry.Rules), rule)
 			changed = true
-		case c.ID != categoryID && has:
-			c.Rules = slices.DeleteFunc(slices.Clone(c.Rules), func(r assistantwire.TodoCategoryRule) bool { return r == rule })
+		case entry.ID != categoryID && has:
+			entry.Rules = slices.DeleteFunc(slices.Clone(entry.Rules), func(r assistantwire.TodoCategoryRule) bool { return r == rule })
 			changed = true
 		}
 	}
 	if !changed {
 		return cfg.Catalog(), nil
 	}
-	return s.saveTodoCategorySettingsLocked(ctx, next)
+	return c.saveTodoCategorySettingsLocked(ctx, next)
 }
