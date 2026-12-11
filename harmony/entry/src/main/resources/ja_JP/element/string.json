@@ -11513,6 +11513,18 @@
       "value": "会話レイアウト"
     },
     {
+      "name": "conversation_layout_attach_local",
+      "value": "写真やファイルを追加"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "ファイルを参照"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "会話を参照"
+    },
+    {
       "name": "conversation_layout_scope_compact",
       "value": "変更は HarmonyOS の狭いウィンドウに適用されます。"
     },

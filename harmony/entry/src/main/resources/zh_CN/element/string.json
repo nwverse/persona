@@ -11513,6 +11513,18 @@
       "value": "会话布局"
     },
     {
+      "name": "conversation_layout_attach_local",
+      "value": "添加照片或文件"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "引用文件"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "引用会话"
+    },
+    {
       "name": "conversation_layout_scope_compact",
       "value": "更改适用于 HarmonyOS 窄窗口。"
     },

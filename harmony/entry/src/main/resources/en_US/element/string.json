@@ -11513,6 +11513,18 @@
       "value": "Conversation layout"
     },
     {
+      "name": "conversation_layout_attach_local",
+      "value": "Add photos or files"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "Reference a file"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "Reference a conversation"
+    },
+    {
       "name": "conversation_layout_scope_compact",
       "value": "Changes apply to compact HarmonyOS windows."
     },
