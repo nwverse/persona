@@ -38,7 +38,7 @@ import { PREVIEW_FEATURE } from "../../lib/preview-link";
 import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../lib/tasks";
 import { runStep, sameStep, turnDone, type RunStep } from "../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../lib/stable-lines";
-import { planProgress, workLineStyle } from "../../lib/work-groups";
+import { workLineStyle } from "../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../lib/undelivered";
 import { lazyPage } from "../../lib/lazy-page";
@@ -140,9 +140,7 @@ import { doneSideAsk, shownSide, showSide, sidesPanelOf, toggleSides, useSideAsk
 import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
-import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
-import { TaskPlansContext } from "./task-plans-context";
-import { NO_TASK_PLANS, stableTaskPlans, taskPlans, type TaskPlans } from "../../lib/task-plan";
+import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
 import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
@@ -3580,13 +3578,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, tr.loading, tr.firstRead, landAt, beginNavigation, landTarget, isDirectionLeader, live.clearFloorSeq]);
   const rounds = useMemo(() => segs.filter((x) => x.user).length, [segs]);
 
-  // Claude Code's task calls folded into the list each one left (lib/task-plan.ts, #29276), drawn like a TodoWrite's:
-  // the same object while no list changes, so the exchanges reading it (TaskPlansContext) redraw only when one does
-  const lastTaskLists = useRef<TaskPlans>(NO_TASK_PLANS);
-  const taskLists = useMemo(() => stableTaskPlans(lastTaskLists.current, taskPlans(segs)), [segs]);
-  lastTaskLists.current = taskLists;
-  // the newest plan of the chat (PlanCard.tsx planCardStep draws its card): while that card is out of view, a pill above the composer
-  const plan = useMemo(() => latestPlan(segs, taskLists), [segs, taskLists]);
+  // the newest plan of the chat (PlanCard.tsx planCardStep draws its card): while that card is out of view, a pill above
+  // the composer. The hub sends it with the calls (#29553); from an older node, the session's own plan (Session.plan)
+  const newestPlan = useMemo(() => latestPlan(segs), [segs]);
+  const sessionPlan = session?.plan;
+  const plan = useMemo(() => withSessionPlan(newestPlan, sessionPlan), [newestPlan, sessionPlan]);
   const planOut = usePlanOutOfView(scroller, plan?.id);
   // Close Plan in the pill's flyout hides it until the plan changes (cindy's PinnedPlanPanel)
   const [planClosed, closePlan] = usePlanClosed(`${mid}/${sid}`, plan);
@@ -3850,9 +3846,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const turnMode = isAssistantMode ? "assistant" : "agents";
   const liveLabel = liveSeg ? statusWords(null, step, isAssistantMode).text : undefined;
   // as cindy's: gone once every step is done or a later message of the user's started another turn
-  const planPill = plan && planOut && !plan.superseded && !planClosed && !planProgress(plan.todos).allDone ? (
+  const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
     <Suspense key={plan.id} fallback={null}>
-      <PlanPill todos={plan.todos} live={lastLive} onClose={closePlan} />
+      <PlanPill todos={plan.todos} total={plan.total} step={plan.step} live={lastLive} onClose={closePlan} />
     </Suspense>
   ) : null;
   // Persona's own chats too (#3654), and from the moment the message is in, not from the hub's next push
@@ -4537,7 +4533,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
               <CodeTerminal.Provider value={codeTerminal}>
-              <TaskPlansContext.Provider value={taskLists}>
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} offscreen={offscreen} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
               {assistant
@@ -4611,7 +4606,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 />
               )])}
               </SessionAwaitingProvider>
-              </TaskPlansContext.Provider>
               </CodeTerminal.Provider>
               </CardReplyPlaces.Provider>
               </CardConversation.Provider>

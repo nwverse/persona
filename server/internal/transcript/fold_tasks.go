@@ -163,6 +163,16 @@ func foldTaskSnapshots(run []proto.Item, uses map[string]proto.Item) []proto.Fol
 	return snapshots
 }
 
+// lastPlanSnapshot is the plan as the run's last call that changed it left it (Fold.PlanSnapshot), nil when none did.
+func lastPlanSnapshot(run []proto.Item) *proto.PlanSnapshot {
+	for i := len(run) - 1; i >= 0; i-- {
+		if run[i].PlanSnapshot != nil {
+			return run[i].PlanSnapshot
+		}
+	}
+	return nil
+}
+
 func normalizedTaskStatus(status *string) *string {
 	if status != nil && (*status == "pending" || *status == "in_progress" || *status == "completed") {
 		return status

@@ -44,7 +44,6 @@ import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
 import { useChatActions, type ChatActions } from "./chat-actions";
-import { TaskPlansContext } from "./task-plans-context";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
@@ -602,16 +601,14 @@ export const SegmentView = memo(function SegmentView({
     [own, nesting, placed],
   );
   const turnStart = seg.user?.ts ?? seg.start;
-  // one plan card per exchange, where its latest list was written (cindy); the other updates are rows. A task call's card
-  // draws the list folded from the chat's task calls up to it (lib/task-plan.ts)
-  const taskLists = useContext(TaskPlansContext);
-  const plan = useMemo(() => planCardStep(steps, taskLists), [steps, taskLists]);
-  const planTodos = taskLists.get(plan);
+  // one plan card per exchange, where its latest list was written (cindy); the other updates are rows. A call's card
+  // draws the plan the hub sent with it (work-groups.ts stepPlan)
+  const plan = useMemo(() => planCardStep(steps), [steps]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles, turnLive: live, plan, planTodos, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, collaborationRoles, plan, planTodos, liveLabel]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, collaborationRoles, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
