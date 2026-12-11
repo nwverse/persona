@@ -421,6 +421,27 @@ test('guest policy helpers enforce fail-closed schema, 0600 isolated settings, a
       'mcp__persona__meeting_say',
       { _meta: { toolName: 'mcp_persona_persona_tool_call' }, rawInput: { name: 'meeting_say', arguments: { text: 'hi' } } },
     ],
+    [
+      'call_mcp_tool shared-ACP hex-suffixed server alias -> allowlisted tool',
+      'mcp__persona__meeting_say',
+      {
+        _meta: { toolName: 'call_mcp_tool' },
+        kind: 'execute',
+        rawInput: { ServerName: 'persona_19d68ad7', ToolName: 'meeting_say', Arguments: { text: 'hi' } },
+      },
+    ],
+    [
+      'call_mcp_tool shared-ACP hex-suffixed folded persona_call -> allowlisted tool',
+      'mcp__persona__meeting_skip',
+      {
+        name: 'default_api:call_mcp_tool',
+        rawInput: {
+          ServerName: 'persona_0123456789abcdef',
+          ToolName: 'persona_call',
+          Arguments: { name: 'meeting_skip', arguments: {} },
+        },
+      },
+    ],
   ]) {
     assert.equal(isGuestToolAllowed({ toolName, rawToolCall, allowedTools: allowed }), true, `${label} must be allowed`)
   }
@@ -473,6 +494,21 @@ test('guest policy helpers enforce fail-closed schema, 0600 isolated settings, a
       'call_mcp_tool padded ServerName denied',
       'mcp__persona__meeting_say',
       { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: ' persona ', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool short hex alias ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_1234567', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool non-hex alias ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_zzzzzzzz', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool persona_a2a hashed ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_a2a_19d68ad7', ToolName: 'meeting_say', Arguments: {} } },
     ],
     [
       'call_mcp_tool title-only spoofing denied',
