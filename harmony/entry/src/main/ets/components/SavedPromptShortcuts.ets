@@ -12,7 +12,7 @@ import type { UIPlacementBucket, UIPlacementEntry } from '../models/UIPlacements
 export struct SavedPromptShortcuts {
   @Require @Param model: ClientModel;
   @Require @Param formFactor: UIPlacementFormFactor;
-  @Param enabled: boolean = true;
+  @Param fillEnabled: boolean = true;
   @Event admit: () => boolean = () => false;
 
   private get store(): SavedPromptsStore { return savedPromptsFor(this.model); }
@@ -41,7 +41,7 @@ export struct SavedPromptShortcuts {
           Button(prompt.name, { type: ButtonType.Capsule })
             .attributeModifier(ButtonStyles.secondary)
             .constraintSize({ maxWidth: Tokens.popupWidth, minHeight: Tokens.touch })
-            .enabled(this.enabled && !this.model.draftLoading)
+            .enabled(this.fillEnabled && !this.model.draftLoading)
             .accessibilityText(tr('conversation_layout_fill_prompt').replace('{name}', prompt.name))
             .onClick(() => {
               if (this.admit()) this.store.fillPlacedDraft(this.model, this.formFactor, prompt.id, target);
