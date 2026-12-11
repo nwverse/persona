@@ -39,8 +39,6 @@ export function registerSnapshotTaskpool() {
       return next(specifier, context);
     },
     load(url, context, next) {
-      if (url.endsWith('/UIPlacementsWire.ets'))
-        return { format: 'module', source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8')), shortCircuit: true };
       if (url !== worker) return next(url, context);
       const code = readFileSync(new URL(url), 'utf8').replace(/^@Concurrent$/m, '');
       return { format: 'module', source: stripTypeScriptTypes(code), shortCircuit: true };
