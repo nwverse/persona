@@ -893,9 +893,8 @@ struct MentionMenu: View {
     var dismiss: (() -> Void)? = nil
     var pick: (MentionRow) -> Void
     @Environment(\.mentionRoom) private var room
-    /// One row's height, as drawn (it follows the text size), and all the rows' together.
+    /// One row's height, as drawn (it follows the text size).
     @State private var rowHeight: CGFloat = 0
-    @State private var listHeight: CGFloat = 0
     /// Scrolled to its top: a swipe down there puts the list away; further in it only scrolls back up.
     @State private var atTop = true
     /// Whether the swipe going on started at the top.
@@ -903,6 +902,8 @@ struct MentionMenu: View {
     private static let visibleRows: CGFloat = 5.5
     /// The most of the page above the keyboard the list takes.
     static let roomShare: CGFloat = 0.4
+    /// The list's own id in its scroll view, to scroll back to its top.
+    private static let top = "mention-menu.top"
 
     /// The list's tallest: five and a half rows, and no more than `roomShare` of the page, but always one row.
     private var cap: CGFloat {
@@ -915,7 +916,7 @@ struct MentionMenu: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                list
+                list.id(Self.top)
             }
             .scrollBounceBehavior(.basedOnSize)
             .onScrollGeometryChange(for: Bool.self) { g in
@@ -927,10 +928,12 @@ struct MentionMenu: View {
                 guard let i, rows.indices.contains(i) else { return }
                 withAnimation(Theme.Motion.state) { proxy.scrollTo(rows[i].id) }
             }
+            // Other rows (a word typed): from their top again, not where the longer list was scrolled to.
+            .onChange(of: rows.first?.id) { _, _ in proxy.scrollTo(Self.top, anchor: .top) }
         }
-        // Its rows' own height up to the cap; before they are measured, no more than the cap.
-        .frame(height: listHeight > 0 ? min(listHeight, cap) : nil)
+        // As tall as its rows up to the cap: the scroll view's ideal height is its content's.
         .frame(maxHeight: cap)
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, Theme.Space.xs)
         .surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
         .simultaneousGesture(swipeDown)
@@ -989,9 +992,6 @@ struct MentionMenu: View {
                     moreRow
                 }
             }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-            if abs(listHeight - h) >= 0.5 { listHeight = h }
         }
     }
 

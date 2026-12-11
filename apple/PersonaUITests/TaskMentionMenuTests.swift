@@ -15,10 +15,10 @@ final class TaskMentionMenuTests: XCTestCase {
     private var hub = ""
     private static let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private static let other = "b2e4d6f8-0000-4000-8000-000000000002"
-    /// The mock's task that waits for an answer, the one that runs, a finished one and one of the forty that needs you
-    /// (the photo sync's Agent, `MOCK_TASKS_DOCK=mentions`).
-    private static let needsYou = "mention-menu.task:todo_task_tests"
-    private static let working = "mention-menu.task:todo_task_widget"
+    /// Of the forty (`MOCK_TASKS_DOCK=mentions`): one that needs you (the photo sync's Agent), one that runs (the /orders
+    /// one's), a finished one and another that needs you, picked by its number.
+    private static let needsYou = "mention-menu.task:todo_task_mention_12"
+    private static let working = "mention-menu.task:todo_task_mention_24"
     private static let finished = "mention-menu.task:todo_task_mention_07"
     private static let twelve = "mention-menu.task:todo_task_mention_12"
 
@@ -139,27 +139,28 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "sending did not close the list")
         XCTAssertTrue(waitEmpty(field), "the sent draft stayed")
 
-        // A tap outside, on the conversation (the keyboard goes with it).
+        // A tap outside, on the conversation above the list and the row of entries over it (the keyboard goes with it).
         field.tap()
         field.typeText("@")
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        conversation(app, above: menu).tap()
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "a tap outside did not close the list")
 
-        // Hiding the keyboard: a drag down on the conversation (the iPad's keyboard has a key of its own).
-        field.tap()
+        // Hiding the keyboard: a drag down on the conversation (the iPad's keyboard has a key of its own). The caret goes
+        // after the @ left in the draft, and the list opens again with the keyboard.
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
         XCTAssertTrue(menu.waitForExistence(timeout: 5), "the @ left in the draft did not open the list with the keyboard")
         let hide = app.keyboards.buttons["Hide keyboard"]
         if hide.exists {
             hide.tap()
         } else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)))
+            let start = conversation(app, above: menu)
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)))
         }
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "hiding the keyboard did not close the list")
 
         // Another conversation.
-        field.tap()
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         app.open(URL(string: "persona://open?machine=server&session=\(Self.other)")!)
         XCTAssertTrue(menu.waitForNonExistence(timeout: 10), "the list stayed over another conversation")
@@ -175,7 +176,7 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(app.buttons[Self.needsYou].waitForExistence(timeout: 15))
 
         // Escape closes; the @word stays.
-        field.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+        app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "Escape did not close the list")
         XCTAssertEqual(field.value as? String, "@")
 
@@ -188,11 +189,11 @@ final class TaskMentionMenuTests: XCTestCase {
             .sorted { $0.frame.minY < $1.frame.minY }
         XCTAssertGreaterThan(rows.count, 2, "too few task rows:\n\(app.debugDescription)")
         let second = app.buttons[rows[1].identifier]
-        field.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: [])
+        app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: [])
         settle()
         XCTAssertTrue(second.isSelected, "↓ did not move to the second row:\n\(app.debugDescription)")
         shot(app, "hardware-keys")
-        field.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
         let route = app.descendants(matching: .any)["composer-route-top"].firstMatch
         XCTAssertTrue(route.waitForExistence(timeout: 5), "Return did not pick the row:\n\(app.debugDescription)")
         XCTAssertTrue(waitEmpty(field), "Return left the @word or a line break: \(String(describing: field.value))")
@@ -211,6 +212,14 @@ final class TaskMentionMenuTests: XCTestCase {
         field.typeText("@")
         XCTAssertTrue(mentionMenu(app).waitForExistence(timeout: 10), "no @ list:\n\(app.debugDescription)")
         return field
+    }
+
+    /// A point on the conversation itself: above the row of entries over the composer (or the list, without one), below
+    /// the header.
+    @MainActor private func conversation(_ app: XCUIApplication, above menu: XCUIElement) -> XCUICoordinate {
+        let entries = app.buttons["action-bar.to-decide"].firstMatch
+        let top = entries.exists ? entries.frame.minY : menu.frame.minY
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX, dy: top - 28))
     }
 
     @MainActor private func mentionMenu(_ app: XCUIApplication) -> XCUIElement {

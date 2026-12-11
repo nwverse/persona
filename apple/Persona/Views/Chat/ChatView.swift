@@ -250,6 +250,9 @@ struct ChatView: View {
     @State private var cardSources = CardSources()
     /// The assistant's pager over the composer and its To Decide entry (#12831).
     @State private var dock = QuestionDockState()
+    /// The composer's @ list is open (`MentionMenuOpen`): the cards over the composer step aside until it closes, as on the
+    /// new conversation's page; above the keyboard the cards, the list and the composer do not fit together.
+    @State private var mentionOpen = false
     @Environment(\.openSpace) private var openSpace
     @State private var link: LinkTarget?
     /// ⋯ › Preview's list of the session's dev servers, and the one picked there, opened once the list is gone (#150).
@@ -3701,11 +3704,14 @@ struct ChatView: View {
         let tasks = TasksStore.shared
         // What waits for the owner, one card at a time behind To Decide (#12831): the conversation's own cards and its tasks'.
         let own = dockCards
-        QuestionDock(own: own, conversation: conversation, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
-            .environment(\.cardSources, cardSources)
-            .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
-                if !own.isEmpty { findCardSources() }
-            }
+        if !mentionOpen {
+            QuestionDock(own: own, conversation: conversation, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
+                .environment(\.cardSources, cardSources)
+                .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
+                    if !own.isEmpty { findCardSources() }
+                }
+                .transition(.opacity)
+        }
         // The shell's composer has its @ list right over it and the tasks lead it (`ComposerMentionMenu`); a composer with no
         // list of its own (visionOS's) keeps this one, the same compact list.
         if !usesShellComposer {
@@ -3838,7 +3844,7 @@ struct ChatView: View {
                     ModuleViews(place: .chatFooter, context: .init(from: key, activity: computerActivity))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !cardsDocked, !pendingCards.isEmpty { footerPendingCards() }
+                if !cardsDocked, !pendingCards.isEmpty, !mentionOpen { footerPendingCards() }
                 // The latest question the assistant answered here (#544), until put away; Session Info lists them all.
                 if let answered = model.delegated(for: key).last {
                     DelegatedCard(answer: answered)
@@ -4005,7 +4011,11 @@ struct ChatView: View {
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI)
             // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
-            .environment(\.mentionRoom, footerRoom))
+            .environment(\.mentionRoom, footerRoom)
+            .onPreferenceChange(MentionMenuOpen.self) { open in
+                guard open != mentionOpen else { return }
+                withAnimation(Theme.Motion.standard) { mentionOpen = open }
+            })
     }
 
     /// The agent's "while you were away" recap shown open, while it is the newest thing in the chat and has not been
@@ -8472,6 +8482,7 @@ struct Composer: View, Equatable {
         .animation(Theme.Motion.standard, value: suggestion)
         .animation(Theme.Motion.standard, value: slashRows.isEmpty)
         .animation(Theme.Motion.standard, value: mentionShown == nil)
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
         // Another @word, or none (deleted, sent, the keyboard gone): a list put away for the last one opens again.
         .onChange(of: mentionToken?.start) { _, start in mentionKeys.follow(start) }
         .onChange(of: key) { _, _ in mentionKeys.follow(nil) }
