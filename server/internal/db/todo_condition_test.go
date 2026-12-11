@@ -19,6 +19,9 @@ func TestTodoConditionPersistenceCrossingAtomicityAndBrief(t *testing.T) {
 	if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: "Disk decision", CreatedAt: now.Add(-time.Hour), UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.pool.Exec(ctx, "INSERT INTO todo_conditions (todo_id, condition, checked_at) VALUES ($1, $2, $3)", id, json.RawMessage(`{}`), now); err == nil {
+		t.Fatal("missing condition kind passed database constraint")
+	}
 	free := int64(100)
 	condition := assistantwire.TodoCondition{Kind: "machine_disk", MachineID: "m-test", Mount: "/data", Comparison: "lt", FreeBytes: &free}
 	b, err := d.PutTodoCondition(ctx, id, condition, now)

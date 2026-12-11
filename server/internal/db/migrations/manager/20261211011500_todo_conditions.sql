@@ -1,7 +1,7 @@
 -- The binding and its crossing evidence commit together; no owner decision or todo lifecycle column is changed.
 CREATE TABLE todo_conditions (
  todo_id text PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE,
- condition jsonb NOT NULL CHECK (jsonb_typeof(condition) = 'object' AND condition->>'kind' = 'machine_disk'),
+ condition jsonb NOT NULL CHECK (jsonb_typeof(condition) = 'object' AND condition->>'kind' IS NOT DISTINCT FROM 'machine_disk'),
  generation bigint NOT NULL DEFAULT 1 CHECK (generation > 0),
  revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
  state text NOT NULL DEFAULT 'inconclusive' CHECK (state IN ('active', 'cleared', 'inconclusive')),
