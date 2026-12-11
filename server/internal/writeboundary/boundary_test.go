@@ -404,3 +404,44 @@ func TestCheckCommandReadOnlyAndSedFalsePositives(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCommandSedCombinedInPlaceFlags(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed -ni 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ri 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ui 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -nEi '' 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei '' -e 's/a/b/g' " + f.assistant + "/notes.md",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []struct {
+		cmd  string
+		kind string
+	}{
+		{"sed -ni 's/a/b/p' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -Ei '' 's/a/b/g' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -in 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ie 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ni.bak 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -Eibak 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{`sed -nEi "$EXT" 's/a/b/p' ` + f.assistant + "/notes.md", "unverified sed arguments"},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, tc.cmd); got.Action() != Deny || got.kind != tc.kind {
+				t.Errorf("%q should be denied with kind %q, got %+v", tc.cmd, tc.kind, got)
+			}
+		})
+	}
+}
