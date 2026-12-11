@@ -7,14 +7,75 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Task Workspace read views' side of the root package: what a to-do's causal trace and journey read of the to-do
-// book, the started plans' queues and the asks, what the merge train reads of the open to-dos with a PR and their
-// repositories, and the merge train's observation times on a to-do's stage, which the PR status watch writes.
+// The Task Workspace read views' side of the root package (internal/assistant/task/workspace): the component and its
+// Host, what a to-do's causal trace and journey read of the to-do book, the started plans' queues and the asks, what
+// the merge train reads of the open to-dos with a PR and their repositories, each answered in values, the merge
+// train's observation times on a to-do's stage, which the PR status watch writes, and the root's names for the views
+// that the to-do routes, the Task Workspace module and the conversation topics' worker, and the root's tests, call.
+
+// taskWorkspaceOf is the Service's Task Workspace read views (internal/assistant/task/workspace). They hold no state,
+// so each use makes them on the Service, a Service a test builds as a literal too, and the move adds no field; it is
+// no Service method, so the move adds none either.
+func taskWorkspaceOf(s *Service) *workspace.Component {
+	return workspace.New(taskWorkspaceHost{s, s, s})
+}
+
+func (s *Service) todoCausalTraceRoutes() { taskWorkspaceOf(s).CausalTraceRoutes() }
+
+func (s *Service) todoJourneyRoutes() { taskWorkspaceOf(s).JourneyRoutes() }
+
+func (s *Service) todoMergeTrainRoutes() { taskWorkspaceOf(s).MergeTrainRoutes() }
+
+func (s *Service) projectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
+	return taskWorkspaceOf(s).ProjectMergeTrain(ctx)
+}
+
+func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool) assistantwire.MergeTrainSnapshot {
+	return workspace.MergeTrainSnapshotResponse(snap, hidden)
+}
+
+// taskWorkspaceHost is the Task Workspace read views' Host: the Service it forwards to, held in a field
+// (platform_host.go says why).
+type taskWorkspaceHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+var _ workspace.Host = taskWorkspaceHost{}
+
+func (h taskWorkspaceHost) EnsureTodosLoaded(ctx context.Context) error {
+	return h.s.ensureTodosLoaded(ctx)
+}
+
+func (h taskWorkspaceHost) LoadTodoInventory(ctx context.Context) (bool, error) {
+	return h.s.loadTodoInventory(ctx)
+}
+
+func (h taskWorkspaceHost) TodosUnavailable() error { return errTodosUnavailable }
+
+func (h taskWorkspaceHost) TodosHidden(ctx context.Context, ids []string, read map[[2]string]proto.Session) map[string]bool {
+	return h.s.todosHidden(ctx, ids, read)
+}
+
+func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.todoViewNow() }
+
+func (h taskWorkspaceHost) ListTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
+	return h.s.listTodoBlockers(ctx, id)
+}
+
+func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want map[string]bool) ([]proto.Session, error) {
+	return h.s.todoRunSessions(ctx, machine, want)
+}
 
 type mergeTrainTiming struct {
 	QueuedAt time.Time `json:"queued_at"`
@@ -78,10 +139,10 @@ func (m mergeTrainTodo) Entries(excluded map[string]bool) []mergetrain.Entry {
 	return mergeTrainTaskEntries(m.t, excluded)
 }
 
-// mergeTrainTasks are the open, uncancelled to-dos with an observed PR, copied from the to-do book.
-func (s *Service) mergeTrainTasks() []mergeTrainTask {
+func (h taskWorkspaceHost) MergeTrainTasks() []workspace.MergeTrainTask {
+	s := h.s
 	s.todos.mu.RLock()
-	var todos []mergeTrainTask
+	var todos []workspace.MergeTrainTask
 	for _, todo := range s.todos.todos {
 		if todo.DoneAt == nil && !todo.Cancelled() && (todo.PRStatus != nil || len(todo.OtherPRs) > 0) {
 			todos = append(todos, mergeTrainTodo{copyTodoLocked(todo)})
@@ -91,8 +152,8 @@ func (s *Service) mergeTrainTasks() []mergeTrainTask {
 	return todos
 }
 
-// mergeTrainPRExclusions are the PR keys each of the to-dos ids links in a role other than delivery, by to-do.
-func (s *Service) mergeTrainPRExclusions(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
+func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
+	s := h.s
 	out := make(map[string]map[string]bool)
 	if len(ids) == 0 {
 		return out, nil
@@ -160,22 +221,20 @@ func (j journeyTodo) DTO() any      { return j.t }
 // todoJourneyInput is to-do todo's journey input, its lifecycle and graph included when lifecycleAndGraph, and an
 // extension's view of its neighbors when extension.
 func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndGraph, extension bool) (journey.Input, error) {
-	return s.traceJourneyInput(ctx, journeyTodo{todo}, lifecycleAndGraph, extension)
+	return taskWorkspaceOf(s).JourneyInput(ctx, journeyTodo{todo}, lifecycleAndGraph, extension)
 }
 
-// traceTaskNow is to-do id as the to-do book has it now; false when the book has none.
-func (s *Service) traceTaskNow(id string) (traceTask, bool) {
-	todo, ok := s.todoNow(id)
+func (h taskWorkspaceHost) TaskNow(id string) (workspace.TraceTask, bool) {
+	todo, ok := h.s.todoNow(id)
 	if !ok {
 		return nil, false
 	}
 	return journeyTodo{todo}, true
 }
 
-// traceQueue is where to-do id waits in the started plans' admission queues.
-func (s *Service) traceQueue(ctx context.Context, id string) []journey.QueueItem {
+func (h taskWorkspaceHost) QueueOf(ctx context.Context, id string) []journey.QueueItem {
 	var out []journey.QueueItem
-	for _, plan := range s.queueCandidatePlans(ctx) {
+	for _, plan := range h.s.queueCandidatePlans(ctx) {
 		if plan == nil {
 			continue
 		}
@@ -190,11 +249,10 @@ func (s *Service) traceQueue(ctx context.Context, id string) []journey.QueueItem
 	return out
 }
 
-// traceAskWaiting says whether the to-do task waits on the owner's answer, and since when: an open decision or a
-// pending outside backing on it, else an open ask of the owner it holds. task is one traceTaskNow, traceNeighbors or
-// todoJourneyInput made.
-func (s *Service) traceAskWaiting(ctx context.Context, task traceTask) (bool, time.Time) {
-	todo := task.(journeyTodo).t
+// AskWaiting reads the to-do in task, which is a journeyTodo: the Host hands out no other TraceTask (TaskNow,
+// Neighbors, and the root's todoJourneyInput).
+func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask) (bool, time.Time) {
+	s, todo := h.s, task.(journeyTodo).t
 	if ask, ok := s.askCopy(todo.ID); ok && (decisionOpen(&ask, todo) || s.outsideBackingPending(todo.ID)) {
 		return true, ask.AskedAt
 	}
@@ -204,11 +262,10 @@ func (s *Service) traceAskWaiting(ctx context.Context, task traceTask) (bool, ti
 	return false, time.Time{}
 }
 
-// traceNeighbors are the to-do task's current one-hop relations (todoJourneyNeighbors). task is one traceTaskNow,
-// traceNeighbors or todoJourneyInput made.
-func (s *Service) traceNeighbors(task traceTask) []traceTask {
-	neighbors := s.todoJourneyNeighbors(task.(journeyTodo).t)
-	out := make([]traceTask, len(neighbors))
+// Neighbors reads the to-do in task, which is a journeyTodo, as AskWaiting does.
+func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.TraceTask {
+	neighbors := h.s.todoJourneyNeighbors(task.(journeyTodo).t)
+	out := make([]workspace.TraceTask, len(neighbors))
 	for i, neighbor := range neighbors {
 		out[i] = journeyTodo{neighbor}
 	}

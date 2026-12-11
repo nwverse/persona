@@ -1,4 +1,4 @@
-package assistant
+package workspace
 
 import (
 	"context"
@@ -9,26 +9,28 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// mergeTrainTask is an open to-do with an observed PR, as the merge train reads it (the root's mergeTrainTodo answers
+// MergeTrainTask is an open to-do with an observed PR, as the merge train reads it (the root's mergeTrainTodo answers
 // it).
-type mergeTrainTask interface {
+type MergeTrainTask interface {
 	ID() string
 	// Entries are the to-do's open PRs as merge train entries, less those whose PR key excluded holds.
 	Entries(excluded map[string]bool) []mergetrain.Entry
 }
 
-func (s *Service) projectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
-	if _, err := s.loadTodoInventory(ctx); err != nil {
+// ProjectMergeTrain is the merge train's queues over the open to-dos' open PRs, less those a to-do links in a role
+// other than delivery.
+func (c *Component) ProjectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
+	if _, err := c.host.LoadTodoInventory(ctx); err != nil {
 		return mergetrain.Snapshot{}, err
 	}
 
-	todos := s.mergeTrainTasks()
+	todos := c.host.MergeTrainTasks()
 
 	ids := make([]string, 0, len(todos))
 	for _, todo := range todos {
 		ids = append(ids, todo.ID())
 	}
-	exclusions, err := s.mergeTrainPRExclusions(ctx, ids)
+	exclusions, err := c.host.PRExclusions(ctx, ids)
 	if err != nil {
 		return mergetrain.Snapshot{}, err
 	}
@@ -58,7 +60,8 @@ func mergeTrainItemView(e mergetrain.Entry, pos int) assistantwire.MergeTrainQue
 	}
 }
 
-func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool) assistantwire.MergeTrainSnapshot {
+// MergeTrainSnapshotResponse is snap as the merge train's view answers it, without the to-dos hidden holds.
+func MergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool) assistantwire.MergeTrainSnapshot {
 	resp := assistantwire.MergeTrainSnapshot{
 		Repos:  make([]assistantwire.MergeTrainRepoQueue, 0, len(snap.Repos)),
 		ByTodo: make(map[assistantwire.TaskID]assistantwire.MergeTrainTodoBadge),
@@ -116,19 +119,19 @@ func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string
 	return resp
 }
 
-// todoMergeTrainRoutes serves the legacy queue view using observed forge facts.
-func (s *Service) todoMergeTrainRoutes() {
-	s.handle("GET /api/v1/todos/mergetrain", func(w http.ResponseWriter, r *http.Request) {
+// MergeTrainRoutes serves the legacy queue view using observed forge facts.
+func (c *Component) MergeTrainRoutes() {
+	c.host.Handle("GET /api/v1/todos/mergetrain", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		snap, err := s.projectMergeTrain(ctx)
+		snap, err := c.ProjectMergeTrain(ctx)
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		var hidden map[string]bool
-		if r.Header.Get(RoleHeader) == roleExtension {
-			if err := s.ensureTodosLoaded(ctx); err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+			if err := c.host.EnsureTodosLoaded(ctx); err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 				return
 			}
 			var ids []string
@@ -141,9 +144,9 @@ func (s *Service) todoMergeTrainRoutes() {
 				}
 			}
 			if len(ids) > 0 {
-				hidden = s.todosHidden(ctx, ids, nil)
+				hidden = c.host.TodosHidden(ctx, ids, nil)
 			}
 		}
-		apierr.WriteJSON(w, buildMergeTrainSnapshotResponse(snap, hidden))
+		apierr.WriteJSON(w, MergeTrainSnapshotResponse(snap, hidden))
 	})
 }

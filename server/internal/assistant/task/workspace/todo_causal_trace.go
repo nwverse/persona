@@ -1,4 +1,4 @@
-package assistant
+package workspace
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	todovisual "github.com/nwverse/persona/server/internal/assistant/todo/visual"
@@ -22,23 +23,23 @@ type todoDecisionLister interface {
 	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
 }
 
-// traceTask is the to-do a causal trace or journey reads, as the to-do book had it when the read found it (the root's
+// TraceTask is the to-do a causal trace or journey reads, as the to-do book had it when the read found it (the root's
 // journeyTodo answers it).
-type traceTask interface {
+type TraceTask interface {
 	ID() string
 	Title() string
 	// DTO is the to-do as the manager sends it, which journey decodes.
 	DTO() any
 }
 
-// todoCausalTraceRoutes keeps the legacy endpoint as a thin delegate of todo/journey's event synthesizer.
-func (s *Service) todoCausalTraceRoutes() {
-	s.handle("GET /api/v1/todos/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
-		todo, ok := s.todoTraceRead(w, r)
+// CausalTraceRoutes keeps the legacy endpoint as a thin delegate of todo/journey's event synthesizer.
+func (c *Component) CausalTraceRoutes() {
+	c.host.Handle("GET /api/v1/todos/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
+		todo, ok := c.todoTraceRead(w, r)
 		if !ok {
 			return
 		}
-		resp, err := s.buildTodoCausalTrace(r.Context(), todo)
+		resp, err := c.buildTodoCausalTrace(r.Context(), todo)
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
@@ -47,15 +48,15 @@ func (s *Service) todoCausalTraceRoutes() {
 	})
 }
 
-// todoJourneyRoutes registers the on-demand read projection through the same todo scope middleware as /trace.
-func (s *Service) todoJourneyRoutes() {
-	s.handle(assistantwire.RouteTodoVisual, todovisual.HTTPHandler(s.store, s.todoViewNow))
-	s.handle(assistantwire.RouteTodoJourney, func(w http.ResponseWriter, r *http.Request) {
-		todo, ok := s.todoTraceRead(w, r)
+// JourneyRoutes registers the on-demand read projection through the same todo scope middleware as /trace.
+func (c *Component) JourneyRoutes() {
+	c.host.Handle(assistantwire.RouteTodoVisual, todovisual.HTTPHandler(c.host.Store, c.host.TodoViewNow))
+	c.host.Handle(assistantwire.RouteTodoJourney, func(w http.ResponseWriter, r *http.Request) {
+		todo, ok := c.todoTraceRead(w, r)
 		if !ok {
 			return
 		}
-		resp, err := s.buildTodoJourney(r.Context(), todo, fullRole(r), r.Header.Get(RoleHeader) == roleExtension)
+		resp, err := c.buildTodoJourney(r.Context(), todo, requestrole.Full(r), r.Header.Get(assistantwire.RoleHeader) == roleExtension)
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
@@ -64,27 +65,27 @@ func (s *Service) todoJourneyRoutes() {
 	})
 }
 
-func (s *Service) todoTraceRead(w http.ResponseWriter, r *http.Request) (traceTask, bool) {
+func (c *Component) todoTraceRead(w http.ResponseWriter, r *http.Request) (TraceTask, bool) {
 	ctx := r.Context()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 		return nil, false
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	todo, ok := s.traceTaskNow(id)
+	todo, ok := c.host.TaskNow(id)
 	if !ok {
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 		return nil, false
 	}
-	if r.Header.Get(RoleHeader) == roleExtension && s.todosHidden(ctx, []string{id}, nil)[id] {
+	if r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.host.TodosHidden(ctx, []string{id}, nil)[id] {
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 		return nil, false
 	}
 	return todo, true
 }
 
-func (s *Service) buildTodoCausalTrace(ctx context.Context, todo traceTask) (assistantwire.TodoCausalTraceResponse, error) {
-	in, err := s.traceJourneyInput(ctx, todo, false, false)
+func (c *Component) buildTodoCausalTrace(ctx context.Context, todo TraceTask) (assistantwire.TodoCausalTraceResponse, error) {
+	in, err := c.JourneyInput(ctx, todo, false, false)
 	if err != nil {
 		return assistantwire.TodoCausalTraceResponse{}, err
 	}
@@ -92,32 +93,32 @@ func (s *Service) buildTodoCausalTrace(ctx context.Context, todo traceTask) (ass
 	return assistantwire.TodoCausalTraceResponse{TodoID: wireids.TodoID(todo.ID()), Title: todo.Title(), Events: events, Count: len(events)}, nil
 }
 
-func (s *Service) buildTodoJourney(ctx context.Context, todo traceTask, full, extension bool) (assistantwire.TodoJourney, error) {
-	in, err := s.traceJourneyInput(ctx, todo, true, extension)
+func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, extension bool) (assistantwire.TodoJourney, error) {
+	in, err := c.JourneyInput(ctx, todo, true, extension)
 	if err != nil {
 		return assistantwire.TodoJourney{}, err
 	}
-	in.Now = s.todoViewNow().UTC()
-	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, s.store(), in.Todo, full, s.logf), freshness.ReadAuxiliary(ctx, s.store(), todo.ID(), full, s.logf)
+	in.Now = c.host.TodoViewNow().UTC()
+	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, c.host.Store(), in.Todo, full, c.host.Logf), freshness.ReadAuxiliary(ctx, c.host.Store(), todo.ID(), full, c.host.Logf)
 	return journey.Build(in), nil
 }
 
-// traceJourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
+// JourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
 // read it explicitly from db.TodoRow rather than pretending the detail DTO carries it.
-func (s *Service) traceJourneyInput(ctx context.Context, todo traceTask, lifecycleAndGraph, extension bool) (journey.Input, error) {
+func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleAndGraph, extension bool) (journey.Input, error) {
 	in, err := journey.DecodeInput(todo.DTO())
 	if err != nil {
 		return journey.Input{}, err
 	}
 	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
-	in.Queue = append(in.Queue, s.traceQueue(ctx, todo.ID())...)
-	if rows, readErr := s.listTodoBlockers(ctx, todo.ID()); readErr == nil {
+	in.Queue = append(in.Queue, c.host.QueueOf(ctx, todo.ID())...)
+	if rows, readErr := c.host.ListTodoBlockers(ctx, todo.ID()); readErr == nil {
 		for _, row := range rows {
 			in.Blockers = append(in.Blockers, journey.Blocker{ID: assistantwire.TodoJourneyID(row.ID), Kind: assistantwire.TodoJourneyBlockerKind(row.Kind), TargetRef: row.TargetRef, State: assistantwire.TodoJourneyBlockerState(row.State),
 				Attempts: row.Attempts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, ResolvedAt: timeOrZero(row.ResolvedAt)})
 		}
 	}
-	if st, ok := s.store().(interface {
+	if st, ok := c.host.Store().(interface {
 		GetTodoRecoveryState(context.Context, string) (db.TodoRecoveryState, bool, error)
 	}); ok {
 		if row, found, readErr := st.GetTodoRecoveryState(ctx, todo.ID()); readErr == nil && found {
@@ -125,7 +126,7 @@ func (s *Service) traceJourneyInput(ctx context.Context, todo traceTask, lifecyc
 				RecoveryAttempts: row.RecoveryAttempts, LastRecoveredAt: timeOrZero(row.LastRecoveredAt), UpdatedAt: row.UpdatedAt}
 		}
 	}
-	if st, ok := s.store().(todoDecisionLister); ok && st != nil {
+	if st, ok := c.host.Store().(todoDecisionLister); ok && st != nil {
 		if rows, readErr := st.ListTodoDecisions(ctx, todo.ID(), true); readErr == nil {
 			for _, row := range rows {
 				in.Decisions = append(in.Decisions, journey.Decision{ID: assistantwire.TodoJourneyID(row.ID), Question: row.Question, Choice: row.Choice, Source: row.Source, CreatedAt: row.CreatedAt})
@@ -135,11 +136,11 @@ func (s *Service) traceJourneyInput(ctx context.Context, todo traceTask, lifecyc
 	if !lifecycleAndGraph {
 		return in, nil
 	}
-	todoruntime.ObserveJourneyRuns(ctx, &in, s.todoRunSessions)
-	if waiting, askedAt := s.traceAskWaiting(ctx, todo); waiting {
+	todoruntime.ObserveJourneyRuns(ctx, &in, c.host.RunSessions)
+	if waiting, askedAt := c.host.AskWaiting(ctx, todo); waiting {
 		in.AskWaiting, in.AskAskedAt = true, askedAt
 	}
-	if st, ok := s.store().(interface {
+	if st, ok := c.host.Store().(interface {
 		GetTodo(context.Context, string) (*db.TodoRow, error)
 	}); ok {
 		if row, readErr := st.GetTodo(ctx, todo.ID()); readErr == nil && row != nil {
@@ -152,14 +153,14 @@ func (s *Service) traceJourneyInput(ctx context.Context, todo traceTask, lifecyc
 			in.Todo.ReviewIntervalSec = row.ReviewIntervalSec
 		}
 	}
-	neighbors := s.traceNeighbors(todo)
+	neighbors := c.host.Neighbors(todo)
 	if extension && len(neighbors) > 0 {
 		ids := make([]string, len(neighbors))
 		for i := range neighbors {
 			ids[i] = neighbors[i].ID()
 		}
-		hidden := s.todosHidden(ctx, ids, nil)
-		neighbors = slices.DeleteFunc(neighbors, func(neighbor traceTask) bool { return hidden[neighbor.ID()] })
+		hidden := c.host.TodosHidden(ctx, ids, nil)
+		neighbors = slices.DeleteFunc(neighbors, func(neighbor TraceTask) bool { return hidden[neighbor.ID()] })
 	}
 	for _, neighbor := range neighbors {
 		decoded, decodeErr := journey.DecodeTodo(neighbor.DTO())
