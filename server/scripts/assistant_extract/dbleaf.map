@@ -1,0 +1,26 @@
+# The manager database's own tooling, two leaf moves (#7891), each in a commit of its own:
+# (a) the manager's deep-health report (assistant.health_deep, #18578, #18792: pool telemetry, aged idle-in-tx, lock
+#     waits and a SELECT 1 on the control pool) into internal/assistant/dbpools, the package that configures those
+#     pools;
+# (b) which database the built-in manager runs on, making nothing, and emptying a manager's chat search index (#6340)
+#     into internal/assistant/owndb, beside BuiltinDatabase.
+# Neither set uses a Service member once its preparation commit ran, so each moves as a leaf with no Host, no
+# component and no Service field.
+#
+# (a) The preparation commit makes the report a function of the store and the extensions (healthDeepReport(ctx,
+# store, ext any), each type-asserted as before; bus.go passes s.store()), and its test calls it on its fake store
+# alone. Replay the move from server/ on the commit before it, after that commit:
+#   go run ./scripts/assistant_extract -tests -export-members -set health_deep.go,health_deep_test.go \
+#     -field zzdbleaf -to internal/assistant/dbpools -map scripts/assistant_extract/dbleaf.map rewrite
+# The rewrite moves both files (git renames), exports healthDeepReport as HealthDeep and points bus.go's one call at
+# dbpools.HealthDeep, with its import. Then the hand edits, which the move's commit lists:
+# - Delete the dbpools/host.go and zzdbleaf_wire.go it writes (a leaf has neither).
+# - dbpools/health_deep.go: HealthDeep's doc says what it reports and for which bus method; dbpools/manager.go's
+#   package doc names it.
+# - dbpools/health_deep_test.go: the root's shard constraint goes (the shards are the root package's; the package's
+#   other tests have none).
+
+# The names the root reads the sets by.
+export healthDeepReport HealthDeep
+export builtinDatabaseNow BuiltinDatabaseNow
+export resetChatSearch ResetChatSearch

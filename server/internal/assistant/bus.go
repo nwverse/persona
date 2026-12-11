@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -955,7 +956,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
-				return healthDeepReport(ctx, s.store(), b.opts.Extensions), nil
+				return dbpools.HealthDeep(ctx, s.store(), b.opts.Extensions), nil
 			})
 	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)

@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package dbpools
 
 import (
 	"context"
@@ -47,7 +45,7 @@ func (p healthPing) Scan(dest ...any) error {
 // words (#18792).
 func TestHealthDeepReportTypesRolesAndFailures(t *testing.T) {
 	ctx := t.Context()
-	rep := healthDeepReport(ctx, healthDeepStore{pools: []db.PoolStat{
+	rep := HealthDeep(ctx, healthDeepStore{pools: []db.PoolStat{
 		{Role: db.PoolForeground.String(), MaxConns: 2, Acquired: 2, Waiting: 1},
 		{Role: db.PoolControl.String(), MaxConns: 2},
 	}, lockWaits: []db.LockWait{{PID: 42, Application: "persona-manager:fg", Age: 250 * time.Millisecond, WaitEvent: "transactionid", Query: "SELECT ... FOR UPDATE"}}, lockNotAvailable: 2}, nil)
@@ -63,13 +61,13 @@ func TestHealthDeepReportTypesRolesAndFailures(t *testing.T) {
 		t.Fatalf("lock telemetry: %+v", rep)
 	}
 
-	rep = healthDeepReport(ctx, healthDeepStore{ping: fmt.Errorf("select 1: %w", context.DeadlineExceeded)}, nil)
+	rep = HealthDeep(ctx, healthDeepStore{ping: fmt.Errorf("select 1: %w", context.DeadlineExceeded)}, nil)
 	if rep.OK || rep.DBReachable || rep.DBError != assistantwire.HealthDBTimeout || rep.DBErrorMessage == "" {
 		t.Fatalf("a ping past its deadline: %+v", rep)
 	}
 
 	// No database store (none yet, a test's fake): the bare report, with the extensions' lease age all the same.
-	rep = healthDeepReport(ctx, nil, leaseAge(1500*time.Millisecond))
+	rep = HealthDeep(ctx, nil, leaseAge(1500*time.Millisecond))
 	if !rep.OK || !rep.DBReachable || rep.Pools != nil || rep.ExtensionLeaseRenewAgeSeconds != 1.5 {
 		t.Fatalf("no database store: %+v", rep)
 	}

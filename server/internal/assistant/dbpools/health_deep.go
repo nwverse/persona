@@ -1,4 +1,4 @@
-package assistant
+package dbpools
 
 import (
 	"context"
@@ -23,11 +23,12 @@ type extensionLeaseAgeReader interface {
 	ExtensionLeaseRenewAge() time.Duration
 }
 
-// healthDeepReport collects the manager's pool telemetry (:fg/:bg/:ctl), aged idle-in-tx count,
-// re-entrant acquire counter, and extension lease renewal age using the control pool (:ctl)
-// so diagnostics remain responsive even when :fg is completely saturated (#18578). store is the manager's store and
-// ext its extensions: a store that is not a database (none, a test's) gives the bare report.
-func healthDeepReport(ctx context.Context, store, ext any) assistantwire.HealthDeepReport {
+// HealthDeep is the manager's deep-health report (assistant.health_deep, #18578, #18792): its pool telemetry
+// (:fg/:bg/:ctl), aged idle-in-tx count, re-entrant acquire counter, lock waits and extension lease renewal age, read
+// on the control pool (:ctl) so diagnostics remain responsive even when :fg is completely saturated. store is the
+// manager's store and ext its extensions, each type-asserted: a store that is not a database (none, a test's) gives
+// the bare report.
+func HealthDeep(ctx context.Context, store, ext any) assistantwire.HealthDeepReport {
 	now := time.Now().UTC()
 	rep := assistantwire.HealthDeepReport{
 		OK:          true,
