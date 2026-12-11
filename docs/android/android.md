@@ -718,11 +718,23 @@ Four things the hub already sends, drawn on Android (the hub's rules: `docs/assi
 
 ## Session controls, session origin and capabilities
 
-**Search in a conversation** opens from **More actions** by default. An accepted Android placement can pin or hide the same
-action. The conversation uses its own Hub's public layout, read in the background when the authenticated socket announces
-`ui_placements_v1`. A matching invalidation or reconnection triggers another read. The app can reuse a snapshot during the
-current pairing when the Hub confirms the same scope and owner. With no matching snapshot, the native menu is ready immediately.
-The app reads the layout without offering placement editing. See [Optional UI placements](../protocol/protocol.md#optional-ui-placements).
+**Appearance** serves people who want different shortcuts on a phone or tablet. Open the conversation
+toolbar, message actions, composer tools or Saved Prompt group to see each action's current place. The message and composer
+groups also move actions up or down among peers in the same place. Restore defaults for a section clears its overrides for
+the current Android window size. Saved Prompt shortcuts belong to the selected assistant and have their own group.
+
+The chat opens with Android's native layout. Copy, Quote, Fork and Edit keep their usual quick buttons where the message
+offers them, and the composer keeps its usual add button, combined mention entry, model pill, expand button and microphone.
+The message toolbar and composer use the accepted `core/message.footer` and `core/composer.actions` data when their Hub
+supports layout edits. More uses the existing message or composer menu. A hidden add button leaves a More button when
+there are still tools to open. The message's delivery status keeps its retry and undoable removal actions. Typing, Send,
+Stop, paste, approvals and navigation belong to the host. Saved Prompts still fill only the draft.
+
+The authenticated socket announces `ui_placements_v1` and the public layout owner for that pairing. Edits address
+`android:compact` or `android:regular`. The first edit confirms missing bindings and writes the choice in the same PATCH.
+A conflict reads the current layout once so the user can review it before trying again. A Hub without the route, a
+Hub returning 503 or a read-only connection uses the native message and composer layout and disables edits.
+See [Optional UI placements](../protocol/protocol.md#optional-ui-placements).
 
 Ported 2026-11-02 from the old App on the main line (inventory items C5–C7, C9, D2–D5). The rules match iOS; the logic is in `core:domain`: `sort/SessionSource.kt` (capabilities, origin wording, resume commands), `sort/AgentClose.kt` (close confirmation), `answer/RequestPresentation.kt` ("Always allow").
 
