@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -202,8 +202,7 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
 }
 
 function appendJsonLine(path, value) {
-  const prev = readFileSync(path, 'utf8')
-  writeFileSync(path, `${prev}${JSON.stringify(value)}\n`)
+  appendFileSync(path, JSON.stringify(value) + '\n')
 }
 
 function heldPromptExport(fx) {
@@ -229,7 +228,7 @@ function heldPromptExport(fx) {
 }
 
 test('settling successive foregrounds retains one passive ACP request for the session', async () => {
-  const client = new AgyAcpClient({ promptInactivityMs: 0 })
+  const client = new AgyAcpClient()
   const writes = []
   const proc = client.proc = {}
   client.ready = true
@@ -623,7 +622,10 @@ test('publishes foreground completion after repeated background task wakes and a
   assert.ok(Number.isInteger(worker) && worker > 0)
 
   finishShell(first)
-  await until('the first completion wakes the foreground', () => fx.row()?.status === 'working')
+  await until('the first report is visible', () => ended().includes(first))
+  assert.equal(fx.row()?.status, 'done')
+  fx.pushUpdate({ sessionUpdate: 'agent_thought_chunk', content: { text: 'Reviewing the first report.' } })
+  await until('model work wakes the foreground', () => fx.row()?.status === 'working')
   const second = startShell('Check the second report')
   reply('The first report is ready.')
   await until('the second foreground reply settles', () => fx.row()?.status === 'done' && running().includes(second))
@@ -631,7 +633,10 @@ test('publishes foreground completion after repeated background task wakes and a
   assert.deepEqual(ended(), [first])
 
   finishShell(second)
-  await until('the second completion wakes the foreground', () => fx.row()?.status === 'working')
+  await until('the second report is visible', () => ended().includes(second))
+  assert.equal(fx.row()?.status, 'done')
+  fx.pushUpdate({ sessionUpdate: 'agent_thought_chunk', content: { text: 'Reviewing the second report.' } })
+  await until('model work wakes the foreground again', () => fx.row()?.status === 'working')
   reply('Both reports are ready.')
   await until('the final foreground reply settles', () => fx.row()?.status === 'done')
   assert.deepEqual(running(), [long])

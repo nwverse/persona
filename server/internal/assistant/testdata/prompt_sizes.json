@@ -127,7 +127,7 @@
   "mcp_tools.assistant#task_get": 241,
   "mcp_tools.assistant#task_links": 794,
   "mcp_tools.assistant#task_list": 523,
-  "mcp_tools.assistant#task_plan": 6713,
+  "mcp_tools.assistant#task_plan": 6632,
   "mcp_tools.assistant#task_plan_withdraw": 941,
   "mcp_tools.assistant#task_reopen": 431,
   "mcp_tools.assistant#task_retry": 873,

@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { isBackgroundReport } from "./background.js";
 import { completedReply, modelWork } from "./map.js";
 
 export const BG_WAIT_GRACE_MS = 5_000;
@@ -25,22 +24,28 @@ interface ExportedTurn {
 interface TurnActivity {
   exportedBaseMax?: number;
   lastBgReplyIndex?: number;
-  backgroundReportIndex?: number;
   wakeCheckedMax?: number;
   bgSettledIndex?: number;
-  lastSessionUpdateAt: number;
+  foregroundAt: number;
   streamingText: string;
   activeThoughtStep: TurnStep | null;
   pendingThought: string;
   liveSteps: readonly TurnStep[];
   failed?: boolean;
   cancelled?: boolean;
-  inactive?: boolean;
   pendingDetach?: boolean;
 }
 
-export function explicitInput(step: TurnStep): boolean {
-  return step.type === "USER_INPUT" && (!step.source || step.source === "USER_EXPLICIT");
+export function explicitInput(step: TurnStep | null | undefined): boolean {
+  return step?.type === "USER_INPUT" && (!step.source || step.source === "USER_EXPLICIT");
+}
+
+const inputCounts = new WeakMap<readonly TurnStep[], number>();
+
+function inputCount(steps: readonly TurnStep[]): number {
+  let count = inputCounts.get(steps);
+  if (count === undefined) inputCounts.set(steps, count = explicitInputs(steps));
+  return count;
 }
 
 export function explicitInputs(steps: readonly TurnStep[]): number {
@@ -62,33 +67,34 @@ export function isRelevantTurnStep(step: TurnStep | undefined): boolean {
   return type === "USER_INPUT" || type === "PLANNER_RESPONSE" || type === "GENERIC" || type === "ERROR_MESSAGE";
 }
 
-export function lastRelevantStep(steps: readonly TurnStep[]): TurnStep | undefined {
+export function lastRelevantStep(steps: readonly TurnStep[], after = -Infinity): TurnStep | undefined {
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i];
+    if ((step?.step_index ?? i) <= after) break;
     if (isRelevantTurnStep(step)) return step;
   }
   return undefined;
 }
 
-function truncatedReply(step: TurnStep, content: string) {
+function truncatedReply(step: TurnStep, content: string, displayOnly = false) {
   if (!step.truncated_fields?.includes("content")) return;
-  const [head, tail, extra] = content.split(/<truncated \d+ bytes>/);
-  const omitted = /<truncated (\d+) bytes>/.exec(content)?.[1];
-  if (head === undefined || tail === undefined || extra !== undefined || !omitted ||
-      head.trimEnd().length < 8 || tail.trimStart().length < 8) return;
-  return {
-    bytes: Buffer.byteLength(head) + Number(omitted) + Buffer.byteLength(tail),
-    prefix: head.trimEnd().slice(0, 8),
-    suffix: tail.trimStart().slice(-8),
-  };
+  const [before = "", omitted, after, extra] = content.split(/<truncated (\d+) bytes>/);
+  if (after === undefined || extra !== undefined) return;
+  const head = before.trimEnd(), tail = after.trimStart();
+  if (displayOnly) return { head, tail };
+  if (head.length < 8 || tail.length < 8) return;
+  return { bytes: Buffer.byteLength(before) + Number(omitted) + Buffer.byteLength(after), head: head.slice(0, 8), tail: tail.slice(-8) };
 }
 
-export function replyMatchesStep(step: TurnStep, reply: string): boolean {
-  const content = String(step.content ?? "").trim();
+export function replyMatchesStep(step: TurnStep, reply: string, displayOnly = false): boolean {
+  const raw = String(step.content ?? "");
+  const content = raw.trim();
   if (content === reply) return true;
-  const truncated = truncatedReply(step, content);
-  return !!truncated && truncated.bytes === Buffer.byteLength(reply) &&
-    reply.startsWith(truncated.prefix) && reply.endsWith(truncated.suffix);
+  const truncated = truncatedReply(step, displayOnly ? raw : content, displayOnly);
+  if (!truncated) return false;
+  const { bytes, head, tail } = truncated;
+  // Compact exports can omit a longer display span than their marker says. This match is only used to replace an overlay.
+  return (displayOnly || bytes === Buffer.byteLength(reply)) && reply.startsWith(head) && reply.endsWith(tail);
 }
 
 function hasForegroundWork(turn: TurnActivity): boolean {
@@ -97,20 +103,16 @@ function hasForegroundWork(turn: TurnActivity): boolean {
 }
 
 function canSettle(turn: TurnActivity): boolean {
-  return turn.bgSettledIndex === undefined && !turn.failed && !turn.cancelled && !turn.inactive && !turn.pendingDetach;
+  return turn.bgSettledIndex === undefined && !turn.failed && !turn.cancelled && !turn.pendingDetach;
 }
 
-export function backgroundWaitTurnIdle(turn: TurnActivity, graceMs: number, now = Date.now()): boolean {
-  return canSettle(turn) && now - turn.lastSessionUpdateAt >= graceMs && !!turn.streamingText.trim() && !hasForegroundWork(turn);
-}
-
-export function quietSettleDue(turn: TurnActivity, quietMs: number, now = Date.now()): boolean {
-  return quietMs > 0 && now - turn.lastSessionUpdateAt >= quietMs && canSettle(turn);
+export function completionDue(turn: TurnActivity, elapsed: number, grace: number, quiet: number) {
+  return canSettle(turn) && (quiet > 0 && elapsed >= quiet || elapsed >= grace && !!turn.streamingText.trim()) &&
+    !hasForegroundWork(turn);
 }
 
 interface BackgroundTasks {
-  runningAll?: readonly { started_at: string }[];
-  running?: readonly { started_at: string }[];
+  runningAll: readonly { started_at?: string }[];
 }
 
 interface CompletionCursor {
@@ -121,7 +123,7 @@ interface CompletionCursor {
 
 function alignedStep(last: TurnStep | undefined, exported: ExportedTurn, cursor: CompletionCursor): last is TurnStep & { step_index: number } {
   return last?.step_index !== undefined && Number.isInteger(last.step_index) && last.step_index > cursor.baseMaxIndex &&
-    exported.branch === cursor.branch && explicitInputs(exported.steps) === cursor.inputCount;
+    exported.branch === cursor.branch && inputCount(exported.steps) === cursor.inputCount;
 }
 
 interface ForegroundCompletion {
@@ -129,59 +131,44 @@ interface ForegroundCompletion {
   history: string;
   index: number;
   replyText: string;
-  quiet: boolean;
 }
 
 export function selectForegroundCompletion(turn: TurnActivity & { inputCount: number; exportBranch: string }, exported: ExportedTurn, options: {
   now?: number;
   graceMs: number;
   quietMs: number;
+  forceAfter?: number;
   since: number;
-  blocked: boolean;
   tasks: () => BackgroundTasks;
 }): ForegroundCompletion | undefined {
   const { now = Date.now(), graceMs, quietMs, since } = options;
   const base = turn.exportedBaseMax;
-  if (options.blocked || base === undefined || !Number.isInteger(base) || !canSettle(turn)) return undefined;
+  if (base === undefined || !canSettle(turn)) return undefined;
   const stream = turn.streamingText.trim();
-  const silence = now - turn.lastSessionUpdateAt;
+  const silence = now - turn.foregroundAt;
   const fastDue = !!stream && silence >= graceMs;
-  const quietDue = quietMs > 0 && silence >= quietMs;
-  if ((!fastDue && !quietDue) || hasForegroundWork(turn)) return undefined;
+  const quietDue = options.forceAfter !== undefined || quietMs > 0 && silence >= quietMs;
+  if (!fastDue && !quietDue) return undefined;
 
   const cursor = {
-    baseMaxIndex: Math.max(base, turn.wakeCheckedMax ?? base, turn.lastBgReplyIndex ?? base, turn.backgroundReportIndex ?? base),
+    baseMaxIndex: Math.max(base, turn.wakeCheckedMax ?? base, turn.lastBgReplyIndex ?? base),
     inputCount: turn.inputCount,
     branch: turn.exportBranch,
   };
   const last = lastRelevantStep(exported.steps);
-  if (!last || !completedReply(last) || !alignedStep(last, exported, cursor)) return undefined;
+  if (!last || !completedReply(last) ||
+      hasForegroundWork(turn) && !(Date.parse(last.created_at ?? "") > (options.forceAfter ?? Infinity)) ||
+      !alignedStep(last, exported, cursor)) return undefined;
 
   const streamMatches = !!stream && replyMatchesStep(last, stream);
-  let quick = false;
-  if (fastDue && streamMatches) {
-    const tasks = options.tasks();
-    const running = tasks.runningAll ?? tasks.running;
-    quick = Array.isArray(running) && running.some((task) => Date.parse(task.started_at) >= since);
+  if (!quietDue) {
+    if (!streamMatches) return undefined;
+    if (!options.tasks().runningAll.some(task => Date.parse(task.started_at ?? "") >= since)) return undefined;
   }
-  if (!quick && !quietDue) return undefined;
 
   // Keep a complete stream that the truncated export proves. A complete export already has the authoritative text.
   const replyText = streamMatches && last.truncated_fields?.includes("content") ? stream : last.content.trim();
-  return { cursor, history: exported.history, index: last.step_index, replyText, quiet: !quick };
-}
-
-export function findNewBackgroundReport(rawId: string, turn: TurnActivity & { reportScanSteps?: WeakRef<readonly TurnStep[]> }, steps: readonly TurnStep[]): number | undefined {
-  const seen = turn.backgroundReportIndex ?? turn.exportedBaseMax;
-  if (seen === undefined || !Number.isInteger(seen) || turn.reportScanSteps?.deref() === steps) return;
-  turn.reportScanSteps = new WeakRef(steps);
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const step = steps[i]!;
-    const index = step.step_index ?? i;
-    if (index <= seen) break;
-    if (isBackgroundReport(step, rawId)) return index;
-  }
-  return undefined;
+  return { cursor, history: exported.history, index: last.step_index, replyText };
 }
 
 interface LiveWake {
@@ -199,6 +186,7 @@ interface WakeScan {
   baseInputs: number;
   deferred: number;
   inputCount: number;
+  exportedInputs: number;
   wakes: LiveWake[];
 }
 
@@ -245,7 +233,7 @@ export function scanLiveWakes(turn: {
       delivered = completedReply(step) ? step : null;
     }
   }
-  turn.wakeScan = { steps: new WeakRef(steps), isPrompt, checked: turn.wakeCheckedMax, baseInputs, deferred, inputCount: turn.inputCount, wakes };
+  turn.wakeScan = { steps: new WeakRef(steps), isPrompt, checked: turn.wakeCheckedMax, baseInputs, deferred, inputCount: turn.inputCount, exportedInputs: inputs, wakes };
   return wakes;
 }
 
@@ -278,8 +266,8 @@ export function turnCompletionEvidence(history: string, last: TurnStep | undefin
   const text = last.content.trim();
   const full = replyHash(history, index, text);
   const truncated = truncatedReply(last, text);
-  return truncated
-    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.prefix, truncated.suffix) }
+  return truncated?.bytes !== undefined
+    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.head, truncated.tail) }
     : { full };
 }
 

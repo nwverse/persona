@@ -164,6 +164,7 @@ go server/internal/assistant/externalsources core
 go server/internal/assistant/externalsourcestore core
 go server/internal/assistant/externalwatch core
 go server/internal/assistant/exttools core
+go server/internal/assistant/exttranscribe core
 go server/internal/assistant/factbooks core
 go server/internal/assistant/feed core
 go server/internal/assistant/feedwindow core
@@ -393,6 +394,7 @@ go server/internal/assistant/visualanswers core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/webpublishadapt/integration core
+go server/internal/assistant/workouts core
 go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
 go server/internal/assistantshare core
