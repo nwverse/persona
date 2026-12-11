@@ -4,7 +4,8 @@
   "tsconfigSha256": "7a4f9c666ce2aabd39c7b37a3893ce108e8ceadb2cc1b81d67e1a148b68739ea",
   "buildScriptSha256": "f68743663c0ef720a2d1597d4051002ad53a5430cd674f2e4b221a4fc7d8a43f",
   "typeDeclarations": {
-    "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b"
+    "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
+    "src/types/turn-lifecycle-dependencies.d.ts": "5ff21b299626b52c8a6899a9688746c63a4b0479b92d754800d66527fe0df97d"
   },
   "files": {
     "src/cold-history.ts": {
@@ -66,6 +67,11 @@
       "srcSha256": "aaed58a54450248c8008f4f09767d0b92107a97063ae2cde73ac96170c42bbb6",
       "out": "lib/summary-db.js",
       "outSha256": "cdf38334c3d61d486994960cf083e489e1f263774066bade9002ab0570253a60"
+    },
+    "src/turn-lifecycle.ts": {
+      "srcSha256": "8101ba4146293ecd882cd809fe10e3bfaa54732e4aca3270e686934dc932a88a",
+      "out": "lib/turn-lifecycle.js",
+      "outSha256": "b3fcdcc120f8970e07856190f71b37b83f277a6a545974da45b1a17dd1e18c6b"
     },
     "src/usage.ts": {
       "srcSha256": "1a7fb50749675238bb31cc9a21e700035df0d961cf9e060cbc4c4c8d26a90cbe",
