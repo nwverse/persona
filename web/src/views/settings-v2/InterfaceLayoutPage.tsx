@@ -1107,7 +1107,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
         {/* Scene switcher */}
         <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
-          {(["chat", "files", "inbox", "overview", "agents"] as const).map((sc) => (
+          {(["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const).map((sc) => (
             <button
               key={sc}
               type="button"

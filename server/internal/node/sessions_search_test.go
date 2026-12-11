@@ -278,6 +278,8 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "App chat", updated, 0))
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "marmowave appears only in the app chat's own history")}}})
+	// The node's session list (every second on a running node) registers the chat before any search can ask for it.
+	n.codexSessions(map[string]bool{})
 
 	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
 	if err != nil {
