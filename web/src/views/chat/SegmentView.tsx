@@ -16,7 +16,7 @@ import type { Item } from "../../lib/types";
 import { ENGINE_SWITCH_KIND, legacyEngineSwitch } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
 import { parseInternalCardReview } from "../../lib/internal-card-review";
-import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
+import { planCardStep, spawnedChild, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
 import { channelOf, useChannels } from "../../lib/channel-source";
 import { splitQuotes } from "../../lib/drafts";
@@ -576,7 +576,7 @@ export const SegmentView = memo(function SegmentView({
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
 }) {
-  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
   const collaborationRoles = rolesOn === true && !trace;
@@ -596,9 +596,12 @@ export const SegmentView = memo(function SegmentView({
   // the child sessions that started during this exchange, each a card among its steps (#5120, lib/child-cards.ts)
   const placed = trace ? undefined : children?.get(seg.id);
   const steps = useMemo(
-    () => withChildSessions(nesting ? withNestedSubagents(own, subagents) : own, placed),
+    () => {
+      const undrawn = collaborationRoles ? placed?.filter((child) => !own.some((step) => spawnedChild(step, child.mid ?? mid, child.sid))) : placed;
+      return withChildSessions(nesting ? withNestedSubagents(own, subagents) : own, undrawn);
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [own, nesting, placed],
+    [own, nesting, placed, collaborationRoles, mid],
   );
   const turnStart = seg.user?.ts ?? seg.start;
   // one plan card per exchange, where its latest list was written (cindy); the other updates are rows. A call's card
@@ -607,8 +610,8 @@ export const SegmentView = memo(function SegmentView({
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, collaborationRoles, plan, liveLabel]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);

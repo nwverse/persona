@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -229,6 +230,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
 		return s.rulebooks().ToolRead(ctx, machine, self, args, time.Now()) // rulebooks/rulebook_tool.go
+	case spacereview.ToolName: // an isolated space's conversations only, opt-in (spacereview)
+		return spacereview.New(secondOpinionHost{s: s}).Call(ctx, machine, self, args)
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -1822,6 +1825,9 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	if err != nil {
 		return "", err
 	}
+	if err := s.maybeRedirectTaskAcceptanceAsk(ctx, sessionID, a, da); err != nil {
+		return "", err
+	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
@@ -2855,6 +2861,9 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 }
 
 type askUserCall struct {
+	// TodoID optionally links an owner-facing acceptance/verification question to its task.
+	// It never grants task access; an unauthorized or unknown id keeps ordinary ask_user behavior.
+	TodoID    string `json:"todo_id,omitempty"`
 	Questions []struct {
 		Question    string                 `json:"question"`
 		Body        string                 `json:"body,omitempty"`

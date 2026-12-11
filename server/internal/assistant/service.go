@@ -120,6 +120,9 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remote_image.go; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
+	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
+	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
+	DecisionScratchRoot string
 	// Modules are the feature modules to load (modules.go): nil, the built-in ones compiled into this binary
 	// (internal/modules/all); empty, none.
 	Modules []modapi.Module
@@ -617,7 +620,8 @@ func New(o Options) *Service {
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
-		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
+		decisionScratchRoot: o.DecisionScratchRoot,
+		machineHandoffWake:  make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	s.relays.now = o.RelayNow

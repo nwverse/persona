@@ -314,6 +314,22 @@ var movedClusters = []struct {
 	// than "meeting_transcribe", which names no cluster of its own.
 	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
 		"meeting_transcribe_job"}, nil},
+	// The workout uploads (#7891): the phone's report of a finished workout, its checks, the report task in the Health
+	// space with its receipt, and the strength report's prompt assembled when the task runs. healthworkouts_wire.go
+	// (the accessor, the Host and the routes' forwarder service.go calls) matches no prefix, and health_layer.go (the
+	// Health module's adapter) stays in the root; the root's integration tests keep their file's name.
+	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
+	// The secret cards (#7891): the password card, whose commands the target computer's node runs with the password the
+	// user typed, and the 1Password store's one approved write of sealed fields. secrets_wire.go (the Host, the alias of
+	// the approved writes the Service keeps, the password card's wait the root's tests shorten, and the forwarders
+	// tools.go, fleet_tools.go, fleet_ix.go and fleet_routes.go call) matches neither prefix; the root's integration
+	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
+	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
+	// The built-in manager's own database (#7891): where it runs, the provisioning of its database, the one move of its
+	// data with the free-space check, the share a manager on the hub's database holds and drop-shared-tables' drop, a
+	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
+	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
+	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

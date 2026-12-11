@@ -1151,3 +1151,24 @@ func unasked(t *testing.T) func() bool {
 		return true
 	}
 }
+
+// The switch that lets the main conversation read a private space is not a secret (its card shows on or off), but under
+// Autonomous its card is never approved for the owner: alone, in a batch, or with the key's case changed.
+func TestCrossSpaceBorrowSwitchWaitsForTheOwner(t *testing.T) {
+	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
+	if settings.SensitiveKey(settings.CrossSpaceBorrowKey) {
+		t.Fatalf("%s is classified as sensitive; its card would hide the on or off value", settings.CrossSpaceBorrowKey)
+	}
+	for name, input := range map[string]string{
+		"single_on":  `{"action":"set","key":"assistant.cross_space_borrow_enabled","value":true}`,
+		"single_off": `{"action":"set","key":"assistant.cross_space_borrow_enabled","value":false}`,
+		"batch":      `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.cross_space_borrow_enabled","value":true}]}`,
+		"case":       `{"action":"set","key":"Assistant.Cross_Space_Borrow_Enabled","value":true}`,
+	} {
+		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(input)}
+		if dec := EvaluatePreparedCard(trustedMain, ix, privacy(false), riskFn); dec.Allowed() || dec.Reason() != "cross_space_borrow_owner_approval_required" {
+			t.Errorf("%s: allowed=%v reason=%q, want denied cross_space_borrow_owner_approval_required", name, dec.Allowed(), dec.Reason())
+		}
+	}
+}
