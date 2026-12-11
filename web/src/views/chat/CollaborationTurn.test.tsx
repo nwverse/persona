@@ -115,18 +115,18 @@ async function show(dispatch: "task_plan" | "agent_start", childSource?: "store"
         : line.kind === "feed" && <FeedLineView key={line.id} item={line.item} simplified />)}
     </ChatContext.Provider>,
   ));
-  await settle();
+  await waitForRender(() => expect(roleName(handoffs()[0])).toBe("@Developer"));
 }
 
-const settle = () => act(async () => {
-  await vi.dynamicImportSettled();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-});
+const waitForRender = (ready: () => void) => vi.waitFor(async () => {
+  await act(async () => { await vi.dynamicImportSettled(); });
+  ready();
+}, { timeout: 5000 });
 const work = () => host.querySelector<HTMLButtonElement>("[data-work-group] > button")!;
 const cards = () => [...host.querySelectorAll("[data-role-activity-card]")];
 const handoffs = () => [...host.querySelectorAll("[data-handoff-card]")];
-const binding = (card: Element) => card.querySelector("[data-role-activity-binding]")?.textContent;
-const roleName = (card: Element) => binding(card)?.split(" · ")[0];
+const binding = (card: Element | undefined) => card?.querySelector("[data-role-activity-binding]")?.textContent;
+const roleName = (card: Element | undefined) => binding(card)?.split(" · ")[0];
 
 it.each(["task_plan", "agent_start"] as const)("keeps failed and successful %s attempts in the fold and shows the handoff once", async (dispatch) => {
   await show(dispatch);
@@ -139,8 +139,9 @@ it.each(["task_plan", "agent_start"] as const)("keeps failed and successful %s a
   expect(host.querySelector("[data-latest-text]")!.compareDocumentPosition(handoffs()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
   act(() => work().click());
-  await settle();
-  const attempts = [...host.querySelectorAll<HTMLButtonElement>(`[data-collaboration-trace="${dispatch}"] > button`)];
+  const attemptButtons = () => [...host.querySelectorAll<HTMLButtonElement>(`[data-collaboration-trace="${dispatch}"] > button`)];
+  await waitForRender(() => expect(attemptButtons()).toHaveLength(2));
+  const attempts = attemptButtons();
   expect(attempts).toHaveLength(2);
   expect(roleName(handoffs()[0])).toBe("@Developer");
   expect(attempts.map(roleName)).toEqual(["@Developer", "@Developer"]);
@@ -155,6 +156,7 @@ it.each(["task_plan", "agent_start"] as const)("keeps failed and successful %s a
 
 it("shows a standalone task_spawn role card when its child has no durable handoff", async () => {
   await show("task_plan", "store");
+  await waitForRender(() => expect(cards()).toHaveLength(2));
   expect(work().getAttribute("aria-expanded")).toBe("false");
   expect(handoffs()).toHaveLength(1);
   expect(cards()).toHaveLength(2);
@@ -163,16 +165,18 @@ it("shows a standalone task_spawn role card when its child has no durable handof
   expect(roleName(spawned)).toBe("@Reviewer");
   expect(spawned.closest("[data-work-group]")).toBeNull();
   act(() => work().click());
-  await settle();
+  await waitForRender(() => expect(host.querySelectorAll("[data-collaboration-trace=task_plan]")).toHaveLength(2));
   expect(cards()).toHaveLength(2);
   expect(host.querySelector("[data-child-card], [data-collaboration-trace=task_spawn]")).toBeNull();
 });
 
 it("marks a spawned child that needs the reader when its live row only exists in the paged child list", async () => {
   await show("task_plan", "paged");
-  expect(heldChild(mid, child.session_id)?.state).toBe("needs_you");
+  await waitForRender(() => {
+    expect(heldChild(mid, child.session_id)?.state).toBe("needs_you");
+    const spawned = cards().find((card) => !handoffs().includes(card));
+    expect(spawned?.querySelector('.status-mark[data-state="needs_you"]')).not.toBeNull();
+    expect(spawned?.textContent).toContain(stateName("needs_you"));
+  });
   expect(taskSessionLookup(getState())(mid, child.session_id)).toBeUndefined();
-  const spawned = cards().find((card) => !handoffs().includes(card));
-  expect(spawned?.querySelector('.status-mark[data-state="needs_you"]')).not.toBeNull();
-  expect(spawned?.textContent).toContain(stateName("needs_you"));
 });
