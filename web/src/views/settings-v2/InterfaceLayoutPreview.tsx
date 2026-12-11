@@ -173,9 +173,12 @@ export function InterfaceLayoutPreview({
   const headerMoreMenu = useMenu();
   const replyMoreMenu = useMenu();
   const composerPlusMenu = useMenu();
+  const fileBrowserMoreMenu = useMenu();
+  const workspaceTabsMoreMenu = useMenu();
   const fileMoreMenu = useMenu();
   const inboxDetailMoreMenu = useMenu();
   const tasksDetailMoreMenu = useMenu();
+  const terminalMoreMenu = useMenu();
 
   const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
   const sidebarConvRegion = regionsById.get("core/navigation.sidebar-conversations")!;
@@ -187,9 +190,12 @@ export function InterfaceLayoutPreview({
   const interactionRegion = regionsById.get("core/conversation.interactive-cards")!;
   const composerRegion = regionsById.get("core/composer.actions")!;
   const overlayRegion = regionsById.get("core/conversation.overlay")!;
+  const fileBrowserRegion = regionsById.get("core/files.browser-toolbar")!;
+  const workspaceTabsRegion = regionsById.get("core/files.workspace-tabs")!;
   const overviewCardsRegion = regionsById.get("core/overview.cards-and-sections")!;
   const fileToolbarRegion = regionsById.get("core/files.preview-toolbar")!;
   const filePreviewRegion = regionsById.get("core/files.preview")!;
+  const terminalRegion = regionsById.get("core/terminal.history-and-pane-actions")!;
   const inboxRegion = regionsById.get("core/inbox.list-toolbar")!;
   const inboxDetailRegion = regionsById.get("core/inbox.detail-toolbar")!;
   const overviewHeaderRegion = regionsById.get("core/overview.header")!;
@@ -957,11 +963,115 @@ export function InterfaceLayoutPreview({
   );
 
   // ── Pure File Preview Panel (Desktop 3-Column Coexistence + Phone Single-Screen) ──
+  const workspaceTabsSplit = visibleForBar(workspaceTabsRegion.items, showHidden);
+  const workspaceTabsMoreItems = makeMenuItems(
+    "core/files.workspace-tabs",
+    workspaceTabsSplit.overflow,
+    onSelectItem,
+    workspaceTabsMoreMenu.anchor,
+  );
+  const fileBrowserSplit = visibleForBar(fileBrowserRegion.items, showHidden);
+  const fileBrowserMoreItems = makeMenuItems(
+    "core/files.browser-toolbar",
+    fileBrowserSplit.overflow,
+    onSelectItem,
+    fileBrowserMoreMenu.anchor,
+  );
   const fileToolbarSplit = visibleForBar(fileToolbarRegion.items, showHidden);
   const fileMoreItems = makeMenuItems("core/files.preview-toolbar", fileToolbarSplit.overflow, onSelectItem, fileMoreMenu.anchor);
 
   const filePanelBody = (
     <div className="flex h-full min-h-0 flex-col bg-page">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-line bg-inset px-3 py-1.5">
+        <PreviewZone
+          regionId="core/files.workspace-tabs"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="inline-flex min-w-0 flex-wrap items-center gap-0.5"
+        >
+          {workspaceTabsSplit.exposed.map((entry) => (
+            <div
+              key={entry.item.id}
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/files.workspace-tabs", entry.item.id)}
+            >
+              <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+            </div>
+          ))}
+          {workspaceTabsMoreItems.length > 0 && (
+            <>
+              <IconButton
+                icon="more"
+                label={t("settings-ui-layout.item_header_more")}
+                size={24}
+                iconSize={12}
+                active={Boolean(workspaceTabsMoreMenu.anchor)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/files.workspace-tabs");
+                  workspaceTabsMoreMenu.open(e);
+                }}
+              />
+              {workspaceTabsMoreMenu.anchor && (
+                <Menu
+                  anchor={workspaceTabsMoreMenu.anchor}
+                  onClose={workspaceTabsMoreMenu.close}
+                  align="right"
+                  width={196}
+                  items={workspaceTabsMoreItems}
+                />
+              )}
+            </>
+          )}
+        </PreviewZone>
+        <PreviewZone
+          regionId="core/files.browser-toolbar"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="inline-flex shrink-0 flex-nowrap items-center gap-0.5"
+        >
+          {fileBrowserSplit.exposed.map((entry) => (
+            <div
+              key={entry.item.id}
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/files.browser-toolbar", entry.item.id)}
+            >
+              <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+            </div>
+          ))}
+          {fileBrowserMoreItems.length > 0 && (
+            <>
+              <IconButton
+                icon="more"
+                label={t("settings-ui-layout.item_header_more")}
+                size={24}
+                iconSize={12}
+                active={Boolean(fileBrowserMoreMenu.anchor)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/files.browser-toolbar");
+                  fileBrowserMoreMenu.open(e);
+                }}
+              />
+              {fileBrowserMoreMenu.anchor && (
+                <Menu
+                  anchor={fileBrowserMoreMenu.anchor}
+                  onClose={fileBrowserMoreMenu.close}
+                  align="right"
+                  width={196}
+                  items={fileBrowserMoreItems}
+                />
+              )}
+            </>
+          )}
+        </PreviewZone>
+      </div>
       <div className="flex h-12 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line px-3">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {formFactor === "compact" && (
@@ -1119,6 +1229,79 @@ export function InterfaceLayoutPreview({
           </div>
           <span className="text-label text-ink-2">{t("settings-ui-layout.sample_selection_text")}</span>
         </div>
+      </div>
+    </div>
+  );
+
+  // ── Terminal Scene Preview (Pure Static Shell) ─────────
+  const terminalSplit = visibleForBar(terminalRegion.items, showHidden);
+  const terminalMoreItems = makeMenuItems(
+    "core/terminal.history-and-pane-actions",
+    terminalSplit.overflow,
+    onSelectItem,
+    terminalMoreMenu.anchor,
+  );
+  const terminalPane = (
+    <div className="uil-real-main-col" data-testid="uil-preview-terminal">
+      <div
+        className={cx(
+          "flex shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-4",
+          terminalRegion.variant === "compact" ? "h-10" : "h-12",
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Icon name="terminal" size={14} className="shrink-0 text-ink-3" />
+          <span className="truncate text-meta font-semibold text-ink">zsh · workspace</span>
+        </div>
+        <PreviewZone
+          regionId="core/terminal.history-and-pane-actions"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="inline-flex shrink-0 flex-nowrap items-center gap-0.5"
+        >
+          {terminalSplit.exposed.map((entry) => (
+            <div
+              key={entry.item.id}
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/terminal.history-and-pane-actions", entry.item.id)}
+            >
+              <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={26} iconSize={13} onClick={() => {}} />
+            </div>
+          ))}
+          {terminalMoreItems.length > 0 && (
+            <>
+              <IconButton
+                icon="more"
+                label={t("settings-ui-layout.item_header_more")}
+                size={26}
+                iconSize={13}
+                active={Boolean(terminalMoreMenu.anchor)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/terminal.history-and-pane-actions");
+                  terminalMoreMenu.open(e);
+                }}
+              />
+              {terminalMoreMenu.anchor && (
+                <Menu
+                  anchor={terminalMoreMenu.anchor}
+                  onClose={terminalMoreMenu.close}
+                  align="right"
+                  width={196}
+                  items={terminalMoreItems}
+                />
+              )}
+            </>
+          )}
+        </PreviewZone>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col gap-2 bg-inset p-4 font-mono text-label text-ink-2">
+        <div className="text-ink">$ git status -sb</div>
+        <div>## main...origin/main</div>
+        <div>{t("settings-ui-layout.sample_action_step")}</div>
       </div>
     </div>
   );
@@ -1613,12 +1796,14 @@ export function InterfaceLayoutPreview({
           </>
         )
         : <div className="uil-real-phone-file">{filePanelBody}</div>
-      : scene === "inbox"
-        ? inboxPane
-        : scene === "overview"
-          ? overviewPane
-          : scene === "tasks"
-            ? tasksPane
+      : scene === "terminal"
+        ? terminalPane
+        : scene === "inbox"
+          ? inboxPane
+          : scene === "overview"
+            ? overviewPane
+            : scene === "tasks"
+              ? tasksPane
             : scene === "agents"
               ? agentsPane
               : chatPane;

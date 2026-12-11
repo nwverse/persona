@@ -571,7 +571,7 @@
     }
   },
   "files.browser-toolbar-and-menu": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/session/FilesPanel.tsx",
@@ -597,7 +597,9 @@
     "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/session/files/FileView.tsx"
+        "web/src/views/session/files/FileView.tsx",
+        "web/src/views/session/PreviewPanel.tsx",
+        "web/src/views/session/files/ArchiveView.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chat/FileViewer.swift",
@@ -616,7 +618,7 @@
     }
   },
   "files.workspace-tabs-and-git": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/session/GitPanel.tsx",
@@ -1192,7 +1194,7 @@
     }
   },
   "terminal.history-and-pane-actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/terminal/TerminalPage.tsx",
