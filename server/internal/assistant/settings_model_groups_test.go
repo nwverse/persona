@@ -308,6 +308,72 @@ func TestModelGroupProviderApprovalRechecksRevision(t *testing.T) {
 	}
 }
 
+func TestModelGroupResetApprovesTheInheritedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		edit     string
+	}{
+		{name: "screening", id: "inbox.triage"},
+		{name: "delegation", id: "agent.delegate"},
+		{name: "translation", id: "translate"},
+		{name: "same row changed while awaiting approval", id: "inbox.triage", edit: "inbox.triage"},
+		{name: "ancestor changed while awaiting approval", id: "translate", edit: "kb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := modelService(t)
+			putModelGroupProviders(t, s, "https://provider.invalid")
+			setModel(t, s, "kb", ModelBinding{Provider: "launcher.new-provider", Model: "background-model"})
+			setModel(t, s, tc.id, ModelBinding{Provider: "launcher.old-provider", Model: "independent-model"})
+			before := modelRecordOf(t, s, tc.id)
+			done := make(chan proto.ToolResult, 1)
+			args := modelGroupArgs(t, "set", models.ModelKey(tc.id), json.RawMessage("null"))
+			go func() {
+				done <- s.Tool(t.Context(), ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: args})
+			}()
+			card, ok := awaitCard(s)
+			if !ok {
+				t.Fatal("reset did not request approval")
+			}
+			for _, want := range []string{"independent-model", "launcher.new-provider", "background-model"} {
+				if !strings.Contains(card.Summary, want) {
+					t.Fatalf("approval card missing %q: %s", want, card.Summary)
+				}
+			}
+			if still := modelRecordOf(t, s, tc.id); still.Binding != before.Binding || still.Revision != before.Revision {
+				t.Fatalf("unapproved reset changed the stored record: %+v", still)
+			}
+			if tc.edit != "" {
+				setModel(t, s, tc.edit, ModelBinding{Provider: "launcher.new-provider", Model: "concurrent-model"})
+			}
+			current := modelRecordOf(t, s, tc.id)
+			allow := true
+			if _, err := s.Action(t.Context(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case result := <-done:
+				if tc.edit != "" {
+					if !strings.Contains(modelGroupResultText(result), "Nothing was applied") {
+						t.Fatalf("stale reset was not refused: %s", modelGroupResultText(result))
+					}
+					if got := modelRecordOf(t, s, tc.id); got.Binding != current.Binding || got.Revision != current.Revision {
+						t.Fatalf("stale reset changed the record: %+v", got)
+					}
+					return
+				}
+				if result.IsError || !strings.Contains(modelGroupResultText(result), `"model":"background-model"`) {
+					t.Fatalf("approved reset did not return the inherited binding: %s", modelGroupResultText(result))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("reset did not finish after approval")
+			}
+			if got := modelRecordOf(t, s, tc.id); got.Binding != (ModelBinding{}) || got.Revision != before.Revision+1 {
+				t.Fatalf("reset did not clear the override: %+v", got)
+			}
+		})
+	}
+}
+
 func TestModelGroupConnectionTestPassesModelRunPurpose(t *testing.T) {
 	s, f, _ := modelService(t)
 	f.mu.Lock()
