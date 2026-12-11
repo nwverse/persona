@@ -13,20 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type projectReviewConfig struct {
-	Enabled           bool       `json:"enabled"`
-	Target            SessionRef `json:"target"`
-	Model             string     `json:"model"`
-	Projects          []string   `json:"projects"`
-	AppInputs         bool       `json:"app_inputs"`
-	FeishuOwnerInputs bool       `json:"feishu_owner_inputs"`
-	ReviewUnassigned  bool       `json:"review_unassigned_tasks"`
-}
 
 type projectReviewBinding struct {
 	SessionRef
@@ -34,8 +23,6 @@ type projectReviewBinding struct {
 	Todo     string    `json:"todo"`
 	LinkedAt time.Time `json:"linked_at,omitzero"`
 }
-
-var projectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
 
 // projectReviewOwnerRef names an App message in the review event. The send API takes any non-empty client_msg_id;
 // one that is not a plain reference is named by its hash, so it is still reviewed once and its text never reaches
@@ -46,22 +33,6 @@ func projectReviewOwnerRef(id string) string {
 	}
 	sum := sha256.Sum256([]byte(id))
 	return "app-message:" + hex.EncodeToString(sum[:16])
-}
-
-func (c projectReviewConfig) validate() error {
-	if !c.Enabled {
-		return nil
-	}
-	if !projectReviewRef.MatchString(c.Target.MachineID) || !projectReviewRef.MatchString(c.Target.SessionID) ||
-		!projectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
-		return errors.New("project_review: valid target and model required, at most 512 projects")
-	}
-	for _, project := range c.Projects {
-		if !projectReviewRef.MatchString(project) {
-			return errors.New("project_review: invalid project slug")
-		}
-	}
-	return nil
 }
 
 type projectReview struct {

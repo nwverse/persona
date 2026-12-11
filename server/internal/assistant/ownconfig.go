@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -97,6 +99,34 @@ type ownConfig struct {
 		} `json:"agent"`
 	} `json:"inbox"`
 	HookTimeoutMinutes *int `json:"hook_timeout_minutes"`
+}
+
+type projectReviewConfig struct {
+	Enabled           bool       `json:"enabled"`
+	Target            SessionRef `json:"target"`
+	Model             string     `json:"model"`
+	Projects          []string   `json:"projects"`
+	AppInputs         bool       `json:"app_inputs"`
+	FeishuOwnerInputs bool       `json:"feishu_owner_inputs"`
+	ReviewUnassigned  bool       `json:"review_unassigned_tasks"`
+}
+
+var projectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
+
+func (c projectReviewConfig) validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if !projectReviewRef.MatchString(c.Target.MachineID) || !projectReviewRef.MatchString(c.Target.SessionID) ||
+		!projectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
+		return errors.New("project_review: valid target and model required, at most 512 projects")
+	}
+	for _, project := range c.Projects {
+		if !projectReviewRef.MatchString(project) {
+			return errors.New("project_review: invalid project slug")
+		}
+	}
+	return nil
 }
 
 // readOwnConfig reads file's sections; a missing file is none (the hello's stand). One that does not read is an
