@@ -377,9 +377,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // Show more row repeating what that row says. Pinned-tag chats render in their groups while ungrouped chats stay
   // capped to recentCount, so header counts only see rows actually drawn in the sidebar.
   const chatOrder = useMemo(
-    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds }),
+    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement }),
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
-    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds],
+    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
   );
   const { directions, own: ownChats, chats: shownChats, groupList, tagGroups: pinnedTagGroups, ungrouped: ungroupedChats, plan } = chatOrder;
   const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
@@ -709,7 +709,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             }
           >
             {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in. */}
-            <div className={indented ? "sidebar-indent" : undefined} {...arrange}>
+            <div className={indented ? "sidebar-indent" : undefined}>
               {convPlacement.sectionOrder.map((sectionId) => {
                 if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
                   return showPinnedSection ? (
@@ -720,7 +720,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 }
                 if (sectionId === NAV_CONVERSATION_TAG_GROUPS) {
                   return showTagGroupsSection ? (
-                    <div key={sectionId} data-ui-placement={sectionId}>
+                    <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
                       <Suspense fallback={null}>
                         <SidebarTagGroups
                           groups={pinnedTagGroups}
@@ -740,7 +740,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 }
                 if (sectionId === NAV_CONVERSATION_WAITING_SECTION) {
                   return showWaitingSection ? (
-                    <div key={sectionId} data-ui-placement={sectionId} data-waiting-chats>
+                    <div key={sectionId} data-ui-placement={sectionId} data-waiting-chats {...arrange}>
                       <SubHeading label={t("sidebar.waiting_chats")} />
                       <div className={indented ? "sidebar-indent" : undefined}>
                         {waitingChats.map((c) => conversationRow(c, waitingSlots, true))}
@@ -753,7 +753,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   if (!showRecentSection) return null;
                   if (hasRecentGroup) {
                     return (
-                      <div key={sectionId} data-ui-placement={sectionId}>
+                      <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
                         <div data-arrange-group-head={showTagGroupsSection && canGroup ? "" : undefined} className="rounded-control">
                           <SubHeading
                             label={t("sidebar.recent_chats")}
@@ -773,7 +773,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   }
                   if (recent.length > 0) {
                     return (
-                      <div key={sectionId} data-ui-placement={sectionId}>
+                      <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
                         <InGroupFill.Provider value>
                           <div className={GROUP_FILL} data-arrange-group="">
                             {recentContent}
