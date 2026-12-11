@@ -2224,4 +2224,9 @@ jsdom's localStorage lasts for the whole file. Tests that start from an untouche
 `beforeEach`. To test a reload, load the page's modules afresh (`vi.resetModules()` and dynamic imports of i18n, api,
 the contexts and the component) and keep localStorage: React and the other packages are not reloaded, so the fresh
 components still render with the test's `createRoot` and `act`. Check that such a test fails with the old code before
-trusting it: the "behaves as before" cases (another language, Show original, failing storage) pass either way.
+trusting it: the "behaves as before" cases (another language, Show original) pass either way.
+
+A reloaded page fetches its lazy chunks again, so on a busy machine a fixed number of `act` rounds is not enough: wait
+for the state you expect. Do not wait with `vi.waitFor` around an `act()` call: on timeout it gives up while that
+`act()` is still running, and the next test renders inside it and fails for no reason of its own. Loop instead,
+finishing each round before checking (`until` in `views/chat/Answer.translation-memory.test.tsx`).

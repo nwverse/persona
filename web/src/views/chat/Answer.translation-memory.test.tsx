@@ -104,14 +104,34 @@ const button = () => host!.querySelector<HTMLButtonElement>('[data-reply-bar] [d
 const slotText = (id: string) => host!.querySelector(`[data-reply-translation-slot="${id}"]`)?.textContent;
 const translationOnly = () => host!.querySelector('[data-reply-translation="zh-Hans"]');
 
-async function translate(assistant = true) {
-  draw(assistant);
-  await settle();
-  await settle(() => button().click());
-  expect(slotText("1")).toBe("安装");
+/** Lets the page finish what it started until `check` holds. Each reload fetches the reply's bar and the translation
+ * code afresh, which on a busy machine can take more than one round of loading. Each round ends before the next check
+ * (no act() left running into the next test when it gives up), and the last failed check is what it throws. */
+async function until(check: () => void, timeout = 10_000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    await settle();
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() > end) throw error;
+    }
+    await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
+  }
 }
 
-describe("a reply's translation left showing", () => {
+const barShown = () => until(() => expect(button()).not.toBeNull());
+
+async function translate(assistant = true) {
+  draw(assistant);
+  await barShown();
+  await settle(() => button().click());
+  await until(() => expect(slotText("1")).toBe("安装"));
+}
+
+// Every test loads the page's modules afresh (a reload), so each takes longer than most.
+describe("a reply's translation left showing", { timeout: 30_000 }, () => {
   it.each([true, false])("shows again at once when the reply is drawn again, without asking again (main chat=%s)", async (assistant) => {
     await translate(assistant);
     expect(asked()).toBe(1);
@@ -129,18 +149,18 @@ describe("a reply's translation left showing", () => {
     await translate();
     const menu = host!.querySelector<HTMLButtonElement>(`[data-reply-bar] button[aria-label="${page.t("chat-messageactions.translation_display")}"]`)!;
     await settle(() => menu.click());
-    const only = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((r) => r.textContent?.includes(page.t("chat-messageactions.translation_only")))!;
-    await settle(() => only.click());
-    expect(translationOnly()?.querySelector("h2")?.textContent).toBe("安装");
+    const radio = () => [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((r) => r.textContent?.includes(page.t("chat-messageactions.translation_only")));
+    await until(() => expect(radio()).toBeDefined());
+    await settle(() => radio()!.click());
+    await until(() => expect(translationOnly()?.querySelector("h2")?.textContent).toBe("安装"));
     // The next translations start the other way: this reply keeps its own.
     page.mode.setDefaultReplyMode("bilingual");
     leave();
     page = await load();
     draw();
-    await settle();
+    await until(() => expect(translationOnly()?.querySelector("h2")?.textContent).toBe("安装"));
     expect(asked()).toBe(2);
     expect(button().getAttribute("aria-pressed")).toBe("true");
-    expect(translationOnly()?.querySelector("h2")?.textContent).toBe("安装");
     expect(translationOnly()?.textContent).not.toContain("Run it first.");
   });
 
@@ -154,18 +174,17 @@ describe("a reply's translation left showing", () => {
       return { id: "t1", events: translated.slice(1), next: translated.length };
     });
     draw();
-    await settle();
+    await barShown();
     await settle(() => button().click());
-    expect(button().getAttribute("aria-busy")).toBe("true");
+    await until(() => expect(button().getAttribute("aria-busy")).toBe("true"));
     leave();
     await act(async () => { await new Promise((done) => setTimeout(done, 0)); });
     expect(request.mock.calls.some(([, init]) => (init as Init).json.cancel)).toBe(true);
     draw();
-    await settle();
-    expect(asked()).toBe(2);
+    await until(() => expect(asked()).toBe(2));
     expect(button().getAttribute("aria-pressed")).toBe("true");
     await settle(() => answer!());
-    expect(slotText("1")).toBe("安装");
+    await until(() => expect(slotText("1")).toBe("安装"));
     expect(slotText("2")).toBe("先运行它。");
   });
 
@@ -174,6 +193,7 @@ describe("a reply's translation left showing", () => {
     leave();
     page = await load("en");
     draw();
+    await barShown();
     await settle();
     expect(asked()).toBe(1);
     expect(button().getAttribute("aria-pressed")).toBe("false");
@@ -192,6 +212,7 @@ describe("a reply's translation left showing", () => {
     leave();
     page = await load();
     draw();
+    await barShown();
     await settle();
     expect(button().getAttribute("aria-pressed")).toBe("false");
     expect(host!.querySelector("[data-reply-translation-slot]")).toBeNull();
@@ -214,11 +235,12 @@ describe("a reply's translation left showing", () => {
     await settle(() => button().click());
     expect(host!.querySelector("[data-reply-translation-slot]")).toBeNull();
     await settle(() => button().click());
-    expect(slotText("1")).toBe("安装");
+    await until(() => expect(slotText("1")).toBe("安装"));
     expect(asked()).toBe(1);
     leave();
     page = await load();
     draw();
+    await barShown();
     await settle();
     expect(button().getAttribute("aria-pressed")).toBe("false");
     expect(host!.querySelector("[data-reply-translation-slot]")).toBeNull();
