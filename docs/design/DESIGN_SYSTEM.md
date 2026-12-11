@@ -3510,6 +3510,32 @@ start of a line, so a wrapped line never starts or ends with one. Web: `web/src/
 `ShareSize.sheet` 760 for the full preview); Android: `AgentShareSheet`; server contract in
 `docs/server/agent-sharing.md`.
 
+### 4.9.1 Publishing a document for outside review (web, #25936, #29513)
+
+Owners who want comments on a Markdown document from people outside Persona publish a frozen copy at `/r/<token>`;
+the comments come back to the Review Center. The screens follow 4.9's patterns and the web components, no lookalikes:
+
+- **The dialog** (`web/src/sharing/ReviewShareDialog.tsx`, `ShareSize.dialog`): `Tabs` for Publish and the published
+  snapshots (with their count). Publish is a filled title field (Markdown markers taken off the default title), a card
+  with the rendered opening of the document (`MarkdownOnDemand`, faded) and only the images it cannot carry, and
+  **Link settings** folded with its current choice in the header (expiry on the shared segmented track, `ShareChoice`,
+  the same one as 4.9; the optional password). One solid button, Publish, with Preview (the whole document rendered)
+  beside it; pressing Publish is the go-ahead (no checkbox), and the footer says who can open the link or, while it
+  cannot be pressed, why. The new link is copied as it is made, shown once with Copy and Open. Published snapshots are
+  rows (title, unread and state pills, what they hold and when they end); stopped ones fold.
+- **The Review Center** (`web/src/views/ReviewsPage.tsx`): `SearchField` and a `Segmented` filter over the list, rows
+  with the neutral selected shade, the shared empty, loading and error states. A snapshot's header has one solid action
+  (send all open comments to an AI conversation) and a ⋯ menu for the rest (open the source file, the previous version,
+  the digest, read-only lock, revoke through `askConfirm`). Comments sit in `Tabs`; the document and its comments go
+  side by side only when the pane is at least 56rem wide (a container query), and stack with the comments first when
+  narrower. Comment cards have no border; reply visibility and resolution status are segmented choices. Invites are one
+  component (`ReviewInvites.tsx`) for the dialog and the Review Center.
+- **The public page** (`web/public-review/`) is a separate bundle that may import only its own files, the share tokens
+  and its locale files (`vite.review.config.ts`), so it redraws the app's look in its own CSS from the same palette
+  roles: the button tiers (ink primary, hairline secondary, quiet), filled fields with the accent focus ring, the
+  comment panel as a raised surface with comments as a list, tinted badges, and one centred card with a mark for the
+  password, expired, revoked, error and unavailable states. It shows nothing about the owner beyond the snapshot.
+
 ### 4.10 Web workspace selection and management
 
 **Close Space** serves people managing their Agents and terminal workspaces. Use the same space action in the heading's More and context menus and in the menu for a single workspace. Use the shared `Dialog` (a sheet at phone widths), `Button` and action toast. Start with a loading state, keep the confirmation in the footer, and disable it when the hub blocks the preview. Name each session by its title and list what will happen to open shells and uncommitted files. Show the actual result and any partial failure. Undo restores the sessions to the list. The closed workspace and terminals stay closed. See `docs/web/web.md`.

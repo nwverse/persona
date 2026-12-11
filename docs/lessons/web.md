@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A link box belongs in a link bar (#29513)
+
+`.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
+column (a link row, a stack) that basis becomes a 16rem height, and an invite's one-line link drew as a tall grey
+block. Wrap it in `.share-link-bar`, which is the row it was written for. Likewise `.share-buttons > button` takes the
+44px touch height: a dialog footer's buttons go in `.share-footer`, which puts them back to the 32px of `Button`.
+
 ## Live totals can precede the first snapshot (#26180)
 
 A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
