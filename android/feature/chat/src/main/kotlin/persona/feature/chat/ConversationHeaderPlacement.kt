@@ -16,6 +16,7 @@ import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
 import persona.core.moduleapi.project
+import persona.core.moduleapi.restoreRegion
 import persona.core.moduleapi.visibilityTarget
 
 enum class ConversationHeaderAction(
@@ -51,6 +52,8 @@ class ConversationHeaderPlacement(
     private val choices = projection?.entries.orEmpty().associate { it.id to it.visibility }
 
     fun choice(action: ConversationHeaderAction): UIPlacementVisibility = choices[action.id] ?: action.defaultVisibility
+
+    fun restore() = snapshot?.restoreRegion(conversationHeader, form)
 
     fun target(action: ConversationHeaderAction) = snapshot?.visibilityTarget(conversationHeader, form, action.id)
 
