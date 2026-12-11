@@ -460,16 +460,15 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 #endif
             }
             .focused(focused)
-            // A list over the box (the @ list) moves and picks with the arrows, Return and Tab, and goes with Escape.
-            .onKeyPress(keys: [.upArrow, .downArrow, .return, .tab, .escape], phases: .down) { press in
+            // A list over the box (the @ list) moves and picks with the arrows (held, they repeat), Return and Tab, and goes
+            // with Escape. When a key does not reach this, the list's own fallbacks take it: Escape as a key command, a
+            // typed Return or Tab off the draft (`MentionMenuKeys`).
+            .onKeyPress(keys: [.upArrow, .downArrow, .return, .tab, .escape], phases: [.down, .repeat]) { press in
                 listKeys?.handle(press) ?? .ignored
             }
             #if os(iOS)
-            // Return Key Sends (#8178): what send does, never from under the full-page editor (it keeps Return a new line),
-            // nor while a list over the box takes Return.
-            .returnSends(text: $text, canSend: canSend, gate: gate?.action, paused: enlarged || barOn || listKeys != nil) {
-                endDictation(then: sendTyped)
-            }
+            // Return Key Sends (#8178): what send does, never from under the full-page editor (it keeps Return a new line).
+            .returnSends(text: $text, canSend: canSend, gate: gate?.action, paused: enlarged || barOn) { endDictation(then: sendTyped) }
             #endif
             .padding(.leading, expanded ? Theme.Space.l : Theme.Space.xs)
             .padding(.trailing, fieldRightInset)

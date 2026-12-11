@@ -12506,6 +12506,41 @@
       },
       "extractionState": "manual"
     },
+    "%lld more, keep typing to narrow [Mention Menu]": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%1$lld more, keep typing to narrow"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%1$lld more, keep typing to narrow"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか%1$lld件、さらに入力して絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %1$lld 个，继续输入缩小范围"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld more comments": {
       "localizations": {
         "en": {
@@ -307700,6 +307735,29 @@
           }
         }
       }
+    },
+    "No matching tasks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一致するタスクはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的任务"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Daily models": {
       "localizations": {

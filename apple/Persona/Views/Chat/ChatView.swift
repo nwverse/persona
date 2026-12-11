@@ -3733,7 +3733,11 @@ struct ChatView: View {
             // Needs You (always visible), In Progress and neutral Wrap Up in one row (#3393, #16165); Finished opens
             // from the tray header instead of staying persistent on the collapsed bar.
             if !NativeTemplateStore.shared.plainMainChat {
-                AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
+                // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
+                if !mentionOpen {
+                    AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
+                        .transition(.opacity)
+                }
                 // When using `ShellComposerBar`, task routing lives in `ComposerTopSlot` fused to the composer's top edge.
                 if !usesShellComposer { RouteChip(conversation: conversation) }
             }
@@ -7524,7 +7528,18 @@ struct Composer: View, Equatable {
         get { model.drafts[key] ?? "" }
         nonmutating set { model.drafts[key] = newValue }
     }
-    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    /// The draft as the field edits it. A hardware Return or Tab that reached the draft instead of the field's key
+    /// handler right after the open @ list's word picks its row, and the draft keeps what it was (`MentionMenuKeys`).
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            if mentionKeys.takesTypedPick(from: text, to: new, hardware: MentionMenuKeys.hardwareKeyboard,
+                                          composing: TypedText.composingFocused, keyHeld: MentionMenuKeys.lineBreakKeyHeld) {
+                MentionTypedPick.restoreField(text, over: new)
+                return
+            }
+            text = new
+        })
+    }
     /// The failure notice Retry was tapped on: its note stays hidden (the host takes Continue, the list follows).
     @State private var retried: String?
     @State private var picks: [PhotosPickerItem] = []
@@ -8484,7 +8499,10 @@ struct Composer: View, Equatable {
         .animation(Theme.Motion.standard, value: mentionShown == nil)
         .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
         // Another @word, or none (deleted, sent, the keyboard gone): a list put away for the last one opens again.
-        .onChange(of: mentionToken?.start) { _, start in mentionKeys.follow(start) }
+        .onChange(of: mentionToken?.start) { _, start in
+            // Marked text hides the list without ending its @word: a list put away stays away once the words are confirmed.
+            if !TypedText.composingFocused { mentionKeys.follow(start) }
+        }
         .onChange(of: key) { _, _ in mentionKeys.follow(nil) }
         .onChange(of: focused) { _, f in onFocus?(f) }
         .onDisappear { if focused { onFocus?(false) } } // gone with the keyboard (a subagent opened, another pane)

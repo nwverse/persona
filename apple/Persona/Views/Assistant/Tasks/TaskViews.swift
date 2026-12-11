@@ -1204,13 +1204,26 @@ struct TaskMentionList: View {
     var query = ""
     var pick: (TodoItem) -> Void
     private var store: TasksStore { .shared }
+    /// The tasks, read outside `body` while the list is open, and the rows as ranked for `query` (kept in that order
+    /// while it stays, `MentionRows.refreshed`).
+    @State private var feed = MentionTaskFeed()
+    @State private var page = TaskMentionPage.none
 
     var body: some View {
-        let page = MentionRows.taskRows(store.mentionCandidates(of: conversation), query: query)
-        MentionMenu(rows: page.rows, empty: .noTasks, moreTasks: page.more, pick: { row in
+        MentionMenu(rows: page.rows, empty: query.isEmpty ? .noTasks : .noMatchingTasks, moreTasks: page.more,
+                    moreFiltered: page.filtered, tasksOnly: true, pick: { row in
             guard case .task(let id) = row.kind, let todo = store.todos[id] else { return }
             pick(todo)
         })
+        .onAppear {
+            feed.follow(conversation)
+            page = MentionRows.taskRows(feed.candidates, query: query)
+        }
+        .onDisappear { feed.stop() }
+        .onChange(of: query) { _, query in page = MentionRows.taskRows(feed.candidates, query: query) }
+        .onChange(of: feed.candidates) { _, tasks in
+            page = page.rows.isEmpty ? MentionRows.taskRows(tasks, query: query) : MentionRows.refreshed(page, with: tasks)
+        }
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 

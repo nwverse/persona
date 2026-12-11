@@ -1920,7 +1920,18 @@ struct StarterComposer: View {
         get { draft.quotes }
         nonmutating set { draft.quotes = newValue }
     }
-    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    /// The draft as the field edits it; a hardware Return or Tab typed right after the open @ list's word picks its row
+    /// (`MentionMenuKeys.takesTypedPick`).
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            if mentionKeys.takesTypedPick(from: text, to: new, hardware: MentionMenuKeys.hardwareKeyboard,
+                                          composing: TypedText.composingFocused, keyHeld: MentionMenuKeys.lineBreakKeyHeld) {
+                MentionTypedPick.restoreField(text, over: new)
+                return
+            }
+            text = new
+        })
+    }
     private var imagesBinding: Binding<[(UIImage, ImagePayload)]> { Binding(get: { images }, set: { images = $0 }) }
     private var quotesBinding: Binding<[ContextRef]> { Binding(get: { quotes }, set: { quotes = $0 }) }
     private var files: FileAttachments { draft.held.files }
@@ -2232,7 +2243,9 @@ struct StarterComposer: View {
             }
         }
         .animation(Theme.Motion.standard, value: mentionShown == nil)
-        .onChange(of: mentionToken?.start) { _, start in mentionKeys.follow(start) }
+        .onChange(of: mentionToken?.start) { _, start in
+            if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
+        }
         .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
         #if DEBUG
         .task { // `-openMentionMenu YES`: "@" with the keyboard up and its list open (#2319, screenshots)

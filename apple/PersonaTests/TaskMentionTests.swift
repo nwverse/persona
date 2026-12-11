@@ -122,7 +122,7 @@ struct TaskMentionTests {
     @Test func arrowsMoveAndWrapAndReturnPicksTheOneTheyAreOn() {
         let keys = MentionMenuKeys()
         let token = MentionToken(start: 0, end: 1, query: "")
-        keys.rows(3)
+        keys.rows(["a", "b", "c"])
         #expect(keys.target == 0) // Return with no arrow pressed: the first row
         #expect(keys.press(.down, token: token))
         #expect(keys.highlight == 1)
@@ -131,19 +131,21 @@ struct TaskMentionTests {
         #expect(keys.highlight == 0) // wrapped
         #expect(keys.press(.up, token: token))
         #expect(keys.highlight == 2)
-        let before = keys.pickRequest
         #expect(keys.press(.pick, token: token))
-        #expect(keys.pickRequest == before + 1)
-        #expect(keys.target == 2)
-        // New rows (a word typed): from the first again.
-        keys.rows(5)
+        #expect(keys.pendingPick == "c")
+        #expect(keys.takePick() == "c")
+        #expect(keys.pendingPick == nil)
+        // New rows: the arrows stay on their row where it still is, and start over where it is gone.
+        keys.rows(["x", "c", "y"])
+        #expect(keys.highlight == 1)
+        keys.rows(["x", "y"])
         #expect(keys.highlight == nil)
     }
 
     @Test func aListWithNoRowsLeavesTheArrowsAndReturnToTheField() {
         let keys = MentionMenuKeys()
         let token = MentionToken(start: 0, end: 1, query: "zzz")
-        keys.rows(0)
+        keys.rows([])
         #expect(!keys.press(.down, token: token))
         #expect(!keys.press(.up, token: token))
         #expect(!keys.press(.pick, token: token))
@@ -153,7 +155,7 @@ struct TaskMentionTests {
     @Test func escapePutsTheListAwayUntilTheWordGoes() {
         let keys = MentionMenuKeys()
         let token = MentionToken(start: 4, end: 6, query: "ab")
-        keys.rows(2)
+        keys.rows(["a", "b"])
         #expect(keys.shows(token))
         #expect(keys.press(.escape, token: token))
         #expect(!keys.shows(token))
@@ -247,18 +249,127 @@ struct MentionKeyStepTests {
     @MainActor @Test func theKeysObjectAppliesTheSteps() {
         let keys = MentionMenuKeys()
         let token = MentionToken(start: 0, end: 1, query: "")
-        keys.rows(0)
+        keys.rows([])
         #expect(!keys.press(.down, token: token)) // empty: the field's
         #expect(!keys.press(.pick, token: token))
-        keys.rows(2)
+        keys.rows(["a", "b"])
         #expect(keys.press(.down, token: token))
         #expect(keys.highlight == 1)
-        let before = keys.pickRequest
         #expect(keys.press(.pick, token: token))
-        #expect(keys.pickRequest == before + 1)
+        #expect(keys.pendingPick == "b")
         #expect(keys.target == 1)
         #expect(keys.press(.escape, token: token))
         #expect(!keys.shows(token))
     }
 }
 
+/// What the review of the first version found: the tiers, the frozen order, the height cap, the keys' row count and the
+/// typed-Return fallback.
+@MainActor
+struct TaskMentionFollowUpTests {
+    private func task(_ id: String, _ title: String, _ state: TaskState, recent: Date? = nil, place: String = "MacBook · app",
+                      names: [String] = []) -> TaskMentionCandidate {
+        TaskMentionCandidate(id: id, title: title, place: place, names: names, state: state, recent: recent)
+    }
+
+    @Test func aTaskStillStartingRanksWithTheRunningOnes() {
+        let t = Date(timeIntervalSince1970: 1_000)
+        let tasks = [task("idle", "Idle", .followup, recent: t.addingTimeInterval(60)),
+                     task("starting", "Starting", .notStarted, recent: t),
+                     task("asks", "Asks", .needsYou, recent: t.addingTimeInterval(-60))]
+        #expect(MentionRows.taskRows(tasks, query: "").rows.map(\.id) == ["task:asks", "task:starting", "task:idle"])
+        #expect(MentionRows.taskTier(.notStarted) == MentionRows.taskTier(.working))
+        #expect(MentionRows.taskTier(.waiting) == 1)
+        #expect(MentionRows.taskTier(.unread) == 2)
+    }
+
+    @Test func aComputerNameStartingWithTheWordDoesNotOutrankATitle() {
+        let tasks = [task("place", "Fix the cache", .working, place: "Studio · blog", names: ["Studio"]),
+                     task("title", "Studio lights", .followup)]
+        // The title prefix first even though the other task runs; the computer's match still counts.
+        #expect(MentionRows.taskRows(tasks, query: "stu").rows.map(\.id) == ["task:title", "task:place"])
+    }
+
+    @Test func equalOrUnknownTimesKeepTheStoresOrder() {
+        let tasks = [task("a", "A", .followup), task("b", "B", .followup),
+                     task("c", "C", .followup, recent: Date(timeIntervalSince1970: 5))]
+        #expect(MentionRows.taskRows(tasks, query: "").rows.map(\.id) == ["task:c", "task:a", "task:b"])
+    }
+
+    @Test func aTypedWordSaysSoInThePage() {
+        let tasks = (0..<30).map { task("t\($0)", "Task \($0)", .followup) }
+        #expect(!MentionRows.taskRows(tasks, query: "").filtered)
+        let typed = MentionRows.taskRows(tasks, query: "task")
+        #expect(typed.filtered)
+        #expect(typed.more == 30 - MentionRows.taskMatchLimit)
+    }
+
+    @Test func refreshingKeepsTheOrderAndUpdatesInPlace() {
+        let page = MentionRows.taskRows([task("a", "A", .needsYou), task("b", "B", .working), task("c", "C", .followup)],
+                                        query: "")
+        // b now asks the user, c is gone, a new task d came: nothing moves, c leaves, d waits for the next word.
+        let next = MentionRows.refreshed(page, with: [task("a", "A", .working), task("b", "B renamed", .needsYou),
+                                                      task("d", "D", .needsYou)])
+        #expect(next.rows.map(\.id) == ["task:a", "task:b"])
+        #expect(next.rows.map(\.state) == [.working, .needsYou])
+        #expect(next.rows[1].name == "B renamed")
+    }
+
+    @Test func theCapTakesTheLeastOfRowsPageShareAndTheRoomLeft() {
+        let row: CGFloat = 44
+        // No page measured: five and a half rows.
+        #expect(MentionMenu.cap(row: row, page: 0, reserved: 0, footer: 0, own: 0) == row * 5.5)
+        // A tall page: the rows.
+        #expect(MentionMenu.cap(row: row, page: 2_000, reserved: 100, footer: 300, own: 200) == row * 5.5)
+        // A portrait phone with the keyboard up: 40% of the page.
+        #expect(MentionMenu.cap(row: row, page: 450, reserved: 100, footer: 260, own: 160) == 180)
+        // Landscape: what the header and the rest of the footer leave (300 − 90 − 120).
+        #expect(MentionMenu.cap(row: row, page: 300, reserved: 90, footer: 200, own: 80) == 90)
+        // Never under one row, even when nothing is left.
+        #expect(MentionMenu.cap(row: row, page: 200, reserved: 150, footer: 200, own: 40) == row)
+    }
+
+    @Test func aNewListStartsWithItsOwnRowsNotTheLastOnes() {
+        let keys = MentionMenuKeys()
+        let token = MentionToken(start: 0, end: 1, query: "")
+        keys.rows(["a", "b", "c"])
+        #expect(keys.press(.down, token: token))
+        // The @word went (or another began): the count goes with it, so a list that opens with no rows of its own
+        // leaves the arrows and Return to the field.
+        keys.follow(nil)
+        #expect(keys.count == 0)
+        #expect(!keys.press(.down, token: token))
+        #expect(!keys.press(.pick, token: token))
+        #expect(keys.highlight == nil)
+    }
+
+    @Test func aReturnOrTabTypedIntoTheDraftIsFound() {
+        #expect(MentionKeyStep.pickTyped(from: "see @ab", to: "see @ab\n") == 7)
+        #expect(MentionKeyStep.pickTyped(from: "see @ab more", to: "see @ab\n more") == 7)
+        #expect(MentionKeyStep.pickTyped(from: "@ab", to: "@ab\t") == 3)
+        #expect(MentionKeyStep.pickTyped(from: "@ab", to: "@abc") == nil) // a letter
+        #expect(MentionKeyStep.pickTyped(from: "@ab", to: "@ab\n\n") == nil) // two at once (a paste)
+        #expect(MentionKeyStep.pickTyped(from: "@ab", to: "@a\n") == nil) // something else changed
+        #expect(MentionKeyStep.pickTyped(from: "👋 @a", to: "👋 @a\n") == 5) // UTF-16, as the caret
+    }
+
+    @Test func aTypedReturnPicksOnlyRightAfterTheOpenListsWord() {
+        let keys = MentionMenuKeys()
+        keys.rows(["task:a", "task:b"])
+        // A hardware Return the key handler did not get: the marked row (or the first) is picked, the draft keeps "@ab".
+        #expect(keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: true, composing: false, keyHeld: false))
+        #expect(keys.takePick() == "task:a")
+        // Not: the software keyboard's Return, Shift or Option held, a keyboard composing, a line break elsewhere.
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: false, composing: false, keyHeld: false))
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: true, composing: false, keyHeld: true))
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: true, composing: true, keyHeld: false))
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see\n @ab", hardware: true, composing: false, keyHeld: false))
+        #expect(!keys.takesTypedPick(from: "see ab", to: "see ab\n", hardware: true, composing: false, keyHeld: false))
+        // A list put away, or one with no rows, takes nothing.
+        keys.dismiss(MentionToken(start: 4, end: 7, query: "ab"))
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: true, composing: false, keyHeld: false))
+        keys.follow(nil)
+        #expect(!keys.takesTypedPick(from: "see @ab", to: "see @ab\n", hardware: true, composing: false, keyHeld: false))
+        #expect(keys.pendingPick == nil)
+    }
+}

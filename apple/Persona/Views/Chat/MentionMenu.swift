@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 #if os(iOS)
 import GameController
 #endif
@@ -180,10 +183,14 @@ nonisolated struct TaskMentionCandidate: Equatable, Sendable {
     var recent: Date?
 }
 
-/// The task rows the @ list shows for a query, and how many it leaves out: its row after them says so.
+/// The task rows the @ list shows for a query, and how many it leaves out: its row after them says so, in words that
+/// depend on whether a word was typed (`filtered`).
 nonisolated struct TaskMentionPage: Equatable, Sendable {
     var rows: [MentionRow]
     var more: Int
+    var filtered = false
+
+    static let none = TaskMentionPage(rows: [], more: 0)
 }
 
 /// What the @ list offers for a query, as the web's `useMentionRows`.
@@ -202,41 +209,61 @@ nonisolated enum MentionRows {
     /// Finished tasks (done, or never started) stay out of the list until a typed word matches them.
     static func isFinished(_ state: TaskState) -> Bool { state == .done || state == .failed }
 
-    /// How near the top a task's state puts it: what waits for the user, then what runs, then the rest.
+    /// How near the top a task's state puts it, the tiers the web's @ list ranks its Agents by: what waits for the
+    /// user, then what runs, waits or is still starting (as the dock and the board put them, `TaskState.priority`),
+    /// then the rest.
     static func taskTier(_ state: TaskState) -> Int {
         switch state {
         case .needsYou: 0
-        case .working, .waiting: 1
+        case .working, .waiting, .notStarted: 1
         default: 2
         }
     }
 
-    /// The conversation's tasks for the @ list, the web's same rules. With nothing typed: the open ones, those that
-    /// wait for the user first, then those running, then the rest, each newest first; finished ones are left out. A
-    /// typed word narrows by title, place and names (case- and width-insensitively) and also finds finished ones: titles
-    /// that start with it first, finished ones last. At most `taskLimit` (nothing typed) or `taskMatchLimit` rows;
-    /// `more` counts the rest.
+    /// The conversation's tasks for the @ list. With nothing typed: the open ones, those that wait for the user first,
+    /// then those running, waiting or starting, then the rest, each most recently active first; finished ones are left
+    /// out. A typed word narrows by title, place and names (case- and width-insensitively) and also finds finished ones:
+    /// titles that start with it first, finished ones last. At most `taskLimit` (nothing typed) or `taskMatchLimit`
+    /// rows; `more` counts the rest. Each candidate's words are folded once.
     static func taskRows(_ tasks: [TaskMentionCandidate], query: String) -> TaskMentionPage {
         let q = folded(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        let hits = q.isEmpty
-            ? tasks.filter { !isFinished($0.state) }
-            : tasks.filter { t in ([t.title, t.place] + t.names).contains { folded($0).contains(q) } }
-        func rank(_ t: TaskMentionCandidate) -> [Int] {
-            [isFinished(t.state) ? 1 : 0, q.isEmpty || folded(t.title).hasPrefix(q) ? 0 : 1, taskTier(t.state)]
+        struct Ranked { var task: TaskMentionCandidate; var key: [Int]; var recent: Date; var offset: Int }
+        var hits: [Ranked] = []
+        for (offset, t) in tasks.enumerated() {
+            let finished = isFinished(t.state)
+            var prefix = 0
+            if q.isEmpty {
+                if finished { continue }
+            } else {
+                let title = folded(t.title)
+                guard title.contains(q) || ([t.place] + t.names).contains(where: { folded($0).contains(q) }) else { continue }
+                prefix = title.hasPrefix(q) ? 0 : 1
+            }
+            hits.append(Ranked(task: t, key: [finished ? 1 : 0, prefix, taskTier(t.state)], recent: t.recent ?? .distantPast,
+                               offset: offset))
         }
-        let ranked = hits.enumerated().sorted { a, b in
-            let ra = rank(a.element), rb = rank(b.element)
-            if ra != rb { return ra.lexicographicallyPrecedes(rb) }
-            let da = a.element.recent ?? .distantPast, db = b.element.recent ?? .distantPast
-            if da != db { return da > db }
+        hits.sort { a, b in
+            if a.key != b.key { return a.key.lexicographicallyPrecedes(b.key) }
+            if a.recent != b.recent { return a.recent > b.recent }
             return a.offset < b.offset
-        }.map(\.element)
-        let rows = ranked.prefix(q.isEmpty ? taskLimit : taskMatchLimit).map { t in
-            MentionRow(id: "task:\(t.id)", name: t.title, detail: t.place, kind: .task(id: t.id), state: t.state)
         }
-        return TaskMentionPage(rows: Array(rows), more: ranked.count - rows.count)
+        let rows = hits.prefix(q.isEmpty ? taskLimit : taskMatchLimit).map { row($0.task) }
+        return TaskMentionPage(rows: Array(rows), more: hits.count - rows.count, filtered: !q.isEmpty)
     }
 
+    static func row(_ t: TaskMentionCandidate) -> MentionRow {
+        MentionRow(id: "task:\(t.id)", name: t.title, detail: t.place, kind: .task(id: t.id), state: t.state)
+    }
+
+    /// A page as ranked for the word still typed, with what changed in its tasks since: each keeps its place, with its
+    /// title, place and state now, and one that is gone leaves. Rows do not move under a finger or the arrows while the
+    /// list is open; a typed word ranks them again (`taskRows`).
+    static func refreshed(_ page: TaskMentionPage, with tasks: [TaskMentionCandidate]) -> TaskMentionPage {
+        let byID = Dictionary(tasks.map { ("task:\($0.id)", $0) }, uniquingKeysWith: { a, _ in a })
+        var next = page
+        next.rows = page.rows.compactMap { old in byID[old.id].map(row) ?? (old.isTask ? nil : old) }
+        return next
+    }
     /// Handle matches come first, followed by matches in the role's purpose.
     /// The model is a label fallback when the role has no purpose.
     static func roles(_ roles: [String: ModelRole], query: String) -> [MentionRow] {
@@ -522,10 +549,35 @@ struct MentionMenuOpen: PreferenceKey {
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
+/// The page the @ list opens over, as its composer's page measures it: the list takes no more than
+/// `MentionMenu.roomShare` of it, nor more than the page leaves besides everything else over the composer.
+@MainActor protocol MentionRoom: AnyObject {
+    /// The page's height now, the keyboard's room taken off; 0 until measured.
+    var mentionPage: CGFloat { get }
+    /// What the page keeps besides its footer: the header over it and the least of the page it shows.
+    var mentionReserved: CGFloat { get }
+    /// The footer's height as drawn (the list, the composer and what is between them); 0 until measured.
+    var mentionFooter: CGFloat { get }
+}
+
+/// A conversation's page (`ChatView`): its header and the conversation's floor are kept.
+extension FooterRoom: MentionRoom {
+    var mentionPage: CGFloat { height }
+    var mentionReserved: CGFloat { header + listFloor }
+    var mentionFooter: CGFloat { footer }
+}
+
+/// The new conversation's page (`ShellHome`): its height, its top bar and the footer over its bottom edge.
+@MainActor @Observable
+final class PageMentionRoom: MentionRoom {
+    var mentionPage: CGFloat = 0
+    var mentionReserved: CGFloat = 0
+    var mentionFooter: CGFloat = 0
+}
+
 extension EnvironmentValues {
-    /// The page the @ list opens over (`FooterRoom.height`: the keyboard's room already taken off). The list takes at
-    /// most `MentionMenu.roomShare` of it; nil: only its row cap holds.
-    @Entry var mentionRoom: FooterRoom? = nil
+    /// The page the @ list opens over (`MentionRoom`); nil: only its row cap holds.
+    @Entry var mentionRoom: (any MentionRoom)? = nil
 }
 
 /// What a hardware key does to an open @ list, with no view: the composer's keys go through `key(_:modifiers:composing:)`
@@ -573,25 +625,41 @@ nonisolated enum MentionKeyStep {
         case .escape: return .dismiss
         }
     }
+
+    /// Where a hardware Return or Tab that never reached the field's key handler landed in the draft: `new` is `old`
+    /// with one line break or tab typed into it and nothing else changed (`ReturnSends.breakTyped`'s rule); the offset
+    /// (UTF-16) of the caret before it. Nil for any other edit. The composer reads it off the draft as `ReturnSends`
+    /// does, and picks instead (`MentionMenuKeys.takesTypedPick`).
+    static func pickTyped(from old: String, to new: String) -> Int? {
+        let o = Array(old.utf16), n = Array(new.utf16)
+        guard n.count == o.count + 1 else { return nil }
+        var i = 0
+        while i < o.count, o[i] == n[i] { i += 1 }
+        guard n[i] == UInt16(UInt8(ascii: "\n")) || n[i] == UInt16(UInt8(ascii: "\t")) else { return nil }
+        return n[(i + 1)...].elementsEqual(o[i...]) ? i : nil
+    }
 }
 
 /// An open @ list's hardware keys as the composer and the list share them (an iPad's, a Mac's), applying
-/// `MentionKeyStep`'s outcomes: the row the arrows are on, a pick asked for, and the @word whose list Escape or a swipe
-/// down put away. The composer owns it and hands the field's keys to it (`EnvironmentValues.composerListKeys`); the list
-/// reads it.
+/// `MentionKeyStep`'s outcomes: the row the arrows are on (kept by its id, so rows that arrive later do not move it), a
+/// pick asked for, and the @word whose list Escape or a swipe down put away. The composer owns it and hands the field's
+/// keys to it (`EnvironmentValues.composerListKeys`); the list reads it and gives it its rows.
 @MainActor @Observable
 final class MentionMenuKeys {
     typealias Key = MentionKeyStep.Key
 
-    /// The row the arrows are on, an index into the list's rows; nil until one is pressed.
-    private(set) var highlight: Int?
-    /// Return asked the list to pick `target`: the list picks when this changes.
-    private(set) var pickRequest = 0
+    /// The row the arrows are on; nil until one is pressed.
+    private(set) var highlightID: String?
+    /// The row Return asked the list to pick; the list takes it (`takePick()`) and picks it.
+    private(set) var pendingPick: String?
     /// The @word (its `@`'s offset) whose list was put away: it stays away until that @word goes.
     private(set) var dismissed: Int?
-    /// How many rows the arrows move along; the list sets it with its rows (`rows(_:)`).
-    @ObservationIgnored private(set) var count = 0
+    /// The list's rows, by id, as it last showed them (`rows(_:)`).
+    @ObservationIgnored private(set) var ids: [String] = []
 
+    var count: Int { ids.count }
+    /// The arrows' row as an index into `ids`.
+    var highlight: Int? { highlightID.flatMap { ids.firstIndex(of: $0) } }
     /// The row Return picks: the one the arrows are on, else the first.
     var target: Int { highlight ?? 0 }
 
@@ -601,20 +669,22 @@ final class MentionMenuKeys {
     /// Escape or a swipe down: the list goes until the @word does.
     func dismiss(_ token: MentionToken) {
         dismissed = token.start
-        if highlight != nil { highlight = nil }
+        if highlightID != nil { highlightID = nil }
     }
 
     /// The @word changed (another one, or none, its `@`'s offset): a list put away for an earlier one opens again, and
-    /// the arrows start over.
+    /// the arrows and the rows start over (a list opening next gives its own, `rows(_:)`).
     func follow(_ start: Int?) {
         if dismissed != nil, dismissed != start { dismissed = nil }
-        if highlight != nil { highlight = nil }
+        if highlightID != nil { highlightID = nil }
+        if pendingPick != nil { pendingPick = nil }
+        ids = []
     }
 
-    /// The list's rows changed: what the arrows move along, from the first again.
-    func rows(_ count: Int) {
-        self.count = count
-        if highlight != nil { highlight = nil }
+    /// The list's rows now. The arrows stay on the row they were on while the list still has it.
+    func rows(_ ids: [String]) {
+        self.ids = ids
+        if let highlightID, !ids.contains(highlightID) { self.highlightID = nil }
     }
 
     /// Applies what `key` does to the list open for `token` (`MentionKeyStep.step`); false: the key is not the list's
@@ -624,31 +694,80 @@ final class MentionMenuKeys {
         case .ignored:
             return false
         case .move(let row):
-            highlight = row
+            highlightID = ids[row]
         case .pick(let row):
-            if highlight != row { highlight = row }
-            pickRequest &+= 1
+            pendingPick = ids[row]
         case .dismiss:
             dismiss(token)
         }
         return true
     }
 
+    /// The row a pick asked for, once.
+    func takePick() -> String? {
+        defer { pendingPick = nil }
+        return pendingPick
+    }
+
     /// The field's key press, as the composer hands it over while the list is open (`composerListKeys`).
     func handle(_ press: KeyPress, token: MentionToken) -> KeyPress.Result {
         guard let key = MentionKeyStep.key(press.key, modifiers: press.modifiers, composing: TypedText.composingFocused)
         else { return .ignored }
+        // Held, only the arrows repeat; a held Return or Tab picked once already.
+        if press.phase == .repeat, key != .up, key != .down { return .ignored }
         return self.press(key, token: token) ? .handled : .ignored
+    }
+
+    /// The fallback when a hardware Return or Tab reached the draft instead of the field's key handler (as
+    /// `ReturnSends` reads it off the draft): the edit from `old` to `new` that typed it right after the open list's
+    /// @word picks the row instead, and the draft keeps `old`. True when it did; the composer then leaves the edit out.
+    /// Only with a hardware keyboard (`hardware`), with no Shift or Option held, and never while composing: the
+    /// software keyboard's Return stays a new line, or Return Key Sends' send.
+    func takesTypedPick(from old: String, to new: String, hardware: Bool, composing: Bool, keyHeld: Bool) -> Bool {
+        guard let caret = MentionKeyStep.pickTyped(from: old, to: new), hardware, !composing, !keyHeld,
+              let token = MentionToken.at(old, caret: caret), token.end == caret, shows(token), count > 0
+        else { return false }
+        pendingPick = ids[target]
+        return true
     }
 
     /// The row drawn as the arrows' before any is pressed: the first, while a hardware keyboard is attached (Return
     /// would pick it); none on a touch screen alone.
     var shownHighlight: Int? {
         if let highlight { return highlight }
+        return MentionMenuKeys.hardwareKeyboard && count > 0 ? 0 : nil
+    }
+
+    /// A hardware keyboard is attached.
+    static var hardwareKeyboard: Bool {
         #if os(iOS)
-        return GCKeyboard.coalesced != nil && count > 0 ? 0 : nil
+        GCKeyboard.coalesced != nil
         #else
-        return nil
+        false
+        #endif
+    }
+
+    /// Shift or Option is held on a hardware keyboard: Return makes a new line (`ReturnSends.lineBreakKeyHeld`).
+    static var lineBreakKeyHeld: Bool {
+        #if os(iOS)
+        guard let keys = GCKeyboard.coalesced?.keyboardInput else { return false }
+        return ReturnSends.lineBreakKeyHeld { keys.button(forKeyCode: $0)?.isPressed == true }
+        #else
+        false
+        #endif
+    }
+}
+
+/// The field after a typed pick (`MentionMenuKeys.takesTypedPick`): the composer keeps its draft, and the field, which
+/// already shows the line break or tab, shows the draft again with the caret back after the @word (as `ReturnSends`
+/// takes a sending Return's line break back out of the field).
+enum MentionTypedPick {
+    @MainActor static func restoreField(_ old: String, over new: String) {
+        #if canImport(UIKit)
+        guard let caret = MentionKeyStep.pickTyped(from: old, to: new),
+              let view = FirstResponder.current as? UITextView, view.text == new else { return }
+        view.text = old
+        view.selectedRange = NSRange(location: caret, length: 0)
         #endif
     }
 }
@@ -662,6 +781,46 @@ nonisolated struct ComposerListKeys: Equatable {
     static func == (a: Self, b: Self) -> Bool { a.keys === b.keys && a.token == b.token }
 
     @MainActor func handle(_ press: KeyPress) -> KeyPress.Result { keys.handle(press, token: token) }
+}
+
+/// The conversation's tasks for an open @ list, read outside any `body`: once when the list opens and again whenever
+/// something they were read from changes (the store's tasks, their Agents' states), through `withObservationTracking`.
+/// Only the open list holds one (docs/apple/performance.md P4).
+@MainActor @Observable
+final class MentionTaskFeed {
+    private(set) var candidates: [TaskMentionCandidate] = []
+    @ObservationIgnored private var conversation: String?
+    @ObservationIgnored private var generation = 0
+
+    /// Reads `conversation`'s tasks (nil: none) and follows them until `stop()` or another conversation.
+    func follow(_ conversation: String?) {
+        guard conversation != self.conversation || generation == 0 else { return }
+        self.conversation = conversation
+        generation &+= 1
+        read()
+    }
+
+    func stop() {
+        conversation = nil
+        generation &+= 1
+    }
+
+    private func read() {
+        let current = generation
+        guard let conversation else {
+            if !candidates.isEmpty { candidates = [] }
+            return
+        }
+        let next = withObservationTracking {
+            TasksStore.shared.mentionCandidates(of: conversation)
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == current else { return }
+                self.read()
+            }
+        }
+        if next != candidates { candidates = next }
+    }
 }
 
 /// The folders the @ list read while it was open (`listDir`, the web's `/fs`), each once.
@@ -752,8 +911,9 @@ private struct MentionProjection: Equatable {
     var directory: String?
     var rows: [MentionRow] = []
     var empty: MentionMenu.Empty = .noMatch
-    /// Tasks left out of `rows` (`TaskMentionPage.more`).
+    /// Tasks left out of `rows` (`TaskMentionPage.more`), and whether a typed word narrowed them.
     var moreTasks = 0
+    var moreFiltered = false
 }
 
 /// The @ list for the token being typed: a later opening projects its hub's last good workspaces at once, then reads
@@ -774,35 +934,34 @@ struct ComposerMentionMenu: View {
     /// The chat's files as the list opened (the web's: the chat may grow meanwhile, the rows stay put).
     @State private var used: [String]?
     @State private var directions: [DirectionMention] = []
-    /// The conversation's tasks as last read (`MentionSource.tasks`); only the open list reads them.
-    @State private var tasks: [TaskMentionCandidate] = []
+    /// The conversation's tasks (`MentionSource.tasks`), read outside `body` while the list is open.
+    @State private var tasks = MentionTaskFeed()
+    /// The task rows as ranked for the word typed, kept in that order while the word stays (`MentionRows.refreshed`).
+    @State private var ranked: (query: String, page: TaskMentionPage)?
     @State private var projection = MentionProjection()
 
     private var cwd: String? { source.cwd.flatMap { $0.isEmpty ? nil : $0 } }
     private var roles: [String: ModelRole] { source.roles ? model.modelRoles.catalog?.roles ?? [:] : [:] }
-    /// The tasks as the store has them now: read here so the list follows a task's state while it is open.
-    private var currentTasks: [TaskMentionCandidate] {
-        guard let conversation = source.tasks, source.filter == nil else { return [] }
-        return TasksStore.shared.mentionCandidates(of: conversation)
-    }
+    private var taskConversation: String? { source.filter == nil ? source.tasks : nil }
 
     var body: some View {
         MentionMenu(rows: projection.rows, empty: projection.empty, offersWorkspaces: source.workspaces, offersRoles: source.roles,
-                    rolesOnly: source.rolesOnly, moreTasks: projection.moreTasks, highlighted: keys?.shownHighlight,
+                    rolesOnly: source.rolesOnly, moreTasks: projection.moreTasks, moreFiltered: projection.moreFiltered,
+                    highlighted: keys?.shownHighlight,
                     dismiss: keys.map { k in { withAnimation(Theme.Motion.standard) { k.dismiss(token) } } },
                     pick: pick)
-            .onChange(of: currentTasks, initial: true) { _, now in
-                tasks = now
-                rebuild()
-            }
-            .onChange(of: keys?.pickRequest) { _, _ in
-                guard let keys, projection.rows.indices.contains(keys.target) else { return }
-                pick(projection.rows[keys.target])
-            }
+            .onChange(of: tasks.candidates) { _, _ in rebuild() }
+            .onChange(of: taskConversation) { _, conversation in tasks.follow(conversation) }
+            .onChange(of: keys?.pendingPick) { _, _ in pickPending() }
             .onAppear {
                 if used == nil, source.filter != .sessions { used = source.files() }
+                tasks.follow(taskConversation)
                 rebuild()
+                // This list's rows, even when they equal the default projection (an empty list): a list before it may
+                // have left its own count behind.
+                keys?.rows(projection.rows.map(\.id))
             }
+            .onDisappear { tasks.stop() }
             .onChange(of: token.query, initial: true) { _, query in
                 if source.workspaces {
                     workspaces.update(query: query, machines: model.namedMachines,
@@ -857,17 +1016,45 @@ struct ComposerMentionMenu: View {
                                     workspaces: source.workspaces ? workspaces.rows : [], roles: roles,
                                     directions: source.filter == nil ? directions : [], includeFiles: includeFiles,
                                     preferHerdrTabName: { model.prefersHerdrTabName(for: $0) })
-        // The conversation's tasks first, unless a slash browses a folder (that lists the folder alone).
-        let page = browsing ? TaskMentionPage(rows: [], more: 0) : MentionRows.taskRows(tasks, query: token.query)
-        let empty: MentionMenu.Empty = dir != nil && listing == nil ? .reading : browsing ? .noMatchInFolder : .noMatch
-        publish(MentionProjection(directory: dir, rows: page.rows + rows, empty: empty, moreTasks: page.more))
+        // The conversation's tasks first, unless a slash browses a folder (that lists the folder alone). Ranked when the
+        // word changes; in between their states update in place, so a row never moves under a finger.
+        let page: TaskMentionPage
+        if browsing {
+            page = .none
+        } else if let ranked, ranked.query == token.query {
+            page = MentionRows.refreshed(ranked.page, with: tasks.candidates)
+        } else {
+            page = MentionRows.taskRows(tasks.candidates, query: token.query)
+            ranked = (token.query, page)
+        }
+        if page.rows.isEmpty, !tasks.candidates.isEmpty, ranked?.page.rows.isEmpty == true, ranked?.query == token.query {
+            // The first read came after the list opened with nothing: rank what it brought.
+            let fresh = MentionRows.taskRows(tasks.candidates, query: token.query)
+            ranked = (token.query, fresh)
+            return publishTasks(fresh, rows: rows, dir: dir, listing: listing, browsing: browsing)
+        }
+        publishTasks(page, rows: rows, dir: dir, listing: listing, browsing: browsing)
     }
 
-    /// Only a changed projection is drawn; the hardware keys then move along the new rows from the first.
+    private func publishTasks(_ page: TaskMentionPage, rows: [MentionRow], dir: String?, listing: [FileEntry]?, browsing: Bool) {
+        let empty: MentionMenu.Empty = dir != nil && listing == nil ? .reading : browsing ? .noMatchInFolder : .noMatch
+        publish(MentionProjection(directory: dir, rows: page.rows + rows, empty: empty, moreTasks: page.more,
+                                  moreFiltered: page.filtered))
+    }
+
+    /// The row a key or a typed Return asked for, once the list has it.
+    private func pickPending() {
+        guard let id = keys?.pendingPick, let row = projection.rows.first(where: { $0.id == id }) else { return }
+        _ = keys?.takePick()
+        pick(row)
+    }
+
+    /// Only a changed projection is drawn; the hardware keys then move along the new rows, the arrows staying on theirs.
     private func publish(_ next: MentionProjection) {
         guard next != projection else { return }
         projection = next
-        keys?.rows(next.rows.count)
+        keys?.rows(next.rows.map(\.id))
+        if keys?.pendingPick != nil { pickPending() }
     }
 
     private func pick(_ row: MentionRow) {
@@ -912,11 +1099,12 @@ struct ComposerMentionMenu: View {
 /// The @ list over the composer: a tap types the row (a file or a folder), quotes it (a session) or sends the next message
 /// straight to it (a task). A compact list anchored to the composer, moving with the keyboard: past five and a half rows
 /// it scrolls, the half row saying so, as the "/" list (`SlashMenu`), and it never takes more than `roomShare` of the page
-/// above the keyboard, so the conversation's header stays clear. A swipe down at its top puts it away (`dismiss`); a
-/// hardware keyboard's ↑ ↓ and Return move along and pick (`highlighted`, `MentionMenuKeys`).
+/// above the keyboard, nor more than the page leaves besides the rest of the footer, so the header stays clear
+/// (`MentionMenu.cap`). A swipe down that starts at its top, or Escape, puts it away (`dismiss`); a hardware keyboard's
+/// ↑ ↓ Return and Tab move along and pick (`highlighted`, `MentionMenuKeys`).
 struct MentionMenu: View {
     /// What the list says while it has no rows.
-    enum Empty: Equatable { case reading, noMatchInFolder, noMatch, noTasks }
+    enum Empty: Equatable { case reading, noMatchInFolder, noMatch, noTasks, noMatchingTasks }
 
     var rows: [MentionRow]
     var empty: Empty
@@ -925,14 +1113,19 @@ struct MentionMenu: View {
     var rolesOnly = false
     /// Tasks the list leaves out (`TaskMentionPage.more`): a row after the tasks says how many, and that typing finds them.
     var moreTasks = 0
+    /// A typed word narrowed the tasks: the count row says to keep typing.
+    var moreFiltered = false
+    /// The list holds only tasks (visionOS's panel): VoiceOver names it so.
+    var tasksOnly = false
     /// The row a hardware keyboard's arrows are on, drawn selected; nil: none.
     var highlighted: Int? = nil
     /// Puts the list away (a swipe down at its top, VoiceOver's escape); nil: it goes only with its @word.
     var dismiss: (() -> Void)? = nil
     var pick: (MentionRow) -> Void
     @Environment(\.mentionRoom) private var room
-    /// One row's height, as drawn (it follows the text size).
+    /// One row's height, as drawn (it follows the text size), and the list's own height as drawn.
     @State private var rowHeight: CGFloat = 0
+    @State private var ownHeight: CGFloat = 0
     /// Scrolled to its top: a swipe down there puts the list away; further in it only scrolls back up.
     @State private var atTop = true
     /// Whether the swipe going on started at the top.
@@ -943,12 +1136,22 @@ struct MentionMenu: View {
     /// The list's own id in its scroll view, to scroll back to its top.
     private static let top = "mention-menu.top"
 
-    /// The list's tallest: five and a half rows, and no more than `roomShare` of the page, but always one row.
+    /// The list's tallest for its page as measured now (`cap(row:page:reserved:footer:own:)`).
     private var cap: CGFloat {
-        let row = rowHeight > 0 ? rowHeight : Theme.Size.tapTarget
-        let rows = row * Self.visibleRows
-        guard let page = room?.height, page > 0 else { return rows }
-        return max(row, min(rows, page * Self.roomShare))
+        Self.cap(row: rowHeight > 0 ? rowHeight : Theme.Size.tapTarget, page: room?.mentionPage ?? 0,
+                 reserved: room?.mentionReserved ?? 0, footer: room?.mentionFooter ?? 0, own: ownHeight)
+    }
+
+    /// The list's tallest: five and a half rows (`row` tall); no more than `roomShare` of the `page` above the keyboard;
+    /// and no more than the page leaves besides what it keeps (`reserved`: its header and the least of the conversation)
+    /// and the rest of the footer (`footer` with the list's `own` height taken off: the row of entries, the composer). But
+    /// always one row. With no page measured, only the rows count.
+    static func cap(row: CGFloat, page: CGFloat, reserved: CGFloat, footer: CGFloat, own: CGFloat) -> CGFloat {
+        var cap = row * visibleRows
+        guard page > 0 else { return cap }
+        cap = min(cap, page * roomShare)
+        if footer > 0 { cap = min(cap, page - reserved - max(footer - own, 0)) }
+        return max(row, cap)
     }
 
     var body: some View {
@@ -974,16 +1177,28 @@ struct MentionMenu: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, Theme.Space.xs)
         .surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            if abs(ownHeight - h) >= 0.5 { ownHeight = h }
+        }
         .simultaneousGesture(swipeDown)
+        // A hardware keyboard's Escape also as a key command (as `DecisionReply`'s): the field's text view, or an input
+        // method composing in it, can take the key before `onKeyPress` sees it. Outside the rows, no element of the list.
+        .background {
+            if let dismiss {
+                Button(action: dismiss) { Color.clear.frame(width: Theme.Size.hairline, height: Theme.Size.hairline) }
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityHidden(true)
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(menuLabel)
         .accessibilityAction(.escape) { dismiss?() } // VoiceOver's scrub, as on a sheet
         .accessibilityIdentifier("mention-menu")
     }
 
-    /// A swipe down that starts at the list's top puts it away; one further in scrolls back up and leaves it open.
+    /// A swipe down that starts at the list's top puts it away; one further in scrolls back up and leaves it open. Where
+    /// it started is read when the finger lands, before the list has scrolled under it.
     private var swipeDown: some Gesture {
-        DragGesture(minimumDistance: Theme.Space.l)
+        DragGesture(minimumDistance: 0)
             .onChanged { _ in
                 if swipeFromTop == nil { swipeFromTop = atTop }
             }
@@ -997,6 +1212,13 @@ struct MentionMenu: View {
     }
 
     private var menuLabel: String {
+        if tasksOnly { return String(localized: "Message a Task") }
+        let label = listLabel
+        // Persona's conversation: its tasks lead the list.
+        return rows.contains(where: \.isTask) ? [String(localized: "Message a Task"), label].joined(separator: ", ") : label
+    }
+
+    private var listLabel: String {
         if rolesOnly { return String(localized: "Mention a role") }
         if offersRoles { return String(localized: "Mention a role or add context") }
         return offersWorkspaces ? String(localized: "Mention a file, workspace, or session") : String(localized: "Mention a file or session")
@@ -1044,7 +1266,8 @@ struct MentionMenu: View {
 
     /// After the tasks while some are left out: how many, and that a word typed after the @ finds them.
     private var moreRow: some View {
-        Text("\(moreTasks) more, type to filter [Mention Menu]")
+        (moreFiltered ? Text("\(moreTasks) more, keep typing to narrow [Mention Menu]")
+                      : Text("\(moreTasks) more, type to filter [Mention Menu]"))
             .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
@@ -1112,6 +1335,7 @@ struct MentionMenu: View {
             case .reading: Text("Reading folder…")
             case .noMatchInFolder: Text("Nothing matches in this folder")
             case .noTasks: Text("No tasks in this chat yet")
+            case .noMatchingTasks: Text("No matching tasks")
             case .noMatch:
                 if rolesOnly {
                     Text("No matching roles")

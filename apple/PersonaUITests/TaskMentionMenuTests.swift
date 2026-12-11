@@ -15,12 +15,11 @@ final class TaskMentionMenuTests: XCTestCase {
     private var hub = ""
     private static let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private static let other = "b2e4d6f8-0000-4000-8000-000000000002"
-    /// Of the forty (`MOCK_TASKS_DOCK=mentions`): one that needs you (the photo sync's Agent), one that runs (the /orders
-    /// one's), a finished one and another that needs you, picked by its number.
+    /// One of the forty that needs you (`MOCK_TASKS_DOCK=mentions`, the photo sync's Agent; also picked by its number),
+    /// the widget fix that runs (among the newest of the running, waiting and starting ones) and a finished one.
     private static let needsYou = "mention-menu.task:todo_task_mention_12"
-    private static let working = "mention-menu.task:todo_task_mention_24"
+    private static let working = "mention-menu.task:todo_task_widget"
     private static let finished = "mention-menu.task:todo_task_mention_07"
-    private static let twelve = "mention-menu.task:todo_task_mention_12"
 
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
@@ -32,12 +31,17 @@ final class TaskMentionMenuTests: XCTestCase {
         self.hub = hub
     }
 
-    @MainActor private func launch() -> XCUIApplication {
+    override func tearDown() {
+        MainActor.assumeIsolated { XCUIDevice.shared.orientation = .portrait }
+        super.tearDown()
+    }
+
+    @MainActor private func launch(_ extra: [String] = []) -> XCUIApplication {
         _ = try? Data(contentsOf: URL(string: hub + "/mock/reset")!)
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-ui.scheme", env["PERSONA_SHOTS_APPEARANCE"] ?? "system",
-                               "-ui.questionCardHeight", "", "-showSameIcon", "YES", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main]
+                               "-ui.questionCardHeight", "", "-showSameIcon", "YES", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main] + extra
         app.launchPinned()
         return app
     }
@@ -57,13 +61,9 @@ final class TaskMentionMenuTests: XCTestCase {
         settle()
         shot(app, "many-open")
 
-        // Compact and anchored: no taller than five and a half rows or 40% of the window, right over the composer, and
-        // clear of the header at the top.
-        let window = app.windows.firstMatch.frame
-        XCTAssertLessThanOrEqual(menu.frame.height, first.frame.height * 6.5, "taller than about six rows: \(menu.frame)")
-        XCTAssertLessThanOrEqual(menu.frame.height, window.height * 0.45, "taller than 40% of the page: \(menu.frame)")
-        XCTAssertGreaterThan(menu.frame.minY, window.minY + window.height * 0.15, "the list reaches the header: \(menu.frame)")
-        XCTAssertLessThanOrEqual(menu.frame.maxY, field.frame.minY + 1, "the list is not over the composer: \(menu.frame) \(field.frame)")
+        // Compact and anchored: no taller than five and a half rows or 40% of the page above the keyboard, right over the
+        // composer, clear of the header, and the composer's own bar above the keyboard.
+        assertCompact(app, menu: menu, field: field, row: first.frame.height)
 
         // Ranked: what needs you, then what runs; finished ones are left out.
         let working = app.buttons[Self.working]
@@ -79,14 +79,12 @@ final class TaskMentionMenuTests: XCTestCase {
         settle()
         XCTAssertFalse(first.isHittable, "the list did not scroll")
         XCTAssertTrue(menu.exists, "scrolling closed the list")
+        // A swipe down that starts further in only scrolls back: the list stays.
         menu.swipeDown(velocity: .slow)
         settle()
-        menu.swipeDown(velocity: .slow)
-        settle()
-        if !first.isHittable, menu.exists { menu.swipeDown(velocity: .slow); settle() }
+        XCTAssertTrue(menu.exists, "a swipe down from inside the list closed it")
 
         // A typed word narrows the tasks and finds a finished one too; the count row goes.
-        if !menu.exists { field.typeText(XCUIKeyboardKey.delete.rawValue); field.typeText("@") }
         field.typeText("07")
         XCTAssertTrue(app.buttons[Self.finished].waitForExistence(timeout: 5), "a finished task the word matches is not listed:\n\(app.debugDescription)")
         XCTAssertFalse(app.buttons[Self.working].exists, "a task the word does not match is listed")
@@ -98,7 +96,7 @@ final class TaskMentionMenuTests: XCTestCase {
         // A pick routes the next message to that task and takes the @word out.
         field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2))
         field.typeText("12")
-        let twelve = app.buttons[Self.twelve]
+        let twelve = app.buttons[Self.needsYou]
         XCTAssertTrue(twelve.waitForExistence(timeout: 5), "the word did not find task 12:\n\(app.debugDescription)")
         twelve.tap()
         XCTAssertTrue(app.descendants(matching: .any)["composer-route-top"].firstMatch.waitForExistence(timeout: 5),
@@ -118,6 +116,7 @@ final class TaskMentionMenuTests: XCTestCase {
         // A swipe down at its top: the @word stays and so does the keyboard; typing on keeps the list away.
         menu.swipeDown()
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "a swipe down did not close the list")
+        assertNoTasksListed(app, "swipe")
         XCTAssertEqual(field.value as? String, "@")
         field.typeText("a")
         sleep(1)
@@ -129,6 +128,7 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(menu.waitForExistence(timeout: 5), "a new @ did not open the list again")
         field.typeText(XCUIKeyboardKey.delete.rawValue)
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "deleting the @ did not close the list")
+        assertNoTasksListed(app, "delete")
 
         // Sending.
         field.typeText("@")
@@ -137,6 +137,7 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 5))
         send.tap()
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "sending did not close the list")
+        assertNoTasksListed(app, "send")
         XCTAssertTrue(waitEmpty(field), "the sent draft stayed")
 
         // A tap outside, on the conversation above the list and the row of entries over it (the keyboard goes with it).
@@ -145,6 +146,7 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         conversation(app, above: menu).tap()
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "a tap outside did not close the list")
+        assertNoTasksListed(app, "tap outside")
 
         // Hiding the keyboard: a drag down on the conversation (the iPad's keyboard has a key of its own). The caret goes
         // after the @ left in the draft, and the list opens again with the keyboard.
@@ -158,12 +160,45 @@ final class TaskMentionMenuTests: XCTestCase {
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)))
         }
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "hiding the keyboard did not close the list")
+        assertNoTasksListed(app, "keyboard hidden")
 
         // Another conversation.
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         app.open(URL(string: "persona://open?machine=server&session=\(Self.other)")!)
         XCTAssertTrue(menu.waitForNonExistence(timeout: 10), "the list stayed over another conversation")
+        assertNoTasksListed(app, "another conversation")
+    }
+
+    // MARK: - Landscape and the largest text
+
+    /// An iPad on its side leaves little above the keyboard: the list takes what the header and the rest of the footer
+    /// leave, the composer stays above the keyboard and the header stays clear. The iPhone app is portrait only
+    /// (`UISupportedInterfaceOrientations`); `MentionMenu.cap`'s unit tests cover the short page there.
+    @MainActor func testLandscapeKeepsTheHeaderAndTheComposerClear() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the iPhone app is portrait only") }
+        let app = launch()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        settle(2)
+        let field = openList(app)
+        let menu = mentionMenu(app)
+        let first = app.buttons[Self.needsYou]
+        XCTAssertTrue(first.waitForExistence(timeout: 15), "no task rows:\n\(app.debugDescription)")
+        settle()
+        shot(app, "landscape")
+        assertCompact(app, menu: menu, field: field, row: first.frame.height)
+    }
+
+    /// The largest accessibility text size: rows are taller, the list still fits between the header and the composer.
+    @MainActor func testLargestTextKeepsTheHeaderAndTheComposerClear() {
+        let app = launch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        let field = openList(app)
+        let menu = mentionMenu(app)
+        let first = app.buttons[Self.needsYou]
+        XCTAssertTrue(first.waitForExistence(timeout: 15), "no task rows:\n\(app.debugDescription)")
+        settle()
+        shot(app, "ax5")
+        assertCompact(app, menu: menu, field: field, row: first.frame.height)
     }
 
     // MARK: - A hardware keyboard
@@ -212,6 +247,46 @@ final class TaskMentionMenuTests: XCTestCase {
         field.typeText("@")
         XCTAssertTrue(mentionMenu(app).waitForExistence(timeout: 10), "no @ list:\n\(app.debugDescription)")
         return field
+    }
+
+    /// The list is compact and anchored: at most five and a half rows (`row` tall) and 40% of the page above the
+    /// keyboard (padding aside), its top below the header's bottom, its bottom over the field, and the composer's send
+    /// button above the keyboard.
+    @MainActor private func assertCompact(_ app: XCUIApplication, menu: XCUIElement, field: XCUIElement, row: CGFloat,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        let window = app.windows.firstMatch.frame
+        let keyboard = app.keyboards.firstMatch
+        let keyboardTop = keyboard.exists ? keyboard.frame.minY : window.maxY
+        let padding: CGFloat = 12
+        XCTAssertLessThanOrEqual(menu.frame.height, row * 5.5 + padding, "taller than five and a half rows: \(menu.frame)",
+                                 file: file, line: line)
+        XCTAssertLessThanOrEqual(menu.frame.height, (keyboardTop - window.minY) * 0.4 + padding,
+                                 "taller than 40% of the page above the keyboard (\(keyboardTop)): \(menu.frame)", file: file, line: line)
+        let header = headerBottom(app)
+        XCTAssertGreaterThanOrEqual(menu.frame.minY, header, "the list reaches the header (\(header)): \(menu.frame)", file: file, line: line)
+        XCTAssertLessThanOrEqual(menu.frame.maxY, field.frame.minY + 1, "the list is not over the composer: \(menu.frame) \(field.frame)",
+                                 file: file, line: line)
+        let send = app.buttons["shell-composer-send"].firstMatch
+        if send.exists {
+            XCTAssertLessThanOrEqual(send.frame.maxY, keyboardTop + 1, "the composer went under the keyboard: \(send.frame)",
+                                     file: file, line: line)
+        }
+    }
+
+    /// The bottom of the conversation's header: its avatar and its share button.
+    @MainActor private func headerBottom(_ app: XCUIApplication) -> CGFloat {
+        ["persona-avatar", "assistant-share"].map { app.descendants(matching: .any)[$0].firstMatch }
+            .filter(\.exists).map(\.frame.maxY).max() ?? app.windows.firstMatch.frame.minY
+    }
+
+    /// Nothing of the tasks' list is left on the page: no task row, no heading, none of the forty's titles (the panel
+    /// of the original bug had no list identifier, so its titles are what would show it).
+    @MainActor private func assertNoTasksListed(_ app: XCUIApplication, _ after: String, file: StaticString = #filePath,
+                                                line: UInt = #line) {
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'mention-menu.task:'"))
+        XCTAssertEqual(rows.count, 0, "task rows left after \(after)", file: file, line: line)
+        XCTAssertFalse(app.staticTexts["mention-menu.tasks"].exists, "the tasks heading left after \(after)", file: file, line: line)
+        XCTAssertFalse(app.staticTexts["Agent task 01"].exists, "a task's title left after \(after)", file: file, line: line)
     }
 
     /// A point on the conversation itself: above the row of entries over the composer (or the list, without one), below
