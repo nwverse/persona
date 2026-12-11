@@ -237,6 +237,7 @@ type InboxItem struct {
 type inboxTaskEventMark struct {
 	TaskID assistantwire.TaskID `json:"task_id"`
 	Key    string               `json:"key"`
+	WakeAt *time.Time           `json:"wake_at,omitempty"`
 }
 
 type InboxLark = assistantwire.InboxLark
@@ -405,7 +406,7 @@ func (it *InboxItem) listed() InboxItem {
 				a.State = AgentSkipped
 			}
 		}
-		a.Pending, a.Wake, a.SentOf, a.Lost, a.RecoveryAttempts = nil, false, "", nil, 0
+		a.Pending, a.Wake, a.SentOf, a.Lost, a.RecoveryAttempts, a.TurnRetries = nil, false, "", nil, 0, 0
 		a.SpawnedTodoIDs = nil
 		a.ProcessingTurn, a.ToneCard = "", proto.ToneCardRef{}
 		a.InterruptedByDisable = false

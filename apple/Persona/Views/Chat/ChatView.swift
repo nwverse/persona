@@ -29,7 +29,7 @@ enum ChatStyle {
 
 nonisolated enum AssistantReplyPresentation {
     static let preferenceKey = "assistant.minimalReplies"
-    static let enabledByDefault = true
+    static let enabledByDefault = false
 }
 
 private struct RouteAttachmentPrompt: Equatable {
