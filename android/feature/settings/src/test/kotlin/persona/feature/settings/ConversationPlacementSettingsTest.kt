@@ -65,6 +65,8 @@ import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.WindowLayout
+import persona.core.moduleapi.SecondaryAction
+import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.feature.chat.ConversationHeaderAction as Action
 import persona.feature.chat.ComposerTool
 import persona.feature.chat.LocalSavedPromptPlacements
@@ -331,6 +333,98 @@ class ConversationPlacementSettingsTest {
         }
         return UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision("chat"), baseline = if (accepted) catalog else emptyList(),
             overrides = overrides), UIPlacementRecommendation("chat-catalog", catalog))
+    }
+
+    @Test fun secondaryPagesEditAndRestoreTheCurrentWindow() {
+        val preview = secondarySnapshot("old", accepted = false)
+        showSecondaryPages(preview)
+        val groups = listOf("Inbox", "Tasks", "Agents", "Terminal", "Files and Git", "Web and document previews")
+        groups.forEach { rule.onNodeWithText(it).assertExists() }
+        rule.onNodeWithText("Inbox list").assertDoesNotExist()
+        open("Inbox")
+        open("Inbox list")
+        row("Search Inbox", "Show").assertIsEnabled()
+        select("Search Inbox", "Move to More")
+        val first = editor.edits.single().let { (base, edit) -> edit.patch(base) }
+        assertEquals(preview.layout.revision, first.revision)
+        assertEquals(phone, (first.operations[1] as UIPlacementSetVisibility).target.scope)
+        assertEquals(SecondaryAction.InboxSearch.id, (first.operations[0] as UIPlacementAdoptRecommendation).confirmed.single().target.id)
+
+        val inboxList = SecondaryPlacementRegion.InboxList.region.id
+        val inboxDetail = SecondaryPlacementRegion.InboxDetail.region.id
+        val search = SecondaryAction.InboxSearch.id
+        val status = SecondaryAction.InboxStatus.id
+        val changed = listOf(
+            UIPlacementBucket(phone, inboxList, entries = listOf(UIPlacementEntry(search, visibility = UIPlacementVisibility.More)),
+                order = listOf(SecondaryAction.InboxSources.id, SecondaryAction.InboxFilters.id)),
+            UIPlacementBucket(phone, inboxDetail, entries = listOf(UIPlacementEntry(status, visibility = UIPlacementVisibility.Hidden))),
+            UIPlacementBucket(tablet, inboxList, entries = listOf(UIPlacementEntry(search, visibility = UIPlacementVisibility.Hidden))),
+        )
+        editor.complete(secondarySnapshot("edited", overrides = changed))
+        row("Search Inbox", "Move to More").assertIsEnabled()
+        // A row move is scoped to one section. The page reset clears that page's visibility and order leaves.
+        select("Filter by source", "Move down")
+        val moves = editor.edits.last().let { (base, edit) -> edit.patch(base).operations.filterIsInstance<UIPlacementMoveBefore>() }
+        assertTrue(moves.isNotEmpty() && moves.all { it.target.regionId == inboxList && it.target.scope == phone })
+        editor.complete(secondarySnapshot("reordered", overrides = changed))
+        open("Restore Inbox defaults")
+        val reset = editor.edits.last().let { (base, edit) -> edit.patch(base).operations }
+            .filterIsInstance<UIPlacementClearOverride>()
+        assertEquals(setOf(inboxList, inboxDetail), reset.map { it.target.regionId }.toSet())
+        assertTrue(reset.all { it.target.scope == phone })
+        editor.complete(secondarySnapshot("restored", overrides = changed.takeLast(1)))
+        row("Search Inbox", "Show").assertIsEnabled()
+        rule.runOnIdle { regular.value = true }
+        // The independent tablet layout retains its own preference. Its grouping can be reopened after resizing.
+        open("Inbox list")
+        row("Search Inbox", "Hide").assertIsEnabled()
+    }
+
+    @Test fun secondaryGroupIsReadOnlyOnOlderAndUnavailableHubs() {
+        showSecondaryPages(secondarySnapshot("current"), UIPlacementAccess.Unsupported)
+        open("Terminal")
+        rule.onNodeWithText("Update the hub to edit this layout.").assertExists()
+        row("Wrap lines", "Move to More").assertIsNotEnabled()
+        rule.runOnIdle {
+            editor.state.value = UIPlacementEditorState(secondarySnapshot("cached"), UIPlacementAccess.Unavailable)
+        }
+        rule.onNodeWithText("Layout editing is temporarily unavailable.", substring = true).assertExists()
+        row("Wrap lines", "Move to More").assertIsNotEnabled()
+        assertTrue(editor.edits.isEmpty())
+    }
+
+    @Test fun capturesTheSecondaryGroupsInEveryStyleAndAppearance() {
+        showSecondaryPages(secondarySnapshot("current"))
+        capture("secondary-groups") {
+            rule.onNodeWithText("Agents").assertExists()
+            rule.onNodeWithText("Web and document previews").assertExists()
+        }
+        open("Files and Git")
+        open("Workspace tabs")
+        capture("secondary-workspace") { row("Git tab", "Show").assertIsEnabled() }
+    }
+
+    private fun showSecondaryPages(snapshot: UIPlacementSnapshot, access: UIPlacementAccess = UIPlacementAccess.Ready) {
+        editor.state.value = UIPlacementEditorState(snapshot, access)
+        show {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                secondaryPlacementGroups.forEach { group -> SecondaryPagePlacementSettings(editor, group) }
+            }
+        }
+    }
+
+    private fun secondarySnapshot(
+        revision: String,
+        accepted: Boolean = true,
+        overrides: List<UIPlacementBucket> = emptyList(),
+    ): UIPlacementSnapshot {
+        val catalog = SecondaryPlacementRegion.entries.map { surface ->
+            UIPlacementBucket(UIPlacementScope("global"), surface.region.id, entries = surface.actions.map { action ->
+                UIPlacementEntry(action.id, UIPlacementBinding(hosts = listOf("android")), action.defaultVisibility)
+            })
+        }
+        return UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision(revision),
+            baseline = if (accepted) catalog else emptyList(), overrides = overrides), UIPlacementRecommendation("secondary-catalog", catalog))
     }
 
     @Test fun rendersTheEditorInEveryStyleAndAppearance() = capturePublic("standard")

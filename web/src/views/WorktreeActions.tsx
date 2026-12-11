@@ -1,21 +1,33 @@
-import { Suspense, useEffect, useRef } from "react";
+import { Suspense, useEffect, useMemo, useRef } from "react";
 import { t } from "../i18n";
 import { lazyPage } from "../lib/lazy-page";
 import type { Session } from "../lib/types";
 import { SPACE_CLOSE_FEATURE } from "../lib/close-space-request";
 import { useStore } from "../lib/store";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { NARROW, useMedia } from "../lib/viewport";
 import type { WorkspaceTarget } from "../lib/workspace-target";
 import { closeWorktreeActions, openWorktreeActions, useWorktreeActionsRequest } from "../lib/worktree-actions";
 import type { WorktreeMutation } from "../lib/worktree-actions-state";
 import { IconButton, Menu } from "../ui/atoms";
 import { OverlayBoundary } from "./LazyOverlay";
+import { projectWorkspaceTabs, WORKSPACE_WORKTREE_MENU } from "./session/files/workspace-tabs-placements";
 
 const ActiveWorktreeActions = lazyPage(() => import("./WorktreeActionsMenu").then((m) => m.ActiveWorktreeActions));
 
 export function WorktreeActionsButton({ target }: { target: WorkspaceTarget }) {
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const vis = useMemo(
+    () => projectWorkspaceTabs(publicPlacements, narrow ? "compact" : "regular").visibility[WORKSPACE_WORKTREE_MENU],
+    [publicPlacements, narrow],
+  );
+  if (vis === "hidden") return null;
   return (
-    // ui-placement-ok: host-protected trigger opening the projected worktree actions menu
-    <IconButton icon="more" label={t("worktree-actions.actions")} onClick={(event) => openWorktreeActions(target, event.currentTarget)} />
+    <span data-ui-placement={WORKSPACE_WORKTREE_MENU} className="inline-flex shrink-0 items-center">
+      {/* ui-placement-ok: projected core/files.worktree-menu trigger */}
+      <IconButton icon="more" label={t("worktree-actions.actions")} onClick={(event) => openWorktreeActions(target, event.currentTarget)} />
+    </span>
   );
 }
 export interface WorktreeActionsHostProps {

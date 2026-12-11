@@ -22,6 +22,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import persona.core.contracts.UIPlacementAccess
+import persona.core.contracts.UIPlacementBatchEdit
 import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
@@ -41,6 +42,9 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.moduleapi.SecondaryPlacement
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.secondaryPlacementSnapshot
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
 import persona.core.moduleapi.UIPlacementVisibilityTarget
@@ -137,6 +141,49 @@ private fun ChatToolPlacementSettings(
     }
 }
 
+@Composable
+internal fun SecondaryPagePlacementSettings(editor: UIPlacementEditor, group: SecondaryPlacementGroup) {
+    val state = key(editor) { editor.state.collectAsStateWithLifecycle().value }
+    val form = placementForm()
+    val scopeHint = windowScope(form)
+    val sections = group.sections
+    val preview = state.secondaryPlacementSnapshot()
+    val title = stringResource(group.title)
+    if (sections.size > 1 && !PlacementDisclosure(title)) return
+    if (sections.size > 1 && preview != null) {
+        val resets = sections.flatMap { (surface, _) ->
+            preview.restoreRegion(surface.region, form)?.patch(preview)?.operations.orEmpty()
+        }
+        if (resets.isNotEmpty()) key(form) {
+            // The placement endpoint accepts at most 64 operations per revision.
+            PlacementSettingsSection(editor, state, title, scopeHint = null, rows = emptyList(),
+                groupReset = resets.chunked(64).map(::UIPlacementBatchEdit))
+        }
+    }
+    for ((surface, label) in sections) key(form, surface) {
+        val layout = remember(preview, form, surface) { SecondaryPlacement(preview, form, surface) }
+        val region = surface.region
+        val rows = layout.order(surface.actions).map { action ->
+            PlacementRow(action.id, stringResource(action.layoutLabel), layout.choice(action),
+                preview?.visibilityTarget(region, form, action.id))
+        }
+        PlacementSettingsSection(
+            editor, state, stringResource(label), scopeHint, rows,
+            pinLabel = R.string.settings_layout_show,
+            moreLabel = R.string.settings_layout_move_to_more,
+            collapsible = true,
+            restore = preview?.restoreRegion(region, form),
+            moveBefore = { id, before, order -> preview?.moveBefore(region, form, id, before, order) },
+            sharedMenu = surface in ContextMenuRegions,
+        )
+    }
+}
+
+private val ContextMenuRegions = setOf(
+    SecondaryPlacementRegion.AgentRow, SecondaryPlacementRegion.AgentWorktree,
+    SecondaryPlacementRegion.FilePreview, SecondaryPlacementRegion.FileBrowser, SecondaryPlacementRegion.LinkPreview,
+)
+
 private data class PlacementRow(
     val id: UIPlacementID,
     val title: String,
@@ -149,27 +196,18 @@ private fun PlacementSettingsSection(
     editor: UIPlacementEditor,
     state: UIPlacementEditorState,
     title: String,
-    scopeHint: String,
+    scopeHint: String?,
     rows: List<PlacementRow>,
     privatePrompts: Boolean = false,
     pinLabel: Int = R.string.settings_layout_pinned,
+    moreLabel: Int = R.string.settings_layout_more,
     collapsible: Boolean = false,
     restore: UIPlacementEdit? = null,
+    groupReset: List<UIPlacementEdit> = emptyList(),
     moveBefore: ((UIPlacementID, UIPlacementID, List<UIPlacementID>) -> UIPlacementEdit?)? = null,
+    sharedMenu: Boolean = false,
 ) {
-    if (collapsible) {
-        var open by rememberSaveable { mutableStateOf(false) }
-        val description = stringResource(if (open) R.string.settings_src_quota_expanded else R.string.settings_src_quota_collapsed)
-        JGroupItem(GroupPosition.Single) {
-            JRow(title, Modifier.semantics { stateDescription = description }, titleLines = 2,
-                onClick = { open = !open }, trailing = {
-                    JIcon(if (open) PersonaIcons.expand else PersonaIcons.disclosure, null, size = Tokens.Size.markS,
-                        tint = PersonaTheme.palette.ink3, decorative = true)
-                })
-        }
-        if (!open) return
-        Spacer(Modifier.height(Tokens.Space.s))
-    }
+    if (collapsible && !PlacementDisclosure(title)) return
     val scope = rememberCoroutineScope()
     var editing by remember(editor) { mutableStateOf<UIPlacementID?>(null) }
     var saving by remember(editor) { mutableStateOf(false) }
@@ -177,28 +215,35 @@ private fun PlacementSettingsSection(
     val preview = state.snapshot
     val ready = state.access == UIPlacementAccess.Ready && !saving
     val pinned = stringResource(if (privatePrompts) R.string.settings_layout_prompt_pinned else pinLabel)
-    val more = stringResource(if (privatePrompts) R.string.settings_layout_prompt_more else R.string.settings_layout_more)
+    val more = stringResource(if (privatePrompts) R.string.settings_layout_prompt_more else moreLabel)
     val hidden = stringResource(R.string.settings_layout_hidden)
     val labels = mapOf(UIPlacementVisibility.Pinned to pinned, UIPlacementVisibility.More to more, UIPlacementVisibility.Hidden to hidden)
     val picked = rows.firstOrNull { it.id == editing }
     val target = picked?.target
 
-    fun save(change: UIPlacementEdit?) {
-        if (!ready || saving || preview == null || change == null) return
+    fun save(changes: List<UIPlacementEdit>) {
+        if (!ready || saving || preview == null || changes.isEmpty()) return
         saving = true
         result = null
         scope.launch {
             try {
-                result = editor.edit(preview, change)
+                var current = preview
+                for (change in changes) {
+                    val base = current ?: break
+                    result = editor.edit(base, change)
+                    if (result != UIPlacementEditResult.Saved) break
+                    current = editor.state.value.snapshot?.takeIf { it.layout.owner == base.layout.owner }
+                }
             } finally {
                 saving = false
             }
         }
     }
+    fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
 
     Column {
-        if (!collapsible) JSectionHeader(title)
-        Text(scopeHint, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+        if (!collapsible && groupReset.isEmpty()) JSectionHeader(title)
+        if (scopeHint != null) Text(scopeHint, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
         val status = when {
             saving || state.access == UIPlacementAccess.Saving -> R.string.settings_layout_saving
             state.access == UIPlacementAccess.Loading -> R.string.settings_layout_loading
@@ -223,7 +268,7 @@ private fun PlacementSettingsSection(
         }
         if (rows.isNotEmpty()) Spacer(Modifier.height(Tokens.Space.s))
         val stacked = LocalDensity.current.fontScale >= 1.3f
-        val groupSize = rows.size + if (restore != null) 1 else 0
+        val groupSize = rows.size + if (restore != null || groupReset.isNotEmpty()) 1 else 0
         rows.forEachIndexed { index, row ->
             JGroupItem(GroupPosition.of(index, groupSize)) {
                 val value = labels.getValue(row.choice)
@@ -231,13 +276,15 @@ private fun PlacementSettingsSection(
                     titleLines = 2, enabled = ready && row.target != null, onClick = { editing = row.id })
             }
         }
-        if (restore != null) JGroupItem(GroupPosition.of(rows.size, groupSize)) {
-            JRow(stringResource(R.string.settings_layout_restore_section), titleLines = 2,
-                enabled = ready, chevron = false, onClick = { save(restore) })
+        if (restore != null || groupReset.isNotEmpty()) JGroupItem(GroupPosition.of(rows.size, groupSize)) {
+            val resetLabel = if (groupReset.isEmpty()) stringResource(R.string.settings_layout_restore_section)
+                else stringResource(R.string.settings_layout_restore_page, title)
+            JRow(resetLabel, titleLines = 2, enabled = ready, chevron = false,
+                onClick = { if (groupReset.isEmpty()) save(restore) else save(groupReset) })
         }
     }
     if (picked != null && target != null && ready) {
-        val peers = rows.filter { it.choice == picked.choice && it.target != null }
+        val peers = rows.filter { it.target != null && (it.choice == picked.choice || sharedMenu && it.choice != UIPlacementVisibility.Hidden) }
         val peerOrder = peers.map { it.id }
         val at = peers.indexOf(picked)
         val earlier = peers.getOrNull(at - 1)
@@ -262,4 +309,19 @@ private fun PlacementSettingsSection(
             },
         )
     }
+}
+
+@Composable
+private fun PlacementDisclosure(title: String): Boolean {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val description = stringResource(if (open) R.string.settings_src_quota_expanded else R.string.settings_src_quota_collapsed)
+    JGroupItem(GroupPosition.Single) {
+        JRow(title, Modifier.semantics { stateDescription = description }, titleLines = 2,
+            onClick = { open = !open }, trailing = {
+                JIcon(if (open) PersonaIcons.expand else PersonaIcons.disclosure, null, size = Tokens.Size.markS,
+                    tint = PersonaTheme.palette.ink3, decorative = true)
+            })
+    }
+    if (open) Spacer(Modifier.height(Tokens.Space.s))
+    return open
 }
