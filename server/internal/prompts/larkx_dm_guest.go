@@ -14,6 +14,8 @@ type LarkxDMGuestTurn struct {
 	Sender    string
 	RequestID string
 	Question  string
+	// Empty is a request with no question: only the trigger or a mention of the owner.
+	Empty     bool
 	Projects  []LarkxDMGuestSource
 	Memories  []LarkxDMGuestSource
 	Published []LarkxDMGuestSource

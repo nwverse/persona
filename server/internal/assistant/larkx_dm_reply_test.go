@@ -224,3 +224,98 @@ func TestLarkxDMApprovalSendsExactDraftOnceAndDropSendsNothing(t *testing.T) {
 		t.Fatalf("drop sent %d replies", sends2)
 	}
 }
+
+// A new question while the last draft waits for the owner replaces that draft instead of being refused as busy: the
+// old card is withdrawn and approving it afterwards sends nothing.
+func TestLarkxDMNewQuestionSupersedesHeldDraft(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	if err := s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	larkxDMTestCall(t, s, rec.SessionID, "held draft")
+	held := *s.larkxDMBook().records[rec.Key]
+	if held.State != larkxDMStateReview || held.DecisionID == "" {
+		t.Fatalf("draft not held: %+v", held)
+	}
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_2", MessageID: "om_2", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: "What is the status?", Mode: "all_confirm", Review: "rules", MaxAnswer: 1000, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatalf("new question refused: %v", err)
+	}
+	cur := s.larkxDMBook().records[rec.Key]
+	if cur.RequestID != "om_2" || cur.State != larkxDMStateAsked || cur.Draft != "" || cur.DecisionID != "" {
+		t.Fatalf("record not moved to the new question: %+v", cur)
+	}
+	s.accept.mu.Lock()
+	old := s.accept.outside[held.DecisionID]
+	withdrawn := old != nil && !old.Ask.WithdrawnAt.IsZero()
+	s.accept.mu.Unlock()
+	if !withdrawn {
+		t.Fatalf("superseded card %s was not withdrawn", held.DecisionID)
+	}
+	s.larkxDMDecisionDecided(context.Background(), "larkx_dm:"+held.RequestID, "send")
+	if sends != 0 {
+		t.Fatalf("superseded draft was sent %d times", sends)
+	}
+	// The same pending request arriving again is a repeat, not a new question.
+	larkxDMTestCallID(t, s, cur.SessionID, "om_2", "second held draft")
+	if got := s.larkxDMBook().records[rec.Key]; got.State != larkxDMStateReview {
+		t.Fatalf("second draft not held: %+v", got)
+	}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.larkxDMBook().records[rec.Key]; got.State != larkxDMStateReview || got.RequestID != "om_2" {
+		t.Fatalf("repeat receipt replaced its own draft: %+v", got)
+	}
+}
+
+// A visitor who only mentions the owner gets a prompt with no question and an instruction to ask what they need,
+// not the owner-side "read the context above" text.
+func TestStartLarkxDMGuestEmptyQuestionAsksWhatTheyNeed(t *testing.T) {
+	s, ft, _ := larkxDMTestService(t, "auto")
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	delete(b.records, "u_guest/oc_dm")
+	b.mu.Unlock()
+	empty := "（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）" // i18n-ignore: the larkx extension's empty-request text
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_e", MessageID: "om_e", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: empty, Mode: "auto", Review: "rules", MaxAnswer: 1000, ExpiresAt: time.Now().Add(time.Hour),
+		MainSummaries: []string{"PUBLISHED_APPROVED_FACT"}}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.mu.Lock()
+	var prompt string
+	for _, p := range ft.f.sends {
+		if text, ok := p["text"].(string); ok && strings.Contains(text, "om_e") {
+			prompt = text
+		}
+	}
+	ft.f.mu.Unlock()
+	if prompt == "" || strings.Contains(prompt, "看上面的上下文") || !strings.Contains(prompt, "Question: (none)") {
+		t.Fatalf("empty request prompt = %q", prompt)
+	}
+}
+
+func TestLarkxDMEmptyQuestion(t *testing.T) {
+	for q, want := range map[string]bool{
+		"": true, "  ": true,
+		"（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）":     true,  // i18n-ignore: the larkx extension's empty-request text
+		"（只发了 /ask：看上面的上下文和引用的消息，判断要做什么。）":       true,  // i18n-ignore: a configured trigger
+		"测试项目的代号和状态是什么？":                         false, // i18n-ignore: a visitor question
+		"（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）还有问题": false, // i18n-ignore: text after the marker is a question
+	} {
+		if got := larkxDMEmptyQuestion(q); got != want {
+			t.Errorf("larkxDMEmptyQuestion(%q) = %v, want %v", q, got, want)
+		}
+	}
+}
+
+func larkxDMTestCallID(t *testing.T, s *Service, session, request, text string) proto.ToolResult {
+	t.Helper()
+	args, _ := json.Marshal(map[string]string{"request_id": request, "text": text})
+	return s.larkxDMReplyCall(context.Background(), "u_guest/oc_dm", session, larkxDMReplyTool, args)
+}

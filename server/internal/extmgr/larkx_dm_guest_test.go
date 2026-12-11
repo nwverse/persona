@@ -3,11 +3,15 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestLarkxDMAdmission(t *testing.T) {
@@ -129,5 +133,85 @@ func TestLarkxDMConfigFailsClosedOnInvalidJSON(t *testing.T) {
 	c := larkxDMConfig(json.RawMessage(`{"guest_dm_enabled":true,`))
 	if c.Enabled || c.Mode != larkxDMModeOff || len(c.Senders) != 0 {
 		t.Fatalf("invalid config did not fail closed: %+v", c)
+	}
+}
+
+// A visitor request the assistant refuses as busy is reported as guest_busy and fails, so larkx retries it; the retry
+// of the same id is delivered, not refused as a duplicate, and the refused attempt does not use up the visitor's quota.
+func TestLarkxDMGuestBusyIsRetriedNotDropped(t *testing.T) {
+	w := newChannelWorld(t)
+	reg := extension.NewRegistry(t.TempDir(), nil, nil, 0)
+	manifest := &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: "larkx", Name: "larkx", Version: "1.0.0",
+		Engines: extension.Engines{ExtensionProtocol: extension.Protocol}, ActivationEvents: []string{extension.OnStartup},
+		Configuration: testLarkxDMConfigSchema()}
+	if err := reg.AddBuiltin(manifest, t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetConfig(context.Background(), "larkx", json.RawMessage(`{"guest_dm_enabled":true,"guest_dm_mode":"auto","guest_dm_allowed_senders":["u_guest"]}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	w.h.extensions.reg = reg
+	busy := true
+	w.a.on(assistantwire.MethodLarkxDMGuest, func(json.RawMessage) (any, error) {
+		if busy {
+			return nil, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "the previous question is still being answered"}
+		}
+		return map[string]any{}, nil
+	})
+	owner := false
+	raw, _ := json.Marshal(larkxDMGuestMessage{ID: "om_q", Text: "status?", ChatID: "oc_dm", ChatKind: channel.ChatKindDirect,
+		Owner: &owner, Guest: &larkxDMGuestDescriptor{Version: 1, SenderID: "u_guest", ChatID: "oc_dm", Trigger: "mention", RequestID: "om_q"}})
+	w.st.takeAudit()
+	if _, err := w.h.receiveLarkxDM(context.Background(), raw); err == nil {
+		t.Fatal("a busy refusal must fail so the extension retries")
+	}
+	var reasons []string
+	for _, row := range w.st.takeAudit() {
+		reasons = append(reasons, row.Action+":"+fmt.Sprint(row.Detail["reason"]))
+	}
+	if !slices.Contains(reasons, "larkx_dm_failed:guest_busy") {
+		t.Fatalf("audit = %v, want larkx_dm_failed:guest_busy", reasons)
+	}
+	busy = false
+	if _, err := w.h.receiveLarkxDM(context.Background(), raw); err != nil {
+		t.Fatalf("retry of the same id: %v", err)
+	}
+	if n := len(w.a.got(assistantwire.MethodLarkxDMGuest)); n != 2 {
+		t.Fatalf("assistant calls = %d, want the retry delivered", n)
+	}
+	if got := len(w.h.larkxDMLimits.hours["u_guest/oc_dm"]); got != 1 {
+		t.Fatalf("hourly count = %d, want only the accepted attempt", got)
+	}
+	// Once accepted, the same id is a duplicate.
+	if _, err := w.h.receiveLarkxDM(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(w.a.got(assistantwire.MethodLarkxDMGuest)); n != 2 {
+		t.Fatalf("accepted id handed over again: %d", n)
+	}
+}
+
+// A second request while one hand-over is in flight fails with guest_busy instead of being marked seen.
+func TestLarkxDMStateBusyDoesNotMarkSeen(t *testing.T) {
+	var s larkxDMState
+	s.init()
+	now := time.Now()
+	if why := s.take("k", "m1", now, 8, 30); why != "" {
+		t.Fatalf("first take = %q", why)
+	}
+	if why := s.take("k", "m2", now, 8, 30); why != "busy" {
+		t.Fatalf("concurrent take = %q, want busy", why)
+	}
+	s.done("k")
+	if why := s.take("k", "m2", now, 8, 30); why != "" {
+		t.Fatalf("m2 after busy = %q, want accepted", why)
+	}
+	s.done("k")
+	if why := s.take("k", "m1", now, 8, 30); why != "duplicate" {
+		t.Fatalf("m1 again = %q, want duplicate", why)
+	}
+	s.release("k", "m1", now)
+	if why := s.take("k", "m1", now, 8, 30); why != "" {
+		t.Fatalf("released m1 = %q, want accepted", why)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -131,9 +133,15 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 		b.mu.Unlock()
 		return &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "the previous question is still being answered"}
 	}
+	// A new question replaces a draft still waiting for the owner: the visitor moved on, and refusing it as busy would
+	// lose it. The old card is withdrawn below; an answer to it finds no pending record and sends nothing.
+	var supersededDecision, supersededRequest string
 	if rec != nil && rec.State == larkxDMStateReview && time.Now().Before(rec.ExpiresAt) {
-		b.mu.Unlock()
-		return &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "the previous answer is waiting for the owner"}
+		if rec.RequestID == requestID {
+			b.mu.Unlock()
+			return nil // repeated receipt of the request whose draft is already waiting
+		}
+		supersededDecision, supersededRequest = rec.DecisionID, rec.RequestID
 	}
 	machine := s.settings(ctx).MachineID
 	idleHours := turn.IdleHours
@@ -158,6 +166,9 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	session := rec.SessionID
 	rec.MachineID = machine
 	b.mu.Unlock()
+	if supersededRequest != "" {
+		s.supersedeLarkxDMDecision(ctx, supersededDecision, supersededRequest, turn, session)
+	}
 
 	ref, err := s.loadLarkxDMReference(ctx, turn)
 	if err != nil {
@@ -165,7 +176,7 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 		return err
 	}
 	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
-		Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID, Question: turn.Question,
+		Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID, Question: turn.Question, Empty: larkxDMEmptyQuestion(turn.Question),
 		Projects: ref.Projects, Memories: ref.Memories, Published: ref.Published, OwnerNote: turn.OwnerNote})
 	if isNew || rec.SessionID == "" {
 		err = s.startLarkxDMSession(ctx, machine, session, key, prompt)
@@ -189,6 +200,29 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	b.mu.Unlock()
 	s.larkxDMAudit(ctx, "triggered", "", turn, session)
 	return nil
+}
+
+// supersedeLarkxDMDecision withdraws the owner card of a draft a newer question replaced. Best effort: a card the
+// owner already answered stays answered, and its answer finds no pending record, so nothing old is sent either way.
+func (s *Service) supersedeLarkxDMDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {
+	if decisionID != "" {
+		if _, err := s.withdrawOutsideDecision(ctx, larkxDMDMCaller(), decisionID); err != nil {
+			s.logf("larkx dm: withdraw superseded decision %s: %v", decisionID, err)
+		}
+	}
+	old := turn
+	old.RequestID = assistantwire.LarkxDMRequestID(oldRequest)
+	s.larkxDMAudit(ctx, "review_superseded", "new_question", old, session)
+}
+
+// larkxDMEmptyRequest is the text larkx sends for a request with nothing after the trigger or the mention.
+var larkxDMEmptyRequest = regexp.MustCompile(`^（只发了 \S+：看上面的上下文和引用的消息，判断要做什么。）$`) // i18n-ignore: matches the larkx extension's empty-request text, never shown
+
+// larkxDMEmptyQuestion reports a visitor request that asks nothing. A visitor sees no owner context, so the
+// owner-side "read the context above" text must not make the guest restate its reference material.
+func larkxDMEmptyQuestion(q string) bool {
+	q = strings.TrimSpace(q)
+	return q == "" || larkxDMEmptyRequest.MatchString(q)
 }
 
 func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, prompt string) error {

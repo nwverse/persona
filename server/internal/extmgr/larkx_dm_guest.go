@@ -3,13 +3,15 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
-	"strings"
-	"unicode/utf8"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Private-DM visitors through larkx (issue #27451). The plugin reports identity; this policy, read from the saved
@@ -26,6 +28,7 @@ const (
 	larkxDMQuestionMax      = 2000
 	larkxDMAnswerMax        = 3000
 	larkxDMDefaultIdleHours = 24
+	larkxDMGuestBusy        = "guest_busy"
 )
 
 type larkxDMGuestConfig struct {
@@ -202,8 +205,9 @@ func (s *larkxDMState) init() {
 	}
 }
 
-// take reserves one request. False means duplicate, over limit or another turn already running for this sender/chat.
-func (s *larkxDMState) take(key, message string, now time.Time, hourly, daily int) bool {
+// take reserves one request. It returns "" when reserved, or why not: duplicate (this id was already accepted),
+// busy (another turn for this sender/chat is being handed over) or rate_limited.
+func (s *larkxDMState) take(key, message string, now time.Time, hourly, daily int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, at := range s.seen {
@@ -211,8 +215,11 @@ func (s *larkxDMState) take(key, message string, now time.Time, hourly, daily in
 			delete(s.seen, id)
 		}
 	}
-	if _, ok := s.seen[message]; ok || s.running[key] {
-		return false
+	if _, ok := s.seen[message]; ok {
+		return "duplicate"
+	}
+	if s.running[key] {
+		return "busy"
 	}
 	hour := s.hours[key]
 	for len(hour) > 0 && now.Sub(hour[0]) >= time.Hour {
@@ -224,13 +231,34 @@ func (s *larkxDMState) take(key, message string, now time.Time, hourly, daily in
 	}
 	if len(hour) >= hourly || len(day) >= daily {
 		s.hours[key], s.days[key] = hour, day
-		return false
+		return "rate_limited"
 	}
 	s.seen[message] = now
 	s.hours[key] = append(hour, now)
 	s.days[key] = append(day, now)
 	s.running[key] = true
-	return true
+	return ""
+}
+
+// release forgets a reservation the assistant did not accept, so the extension's retry of the same id is not
+// refused as a duplicate and the failed attempt does not count against the visitor's limits.
+func (s *larkxDMState) release(key, message string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[message].Equal(at) {
+		delete(s.seen, message)
+	}
+	s.hours[key] = dropTime(s.hours[key], at)
+	s.days[key] = dropTime(s.days[key], at)
+}
+
+func dropTime(list []time.Time, at time.Time) []time.Time {
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].Equal(at) {
+			return append(list[:i:i], list[i+1:]...)
+		}
+	}
+	return list
 }
 
 func (s *larkxDMState) done(key string) {
@@ -268,8 +296,15 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 	}
 	key := m.Guest.SenderID + "/" + m.ChatID
 	h.larkxDMLimits.init()
-	if !h.larkxDMLimits.take(key, m.ID, time.Now().UTC(), cfg.Hourly, cfg.Daily) {
-		h.audit(context.Background(), larkxDMChannel, "larkx_dm_refused", "", map[string]any{"reason": "duplicate_or_busy", "chat_id": m.ChatID})
+	now := time.Now().UTC()
+	switch why := h.larkxDMLimits.take(key, m.ID, now, cfg.Hourly, cfg.Daily); why {
+	case "":
+	case "busy":
+		// Another hand-over for this visitor is in flight: fail so the extension retries, never mark the id seen.
+		h.audit(context.Background(), larkxDMChannel, "larkx_dm_refused", "", map[string]any{"reason": larkxDMGuestBusy, "chat_id": m.ChatID, "request_id": m.ID})
+		return true, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "another visitor request is being handed over"}
+	default:
+		h.audit(context.Background(), larkxDMChannel, "larkx_dm_refused", "", map[string]any{"reason": why, "chat_id": m.ChatID, "request_id": m.ID})
 		return true, nil
 	}
 	question := strings.TrimSpace(m.Text)
@@ -283,7 +318,14 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 	err := h.callAssistantWaitingCtx(ctx, assistantwire.MethodLarkxDMGuest, turn, nil, time.Now().Add(20*time.Second), 20*time.Second)
 	h.larkxDMLimits.done(key)
 	if err != nil {
-		h.audit(context.Background(), larkxDMChannel, "larkx_dm_failed", "", map[string]any{"reason": "assistant_unavailable", "request_id": m.ID})
+		// Not accepted: forget the id so the extension's retry can still deliver this question.
+		h.larkxDMLimits.release(key, m.ID, now)
+		reason := "assistant_unavailable"
+		var re *rpc.Error
+		if errors.As(err, &re) && re.Code == assistantwire.CodeGuestBusy {
+			reason = larkxDMGuestBusy
+		}
+		h.audit(context.Background(), larkxDMChannel, "larkx_dm_failed", "", map[string]any{"reason": reason, "request_id": m.ID})
 	}
 	return true, err
 }
