@@ -2277,6 +2277,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   through one-line forwarders and a constant in the wire file. The root's tests of it send through a whole `Service`
   (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
   tests hold its decisions to a `platformtest.FakeBase`.
+- **Logical history's navigation reads** (#7891): a logical conversation's user-input previews and its window of
+  items around a position, each read across the conversation's segments (`logical_navigation.go`), moved into
+  `assistant/logicalhistory` as `navigation.go` with the codemod (`server/scripts/assistant_extract/lognav.map` has
+  the replay command and the hand edits). The component's `Call` already took both methods but handed them back to the
+  root through its `Host`; it now answers them itself, so the `Host` loses those two methods and gains none: the reads
+  ask for a missing transcript and an unwritten segment through the answers it already had (`logical_devices.go`'s,
+  not copied). No wire file, `Service` field or forwarder comes with it. The root's `logical_navigation_test.go` reads
+  across segments through a whole `Service`; the component's own test holds the requests' refusals to a
+  `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
