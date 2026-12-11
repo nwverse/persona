@@ -126,6 +126,20 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		}
 		return found[0]
 	}
+	setEvery := func(id string, allow bool) (string, error) {
+		t.Helper()
+		shown := make(chan proto.Interaction, 1)
+		go answerArchiveCard(t, h, allow, shown)
+		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		attestScheduleOwner(t, h, "server", "main")
+		raw, _ := json.Marshal(map[string]any{"id": id, "push": "every", "user_requested": true})
+		out, err := h.runTool(ctx, "server", "main", "schedule_routine", raw)
+		if card := <-shown; card.ToolName != "schedule_routine" || card.Kind != proto.IxPermission {
+			t.Fatalf("briefing approval card: %+v", card)
+		}
+		return out, err
+	}
 
 	out, err := tool("main", "schedule_routine", map[string]any{"title": "日报", "prompt": "有要紧的才告诉我", "time": "18:00", "push": "asked"})
 	if err != nil || !strings.Contains(out, "notify_user") {
@@ -138,8 +152,19 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": false}); err != nil || only("rt_").Push != schedule.PushAsked {
 		t.Fatalf("a change without push keeps it: %v %+v", err, only("rt_"))
 	}
-	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "push": "every"}); err != nil || only("rt_").Push != schedule.PushEvery {
+	if out, err := setEvery(rt.ID, false); err != nil || !strings.Contains(out, "did not approve") || only("rt_").EveryRunNotice {
+		t.Fatalf("denied briefing approval was saved: %q %v %+v", out, err, only("rt_"))
+	}
+	if _, err := setEvery(rt.ID, true); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
 		t.Fatalf("push every: %v %+v", err, only("rt_"))
+	}
+	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": true}); err != nil ||
+		!only("rt_").EveryRunNotice || !only("rt_").ScheduledBriefingAllowed() {
+		t.Fatalf("an edit without push lost explicit every or its approval: %v %+v", err, only("rt_"))
+	}
+	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "prompt": "Different briefing"}); err != nil ||
+		!only("rt_").EveryRunNotice || only("rt_").ScheduledBriefingAllowed() {
+		t.Fatalf("an unapproved prompt edit can reuse the grant: %v %+v", err, only("rt_"))
 	}
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "push": "sometimes"}); err == nil || only("rt_").Push != schedule.PushEvery {
 		t.Fatalf("an unknown push is refused: %v %+v", err, only("rt_"))
@@ -174,10 +199,10 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		t.Fatal(err)
 	}
 	// schedule_routine with an id changes any task's push, and only that.
-	if _, err := tool("main", "schedule_routine", map[string]any{"id": fu.ID, "push": "every"}); err != nil {
+	if _, err := setEvery(fu.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 {
+	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 || !got.ScheduledBriefingAllowed() {
 		t.Fatalf("push changed, nothing else: %+v", got)
 	}
 	if _, err := tool("main", "schedule_followup", map[string]any{"prompt": "x", "at": "30m", "push": "never"}); err == nil {

@@ -53,7 +53,8 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines (pages_routine.go) and views_wire.go stay in the root and match none of these prefixes.
+	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
 		"timeline_importance", "view_actions", "views.go", "views_inline"}, nil},
@@ -209,6 +210,36 @@ var movedClusters = []struct {
 	// tools.go and service.go call) is the root's side and matches no prefix; the root's integration tests keep their
 	// files' names.
 	{"assistant", "assistant/sessionreview", []string{"agents_session_review"}, nil},
+	// A dashboard page's bound routine (#7891, #13020): the routine following its page, the data grant a routine's run
+	// gets for its own page, the run's header and skip checks, and the routine's rule in the owner's words.
+	// pageroutine_wire.go (the Host, the origin book's read and the forwarders orchestration_policy.go, tools.go,
+	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
+	// names.
+	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
+	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
+	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
+	// calls) is the root's side and matches no prefix; the Core Task's reads and stages (task_reads.go, task_stages.go,
+	// task_stage_kind.go) stay in the root.
+	{"assistant", "assistant/task/records", []string{"task_tool_records"}, nil},
+	// The Core Task's write routes (#7891; step 1 of the move plan on #19908): the task's write routes behind the
+	// kernel's setting and an extension's scope, the quiet write, the owner's check, a missing task's 404 and the link
+	// routes' errors. taskroutes_wire.go (the Host, the forwarders that service.go, bus.go and #19908's to-do and task
+	// files call, and the root's own part of the writes and links) matches no prefix; the root's integration tests keep
+	// their files' names.
+	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
+	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
+	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
+	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
+	// adapter) stay in the root; the root's integration tests keep their files' names.
+	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
+	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
+	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
+	{"assistant", "assistant/devupdate", []string{"development_update"}, nil},
+	// The entity graph (#7891): the peer resources and links with the parent links' cycle check, the routes under
+	// /api/v1/entities/ and the links a session start asks for. entitylinks_wire.go (the Host, with the session lists'
+	// rule for hiding a session, and the forwarders service.go and bus.go call) matches no prefix; the root's
+	// integration tests keep their file's name.
+	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

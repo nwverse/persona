@@ -1,5 +1,13 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Antigravity keepalive follows the runtime path (#20918)
+
+Antigravity Assistant sessions use the runtime companion, not the Claude process starter. A cache proxy gate alone
+does not inject its endpoint into that worker. Pass the per-conversation environment through runtime start/send,
+keep channel overrides consistent, and bind a new proxy only after the runtime returns its session id. Cloud Code
+reports usage near the stream tail; scan bounded lines through the response instead of stopping at message_start.
+
+
 ## Check Persona tool discovery after Antigravity loads a session (#28905)
 
 Antigravity can acknowledge an ACP session while Persona MCP discovery is still failing. The local companion
@@ -2197,6 +2205,14 @@ argue the model round in the inbox prompt (#5965). Things that cost time while m
 - `$.ui.log(text)` writes a dim row into the transcript by default; a plugin that must stay quiet passes `{ to: 'debug' }`.
 - The plugin API types are written per Claude Code build (`plugin-authoring` skill, `types/claude-code.d.ts`); read the
   build you test against, not an older copy.
+
+## A missing launcher is not a failed shell (2026-12-10, #29066)
+
+Exit status 127 alone cannot distinguish an undefined launcher from a startup file that exits or a launcher whose
+child command is missing. Check `builtin command -v` inside the probe after shell startup: a completed negative lookup
+can return unseen, while startup and launcher exit errors must still refuse profile selection and Agent startup
+(#27960). Resume tests that expect a particular launcher must define it or use `knownProbes`; an undefined name is not
+proof of its agent type. Cover both bash and zsh, including rc-file exits and failures inside a defined launcher.
 
 ## A check before every message must not start a login shell (2026-11-16, #8947)
 

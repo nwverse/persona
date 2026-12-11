@@ -82,7 +82,7 @@ data class ChatAppBindings(
     val forwardMemory: ForwardMemory? = null,
     val execution: ExecutionConfig? = null,
     val review: ReviewApi? = null,
-    val uiPlacements: StateFlow<persona.core.contracts.UIPlacementSnapshot?>? = null,
+    val uiPlacements: persona.core.contracts.UIPlacementEditor? = null,
 )
 
 interface ChatWiringSource {
@@ -288,7 +288,10 @@ fun ChatDestination(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
-        persona.core.moduleapi.LocalUIPlacementSnapshots provides wiring?.uiPlacements,
+        persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
+        LocalSavedPromptDraftOwner provides roleSession?.let {
+            savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
+        },
     ) {
         Box(Modifier.fillMaxSize()) {
             ChatScreen(session, services.chats(), services.messages(),

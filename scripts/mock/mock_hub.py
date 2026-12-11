@@ -408,13 +408,13 @@ def doctor_report(mid, fixed=None):
     for n in DOCTOR_NAMES:
         if n == "node.sock":
             c = doctor_check(n, detail="已应答") if mode != "broken" else doctor_check(
-                n, "fail", detail="不存在", hint="没有 node 在监听：hook 和 MCP 会静默退回终端。确认 hub 已连上这台电脑；node 重启会重建")
+                n, "fail", detail="不存在", hint="这台电脑上的 Persona 没在监听：hook 和 MCP 会静默退回终端。确认 Persona 服务器已连上这台电脑；重启这台电脑上的 Persona 会重建")
         elif n == "runtime.sock":
             c = doctor_check(n, detail="可连接") if not mode.startswith("mixed") else doctor_check(
-                n, "warn", detail="不存在", hint="没有 node 在监听：DSH、pi 这类 runtime 连不上；没用到可忽略")
+                n, "warn", detail="不存在", hint="这台电脑上的 Persona 没在监听：DSH、pi 这类 runtime 连不上；没用到可忽略")
         elif n in generated:
             if mode in ("stale", "mixed") and n in ("claude-settings.json", "claude-hooks", "mcp.json"):
-                c = doctor_check(n, "warn", "stale", "过期：2 处不同（differs claude-settings.json）", "重启 node 会重写；或运行 personad node doctor --fix",
+                c = doctor_check(n, "warn", "stale", "过期：2 处不同（differs claude-settings.json）", "重启这台电脑上的 Persona 会重写；或运行 personad node doctor --fix",
                                  ["differs " + n, "differs " + n.replace(".json", "") + "/hooks/hooks.json"])
             else:
                 c = doctor_check(n, detail="和当前二进制会写的一致", state="current")
@@ -2601,9 +2601,9 @@ if os.environ.get("MOCK_LEADERS") == "1":
         MOCK_DIRECTION_NAMES[c["session_id"]] = name
         if i == 0:
             MOCK_DIRECTION_PROJECTS[c["session_id"]] = "persona-app"
-            MOCK_DIRECTION_NOTES[c["session_id"]] = ("Readings that count: the deployed build number and the test totals.\n"
-                                                     "- Every change goes issue → PR → local checks → merge.\n"
-                                                     "- Ask before touching the hub machine.")
+            MOCK_DIRECTION_NOTES[c["session_id"]] = ("Readings that count: a green test run and a clear summary.\n"
+                                                     "- Ship only after the checks pass.\n"
+                                                     "- Ask before changing shared test data.")
 
 
 def mock_leaders_list():
@@ -9415,7 +9415,7 @@ if MOCK_TASKS:
              "text": "Let Persona answer agents' own-call questions: 5 times you answered an agent's question with exactly what "
                      "the conversation supervising it recommended; Persona would have answered those for you. Cost: one model "
                      "call per question, and the answer reaches the agent before you see it. Where: there is no switch for it "
-                     "in the apps yet; it is turned on in the assistant's configuration file on the hub's computer "
+                     "in the apps yet; it is turned on in the assistant's configuration file on the computer running the Persona server "
                      "(agents.delegate, enabled: true), as the configuration guide describes."}]
     # MOCK_TASKS_REPORTS=1: supervised tasks whose agents report to Persona (#5112): the widget task's latest progress
     # on its card, the tests task's question and Persona cutting in on it in the feed; reviews (#3124): the widget fix
@@ -15750,7 +15750,7 @@ def import_route(h, method, q, body):
     machine = (q.get("machine") or [""])[0] if method == "GET" else b.get("machine", "")
     alias = (q.get("alias") or [""])[0] if method == "GET" else b.get("alias", "")
     if machine == "studio":
-        h.send_json({"code": "node_outdated", "error": "这台机器上的 personad 太旧，不能读取 alias，需要更新 node"}, 409); return
+        h.send_json({"code": "node_outdated", "error": "这台电脑上的 Persona 太旧，不能读取 ~/.zshrc，需要更新"}, 409); return
     if not machine_online(machine):
         h.send_json({"code": "offline", "error": "这台机器离线，连上后再导入"}, 503); return
     if method == "GET":
@@ -20932,7 +20932,7 @@ def look_uploads_route(handler, method, p, raw):
         if mpath is None or not os.path.isfile(mpath) or lid.startswith("."):
             if any(x["id"] == lid for x in personas()):
                 return _look_err(handler, 409, "not_uploaded", "Only avatars made from an uploaded image can be edited here")
-            return _look_err(handler, 404, "not_found", "This avatar is no longer on the hub")
+            return _look_err(handler, 404, "not_found", "This avatar is no longer on the Persona server")
         m = json.load(open(mpath))
         if (m.get("source") or {}).get("kind") != "upload":
             return _look_err(handler, 409, "not_uploaded", "Only avatars made from an uploaded image can be edited here")
@@ -21072,7 +21072,7 @@ def look_uploads_route(handler, method, p, raw):
         if root is None or not os.path.isdir(root) or lid.startswith("."):
             if any(x["id"] == lid for x in personas()):  # a package of the hub's not made from an upload
                 return _look_err(handler, 409, "not_uploaded", "这里只能删除用上传的图片做的形象")
-            return _look_err(handler, 404, "not_found", "这个形象已经不在 hub 上了")
+            return _look_err(handler, 404, "not_found", "这个形象已经不在 Persona 服务器上了")
         shutil.rmtree(root)
         _push_live({"type": "personas"})
         if LOOK_CHOICE["id"] == lid:
@@ -25285,7 +25285,7 @@ _NOTES_FORM = [
         {"name": "host", "type": "string", "title": "主机", "format": "hostname"},
         {"name": "port", "type": "integer", "title": "端口", "default": 8080}]},
 ]
-_RUNS = {"key": "runs_code", "title": "在 hub 机器上运行程序", "detail": "以 hub 的系统用户运行，能读写这个用户能读写的文件；不在沙箱里"}
+_RUNS = {"key": "runs_code", "title": "在运行 Persona 服务器的电脑上运行程序", "detail": "以运行 Persona 服务器的系统用户身份运行，能读写这个用户能读写的文件；不在沙箱里"}
 # A gateway quota extension's settings (#5906): the gateway's address, which key it is, the key (shown by its last
 # four characters once set). Saving the key is checked first, as settings.check does: a key with "bad" in it is refused
 # by the gateway, an address with "wrong" in it is not a gateway, one with "down" in it does not answer.
@@ -25335,10 +25335,10 @@ PLUGINS = {
               "detail": "拿到 hub 的地址和 token，能做 hub 主人能做的一切：读知识库、驱动各台电脑上的 Agent……"}]},
     "example-quota": {"id": "example-quota", "name": "Example 额度", "kind": "quota", "status": "disabled", "version": "0.3.1", "source": "installed",
                       "enabled": False, "description": "查 Example 网关的余额和用量。", "contributes": {},
-                      "warnings": ["contributes.quota: this hub has no such extension point (a newer hub's?); it does not take effect"],
+                      "warnings": ["contributes.quota: this Persona server has no such extension point (one from a newer Persona server?); it does not take effect"],
                       "form": {"fields": []}, "config": {}, "secrets": [], "permissions": [_RUNS]},
     "example-weather": {"id": "example-weather", "name": "Example 天气", "kind": "connectors", "status": "incompatible", "version": "2.0.0",
-                        "source": "installed", "enabled": True, "error": "这个扩展要 hub 的构建号 >=202612010000，这台是 202611041200",
+                        "source": "installed", "enabled": True, "error": "这个扩展要 Persona 服务器的构建号 >=202612010000，这台是 202611041200",
                         "contributes": {"connectors": ["exampleweather"]}, "form": {"fields": []}, "config": {}, "secrets": [], "permissions": [_RUNS]},
 }
 import volc_mock  # noqa: E402  MOCK_VOLC: the built-in Volcengine speech extension (docs/extensions/volcengine-speech.md)
@@ -25346,6 +25346,8 @@ if volc_mock.ENABLED:
     PLUGINS[volc_mock.EXT] = volc_mock.plugin(_RUNS)
     if os.environ.get("MOCK_VOICE") == "setup" and "voice" in PLUGINS:  # no realtime service yet: the calls offer shows (#23457)
         PLUGINS["voice"].update(status="needs_setup", needs_setup=["实时语音服务的地址和 Key"])
+
+
 PLUGINS["example-gateway"] = {
     "id": "example-gateway", "name": "Example 网关面板", "kind": "ui", "status": "running", "version": "1.0.0", "source": "installed",
     "enabled": True, "description": "在启动器页上显示 Example 网关的余额、Key 和用量。", "contributes": {"ui": ["home", "panel", "usage", "today", "gpu", "notes"]},
@@ -25429,13 +25431,13 @@ PLUGINS["example-helper"] = {
     "publisher": "example", "origin": "market:3f2a9c1d0b/example-helper", "node_machines": "computers",
     "form": {"fields": [{"name": "computers", "type": "array", "title": "在哪些电脑上运行", "unique_items": True,
                          "description": "打开的电脑上会运行这个扩展的程序；开关即时生效",
-                         "confirm": "将在这台电脑上运行「Example 助手」的程序：以 node 的系统用户运行，不在沙箱里。",
+                         "confirm": "将在这台电脑上运行「Example 助手」的程序：以与 Persona 相同的系统用户运行，不在沙箱里。",
                          "items": {"name": "items", "type": "string", "format": "machine", "os": ["darwin", "linux"]}}]},
     "config": {"computers": ["macbook", "studio"]}, "secrets": [{"name": "api_key", "title": "API Key", "set": True}],
     "nodes": [{"machine_id": "macbook", "version": "1.0.0", "state": "running"},
               {"machine_id": "studio", "version": "1.0.0", "state": "error", "error": "1.0.0 没有起来：exit status 3"}],
     "permissions": [{"key": "secrets", "title": "使用你填的密钥", "detail": "API Key"},
-                    {"key": "node_runs_code", "title": "在你选的电脑上运行程序", "detail": "Mac、Linux 电脑；每台打开时会再问一次。以 node 的系统用户运行，能读写这个用户能读写的文件；不在沙箱里"},
+                    {"key": "node_runs_code", "title": "在你选的电脑上运行程序", "detail": "Mac、Linux 电脑；每台打开时会再问一次。以与 Persona 相同的系统用户运行，能读写这个用户能读写的文件；不在沙箱里"},
                     {"key": "node_network", "title": "在这些电脑上访问网络", "detail": "api.example.com"},
                     {"key": "node_files", "title": "读写这些电脑上的文件", "detail": "不只是它自己的数据目录"},
                     {"key": "node_secrets", "title": "把密钥发给这些电脑", "detail": "API Key"}]}
@@ -25455,7 +25457,7 @@ if MOCK_COMPUTER:
                            "description": "打开的 Mac，助手才能操控。开关即时生效，和它机器页上的「允许助手操控这台电脑」是同一个",
                            "items": {"name": "items", "type": "string", "format": "machine", "os": ["darwin"]}},
                           {"name": "confirm", "type": "boolean", "title": "操作前在手机上确认", "default": False,
-                           "description": "打开后，助手每次点击、输入、按键、打开或关闭 App 之前先在手机上问你；关着时直接做，记进 hub 的日志"},
+                           "description": "打开后，助手每次点击、输入、按键、打开或关闭 App 之前先在手机上问你；关着时直接做，记进 Persona 服务器的日志"},
                           {"name": "app_approval", "type": "boolean", "title": "第一次操作一个 App 时先问", "default": True,
                            "description": "助手第一次在一台 Mac 上操作某个 App（或看整个屏幕）时在手机上问一次，选「一直允许」后记住，在机器页可以移除；终端、系统设置、钥匙串访问、密码管理器和 Persona 每次都问"},
                           {"name": "no_auto_lock", "type": "array", "title": "插件开着时不自动锁屏", "unique_items": True,
@@ -25485,7 +25487,7 @@ if MOCK_BROWSER:
                            "description": "打开的 Mac 上，助手才能用 ego lite。开关即时生效，和它机器页上的「允许助手用这台的浏览器」是同一个",
                            "items": {"name": "items", "type": "string", "format": "machine", "os": ["darwin"]}},
                           {"name": "confirm", "type": "boolean", "title": "操作前在手机上确认", "default": False,
-                           "description": "打开后，助手每次在浏览器里跑脚本（打开网页、点按、填表）之前先在手机上问你；关着时直接做，记进 hub 的日志"}]},
+                           "description": "打开后，助手每次在浏览器里跑脚本（打开网页、点按、填表）之前先在手机上问你；关着时直接做，记进 Persona 服务器的日志"}]},
                       "config": {"machines": ["macbook"]}, "secrets": [], "permissions": []}
 
 
@@ -25815,9 +25817,9 @@ CATALOG = [
      "publisher": "example", "tags": ["笔记"], "contributes": {"connectors": ["examplenotes"]}, "permissions": PLUGINS["example-notes"]["permissions"]},
     {"market": _MARKET_B, "id": "team-digest", "name": "每日摘要", "version": "2.3.0", "description": "每天早上把收件箱和 Agent 的进展总结成一条消息。",
      "publisher": "team", "tags": ["摘要", "事件"], "contributes": {"events": ["digest"]},
-     "permissions": [_RUNS, {"key": "events", "title": "收到 hub 的事件", "detail": "收件箱里有新的或更新了的条目（来源、种类、标题）；有 Agent 做完了（哪台电脑、哪个会话、标题）"}]},
+     "permissions": [_RUNS, {"key": "events", "title": "收到 Persona 服务器的事件", "detail": "收件箱里有新的或更新了的条目（来源、种类、标题）；有 Agent 做完了（哪台电脑、哪个会话、标题）"}]},
     {"market": _MARKET_B, "id": "team-windows", "name": "Windows 工具", "version": "0.2.0", "description": "只有 Windows 版的包。",
-     "publisher": "team", "tags": [], "contributes": {"assistant": ["tools"]}, "permissions": [_RUNS], "problem": "没有这台 hub（linux-amd64）能用的包"},
+     "publisher": "team", "tags": [], "contributes": {"assistant": ["tools"]}, "permissions": [_RUNS], "problem": "没有这台 Persona 服务器（linux-amd64）能用的包"},
 ]
 # MOCK_EXTENSION_PACK=1 (with MOCK_EXTENSIONS): extension packs (#4072, #4122). Example 合集 is installed from the first
 # market with four members: Example Notes, Example 助手 and example-gateway installed, example-mail not (it keeps its id).
@@ -26369,7 +26371,7 @@ def markets_route(handler, p, body):
         handler.send_json({k: v for k, v in _plugin_needs(_ext_install(c)).items() if v is not None}); return True
     if method == "DELETE" and len(parts) >= 6 and parts[3] == "plugins" and parts[5] == "-" and parts[6:] in ([], [""]) and parts[4] in PLUGINS:
         if not PLUGINS[parts[4]].get("origin", "").startswith("market:"):
-            handler.send_json({"error": "这个扩展只能在 hub 机器上（personad extension …）或 hub 的管理界面里装、升级和卸载；手机上只能装扩展市场里的",
+            handler.send_json({"error": "这个扩展只能在运行 Persona 服务器的电脑上（personad extension …）或 Persona 服务器的管理界面里装、升级和卸载；手机上只能装扩展市场里的",
                                "code": "this_machine_only"}, 403); return True
         if parts[4] == "example-pack" and q.get("members") == "1":  # MOCK_EXTENSION_PACK: stopped part way, nothing changed
             handler.send_json({"ok": False, "code": "partial_uninstall", "error": "卸载未完成。已卸载成员：example-notes；未卸载：example-helper。合集仍保留，可以重试。",  # i18n-ignore: the hub's words
@@ -28778,7 +28780,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"error": "文件超过 200 MB", "code": "too_large", "limit": 200 << 20}, 413)
         if os.environ.get("MOCK_UPLOAD_OLD_NODE"):
             self.body()
-            return self.send_json({"error": "MacBook 上的 personad 太旧，不能接收文件，需要重新部署", "code": "node_outdated"}, 409)
+            return self.send_json({"error": "MacBook 上的 Persona 太旧，不能接收文件，需要重新部署", "code": "node_outdated"}, 409)
         if (q.get("dest") or [""])[0] == "dir":
             return file_ops_upload(self, q, n)
         kept = (q.get("dest") or [""])[0] == "attachment"  # #8361: kept beside the chat's pictures under its own name
@@ -31309,7 +31311,8 @@ def _channel_view(c, manager):
 
 def _channel_detail(c, manager):
     d = dict(_channel_view(c, manager))
-    override = {"per_topic": "topics", "per_group_and_topic": "groups_and_topics"}.get(d.get("thread_mode"))
+    override = {"per_topic": "topics", "per_group_and_topic": "groups_and_topics",
+                "per_chat_and_topic": "chats_and_topics"}.get(d.get("thread_mode"))
     if override and MANAGER_INTEGRATIONS_V2.get(manager, INTEGRATIONS_V2_DEFAULT):
         d["target_override"] = {"mode": override}
     d["waiting"] = {"answers": 1 if c["id"] == "wechat" else 0, "asks": 0}
@@ -31347,7 +31350,7 @@ def channels_route(handler, p, body):
                    if req.get(k) is not None and not os.environ.get("MOCK_LEGACY_HUB")}
         if routing and c["source"] != "plugin":
             return handler.send_json({"error": "Routing requires an extension channel", "code": "invalid"}, 400) or True
-        if "thread_mode" in routing and routing["thread_mode"] not in ("channel_default", "per_group_and_topic", "per_topic"):
+        if "thread_mode" in routing and routing["thread_mode"] not in ("channel_default", "per_group_and_topic", "per_topic", "per_chat_and_topic"):
             return handler.send_json({"error": "Invalid thread_mode", "code": "invalid"}, 400) or True
         if "thread_idle_hours" in routing and (type(routing["thread_idle_hours"]) is not int or not 0 <= routing["thread_idle_hours"] <= 87600):
             return handler.send_json({"error": "Invalid thread_idle_hours", "code": "invalid"}, 400) or True

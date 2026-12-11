@@ -36,7 +36,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
-	newTools = append(newTools, "remain_silent")
+	newTools = append(newTools, "remain_silent", "task_dispatch", "agent_send_advanced")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -275,7 +275,7 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 				t.Errorf("task_review/%s wake_on missing property %s", lang, field)
 			}
 		}
-		if got, want := wakeOn.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
+		if got, want := wakeOn.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli", "whatsapp"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("task_review/%s wake_on.source enum = %v, want %v", lang, got, want)
 		}
 		if !strings.Contains(ev.Description, "wake_on") || !strings.Contains(schema.Properties["waiting_on"].Description, "wake_on") {
@@ -296,7 +296,7 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 		if !reflect.DeepEqual(fuWake.Required, []string{"source", "chat"}) {
 			t.Errorf("schedule_followup/%s wake_on required = %v, want [source chat]", lang, fuWake.Required)
 		}
-		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
+		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli", "whatsapp"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("schedule_followup/%s wake_on.source enum = %v, want %v", lang, got, want)
 		}
 	}

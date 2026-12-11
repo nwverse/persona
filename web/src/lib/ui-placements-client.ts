@@ -1,97 +1,462 @@
 import { useSyncExternalStore } from "react";
-import { api, credentialOwner, subscribeCredentialOwner } from "./api";
+import { ApiError, HubTimeoutError, READ_TIMEOUT_MS, api, credentialOwner, isNetworkFailure, subscribeCredentialOwner } from "./api";
 import { whenFirstMessages } from "./first-screen-gate";
-import { onAppSocket, onUIPlacementMessage } from "./store";
-import { publicPlacementOwner, publicPlacementSource } from "./ui-placements-legacy-compat";
-import type { UIPlacementLayout, UIPlacementOwnerRef, UIPlacementRecommendation } from "./ui-placements-wire";
+import { onDefaultManager, onManagerChoice, shownManager } from "./manager-choice";
+import { currentRoster, managerOf, onRoster } from "./managers";
+import { onAppSocket, onHubEvent, onUIPlacementMessage } from "./store";
+import { canReplayPlacementEdits, scopePlacementEdit, type UIPlacementEdit } from "./ui-placements-edits";
+import { privatePlacementOwner, publicPlacementOwner, publicPlacementSource } from "./ui-placements-legacy-compat";
+import { webUIPlacementScope, type UIPlacementFormFactor } from "./ui-placements-projection";
+import {
+  uIPlacementManagerID, uIPlacementScope, type UIPlacementLayout, type UIPlacementOp, type UIPlacementOwnerRef,
+  type UIPlacementPatch, type UIPlacementReceipt, type UIPlacementRecommendation, type UIPlacementRevision, type UIPlacementScope,
+} from "./ui-placements-wire";
 
-type PublicPlacements = { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation };
+export type PublicPlacements = { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation };
+export type PrivatePlacements = PublicPlacements;
+
+export type PublicPlacementReadOnlyReason = "not_ready" | "unsupported" | "owner_unavailable" | "owner_changed";
+export type PrivatePlacementReadOnlyReason = PublicPlacementReadOnlyReason;
+type ReadOnly = PublicPlacementReadOnlyReason;
+type Conflict = "conflict" | "revision_conflict" | "recommendation_conflict" | "anchor_unavailable" | "outcome_unknown";
+
+export type PublicPlacementPatchResult =
+  | { status: "saved"; revision: UIPlacementRevision }
+  | { status: "read_only"; reason: ReadOnly }
+  | { status: "conflict"; reason: Conflict; latest?: PublicPlacements; refreshError?: unknown };
+export type PrivatePlacementPatchResult = PublicPlacementPatchResult;
+
+type Connection = {
+  owner: UIPlacementOwnerRef;
+  credential: string;
+  generation: number;
+  lifetime: AbortController;
+  observation: number;
+};
+
+const PUBLIC_PATH = "/navigation/placements";
 
 function ownerKey(owner: UIPlacementOwnerRef): string {
-  // This cache accepts only the public owner kind.
-  return JSON.stringify([owner.hub_scope, owner.manager_id]);
+  return JSON.stringify([owner.kind, owner.hub_scope, owner.manager_id]);
 }
 
-const cache = new Map<string, PublicPlacements>();
-const listeners = new Set<() => void>();
-let snapshot: PublicPlacements | undefined;
-let liveOwner: UIPlacementOwnerRef | undefined;
-let pending: AbortController | undefined;
-
-export function publicPlacementsSnapshot() {
-  return snapshot;
+function readOnlyFromError(error: unknown): ReadOnly | undefined {
+  if (!(error instanceof ApiError)) return undefined;
+  if (error.status === 503) return "owner_unavailable";
+  if (error.status === 404) return error.code === "no_manager" ? "owner_unavailable" : "unsupported";
+  return undefined;
 }
 
-function publish(next: PublicPlacements | undefined) {
-  if (snapshot === next) return;
-  snapshot = next;
-  listeners.forEach((listener) => listener());
+function blocked(reason: ReadOnly): PublicPlacementPatchResult {
+  return { status: "read_only", reason };
 }
 
-function stopReading() {
-  pending?.abort();
-  pending = undefined;
-  liveOwner = undefined;
+function patchConflict(error: unknown): Conflict | undefined {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "revision_conflict":
+      case "recommendation_conflict":
+      case "anchor_unavailable":
+        return error.code;
+    }
+    if (error.status === 409) return "conflict";
+    if (error.status >= 500) return "outcome_unknown";
+  }
+  if (error instanceof HubTimeoutError || isNetworkFailure(error)) return "outcome_unknown";
 }
 
-async function read(owner: UIPlacementOwnerRef, signal: AbortSignal) {
-  const key = ownerKey(owner);
-  const credential = credentialOwner();
-  const current = () => !signal.aborted && credential === credentialOwner();
-  try {
-    const answer = await api<PublicPlacements>("/navigation/placements", {
-      signal, priority: "low", skipManagerSelection: true, isAuthContextCurrent: current,
-    });
-    const source = publicPlacementOwner(answer.layout?.owner);
-    if (!current() || !source || ownerKey(source) !== key ||
-      !Array.isArray(answer.layout.baseline) || !Array.isArray(answer.layout.overrides) ||
-      !Array.isArray(answer.recommendation?.baseline)) return;
-    const next = { layout: answer.layout, recommendation: answer.recommendation };
-    cache.set(key, next);
-    publish(next);
-  } catch {
-    // The published same-owner cache or bundled layout remains usable on a 503 or a failed read.
+function previewConflict(
+  base: PublicPlacements, current: PublicPlacements, operations: readonly UIPlacementOp[],
+): PublicPlacementPatchResult | undefined {
+  for (const op of operations) {
+    if (op.op !== "adopt_recommendation") continue;
+    if (op.revision !== base.layout.revision || op.revision !== current.layout.revision) {
+      return { status: "conflict", reason: "revision_conflict" };
+    }
+    if (op.recommendation_digest !== base.recommendation.digest || op.recommendation_digest !== current.recommendation.digest) {
+      return { status: "conflict", reason: "recommendation_conflict" };
+    }
   }
 }
 
-function refresh(owner: UIPlacementOwnerRef) {
-  pending?.abort();
-  const controller = new AbortController();
-  pending = controller;
-  whenFirstMessages(() => {
-    if (!controller.signal.aborted) void read(owner, controller.signal);
-  });
+interface PlacementStoreConfig {
+  label: string;
+  parseOwner: (value: unknown) => UIPlacementOwnerRef | undefined;
+  pathFor: (owner: UIPlacementOwnerRef) => string;
+  isContextCurrent?: (connection: Connection) => boolean;
+}
+
+function createPlacementStore(config: PlacementStoreConfig) {
+  const cache = new Map<string, PublicPlacements>();
+  const listeners = new Set<() => void>();
+  let snapshot: PublicPlacements | undefined;
+  let live: Connection | undefined;
+  let pending: AbortController | undefined;
+  let readOnly: ReadOnly | undefined = "not_ready";
+  let observation = 0;
+
+  const notify = () => { listeners.forEach((listener) => listener()); };
+
+  function setReadOnly(reason: ReadOnly | undefined, silent = false) {
+    if (readOnly === reason) return false;
+    readOnly = reason;
+    if (!silent) notify();
+    return true;
+  }
+
+  function publish(next: PublicPlacements | undefined, forceNotify = false) {
+    if (snapshot === next) {
+      if (forceNotify) notify();
+      return;
+    }
+    snapshot = next;
+    notify();
+  }
+
+  function retire(reason: ReadOnly = "not_ready", silent = false) {
+    pending?.abort();
+    pending = undefined;
+    live?.lifetime.abort();
+    live = undefined;
+    return setReadOnly(reason, silent);
+  }
+
+  function isCurrent(connection: Connection) {
+    return connection.credential === credentialOwner()
+      && live === connection
+      && (config.isContextCurrent?.(connection) ?? true);
+  }
+
+  function boundLayout(layout: UIPlacementLayout | undefined, key: string) {
+    const source = config.parseOwner(layout?.owner);
+    return layout && source && ownerKey(source) === key && typeof layout.revision === "string" && layout.revision !== ""
+      && Array.isArray(layout.baseline) && Array.isArray(layout.overrides);
+  }
+
+  async function read(connection: Connection, signal = connection.lifetime.signal) {
+    const key = ownerKey(connection.owner);
+    const current = () => !signal.aborted && isCurrent(connection);
+    const started = ++observation;
+    try {
+      const answer = await api<PublicPlacements>(config.pathFor(connection.owner), {
+        signal, priority: "low", skipManagerSelection: true, isAuthContextCurrent: current,
+      });
+      if (!current()) return;
+      if (!boundLayout(answer.layout, key) || !Array.isArray(answer.recommendation?.baseline)
+        || typeof answer.recommendation.digest !== "string" || answer.recommendation.digest === "") {
+        throw new Error(`Invalid ${config.label} UI placements response`);
+      }
+      if (started < connection.observation) return snapshot;
+      const next = { layout: answer.layout, recommendation: answer.recommendation };
+      connection.observation = started;
+      const statusChanged = setReadOnly(undefined, true);
+      cache.set(key, next);
+      publish(next, statusChanged);
+      return next;
+    } catch (error) {
+      const reason = readOnlyFromError(error);
+      if (current() && started >= connection.observation && reason) {
+        connection.observation = started;
+        setReadOnly(reason);
+      }
+      throw error;
+    }
+  }
+
+  function refresh(connection: Connection) {
+    pending?.abort();
+    const controller = new AbortController();
+    pending = controller;
+    whenFirstMessages(() => {
+      // The published same-owner cache or bundled layout remains usable on a failed background read.
+      if (!controller.signal.aborted) void read(connection, controller.signal).catch(() => {});
+    });
+  }
+
+  async function sendPatch(connection: Connection, patch: UIPlacementPatch): Promise<PublicPlacementPatchResult> {
+    if (!isCurrent(connection)) return blocked("owner_changed");
+    if (readOnly) return blocked(readOnly);
+    try {
+      const receipt = await api<UIPlacementReceipt>(config.pathFor(connection.owner), {
+        method: "PATCH", json: patch, skipManagerSelection: true, signal: connection.lifetime.signal, timeout: READ_TIMEOUT_MS,
+        isAuthContextCurrent: () => isCurrent(connection),
+      });
+      if (!isCurrent(connection)) return blocked("owner_changed");
+      if (!boundLayout(receipt.layout, ownerKey(connection.owner)) || receipt.layout.revision === patch.revision) {
+        return { status: "conflict", reason: "outcome_unknown" };
+      }
+      // Acknowledgements can arrive out of order. Only GET publishes the canonical state used by the editor.
+      refresh(connection);
+      return { status: "saved", revision: receipt.layout.revision };
+    } catch (error) {
+      if (!isCurrent(connection)) return blocked("owner_changed");
+      const ro = readOnlyFromError(error);
+      if (ro) {
+        connection.observation = ++observation;
+        setReadOnly(ro);
+        return blocked(ro);
+      }
+      const reason = patchConflict(error);
+      if (reason) return { status: "conflict", reason };
+      throw error;
+    }
+  }
+
+  async function patch({ base, formFactor, operations, scope }: {
+    base: PublicPlacements | undefined;
+    formFactor: UIPlacementFormFactor;
+    operations: readonly UIPlacementEdit[];
+    scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+  }): Promise<PublicPlacementPatchResult> {
+    const connection = live;
+    if (readOnly || !connection || !base || !snapshot) return blocked(readOnly ?? "not_ready");
+    const baseOwner = config.parseOwner(base.layout.owner);
+    if (!isCurrent(connection) || !baseOwner || ownerKey(baseOwner) !== ownerKey(connection.owner)) return blocked("owner_changed");
+
+    const target = scope === undefined ? webUIPlacementScope(formFactor) : uIPlacementScope(scope);
+    const scoped = operations.map((edit) => scopePlacementEdit(edit, target));
+    const req = { owner: connection.owner, revision: base.layout.revision, operations: scoped };
+    let result = previewConflict(base, snapshot, scoped) ?? await sendPatch(connection, req);
+    for (let replays = 0; result.status === "conflict"; replays++) {
+      let latest: PublicPlacements | undefined;
+      try {
+        latest = await read(connection);
+      } catch (refreshError) {
+        if (!isCurrent(connection)) return blocked("owner_changed");
+        const ro = readOnlyFromError(refreshError);
+        if (ro) return blocked(ro);
+        return { ...result, refreshError };
+      }
+      if (!isCurrent(connection)) return blocked("owner_changed");
+      if (readOnly || !latest) return blocked(readOnly ?? "not_ready");
+      if (replays > 0 || result.reason === "outcome_unknown" || result.reason === "recommendation_conflict"
+        || !canReplayPlacementEdits(base, latest, scoped)) return { ...result, latest };
+      result = await sendPatch(connection, { ...req, revision: latest.layout.revision });
+    }
+    return result;
+  }
+
+  function activate(owner: UIPlacementOwnerRef | undefined, readable: boolean, reason: ReadOnly, generation: number) {
+    const statusChanged = retire(reason, true);
+    if (owner && readable) {
+      live = { owner, credential: credentialOwner(), generation, lifetime: new AbortController(), observation: 0 };
+      refresh(live);
+    }
+    publish(owner && cache.get(ownerKey(owner)), statusChanged);
+  }
+
+  function invalidate(rawOwner: unknown) {
+    const owner = config.parseOwner(rawOwner);
+    if (live && owner && ownerKey(live.owner) === ownerKey(owner)) refresh(live);
+  }
+
+  function clearForCredential() {
+    const statusChanged = retire("not_ready", true);
+    cache.clear();
+    publish(undefined, statusChanged);
+  }
+
+  return {
+    get snapshot() { return snapshot; },
+    get readOnly() { return readOnly; },
+    get live() { return live; },
+    listeners,
+    cached: (owner: UIPlacementOwnerRef) => cache.get(ownerKey(owner)),
+    activate,
+    invalidate,
+    refresh,
+    retire,
+    publish,
+    clearForCredential,
+    patch,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+const publicStore = createPlacementStore({
+  label: "public",
+  parseOwner: publicPlacementOwner,
+  pathFor: () => PUBLIC_PATH,
+});
+
+let hubConnected = false;
+let hubScope: string | undefined;
+let hubReadable = false;
+let assistantGeneration = 0;
+let lastManager = shownManager();
+
+const privateStore = createPlacementStore({
+  label: "private",
+  parseOwner: privatePlacementOwner,
+  pathFor: (owner) => `/managers/${encodeURIComponent(owner.manager_id)}/navigation/placements`,
+  isContextCurrent: (connection) =>
+    connection.generation === assistantGeneration && connection.owner.manager_id === shownManager(),
+});
+
+function privateSourceFor(managerId: string): { owner?: UIPlacementOwnerRef; readable: boolean; reason: ReadOnly } {
+  if (!hubConnected) return { readable: false, reason: "not_ready" };
+  if (!hubScope) return { readable: false, reason: "unsupported" };
+  const owner: UIPlacementOwnerRef = {
+    kind: "assistant_private",
+    hub_scope: hubScope,
+    manager_id: uIPlacementManagerID(managerId),
+  };
+  const m = managerOf(currentRoster(), managerId);
+  let readable: boolean;
+  if (m) {
+    if (!m.online) readable = false;
+    else if (typeof m.ui_placements_v1 === "boolean") readable = m.ui_placements_v1;
+    else readable = hubReadable;
+  } else {
+    readable = hubReadable;
+  }
+  return { owner, readable, reason: readable ? "not_ready" : "owner_unavailable" };
+}
+
+function syncPrivateConnection(forceRefresh = false) {
+  const manager = shownManager();
+  if (manager !== lastManager) {
+    assistantGeneration++;
+    lastManager = manager;
+  }
+  const { owner, readable, reason } = privateSourceFor(manager);
+  if (privateStore.listeners.size === 0) {
+    const statusChanged = privateStore.retire(reason, true);
+    privateStore.publish(owner ? privateStore.cached(owner) : undefined, statusChanged);
+    return;
+  }
+  const current = privateStore.live;
+  if (
+    owner && readable && current
+    && ownerKey(current.owner) === ownerKey(owner)
+    && current.credential === credentialOwner()
+    && current.generation === assistantGeneration
+  ) {
+    if (forceRefresh) privateStore.refresh(current);
+    return;
+  }
+  privateStore.activate(owner, readable, reason, assistantGeneration);
 }
 
 onUIPlacementMessage((message) => {
   if (message.type === "hello") {
-    stopReading();
     const { owner, readable } = publicPlacementSource(message);
-    publish(owner && cache.get(ownerKey(owner)));
-    if (!owner || !readable) return;
-    liveOwner = owner;
-    refresh(owner);
+    publicStore.activate(owner, readable, readable ? "not_ready" : owner ? "owner_unavailable" : "unsupported", 0);
+    hubConnected = true;
+    hubScope = owner?.hub_scope;
+    hubReadable = readable;
+    syncPrivateConnection(true);
     return;
   }
-  const owner = publicPlacementOwner(message.owner);
-  if (liveOwner && owner && ownerKey(liveOwner) === ownerKey(owner)) refresh(liveOwner);
+  publicStore.invalidate(message.owner);
+  privateStore.invalidate(message.owner);
 });
 
+onHubEvent("assistant_saved_prompts", () => {
+  if (privateStore.listeners.size === 0) return;
+  const current = privateStore.live;
+  if (current && current.owner.manager_id === shownManager()) {
+    privateStore.refresh(current);
+  }
+});
+
+onManagerChoice(() => syncPrivateConnection(false));
+onDefaultManager(() => syncPrivateConnection(false));
+onRoster(() => syncPrivateConnection(false));
+
 onAppSocket((connected) => {
-  if (!connected) stopReading();
+  if (!connected) {
+    hubConnected = false;
+    hubScope = undefined;
+    hubReadable = false;
+    publicStore.retire();
+    privateStore.retire();
+  }
 });
 
 if (typeof window !== "undefined") subscribeCredentialOwner(() => {
-  stopReading();
-  cache.clear();
-  publish(undefined);
+  assistantGeneration++;
+  hubConnected = false;
+  hubScope = undefined;
+  hubReadable = false;
+  publicStore.clearForCredential();
+  privateStore.clearForCredential();
 });
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
+export function publicPlacementsSnapshot() {
+  return publicStore.snapshot;
+}
+
+export function publicPlacementsReadOnly(): PublicPlacementReadOnlyReason | undefined {
+  return publicStore.readOnly;
+}
+
+/** Submit the batch against the snapshot the editor used. A write acknowledgement identifies its commit. The
+ * shared snapshot follows a canonical GET, independently of when that acknowledgement arrived. */
+export function patchPublicUIPlacements(options: {
+  base: PublicPlacements | undefined;
+  formFactor: UIPlacementFormFactor;
+  operations: readonly UIPlacementEdit[];
+  scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+}): Promise<PublicPlacementPatchResult> {
+  return publicStore.patch(options);
 }
 
 export function usePublicUIPlacements() {
-  return useSyncExternalStore(subscribe, publicPlacementsSnapshot, publicPlacementsSnapshot);
+  return useSyncExternalStore(publicStore.subscribe, publicPlacementsSnapshot, publicPlacementsSnapshot);
+}
+
+export function usePublicUIPlacementsReadOnly() {
+  return useSyncExternalStore(publicStore.subscribe, publicPlacementsReadOnly, publicPlacementsReadOnly);
+}
+
+export function privatePlacementsSnapshot() {
+  return privateStore.snapshot;
+}
+
+export function privatePlacementsReadOnly(): PrivatePlacementReadOnlyReason | undefined {
+  return privateStore.readOnly;
+}
+
+/** Monotonic generation of the active assistant selection / sign-in context for private placements. */
+export function privatePlacementsGeneration(): number {
+  return assistantGeneration;
+}
+
+/** Subscribe to the active assistant's private placements; activates background reads while subscribed. */
+export function subscribePrivateUIPlacements(listener: () => void): () => void {
+  const wasEmpty = privateStore.listeners.size === 0;
+  const unsubscribe = privateStore.subscribe(listener);
+  if (wasEmpty) syncPrivateConnection(false);
+  return () => {
+    unsubscribe();
+    if (privateStore.listeners.size === 0) {
+      privateStore.retire(privateStore.readOnly ?? "not_ready", true);
+    }
+  };
+}
+
+/** Atomically patch the currently active assistant's private placements without ever touching the public layout. */
+export function patchPrivateUIPlacements(options: {
+  base: PrivatePlacements | undefined;
+  formFactor: UIPlacementFormFactor;
+  operations: readonly UIPlacementEdit[];
+  scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+}): Promise<PrivatePlacementPatchResult> {
+  return privateStore.patch(options);
+}
+
+export function usePrivateUIPlacements() {
+  return useSyncExternalStore(subscribePrivateUIPlacements, privatePlacementsSnapshot, privatePlacementsSnapshot);
+}
+
+export function usePrivateUIPlacementsReadOnly() {
+  return useSyncExternalStore(subscribePrivateUIPlacements, privatePlacementsReadOnly, privatePlacementsReadOnly);
+}
+
+export function usePrivateUIPlacementsGeneration() {
+  return useSyncExternalStore(subscribePrivateUIPlacements, privatePlacementsGeneration, privatePlacementsGeneration);
 }

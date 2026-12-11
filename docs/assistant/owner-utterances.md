@@ -25,7 +25,12 @@ Lines left out:
   send`), which cannot prove who wrote them (#22055);
 - the health space: the search index never reads it, and an app send to a health-space session is skipped;
 - Agent sessions' lines that are not the owner's typing: an Agent's, a relay, the system's, the send route's, and one
-  whose sender the node could not look for everywhere (`unverified`). What Persona's conversations send Agents
+  whose sender the node could not look for everywhere (`unverified`). A program's prompt to Claude Code's command line
+  (`claude -p`: the line's own entrypoint is `sdk-cli`) is another sender's (#29255): the node marks it `program` unless
+  the session is one where that entrypoint is the owner's (a runtime's such as Paseo, the desktop app's, one Persona
+  started), the exceptions the offline list makes. A person typing `claude -p "…"` at a shell is counted as a program
+  too, as the offline list counts it. On one hub, 46 of 686 terminal lines in four days were programs' prompts (45 a
+  replay script's judge calls, one a test's), and no line the owner typed was written through `sdk-cli`. What Persona's conversations send Agents
   themselves carries its source, so the node marks it (#26538): `agent_send` and `agent_interrupt`'s next instruction
   a message-source block (`prompts.SentSource`: another conversation's, or a side conversation's), as do the words a
   task card routes to its Agent (the owner said them in the app, where they are kept once) and what the manager sends
@@ -53,6 +58,7 @@ send the hub's `route` (`app`) and `principal` (`full_device`), the `client_msg_
 | `machine_id`, `session_id`, `item_id` | where it is; unique together, so each line is kept once however often it is read. A chat search line with a client message id that a chat search line of the same conversation already holds moves that row to its new item id instead of adding one (a runtime that shows a message first as a live projection and then as its exported line, under another item id); the index also skips items past a page's `committed_to_seq`, the live projection, until they are exported |
 | `tab_title`, `directory`, `conversation_title` | context the triage reads (an Agent's tab, working directory and title; a conversation's name) |
 | `text` | the words, likely secrets masked, at most 8,000 characters |
+| `reply` | a terminal line's: the end of the Agent's reply before it, as the node reported it (#29254), masked as the words are, its last 2,048 characters; empty for a Persona conversation's line, a line from before the column and one an older node reported |
 | `source`, `evidence` | `owner_app` or `owner_typed`, and what the rule saw |
 | `triage_state` | `pending`, `sorted` or `not_owner` |
 | `triage`, `triage_reason`, `triage_model`, `triage_prompt_version`, `triaged_at` | the latest triage: `task:<id>`, `new:<id>`, `suggest:<title>` (a new task suggested, #25296), `joins:<line>` (a line about a suggested task), `not_task` or `unsure` |
@@ -159,7 +165,9 @@ input, never a rule.
   `server/internal/prompts/assistant/owner_words_triage.md` (English, its reasons and titles in the owner's language);
   the user message is JSON data (`prompts.OwnerWordsTriageInput`): the lines oldest first with their time, channel,
   tab, directory, conversation and words (cut to 1,500 characters), for a Persona conversation's line the turn before
-  it and its reply from the chat search index (`db.SearchTurnReply`, #24292: the assistant's last two items before the
+  it and its reply from the chat search index (and for a terminal line, as its turn before, the end of the Agent's reply
+  the node reported with it, up to 800 characters: what a short answer such as "merge" answers, #29254; the prompt
+  reads a short reply by that matter) (`db.SearchTurnReply`, #24292: the assistant's last two items before the
   owner's next message, each up to 800 characters, then that message; and how the conversation went on after it, `later` (`db.SearchLaterTurns`, #25154: the reply to that message, then up to two more of the owner's messages each with the assistant's last reply), so a matter the same conversation settled a few messages on is not a task; a board (a to-do that only collects a project's requests) takes a line only when no other task fits and the line is a new request for it (#25155); a line about an open task is attached even when
   its reply finished it, work the reply handed to an Agent or wrote down is attached to that task, and only a line no
   task fits is `not_task` when its reply finished it, a new task when work no task holds is left), for a line sent to
@@ -172,7 +180,17 @@ input, never a rule.
   included, and a round the ones done since its lines; each by a short id of the batch's,
   `t1`…, which the model copies back reliably where it miscopied a task's own hex id, #24292) with their notes, project,
   when each was made and, if finished, when (#25154: a line about a to-do's matter belongs to it however long it has been open, and a line about a task's matter is attached even when its conversation settled it), latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
-- **The answer** (prompt version 7, #25964): `{"lines": {<line id>: {"decision": "attach" | "new" | "not_task" |
+- **Directions** (#29256): a line from a session the owner filed under a direction (`personad file-session`, the book
+  `assistant.direction_sessions`; not a session a direction's leader conversation opened) is shown that direction's
+  name, and the batch offers that direction's open tasks besides the 80 (`todos.direction_id`, at most 20 each, the
+  most recently updated, none twice), so one no one touched for weeks is still in view. Every task offered shows the
+  direction it belongs to. A direction that ended, a filing taken back and an unfiled session give none. The prompt
+  says a line most likely belongs to its direction's tasks and to look there first, but that it is only a hint: a
+  line about another task's matter goes to that task. The directions are read from the settings each batch, as the
+  dry run reads them (`triage/directions.go`); when they cannot be read, the batch is sorted without them.
+- **The answer** (prompt version 9 since #29256, which shows the directions; 8 since #29254, which shows a terminal
+  line the reply before it; the answer's shape is
+  version 7's, #25964): `{"lines": {<line id>: {"decision": "attach" | "new" | "not_task" |
   "unsure", "reason", …}}}`, each line under its own id with exactly the fields its outcome takes: an attach's
   `task` (an open task, or `new:<line>` to join the new task another line of the batch opens), a new task's `title`,
   `project` and `lane`. The batch's own JSON Schema (`triage/schema.go`) goes with the call as the model's strict

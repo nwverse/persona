@@ -11509,6 +11509,82 @@
       "value": "ローカルデモでは音声認識を利用できません。"
     },
     {
+      "name": "phone_look_conversation_layout",
+      "value": "会話レイアウト"
+    },
+    {
+      "name": "conversation_layout_scope_compact",
+      "value": "変更は HarmonyOS の狭いウィンドウに適用されます。"
+    },
+    {
+      "name": "conversation_layout_scope_regular",
+      "value": "変更は HarmonyOS の広いウィンドウに適用されます。"
+    },
+    {
+      "name": "conversation_layout_in_title",
+      "value": "上部バーに表示"
+    },
+    {
+      "name": "conversation_layout_in_more",
+      "value": "その他に表示"
+    },
+    {
+      "name": "conversation_layout_hidden",
+      "value": "非表示"
+    },
+    {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "保存済みプロンプトのショートカット"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "この設定は現在のアシスタントに適用されます。"
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "保存済みのプロンプトはありません。"
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "下書きの上に表示"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "クイックコマンドに表示"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "下書きに{name}を挿入"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "上部バーに収まらない操作は「その他」に表示されます。"
+    },
+    {
+      "name": "conversation_layout_restore",
+      "value": "既定に戻す"
+    },
+    {
+      "name": "conversation_layout_checking",
+      "value": "レイアウトを確認中…"
+    },
+    {
+      "name": "conversation_layout_legacy",
+      "value": "このバージョンのハブではレイアウトの閲覧のみ可能です。編集するにはハブを更新してください。"
+    },
+    {
+      "name": "conversation_layout_offline",
+      "value": "ハブからレイアウトを読み込めるまでは閲覧のみ可能です。"
+    },
+    {
+      "name": "conversation_layout_conflict",
+      "value": "別の場所でレイアウトが変更されました。現在の設定を確認してから編集してください。"
+    },
+    {
+      "name": "conversation_layout_unconfirmed",
+      "value": "変更を確認できませんでした。現在の設定を確認してから再試行してください。"
+    },
+    {
       "name": "topics_title",
       "value": "話題の整理"
     },

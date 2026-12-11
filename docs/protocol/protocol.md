@@ -59,6 +59,60 @@ There is no protocol-floor change; older hubs ignore the optional capability and
 keep the conservative behavior for older nodes.
 
 
+### Typed to-do conditions
+
+The full-credential owner surface supports one closed-set condition per open task:
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/api/v1/todos/{id}/condition` | The saved binding and latest evaluation; 404 when no binding exists. |
+| PUT | `/api/v1/todos/{id}/condition` | Validate and replace the binding, then evaluate immediately. |
+| POST | `/api/v1/todos/{id}/condition/evaluate` | Evaluate the existing binding against the latest node sample. |
+
+All three routes require full credentials, including reads. Agent and extension credentials are refused.
+The PUT body is `{"kind":"machine_disk","machine_id":"m-example","mount":"/data","comparison":"lt","free_bytes":10737418240}`.
+Exactly one threshold is required: nonnegative integer `free_bytes` or finite `used_percent` in [0, 100].
+Comparisons `lt`, `lte`, `gt` and `gte` describe the **adverse premise**; a true predicate is `active`,
+not permission to act. Mounts match exactly, without path-prefix or system-disk fallback. Used percentage is
+`100 * (total - free) / total`. Unknown fields, multiple objects and invalid values are rejected.
+
+Responses contain `todo_id`, `condition`, `generation`, `revision`, `state` (`active|cleared|inconclusive`),
+`armed`, `crossing`, `sample_at`, `checked_at`, and optional `proposal_id`. An identical PUT preserves
+crossing identity. A changed binding starts a new generation and requires a fresh active observation before clearing.
+Missing, duplicate-mount, invalid, future or older-than-30-second samples are inconclusive; a missing exact mount is
+also inconclusive. Older or same-timestamp samples cannot reverse a newer observation. An inconclusive observation
+preserves arming but cannot create evidence; a newly reopened task must re-arm in its current open round.
+
+The existing lifecycle/reconcile sweep evaluates bindings in repair/auto mode; off/observe mode does not write them.
+One fresh active-to-cleared crossing atomically creates a durable, fingerprinted `condition_cleared` reconcile proposal.
+Its grade is A (measured evidence), but it is **not completion evidence**: neither aggressive auto-close nor
+`POST /api/v1/todos/{id}/reconcile/confirm` may close from it. Confirmation returns 409 before recording any answer.
+No owner decision is inferred, replaced or removed, including `todo_ask_*` and `todo_od_*` tasks.
+The existing dismissal route suppresses that crossing; only a later fresh active-to-cleared crossing can create a
+new proposal. Pending evidence appears in the existing detail projection. Only the current cleared, undismissed
+crossing appears as a concise deduplicated line in the aged-decision briefing; the existing daily feed identity
+remains the delivery limit. No metric-triggered push is added.
+
+## Scheduled task tags
+
+Scheduled tasks accept an optional `tags: string[]` on `POST /api/v1/assistant/tasks`,
+`PUT /api/v1/assistant/tasks/{id}` and `PATCH /api/v1/assistant/tasks/{id}`.
+The server trims surrounding whitespace, drops empty labels and deduplicates case-sensitively in first-seen order.
+After normalization, each tag has at most 64 Unicode code points and a task has at most 16 tags; invalid input returns 400.
+Omitting the field on edit preserves saved tags; `[]` or `null` clears them. Old stored tasks appear with `tags: []` in the task list.
+Old clients may ignore the new field, and Web treats a missing field from an older hub as an empty list.
+
+`GET /api/v1/assistant/tasks?tag=<label>` returns tasks containing that exact case-sensitive label after trimming the query.
+An omitted or blank filter returns the complete existing list; an unknown label returns an empty list.
+The Web page shows tags with the existing pill styling and offers an All/tag filter without changing its complete-list cache.
+Notifications and task titles are unchanged.
+
+The `schedule_routine` and `schedule_followup` MCP tools accept the same optional array.
+The existing CLI, from an OS-verified assistant process, can set or replace it with repeatable flags (normal manager consent still applies):
+`personad tool schedule_routine '{"id":"task_example"}' --tag work --tag daily`.
+Flags override a JSON `tags` field; `--tag=` clears tags, and omitting flags preserves the JSON payload.
+Native client editing, badges and filters remain gaps tracked in issue #28758 and the cross-client inventory.
+
 ## Authentication
 
 - Tell Health (#14714) adds only `POST /api/v1/assistant/health/tell` to the watch's `answer` allowlist. Full devices may also call it; no extension scope opens it. Neighboring paths and other methods remain forbidden to the watch. See "Tell Health".
@@ -1446,7 +1500,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
      "model_restore":{"state":"next_start","to":"configured-model","at":"..."}, // optional: "back to the configured model" was asked for the active refusal fallback (#2528): the session's idle headless process was closed (or none ran), so its next start asks for `to`, the configured model as the node read it. Not proof it runs: it ends when a newer reply is written (from any model), the fallback record is replaced or gone, or the node restarts
      "turn_error_resets_at":"...",   // optional, with turn_error_kind usage_limit: when that subscription limit resets (RFC3339). Absent when the reset is not known
      "turn_error_resumes":true,   // optional: the CLI continues by itself once the limit resets. Absent or false: nothing of the CLI will, though the hub may still schedule a continuation (work.wake_at)
-     "turn_error_code":"not_logged_in (optional: only when the hub or node recognizes the problem from turn_error: not_logged_in / auth_failed / model_route / rate_limited / model_fallback_unavailable / compaction_sealed / tool_search_unsupported / upstream_unavailable / images_too_large / context_too_long / runtime_step_desync; compaction_sealed means native context is encrypted to another account; model_fallback_unavailable means an active refusal fallback is unavailable, not a wrong configured model; tool_search_unsupported means the gateway refused on-demand tool loading, which a node with the capability assistant_tool_search_fallback has turned off for that launcher and model after one resend (an older node has not, so clients promise only a retry); upstream_unavailable marks explicit upstream account-pool exhaustion or >= 2 consecutive no-progress upstream 5xx turns while keeping turn_error_kind transient and state unchanged (#13372); images_too_large means accumulated pictures pushed the request past the model API's size, count or dimension limit and clients explain it in plain words with Compact and send again where compaction is supported (#13045); context_too_long means the conversation input exceeded the model or gateway context-length ceiling, recognized from the classic Prompt is too long line, context_length_exceeded, maximum context/prompt length wording and gateway numeric forms of the shape prompt length <N> exceeds max length <M> matched for backward compatibility with raw text; an explicit rejection of the max_tokens or max_completion_tokens parameter is classified as an output-budget error rather than context_too_long even when the same text also says maximum context length; a completion-token split such as (16 in the messages, 8192 in the completion) is excluded only when its broken-out input share is at or below the named maximum context length (numeric comparison, thousands separators accepted), whereas a split whose input share exceeds the ceiling (for example maximum context length is 4096 with (8192 in the messages, 16 in the completion)) is a genuine input overflow and stays context_too_long; the canonical bare Prompt is too long line (case-insensitive, optional trailing period) and the Prompt is too long · automatic compaction failed line with an optional : / - / ( reason suffix are recognized as whole anchored lines by the server CutOff and the web parser, while an ordinary explanation sentence starting with those words is not an error; it keeps turn_error_kind user, suppresses automatic Continue and retry, and clients explain it in plain words with Compact and send again where compaction is supported (#24951); before a Claude compaction the node prunes the trailing overflow prompt turn together with the failed local /compact tail (including user rows carrying local-command stderr/stdout/caveat wrappers) from the JSONL transcript, treats a main-chain compact_boundary or isCompactSummary as a hard non-reversible barrier that seals every earlier turn: a synthetic overflow arriving after the summary before the next user prompt is cut only as an orphan tail starting strictly after the summary, so the prune never truncates before the barrier or deletes a transcript containing one, keeps a complete mode-0600 <id>.overflow.bak backup written via a same-directory temp file and atomic rename whose failure preserves the previous backup and whose name does not end in .jsonl, stops a warm process only after an atomic in-lock check that no queued message or turn is in flight and claims the node own interactive tmux process tree by pid, process group and parent chain, and when the first turn itself overflowed it records the compaction done, publishes a bounded (30-minute TTL) fileless done snapshot row as a last-resort row appended after all real session sources so clients deterministically receive the done state and can resend while a real transcript or process reappearing for the id inside the TTL supersedes the snapshot, and starts no process that would fail with conversation too short; runtime_step_desync is set by an agent runtime, with turn_error_kind transient, when the runtime itself cancelled the turn's queued tool steps and then failed on them (not a cancel by the user or the companion), so the manager continues the conversation once per input (#18239); clients use fix-it codes to draw a \"fix it\" card, see the new-user onboarding plan section 5.2)","pending_interactions":1,
+     "turn_error_code":"not_logged_in (optional: only when the hub or node recognizes the problem from turn_error: not_logged_in / auth_failed / model_route / rate_limited / model_fallback_unavailable / compaction_sealed / tool_search_unsupported / upstream_unavailable / images_too_large / context_too_long / runtime_step_desync / upstream_invalid_argument; compaction_sealed means native context is encrypted to another account; model_fallback_unavailable means an active refusal fallback is unavailable, not a wrong configured model; tool_search_unsupported means the gateway refused on-demand tool loading, which a node with the capability assistant_tool_search_fallback has turned off for that launcher and model after one resend (an older node has not, so clients promise only a retry); upstream_unavailable marks explicit upstream account-pool exhaustion or >= 2 consecutive no-progress upstream 5xx turns while keeping turn_error_kind transient and state unchanged (#13372); images_too_large means accumulated pictures pushed the request past the model API's size, count or dimension limit and clients explain it in plain words with Compact and send again where compaction is supported (#13045); context_too_long means the conversation input exceeded the model or gateway context-length ceiling, recognized from the classic Prompt is too long line, context_length_exceeded, maximum context/prompt length wording and gateway numeric forms of the shape prompt length <N> exceeds max length <M> matched for backward compatibility with raw text; an explicit rejection of the max_tokens or max_completion_tokens parameter is classified as an output-budget error rather than context_too_long even when the same text also says maximum context length; a completion-token split such as (16 in the messages, 8192 in the completion) is excluded only when its broken-out input share is at or below the named maximum context length (numeric comparison, thousands separators accepted), whereas a split whose input share exceeds the ceiling (for example maximum context length is 4096 with (8192 in the messages, 16 in the completion)) is a genuine input overflow and stays context_too_long; the canonical bare Prompt is too long line (case-insensitive, optional trailing period) and the Prompt is too long · automatic compaction failed line with an optional : / - / ( reason suffix are recognized as whole anchored lines by the server CutOff and the web parser, while an ordinary explanation sentence starting with those words is not an error; it keeps turn_error_kind user, suppresses automatic Continue and retry, and clients explain it in plain words with Compact and send again where compaction is supported (#24951); before a Claude compaction the node prunes the trailing overflow prompt turn together with the failed local /compact tail (including user rows carrying local-command stderr/stdout/caveat wrappers) from the JSONL transcript, treats a main-chain compact_boundary or isCompactSummary as a hard non-reversible barrier that seals every earlier turn: a synthetic overflow arriving after the summary before the next user prompt is cut only as an orphan tail starting strictly after the summary, so the prune never truncates before the barrier or deletes a transcript containing one, keeps a complete mode-0600 <id>.overflow.bak backup written via a same-directory temp file and atomic rename whose failure preserves the previous backup and whose name does not end in .jsonl, stops a warm process only after an atomic in-lock check that no queued message or turn is in flight and claims the node own interactive tmux process tree by pid, process group and parent chain, and when the first turn itself overflowed it records the compaction done, publishes a bounded (30-minute TTL) fileless done snapshot row as a last-resort row appended after all real session sources so clients deterministically receive the done state and can resend while a real transcript or process reappearing for the id inside the TTL supersedes the snapshot, and starts no process that would fail with conversation too short; runtime_step_desync is set by an agent runtime, with turn_error_kind transient, when the runtime itself cancelled the turn's queued tool steps and then failed on them (not a cancel by the user or the companion), so the manager continues the conversation once per input (#18239); upstream_invalid_argument is set by an agent runtime, with turn_error_kind transient, when the model service answered the turn with its bare generic HTTP 400 and nothing naming a cause; no tier continues it by itself, readiness ignores it, it never selects a backup launcher, and clients offer switching the model beside Retry (an older client shows its generic model-error card); clients use fix-it codes to draw a \"fix it\" card, see the new-user onboarding plan section 5.2)","pending_interactions":1,
  "work":{"phase":"blocked","on":"external","line":"Wait for the deploy to finish, then run the production tests","wait":"deploy finished","then":"run the production tests","every_minutes":5,
          "wake_at":"...","resets_at":"...","attempts":1,"max":6,"turn_at":"...","at":"...","by":"model"},
      // Work state (docs/assistant/agent-work.md): phase working | blocked | done; blocked's on is user (waiting for your decision; questions / link /
@@ -2293,6 +2347,7 @@ Once recorded, the origin never changes; Agent sessions (`assistant: false`) don
 
 ### Sidebar (same on every client)
 
+- **View All Chats total** (#26180): `GET /api/v1/assistant` includes optional `sidebar: {"unarchived_chat_count": 0}` for the main space. The manager counts unique, available, unarchived Persona chats in its assistant view, including the main chat and excluding other spaces (including health), side chats (`origin == "aside"`), deleted chats and other managers' chats. Archived-history reads retain the same unarchived total. The count is never omitted when zero. After a chat is added, archived, unarchived or deleted, `{"type":"assistant_settings","manager":"<manager>","sidebar":{"unarchived_chat_count":0}}` carries the current total over the existing broadcast path; clients need not reload the assistant snapshot. The web uses this total in View all chats and the All Chats heading; older hubs omit `sidebar`, so the web retains its local-list fallback. iOS / iPadOS must show the supplied count trailing in secondary color and omit it when absent; implementation remains tracked by #26180. Android and Harmony remain tracked gaps, not implied support. Per-source filter-chip counts are unchanged.
 - **Recent** under **Persona Chats** lists every chat by last activity whoever opened it (#5195), except the main chat, the leaders (常驻, listed above it), the archived ones, the built-in background supervisor (#4927, in All Chats only) and the scheduled tasks' own chats (`origin == "task"`, #6228: they keep their Scheduled Tasks entry and All Chats). Those last two come back into Recent, by last activity and within its count, when the assistant's `recent_task_chats` setting is on (#8324: off by default, one value for all of the user's devices, `PUT /api/v1/assistant`); a hub without the setting leaves the field out and the apps keep them out of Recent with no switch. The heading folds the rows, with the folded / open state kept on the device (default open). iOS / iPadOS and Android list 5; the web lists its setting (5 by default) with Show more, and an explicitly chosen count is never reset.
 - **A chat Persona opened carries its source's mark** beside the title in the channel mark's place: the icon and name of its All Chats filter where that filter exists (Inbox · Scheduled Tasks · Lark /agent with Lark's mark · Spawned from Chats · Extensions · Other), named for VoiceOver / TalkBack and in the tooltip. One source mapping decides the mark everywhere, and agrees with the All Chats filter on clients that have one; the same chat has the same mark in Recent, 常驻, the search results and All Chats.
 - **All Chats** on iOS / iPadOS and the web has an origin filter at the top (All · Mine · Inbox · Scheduled Tasks · …) and opens on **All** every time: the last pick is not kept (on the web the pick is in the address, `/history/<origin>`, so Back returns to it). Android's All chats has no source filter. Search covers all chats whatever their origin.
@@ -2723,7 +2778,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | GET | `/api/v1/sessions/{mid}/{sid}/skills` | Full-access-only ordinary Agent skill catalog, routed to the machine manager. No client execution overrides. Requires node capability `session_skills_v1` and returns `{catalog_version:1,skills:[{id,name,description?,source}],complete}`. References bind manager, machine, session and actual execution environment; unavailable environments fail explicitly. |
 | GET | `/api/v1/sessions/{mid}/{sid}/mode-changes` | A session's permission mode changes, oldest first, its latest 200 (#10297, "Session mode changes"): `{changes: [{kind, from?, to?, applied?, actor_kind?, device_id?, device_name?, reason?, at}]}`. For the owner's devices only (a full role; 403 for a watch's or an extension's token, which no scope opens). Routed to the machine's manager; an empty list where it keeps no record |
 | GET | `/api/v1/assistant/skills` | Web assistant mention catalog (#5357), per-manager routing. Optional `machine_id`, `session_id`, `launcher`; the manager owns cwd/profile/identity. Returns `{catalog_version:1,skills:[{id,name,description?,source}],complete}`; instruction-file paths stay on the node, while human-readable source labels can identify roots. Unsupported, unavailable or old environments fail explicitly; ordinary chat remains independent. Selected references are revalidated on send. See "Explicit skill mentions" in `docs/assistant/assistant.md`. |
-| GET | `/api/v1/skills` | Skills on the machine running the assistant (read-only): `{"machine_id","machine","skills":[{"name","description","source":"user\|builtin"}]}`; the user's are in that machine's `~/.persona/skills/` (`docs/operations/hub-update.md`). Uses the shared localized node-proxy error mapping: offline computer 503 `node_unreachable`, unavailable manager 503 `assistant_offline`, a node reporting `node_outdated` 409; transport/RPC failures retain `timeout` / `node_unreachable` (usually 502) |
+| GET | `/api/v1/skills` | Skills on the machine running the assistant (read-only): `{"machine_id","machine","skills":[{"name","description","source":"user\|builtin\|plugin"}]}`; the user's are in that machine's `~/.persona/skills/` (`docs/operations/hub-update.md`). Uses the shared localized node-proxy error mapping: offline computer 503 `node_unreachable`, unavailable manager 503 `assistant_offline`, a node reporting `node_outdated` 409; transport/RPC failures retain `timeout` / `node_unreachable` (usually 502) |
 | POST | `/api/v1/skills/import` | Manager-relayed, full-access-only skill ZIP flow (also used by assistant MCP `skill_import`). JSON `{op:"preview"\|"install"\|"cancel"\|"undo"\|"status",archive?:base64,reference?,environment?}` (strict fields, body ≤6 MiB). Preview returns `{status:"previewed",name,description,destination,machine,files,bytes,reference,environment,expires_at}`; install resends the exact ZIP plus preview reference/environment and returns a new Undo receipt. Cancel drops a preview; Undo returns `{status:"undone",name,recovery,reference,expires_at}`. Status accepts a preview/install reference and environment and returns the recorded outcome (`previewed`/`installed`/`undone`), including the install receipt after a lost response; it is not a live inventory and never replays effects. The manager derives/authorizes current assistant and execution machine; browser paths/machines are refused. Stable `skill_*` codes explain archive/layout/metadata/limit/conflict, expired/changed environment, busy/I/O and changed-Undo failures; existing node-proxy codes cover offline/outdated nodes. No overwrite, general delete or model invocation. Limits, atomic publication, recovery and session boundaries: `docs/operations/hub-update.md` "Web skill ZIP installation". |
 | GET / PUT | `/api/v1/pins` | Pins in the dev list: `{"spaces":["server/app"],"sessions":["server/<session id>"]}`; spaces use "machine/space name" (herdr workspace ids change after a herdr restart); stored in Postgres settings |
 | GET | `/api/v1/machines/{mid}/file?path=&cwd=&offset=` | Read a file (file viewer, `docs/apple/ios.md` ("File viewer")): `{"path","name","size","mime","text"\|"data","truncated","offset","next","is_dir","entries"?}`. Text files at most 2 MB per call, read from `offset`; if not finished, it stops at the end of the last complete line, and `next` is where the next page starts (0 when done); binary files are given whole (up to 2 MB) and can't be read from the middle; directories give the first 500 entries. `~` is home, relative paths are inside `cwd`; iCloud is refused. With `stream=1` (hub feature `file_stream`), binary files return only a descriptor `{"stream":true,"revision",...}` without `data`, and the content goes through `/file/download`; `mime` comes from a fixed extension table, then sniffing the leading bytes (see "File preview" below) |
@@ -2994,6 +3049,35 @@ event carries `answer_delivery: "codex_answer_gone"`.
 
 For mail, see "Mail API" below. For the HTTP error format and optional fields, see "Error body" above.
 
+
+### Source-idempotent personal to-dos and pre-creation confirmation
+
+- `POST /api/v1/todos/from-source` (extension scope `todos.write`) accepts
+  `{source, source_key, title, notes?}` and returns `{todo_id, created}`. The manager database,
+  authenticated owner/extension identity, and `source` scope the key. Concurrent requests and retries
+  return the first ordinary personal to-do. Later payloads do not overwrite it. The source claim and
+  to-do are committed in one database transaction. Deleting the to-do leaves the claim intact: replay
+  returns 410 rather than recreating an item the owner removed.
+- `POST /api/v1/bots/feishu/todo-confirmations` (explicit scope `decisions.raise`) accepts the
+  same fields plus optional RFC 3339 `expires_at` (default 24 hours, maximum seven days). It stores a
+  confirmation and sends a card only to the paired owner's private Feishu/Lark Bot chat. It creates
+  **no to-do**. Retrying a matching source reuses the request; changed content or pairing returns 409.
+- `GET /api/v1/bots/feishu/todo-confirmations/{id}` (same scope) returns
+  `{id, state, expires_at, todo_id?}` only to the original caller. States are `pending`,
+  `accepting`, `accepted`, `rejected`, and `expired`. Ignoring, rejecting, or expiring a
+  pending request creates no to-do. There is no HTTP acceptance endpoint.
+- Acceptance requires the official Bot connection, matching application, paired owner, and that
+  owner's private chat. Group chats are refused even when enabled for other Bot features. A callback
+  cannot substitute a title, source, or owner: it resolves the stored request. Acceptance is durably
+  recorded before calling the same source-idempotent create path; duplicate callbacks return the
+  existing result. If that create fails, the owner can press Add again. A request accepted before
+  expiry can finish on retry after expiry; a still-pending request cannot be accepted at expiry.
+
+These routes do not change `POST /api/v1/decisions`: that existing flow intentionally keeps a decision
+as a to-do. The Go extension SDK exposes `CreateSourceTodo`, `RequestTodoConfirmation`, and
+`GetTodoConfirmation`. User-visible to-do creation remains opt-in through extension authorization
+or the owner's explicit private-chat acceptance.
+
 ### To-do list projection (#22313)
 
 `GET /api/v1/todos?fields=list` returns summaries for list surfaces. It works with the plain list, `closed_limit`, and
@@ -3096,13 +3180,14 @@ before retrying. A number, boolean, array, or object returns HTTP 400 `bad_reque
 the revision, including a save with the same values.
 
 `target` is the default destination for messages outside an effective override. Installed IM and mention extensions
-support `thread_mode` values `channel_default`, `per_group_and_topic`, and `per_topic`. With no saved mode, the
+support `thread_mode` values `channel_default`, `per_group_and_topic`, `per_topic`, and `per_chat_and_topic` (direct
+chats routed like groups: one conversation per direct chat, one per topic inside it). With no saved mode, the
 response suggests `per_topic` for a thread-capable extension while the trial is enabled and `channel_default`
 otherwise. An unset mode keeps the extension's existing thread routes. `thread_idle_hours` accepts 0–87600 hours
 inclusive. Zero or absent uses 30 days. The built-in Feishu bot rejects both thread fields on PUT.
 
 The optional detail field `target_override.mode` describes current routing precedence for matching messages. With
-the trial on, an explicit split mode reports `groups_and_topics` or `topics`, and an explicit `channel_default`
+the trial on, an explicit split mode reports `groups_and_topics`, `chats_and_topics` or `topics`, and an explicit `channel_default`
 clears the override. With the trial off, the saved settings stay visible and the channel uses legacy thread routing
 and the 30-day timeout. Legacy routing reports the transport's current hint, such as `threads` or `topics`, when
 active. The Feishu bot's topic override follows its configured topic chats independently of the trial.
@@ -3372,6 +3457,12 @@ by `X-Persona-Manager` or `manager`. Older Hubs and Managers answer 404 for rout
 | GET | `/api/v1/assistant/capabilities/usage` | `window=7d` (default) or `30d`. `scene=all` (default), `main`, `leader`, `ordinary`, or `space`. Returns `items`, `totals`, the inclusive UTC date range, `eager_context_bytes`, and `recommended_budget_bytes`. |
 | GET | `/api/v1/assistant/capabilities/pinning` | Returns `overrides` with the saved choices in this Manager. |
 | PUT | `/api/v1/assistant/capabilities/pinning` | Accepts `{kind,name,scene?,mode}`, `{updates:[...]}`, or `{reset_all:true}`. Commits the complete change and returns `overrides`. |
+| GET | `/api/v1/assistant/capabilities/tool-surface` | Returns `configured_mode`, `effective_mode`, `source`, and `file_mode` when an explicit file override is present. |
+| PUT | `/api/v1/assistant/capabilities/tool-surface` | Accepts `{mode,expected_mode}` and returns the current setting. A locked file override or stale expected mode returns 409. |
+
+Tool surface modes are `legacy` and `compact`. The status `source` is `default`, `settings`, `manager_file`, or
+`load_all_tools`. The explicit Boolean in `manager.json` wins over the saved mode when present. `load_all_tools` can
+pause compact loading while preserving the saved choice. A missing mode defaults to `legacy`.
 
 Pinning accepts `kind` values `tool`, `mcp_server`, and `skill`. An omitted `scene` saves `*`, which applies in all four
 Assistant entry scenes. An explicit scene choice takes precedence. `default` removes the choice at that scope, so a scene inherits
@@ -3381,7 +3472,9 @@ when pinned. All writes leave the existing visibility rules in force and refresh
 External MCP server and skill choices are stored here for their respective loading integrations.
 
 Counters include admitted Persona MCP tool executions by name, with `direct` and `folded` attribution and the
-execution result and elapsed duration. A replayed receipt adds no call. The fold marker passes through updated nodes.
+execution result and elapsed duration. `calls_discovered` counts direct calls made after a typed tool was exposed by
+search in the main conversation. It is a subset of `calls_direct`. A replayed receipt adds no call. Attribution passes
+through updated nodes and does not confer authority.
 The usage contract also recognizes `cli_tool` for native CLI tool telemetry from future observers.
 Rows contain daily rollups only and are written in batches every 30 seconds and on orderly shutdown. A failed batch
 is logged and discarded. Usage reads include committed batches. By design, `all` counts every recorded scene, while
@@ -3399,10 +3492,24 @@ field. During rolling upgrades, known decisions also emit `visibility_disabled: 
 `visibility_disabled: true` for `disabled`. Readers prefer `visibility` when present and fall back to the legacy
 boolean only when it is absent. An unreadable policy leaves both fields absent, as do non-Persona-tool rows.
 
+For a compact Main loading projection, `budget_projection` identifies the byte unit (`weighted_bytes`), the client
+profiles, and whether they use a recent session's negotiation (`session`) or reference limits (`reference`). The server
+adds 256 bytes per portable tool declaration, including the search and compatibility tools, and uses the MCP selector
+for each profile. Startup uses at most 20,000 weighted bytes. The full client limit applies to discovery. `loading_reason`
+explains the effective loading state, including when a tool cannot load due to budget, required-tool policy, visibility,
+or the high-sensitivity lock. A pin that exceeds the startup budget remains available through search. Legacy mode
+retains the original scene byte measurements and loading states.
+
+When a compatible MCP peer reports a recent list from the same Main session and catalog revision, the profile also
+includes `last_advertised` with the weighted bytes used, the number of temporarily promoted tools, and the remaining
+capacity. The startup numbers still describe the initial list. Without a matching report, discovery headroom is the
+full limit minus the startup projection.
+
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available
 budget. An eager tool with zero calls can be suggested for folding once the window has at least five calls overall.
 High-sensitivity tools and unavailable tools receive no suggestion.
+Compact-mode suggestions also count discovered direct calls toward discovery demand and use the weighted startup limit.
 
 #### Inspect a tool or skill
 
@@ -6188,9 +6295,9 @@ trade-offs in `docs/integrations/herdr-core.md` ("herdr-core host")).
 - `herdr.server.status` (hub → node, no params, returns `{running, known, installing, install_error}`): `installing` means the node is installing herdr,
   `install_error` is why the last install failed (empty string if it never failed); `GET /api/v1/machines/{mid}/herdr` passes them through as is (omitted when absent).
 - `herdr.sessions.list` (hub → node, no params, returns `{sessions: [{name, running}]}`, #14898): configurable named herdr sessions on that computer (`herdr session list --json` minus `default` and `persona-*`), sorted by name. Paired with `node.configure` `herdr_sessions_blocked` (`[]` clears, `null`/absent preserves persisted list in `~/.persona/herdr-sessions-blocked.json`) and capability `herdr_sessions_blocked`.
-- `usage.windows` (manager → node, no params, returns `{enabled, collected_at, accounts: [UsageNodeAccount]}`, #2432): subscription quota windows from Codex app-server, Codex rollouts, Claude status line files, and local runtimes such as Antigravity. Each item has the established usage account fields and optional Codex `account_key` and `source_key` digests. These keys are for the manager's grouping and are absent from the client API. When the node read a Codex rollout file, it sets `reading_source` to `rollout`, which the manager preserves in the client API. An account read from a status line file whose collector wrote `persona_account` carries it as `persona_account: {email?, plan?}`, also for the manager only (`docs/server/usage-windows.md` "Account details").
+- `usage.windows` (manager → node, no params, returns `{enabled, collected_at, accounts: [UsageNodeAccount]}`, #2432): subscription quota windows from Codex app-server, Codex rollouts, Claude status line files, and local runtimes such as Antigravity. Each item has the established usage account fields, optional `account_label` (a readable secondary identifier, at most 128 UTF-8 bytes), and optional `account_key` and `source_key` digests. The product and plan title remains in `name`; older nodes may still use an account email there. The optional label is preserved in the client API; missing labels remain valid. These keys are for the manager's grouping and are absent from the client API. When the node read a Codex rollout file, it sets `reading_source` to `rollout`, which the manager preserves in the client API. An account read from a status line file whose collector wrote `persona_account` carries it as `persona_account: {email?, plan?}`, also for the manager only (`docs/server/usage-windows.md` "Account details").
 - `usage.windows.refresh` (manager → node, no params, the same answer as `usage.windows`): Refresh now. The node runs one polling round first instead of answering its kept snapshot; an older node answers "unknown method" and the manager reads `usage.windows` instead.
-  It only reads local files and never touches credentials. When `usage_windows` in `node.configure` (hub.json `machines[].usage_windows`) is false it returns `{enabled: false, accounts: []}`. Old nodes don't have this method; the hub treats them as having no data (`docs/server/usage-windows.md`).
+  It reads local usage output and allowlisted display metadata, never making authenticated provider requests itself. When `usage_windows` in `node.configure` (hub.json `machines[].usage_windows`) is false it returns `{enabled: false, accounts: []}`. Old nodes don't have this method; the hub treats them as having no data (`docs/server/usage-windows.md`).
 - Operations without a pane (new, resume session, rename) go to the set's default host (the node's `defaultHost` / `defaultKind`; classic herdr for
   herdr + Herdr App); per-pane operations (read screen, send, keys, close) are routed by the host kind of the pane id, and each host's panes are limited
   only by that host's capabilities. A session live in two hosts is listed once, in the host that owns it, and every per-pane operation goes there
@@ -6559,7 +6666,7 @@ node → manager / hub requests (`interaction.create`, `computer.elicit`, `mcp.*
 - `gate.relay {command, method, path, query?, header?, body?}` → `{status, header?, body?}` (#12904): a call of a relayed command gate (`relay` in `assistant.lark`'s gates, gate file `socket_env`, `docs/extensions/extensions.md`) that the node's gate proxy let through by the gate's rules; the manager asks the extension that has the gate for its credentials, dials its unix socket, puts the token on the call and answers status, body (base64, at most 8 MiB each way) and a few headers (`Content-Type`, `Content-Encoding`, `Cache-Control`, `ETag`, `Last-Modified`). `permission_denied` for a computer the manager does not know, `not_found` when no enabled extension has a relayed gate with that command, `unavailable` when it gave no socket or credentials or does not answer; an older manager reports an unknown method, and the node answers the script 502
 - `mail.attachment {account_id, uid, mailbox?, attachment_id, session_id?, assistant?, guest?}` → `{filename, mime, size, data}` (`data` base64): the bytes of a mail attachment for `mail_save_attachment`, which the node answers itself and writes on its machine (`docs/extensions/mail.md` "Saving attachments"). The manager checks the caller as for `mcp.call` (assistant conversation, guest given the tool), then answers only while the mail connector offers `mail_save_attachment` to it; at most 25 MB (`attachment too large` otherwise). `filename` is the sender's, uncleaned. The computer is the connection's, never a field; an older manager reports an unknown method, which the node returns as the tool's error
 - `agents.closeout.check {session_id}` → `{reason?}`: an Agent is about to stop after a turn that did work, without a closeout; the manager answers with the reason to hold the stop with while its `closeout` triage switch is on, and with nothing otherwise (`docs/assistant/agent-work.md` "Closeout"). The node holds a stop at most once per turn (`stop_hook_active`).
-- `agents.owner_lines {lines: [{session_id, item, at, runtime?, workspace?, tab?, cwd?, title?, text, clipped?, typed_turn?, marks?, from?, client_msg_id?, search?, sender?: {key, session, tool, pane?, delay_ms}}]}` → `{taken}` (#22405, step 3 of #22393; `docs/design/proposals/owner-utterances.md` "The node's private report"): the user lines the node's Agent sessions gained, read from their transcripts (Claude Code and Codex alike), at most 50 a request, oldest first. It is the manager's alone: the devices never pass it on to the hub (a manager that does not answer it refuses it `unavailable`), and the node sends it only while the manager names `owner_lines_v1` in `node.configure`'s `manager_features`, which a manager sends in a partial `node.configure` of its own only to a node announcing the `owner_lines_v1` capability. The manager answers it and names the feature since #25219 (`ownerwords.Words.NodeLines`, judging with #22324's rule). `text` is the line with what looks like a secret masked on the node, at most 16 KiB; `item` is the transcript item id, and (machine, `session_id`, `item`) is the line's idempotency key; `typed_turn` says the transcript counts it as a typed turn; `marks` are what the line itself says about its sender (`peer`, `envelope`, `injected`, `notification`, `wake`, `supervision`, `bot`, `send_route`, `queued`; one a manager does not know is kept as it came), with `from` the session a Claude Code peer message names and `client_msg_id` the id of Persona's send route the node's echo ties the line to. The node judges nothing; the manager does, with the `owner_messages` rule (#22324). A typed line with none of those marks (`queued` aside) that is not a command is looked up with the node's sender matcher (`sessions.senders`'s `findSenders`, #22324) by the runs of its words before masking and its session's pane (a line under six runes by its whole words, `delivered`, #28730): `sender` is the session whose tool call carried them in the lookback (`key` is the line's `item`), and `search` is `complete` (every transcript read; no `sender` means none found, said only once a search ran at least 10 seconds after the line arrived, so a sending call written a moment late is found, #25394) or `incomplete` (the node asked again each round for 10 rounds and some transcript stayed unread; no `sender` proves nothing); absent when the line was not looked up. A line waits on the node until its search ends; only the runs of its words are kept meanwhile. The node keeps unsent lines and its readers' positions in `~/.persona/owner-lines.json` (0600) and sends them again until a manager answers `taken`: an error (`unavailable` from a manager with nowhere to keep them, `invalid_params` for a batch past these bounds) leaves the batch with the node, which tries again after 5 seconds, doubling to 5 minutes. A resume or fork copy of a line (same second, same words) is sent once. Blocked folders and herdr sessions never reach it, nor do the assistant's conversations, health conversations and subagents. An older manager never names the feature, so a node sends nothing to it; an older node never sends one and is never sent the partial `node.configure`.
+- `agents.owner_lines {lines: [{session_id, item, at, runtime?, workspace?, tab?, cwd?, title?, text, clipped?, reply?, typed_turn?, marks?, from?, client_msg_id?, search?, sender?: {key, session, tool, pane?, delay_ms}}]}` → `{taken}` (#22405, step 3 of #22393; `docs/design/proposals/owner-utterances.md` "The node's private report"): the user lines the node's Agent sessions gained, read from their transcripts (Claude Code and Codex alike), at most 50 a request, oldest first. It is the manager's alone: the devices never pass it on to the hub (a manager that does not answer it refuses it `unavailable`), and the node sends it only while the manager names `owner_lines_v1` in `node.configure`'s `manager_features`, which a manager sends in a partial `node.configure` of its own only to a node announcing the `owner_lines_v1` capability. The manager answers it and names the feature since #25219 (`ownerwords.Words.NodeLines`, judging with #22324's rule). `text` is the line with what looks like a secret masked on the node, at most 16 KiB; `reply` (#29254) is the end of the Agent's latest reply before the line in its transcript (its text items since the user line before them, joined by newlines), masked the same way, its last 2 KiB, absent when the node read nothing of the Agent's before the line (a reader that starts over from a saved position, as after a restart, reads back at most 64 KiB before it for the reply); a manager keeps it with the line for the triage to read; `item` is the transcript item id, and (machine, `session_id`, `item`) is the line's idempotency key; `typed_turn` says the transcript counts it as a typed turn; `marks` are what the line itself says about its sender (`peer`, `envelope`, `injected`, `notification`, `wake`, `supervision`, `bot`, `send_route`, `queued`, `program`: a one-shot run of Claude Code's command line by a program wrote it, its own line's entrypoint `sdk-cli`, in a session no runtime, desktop app or Persona runs, #29255; one a manager does not know is kept as it came), with `from` the session a Claude Code peer message names and `client_msg_id` the id of Persona's send route the node's echo ties the line to. The node judges nothing; the manager does, with the `owner_messages` rule (#22324). A typed line with none of those marks (`queued` aside) that is not a command is looked up with the node's sender matcher (`sessions.senders`'s `findSenders`, #22324) by the runs of its words before masking and its session's pane (a line under six runes by its whole words, `delivered`, #28730): `sender` is the session whose tool call carried them in the lookback (`key` is the line's `item`), and `search` is `complete` (every transcript read; no `sender` means none found, said only once a search ran at least 10 seconds after the line arrived, so a sending call written a moment late is found, #25394) or `incomplete` (the node asked again each round for 10 rounds and some transcript stayed unread; no `sender` proves nothing); absent when the line was not looked up. A line waits on the node until its search ends; only the runs of its words are kept meanwhile. The node keeps unsent lines and its readers' positions in `~/.persona/owner-lines.json` (0600) and sends them again until a manager answers `taken`: an error (`unavailable` from a manager with nowhere to keep them, `invalid_params` for a batch past these bounds) leaves the batch with the node, which tries again after 5 seconds, doubling to 5 minutes. A resume or fork copy of a line (same second, same words) is sent once. Blocked folders and herdr sessions never reach it, nor do the assistant's conversations, health conversations and subagents. An older manager never names the feature, so a node sends nothing to it; an older node never sends one and is never sent the partial `node.configure`.
 - `agents.closeout.brief {session_id, cwd?}` → `{context?}`: an Agent's session is starting (Claude Code's SessionStart hook, in a session with Persona's own hooks); the manager answers with the closeout's form to hand it as the hook's additional context while its `closeout` triage switch is on, and with nothing otherwise or for a review's reviewer (`docs/assistant/agent-work.md` "Closeout"). The node waits 1.5 seconds and asks once per session.
 - `assistant.view.check {session_id, message}` → `{reason?}`: the persona-view check on the trusted assistant's Stop; the devices manager passes it through to the hub. The hub decides whether to check based on the session's identity. When reason is non-empty, the node returns decision=block the first time, and stops asking when stop_hook_active=true. Replies up to 1 MB, 4 errors of 2000 characters each; the node waits at most 5 seconds. Not applicable, an old hub, or a disconnect keep the original Stop behavior. This is not a public App / extension action interface, and it accepts no machine identity supplied by the client.
 - `launchers.pull {name, own_service?: {agent, known, own, via?}}` → `{launcher: ManagedLauncher}`: a withheld provider's secrets for this connection's computer (that computer's own key when it has one). The manager checks the connection's machine, never params, against the scope and refuses with `launcher_out_of_scope`, or `launcher_own_service` when the provider says `own_service: skip` and the node reports a service of its own (sent only for such a provider), or `launcher_key_unresolved` when the key is a reference that did not resolve; the message is in the user's language. A pending computer is refused like every other request of its
@@ -8265,11 +8372,21 @@ the current Manager cannot serve the contract.
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
   The shared form-factor projections also serve clients without a client-specific bucket. The response includes
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
+  The public recommendation covers the editable Web Interface Layout regions and native conversation header actions.
+  New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
+  only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
   operations. The server accepts at most 256 confirmed leaves per batch, a 64 KiB request, and a 256 KiB JSON record.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
   A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
   A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
+- The private region `core/composer.saved-prompts` recommends `saved-prompt/fill_draft/<prompt-id>` for each prompt in the
+  source Manager's library, in saved order. The recommendation binds Web, Android, HarmonyOS, iOS and macOS and
+  defaults to More. Its only action is to fill an editable draft. Sending takes a separate user action. The layout
+  stores placement preferences keyed by prompt ID. The composer gets names and text from
+  `/api/v1/assistant/saved-prompts` with that Manager's ID in `X-Persona-Manager`.
+  Removed IDs keep their saved placement preferences and are omitted from the effective layout until the same IDs return.
+  On `assistant_saved_prompts`, reread the source Manager's private recommendation along with its prompt library.
 - Start page, sidebar arrangement, Overview arrangement and phone tabs still use `/api/v1/navigation`.
   The compatibility adapter freezes the shipped Web conversation action's default on first read, outside the old
   setting. The original Overview and sidebar discovery feeds exclude entries annotated as default-hidden. Read
@@ -8293,6 +8410,10 @@ the current Manager cannot serve the contract.
 
 The web composer writes the reference's display name at its position in the prose. Files and folders keep the native
 `@path` spelling. Workspace, repository, session and skill selections use the existing leading context blocks.
+An Assistant direction pick (#29051) uses the session reference block with the friendly name as `title` and the
+resolved session as `url`. Its attributes carry `direction_id`, `machine_id`, `session_id`, `conversation_id` for
+an Assistant target, and `manager` when known. The body can carry the session's available excerpt. The message
+still goes to the current chat, regardless of where its direction chip appears in the text.
 Scheduled file selections also lead the prompt, with `path`, `machine`, `cwd`, `launcher` and `runtime` as before.
 A live chat places each picked file's `kind="file"` display block after the prose. The server only executes scoped
 file selections from the leading envelope of a scheduled prompt.
@@ -9142,13 +9263,36 @@ snapshot follow the same window. An explicitly addressed card retains its origin
 Assistant GET/PUT settings expose `cache_keepalive` (default true),
 `cache_keepalive_minutes` (default 55, integer 1–55), and `cache_keepalive_max`
 (default 24, integer 1–144). Partial updates preserve other fields. The web settings
-control is shown only when GET reports the boolean. Native Claude launchers only;
-Codex and other runtimes are not supported yet.
+control is shown only when GET reports the boolean. Claude behavior is unchanged.
+The advanced `cache_keepalive_cloud_code` object separately opts local Antigravity
+OAuth sessions in with `enabled: true` (default false). Its optional
+`fast_interval_minutes`, `interval_minutes` and `min_context_tokens` use 3 minutes,
+45 minutes and 50,000 prompt tokens when zero or omitted. Intervals accept 0–55;
+the context floor accepts 0–10,000,000. Updating this object replaces its fields;
+omitting it preserves it. API-key, remote, guest and Inbox runtimes are excluded.
+Codex and other runtimes are not supported.
 
 Manager-to-node `assistant.send` / `session.send` and node-to-manager `assistant.model`
 carry optional `cache_keepalive: {enabled, interval_minutes, max_requests}` only for
 the main conversation and registered lead ids. Missing policy denies warming.
-The existing `follows_setting` flag is not sufficient authority.
+The existing `follows_setting` flag is not sufficient authority. The optional
+`cloud_code` member carries the advanced object above; an absent member never
+enables Antigravity. Both `enabled` flags must be true. Older nodes ignore the
+new member and retain their Claude-only behavior.
+
+Antigravity receives a per-conversation, random-path loopback `CLOUD_CODE_URL`;
+`NO_PROXY` and `no_proxy` retain existing values and add `127.0.0.1,localhost`.
+The proxy observes streaming inference usage, retaining the main or largest-context
+snapshot rather than a smaller subagent request. Flash models use the short
+interval; other models use the long interval. Silent requests use
+`:generateContent`, a fresh `requestId`, and `request.generationConfig.maxOutputTokens=1`.
+All other captured bytes, including thinking configuration, are preserved. Two
+consecutive cache-read ratios below 30% stop that idle window. Any unsuccessful
+background response, including 401/403/429/5xx, discards the snapshot and auth;
+ordinary traffic still forwards. Authorization refreshes passively from forwarded
+control-plane and inference calls, only in memory. Input or compaction cancels
+replay immediately. The 32 MiB request cap and two-transport-failure, 30-minute
+launcher cooldown also apply.
 
 | Method | Direction | Params / result |
 | --- | --- | --- |
