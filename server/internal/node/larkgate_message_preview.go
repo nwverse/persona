@@ -10,9 +10,11 @@ import (
 )
 
 const (
-	// larkPreviewMaxBodyRunes caps the previewed body. A longer body is cut and flagged Truncated, never passed
-	// off as complete.
-	larkPreviewMaxBodyRunes = 8000
+	// larkPreviewMaxBodyRunes caps the previewed body when no custom cap is configured. A longer body is cut and
+	// flagged Truncated, never passed off as complete.
+	larkPreviewMaxBodyRunes    = 8000
+	larkPreviewMinBodyRunes    = 200
+	larkPreviewMaxBodyCapRunes = 16000
 	// larkPreviewMaxMentions bounds the mention chips of one preview.
 	larkPreviewMaxMentions = 20
 	// larkPreviewMaxMentionRunes bounds one mention label.
@@ -34,27 +36,45 @@ func larkPreviewVerdictEligible(v larkVerdict) bool {
 		len(v.unread) == 0 && !v.nonCallMentionsGateOrCLI && !v.executableEnv
 }
 
-// larkMessagePreviewForCalls previews the single call, or nil when there is not exactly one or it cannot be
-// parsed unambiguously. contexts are the call-aligned metadata lookups of larkCardContexts.
-func larkMessagePreviewForCalls(calls []larkCall, contexts []larkCardContext) *proto.ApprovalMessagePreview {
-	if len(calls) != 1 {
+func larkPreviewEnabled(cfg proto.AssistantLark) bool {
+	return cfg.ApprovalInlinePreview == nil || *cfg.ApprovalInlinePreview
+}
+
+func larkPreviewMaxRunes(cfg proto.AssistantLark) int {
+	if cfg.ApprovalInlinePreviewMaxChars <= 0 {
+		return larkPreviewMaxBodyRunes
+	}
+	if cfg.ApprovalInlinePreviewMaxChars < larkPreviewMinBodyRunes {
+		return larkPreviewMinBodyRunes
+	}
+	if cfg.ApprovalInlinePreviewMaxChars > larkPreviewMaxBodyCapRunes {
+		return larkPreviewMaxBodyCapRunes
+	}
+	return cfg.ApprovalInlinePreviewMaxChars
+}
+
+// larkMessagePreviewForCalls previews the single call, or nil when inline preview is disabled, there is not
+// exactly one call, or it cannot be parsed unambiguously. contexts are the call-aligned metadata lookups of
+// larkCardContexts.
+func larkMessagePreviewForCalls(cfg proto.AssistantLark, calls []larkCall, contexts []larkCardContext) *proto.ApprovalMessagePreview {
+	if !larkPreviewEnabled(cfg) || len(calls) != 1 {
 		return nil
 	}
 	var meta larkCardContext
 	if len(contexts) == 1 {
 		meta = contexts[0]
 	}
-	return larkMessagePreview(calls[0], meta)
+	return larkMessagePreviewWithLimit(calls[0], meta, larkPreviewMaxRunes(cfg))
 }
 
 // larkMessagePreviewForVerdict previews a whole-command card (a command_gate rule or an unclassified wrapper) only
-// when the command is one clean send/reply call. The metadata lookup is the same bounded, read-only one the
-// summary uses.
+// when inline preview is enabled and the command is one clean send/reply call. The metadata lookup is the same
+// bounded, read-only one the summary uses.
 func (n *Node) larkMessagePreviewForVerdict(ctx context.Context, cfg proto.AssistantLark, v larkVerdict) *proto.ApprovalMessagePreview {
-	if !larkPreviewVerdictEligible(v) || !larkPreviewCallStatic(v.calls[0]) {
+	if !larkPreviewEnabled(cfg) || !larkPreviewVerdictEligible(v) || !larkPreviewCallStatic(v.calls[0]) {
 		return nil
 	}
-	return larkMessagePreviewForCalls(v.calls, n.larkCardContexts(ctx, cfg, v.calls))
+	return larkMessagePreviewForCalls(cfg, v.calls, n.larkCardContexts(ctx, cfg, v.calls))
 }
 
 // larkPreviewCallStatic rejects calls whose text could differ between the card and the send.
@@ -62,9 +82,14 @@ func larkPreviewCallStatic(c larkCall) bool {
 	return !c.fileBody && !c.opaqueBody && !c.queryUnknown && !c.dataInQuery && !c.unverified && !c.relFile
 }
 
-// larkMessagePreview extracts what one message call would send. It returns nil for anything that is not a plain
-// send/reply it can read unambiguously, in which case the card keeps its ordinary detail view.
+// larkMessagePreview extracts what one message call would send using the default body rune cap.
 func larkMessagePreview(c larkCall, meta larkCardContext) *proto.ApprovalMessagePreview {
+	return larkMessagePreviewWithLimit(c, meta, larkPreviewMaxBodyRunes)
+}
+
+// larkMessagePreviewWithLimit extracts what one message call would send. It returns nil for anything that is not a
+// plain send/reply it can read unambiguously, in which case the card keeps its ordinary detail view.
+func larkMessagePreviewWithLimit(c larkCall, meta larkCardContext, maxBodyRunes int) *proto.ApprovalMessagePreview {
 	if !larkPreviewCallStatic(c) {
 		return nil
 	}
@@ -107,17 +132,20 @@ func larkMessagePreview(c larkCall, meta larkCardContext) *proto.ApprovalMessage
 		TargetKind: kind,
 		Mentions:   larkPreviewMentions(mentions, body),
 	}
-	p.Body, p.Truncated = larkPreviewBody(body)
+	p.Body, p.Truncated = larkPreviewBody(body, maxBodyRunes)
 	return p
 }
 
-// larkPreviewBody keeps the body's newlines and cuts only past the cap, reporting the cut.
-func larkPreviewBody(body string) (string, bool) {
+// larkPreviewBody keeps the body's newlines and cuts only past maxRunes, reporting the cut.
+func larkPreviewBody(body string, maxRunes int) (string, bool) {
+	if maxRunes <= 0 {
+		maxRunes = larkPreviewMaxBodyRunes
+	}
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	body = strings.ReplaceAll(body, "\r", "\n")
 	body = strings.TrimSpace(body)
-	if r := []rune(body); len(r) > larkPreviewMaxBodyRunes {
-		return string(r[:larkPreviewMaxBodyRunes]), true
+	if r := []rune(body); len(r) > maxRunes {
+		return string(r[:maxRunes]), true
 	}
 	return body, false
 }

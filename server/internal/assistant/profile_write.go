@@ -425,6 +425,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("outbound_voice_gate must be off, advisory or strict"))
 		return
 	}
+	if !proto.ValidApprovalInlinePreviewMaxChars(in.ApprovalInlinePreviewMaxChars) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("approval_inline_preview_max_chars must be 0 or 200-16000"))
+		return
+	}
 	if err := settings.ValidateOptions(
 		settings.OptionalString(in.DeliveryGate, deliveryGates, "delivery_gate must be off, merged or live"),
 		settings.StringOption(in.AutoSupervisionMode, supervisionModes, "auto_supervision_mode must be all, outcomes or off"),
@@ -602,7 +606,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.CopyBool(&v.ApprovalPlainExplain, in.ApprovalPlainExplain),
 			settings.CopyBool(&v.PromptWorkerSlim, in.PromptWorkerSlim),
 			settings.CopyBool(&v.ApprovalMirrorMain, in.ApprovalMirrorMain),
+			settings.CopyBool(&v.ApprovalInlinePreview, in.ApprovalInlinePreview),
 		)
+		if in.ApprovalInlinePreviewMaxChars != nil {
+			v.ApprovalInlinePreviewMaxChars = proto.NormalizeApprovalInlinePreviewMaxChars(in.ApprovalInlinePreviewMaxChars)
+		}
 		if in.ApprovalMirrorTools != nil {
 			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
 			v.ApprovalMirrorTools = &tools
@@ -1003,7 +1011,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.logf("assistant: sidebar_derived_nav changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.SidebarDerivedNav), settings.BoolOn(saved.SidebarDerivedNav), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
-	if in.OutboundVoiceGate != nil {
+	if in.OutboundVoiceGate != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
 		_, _ = s.invalidateAssistantLark(ctx)
 	}
 	if leadersReordered {
@@ -1086,14 +1094,8 @@ func (s *Service) runtimeAssistantLauncher(ctx context.Context, machine, launche
 	return slices.ContainsFunc(res.Launchers, func(l proto.Launcher) bool { return l.Name == launcher && l.Assistant })
 }
 
-// zoneWritten is the zone a settings write leaves (#1855): one the user picked (`timezone_picked` true) or a device's
-// own once the user goes back to following the devices (false); without `timezone_picked` the write is a device syncing
-// its zone, as apps did before picking was kept, and it lands only while no zone was picked. An empty zone changes nothing.
 func zoneWritten(saved Settings, zone string, picked *bool) string {
-	if zone == "" || (picked == nil && saved.TimezonePicked != nil && *saved.TimezonePicked) {
-		return saved.Timezone
-	}
-	return zone
+	return settings.ZoneWritten(saved.Timezone, saved.TimezonePicked, zone, picked)
 }
 
 func writeSettingsSaveError(w http.ResponseWriter, err error) {

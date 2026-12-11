@@ -79,18 +79,18 @@ func TestMessagePreviewMentionsBounded(t *testing.T) {
 }
 
 func TestMessagePreviewKeepsNewlinesAndNormalizesCRLF(t *testing.T) {
-	body, trunc := larkPreviewBody("  a\r\n\r\nb\rc  ")
+	body, trunc := larkPreviewBody("  a\r\n\r\nb\rc  ", larkPreviewMaxBodyRunes)
 	if body != "a\n\nb\nc" || trunc {
 		t.Errorf("body = %q truncated=%v", body, trunc)
 	}
 }
 
 func TestMessagePreviewTruncatedFlagAtCap(t *testing.T) {
-	exact := strings.Repeat("あ", larkPreviewMaxBodyRunes)
-	if b, trunc := larkPreviewBody(exact); trunc || b != exact {
+	exact := strings.Repeat("🙂", larkPreviewMaxBodyRunes)
+	if b, trunc := larkPreviewBody(exact, larkPreviewMaxBodyRunes); trunc || b != exact {
 		t.Errorf("a body exactly at the cap must not be flagged (len=%d truncated=%v)", len([]rune(b)), trunc)
 	}
-	b, trunc := larkPreviewBody(exact + "tail")
+	b, trunc := larkPreviewBody(exact+"tail", larkPreviewMaxBodyRunes)
 	if !trunc || len([]rune(b)) != larkPreviewMaxBodyRunes || strings.Contains(b, "tail") {
 		t.Errorf("over-cap body must be cut and flagged: len=%d truncated=%v", len([]rune(b)), trunc)
 	}
@@ -131,7 +131,7 @@ func TestMessagePreviewCLISend(t *testing.T) {
 	if !larkPreviewVerdictEligible(v) {
 		t.Fatalf("single clean CLI send must be eligible: %+v", v)
 	}
-	p := larkMessagePreviewForCalls(v.calls, []larkCardContext{{OK: true, Chat: "Team"}})
+	p := larkMessagePreviewForCalls(proto.AssistantLark{}, v.calls, []larkCardContext{{OK: true, Chat: "Team"}})
 	if p == nil {
 		t.Fatal("CLI send must preview")
 	}
@@ -203,7 +203,7 @@ func TestMessagePreviewCompoundCommandsAreNotEligible(t *testing.T) {
 	} {
 		v := classifyLark(cmd, nil, "", nil)
 		if larkPreviewVerdictEligible(v) {
-			if p := larkMessagePreviewForCalls(v.calls, nil); p != nil && name != "redirect mention" {
+			if p := larkMessagePreviewForCalls(proto.AssistantLark{}, v.calls, nil); p != nil && name != "redirect mention" {
 				t.Errorf("%s: eligible with preview %+v", name, p)
 			}
 		}
@@ -237,10 +237,10 @@ func TestMessagePreviewVerdictEligibleRequiresExactlyOneCleanCall(t *testing.T) 
 
 func TestMessagePreviewForCallsNeedsExactlyOneCall(t *testing.T) {
 	c := larkCall{CLI: true, Path: "/im/+messages-send", Args: []string{"--chat-id", "oc_1", "--text", "a"}}
-	if larkMessagePreviewForCalls(nil, nil) != nil || larkMessagePreviewForCalls([]larkCall{c, c}, nil) != nil {
+	if larkMessagePreviewForCalls(proto.AssistantLark{}, nil, nil) != nil || larkMessagePreviewForCalls(proto.AssistantLark{}, []larkCall{c, c}, nil) != nil {
 		t.Error("zero or two calls must not preview")
 	}
-	if p := larkMessagePreviewForCalls([]larkCall{c}, nil); p == nil || p.Body != "a" {
+	if p := larkMessagePreviewForCalls(proto.AssistantLark{}, []larkCall{c}, nil); p == nil || p.Body != "a" {
 		t.Errorf("one call without metadata must still preview: %+v", p)
 	}
 }
@@ -251,7 +251,7 @@ func TestMessagePreviewNeverChangesVerdict(t *testing.T) {
 	before := classifyLark(cmd, nil, "", nil)
 	snapshot := before
 	snapshot.calls = append([]larkCall(nil), before.calls...)
-	_ = larkMessagePreviewForCalls(before.calls, nil)
+	_ = larkMessagePreviewForCalls(proto.AssistantLark{}, before.calls, nil)
 	if !reflect.DeepEqual(before, snapshot) {
 		t.Errorf("verdict changed by previewing: %+v vs %+v", before, snapshot)
 	}
@@ -265,5 +265,62 @@ func TestMessagePreviewWireOmitsEmptyFields(t *testing.T) {
 	}
 	if string(b) != `{"body":"x"}` {
 		t.Errorf("wire = %s", b)
+	}
+}
+
+func TestMessagePreviewConfigDisabledSkipsPreviewWithoutChangingVerdict(t *testing.T) {
+	cmd := `lark-cli im +messages-send --chat-id oc_1 --text "hello"`
+	v := classifyLark(cmd, nil, "", nil)
+	if !larkPreviewVerdictEligible(v) {
+		t.Fatalf("expected eligible verdict: %+v", v)
+	}
+	off := false
+	cfgOff := proto.AssistantLark{ApprovalInlinePreview: &off}
+	if p := larkMessagePreviewForCalls(cfgOff, v.calls, nil); p != nil {
+		t.Fatalf("disabled preview returned %+v, want nil", p)
+	}
+	var n Node
+	if p := n.larkMessagePreviewForVerdict(t.Context(), cfgOff, v); p != nil {
+		t.Fatalf("disabled verdict preview returned %+v, want nil", p)
+	}
+	if got := larkCallOutwardWrite(nil, v.calls[0]); !got {
+		t.Fatal("expected outward write classification to remain true when preview is disabled")
+	}
+}
+
+func TestMessagePreviewConfigMaxCharsAndBackwardCompatibleDefault(t *testing.T) {
+	longBody := strings.Repeat("a", 300)
+	c := larkCall{CLI: true, Path: "/im/+messages-send", Args: []string{"--chat-id", "oc_1", "--text", longBody}}
+
+	// Default (nil ApprovalInlinePreview, 0 ApprovalInlinePreviewMaxChars) enables preview with 8000 rune cap.
+	def := larkMessagePreviewForCalls(proto.AssistantLark{}, []larkCall{c}, nil)
+	if def == nil || def.Truncated || len([]rune(def.Body)) != 300 {
+		t.Fatalf("default preview = %+v", def)
+	}
+
+	// Custom cap truncates accurately and sets Truncated = true.
+	cfg250 := proto.AssistantLark{ApprovalInlinePreviewMaxChars: 250}
+	p250 := larkMessagePreviewForCalls(cfg250, []larkCall{c}, nil)
+	if p250 == nil || !p250.Truncated || len([]rune(p250.Body)) != 250 {
+		t.Fatalf("250-rune preview = %+v", p250)
+	}
+
+	// Exact fit does not mark Truncated.
+	exact := larkCall{CLI: true, Path: "/im/+messages-send", Args: []string{"--chat-id", "oc_1", "--text", strings.Repeat("b", 250)}}
+	pExact := larkMessagePreviewForCalls(cfg250, []larkCall{exact}, nil)
+	if pExact == nil || pExact.Truncated || len([]rune(pExact.Body)) != 250 {
+		t.Fatalf("exact 250-rune preview = %+v", pExact)
+	}
+
+	// Out-of-range caps clamp safely to [200, 16000].
+	pLow := larkMessagePreviewForCalls(proto.AssistantLark{ApprovalInlinePreviewMaxChars: 50}, []larkCall{c}, nil)
+	if pLow == nil || !pLow.Truncated || len([]rune(pLow.Body)) != 200 {
+		t.Fatalf("low-clamped preview = %+v", pLow)
+	}
+	hugeBody := strings.Repeat("c", 16050)
+	huge := larkCall{CLI: true, Path: "/im/+messages-send", Args: []string{"--chat-id", "oc_1", "--text", hugeBody}}
+	pHigh := larkMessagePreviewForCalls(proto.AssistantLark{ApprovalInlinePreviewMaxChars: 99999}, []larkCall{huge}, nil)
+	if pHigh == nil || !pHigh.Truncated || len([]rune(pHigh.Body)) != 16000 {
+		t.Fatalf("high-clamped preview = %+v", pHigh)
 	}
 }

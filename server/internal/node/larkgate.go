@@ -540,7 +540,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		contexts := n.larkCardContexts(ctx, cfg, ask)
 		ix.Summary = larkSummaryWithContext(cfg.Gates, ask, contexts, lang)
 		if larkPreviewVerdictEligible(v) && len(ask) == 1 && ask[0].Gate == v.calls[0].Gate && larkPreviewCallStatic(ask[0]) {
-			ix.MessagePreview = larkMessagePreviewForCalls(ask, contexts)
+			ix.MessagePreview = larkMessagePreviewForCalls(cfg, ask, contexts)
 		}
 	}
 	ix.WriteOperation = slices.ContainsFunc(ask, larkKnownWrite)

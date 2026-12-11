@@ -108,7 +108,7 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 		contexts := n.larkCardContexts(r.Context(), cfg, []larkCall{c})
 		ix.Summary = larkSummaryWithContext(cfg.Gates, []larkCall{c}, contexts, lang)
 		if known {
-			ix.MessagePreview = larkMessagePreviewForCalls([]larkCall{c}, contexts)
+			ix.MessagePreview = larkMessagePreviewForCalls(cfg, []larkCall{c}, contexts)
 		}
 		ix.WriteOperation = larkKnownWrite(c)
 		ix.OutwardWrite = !known || larkCallOutwardWrite(cfg.Gates, c)
