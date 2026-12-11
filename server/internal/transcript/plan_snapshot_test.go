@@ -338,3 +338,36 @@ func TestScanFindsEveryPlanToolCall(t *testing.T) {
 		t.Fatalf("plan calls on lines %v, want %v (%v)", plan, want, names)
 	}
 }
+
+// taskFields.str reads a field as the decoder does: a string as its text (a plain one without the decoder), a number
+// or a boolean as written, anything else as none.
+func TestTaskFieldsStrMatchesTheDecoder(t *testing.T) {
+	want := func(raw string) *string {
+		var value any
+		if json.Unmarshal([]byte(raw), &value) != nil {
+			return nil
+		}
+		switch v := value.(type) {
+		case string:
+			return &v
+		case float64, bool:
+			return &raw
+		}
+		return nil
+	}
+	for _, raw := range []string{`"Fix the layout"`, `"修复布局"`, `"a\"b"`, `"line\nbreak"`, `"été"`, `"tab	in"`,
+		"\"bad \xff utf8\"", `"`, `""`, `"unterminated`, `12`, `-1.5`, `true`, `false`, `null`, `{"a":1}`, `[1]`, ``, `x`} {
+		got := taskFields{"k": json.RawMessage(raw)}.str("k")
+		w := want(raw)
+		if (got == nil) != (w == nil) || got != nil && *got != *w {
+			t.Errorf("str(%q) = %v, the decoder %v", raw, deref(got), deref(w))
+		}
+	}
+}
+
+func deref(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
+}

@@ -220,6 +220,10 @@ type Meta struct {
 	desktopPlanDeltas []string              // accepted relative updates to the current checklist
 	planUses          map[string]proto.Item // tool_use_id → a plan tool's call, waiting for its result
 	planPending       [][]byte              // planUses' ids (PlanPending)
+	// planSeeding: planSeed's Meta, which only needs the list: results count Plan and make no snapshot, and planAt keeps
+	// the time of the last one, for planSeed to count Plan once at the end.
+	planSeeding bool
+	planAt      time.Time
 	// LastActivity is the time of the last real exchange (user input, assistant output, tool calls). Claude Code
 	// also appends recaps, titles and mode lines to idle sessions, so the file mtime is not "last used".
 	LastActivity time.Time

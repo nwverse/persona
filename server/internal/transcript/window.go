@@ -327,7 +327,7 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 	size := func(n int) int64 { return w.lineStart(n+1, end) - w.starts[n-1] }
 	var plan Meta
 	if !w.codex {
-		plan = planSeed(w.plan, b, f.meta.Sidechain, readLine, size)
+		plan = planSeed(w.plan, b, f.meta.Sidechain, chunkReader(fh, w, end), size)
 	}
 	usage, codexTotal := f.seedUsage(seedLines{line: readLine, size: size,
 		head: func(n int, most int64) []byte {
@@ -364,6 +364,37 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 		usage: usage, codexTotal: tokenuse.CodexTotalFrom(codexTotal), sawUser: sawUser,
 		codexPending: pending, codexPendingIDs: pendingIDs,
 		planItems: plan.planItems, desktopPlanDeltas: plan.desktopPlanDeltas, planUses: plan.planUses, planPending: plan.planPending, Plan: plan.Plan}
+}
+
+// planSeedChunk is how much chunkReader reads at once: a plan call and the lines up to its result, as a rule.
+const planSeedChunk = 32 << 10
+
+// chunkReader reads the lines before the parsed ones (line n, nil when it cannot be read) a chunk at a time into one
+// buffer, for planSeed, which reads a plan call and then the lines after it. A read per line, or a new buffer per chunk,
+// cost a cold page of a transcript with 5,000 task calls about 70 ms in system calls and page faults. A line handed out
+// is good until the next call: ParseLine copies what it keeps.
+func chunkReader(fh io.ReaderAt, w *window, end int64) func(int) []byte {
+	var buf []byte
+	var from int64
+	return func(n int) []byte {
+		start, stop := w.starts[n-1], w.lineStart(n+1, end)
+		if start < from || stop > from+int64(len(buf)) {
+			size := min(max(stop-start, planSeedChunk), end-start)
+			if int64(cap(buf)) < size {
+				buf = make([]byte, size)
+			}
+			nr, err := fh.ReadAt(buf[:size], start)
+			if err != nil && err != io.EOF {
+				buf = buf[:0]
+				return nil
+			}
+			buf, from = buf[:nr], start
+			if stop > from+int64(nr) {
+				return nil
+			}
+		}
+		return bytes.TrimRight(buf[start-from:stop-from], "\n")
+	}
 }
 
 // codexPendingAt is the backgrounded Codex commands a full read has pending when it reaches line b: started in the

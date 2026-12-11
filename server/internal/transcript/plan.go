@@ -73,26 +73,38 @@ func (m *Meta) trackPlan(it proto.Item) *proto.PlanSnapshot {
 			}
 			if m.applyDesktopPlanDelta(use.ToolInput) {
 				m.desktopPlanDeltas = append(slices.Clone(m.desktopPlanDeltas), it.ToolUseID)
-				m.countPlan(at)
-				return m.planSnapshot()
+				return m.planChanged(at)
 			}
 		}
-		var activeForm string
-		if use.ToolName == "TaskCreate" || use.ToolName == "TaskUpdate" {
-			if s := taskObject(use.ToolInput).str("activeForm"); s != nil {
-				activeForm = *s
+		if !it.IsError { // a failed call changed nothing
+			input := taskObject(use.ToolInput) // once, for the snapshot and the activeForm
+			if snap, ok := taskSnapshot(use, it, input); ok {
+				var activeForm string
+				if use.ToolName == "TaskCreate" || use.ToolName == "TaskUpdate" {
+					if s := input.str("activeForm"); s != nil {
+						activeForm = *s
+					}
+				}
+				m.applyPlan(snap, activeForm)
+				return m.planChanged(at)
 			}
 		}
-		snaps := foldTaskSnapshots([]proto.Item{it}, map[string]proto.Item{it.ToolUseID: use})
-		for _, snap := range snaps {
-			m.applyPlan(snap, activeForm)
-		}
-		m.countPlan(at)
-		if len(snaps) > 0 {
-			return m.planSnapshot()
+		if !m.planSeeding {
+			m.countPlan(at)
 		}
 	}
 	return nil
+}
+
+// planChanged counts the list a result at `at` changed and returns its snapshot (Item.PlanSnapshot); planSeed's Meta
+// only notes the time (planSeeding).
+func (m *Meta) planChanged(at time.Time) *proto.PlanSnapshot {
+	if m.planSeeding {
+		m.planAt = at
+		return nil
+	}
+	m.countPlan(at)
+	return m.planSnapshot()
 }
 
 // planSeedLookahead is how many lines past the latest plan call planSeed reads for the results still waiting. A plan
@@ -107,8 +119,12 @@ const planSeedLineMax = 64 << 10
 // the plan its results carry (Item.PlanSnapshot) is the whole transcript's, not the window's: the plan calls before b
 // (calls, from the scan) and the lines after each that hold a waiting call's id are parsed in order into a Meta of
 // their own. read and size give a line's bytes (nil when it cannot be read) and length.
-func planSeed(calls []int, b int, sidechain bool, read func(int) []byte, size func(int) int64) Meta {
-	m := Meta{Sidechain: sidechain}
+func planSeed(calls []int, b int, sidechain bool, read func(int) []byte, size func(int) int64) (m Meta) {
+	m = Meta{Sidechain: sidechain, planSeeding: true}
+	defer func() { // count Plan once, for the list as it stands at line b
+		m.planSeeding = false
+		m.countPlan(m.planAt)
+	}()
 	next, until := 0, 0 // next: the call in calls still to read; until: the last line read for a waiting result
 	for n := 1; n < b; n++ {
 		call := next < len(calls) && calls[next] == n
