@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -76,6 +78,13 @@ func (f *fakeTranscribers) IsTranscriptionContribution(string) bool { return tru
 
 func (f *fakeTranscribers) TranscriptionInstall(string) string { return "" }
 
+// held are the ids of the jobs that hold a place in jobs now, read under its lock.
+func held(jobs *Jobs) []string {
+	jobs.mu.Lock()
+	defer jobs.mu.Unlock()
+	return slices.Collect(maps.Keys(jobs.jobs))
+}
+
 // start is a transcription.start of extension ext, its error as the call answers it.
 func start(t *testing.T, c *Component, ext string) error {
 	t.Helper()
@@ -107,7 +116,7 @@ func TestNewTakesNoService(t *testing.T) {
 	if err := start(t, c, "ext-a"); !unavailable(err, "no transcription in this manager") {
 		t.Fatalf("no transcribers: %v", err)
 	}
-	if ids := h.jobs.JobIDs(); len(ids) != 0 {
+	if ids := held(&h.jobs); len(ids) != 0 {
 		t.Fatalf("held after an unavailable start: %v", ids)
 	}
 	if _, err := c.DialJob(context.Background(), ""); !errors.Is(err, transcribejob.ErrNoTranscribers) {
@@ -150,7 +159,7 @@ func TestStartAsksTheTargetWithinTheInfoBound(t *testing.T) {
 	if len(dialed) != 1 || dialed[0] != "acme/tx" {
 		t.Fatalf("dialed %q", dialed)
 	}
-	if ids := h.jobs.JobIDs(); len(ids) != 0 {
+	if ids := held(&h.jobs); len(ids) != 0 {
 		t.Fatalf("held after unavailable starts: %v", ids)
 	}
 }
