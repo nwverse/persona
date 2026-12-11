@@ -1,4 +1,4 @@
-package assistant
+package suggestnext
 
 import (
 	"context"
@@ -9,12 +9,16 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The strip over an empty composer displays Session.Suggestion. An agent can offer a specific next step
@@ -28,34 +32,26 @@ const (
 	suggestMaxRunes    = 200 // a longer answer is not one message the user would send as it is
 	suggestTurns       = 4   // turns read back: enough for suggestMaxMessages user and assistant messages
 	suggestMaxTokens   = 1024
+	suggestCallTimeout = 45 * time.Second // the whole suggestion: reading the messages, the model call
 )
 
-// suggestCallTimeout bounds the whole suggestion (reading the messages, the model call); tests shorten it.
-var suggestCallTimeout = 45 * time.Second
-
-type suggestedReply struct {
+// Reply is one session's suggestion as the session lists show it (Decorate); its zero value is none.
+type Reply struct {
 	text     string
 	proposed bool // explicitly offered in the agent's final work report
 }
 
 // nextSuggest holds one session's visible suggestion or its in-flight read.
 type nextSuggest struct {
-	suggestedReply
+	Reply
 	cancel context.CancelFunc // the call still on its way; nil once it answered
 }
 
 type nextSuggestBook struct {
 	mu sync.Mutex
 	m  map[[2]string]*nextSuggest // machine, session
-	// Tests: watched stands in for the hub's watches, done sees every call end (its suggestion, "" for none).
-	watched func(machine, sid string) bool
-	done    func(machine, sid, text string)
-}
-
-// nextSuggestionsOn is the switch (next_suggestions, off by default).
-func (s *Service) nextSuggestionsOn(ctx context.Context) bool {
-	v := s.settings(ctx).NextSuggestions
-	return v != nil && *v
+	// done, set by the root's tests (hooks.go), sees every call end (its suggestion, "" for none).
+	done func(machine, sid, text string)
 }
 
 // Standalone chats can offer a reply; a child agent cannot speak for its parent's turn.
@@ -68,22 +64,10 @@ func claudeInTerminal(sess *proto.Session) bool {
 	return sess.PaneID != "" && (sess.Agent == "" || sess.Agent == "claude")
 }
 
-// sessionWatched says whether an app has the session open: the hub watches it then (session.watch).
-func (s *Service) sessionWatched(machine, sid string) bool {
-	b := &s.nextSug
-	b.mu.Lock()
-	f := b.watched
-	b.mu.Unlock()
-	if f != nil {
-		return f(machine, sid)
-	}
-	return s.devs != nil && s.devs.Watched(machine, sid)
-}
-
-// suggestDrop forgets the session's suggestion and cancels a call still on its way: a turn started or a message went
+// Drop forgets the session's suggestion and cancels a call still on its way: a turn started or a message went
 // in. It reports whether there was one to drop.
-func (s *Service) suggestDrop(machine, sid string) bool {
-	b := &s.nextSug
+func (c *Component) Drop(machine, sid string) bool {
+	b := &c.nextSug
 	k := [2]string{machine, sid}
 	b.mu.Lock()
 	st := b.m[k]
@@ -98,23 +82,23 @@ func (s *Service) suggestDrop(machine, sid string) bool {
 	return st.text != ""
 }
 
-// suggestTurnEnded is told of every turn that ended (working to done or idle, fleet_sessions.go setSessions): it starts
+// TurnEnded is told of every turn that ended (working to done or idle, the root's fleet_sessions.go): it starts
 // the turn's one suggestion when the rules say so, and reports whether it did.
-func (s *Service) suggestTurnEnded(machine string, sess proto.Session) bool {
+func (c *Component) TurnEnded(machine string, sess proto.Session) bool {
 	ctx := context.Background()
 	if !standaloneSuggestion(&sess) || sess.PendingInteractions > 0 || sess.Starting {
 		return false
 	}
-	if text, _ := latestTurnError(sess); text != "" { // a failed turn
+	if c.host.TurnFailed(sess) {
 		return false
 	}
 	// An explicit proposal belongs to this turn even if its owner opens the app later.
 	// Only an opted-in, watched chat without its own terminal hint may call the model.
-	model := !claudeInTerminal(&sess) && s.sessionWatched(machine, sess.SessionID) && s.nextSuggestionsOn(ctx)
+	model := !claudeInTerminal(&sess) && c.host.SessionWatched(machine, sess.SessionID) && c.host.NextSuggestionsOn(ctx)
 	cctx, cancel := context.WithTimeout(ctx, suggestCallTimeout)
 	st := &nextSuggest{cancel: cancel}
 	k := [2]string{machine, sess.SessionID}
-	b := &s.nextSug
+	b := &c.nextSug
 	b.mu.Lock()
 	if b.m == nil {
 		b.m = map[[2]string]*nextSuggest{}
@@ -127,20 +111,20 @@ func (s *Service) suggestTurnEnded(machine string, sess proto.Session) bool {
 	}
 	go func() {
 		defer cancel()
-		reply := s.makeSuggestion(cctx, machine, sess.SessionID, model)
+		reply := c.makeSuggestion(cctx, machine, sess.SessionID, model)
 		b.mu.Lock()
 		if b.m[k] != st {
-			reply = suggestedReply{} // a later turn owns the entry
+			reply = Reply{} // a later turn owns the entry
 		} else if cctx.Err() != nil || reply.text == "" {
 			delete(b.m, k)
-			reply = suggestedReply{}
+			reply = Reply{}
 		} else {
-			st.suggestedReply, st.cancel = reply, nil
+			st.Reply, st.cancel = reply, nil
 		}
 		done := b.done
 		b.mu.Unlock()
 		if reply.text != "" {
-			s.publishSessions(machine) // the apps get it with the list
+			c.host.PublishSessions(machine) // the apps get it with the list
 		}
 		if done != nil {
 			done(machine, sess.SessionID, reply.text)
@@ -149,37 +133,38 @@ func (s *Service) suggestTurnEnded(machine string, sess proto.Session) bool {
 	return true
 }
 
-// hubSuggestions snapshots the machine's current suggestions by session.
-func (s *Service) hubSuggestions(machine string) map[string]suggestedReply {
-	b := &s.nextSug
+// Suggestions snapshots the machine's current suggestions by session.
+func (c *Component) Suggestions(machine string) map[string]Reply {
+	b := &c.nextSug
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var out map[string]suggestedReply
+	var out map[string]Reply
 	for k, st := range b.m {
 		if k[0] == machine && st.text != "" {
 			if out == nil {
-				out = map[string]suggestedReply{}
+				out = map[string]Reply{}
 			}
-			out[k[1]] = st.suggestedReply
+			out[k[1]] = st.Reply
 		}
 	}
 	return out
 }
 
+// Decorate shows hub's suggestion for sess on it and marks a risky one; risky says whether a text names a risky action.
 // A reported next step takes precedence over a guess from the terminal or the small model.
 // Each source uses the same fill-only treatment for a risky suggestion.
-func decorateSuggestion(sess *proto.Session, hub map[string]suggestedReply) {
+func Decorate(sess *proto.Session, hub map[string]Reply, risky func(string) bool) {
 	if r := hub[sess.SessionID]; r.text != "" && standaloneSuggestion(sess) &&
 		(sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) && sess.PendingInteractions == 0 &&
 		(r.proposed || sess.Suggestion == "" && !claudeInTerminal(sess)) {
 		sess.Suggestion = r.text
 	}
-	sess.SuggestionRisky = sess.Suggestion != "" && suggestionRisky(sess.Suggestion)
+	sess.SuggestionRisky = sess.Suggestion != "" && suggestionRisky(sess.Suggestion, risky)
 }
 
 // makeSuggestion reads one completed turn for an offered next step. A chat eligible for a
 // model suggestion reads its normal context once and uses it only if the agent offered none.
-func (s *Service) makeSuggestion(ctx context.Context, machine, sid string, model bool) suggestedReply {
+func (c *Component) makeSuggestion(ctx context.Context, machine, sid string, model bool) Reply {
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
@@ -187,42 +172,42 @@ func (s *Service) makeSuggestion(ctx context.Context, machine, sid string, model
 	if model {
 		count = suggestTurns
 	}
-	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": count, "lazy_images": true}, &res); err != nil {
-		s.logf("suggest %s: %v", short(sid), err)
-		return suggestedReply{}
+	if err := c.host.Call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": count, "lazy_images": true}, &res); err != nil {
+		c.host.Logf("suggest %s: %v", textfmt.Short(sid), err)
+		return Reply{}
 	}
-	if step := s.reportedNextStep(ctx, machine, sid, res.Items); step != "" {
-		return suggestedReply{text: step, proposed: true}
+	if step := c.reportedNextStep(ctx, machine, sid, res.Items); step != "" {
+		return Reply{text: step, proposed: true}
 	}
 	if !model || ctx.Err() != nil {
-		return suggestedReply{}
+		return Reply{}
 	}
 	turns := suggestionTurns(res.Items)
 	if len(turns) == 0 {
-		return suggestedReply{}
+		return Reply{}
 	}
-	system := prompts.RenderNextMessage(prompts.NextMessage{Language: answerLanguage(s.hello(ctx).Locale)})
-	r, err := s.models().PurposeModel(models.PurposeSuggestNext).Chat(ctx, ai.Request{System: system,
+	system := prompts.RenderNextMessage(prompts.NextMessage{Language: answerlang.Of(c.host.Hello(ctx).Locale)})
+	r, err := c.host.Models().PurposeModel(models.PurposeSuggestNext).Chat(ctx, ai.Request{System: system,
 		Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderNextMessageInput(turns)}}, MaxTokens: suggestMaxTokens})
 	if err != nil {
 		if ctx.Err() == nil && !ai.IsPaused(err) {
-			s.logf("suggest %s: %v", short(sid), err)
+			c.host.Logf("suggest %s: %v", textfmt.Short(sid), err)
 		}
-		return suggestedReply{}
+		return Reply{}
 	}
 	if r.Truncated {
-		return suggestedReply{}
+		return Reply{}
 	}
-	return suggestedReply{text: cleanSuggestion(r.Text)}
+	return Reply{text: cleanSuggestion(r.Text)}
 }
 
 // reportedNextStep only reads the most recent assistant answer, after the last user input,
 // tool or thought. A truncated preview cannot establish where its work report ends.
-func (s *Service) reportedNextStep(ctx context.Context, machine, sid string, items []proto.Item) string {
-	_, last := splitLastTurn(items)
+func (c *Component) reportedNextStep(ctx context.Context, machine, sid string, items []proto.Item) string {
+	last := c.host.LastTurn(items)
 	for i := len(last) - 1; i >= 0; i-- {
 		it := last[i]
-		if it.Kind == schedule.TurnDurationKind || it.Kind == proto.KindNotice && !it.IsError && it.Text != userStoppedNotice && it.ModelRefusal == nil {
+		if it.Kind == schedule.TurnDurationKind || it.Kind == proto.KindNotice && !it.IsError && it.Text != turnread.UserStoppedNotice && it.ModelRefusal == nil {
 			continue
 		}
 		if !proposalAnswer(it) {
@@ -232,15 +217,15 @@ func (s *Service) reportedNextStep(ctx context.Context, machine, sid string, ite
 			if it.ID == "" {
 				return ""
 			}
-			full, err := (busTranscript{s: s, machine: machine, session: sid}).Full(ctx, it.ID)
+			full, err := c.host.FullItem(ctx, machine, sid, it.ID)
 			if err != nil || full.ID != it.ID || full.FullSize > 0 || !proposalAnswer(full) {
 				return ""
 			}
 			it = full
 		}
-		if record := deliveryCloseout(it.Text); record != "" {
-			c, _, _ := closeout.Parse(record)
-			return c.Next
+		if record := c.host.DeliveryCloseout(it.Text); record != "" {
+			rec, _, _ := closeout.Parse(record)
+			return rec.Next
 		}
 		return ""
 	}
@@ -305,7 +290,7 @@ func cleanSuggestion(out string) string {
 	return t
 }
 
-// What makes a suggestion risky beyond riskyWords: a command, a path, a link, a secret-looking string.
+// What makes a suggestion risky beyond the risky words: a command, a path, a link, a secret-looking string.
 var (
 	suggestCommand = lazyre.New("(?i)`|(?:^|\\s|\\p{Han})(?:\\$|sudo|rm|git|npm|npx|pnpm|yarn|cargo|curl|wget|ssh|scp|kubectl|docker|helm|terraform|systemctl|bash|python3?|pip|brew|chmod|chown|mkfs|pkill|psql)\\s+\\S")
 	suggestPath    = lazyre.New(`(?:^|[\s(])(?:~/|\./|\.\./|/[A-Za-z0-9._-]+/)|[A-Za-z]:\\|\b[\w.-]+/[\w.-]+\.[A-Za-z0-9]{1,6}\b`)
@@ -313,9 +298,9 @@ var (
 	suggestToken   = lazyre.New(`(?i)\b(?:sk-|ghp_|gho_|github_pat_|xox[bpa]-|akia)[A-Za-z0-9_-]{8,}|[A-Za-z0-9+/_=-]{24,}`)
 )
 
-// suggestionRisky: the suggestion names a command, a path, a link, a secret-looking string or a risky action
-// (riskyWords): the apps fill it in but do not send it with one tap.
-func suggestionRisky(t string) bool {
+// suggestionRisky: the suggestion names a command, a path, a link, a secret-looking string or a risky action (risky):
+// the apps fill it in but do not send it with one tap.
+func suggestionRisky(t string, risky func(string) bool) bool {
 	if risky(t) || suggestCommand.MatchString(t) || suggestPath.MatchString(t) || suggestLink.MatchString(t) {
 		return true
 	}

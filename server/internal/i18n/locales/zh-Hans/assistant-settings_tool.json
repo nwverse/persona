@@ -247,6 +247,8 @@
   "main_compact_window_tokens": "{tokens} 个 token",
   "title_recent_task_chats": "最近列表显示定时任务的对话",
   "change_recent_task_chats": "「最近列表显示定时任务的对话」：{before} → {after}",
+  "title_sidebar_derived_nav": "在侧栏分开显示对话和任务",
+  "change_sidebar_derived_nav": "「在侧栏分开显示对话和任务」：{before} → {after}",
   "title_standing_authorizations": "长期授权",
   "title_meeting_transcription_default": "会议转写",
   "change_meeting_transcription_default": "会议转写：{before} → {after}，从新开始的会议起生效。使用 Persona 服务器转写时，会议音频会发送给 Persona 服务器的转写服务。纪要写好后，Persona 服务器会删除音频。",

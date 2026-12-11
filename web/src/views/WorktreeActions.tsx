@@ -13,7 +13,10 @@ import { OverlayBoundary } from "./LazyOverlay";
 const ActiveWorktreeActions = lazyPage(() => import("./WorktreeActionsMenu").then((m) => m.ActiveWorktreeActions));
 
 export function WorktreeActionsButton({ target }: { target: WorkspaceTarget }) {
-  return <IconButton icon="more" label={t("worktree-actions.actions")} onClick={(event) => openWorktreeActions(target, event.currentTarget)} />;
+  return (
+    // ui-placement-ok: host-protected trigger opening the projected worktree actions menu
+    <IconButton icon="more" label={t("worktree-actions.actions")} onClick={(event) => openWorktreeActions(target, event.currentTarget)} />
+  );
 }
 export interface WorktreeActionsHostProps {
   onOpenWorkspace?: (target: WorkspaceTarget) => void;
@@ -35,9 +38,15 @@ export function WorktreeActionsHost(props: WorktreeActionsHostProps) {
   if (!request) return null;
   const close = () => closeWorktreeActions(request.id);
   return <OverlayBoundary open onClose={close}>
-    <Suspense fallback={<Menu anchor={request.at?.anchor || request.anchor} point={request.at?.point} onClose={close} align="right"
-      header={request.target.label || t("worktree-actions.worktree")} headerAsWritten={Boolean(request.target.label)}
-      items={[{ key: "loading", label: t("worktree-actions.checking_access"), note: true, onSelect: () => {} }]} />}>
+    <Suspense fallback={
+      /* ui-placement-ok: loading placeholder menu for lazy projected worktree actions */
+      <Menu anchor={request.at?.anchor || request.anchor} point={request.at?.point} onClose={close} align="right"
+        header={request.target.label || t("worktree-actions.worktree")} headerAsWritten={Boolean(request.target.label)}
+        items={[
+          // ui-placement-ok: loading status row while worktree actions chunk loads
+          { key: "loading", label: t("worktree-actions.checking_access"), note: true, onSelect: () => {} },
+        ]} />
+    }>
       <ActiveWorktreeActions key={request.id} request={request} registry={registry.current} closeSpaces={closeSpaces} {...props} />
     </Suspense>
   </OverlayBoundary>;

@@ -81,12 +81,18 @@ function messageActions(
   loadFull?: () => Promise<string>,
 ): { actions: Action[]; inPlaceEdit: boolean } {
   if (editMeta?.imageOnly || !text.trim()) return { actions: [], inPlaceEdit: false };
-  const out: Action[] = [{
-    key: "copy", label: t("chat-messageactions.copy"), icon: "copy",
-    onSelect: copy,
-  }];
+  const out: Action[] = [
+    // ui-placement-ok: copy action bound by the message footer
+    {
+      key: "copy", label: t("chat-messageactions.copy"), icon: "copy",
+      onSelect: copy,
+    },
+  ];
   if (chat?.canCompose) {
-    out.push({ key: "quote", label: t("chat-messageactions.quote"), icon: "quote", onSelect: () => runWithText(text, loadFull, (value) => sendDraft(chat.draftKey, { type: "quote", text: value, from: isUser ? t("chat-messageactions.me") : chat.speaker, ts, task })) });
+    out.push(
+      // ui-placement-ok: quote action bound by the message footer
+      { key: "quote", label: t("chat-messageactions.quote"), icon: "quote", onSelect: () => runWithText(text, loadFull, (value) => sendDraft(chat.draftKey, { type: "quote", text: value, from: isUser ? t("chat-messageactions.me") : chat.speaker, ts, task })) },
+    );
   }
   out.push(...messageContextActions(text, chat, forward, loadFull));
   let inPlaceEdit = false;
@@ -97,14 +103,17 @@ function messageActions(
       !um?.beforeCompact && !um?.retiredSegment &&
       (!editMeta.images?.length || chat.rewind.editInPlace),
     );
-    out.push({
-      key: "edit",
-      label: t(inPlaceEdit ? "chat-messageactions.edit_in_place" : "chat-messageactions.edit"),
-      icon: "pencil",
-      onSelect: inPlaceEdit
-        ? () => chat.inPlaceEdit?.start(um ?? { id: editMeta!.messageId!, text, images: editMeta?.images ?? [], contexts: [] }, editText)
-        : () => void sendDraft(chat.draftKey, { type: "replace", text: editText ?? text }),
-    });
+    out.push(
+      // ui-placement-ok: the message menu owns edits to the current message
+      {
+        key: "edit",
+        label: t(inPlaceEdit ? "chat-messageactions.edit_in_place" : "chat-messageactions.edit"),
+        icon: "pencil",
+        onSelect: inPlaceEdit
+          ? () => chat.inPlaceEdit?.start(um ?? { id: editMeta!.messageId!, text, images: editMeta?.images ?? [], contexts: [] }, editText)
+          : () => void sendDraft(chat.draftKey, { type: "replace", text: editText ?? text }),
+      },
+    );
   }
   return { actions: out, inPlaceEdit };
 }
@@ -116,11 +125,17 @@ export function messageContextActions(text: string, chat: ChatActions | null, fo
   const title = t("chat-messageactions.context_title", { title: chat.title });
   const out: Action[] = [];
   const send = chat.forward;
-  if (send && forward) out.push({ key: "forward", label: t("chat-forward.forward"), icon: "forward", onSelect: () => send(forward) });
-  if (chat.canCompose) out.push({
-    key: "context", label: t("chat-messageactions.use_as_context"), icon: "clip",
-    onSelect: () => runWithText(text, loadFull, (value) => addContext(chat.draftKey, newContext("context", title, "", value))),
-  });
+  if (send && forward) out.push(
+    // ui-placement-ok: forward action bound by the message footer
+    { key: "forward", label: t("chat-forward.forward"), icon: "forward", onSelect: () => send(forward) },
+  );
+  if (chat.canCompose) out.push(
+    // ui-placement-ok: uses this message as context from the message menu
+    {
+      key: "context", label: t("chat-messageactions.use_as_context"), icon: "clip",
+      onSelect: () => runWithText(text, loadFull, (value) => addContext(chat.draftKey, newContext("context", title, "", value))),
+    },
+  );
   return out;
 }
 
@@ -241,13 +256,18 @@ export function MessageActions({
   const rootRef = useRef<HTMLDivElement>(null);
   const interactive = !disabled;
   const { actions: message, inPlaceEdit } = messageActions(chat, text, copyShown, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, completeText);
-  const actions = showTranslateInMenu ? [message[0], {
-    key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
-    onSelect: () => {
-      if (!translation.entry) void loadTranslationView();
-      translation.toggle();
-    },
-  } satisfies Action, ...message.slice(1)] : message;
+  const actions = showTranslateInMenu ? [
+    message[0],
+    // ui-placement-ok: translation row for the projected message action
+    {
+      key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
+      onSelect: () => {
+        if (!translation.entry) void loadTranslationView();
+        translation.toggle();
+      },
+    } satisfies Action,
+    ...message.slice(1),
+  ] : message;
   // the chat picks messages to forward (#3838): the checkbox over this one, when it is one to forward
   const picker = interactive && chat?.forward ? chat.pick : undefined;
   const picking = Boolean(picker);
@@ -260,8 +280,16 @@ export function MessageActions({
   const moreAnchor = menu?.more;
   const canFork = Boolean(itemId && chat?.fork && !itemId.startsWith("line") && itemId.includes("#"));
   const canRewindHere = Boolean(isUser && messageId && !chat?.viewingHistory && chat?.rewind && ((editText ?? text).trim() || (imageOnly && chat.rewind.editInPlace)));
+  const canRewindCode = Boolean(canRewindHere && chat?.rewind && chat.rewind.code !== false && !(chat.rewind.assistant ?? chat.assistant));
   const canShareImage = Boolean(chat?.shareImage && pick && !imageOnly && text.trim());
   const canSaveAsPrompt = Boolean(isUser && chat?.canCompose && !chat?.viewingHistory && text.trim());
+  const canScrollToTop = Boolean(!side && !isUser && corner);
+  const canSelectText = Boolean(!imageOnly && text.trim());
+  const scrollToTop = () => {
+    const el = rootRef.current;
+    if (!el) return;
+    el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+  };
   type SideBarEntry =
     | { kind: "action"; action: Action; placementId?: MessageFooterEntryID }
     | { kind: "extra"; placementId: MessageFooterEntryID };
@@ -273,6 +301,19 @@ export function MessageActions({
           else if (a.key === "quote") byId.set("core/message.quote", a);
           else if (a.key === "forward") byId.set("core/message.forward", a);
           else if (a.key === "translate") byId.set("core/message.translate", a);
+          else if (a.key === "edit") byId.set("core/message.edit", a);
+          else if (a.key === "context") byId.set("core/message.use-as-context", a);
+        }
+        if (canScrollToTop) {
+          byId.set("core/message.scroll-to-top",
+            // ui-placement-ok: scroll-to-top action bound by the message footer
+            {
+              key: "scroll-to-top",
+              label: t("chat-messageactions.scroll_to_top"),
+              icon: "arrowUp",
+              onSelect: scrollToTop,
+            },
+          );
         }
         const pinnedSide: SideBarEntry[] = [];
         for (const id of footerPlacements.pinned) {
@@ -285,13 +326,17 @@ export function MessageActions({
             || (id === "core/message.pin" && Boolean(pinSource && !imageOnly && text.trim()))
             || (id === "core/message.star" && Boolean(starAvailable === "write" && starSource))
             || (id === "core/message.fork" && canFork)
+            || (id === "core/message.select-text" && canSelectText)
+            || (id === "core/message.rewind-conversation" && canRewindHere)
+            || (id === "core/message.rewind-code" && canRewindCode)
+            || (id === "core/message.delete" && Boolean(onDelete))
           ) {
             pinnedSide.push({ kind: "extra", placementId: id });
           }
         }
-        for (const a of actions) {
-          if (a.key === "edit") pinnedSide.push({ kind: "action", action: a });
-          else if (!side && a.key === "context") pinnedSide.push({ kind: "action", action: a });
+        if (!side && !footerPlacements.adopted.has("core/message.use-as-context")) {
+          const contextAction = actions.find((a) => a.key === "context");
+          if (contextAction) pinnedSide.push({ kind: "action", action: contextAction });
         }
         return pinnedSide;
       })()
@@ -303,15 +348,22 @@ export function MessageActions({
         (footerPlacements.visibility["core/message.copy"] === "more" && actions.some((a) => a.key === "copy"))
         || (footerPlacements.visibility["core/message.quote"] === "more" && actions.some((a) => a.key === "quote"))
         || (footerPlacements.visibility["core/message.forward"] === "more" && actions.some((a) => a.key === "forward"))
+        || (footerPlacements.visibility["core/message.edit"] === "more" && actions.some((a) => a.key === "edit"))
+        || (footerPlacements.visibility["core/message.use-as-context"] === "more"
+          && (side || footerPlacements.adopted.has("core/message.use-as-context"))
+          && actions.some((a) => a.key === "context"))
+        || (footerPlacements.visibility["core/message.scroll-to-top"] === "more" && canScrollToTop)
         || (footerPlacements.visibility["core/message.share-image"] === "more" && canShareImage)
         || (footerPlacements.visibility["core/message.pin"] === "more" && pinSource && !imageOnly && text.trim())
         || (footerPlacements.visibility["core/message.star"] === "more" && starAvailable === "write" && starSource)
         || (footerPlacements.visibility["core/message.fork"] === "more" && canFork)
         || (footerPlacements.visibility["core/message.save-as-prompt"] === "more" && canSaveAsPrompt)
-        || (side && !imageOnly && chat?.canCompose && Boolean(text.trim()))
-        || (pinSource && !imageOnly && text.trim())
-        || onDelete
-        || canRewindHere,
+        || (footerPlacements.visibility["core/message.delete"] === "more" && Boolean(onDelete))
+        || (canRewindHere && (
+          footerPlacements.visibility["core/message.rewind-conversation"] === "more"
+          || (canRewindCode && footerPlacements.visibility["core/message.rewind-code"] === "more")
+        ))
+        || (pinSource && !imageOnly && text.trim()),
       )
     : Boolean((starAvailable === "write" && starSource) || (pinSource && !imageOnly && text.trim()) || canFork || onDelete || ((side || isUser) && !imageOnly && chat?.canCompose) ||
         (side && !imageOnly && (chat?.forward || chat?.shareImage) && pick) || canRewindHere);
@@ -344,12 +396,6 @@ export function MessageActions({
     copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
   };
 
-  const scrollToTop = () => {
-    const el = rootRef.current;
-    if (!el) return;
-    el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
-  };
-
   const openAt = (x: number, y: number) => setMenu({ anchor: { x, y } });
   const close = () => setMenu(null);
 
@@ -366,7 +412,7 @@ export function MessageActions({
     setSelecting(false);
   }, [disabled]);
 
-  if (!actions.length && !hasMore) return <div className={className}>{children}</div>;
+  if (!actions.length && !sideBarActions.length && !hasMore) return <div className={className}>{children}</div>;
 
   return (
     <div
@@ -437,7 +483,7 @@ export function MessageActions({
       {interactive && canTranslate && translation.notice && <p role="status" className="mt-1 text-xs text-ink-3">{translation.notice}</p>}
       {!interactive || picking ? null : bar ? (
         <Suspense fallback={<div data-reply-bar="loading" className="mt-1.5 hidden h-6 [@media(hover:hover)]:block" />}>
-          <ReplyBar text={text} copy={shownText} plain={plain} ts={ts} pinned={pinned} itemId={itemId} isUser={isUser} pick={pick} more={actions} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} model={replyModel} onPriced={setPriced} translation={showTranslateButton ? translation : undefined} placements={footerPlacements} />
+          <ReplyBar text={text} copy={shownText} plain={plain} ts={ts} pinned={pinned} itemId={itemId} isUser={isUser} pick={pick} more={actions} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} model={replyModel} onPriced={setPriced} translation={showTranslateButton ? translation : undefined} onSelectText={canSelectText ? () => setSelecting(true) : undefined} onDelete={onDelete} placements={footerPlacements} />
         </Suspense>
       ) : (side || corner) && (
       <div
@@ -467,11 +513,18 @@ export function MessageActions({
                     text={text}
                     ts={ts}
                     itemId={itemId}
+                    messageId={messageId}
+                    rewindText={editText ?? text}
+                    beforeCompact={userMessage?.beforeCompact}
+                    retiredSegment={userMessage?.retiredSegment}
+                    imageOnly={imageOnly}
                     isUser={isUser}
                     pick={pick}
                     star={starAvailable ? starSource : undefined}
                     pin={pinSource}
                     loadStar={completeText}
+                    onDelete={onDelete}
+                    onSelectText={canSelectText ? () => setSelecting(true) : undefined}
                   />
                 </Suspense>
               );
@@ -479,6 +532,7 @@ export function MessageActions({
             const { action: a, placementId } = entry;
             const isCopy = a.key === "copy";
             return (
+              // ui-placement-ok: renders projected footer actions and native message edits
               <button
                 key={a.key}
                 type="button"
@@ -495,7 +549,8 @@ export function MessageActions({
               </button>
             );
           })}
-        {!side && !isUser && (
+        {!footerPlacements.live && !side && !isUser && (
+          // ui-placement-ok: returns to the top of the transcript in bundled fallback
           <button
             type="button"
             aria-label={t("chat-messageactions.scroll_to_top")}
@@ -507,6 +562,7 @@ export function MessageActions({
           </button>
         )}
         {hasMore && (
+          // ui-placement-ok: opens overflow for the message actions
           <button
             type="button"
             aria-label={t("chat-messageactions.more")}
@@ -525,7 +581,8 @@ export function MessageActions({
         <Suspense fallback={<div className="mt-1 h-6" />}>
           <TouchReplyBar text={text} copy={copyShown} menuOpen={Boolean(menu)} onMore={(anchor) => setMenu(menu ? null : { anchor })}
             ts={pinned ? ts : undefined} itemId={itemId} isUser={isUser} pick={pick} actions={actions} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText}
-            usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} model={replyModel} onPriced={setPriced} translation={showTranslateButton ? translation : undefined} placements={footerPlacements} />
+            usage={usage} usageMs={usageMs} ttftMs={ttftMs} persona={chat?.assistant} model={replyModel} onPriced={setPriced} translation={showTranslateButton ? translation : undefined}
+            onSelectText={canSelectText ? () => setSelecting(true) : undefined} onDelete={onDelete} placements={footerPlacements} />
         </Suspense>
       )}
       {interactive && menu && !picking && <MessageMenu
@@ -533,6 +590,7 @@ export function MessageActions({
         itemId={itemId} text={text} ts={ts} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} rewindText={editText ?? text} messageId={messageId} isUser={isUser} onDelete={onDelete} pick={pick}
         beforeCompact={userMessage?.beforeCompact} retiredSegment={userMessage?.retiredSegment} imageOnly={imageOnly} inPlaceEdit={inPlaceEdit}
         onSelectText={() => setSelecting(true)}
+        onScrollToTop={canScrollToTop ? scrollToTop : undefined}
         placements={footerPlacements}
       />}
       {interactive && <SelectMessageText open={selecting} onClose={() => setSelecting(false)} text={text} load={completeText} plain={plain} />}

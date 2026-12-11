@@ -327,12 +327,35 @@ class PhoneControlRuntimeTest {
         advanceTimeBy(500L)
         runCurrent()
         assertTrue("still within the grace period", h.runtime.executor.hasActiveSession)
+        assertTrue("paused while the hub is away", h.runtime.executor.controlState.value.paused)
         advanceTimeBy(600L)
         runCurrent()
         assertFalse(h.runtime.executor.hasActiveSession)
         assertNull(h.runtime.executor.controlState.value.taskId)
         assertEquals(listOf(true, false, true, false), h.keepAlive)
         h.runtime.close()
+        h.scope.cancel()
+    }
+
+    @Test
+    fun notificationActionsReachOnlyTheRunningTask() = runTest {
+        val h = harness("rt-notification")
+        h.settings.setRemoteControlEnabled(true)
+        h.connection.currentHello.value = SocketHello(1L, Hello())
+        advanceUntilIdle()
+        h.transport.calls.emit(call("s1", "session", buildJsonObject { put("task_id", "t1"); put("status", "waiting_on_phone") }))
+        advanceUntilIdle()
+
+        PhoneControlNotificationBridge.dispatch(PhoneControlNotifications.ACTION_STOP, "another-task")
+        assertFalse(h.runtime.executor.controlState.value.stopRequested)
+        PhoneControlNotificationBridge.dispatch(PhoneControlNotifications.ACTION_TAKE_OVER, "t1")
+        assertTrue(h.runtime.executor.controlState.value.takeoverRequested)
+        PhoneControlNotificationBridge.dispatch(PhoneControlNotifications.ACTION_STOP, "t1")
+        assertTrue(h.runtime.executor.controlState.value.stopRequested)
+        assertFalse("a stopped task releases the connection", h.runtime.isKeepAliveHeld.value)
+
+        h.runtime.close()
+        PhoneControlNotificationBridge.dispatch(PhoneControlNotifications.ACTION_STOP, "t1")
         h.scope.cancel()
     }
 

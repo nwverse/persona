@@ -47,7 +47,7 @@ const (
 )
 
 // Host is what the triage needs of the manager: platform.Base, the triage model's client, the Task Kernel's create
-// path, the settings that let triage run, and a task's supervisor to wake (wake.go).
+// path, and the settings that let triage run. Waking a task's supervisor is the separate Waker collaborator (wake.go).
 type Host interface {
 	platform.Base
 	// PurposeModel is the client of the model use id (Purpose).
@@ -60,11 +60,6 @@ type Host interface {
 	// TriageSetting is one of the triage's module settings as stored, in JSON, nil when never set: its opt-in
 	// (modapi.OwnerWordsTriageEnabledKey) or its interval (modapi.OwnerWordsTriageEveryKey).
 	TriageSetting(ctx context.Context, key string) []byte
-	// Supervisor is the conversation a supervision message about task goes to, "" while nobody supervises it.
-	Supervisor(ctx context.Context, task string) string
-	// WakeSupervisor tells task's supervisor detail, once per key: a supervision message (kind owner_words), delivered
-	// as every other one is (wake.go).
-	WakeSupervisor(task, key, detail string)
 }
 
 // Store is what the triage reads and writes of the manager's database (db/task_workspace_words.go,
@@ -103,6 +98,7 @@ var errLeaseLost = errors.New("the triage lease was lost mid-round")
 // lines, tasks and links are in the database.
 type Triage struct {
 	host    Host
+	waker   Waker  // the task-supervisor path (wake.go); nil tells nobody
 	holder  string // this triage's name for the background lease
 	running atomic.Bool
 	round   sync.Mutex    // one round at a time in this process; the lease keeps others out
@@ -118,11 +114,12 @@ type Triage struct {
 	now    func() time.Time
 }
 
-// New is the triage of host's queue.
-func New(host Host) *Triage {
+// New is the triage of host's queue. waker is the supervision path for attached words (wake.go); nil disables those
+// messages, for a caller with no supervisor to tell.
+func New(host Host, waker Waker) *Triage {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery, tick: tick, now: time.Now}
+	return &Triage{host: host, waker: waker, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery, tick: tick, now: time.Now}
 }
 
 // Run sorts the lines when enabled until ctx ends: at once when 20 are pending, else once the owner's interval has

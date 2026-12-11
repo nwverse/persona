@@ -13,7 +13,7 @@ import (
 // The index keeps what spec/fixtures/chat-search says of each item (its "index"), the rule the web's search in chat
 // reads too (#6281, #6282).
 func TestSearchIndexTextFollowsTheSharedRule(t *testing.T) {
-	raw, err := os.ReadFile("../../../../spec/fixtures/chat-search/cases.json")
+	raw, err := os.ReadFile("../../../spec/fixtures/chat-search/cases.json")
 	if err != nil {
 		t.Fatal(err)
 	}
