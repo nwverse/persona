@@ -308,6 +308,7 @@ ext  → run …"sent" → …"working" → {"type":"link","state":"paused"} →
 | New iOS + old hub, or third-party `kind=voice` extension | `/info` 404, no entry |
 | Hold and surface (#9290) | An app from before it never sends `hold` or `surface`: nothing changes. An extension from before it ignores `surface` and the `hold` frame (unknown frames are skipped), and its `ready` does not list `hold`, so the new iPhone sends none and holds the call on its side only (3.1) |
 | Avatar (#29340) | An app from before it never sends `start.avatar`: its frames stay as they were, PCM without a type byte and `clear` without `gen`. An extension from before it ignores the field and does not list `avatar`, so the new app plays PCM and shows its own avatar. An extension without an avatar set up does the same |
+| Avatar poster (#29853) | An extension from before it sends no `poster` and has no `/avatar/poster`: the app shows its own avatar, as before. An app from before it ignores `poster`, and the `avatar` frame a poster change sends repeats the state it has. A service without `GET <avatar_url>/poster` gives no poster |
 | Hub and built-in extension | The built-in extension is personad itself, same binary, always matching versions |
 
 ### 3.5 Extension calls to hub (hub token, `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN`)
@@ -1324,7 +1325,8 @@ extension and its calls run as before.
   lists name `h264` and `opus` and the avatar is on; otherwise the field is ignored.
 - Taken, `ready.features` adds `"avatar"` and `ready` carries `"avatar": {"state": "starting", "token": "<32 hex>"}`
   (`state` and `reason` as the `avatar` frame below, as they are when `ready` goes: usually `starting`, `off` with its
-  reason if the session already failed; the token names this call's video socket). Not taken, `ready` is byte for byte
+  reason if the session already failed; the token names this call's video socket), and `"poster": "<16 hex>"` while
+  the extension has the avatar's portrait ("Poster" below). Not taken, `ready` is byte for byte
   as before, and so is everything after it.
 - Everything below applies only to a call whose `ready.features` lists `avatar`, for the whole call, whatever the
   avatar's state.
@@ -1345,7 +1347,7 @@ below); within one, a gap in `pts_us` (the avatar's encoder sends nothing for si
 
 | Frame | Direction | What |
 | --- | --- | --- |
-| `{"type":"avatar","state":"starting"\|"live"\|"off","reason":"…"}` | ext → app | The avatar's state when it changes after `ready`. `starting`: a session is being set up (at the start and on a wake); `live`: its first video frame came; `off`: the call goes on with voice only. `reason` comes only with `off`, for logs: `create_failed`, `create_timeout`, `join_failed`, `no_video`, `lost`, `paused`. The app shows its own avatar (`CallAvatar`) whenever the state is not `live`. |
+| `{"type":"avatar","state":"starting"\|"live"\|"off","reason":"…","poster":"…"}` | ext → app | The avatar's state when it changes after `ready`. `starting`: a session is being set up (at the start and on a wake); `live`: its first video frame came; `off`: the call goes on with voice only. `reason` comes only with `off`, for logs: `create_failed`, `create_timeout`, `join_failed`, `no_video`, `lost`, `paused`. `poster` is the current poster's version, absent when there is none; a change of poster alone sends the frame again with the state unchanged ("Poster" below). Whenever the state is not `live` the app shows the poster, or without one its own avatar (`CallAvatar`). |
 | `{"type":"avatar_view","on":true\|false}` | app → ext | Whether the app shows the video (the call page is visible). After negotiation the extension relays no video until `on: true`, and stops at `on: false`. Audio does not depend on it. Ignored on a call that did not negotiate. |
 | `{"type":"clear","gen":N}` | ext → app | `clear` gains `gen`: N is the highest reply generation begun so far (0 when none). As before, the app drops all audio it has queued (PCM and Opus); from then on it also drops Opus frames, and hides video frames, whose `gen` is not 0 and is ≤ N. A call that did not negotiate gets `{"type":"clear"}` as before. |
 
@@ -1408,7 +1410,7 @@ before the upgrade. The call's token is a capability for its video: no log carri
   extension asks the avatar's video track for one (PLI), drops delta frames until the next IDR and sends that IDR with
   its SPS and PPS first in the same access unit (the track's last ones when the IDR came without them). It never sends
   a remembered IDR followed by live deltas.
-  The app shows its own avatar until its first decodable frame.
+  The app shows the poster (or its own avatar) until its first decodable frame.
 - **No gaps inside a run.** Within a run every access unit is sent, in order. A frame the app hides by `gen` must still
   go to its decoder (decoded, not displayed): later frames refer to it. A packet lost on the way from the avatar ends
   the run there: nothing more of that frame's RTP timestamp is sent (not its other slices either), nothing at all until
@@ -1425,6 +1427,54 @@ before the upgrade. The call's token is a capability for its video: no log carri
   it is whole and in order, and never set below the one before). A new session (after `off`, then `starting` and
   `live` again) starts a new timeline. Only an H.264 video track and an Opus audio track are relayed: a service that
   publishes another codec shows no video, and the call goes on with voice after 5 s.
+
+**Poster** (`avatar_poster.go`; optional for the service). The portrait the avatar service renders now, which the apps
+show in the video's place whenever a call that negotiated the avatar has no video to show, instead of their own
+avatar. It follows the service by itself: whatever portrait the service is switched to, the next request brings it,
+and nobody uploads a picture. A service without it gives no poster, and every call is exactly as before.
+
+- **At the service** (`generic`): `GET <avatar_url>/poster` (`avatar_url` without its trailing `/`, then `/poster`),
+  with `?avatar_id=<avatar_id>` when one is set, `Authorization: Bearer <avatar_key>` when set,
+  `Accept: image/png, image/jpeg, image/webp`, and `If-None-Match: <the ETag it last answered>` when it gave one. The
+  same client as the dialect's start: no redirect is followed, so the key goes to `avatar_url`'s origin only.
+
+  | Answer | What the extension does |
+  | --- | --- |
+  | `200` with `Content-Type` `image/png`, `image/jpeg` or `image/webp`, bytes of that type, at most 4 MiB and 4096 pixels a side; optional `ETag` (any form, sent back as is) | The picture a session started now would render for that avatar is the poster |
+  | `304` | Unchanged |
+  | `5xx`, no answer within 5 s, no connection | The poster it has stays (none stays none) |
+  | Anything else: `404` or `405` (a service without the endpoint), another `4xx`, a redirect, a `200` the first row refuses | No poster |
+
+  The service answers from what it already has: the extension waits at most 5 s, and never with a call waiting on it.
+- **When it asks**: once when the extension starts (a settings change restarts it, so a new `avatar_url`, `avatar_id` or
+  `avatar_key` is asked from nothing), and at the start of every call that negotiates the avatar, in the background:
+  `ready` never waits for it. One request at a time: a call that starts while one is under way takes that one's answer.
+- **What it keeps**: the picture, its type and the service's ETag, in memory only (a restart asks again). Its version
+  is the first 16 hex digits of the picture's SHA-256, so the same picture keeps its version whatever the ETag says.
+  The log says what changed, never the address or the key: `avatar: poster <version> (png, N bytes, WxH)`,
+  `avatar: no poster (HTTP 404)`, `avatar: poster kept (timed out)` (`no poster yet` when it had none).
+- **To a call**: `ready.avatar.poster` and every `avatar` frame carry `"poster": "<version>"` while the extension has
+  one (absent: none). When the poster changes while a call is on (its start's request brought another picture, or
+  none), the call gets an `avatar` frame with its state and reason as they are and the new `poster` (absent when it is
+  gone): the one `avatar` frame that is not a change of state. An app that does not read `poster` sees a repeated
+  state, which is no change.
+- **To the app**: `GET /api/v1/extensions/<id>/avatar/poster` through the hub, with the credentials and `?manager=` of
+  any extension route (`/avatar/ws` above). Full devices only: another extension calling the voice extension gets 403
+  `forbidden`, and the hub refuses answer-only devices as on every extension route. It answers what the extension
+  keeps and never asks the service. `200` with the picture, `Content-Type` its type, `ETag: "<version>"`,
+  `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'`;
+  `If-None-Match` naming the current ETag,
+  `304`; no poster, `404 {"code":"avatar_poster_none"}`. An app may add `?v=<version>` to key its own cache: it is
+  ignored, the answer is the current poster, and its ETag says which. Each extension keeps and serves its own; the
+  hub's route reaches only the extension its id names.
+- **In the app**: with a poster, the square video frame shows it wherever it showed the app's own avatar on a call that
+  negotiated the avatar: before the first decodable frame, after more than 1 s without one, during a reply spoken as
+  PCM, after a `clear`, while the state is `starting` or `off`, and where the device shows no video at all (Reduce
+  Motion, Low Power Mode). It is fitted as the video is (aspect-fit in the same square, centred), so video and poster
+  change by a cross-fade in place, nothing moving. While its version is known but its picture is still loading the
+  frame shows its plain backdrop, not the app's own avatar; a picture that does not load, or no poster, is the app's
+  own avatar as before. An app may keep the last poster for its next call, but forgets it when a call names none or
+  its version does not load. The user's switch that hides the avatar still hides the whole frame.
 
 **The session** (`avatar_stage.go`, `avatar_link.go`, `avatar_dialects.go`):
 
@@ -1455,8 +1505,8 @@ before the upgrade. The call's token is a capability for its video: no log carri
   could start (its first push, the end of the reply before it at the avatar, or the answer to a clear it waited for),
   even if its `lk.playback_started` came, or one the avatar says it finished without any of its audio reaching the hub (after the 300 ms drain), is
   cleared at the avatar and played as PCM from its start, with the replies pushed after it; the next reply tries the
-  avatar again. The app shows its own
-  avatar while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
+  avatar again. The app shows the poster (or its
+  own avatar) while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
   it had not begun to play are played as PCM, and so is one whose `reply{start}` went but whose audio had not come,
   inside that reply. On a pause or a hold (`link{paused}`) the session ends
   (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's, unless a session failed

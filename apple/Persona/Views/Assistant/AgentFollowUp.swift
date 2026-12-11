@@ -495,7 +495,7 @@ enum AgentFollowUpText {
 struct AgentFollowUpView: View {
     @State private var page = AgentFollowUpModel()
     /// The owner dismissed the one-time "Model-led was retired" notice on this device (#29028); nothing goes to the hub.
-    @AppStorage("assistant.orchestrationNotice.modelLedRetiredSeen") private var modelLedRetiredNoticeSeen = false
+    @StoredValue("assistant.orchestrationNotice.modelLedRetiredSeen") private var modelLedRetiredNoticeSeen = false
     /// The menu whose Custom… is being typed, and what is typed.
     @State private var custom: Custom?
     @State private var typed = ""
