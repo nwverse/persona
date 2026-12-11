@@ -110,7 +110,9 @@ type Task struct {
 	// Push is what of a run reaches the phone (schedule_push.go): "" every run's answer, "asked" only what the run
 	// pushes itself (notify_user). Set where the request has it; a client that leaves it out keeps it (PUT, the old
 	// app's routines PUT, the tools without push).
-	Push string `json:"push,omitempty"`
+	Push           string `json:"push,omitempty"`
+	EveryRunNotice bool   `json:"every_run_notice,omitempty"`
+	NoticeGrant    string `json:"notice_grant,omitempty"`
 	// Inbox is what of a run goes into the Inbox (inbox_post.go): "" nothing, "worthy" what the run puts there itself
 	// when it finds something worth a look (inbox_post), "every" a row after every run. Independent of Push. Set where
 	// the request has it; a client that leaves it out keeps it.
@@ -1972,6 +1974,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		a.FreshEachRun == nil && a.Launcher == nil && a.Model == nil && a.Effort == nil &&
 		a.Tier == nil && a.TodoID == nil && a.PageID == nil && !hasDelivery
 
+	approveNotice := a.Push != nil && *a.Push == "every"
 	applyRoutineArgs := func(applyCtx context.Context, base Task, creating bool, applyNow time.Time, mayBeMain func(string) bool) (Task, error) {
 		t := base
 		if a.Title != "" {
@@ -2006,6 +2009,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 		if push != nil {
 			t.Push = *push
+			t.EveryRunNotice = *a.Push == "every"
+			t.NoticeGrant = ""
 		} else if creating {
 			t.Push = defaultNewTaskPush(t.Repeat)
 		}
@@ -2032,6 +2037,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			t.Facts = false
 			t.TodoID = ""
 			t.SessionID = ""
+			t.EveryRunNotice = false
 			if pageTarget != nil && pageTarget.Status == db.AssistantPageDraft {
 				t.Enabled = false // held until the owner taps Keep on the draft's preview card
 			}
@@ -2061,8 +2067,37 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return Task{}, err
 			}
 			Rearm(base, &t, applyNow)
+			if approveNotice && t.EveryRunNotice {
+				t.NoticeGrant = t.NoticeBasis()
+			}
 		}
 		return t, nil
+	}
+
+	var noticeBefore string
+	if approveNotice {
+		proposal := args
+		if a.ID != "" {
+			prev, ok := s.ScheduledTask(ctx, a.ID)
+			if !ok || prev.Space != space {
+				return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
+			}
+			noticeBefore = prev.NoticeBasis()
+			proposal, _ = json.Marshal(map[string]any{"changes": args, "saved_title": prev.Title, "saved_prompt": prev.Prompt})
+		}
+		askedAt := time.Now().UTC()
+		answer, err := s.host.Ask(ctx, proto.Interaction{
+			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
+			ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
+			Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
+			CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
+		})
+		if err != nil {
+			return "", err
+		}
+		if !answer.UserAllowed() {
+			return "The owner did not approve the briefing notification. The routine was not changed.", nil
+		}
 	}
 
 	// Prepare and validate the candidate task before showing any confirmation card
@@ -2164,6 +2199,13 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			if prev.PageID != "" && curPageTarget == nil {
 				sc.Mu.Unlock()
 				return "", errors.New("page_id: retry updating this dashboard routine")
+			}
+			if approveNotice && prev.NoticeBasis() != noticeBefore {
+				sc.Mu.Unlock()
+				if checkStale {
+					return "", approvalops.ErrStale
+				}
+				return "", errors.New("the routine changed during notification approval; retry the update")
 			}
 			if requiresOwner(prev) {
 				sc.Mu.Unlock()
@@ -3088,6 +3130,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		// Task/model admission precedes normal fact preparation; its failure still needs this run's fixed facts.
 		return taskAttemptResult{task: t, run: run, err: err, prepareFactsOnFail: true}
 	}
+	briefingSnapshot := t
 	if t.PageID != "" {
 		t.SessionID = ""
 		t.Push = PushAsked
@@ -3225,7 +3268,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			}
 			unsent := err != nil // model preparation has not sent the task's message
 			if err == nil {
-				c.NoteRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, time.Now()) // before it is sent: its turn may plan at once (schedule_grant.go)
+				c.NoteRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot) // before it is sent: its turn may plan at once (schedule_grant.go)
 				c.host.ClearConversationOriginDevice(t.SessionID)
 				before, beforeOK := c.lastItemID(ctx, t.MachineID, t.SessionID)
 				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
@@ -3292,7 +3335,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		ex.Cwd = c.resolvedTaskCwd(ctx, here, ex.Cwd)
 	}
 	run.Execution = &ex
-	if clean && c.host.Models().LauncherAgent(ctx, here, launcher) != "claude" {
+	canNameSession := c.host.Models().LauncherAgent(ctx, here, launcher) == "claude"
+	if clean && !canNameSession {
 		clean = false // only Claude Code starts a conversation under the id the hub picks: another keeps its own
 	}
 	if t.RunSessionID != "" {
@@ -3322,7 +3366,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			err := c.host.Models().FinishModel(ctx, "task."+t.ID, params, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort})
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
-				c.NoteRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, time.Now())
+				c.NoteRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, time.Now(), briefingSnapshot)
 				before, beforeOK := c.lastItemID(ctx, t.RunMachineID, t.RunSessionID)
 				dispatch.baseline = scheduledrun.NewBaseline(before, beforeOK)
 				if err = c.ResumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections); err != nil {
@@ -3352,26 +3396,15 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 	}
 	text := TaskPrompt(t, due, now, loc, manual, kb, false)
-	var newID string
-	if clean {
-		newID = c.host.NewGuestSessionID()
-		// Before it starts: its first message's context asks, and its turn may plan at once.
-		c.NoteCleanRound(newID, t.ID)
-		c.NoteRound(here, newID, t.ID, t.RunGrantBasis, time.Now().Add(-roundEarly))
-	}
 	// A newly created conversation has no pre-send transcript. Its first terminal item therefore differs from this
 	// empty baseline even when the turn fails before startConversation returns.
 	dispatch.baseline = scheduledrun.NewConversationBaseline()
-	sess, err := c.host.StartTaskConversation(ctx, t, text, ex, newID)
-	if clean && (err != nil || sess.SessionID != newID || sess.MachineID != here) {
-		c.EndRound(here, newID, t.ID) // not started as asked: an ordinary round, its plans ask
-	}
+	sess, unknown, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, clean, canNameSession)
 	if err != nil {
 		c.host.Logf("task %s: %v", t.ID, err)
-		return taskAttemptResult{task: t, run: run, err: err, unknown: c.host.SendUnknown(err)}
+		return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}
 	}
 	run.MachineID, run.SessionID = sess.MachineID, sess.SessionID
-	c.NoteRound(sess.MachineID, sess.SessionID, t.ID, t.RunGrantBasis, time.Now().Add(-roundEarly)) // sent already: its prompt is older
 	c.host.Logf("task %s ran %s after its time (new conversation %s, kept for the next runs)", t.ID, lateness(due, time.Now()), textfmt.Short(sess.SessionID))
 	c.AdoptConversation(t.ID, sess.MachineID, sess.SessionID, sess.Launcher, ex)
 	if trainingDay != "" {
@@ -4608,8 +4641,15 @@ func (c *Component) ScheduleRoutes() {
 		}
 		if !hasPush {
 			push = defaultNewTaskPush(t.Repeat)
+			if in.Facts {
+				push = PushEvery // a facts briefing pushes its assembled report every run
+			}
 		}
 		t.SessionID, t.Push, t.Inbox, t.RunIf, t.Delivery = "", push, inbox, runIf, delivery
+		t.Facts = in.Facts
+		if hasPush && t.Push == PushEvery && c.host.OwnerFindingDropRequest(r) {
+			t.EveryRunNotice = true
+		}
 		t.InboxSource, t.InboxFolder = in.InboxSource, in.InboxFolder
 		if err := editTaskState(&t, in, raw, now); err != nil {
 			writeTaskStateError(w, err)
@@ -4638,6 +4678,9 @@ func (c *Component) ScheduleRoutes() {
 		if err := c.validateTaskInput(r.Context(), t, edit.record); err != nil {
 			apierr.Call(w, err)
 			return
+		}
+		if (t.EveryRunNotice || t.Facts) && c.host.OwnerFindingDropRequest(r) {
+			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), nil, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
@@ -4733,6 +4776,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		if has { // an app that does not know the field leaves it out: the task keeps its push
 			t.Push = push
+			t.EveryRunNotice = push == PushEvery && (t.EveryRunNotice || c.host.OwnerFindingDropRequest(r))
 		}
 		if mode, has, err := inboxIn(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -4761,6 +4805,9 @@ func (c *Component) ScheduleRoutes() {
 				return
 			}
 		}
+		if t.NoticeGrant != "" && !c.host.OwnerFindingDropRequest(r) {
+			t.NoticeGrant = ""
+		}
 		applyUntil(&t, end, hasUntil, clearUntil)
 		dropStaleUntil(&t, hasUntil, now)
 		if err := CheckTask(&t, now); err != nil {
@@ -4783,6 +4830,9 @@ func (c *Component) ScheduleRoutes() {
 				apierr.Call(w, err)
 				return
 			}
+		}
+		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && c.host.OwnerFindingDropRequest(r) {
+			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
