@@ -237,7 +237,7 @@ var ModelPurposes = []ModelPurpose{
 	{ID: "agent.new", Group: "group_default", Kind: "launcher", Uses: []modelUse{{Name: "use_new_agent"}, {Name: "use_inbox_agent"}}},
 	{ID: "kb", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_draft"}, {Name: "use_knowledge"}, {Name: "use_projects"}, {Name: "use_titles"},
 		{Name: "use_meeting_minutes"}, {Name: "use_meeting_answer"}}},
-	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}},
+	{ID: "inbox.triage", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_triage"}, {Name: "use_importance"}, {Name: "use_reply_or_agent"}}, modelParent: "kb"},
 	// "Answering agents' questions" (delegate.go) is a category of its own, so it can run on a stronger model than the triage's (#3029).
 	{ID: "agent.delegate", Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_delegate"}}, modelParent: "inbox.triage"},
 	{ID: PurposeTranslate, Group: "group_default", Kind: "api", Uses: []modelUse{{Name: "use_translate"}}, modelParent: "inbox.triage"},
@@ -577,11 +577,17 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 	return ModelPurpose{}, ErrModelPurposeNotFound
 }
 
-// legacyModelConfig is hub.json's connection by its provider id, with its field-wise inheritance (Hello.Models).
+// legacyModelConfig reads the connection from the merged manager config and hello, before any purpose overrides.
 func (s *Component) legacyModelConfig(ctx context.Context, id string) ai.Config {
 	m := s.host.Hello(ctx).Models
 	c := m.AI
 	switch id {
+	case "legacy.kb":
+		if m.KBAI != nil {
+			return m.KBAI.Over(c)
+		}
+		// KB historically falls back to the raw triage connection. Effective triage now follows KB.
+		fallthrough
 	case "legacy.triage":
 		if m.TriageAI != nil {
 			c = m.TriageAI.Over(c)
@@ -589,12 +595,6 @@ func (s *Component) legacyModelConfig(ctx context.Context, id string) ai.Config 
 	case "legacy.judge":
 		if m.JudgeAI != nil {
 			c = m.JudgeAI.Over(c)
-		}
-	case "legacy.kb":
-		if m.KBAI != nil {
-			c = m.KBAI.Over(c)
-		} else {
-			c = s.legacyModelConfig(ctx, "legacy.triage")
 		}
 	}
 	return c

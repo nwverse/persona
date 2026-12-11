@@ -17,11 +17,13 @@ import { cx } from "../ui/atoms";
 import { StatusMark } from "../ui/StatusMark";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SidebarFooterLink } from "./SidebarRows";
+import { NAV_CONVERSATION_DIRECTION_DETAILS } from "./sidebar-placements";
 import { ConversationAgentRow, TreeTodoRows } from "./SidebarTree";
 
 interface SidebarDirectionFiledProps {
   directionId: string;
   hasTasks: boolean;
+  showDirectionDetails?: boolean;
   sessions: readonly DirectionFiledSession[];
   agentSessions: readonly Session[];
   reg: RegFn;
@@ -34,6 +36,7 @@ const NO_CONVERSATIONS: readonly Session[] = [];
 const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
   directionId,
   hasTasks,
+  showDirectionDetails = true,
   sessions,
   agentSessions,
   reg,
@@ -91,20 +94,23 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
           })}
         </div>
       )}
-      <SidebarFooterLink
-        ref={reg(viewAllKey)}
-        href={href(detailRoute)}
-        onClick={go(detailRoute)}
-        onMouseEnter={() => hover(viewAllKey)}
-        data-direction-view-all={directionId}
-        align="branch"
-        label={t("external-sources.direction_details")}
-      />
+      {showDirectionDetails && (
+        <SidebarFooterLink
+          ref={reg(viewAllKey)}
+          href={href(detailRoute)}
+          onClick={go(detailRoute)}
+          onMouseEnter={() => hover(viewAllKey)}
+          data-direction-view-all={directionId}
+          data-ui-placement={NAV_CONVERSATION_DIRECTION_DETAILS}
+          align="branch"
+          label={t("external-sources.direction_details")}
+        />
+      )}
     </>
   );
 });
 
-export default function SidebarDirectionContents({ node, mode, agentSessions, showDetailLink, reg, hover, go, onNavigate }: Pick<SidebarDirectionFiledProps, "agentSessions" | "reg" | "hover" | "go"> & { node: Direction; mode: "pinned" | "main" | "conversation"; showDetailLink: boolean; onNavigate?: () => void }) {
+export default function SidebarDirectionContents({ node, mode, agentSessions, showDetailLink, showDirectionDetails = true, reg, hover, go, onNavigate }: Pick<SidebarDirectionFiledProps, "agentSessions" | "reg" | "hover" | "go"> & { node: Direction; mode: "pinned" | "main" | "conversation"; showDetailLink: boolean; showDirectionDetails?: boolean; onNavigate?: () => void }) {
   const { todos, direct } = useMemo(() => {
     const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
     const placed = new Set<string>();
@@ -120,6 +126,6 @@ export default function SidebarDirectionContents({ node, mode, agentSessions, sh
       <TreeTodoRows key={td.key} td={td} alignDirectionEnd={mode === "pinned"} activeKey="" onNavigate={onNavigate} {...row} />
     ))}
     {direct.map(({ key, session }) => <ConversationAgentRow key={key} session={session} {...row} />)}
-    {showDetailLink && <SidebarDirectionFiled directionId={node.id} hasTasks={todos.length > 0} sessions={node.sessions ?? []} agentSessions={agentSessions} reg={reg} hover={hover} go={go} />}
+    {showDetailLink && <SidebarDirectionFiled directionId={node.id} hasTasks={todos.length > 0} showDirectionDetails={showDirectionDetails} sessions={node.sessions ?? []} agentSessions={agentSessions} reg={reg} hover={hover} go={go} />}
   </>;
 }
