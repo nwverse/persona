@@ -370,10 +370,12 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(34);
+    expect(WORKBENCH_REGIONS.length).toBe(36);
     for (const id of [
+      "core/navigation.sidebar-hover-card",
       "core/navigation.sidebar-agents",
       "core/navigation.sidebar-footer",
+      "core/usage.popover",
       "core/files.browser-toolbar",
       "core/files.workspace-tabs",
       "core/terminal.history-and-pane-actions",
@@ -442,7 +444,38 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/navigation.conversation-status-counts": "pinned",
       "core/navigation.conversation-hover-card": "pinned",
       "core/navigation.conversation-view-all": "pinned",
+      "core/navigation.conversation-pinned-section": "pinned",
+      "core/navigation.conversation-tag-groups": "pinned",
+      "core/navigation.conversation-waiting-section": "pinned",
+      "core/navigation.conversation-recent-section": "pinned",
+      "core/navigation.conversation-direction-todos": "pinned",
+      "core/navigation.conversation-direction-details": "pinned",
+      "core/navigation.conversation-row-todo-tag": "pinned",
+      "core/navigation.conversation-row-machine": "pinned",
+      "core/navigation.conversation-row-origin": "pinned",
+      "core/navigation.conversation-row-timestamp": "pinned",
+      "core/navigation.conversation-row-secondary-hints": "pinned",
     });
+    const hoverCardRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-hover-card")!;
+    expect(hoverCardRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility])).toEqual([
+      ["core/navigation.hover-preview", "pinned"],
+      ["core/navigation.hover-chips", "pinned"],
+      ["core/navigation.hover-activity", "pinned"],
+      ["core/navigation.hover-machine", "pinned"],
+      ["core/navigation.hover-workspace", "pinned"],
+      ["core/navigation.hover-branch", "pinned"],
+      ["core/navigation.hover-source", "pinned"],
+      ["core/navigation.hover-todo", "pinned"],
+    ]);
+    const usagePopoverRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/usage.popover")!;
+    expect(usagePopoverRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
+      ["core/usage.refresh", "pinned"],
+      ["core/usage.view-toggle", "pinned"],
+      ["core/usage.scale-toggle", "pinned"],
+      ["core/usage.pinned-bar", "pinned"],
+      ["core/usage.reset-timeline", "pinned"],
+      ["core/usage.unconnected", "pinned"],
+    ]);
     const sidebarAgentsRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-agents")!;
     expect(sidebarAgentsRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
       ["core/navigation.sidebar-agents-section", "pinned"],
@@ -949,12 +982,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 34 public regions + 1 assistant-private Saved Prompts region;
+    // Non-fullscreen Feed shows all 36 public regions + 1 assistant-private Saved Prompts region;
     // filter to "agents" narrows to 5 regions, and "workspace" narrows to 15 regions
     // (Overview Cards, Overview Header, File Browser, Workspace Tabs, File Toolbar, File Preview,
     // Terminal Actions, Inbox Filter Bar, Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar,
     // Schedules, Devices, Spaces, Web Preview)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(35);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(37);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -2748,5 +2781,169 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(layoutHistoryStore.getEntries(scope)).toHaveLength(0);
     expect(reopened.querySelector('[data-testid="uil-history-empty"]')).not.toBeNull();
+  });
+
+  it("renders Phase 8-1 sidebar sections/metadata, Hover Card preview, and Usage Popover preview with atomic inline Quick-Edit PATCHes", async () => {
+    const webEntry = (id: string, visibility: UIPlacementVisibility) => ({
+      id: uIPlacementID(id),
+      visibility,
+      binding: { hosts: ["web"] as ("web")[] },
+    });
+    const phase8Snap: PublicPlacements = {
+      layout: {
+        owner: OWNER,
+        revision: uIPlacementRevision("rev-p8-1"),
+        baseline: [
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
+            scope: uIPlacementScope("global"),
+            limit: 5,
+            entries: [
+              webEntry("core/navigation.conversation-display", "pinned"),
+              webEntry("core/navigation.conversation-create", "pinned"),
+            ],
+          },
+        ],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "digest-p8-1",
+        baseline: [
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
+            scope: uIPlacementScope("global"),
+            limit: 5,
+            entries: [
+              webEntry("core/navigation.conversation-display", "pinned"),
+              webEntry("core/navigation.conversation-create", "pinned"),
+              webEntry("core/navigation.conversation-status-counts", "pinned"),
+              webEntry("core/navigation.conversation-hover-card", "pinned"),
+              webEntry("core/navigation.conversation-view-all", "pinned"),
+              webEntry("core/navigation.conversation-pinned-section", "pinned"),
+              webEntry("core/navigation.conversation-tag-groups", "pinned"),
+              webEntry("core/navigation.conversation-waiting-section", "pinned"),
+              webEntry("core/navigation.conversation-recent-section", "pinned"),
+              webEntry("core/navigation.conversation-direction-todos", "pinned"),
+              webEntry("core/navigation.conversation-direction-details", "pinned"),
+              webEntry("core/navigation.conversation-row-todo-tag", "pinned"),
+              webEntry("core/navigation.conversation-row-machine", "pinned"),
+              webEntry("core/navigation.conversation-row-origin", "pinned"),
+              webEntry("core/navigation.conversation-row-timestamp", "pinned"),
+              webEntry("core/navigation.conversation-row-secondary-hints", "pinned"),
+            ],
+          },
+          {
+            region_id: uIPlacementRegionID("core/navigation.sidebar-hover-card"),
+            scope: uIPlacementScope("global"),
+            entries: [
+              webEntry("core/navigation.hover-preview", "pinned"),
+              webEntry("core/navigation.hover-chips", "pinned"),
+              webEntry("core/navigation.hover-activity", "pinned"),
+              webEntry("core/navigation.hover-machine", "pinned"),
+              webEntry("core/navigation.hover-workspace", "pinned"),
+              webEntry("core/navigation.hover-branch", "pinned"),
+              webEntry("core/navigation.hover-source", "pinned"),
+              webEntry("core/navigation.hover-todo", "pinned"),
+            ],
+          },
+          {
+            region_id: uIPlacementRegionID("core/usage.popover"),
+            scope: uIPlacementScope("global"),
+            entries: [
+              webEntry("core/usage.refresh", "pinned"),
+              webEntry("core/usage.view-toggle", "pinned"),
+              webEntry("core/usage.scale-toggle", "pinned"),
+              webEntry("core/usage.pinned-bar", "pinned"),
+              webEntry("core/usage.reset-timeline", "pinned"),
+              webEntry("core/usage.unconnected", "pinned"),
+            ],
+          },
+        ],
+      },
+    };
+
+    const patches: UIPlacementPatch[] = [];
+    await seedLivePlacements(phase8Snap, (patch) => {
+      patches.push(patch);
+      return Response.json({
+        layout: {
+          ...phase8Snap.layout,
+          revision: uIPlacementRevision(`rev-p8-${patches.length + 1}`),
+        },
+        recommendation: phase8Snap.recommendation,
+      });
+    });
+
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush(12);
+
+    // 1. All 11 new sidebar-conversations elements render in the 1:1 sidebar preview.
+    for (const id of [
+      "core/navigation.conversation-pinned-section",
+      "core/navigation.conversation-tag-groups",
+      "core/navigation.conversation-waiting-section",
+      "core/navigation.conversation-recent-section",
+      "core/navigation.conversation-direction-todos",
+      "core/navigation.conversation-direction-details",
+      "core/navigation.conversation-row-todo-tag",
+      "core/navigation.conversation-row-machine",
+      "core/navigation.conversation-row-origin",
+      "core/navigation.conversation-row-timestamp",
+      "core/navigation.conversation-row-secondary-hints",
+    ]) {
+      expect(host.querySelector(`[data-ui-placement="${id}"]`), `preview renders ${id}`).not.toBeNull();
+    }
+
+    // 2. Clicking the Hover Card trigger reveals the 1:1 hover card preview and inline Quick-Edit popover,
+    //    and hiding an unadopted entry emits atomic [adopt_recommendation, set_visibility].
+    const hoverTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-hover-card-trigger"]')!;
+    expect(hoverTrigger).not.toBeNull();
+    await act(async () => hoverTrigger.click());
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-hover-card"]')).not.toBeNull();
+    const hoverPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(hoverPop.dataset.popoverRegion).toBe("core/navigation.sidebar-hover-card");
+    await act(async () => {
+      hoverPop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/navigation.hover-branch:hidden"]')!.click();
+    });
+    await flush();
+    expect(patches).toHaveLength(1);
+    expect(patches[0].operations[0]).toMatchObject({
+      op: "adopt_recommendation",
+      confirmed: [{ target: { region_id: "core/navigation.sidebar-hover-card", id: "core/navigation.hover-branch" }, leaf: "binding" }],
+    });
+    expect(patches[0].operations[1]).toMatchObject({
+      op: "set_visibility",
+      target: { region_id: "core/navigation.sidebar-hover-card", scope: "web:regular", id: "core/navigation.hover-branch" },
+      visibility: "hidden",
+    });
+    for (const op of patches[0].operations) assertValidWireOp(op);
+
+    // 3. Clicking the Usage Popover trigger reveals the 1:1 Usage Popover preview and inline Quick-Edit popover,
+    //    and hiding an unadopted entry emits atomic [adopt_recommendation, set_visibility].
+    const usageTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-usage-popover-trigger"]')!;
+    expect(usageTrigger).not.toBeNull();
+    await act(async () => usageTrigger.click());
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-usage-popover"]')).not.toBeNull();
+    const usagePop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(usagePop.dataset.popoverRegion).toBe("core/usage.popover");
+    await act(async () => {
+      usagePop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/usage.reset-timeline:hidden"]')!.click();
+    });
+    await flush();
+    expect(patches).toHaveLength(2);
+    expect(patches[1].operations[0]).toMatchObject({
+      op: "adopt_recommendation",
+      confirmed: [{ target: { region_id: "core/usage.popover", id: "core/usage.reset-timeline" }, leaf: "binding" }],
+    });
+    expect(patches[1].operations[1]).toMatchObject({
+      op: "set_visibility",
+      target: { region_id: "core/usage.popover", scope: "web:regular", id: "core/usage.reset-timeline" },
+      visibility: "hidden",
+    });
+    for (const op of patches[1].operations) assertValidWireOp(op);
   });
 });

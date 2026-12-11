@@ -9,6 +9,7 @@ import { useAgentRowStyle } from "../lib/agents-display";
 import { activityOf, backgroundWaiting, baseName, externalLink, sessionDisplayTab, sessionTitle, sessionTitleDetail, stateOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
 import { useSidebarRowDisplay } from "../lib/sidebar-display";
+import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
@@ -71,6 +72,22 @@ import { deliverySummary } from "../lib/undelivered";
 import { ListLoading } from "../ui/ListError";
 import { spaceLabel } from "../lib/space-name";
 import { directionHint, type LeaderCounts } from "../lib/direction-names";
+import {
+  DEFAULT_SIDEBAR_CONVERSATIONS,
+  effectiveSidebarRowDisplay,
+  NAV_CONVERSATION_ROW_MACHINE,
+  NAV_CONVERSATION_ROW_ORIGIN,
+  NAV_CONVERSATION_ROW_SECONDARY_HINTS,
+  NAV_CONVERSATION_ROW_TIMESTAMP,
+  NAV_CONVERSATION_ROW_TODO_TAG,
+  type ProjectedSidebarConversations,
+} from "./sidebar-placements";
+
+export const SidebarConversationsPlacementContext = createContext<ProjectedSidebarConversations>(DEFAULT_SIDEBAR_CONVERSATIONS);
+
+export function useSidebarConversationsPlacement(): ProjectedSidebarConversations {
+  return useContext(SidebarConversationsPlacementContext);
+}
 
 function UnseenResultMark({ small = false }: { small?: boolean }) {
   const label = t("sidebar.unseen_result");
@@ -98,7 +115,9 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const execMachine = useStore((store) =>
     main && isSwitchedMachine(main, store.assistant?.machine_id) ? machineWithHub(executionMachineId(main), store.machines) : "",
   );
-  const rowDisplay = useSidebarRowDisplay();
+  const convPlacement = useSidebarConversationsPlacement();
+  const localRowDisplay = useSidebarRowDisplay();
+  const rowDisplay = effectiveSidebarRowDisplay(localRowDisplay, convPlacement);
   const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
   const description = [t("sidebar.persona_main"), treeEnabled && busy && stateName("working"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
@@ -123,7 +142,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       : ownMark && <span aria-hidden className="flex shrink-0"><StatusMark state={ownMark} /></span>;
     const treeTrailing = hint
       ? <span className={cx("min-w-0 shrink-[20] truncate text-submeta tabular-nums", pending > 0 ? "font-medium text-status-needs-ink" : "text-ink-3")}>{hint}</span>
-      : rowDisplay.timestamp && main?.updated_at && <When at={main.updated_at} className="shrink-0 whitespace-nowrap text-submeta text-ink-3" />;
+      : rowDisplay.timestamp && main?.updated_at && <When at={main.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className="shrink-0 whitespace-nowrap text-submeta text-ink-3" />;
     const anchor = (
       <a
         ref={reg ? reg("persona") : undefined}
@@ -154,6 +173,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
         {rowDisplay.machineBadge && execMachine && main && (
           <span
             data-execution-machine={main.execution_machine_id}
+            data-ui-placement={NAV_CONVERSATION_ROW_MACHINE}
             title={t("chat-chatview.running_on_computer", { computer: execMachine })}
             // the title keeps its room (--row-title-min); the capsule shrinks first, then leaves the line in a narrow column
             className="max-w-24 shrink-0 truncate rounded-full bg-field px-1.5 py-0.5 text-label text-ink-3 @max-[320px]:hidden"
@@ -163,7 +183,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
         )}
         {treeEnabled ? treeTrailing : classicTrailing}
         {rowDisplay.secondaryHints && unarchivedCount !== undefined && unarchivedCount >= 0 && (
-          <span className="shrink-0 text-submeta tabular-nums text-ink-3" title={t("sidebar.unarchived_chat_count", { count: unarchivedCount })}>{unarchivedCount}</span>
+          <span data-ui-placement={NAV_CONVERSATION_ROW_SECONDARY_HINTS} className="shrink-0 text-submeta tabular-nums text-ink-3" title={t("sidebar.unarchived_chat_count", { count: unarchivedCount })}>{unarchivedCount}</span>
         )}
       </a>
     );
@@ -663,7 +683,11 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // item at the row's end gives way first (`asideItemsGiveWay` below), and the machine capsule shrinks. Without a floor
   // a title sized `flex-1 … min-w-0` (basis 0) was squeezed to 0px — a blank row — by the shrink-0 capsule, counts and
   // time, even at the default width when a row ran on another computer (the owner's screenshot, 2026-12-07).
-  const compactChatHint = !showState && Boolean(hintFull && hint);
+  // The narrow touch drawer's variant below (the hint keeps its words, the title's floor drops) belongs to the opt-in
+  // conversation tree (#29760). With the switch off the row stays classic: the title keeps ROW_TITLE_MIN and the hint
+  // gives way first (#15507).
+  const conversationTree = useSidebarConversationTreeEnabled();
+  const compactChatHint = conversationTree && !showState && Boolean(hintFull && hint);
   const titleMin = cx(ROW_TITLE_MIN, compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:min-w-8");
   // A narrow drawer keeps actionable words intact and lets a long title take the remaining room.
   const titleFirst = tail ? cx("basis-auto", compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:basis-0") : undefined;
@@ -685,7 +709,9 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // a Persona chat's row (the sidebar's chat mark, the same on every row): no mark before its title, its working arc or
   // unread dot at the end as an Agent row's state
   const chatRow = !showState && icon === "chat";
-  const rowDisplay = useSidebarRowDisplay();
+  const convPlacement = useSidebarConversationsPlacement();
+  const localRowDisplay = useSidebarRowDisplay();
+  const rowDisplay = effectiveSidebarRowDisplay(localRowDisplay, convPlacement);
   const isConvRow = !showState;
   const execMachine = useStore((st) =>
     chatRow && isSwitchedMachine(s, st.assistant?.machine_id) ? machineWithHub(executionMachineId(s), st.machines) : "",
@@ -949,8 +975,9 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         </span>
       )}
       {host && <span className={cx("shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3", aside, asideItemsGiveWay)}>{host}</span>}
-      {(!isConvRow || rowDisplay.secondaryHints) && showTodoTag && !thin && s.todo && (
+      {convPlacement.showRowTodoTag && (!isConvRow || rowDisplay.secondaryHints) && showTodoTag && !thin && s.todo && (
         <span
+          data-ui-placement={NAV_CONVERSATION_ROW_TODO_TAG}
           className={cx("flex shrink-0 items-center justify-center rounded bg-hover px-1 py-0.5 text-ink-3", aside, asideItemsGiveWay)}
           title={t("sidebar.todo_tag", { title: s.todo.title })}
           aria-label={t("sidebar.todo_tag", { title: s.todo.title })}
@@ -962,6 +989,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {(!isConvRow || rowDisplay.machineBadge) && execMachine && (
         <span
           data-execution-machine={s.execution_machine_id}
+          data-ui-placement={NAV_CONVERSATION_ROW_MACHINE}
           title={t("chat-chatview.running_on_computer", { computer: execMachine })}
           // the capsule is the first to give way (the title and the count stay)
           className={cx("max-w-24 shrink-0 truncate rounded-full bg-field px-1.5 py-0.5 text-label text-ink-3", aside, capsuleGiveWay)}
@@ -969,10 +997,10 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {execMachine}
         </span>
       )}
-      {(!isConvRow || rowDisplay.originMark) && origin && <OriginMark origin={origin} size={16} className={cx(aside, asideItemsGiveWay)} session={s} />}
+      {(!isConvRow || rowDisplay.originMark) && origin && <OriginMark origin={origin} size={16} placementId={NAV_CONVERSATION_ROW_ORIGIN} className={cx(aside, asideItemsGiveWay)} session={s} />}
       {/* the row's ⋯ takes the end on hover: what is there steps aside instead of showing half under it */}
       {(!isConvRow || rowDisplay.secondaryHints) && tail && (
-        <span data-conversation-hint={compactChatHint || undefined} className={cx(
+        <span data-conversation-hint={compactChatHint || undefined} data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined} className={cx(
           hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
           compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
           "text-[11px] text-ink-3", hintAside, asideItemsGiveWay,
@@ -991,7 +1019,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {pendingBadge}
         </span>
       ) : pendingBadge}
-      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
+      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
     </RowTag>
   );
   // 常驻 rows keep their counts on hover (#6214): the ⋯ lives in a reserved end slot that fades in instead of an
