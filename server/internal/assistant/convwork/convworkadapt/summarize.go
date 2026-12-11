@@ -69,15 +69,21 @@ func Decorate(sessions []proto.Session, now time.Time, todos func(func(Record)))
 	}
 }
 
+// noBucket reports a unit the summary leaves out.
+func noBucket() (convwork.Bucket, bool) {
+	var b convwork.Bucket
+	return b, false
+}
+
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
 func todoBucket(t Record, now time.Time) (convwork.Bucket, bool) {
 	if t.CancelledAt != nil || t.DoneBy == "cancelled" {
-		return convwork.Bucket{}, false
+		return noBucket()
 	}
 	if t.DoneAt != nil {
 		if !recent(*t.DoneAt, now) {
-			return convwork.Bucket{}, false
+			return noBucket()
 		}
 		if t.StartError != "" {
 			return convwork.BucketFailed(), true
@@ -92,7 +98,7 @@ func todoBucket(t Record, now time.Time) (convwork.Bucket, bool) {
 		case assistantwire.WaitUser:
 			return convwork.BucketNeedsYou(), true
 		case assistantwire.WaitExternal, assistantwire.WaitDependency, assistantwire.WaitDate:
-			return convwork.Bucket{}, false // a known non-user wait is not running
+			return noBucket() // a known non-user wait is not running
 		}
 	}
 	return convwork.BucketRunning(), true
@@ -109,7 +115,7 @@ func subagentBucket(a proto.Subagent, now time.Time) (convwork.Bucket, bool) {
 		at = a.StartedAt
 	}
 	if !recent(at, now) {
-		return convwork.Bucket{}, false
+		return noBucket()
 	}
 	return convwork.BucketDoneRecent(), true
 }
@@ -127,7 +133,7 @@ func workflowBucket(w proto.Workflow, now time.Time) (convwork.Bucket, bool) {
 		at = w.StartedAt
 	}
 	if !recent(at, now) {
-		return convwork.Bucket{}, false
+		return noBucket()
 	}
 	switch w.Status {
 	case proto.WorkflowFailed, proto.WorkflowKilled:
@@ -135,7 +141,7 @@ func workflowBucket(w proto.Workflow, now time.Time) (convwork.Bucket, bool) {
 	case proto.WorkflowCompleted:
 		return convwork.BucketDoneRecent(), true
 	default:
-		return convwork.Bucket{}, false
+		return noBucket()
 	}
 }
 
@@ -145,11 +151,11 @@ func backgroundBucket(t proto.BackgroundTask, s *proto.Session) (convwork.Bucket
 	switch t.Kind {
 	case proto.BackgroundTaskKindAgent:
 		if len(s.Subagents) > 0 {
-			return convwork.Bucket{}, false
+			return noBucket()
 		}
 	case proto.BackgroundTaskKindWorkflow:
 		if len(s.Workflows) > 0 {
-			return convwork.Bucket{}, false
+			return noBucket()
 		}
 	}
 	return convwork.BucketRunning(), true

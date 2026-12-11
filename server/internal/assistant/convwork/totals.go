@@ -2,14 +2,14 @@ package convwork
 
 import "github.com/nwverse/persona/server/internal/domainkit/defect"
 
-// Count is one bucket's number of units. Its zero is zero; only Add moves it to the next value.
-type Count struct{ n int }
+// Count is one bucket's number of units. The zero Count is zero, a real count; only Add moves it to the next value.
+type Count struct{ count int }
 
 // Wire is the number for the wire adapter. It returns the field itself, as the domain rules require of a Wire method.
-func (c Count) Wire() int { return c.n }
+func (c Count) Wire() int { return c.count }
 
 // next is c plus one.
-func (c Count) next() Count { return Count{n: c.n + 1} }
+func (c Count) next() Count { return Count{count: c.count + 1} }
 
 // Totals is the conversation's four counts. The zero Totals is a valid summary with no child work.
 type Totals struct {

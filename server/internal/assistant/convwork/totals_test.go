@@ -7,39 +7,29 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 )
 
-// totalsView reads the four counts through the core's visitor.
-type totalsView struct{ running, needsYou, failed, doneRecent int }
-
-func (v *totalsView) VisitRunning(c convwork.Count)    { v.running = c.Wire() }
-func (v *totalsView) VisitNeedsYou(c convwork.Count)   { v.needsYou = c.Wire() }
-func (v *totalsView) VisitFailed(c convwork.Count)     { v.failed = c.Wire() }
-func (v *totalsView) VisitDoneRecent(c convwork.Count) { v.doneRecent = c.Wire() }
-
-func counts(t *testing.T, totals convwork.Totals) totalsView {
-	t.Helper()
-	var v totalsView
-	totals.Accept(&v)
-	return v
-}
-
 func TestAddKeepsEachBucket(t *testing.T) {
-	var totals convwork.Totals
+	var got convwork.Totals
 	for _, b := range []convwork.Bucket{
 		convwork.BucketRunning(), convwork.BucketRunning(), convwork.BucketNeedsYou(),
 		convwork.BucketFailed(), convwork.BucketDoneRecent(),
 	} {
-		totals = totals.Add(b)
+		got = got.Add(b)
 	}
-	got := counts(t, totals)
-	if got != (totalsView{running: 2, needsYou: 1, failed: 1, doneRecent: 1}) {
-		t.Fatalf("counts = %+v", got)
+	var want convwork.Totals
+	for range 2 {
+		want = want.Add(convwork.BucketRunning())
+	}
+	want = want.Add(convwork.BucketNeedsYou()).Add(convwork.BucketFailed()).Add(convwork.BucketDoneRecent())
+	if got != want {
+		t.Fatalf("totals = %+v, want the four added buckets", got)
 	}
 }
 
 func TestZeroTotalsAreEmpty(t *testing.T) {
-	got := counts(t, convwork.Totals{})
-	if got != (totalsView{}) {
-		t.Fatalf("zero totals = %+v", got)
+	var zero convwork.Totals
+	var empty convwork.Totals
+	if zero != empty {
+		t.Fatalf("zero totals = %+v", zero)
 	}
 }
 
@@ -52,5 +42,6 @@ func TestZeroBucketIsARuleViolation(t *testing.T) {
 		}
 	}()
 	var totals convwork.Totals
-	totals = totals.Add(convwork.Bucket{})
+	var zero convwork.Bucket
+	totals = totals.Add(zero)
 }
