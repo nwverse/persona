@@ -302,6 +302,11 @@ var movedClusters = []struct {
 		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
+	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
+	// read, checked and laid over the hello, with the project review's section. managerjson_wire.go (the root's names
+	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
+	// through BusHub or the Service keep ownconfig_test.go.
+	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
