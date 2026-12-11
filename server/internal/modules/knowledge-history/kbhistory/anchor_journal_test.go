@@ -204,6 +204,10 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 			t.Fatalf("torn append did not grow the file: before=%d after=%d", info.Size(), tornInfo.Size())
 		}
 
+		beforeLoad, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		got, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatalf("a torn tail must be ignored: %v", err)
@@ -214,12 +218,12 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if !got.needsCompact {
 			t.Fatal("a torn tail must ask the next writer to compact")
 		}
-		unchanged, err := os.Stat(path)
+		afterLoad, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if unchanged.Size() != tornInfo.Size() {
-			t.Fatalf("read-only load changed the file: before=%d after=%d", tornInfo.Size(), unchanged.Size())
+		if !bytes.Equal(afterLoad, beforeLoad) {
+			t.Fatal("load changed the file bytes while reading a torn tail")
 		}
 
 		got.Years[0].Periods[0].Cursor = "after-recovery"
@@ -250,7 +254,13 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if err := os.Truncate(path, info.Size()-1); err != nil {
 			t.Fatal(err)
 		}
-		unterminatedSize := info.Size() - 1
+		if err := os.Truncate(path, info.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+		beforeLoad, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		got, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatal(err)
@@ -261,12 +271,12 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if !got.needsCompact {
 			t.Fatal("a missing final newline must ask the next writer to compact")
 		}
-		unchanged, err := os.Stat(path)
+		afterLoad, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if unchanged.Size() != unterminatedSize {
-			t.Fatalf("read-only load repaired the newline: before=%d after=%d", unterminatedSize, unchanged.Size())
+		if !bytes.Equal(afterLoad, beforeLoad) {
+			t.Fatal("load changed the file bytes while reading an unterminated final record")
 		}
 		got.Years[0].Periods[0].Cursor = "next-batch"
 		saveAnchorJournalTestCache(t, data, got, 2)
