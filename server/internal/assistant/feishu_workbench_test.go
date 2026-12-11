@@ -521,6 +521,7 @@ func TestWorkbenchScheduledTaskNoticeKeepsItsKind(t *testing.T) {
 func TestWorkbenchInboxCardFilesAnItem(t *testing.T) {
 	needsLarkLayer(t)
 	e := newWorkbenchEnv(t, workbenchOnFeatures)
+	e.s.inboxReady(context.Background())
 	now := time.Now()
 	e.s.inbox.mu.Lock()
 	if e.s.inbox.items == nil {
