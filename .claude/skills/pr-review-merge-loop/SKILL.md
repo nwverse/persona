@@ -111,6 +111,8 @@ python3 -I <trusted-checkout>/.claude/skills/pr-review-merge-loop/scripts/test_h
 python3 -I <trusted-checkout>/scripts/operations/test_pr_watch.py -v
 ```
 
+The helper suite is written for the Linux maintainer host that runs the watcher and Herdr scopes: the resource-limit case exercises `RLIMIT_AS` and CPU affinity, which are Linux-only and are skipped elsewhere. The interactive result-validation cases need the `jsonschema` package (`pip install -r <trusted-checkout>/scripts/ci/requirements.txt`); without it they skip rather than fail. On macOS the path assertions resolve `/var` to `/private/var`, which the suite accounts for.
+
 ## Start or reuse the continuous loop
 
 For a requested foreground loop, omit `--once` and `--dry-run`:
