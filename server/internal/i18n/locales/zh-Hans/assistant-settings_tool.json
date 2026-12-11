@@ -448,5 +448,7 @@
   "change_discovered_opt_in_disable": "在 {machine} 上停用已发现外部启动器 {launcher}（{details}）。停用后任务规划、Agent 启动与健康检查不再使用它。",
   "discovered_opt_in_source_runtime_socket": "运行时接口",
   "discovered_opt_in_source_shell_path": "Shell/PATH",
-  "discovered_opt_in_source_desktop_app": "桌面应用"
+  "discovered_opt_in_source_desktop_app": "桌面应用",
+  "title_cross_space_borrow": "允许主对话临时借阅隐私空间",
+  "change_cross_space_borrow": "允许主对话临时借阅隐私空间：{before} → {after}"
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -1575,6 +1576,9 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 		transcriptReadOptions
 	}
 	_ = json.Unmarshal(args, &a)
+	if text, handled, err := s.borrow().Read(ctx, self, args); handled { // borrow_space (#29609)
+		return text, err
+	}
 	if _, err := textfmt.NormalizeTranscriptMode(a.Mode); err != nil {
 		return "", err
 	}
@@ -2125,6 +2129,43 @@ func (s *Service) confirmCrossSpaceMutation(ctx context.Context, self string, ta
 		return nil
 	}
 	return s.confirmOutboundOrErr(ctx, "", self, target.MachineID, target.SessionID, tool, text, summary, args, nothing)
+}
+
+// borrowHost is spaceborrow's Host: a private space's one-time, read-only borrow by the owner's own main turn (#29609).
+type borrowHost struct{ *Service }
+
+func (s *Service) borrow() spaceborrow.Borrow { return spaceborrow.New(borrowHost{s}) }
+
+func (s *Service) borrowArgs(ctx context.Context, tools []proto.Tool) []proto.Tool {
+	return spaceborrow.WithArgs(tools, borrowHost{s}.Enabled(ctx))
+}
+
+func (h borrowHost) Enabled(ctx context.Context) bool {
+	return *cmp.Or(h.settings(ctx).CrossSpaceBorrow, new(false))
+}
+
+func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) {
+	cfg := h.settings(ctx)
+	_, aside := ctx.Value(asideCallerKey{}).(asideCallerRef)
+	if self == "" || self != cfg.Main || aside || toolSetOf(ctx) != "" || interactionOrigin(ctx) == OriginInbox || isOutwardReader(ctx) {
+		return "", false
+	}
+	machine := h.directionMachine(ctx, cfg, self)
+	_, guest, err := h.guestOf(ctx, machine, self)
+	return machine, machine != "" && err == nil && !guest
+}
+
+func (h borrowHost) Isolated(ctx context.Context, space string) bool {
+	return h.trackPolicy(ctx, space).DenyMainRead
+}
+
+func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Session {
+	list, _ := h.conversations(ctx, false, space)
+	return list
+}
+
+func (h borrowHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+	return h.ask(withCard(ctx, cardSecretForm), ix)
 }
 
 func (s *Service) accessibleConversation(ctx context.Context, self, id string) (proto.Session, error) {

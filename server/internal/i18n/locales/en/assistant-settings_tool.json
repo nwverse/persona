@@ -448,5 +448,7 @@
   "change_discovered_opt_in_disable": "Disable discovered external launcher {launcher} on {machine} ({details}). Stops task planning, Agent starts, and health checks from using it.",
   "discovered_opt_in_source_runtime_socket": "runtime socket",
   "discovered_opt_in_source_shell_path": "shell/PATH",
-  "discovered_opt_in_source_desktop_app": "desktop app"
+  "discovered_opt_in_source_desktop_app": "desktop app",
+  "title_cross_space_borrow": "Let the main conversation borrow from private spaces",
+  "change_cross_space_borrow": "“Let the main conversation borrow from private spaces”: {before} → {after}"
 }
