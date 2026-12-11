@@ -114,14 +114,20 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
     if (this.closed || packet.data.byteLength === 0) return;
     if (!this.ensureConfigured()) return;
     const entry = { stamp: packet.stamp, epoch: this.epoch };
+    if (this.pending.length >= MAX_PENDING_AUDIO) {
+      // A stalled decoder: drop what is in flight rather than let a discarded entry shift every later output.
+      this.recordFailure();
+      this.reset();
+      if (!this.ensureConfigured()) return;
+      entry.epoch = this.epoch;
+    }
     this.pending.push(entry);
-    if (this.pending.length > MAX_PENDING_AUDIO) this.pending.shift();
     try {
       this.decoder!.decode({ type: "key", timestamp: packet.stamp.ptsUs, data: packet.data });
     } catch {
-      this.pending.pop();
+      // The reset below discards everything in flight: their pending entries must go with it.
       this.recordFailure();
-      this.resetDecoder();
+      this.reset();
     }
   }
 
@@ -185,8 +191,9 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
       if (this.closed || from !== this.decoder) return;
       // WebCodecs AudioDecoder for Opus outputs strictly FIFO in arrival order and in Chrome stamps
       // AudioData.timestamp from firstInput + cumulative decoded frames (with occasional -1 us rounding)
-      // rather than echoing packet.stamp.ptsUs, so match outputs to pending packets in arrival order.
-      const meta = this.takePending();
+      // rather than echoing packet.stamp.ptsUs. Take an exact timestamp match when present (resyncing a
+      // browser that echoes timestamps if it ever drops an output silently), else fall back to the head.
+      const meta = this.takePending(data.timestamp);
       if (!meta || meta.epoch !== this.epoch) return;
       const samples = extractMonoFloat32(data);
       const rate = data.sampleRate || AVATAR_OPUS_SAMPLE_RATE;
@@ -202,12 +209,20 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
     }
   }
 
-  private takePending(): { stamp: AvatarMediaStamp; epoch: number } | undefined {
-    while (this.pending.length > 0) {
-      const head = this.pending.shift()!;
-      if (head.epoch === this.epoch) return head;
+  private takePending(timestamp: number): { stamp: AvatarMediaStamp; epoch: number } | undefined {
+    while (this.pending.length > 0 && this.pending[0]!.epoch !== this.epoch) {
+      this.pending.shift();
     }
-    return undefined;
+    if (this.pending.length === 0) return undefined;
+    if (Number.isFinite(timestamp)) {
+      const idx = this.pending.findIndex((e) => e.epoch === this.epoch && e.stamp.ptsUs === timestamp);
+      if (idx >= 0) {
+        const hit = this.pending[idx]!;
+        this.pending.splice(0, idx + 1);
+        return hit;
+      }
+    }
+    return this.pending.shift();
   }
 
   private handleError(from: OpusDecoderLike): void {

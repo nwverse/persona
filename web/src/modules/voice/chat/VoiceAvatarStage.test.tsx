@@ -122,6 +122,8 @@ describe("VoiceAvatarStage", () => {
     expect(stage).not.toBeNull();
     expect(stage.getAttribute("data-avatar-showing")).toBe("false");
     expect(stageHost.querySelector('[data-testid="voice-avatar-fallback"]')?.className).toContain("opacity-100");
+    // Expanded fallback stays focused on the centered orb without duplicating VoiceBar's status text.
+    expect(stageHost.querySelector('[data-testid="voice-avatar-fallback"]')?.textContent).toBe("");
     // Stage's fallback orb is decorative (a span, never a button) so only VoiceBar exposes the "Interrupt the voice" button.
     const stageOrb = stageHost.querySelector('[data-testid="voice-orb"]')!;
     expect(stageOrb.tagName).toBe("SPAN");

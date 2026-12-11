@@ -263,6 +263,13 @@ function Announce({ line, ended }: { line: BarLine; ended: boolean }) {
   return <span role="status" className="sr-only">{said}</span>;
 }
 
+/** Subtle token radial backdrop shared by the avatar fallback square in the main stage and PiP window. */
+export function avatarFallbackBackdrop(dim: boolean): string {
+  return dim
+    ? "radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--ink-3) 8%, var(--inset)) 0%, var(--inset) 74%)"
+    : "radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--ai) 13%, var(--inset)) 0%, var(--inset) 74%)";
+}
+
 /**
  * The orb: the voice's or the microphone's level as a halo, a turning arc while connecting or while the conversation
  * works. While the voice speaks it is the "Interrupt the voice" button (it stops the voice, never the agent); otherwise

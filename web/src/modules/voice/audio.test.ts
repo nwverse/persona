@@ -105,6 +105,7 @@ class FakeContext {
   closed = false;
   sampleRate: number;
   currentTime = 0;
+  outputLatency = 0;
   destination = new FakeNode("destination");
   made: FakeNode[] = [];
   sources: FakeBufferSource[] = [];
@@ -600,5 +601,27 @@ describe("BrowserVoiceAudio reply playback", () => {
     expect(Math.abs(playerTimeOf(4_900_000, 4.9) - 4900 - 130)).toBeLessThanOrEqual(1);
 
     dec.close();
+  });
+
+  it("retains enough avatar playhead marks for reported outputLatency up to 2 s", () => {
+    for (const lat of [0, 0.45, 0.95, 1.2, 1.5, 1.9]) {
+      const player = new FakeContext();
+      player.outputLatency = lat;
+      const audio = new BrowserVoiceAudio(24000, { capture: new FakeContext(), player } as never);
+      audio.reply(true);
+      let hits = 0;
+      let samples = 0;
+      for (let t = 0; t < 4000; t += 20) {
+        player.currentTime = t / 1000;
+        vi.advanceTimersByTime(20);
+        audio.playFloat(new Float32Array(960).fill(0.2) as Float32Array<ArrayBuffer>, 48000, { gen: 1, ptsUs: t * 1000 });
+        if (t >= 2500) {
+          samples++;
+          if (audio.playhead() !== null) hits++;
+        }
+      }
+      expect(hits, `outputLatency=${lat}s`).toBe(samples);
+      audio.stop();
+    }
   });
 });

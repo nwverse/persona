@@ -311,8 +311,9 @@ export class BrowserVoiceAudio implements VoiceAudio {
   /**
    * Returns the player time for a stamped chunk that follows a DTX pause (30 ms..2 s) in the same reply generation,
    * provided that anchored time is still safely ahead of `now + LEAD_S`. When an earlier late burst pushed the
-   * anchor well ahead of the reply cushion (`REPLY_CUSHION_S + LEAD_S`), trims the excess at the next silence so
-   * latency recovers instead of ratcheting for the rest of the reply.
+   * anchor well ahead of the reply cushion (`REPLY_CUSHION_S + LEAD_S`), trims the excess on a pause long enough
+   * to absorb it (at least the excess minus the reply cushion) so latency recovers instead of ratcheting for the
+   * rest of the reply.
    */
   private anchoredStart(stamp: AvatarMediaStamp | undefined, now: number): number | null {
     if (!stamp || !this.lastMark || this.lastMark.gen !== stamp.gen) return null;
@@ -344,8 +345,9 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.spans.push({ start: at, end: this.next, level: meterLevel(rmsOf(samples)) });
     if (this.spans.length > 400) this.spans.splice(0, this.spans.length - 400);
     if (stamp) {
-      // Keep recently played marks for 1 s so outputLatency subtraction can still resolve the heard position.
-      const keepFrom = now - 1;
+      // Keep recently played marks for max(1 s, outputLatency + 0.5 s) so outputLatency subtraction
+      // (which accepts values up to 2 s) still resolves the heard position during continuous speech.
+      const keepFrom = now - Math.max(1, this.outputLatency() + 0.5);
       if (this.marks.length > 0 && this.marks[0]!.end < keepFrom) {
         this.marks = this.marks.filter((m) => m.end >= keepFrom);
       }

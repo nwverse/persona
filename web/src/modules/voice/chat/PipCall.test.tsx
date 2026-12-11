@@ -8,7 +8,12 @@ import { PipCall } from "./PipCall";
 
 const snap = vi.hoisted(() => ({ value: null as unknown }));
 vi.mock("../calls", () => ({ useVoiceSnapshot: () => snap.value }));
-vi.mock("./VoiceBar", () => ({ VoiceOrb: ({ phase }: { phase: string }) => <span data-testid="voice-orb" data-orb={phase} /> }));
+vi.mock("./VoiceBar", () => ({
+  avatarFallbackBackdrop: (dim: boolean) => (dim ? "dim-backdrop" : "live-backdrop"),
+  VoiceOrb: ({ phase, variant }: { phase: string; variant?: string }) => (
+    <span data-testid="voice-orb" data-orb={phase} data-variant={variant ?? "bar"} />
+  ),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -110,6 +115,7 @@ describe("the small call window", () => {
     snap.value = { ...live(false), avatarNegotiated: true, avatarState: "live", avatarShowing: true, avatarEnabled: true };
     act(() => root.render(<PipCall o={{ call: call as never, label: "Persona", since: Date.now(), end: () => {} }} win={win as never} />));
     expect(host.querySelector('[data-testid="voice-pip"]')?.getAttribute("data-pip-layout")).toBe("avatar-strip");
+    expect(host.querySelector('[data-testid="voice-orb"]')?.getAttribute("data-variant")).toBe("stage");
     const stripCanvas = host.querySelector('[data-testid="voice-pip-avatar-canvas"]')!;
     expect(stripCanvas.getAttribute("role")).toBe("img");
     expect(setAvatarSurface).toHaveBeenLastCalledWith("pip", true, stripCanvas, win);

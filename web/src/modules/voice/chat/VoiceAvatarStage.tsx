@@ -14,7 +14,7 @@ import { Icon } from "../../../ui/icons";
 import type { OrbPhase } from "../bar-line";
 import { useVoiceSnapshot } from "../calls";
 import type { VoiceConversation } from "../conversation";
-import { VoiceOrb } from "./VoiceBar";
+import { avatarFallbackBackdrop, VoiceOrb } from "./VoiceBar";
 
 function useReducedMotion(call: VoiceConversation): boolean {
   const [reduced, setReduced] = useState(() =>
@@ -242,22 +242,14 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
               data-testid="voice-avatar-fallback"
               aria-hidden={showing || undefined}
               className={cx(
-                "absolute inset-0 flex flex-col items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                compact ? "gap-1 p-2" : "gap-3 p-5",
+                "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
                 showing ? "pointer-events-none opacity-0" : "opacity-100",
               )}
-              style={{
-                background: dim
-                  ? "radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--ink-3) 8%, var(--inset)) 0%, var(--inset) 74%)"
-                  : "radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--ai) 13%, var(--inset)) 0%, var(--inset) 74%)",
-              }}
+              style={{ background: avatarFallbackBackdrop(dim) }}
             >
               <div className="w-[56%] max-w-[168px]">
                 <VoiceOrb call={call} phase={phase} variant="stage" decorative />
               </div>
-              <span className={cx("max-w-full truncate px-2 font-medium text-ink-2", compact ? "text-submeta" : "text-meta")}>
-                {statusText}
-              </span>
             </div>
             {/* Live 512x512 H.264 canvas drawn aspect-fit; fades cleanly over the orb once frames arrive. */}
             <canvas

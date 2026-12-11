@@ -36,21 +36,28 @@ export const AVATAR_PROBE_TIMEOUT_MS = 300;
 
 let cachedDefault: boolean | null = null;
 let inFlightDefault: Promise<boolean> | null = null;
+let pendingProbe: Promise<boolean> | null = null;
+let cacheEpoch = 0;
 
 /** Checks whether the browser supports WebCodecs H.264 Annex-B video and Opus audio decoding, bounded by `timeoutMs`. */
 export function probeAvatarCodecs(env?: AvatarProbeEnv, timeoutMs = AVATAR_PROBE_TIMEOUT_MS): Promise<boolean> {
-  if (env) return runProbeWithTimeout(env, timeoutMs).then((r) => r.supported);
+  if (env) return raceProbeTimeout(runProbeSafe(env), timeoutMs);
   if (cachedDefault !== null) return Promise.resolve(cachedDefault);
   if (inFlightDefault) return inFlightDefault;
-  const run = runProbeWithTimeout(defaultProbeEnv(), timeoutMs)
-    .then((r) => {
-      // Cache only settled browser answers; never lock out the avatar for the whole page on a transient timeout.
-      if (!r.timedOut) cachedDefault = r.supported;
-      return r.supported;
-    })
-    .finally(() => {
-      if (inFlightDefault === run) inFlightDefault = null;
-    });
+  const epoch = cacheEpoch;
+  const prior = pendingProbe;
+  const probe = runProbeSafe(defaultProbeEnv()).then((supported) => {
+    // Cache the browser's answer whenever it settles, even if an earlier call timed out waiting for it;
+    // a timeout itself is never cached as unsupported.
+    if (cacheEpoch === epoch && cachedDefault === null) cachedDefault = supported;
+    if (pendingProbe === probe) pendingProbe = null;
+    return supported;
+  });
+  pendingProbe = probe;
+  const target = prior ? Promise.race([prior, probe]) : probe;
+  const run = raceProbeTimeout(target, timeoutMs).finally(() => {
+    if (inFlightDefault === run) inFlightDefault = null;
+  });
   inFlightDefault = run;
   return run;
 }
@@ -59,22 +66,23 @@ export function probeAvatarCodecs(env?: AvatarProbeEnv, timeoutMs = AVATAR_PROBE
 export function resetAvatarProbeCache(): void {
   cachedDefault = null;
   inFlightDefault = null;
+  pendingProbe = null;
+  cacheEpoch++;
 }
 
-function runProbeWithTimeout(env: AvatarProbeEnv, timeoutMs: number): Promise<{ supported: boolean; timedOut: boolean }> {
+function runProbeSafe(env: AvatarProbeEnv): Promise<boolean> {
   if (!env.secure || !env.videoDecoder || !env.audioDecoder || env.hasChunks === false) {
-    return Promise.resolve({ supported: false, timedOut: false });
+    return Promise.resolve(false);
   }
+  return runProbe(env).catch(() => false);
+}
+
+function raceProbeTimeout(probe: Promise<boolean>, timeoutMs: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<{ supported: boolean; timedOut: boolean }>((resolve) => {
-    timer = setTimeout(() => resolve({ supported: false, timedOut: true }), Math.max(0, timeoutMs));
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
   });
-  return Promise.race([
-    runProbe(env)
-      .then((supported) => ({ supported, timedOut: false }))
-      .catch(() => ({ supported: false, timedOut: false })),
-    timeout,
-  ]).finally(() => {
+  return Promise.race([probe, timeout]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);
   });
 }

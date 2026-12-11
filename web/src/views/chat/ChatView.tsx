@@ -4135,10 +4135,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
 
   const [assistantDecisionCardShown, setAssistantDecisionCardShown] = useState(false);
-  const waitingCardOpen = !picker && !composerLockedByHistory && (
-    (!showDecision && stacked.length > 0) ||
+  const decisionCardOpen =
     (showDecision && !noCardRoom && Boolean(decisionTodo)) ||
-    (Boolean(assistant) && assistantDecisionCardShown && (turnSplit.turn.length > 0 || taskDecisions.length > 0))
+    (Boolean(assistant) && assistantDecisionCardShown && (turnSplit.turn.length > 0 || taskDecisions.length > 0));
+  const waitingCardOpen = !picker && !composerLockedByHistory && (
+    (!showDecision && stacked.length > 0) || decisionCardOpen
   );
   const dockMax = dockMaxHeight({ compact: compactDock, commandInSlot, waitingCardOpen });
 
@@ -4324,11 +4325,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return sidebarLocateTarget({ mid: targetMid, sid: targetSid, assistant, main: isMain });
   }, [chrome, session?.machine_id, session?.session_id, mid, sid, assistant, isMain]);
 
-  const stageCardOpen = !picker && !composerLockedByHistory && (
-    (!showDecision && stacked.length > 0 && (!short || cardField || pendingCardOpen)) ||
-    (showDecision && !noCardRoom && Boolean(decisionTodo)) ||
-    (Boolean(assistant) && assistantDecisionCardShown && (turnSplit.turn.length > 0 || taskDecisions.length > 0))
-  );
+  const stageCardOpen = waitingCardOpen && (decisionCardOpen || !short || cardField || pendingCardOpen);
   const stageCompact = compactDock && (stageCardOpen || keyboard || cardField);
   const syncStageScroll = useCallback(() => {
     const sc = scroller.current;

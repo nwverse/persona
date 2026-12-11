@@ -12,7 +12,7 @@ import { barStatus } from "../bar-line";
 import { useVoiceSnapshot } from "../calls";
 import { liveClock } from "../live-clock";
 import type { Outside } from "../outside";
-import { VoiceOrb } from "./VoiceBar";
+import { avatarFallbackBackdrop, VoiceOrb } from "./VoiceBar";
 
 /** Minimum PiP window height (CSS px) to stack a large square or tall audio card above the control strip. */
 export const PIP_TALL_MIN_HEIGHT = 160;
@@ -85,6 +85,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   const status = barStatus({ phase: snap.phase, link: snap.link, muted: snap.muted, working: false, tool: snap.tools.at(-1)?.label });
   const showing = Boolean(snap.avatarShowing);
   const tall = winHeight >= PIP_TALL_MIN_HEIGHT;
+  const dim = status.orb === "muted" || status.orb === "paused" || status.orb === "ended";
 
   const muteBtn = (
     <button
@@ -166,11 +167,14 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
             data-testid="voice-pip-avatar-fallback"
             aria-hidden={showing || undefined}
             className={cx(
-              "absolute inset-0 flex items-center justify-center bg-inset transition-opacity duration-200 ease-out motion-reduce:transition-none",
+              "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
               showing ? "pointer-events-none opacity-0" : "opacity-100",
             )}
+            style={{ background: avatarFallbackBackdrop(dim) }}
           >
-            <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
+            <div className="w-[68%]">
+              <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
+            </div>
           </div>
           <canvas
             ref={setCanvasEl}
@@ -212,11 +216,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
                 "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
                 showing ? "pointer-events-none opacity-0" : "opacity-100",
               )}
-              style={{
-                background: status.orb === "muted" || status.orb === "paused" || status.orb === "ended"
-                  ? "radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--ink-3) 8%, var(--inset)) 0%, var(--inset) 74%)"
-                  : "radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--ai) 13%, var(--inset)) 0%, var(--inset) 74%)",
-              }}
+              style={{ background: avatarFallbackBackdrop(dim) }}
             >
               <div className="w-[56%] max-w-[144px]">
                 <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />

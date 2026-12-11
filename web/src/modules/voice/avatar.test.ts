@@ -355,6 +355,58 @@ describe("WebCodecs avatar codec probe", () => {
       vi.useRealTimers();
     }
   });
+
+  it("caches a slow probe's settled answer even after the first call timed out waiting for it", async () => {
+    vi.useFakeTimers();
+    const g = globalThis as Record<string, unknown>;
+    const origSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext");
+    const origVD = g.VideoDecoder;
+    const origAD = g.AudioDecoder;
+    const origEVC = g.EncodedVideoChunk;
+    const origEAC = g.EncodedAudioChunk;
+    let videoCalls = 0;
+    let audioCalls = 0;
+    resetAvatarProbeCache();
+    try {
+      Object.defineProperty(globalThis, "isSecureContext", { configurable: true, value: true });
+      g.EncodedVideoChunk = function () {};
+      g.EncodedAudioChunk = function () {};
+      g.VideoDecoder = {
+        isConfigSupported: () => {
+          videoCalls++;
+          return new Promise((resolve) => setTimeout(() => resolve({ supported: true }), 120));
+        },
+      };
+      g.AudioDecoder = {
+        isConfigSupported: () => {
+          audioCalls++;
+          return new Promise((resolve) => setTimeout(() => resolve({ supported: true }), 120));
+        },
+      };
+
+      // First call times out at 50 ms (returns false without caching a timeout as unsupported).
+      const first = probeAvatarCodecs(undefined, 50);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await first).toBe(false);
+
+      // Underlying probe finishes at ~240 ms and caches `true`.
+      await vi.advanceTimersByTimeAsync(250);
+
+      // Second call gets the cached `true` immediately without re-probing or waiting another timeout.
+      expect(await probeAvatarCodecs(undefined, 50)).toBe(true);
+      expect(videoCalls).toBe(1);
+      expect(audioCalls).toBe(1);
+    } finally {
+      resetAvatarProbeCache();
+      if (origSecure) Object.defineProperty(globalThis, "isSecureContext", origSecure);
+      else delete g.isSecureContext;
+      g.VideoDecoder = origVD;
+      g.AudioDecoder = origAD;
+      g.EncodedVideoChunk = origEVC;
+      g.EncodedAudioChunk = origEAC;
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ── 3. Audio-clock frame scheduler ──
