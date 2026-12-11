@@ -330,6 +330,11 @@ var movedClusters = []struct {
 	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
 	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
 	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
+	// The calls going on now on the owner's devices (#7891, #21320): the registry, its routes, the review meeting's call
+	// the urgent calls register and the sweep. livecalls_wire.go (the Host with the apps' live_calls message, the alias
+	// of the registry the Service keeps, and the forwarders service.go and urgentcall_wire.go call) matches no prefix;
+	// the root's integration tests keep their file's name.
+	{"assistant", "assistant/livecalls", []string{"live_calls"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
