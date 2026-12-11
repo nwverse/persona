@@ -355,6 +355,10 @@ var movedClusters = []struct {
 	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
 	// keep their file's name.
 	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
+	// The start routes (#7891): GET /api/v1/assistant/worker-presets (the Agent presets a computer can start, which
+	// the root's agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
+	// beside the launchers and tiers they read. Nothing of them stays in the root but the two registrations in New.
+	{"assistant", "assistant/models", []string{"start_preset_routes", "session_start_options"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

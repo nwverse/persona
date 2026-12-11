@@ -17,6 +17,7 @@
 #   package is models now) and the self-import goes; c.host.Models().X is the component's own c.X. The receiver of
 #   the set's functions is the component (c). workerPreset's runs (agent_presets.go) moves with its type as
 #   WorkerPreset.Runs, since Go takes no method on another package's type; it reads only ModelTier.Runs.
+#   MachinePresets' comment names PickerTiers and the root's presetsOn, and WorkSessionStartRoutes gets a comment.
 # - The generated zzstartroutes_wire.go goes (models_wire.go's modelsHost already answers every Host method the set
 #   uses), and the codemod's s.zzstartroutes.X becomes s.models().X: in service.go (StartPresetRoutes and
 #   WorkSessionStartRoutes, at the two lines that registered the routes) and in agent_presets.go (MachinePresets).
