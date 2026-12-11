@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The hub-made next-message suggestion (suggest_next.go, #4644).
+// The hub-made next-message suggestion (suggestnext/suggest_next.go, #4644).
 
 // suggestTest is a fleet with the switch on and a node answering session.items with items; done gets every call's end.
 type suggestTest struct {
