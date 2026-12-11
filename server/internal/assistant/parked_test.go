@@ -93,6 +93,8 @@ func TestParkUntil(t *testing.T) {
 	}
 }
 
+// A parked task stays open and is nobody's to answer: its state and what it waits for are on the to-do, nothing asks
+// the owner, and none of the signals that say work stopped are raised while it is parked.
 func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
@@ -703,9 +705,7 @@ func TestParkedDueCarriesTheRecordedDecisions(t *testing.T) {
 	}
 }
 
-// The decision is stored but the ledger cannot be written as it ends the parking: the request that recorded it
-// succeeds all the same, and the watch ends the parking from the stored decision once the ledger can be written, and
-// tells the supervisor.
+// The watch ends the park and notifies its supervisor once the stored decision can update the ledger.
 func TestDecisionStoredWhileTheLedgerFailsStillEndsTheParking(t *testing.T) {
 	database := &ledgerDown{DB: todoTestDB(t)}
 	s, f, todo := newSupervisedServiceOn(t, overrideDB(database.DB, database))
