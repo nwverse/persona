@@ -243,6 +243,7 @@ type ownerScan struct {
 	at         time.Time  // when the read finished
 	bytes      int64      // estimated bytes kept by the finished scan, for the cache's byte budget
 	expire     *time.Timer
+	expireSeq  uint64
 	done       chan struct{}
 }
 
@@ -558,8 +559,15 @@ func (r *Reader) armExpiryLocked(key ownerScanKey, sc *ownerScan, ttl time.Durat
 	if sc.expire != nil {
 		sc.expire.Stop()
 	}
+	sc.expireSeq++
+	seq := sc.expireSeq
 	sc.expire = time.AfterFunc(ttl, func() {
 		r.mu.Lock()
+		defer r.mu.Unlock()
+		// A renewed handoff has advanced the sequence; its old callback must not remove the new lease.
+		if sc.expireSeq != seq {
+			return
+		}
 		if handoff {
 			if r.handoff[key] == sc {
 				r.removeHandoffLocked(key, sc)
@@ -567,7 +575,6 @@ func (r *Reader) armExpiryLocked(key ownerScanKey, sc *ownerScan, ttl time.Durat
 		} else if r.scans[key] == sc {
 			r.removeScanLocked(key, sc)
 		}
-		r.mu.Unlock()
 	})
 }
 
