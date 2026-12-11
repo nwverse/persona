@@ -1803,7 +1803,8 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
 
     // Crash during proxy.check() on steer must NOT respawn an unconfigured ACP worker.
     await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'turn 2 before crash', assistant: true, client_msg_id: 'cmsg-px-2' })
-    await until('turn 2 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
+    await until('turn 2 is working and its prompt reached ACP', () =>
+      fx.row()?.status === 'working' && fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
     const initsBeforeCrash = fx.calls().filter((c) => c.method === 'initialize').length
 
     proxyEntered = new Promise((r) => { proxyEnteredResolve = r })
