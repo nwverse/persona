@@ -166,60 +166,6 @@ func TestSharedChannelAliases(t *testing.T) {
 	}
 }
 
-// Every change is a rollback point; a rollback restores it (the launchers a change folded in included) and is a point
-// itself, so it can be undone.
-func TestChannelLedgerRollback(t *testing.T) {
-	s, mux := launcherTestService(t)
-	ctx := context.Background()
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"gw-claude","base_url":"https://old.example.com","model":"m1","api_key":"`+fakeKey+`"}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	folded := strings.Replace(testChannel, `"bindings"`, `"replace_launchers":["gw-claude"],"bindings"`, 1)
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", folded); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-claude"); l.ChannelAlias != "gw" {
-		t.Fatalf("gw-claude not folded into the channel: %+v", l)
-	}
-	moved := strings.Replace(testChannel, "https://gw.example.com", "https://new.example.com", 1)
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw?x=1", strings.Replace(moved, `{"base_url"`, `{"revision":2,"base_url"`, 1)); code != 409 {
-		t.Fatalf("a stale revision = %d %s", code, raw)
-	}
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", strings.Replace(moved, `{"base_url"`, `{"revision":1,"base_url"`, 1)); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://new.example.com" {
-		t.Fatalf("after the move: %+v", l)
-	}
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", ""); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://gw.example.com" {
-		t.Fatalf("rolled back: %+v", l)
-	}
-	v, err := s.models().ChannelCatalogView(ctx)
-	if err != nil || v.Revision != 3 || len(v.Rollbacks) != 2 || v.Rollbacks[0].Action != "rollback" {
-		t.Fatalf("ledger = %+v %v", v, err)
-	}
-	// Back to before the channel: gw-claude is the launcher of its own again, its key kept.
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{"revision":`+jsonInt(v.Rollbacks[1].Revision)+`}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	l, ok := s.models().ManagedNamed(ctx, "gw-claude")
-	if !ok || l.ChannelAlias != "" || l.BaseURL != "https://old.example.com" || l.KeySealed == "" {
-		t.Fatalf("gw-claude restored = %+v %v", l, ok)
-	}
-	if _, ok := s.models().ManagedNamed(ctx, "gw-codex"); ok {
-		t.Fatal("the channel's alias outlived the channel")
-	}
-	if code, raw := launcherCall(t, mux, "DELETE", "/api/v1/execution/channels/nope", ""); code != 404 {
-		t.Fatalf("delete unknown = %d %s", code, raw)
-	}
-}
-
 // A channel's own quota source is its aliases' usage pool; an admission group's quota_pool still wins.
 func TestChannelQuotaHeadroom(t *testing.T) {
 	s, d := routingRig(t)

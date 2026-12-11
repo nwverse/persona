@@ -254,3 +254,228 @@ func TestExternalFailureDoesNotTriggerHealthChecks(t *testing.T) {
 		t.Fatal("an arbitrary modelPick struct granted external scope")
 	}
 }
+
+func TestSavedDefaultPlaceholderDoesNotReachExecutionWire(t *testing.T) {
+	s, mux := launcherTestService(t)
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", testChannelM8); code != 200 {
+		t.Fatal(code, raw)
+	}
+	params := map[string]any{"model": "default"}
+	pick := s.WithExecTurn(t.Context(), params, ModelPick{Launcher: "gw-codex", Runtime: "codex", Channel: "gw", Model: "default"})
+	if pick.Model != "" || params["model"] != nil {
+		t.Fatalf("saved placeholder reached send: %+v %+v", pick, params)
+	}
+	params = map[string]any{"model": "default"}
+	s.WithBindingTurn(t.Context(), params, "gw-codex", "default", "")
+	if params["model"] != nil {
+		t.Fatal("legacy binding forwarded a placeholder")
+	}
+}
+
+// Every change is a rollback point; a rollback restores it (the launchers a change folded in included) and is a point
+// itself, so it can be undone.
+func TestChannelLedgerRollback(t *testing.T) {
+	s, mux := launcherTestService(t)
+	ctx := context.Background()
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"gw-claude","base_url":"https://old.example.com","model":"m1","api_key":"`+fakeKey+`"}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	folded := strings.Replace(testChannelM8, `"bindings"`, `"replace_launchers":["gw-claude"],"bindings"`, 1)
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", folded); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, _ := s.ManagedNamed(ctx, "gw-claude"); l.ChannelAlias != "gw" {
+		t.Fatalf("gw-claude not folded into the channel: %+v", l)
+	}
+	moved := strings.Replace(testChannelM8, "https://gw.example.com", "https://new.example.com", 1)
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw?x=1", strings.Replace(moved, `{"base_url"`, `{"revision":2,"base_url"`, 1)); code != 409 {
+		t.Fatalf("a stale revision = %d %s", code, raw)
+	}
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", strings.Replace(moved, `{"base_url"`, `{"revision":1,"base_url"`, 1)); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, _ := s.ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://new.example.com" {
+		t.Fatalf("after the move: %+v", l)
+	}
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", ""); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, _ := s.ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://gw.example.com" {
+		t.Fatalf("rolled back: %+v", l)
+	}
+	v, err := s.ChannelCatalogView(ctx)
+	if err != nil || v.Revision != 3 || len(v.Rollbacks) != 2 || v.Rollbacks[0].Action != "rollback" {
+		t.Fatalf("ledger = %+v %v", v, err)
+	}
+	// Back to before the channel: gw-claude is the launcher of its own again, its key kept.
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{"revision":`+jsonInt(v.Rollbacks[1].Revision)+`}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	l, ok := s.ManagedNamed(ctx, "gw-claude")
+	if !ok || l.ChannelAlias != "" || l.BaseURL != "https://old.example.com" || l.KeySealed == "" {
+		t.Fatalf("gw-claude restored = %+v %v", l, ok)
+	}
+	if _, ok := s.ManagedNamed(ctx, "gw-codex"); ok {
+		t.Fatal("the channel's alias outlived the channel")
+	}
+	if code, raw := launcherCall(t, mux, "DELETE", "/api/v1/execution/channels/nope", ""); code != 404 {
+		t.Fatalf("delete unknown = %d %s", code, raw)
+	}
+}
+
+func TestHealthRecognizesIndividualQuota(t *testing.T) {
+	s, _ := launcherHealthHubOnL2(t, newStorelessService)
+	r := s.RecordHealth(context.Background(), "box", "agy", HealthResult{Err: "API Error: Individual quota reached. Resets in 72h.", Source: HealthSourceCheck})
+	if r.Kind != ErrKindUsageLimit || !r.Unusable() || r.RepairNow() || r.ResetsAt == nil || time.Until(*r.ResetsAt) < 71*time.Hour {
+		t.Fatalf("quota treated as repairable failure: %+v", r)
+	}
+	if ClassifyLauncherError("API Error: 429 quota reached") == ErrKindUsageLimit {
+		t.Fatal("generic gateway quota misclassified")
+	}
+}
+
+func TestTierUnreadableCatalogStaysUnknown(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	f.launcherList = []proto.Launcher{{Name: "fast"}, {Name: "claude"}}
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{
+		"dev": {Launcher: "fast", Model: "m0", Candidates: []TierCandidate{{Launcher: "fast", Model: "m0"}, {Launcher: "claude", Model: "m1"}}},
+	}, nil)
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return nil, errors.New("model list unavailable")
+	})
+	pick, err := s.PickTierCandidate(context.Background(), "dev", TierFacts{Machine: "server"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pick.Candidate != 0 || pick.Checks[0].ModelRejected {
+		t.Fatalf("an unreadable catalog became proof of removal: %+v", pick)
+	}
+}
+
+// Editing or deleting a profile tells the apps, as a switch does.
+func TestProfileEditTellsTheApps(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	if _, err := s.SaveModelProfile(ctx, nil, "custom", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
+		p.Name = "Custom"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTypesB1(f); got != "model_profile" {
+		t.Fatalf("save: %q", got)
+	}
+	if err := s.DeleteModelProfile(ctx, nil, "custom", ProfileActor{Kind: "hub"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTypesB1(f); got != "model_profile model_profile" {
+		t.Fatalf("delete: %q", got)
+	}
+}
+
+func TestModelProfilesInheritedOverridesAndValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		b         assistantwire.ModelBinding
+		want      assistantwire.ModelBinding
+		api       string
+		wantError bool
+	}{
+		{"inherited model", assistantwire.ModelBinding{Model: "test-selected"}, assistantwire.ModelBinding{Provider: "legacy.triage", Model: "test-selected"}, "responses", false},
+		{"inherited effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "responses", false},
+		{"messages effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "messages", false},
+		{"chat effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "chat", false},
+		{"missing provider", assistantwire.ModelBinding{Provider: "launcher.missing", Model: "test-selected"}, assistantwire.ModelBinding{}, "responses", true},
+		{"bad effort", assistantwire.ModelBinding{Effort: "invalid"}, assistantwire.ModelBinding{}, "responses", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, f, st := modelService(t)
+			ctx := context.Background()
+			f.hello.Models.AI = ai.Config{API: tt.api, BaseURL: "https://example.invalid", APIKey: "test-key", Model: "test-original"}
+			storeProfiles(t, st, ModelProfile{ID: "selected", Name: "Selected", Purposes: map[string]assistantwire.ModelBinding{"inbox.triage": tt.b}})
+			before, puts := profileStoreSnapshot(st)
+			_, err := s.ApplyModelProfile(ctx, "selected", ProfileActor{Kind: "hub"})
+			if (err != nil) != tt.wantError {
+				t.Fatalf("switch error: %v", err)
+			}
+			if tt.wantError {
+				requireProfileStoreUnchanged(t, st, before, puts)
+				if eventTypesB1(f) != "" {
+					t.Fatal("failed validation broadcast an event")
+				}
+			} else if r, err := s.ModelRecord(ctx, "inbox.triage"); err != nil || r.Binding != tt.want {
+				t.Fatalf("binding = %+v, want %+v (err=%v)", r, tt.want, err)
+			}
+		})
+	}
+}
+
+func TestAGYPartialQuotaRecoveryNotifiesModelCatalog(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	fail := HealthResult{Agent: "agy", Model: "carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", Source: HealthSourceSession}
+	s.RecordHealth(t.Context(), "l4", "agy", fail)
+	fail.Model = "hydrogen"
+	s.RecordHealth(t.Context(), "l4", "agy", fail)
+	before := strings.Count(eventTypesB1(f), "launcher_health")
+	s.RecordHealth(t.Context(), "l4", "agy", HealthResult{Ok: true, Agent: "agy", Model: "carbon", Source: HealthSourceCheck})
+	if got := strings.Count(eventTypesB1(f), "launcher_health"); got != before+1 {
+		t.Fatalf("partial recovery events %d, want %d", got, before+1)
+	}
+}
+
+func TestChatSaveTierAliasRollbackOnlyKeepsProfileRevision(t *testing.T) {
+	s, f, st := chatAliasFixtureM8(t)
+	ctx := context.Background()
+	profiles := ModelProfiles{Revision: 9, Profiles: []ModelProfile{{ID: "one", Name: "One"}}}
+	launchers := LauncherModels{
+		Model: ProfileValue("sonnet"), SmallModel: ProfileValue("haiku"), SubagentModel: ProfileValue("sonnet"),
+		OpusModel: ProfileValue("haiku"), SonnetModel: ProfileValue("sonnet"), HaikuModel: ProfileValue("haiku"),
+		FableModel: ProfileValue("sonnet"), Effort: ProfileValue("high"),
+	}
+	state := ModelProfileState{Active: "one", Previous: &ModelProfileImage{
+		Purposes:  map[string]assistantwire.ModelBinding{"kb": {Provider: "launcher.chat", Model: "sonnet"}},
+		Launchers: map[string]LauncherModels{"chat": launchers},
+	}}
+	if err := st.PutSettings(ctx, map[string]any{ModelProfilesKey: profiles, ModelProfileStateKey: state}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := clearChatAliasTiersM8(t, s); code != 200 {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	var gotProfiles ModelProfiles
+	if _, err := st.Setting(ctx, ModelProfilesKey, &gotProfiles); err != nil {
+		t.Fatal(err)
+	}
+	if gotProfiles.Revision != 9 {
+		t.Fatalf("rollback-only save changed profile revision to %d", gotProfiles.Revision)
+	}
+	gotState, err := s.ReadModelProfileState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState.Previous.Purposes["kb"].Model != "gw/sonnet" {
+		t.Fatalf("rollback purpose = %+v", gotState.Previous.Purposes["kb"])
+	}
+	modelList := gotState.Previous.Launchers["chat"]
+	for _, field := range LauncherModelFields(&modelList, nil) {
+		if *field.Set == nil {
+			t.Fatalf("%s was cleared", field.Name)
+		}
+		want := "gw/sonnet"
+		if field.Name == "small_model" || field.Name == "opus_model" || field.Name == "haiku_model" {
+			want = "gw/fast"
+		} else if field.Name == "effort" {
+			want = "high"
+		}
+		if **field.Set != want {
+			t.Fatalf("%s = %q, want %q", field.Name, **field.Set, want)
+		}
+	}
+	if eventTypesB1(f) != "model_profile" {
+		t.Fatalf("rollback-only event = %q", eventTypesB1(f))
+	}
+}

@@ -245,43 +245,6 @@ func TestModelProfileSwitchRollbackPreservesSecretsAndNewConversationProfile(t *
 	}
 }
 
-func TestModelProfilesInheritedOverridesAndValidation(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		b         ModelBinding
-		want      ModelBinding
-		api       string
-		wantError bool
-	}{
-		{"inherited model", ModelBinding{Model: "test-selected"}, ModelBinding{Provider: "legacy.triage", Model: "test-selected"}, "responses", false},
-		{"inherited effort", ModelBinding{Effort: "high"}, ModelBinding{Effort: "high"}, "responses", false},
-		{"messages effort", ModelBinding{Effort: "high"}, ModelBinding{Effort: "high"}, "messages", false},
-		{"chat effort", ModelBinding{Effort: "high"}, ModelBinding{Effort: "high"}, "chat", false},
-		{"missing provider", ModelBinding{Provider: "launcher.missing", Model: "test-selected"}, ModelBinding{}, "responses", true},
-		{"bad effort", ModelBinding{Effort: "invalid"}, ModelBinding{}, "responses", true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s, f, st := modelService(t)
-			ctx := context.Background()
-			f.hello.Models.AI = ai.Config{API: tt.api, BaseURL: "https://example.invalid", APIKey: "test-key", Model: "test-original"}
-			storeProfiles(t, st, models.ModelProfile{ID: "selected", Name: "Selected", Purposes: map[string]ModelBinding{"inbox.triage": tt.b}})
-			before, puts := profileStoreSnapshot(st.memStore)
-			_, err := s.models().ApplyModelProfile(ctx, "selected", models.ProfileActor{Kind: "hub"})
-			if (err != nil) != tt.wantError {
-				t.Fatalf("switch error: %v", err)
-			}
-			if tt.wantError {
-				requireProfileStoreUnchanged(t, st.memStore, before, puts)
-				if f.eventTypes() != "" {
-					t.Fatal("failed validation broadcast an event")
-				}
-			} else if r, err := s.models().ModelRecord(ctx, "inbox.triage"); err != nil || r.Binding != tt.want {
-				t.Fatalf("binding = %+v, want %+v (err=%v)", r, tt.want, err)
-			}
-		})
-	}
-}
-
 // profileFailureStore fails one read or the entire atomic batch, without bypassing memStore's atomic behavior.
 type profileFailureStore struct {
 	*memStore
@@ -554,27 +517,6 @@ func TestPresetHostSettingsApproval(t *testing.T) {
 	tier, ok := tierOf(ps, "economy", "agy-work")
 	if !ok || tier.StartHost() != "herdr" {
 		t.Fatalf("saved tier = %+v, want host herdr", tier)
-	}
-}
-
-// Editing or deleting a profile tells the apps, as a switch does.
-func TestProfileEditTellsTheApps(t *testing.T) {
-	s, f, _ := modelService(t)
-	ctx := context.Background()
-	if _, err := s.models().SaveModelProfile(ctx, nil, "custom", models.ProfileActor{Kind: "hub"}, func(p *models.ModelProfile, _ bool) error {
-		p.Name = "Custom"
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.eventTypes(); got != "model_profile" {
-		t.Fatalf("save: %q", got)
-	}
-	if err := s.models().DeleteModelProfile(ctx, nil, "custom", models.ProfileActor{Kind: "hub"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.eventTypes(); got != "model_profile model_profile" {
-		t.Fatalf("delete: %q", got)
 	}
 }
 
