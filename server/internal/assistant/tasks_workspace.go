@@ -264,6 +264,7 @@ func (s *Service) prepareSpaceWorkspace(ctx context.Context, t *PlanTask, dryRun
 	if track, ok := s.trackEntryOf(ctx, t.Workspace.Space); ok {
 		categories, categoriesKnown = track.DefaultCategories, true
 	}
+	categories = append(categories, t.MemoryTopic...)
 	var res nodeproto.SpaceWorkspaceResult
 	callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
