@@ -26849,6 +26849,28 @@
       },
       "extractionState": "manual"
     },
+    "Agent Directory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Directory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント一覧"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 目录"
+          }
+        }
+      }
+    },
     "Agent Engine": {
       "extractionState": "manual",
       "localizations": {
@@ -26868,6 +26890,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agent 引擎"
+          }
+        }
+      }
+    },
+    "Agent Filters": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Filters"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントの絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 筛选"
           }
         }
       }
@@ -26958,6 +27002,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agent プリセット"
+          }
+        }
+      }
+    },
+    "Agent Row Menu": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Row Menu"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントの操作メニュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 操作菜单"
           }
         }
       }
@@ -65098,6 +65164,28 @@
         }
       }
     },
+    "Conversation [Interface Layout]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话"
+          }
+        }
+      }
+    },
     "Conversation [Meeting After]": {
       "localizations": {
         "en": {
@@ -65988,6 +66076,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "拷贝示例"
+          }
+        }
+      }
+    },
+    "Copy Folder Path": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Folder Path"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダのパスをコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制文件夹路径"
+          }
+        }
+      }
+    },
+    "Copy File Path": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy File Path"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルのパスをコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制文件路径"
           }
         }
       }
@@ -79309,6 +79441,28 @@
       },
       "extractionState": "manual"
     },
+    "Delete Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 Agent"
+          }
+        }
+      }
+    },
     "Delete Alarm": {
       "localizations": {
         "en": {
@@ -83275,6 +83429,28 @@
         }
       }
     },
+    "Diff Scope": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diff Scope"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "差分の範囲"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "差异范围"
+          }
+        }
+      }
+    },
     "Diff View": {
       "localizations": {
         "zh-Hans": {
@@ -86959,6 +87135,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "下载压缩包"
+          }
+        }
+      }
+    },
+    "Download Archive Entry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download Archive Entry"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アーカイブの項目をダウンロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载归档条目"
           }
         }
       }
@@ -96656,6 +96854,28 @@
       },
       "extractionState": "manual"
     },
+    "File Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルのプレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件预览"
+          }
+        }
+      }
+    },
     "File [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -97647,6 +97867,28 @@
       },
       "extractionState": "manual"
     },
+    "File Browser": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Browser"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルブラウザ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件浏览器"
+          }
+        }
+      }
+    },
     "File Is Too Large to Open Here": {
       "localizations": {
         "en": {
@@ -98403,6 +98645,28 @@
       },
       "extractionState": "manual"
     },
+    "Filter Archive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filter Archive"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アーカイブを絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "筛选归档条目"
+          }
+        }
+      }
+    },
     "Filter [To-dos Filter]": {
       "extractionState": "manual",
       "localizations": {
@@ -98768,6 +99032,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Find Tasks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find Tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查找任务"
+          }
+        }
+      }
     },
     "Find and Replace": {
       "extractionState": "manual",
@@ -103549,6 +103835,50 @@
         }
       }
     },
+    "Git Changes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Changes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git の変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git 更改"
+          }
+        }
+      }
+    },
+    "Git History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git の履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git 历史记录"
+          }
+        }
+      }
+    },
     "Git on that computer has no name and email to commit with": {
       "extractionState": "manual",
       "localizations": {
@@ -105083,6 +105413,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "グループアクセス"
+          }
+        }
+      }
+    },
+    "Group Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "グループの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分组操作"
           }
         }
       }
@@ -108271,6 +108623,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "History Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "History Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史记录操作"
+          }
+        }
+      }
     },
     "History [Inbox]": {
       "extractionState": "manual",
@@ -112483,6 +112857,28 @@
         }
       }
     },
+    "Inbox Filters": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox Filters"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイの絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱筛选"
+          }
+        }
+      }
+    },
     "Inbox Item…": {
       "localizations": {
         "en": {
@@ -115044,6 +115440,28 @@
       },
       "extractionState": "manual"
     },
+    "Interface Layout": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface Layout"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インターフェイスのレイアウト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面布局"
+          }
+        }
+      }
+    },
     "Interface Style": {
       "localizations": {
         "en": {
@@ -117511,6 +117929,50 @@
       },
       "extractionState": "manual"
     },
+    "Item Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目操作"
+          }
+        }
+      }
+    },
+    "Item Status": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item Status"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目の状態"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目状态"
+          }
+        }
+      }
+    },
     "Item names use only letters, digits and . _ : / - [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -119501,6 +119963,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Keyboard Shortcuts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keyboard Shortcuts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーボードショートカット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键盘快捷键"
+          }
+        }
+      }
     },
     "Keyboard button: type directly; taps go to the terminal": {
       "localizations": {
@@ -124792,6 +125276,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "List Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リストの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "列表控件"
+          }
+        }
+      }
     },
     "List MCP Resources": {
       "localizations": {
@@ -130269,6 +130775,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "会議をマーク"
+          }
+        }
+      }
+    },
+    "Mark Read or Unread": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark Read or Unread"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既読または未読にする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标记为已读或未读"
           }
         }
       }
@@ -138669,6 +139197,28 @@
       },
       "extractionState": "manual"
     },
+    "More Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多操作"
+          }
+        }
+      }
+    },
     "More Actions [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -140622,6 +141172,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Mute or Unmute": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mute or Unmute"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミュートまたは解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "静音或取消静音"
+          }
+        }
+      }
     },
     "Mute repository: owner/name": {
       "localizations": {
@@ -142849,6 +143421,28 @@
       },
       "extractionState": "manual"
     },
+    "New Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規エージェント"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Agent"
+          }
+        }
+      }
+    },
     "New Agent Chat…": {
       "localizations": {
         "en": {
@@ -142959,6 +143553,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "在%@中新建 Agent"
+          }
+        }
+      }
+    },
+    "New Agent in Group": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent in Group"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "グループ内にエージェントを作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在组中新建 Agent"
+          }
+        }
+      }
+    },
+    "New Agent in Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent in Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリー内にエージェントを作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在工作树中新建 Agent"
           }
         }
       }
@@ -166026,6 +166664,28 @@
         }
       }
     },
+    "Open Parent Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Parent Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "親の作業ツリーを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开父工作树"
+          }
+        }
+      }
+    },
     "Open Parent [Agent Menu]": {
       "localizations": {
         "en": {
@@ -166984,6 +167644,28 @@
         }
       }
     },
+    "Open Shell": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Shell"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シェルを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 Shell"
+          }
+        }
+      }
+    },
     "Open Sign-In Page": {
       "localizations": {
         "en": {
@@ -167025,6 +167707,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开来源对话"
+          }
+        }
+      }
+    },
+    "Open Source Item": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Source Item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の項目を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开原始条目"
           }
         }
       }
@@ -167280,6 +167984,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Open Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリーを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开工作树"
+          }
+        }
+      }
     },
     "Open [Candle]": {
       "localizations": {
@@ -180106,6 +180832,28 @@
       },
       "extractionState": "manual"
     },
+    "Pin or Unpin": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pin or Unpin"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピン留めまたは解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置顶或取消置顶"
+          }
+        }
+      }
+    },
     "Pinch to change text size": {
       "localizations": {
         "en": {
@@ -182096,6 +182844,28 @@
         }
       }
     },
+    "Preview Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览控件"
+          }
+        }
+      }
+    },
     "Preview File": {
       "localizations": {
         "en": {
@@ -182138,6 +182908,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览仓库标识"
+          }
+        }
+      }
+    },
+    "Preview Port": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Port"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューのポート"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览端口"
           }
         }
       }
@@ -186115,6 +186907,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Quote in Reply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote in Reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用して返信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用回复"
+          }
+        }
+      }
     },
     "Quoted message [BotMux]": {
       "extractionState": "manual",
@@ -192015,6 +192829,28 @@
         }
       }
     },
+    "Reload Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reload Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューを再読み込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新加载预览"
+          }
+        }
+      }
+    },
     "Reload [Lark Chat Pins View 7bdd5c]": {
       "localizations": {
         "en": {
@@ -194229,6 +195065,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Rename Tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename Tab"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タブ名を変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名标签页"
+          }
+        }
+      }
     },
     "Rename Terminal": {
       "extractionState": "manual",
@@ -197295,6 +198153,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "恢复 %lld 项…"
+          }
+        }
+      }
+    },
+    "Restore Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを復元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复 Agent"
           }
         }
       }
@@ -206833,6 +207713,28 @@
       },
       "extractionState": "manual"
     },
+    "Search Agents": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Agents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索 Agent"
+          }
+        }
+      }
+    },
     "Search Agents [Full Search]": {
       "extractionState": "manual",
       "localizations": {
@@ -206990,6 +207892,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索范围"
+          }
+        }
+      }
+    },
+    "Search Inbox": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Inbox"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索收件箱"
           }
         }
       }
@@ -208480,6 +209404,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "选中「%1$@」整组"
+          }
+        }
+      }
+    },
+    "Select Commit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Commit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コミットを選択"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择提交"
           }
         }
       }
@@ -231843,6 +232789,28 @@
       },
       "extractionState": "manual"
     },
+    "Task Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务操作"
+          }
+        }
+      }
+    },
     "Task Actions [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -233243,6 +234211,50 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Terminal Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminal Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端控件"
+          }
+        }
+      }
+    },
+    "Terminal History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminal History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルの履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端历史记录"
+          }
+        }
+      }
     },
     "Terminal Needs You": {
       "localizations": {
@@ -268354,6 +269366,28 @@
       },
       "extractionState": "manual"
     },
+    "Unlink To-Do": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlink To-Do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-Do のリンクを解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消关联待办"
+          }
+        }
+      }
+    },
     "Unlink [Agent Menu]": {
       "localizations": {
         "en": {
@@ -271962,6 +272996,28 @@
       },
       "extractionState": "manual"
     },
+    "Upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传"
+          }
+        }
+      }
+    },
     "Upload & Publish [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -275157,6 +276213,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "View Mode": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Mode"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示モード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看模式"
+          }
+        }
+      }
     },
     "View Only": {
       "localizations": {
@@ -279485,6 +280563,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Web Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web プレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页预览"
+          }
+        }
+      }
     },
     "Web Publishing Is Not Configured [Web Publishing]": {
       "extractionState": "manual",
@@ -285175,6 +286275,28 @@
       },
       "extractionState": "manual"
     },
+    "Worktree Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリーの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作树操作"
+          }
+        }
+      }
+    },
     "Worktree [Agent Worktree]": {
       "localizations": {
         "en": {
@@ -285355,6 +286477,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Wrap Lines": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wrap Lines"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "行を折り返す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动换行"
+          }
+        }
+      }
     },
     "Wrap Long Lines": {
       "localizations": {
@@ -306023,6 +307167,28 @@
         }
       }
     },
+    "Copy Worktree Name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Worktree Name"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリー名をコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制工作树名称"
+          }
+        }
+      }
+    },
     "Copy [Agent Sharing]": {
       "localizations": {
         "en": {
@@ -309755,6 +310921,28 @@
         }
       }
     },
+    "Board Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Board Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボードの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "看板控件"
+          }
+        }
+      }
+    },
     "Board [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -310054,6 +311242,28 @@
         }
       }
     },
+    "Move to Direction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Direction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向に移動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至方向"
+          }
+        }
+      }
+    },
     "Move to Direction [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -310234,6 +311444,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无未完成任务"
+          }
+        }
+      }
+    },
+    "Open Task Details": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Task Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクの詳細を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开任务详情"
           }
         }
       }

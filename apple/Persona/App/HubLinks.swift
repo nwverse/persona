@@ -38,6 +38,7 @@ final class HubLink: Identifiable {
         scope: Self.placementScope, region: ConversationHeaderPlacement.region,
         additionalRegions: [MessageFooterPlacement.region, ComposerActionPlacement.region]
             + (Self.placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
+            + SecondaryPlacementRegion.registrations(on: Self.placementScope)
     )
     private var placementsCredential: String?
 
