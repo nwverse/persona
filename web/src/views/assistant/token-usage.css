@@ -5,6 +5,19 @@
 .tu-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; padding: 0 4px; }
 @container (min-width: 820px) { .tu-head { min-height: 32px; } }
 
+/* the breakdown card (TokenProjects.tsx UsageBreakdown): the list on the left, the range's kinds and hours on the right;
+   stacked when narrow */
+.tu-break { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+@container (min-width: 900px) {
+  .tu-break { grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr); gap: 0 28px; }
+  .tu-break-side { padding-left: 24px; border-left: 1px solid var(--line); }
+}
+.tu-break-side { min-width: 0; }
+.tu-break-side > * + * { margin-top: 22px; }
+.tu-sub { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.tu-sub > h3 { font-size: var(--text-label); font-weight: 500; color: var(--ink-3); }
+.tu-row-static:hover { background: none; }
+
 .tu-grid { border-radius: 4px; outline: none; }
 .tu-grid:focus-visible, .tc-grid:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .tc-grid { border-radius: 3px; }

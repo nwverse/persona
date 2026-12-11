@@ -6,7 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true, down: false, idle: false, dayParts: true }));
+const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true, down: false, idle: false, dayParts: true, rangeParts: false }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
   return {
@@ -17,6 +17,10 @@ vi.mock("../../lib/api", async (orig) => {
       if (path === "/usage/projects") {
         if (!hub.projects) return Promise.reject(new real.ApiError(404, "not found", {}));
         if (!hub.models) return Promise.resolve({ usage: { zone: "UTC", stored: true, ranges: PROJECT_RANGES_FIXTURE.map(({ models: _, ...r }) => r) } });
+        if (hub.rangeParts) {
+          const parts = { machines: [{ key: "box", name: "Today box", tokens: { cache_read: 100 } }], agents: [{ key: "claude", tokens: { cache_read: 100 } }] };
+          return Promise.resolve({ usage: { zone: "UTC", stored: true, ranges: PROJECT_RANGES_FIXTURE.map((r) => ({ ...r, ...parts })) } });
+        }
         return Promise.resolve({ usage: { zone: "UTC", stored: true, ranges: PROJECT_RANGES_FIXTURE, model_days: MODEL_DAYS_FIXTURE, model_hours: MODEL_HOURS_FIXTURE } });
       }
       if (path.startsWith("/usage/projects/detail")) return Promise.resolve({ usage: PROJECT_DETAIL_FIXTURE });
@@ -153,6 +157,7 @@ beforeEach(() => {
   hub.down = false;
   hub.idle = false;
   hub.dayParts = true;
+  hub.rangeParts = false;
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -184,15 +189,20 @@ describe("TokenUsagePage", () => {
     expect(page.querySelector('[data-tu="tiles"]')).toBeNull();
     expect(page.querySelector('[data-tc-stat="last_7"]')?.textContent).toContain("近 7 天");
     expect(page.querySelector('[data-tc-stat="last_30"]')?.textContent).toContain("近 30 天");
-    for (const s of ["今天", "每天", "最近 7 天 · 每小时", "按电脑 · 最近 7 天", "按 Agent · 最近 7 天", "按类别 · 最近 7 天"]) {
-      expect(text).toContain(s);
-    }
-    expect(text).toContain("Studio");
-    expect(text).toContain("已移除的电脑");
-    expect(text).toContain("Claude Code");
-    expect(text).toContain("Codex");
-    expect(text).toContain("未区分（更新前）");
-    expect(page.querySelectorAll("[data-agent-mark]")).toHaveLength(2); // the not-split row has no mark
+    for (const s of ["今天", "每天", "每小时", "按类别"]) expect(text).toContain(s);
+    // one breakdown card, one range picker: its views (no By project without a project to open), kinds and hours
+    const card = page.querySelector<HTMLElement>('[data-tu="breakdown"]')!;
+    const tabs = () => [...card.querySelectorAll<HTMLButtonElement>("[data-tu-views] button")];
+    expect(tabs().map((b) => b.textContent)).toEqual(["按模型", "按电脑", "按 Agent"]);
+    expect(card.querySelectorAll("[role=radiogroup]")).toHaveLength(1);
+    act(() => tabs()[1].click());
+    expect(card.textContent).toContain("Studio");
+    expect(card.textContent).toContain("已移除的电脑");
+    act(() => tabs()[2].click());
+    expect(card.textContent).toContain("Claude Code");
+    expect(card.textContent).toContain("Codex");
+    expect(card.textContent).toContain("未区分（更新前）");
+    expect(card.querySelectorAll(".tu-break-main [data-agent-mark]")).toHaveLength(2); // the not-split row has no mark
     // the calendar on the page has no totals line, only a picked day's
     expect(page.querySelector("[data-token-calendar-line]")).toBeNull();
     // what the count is and what an hour's square is: behind an ⓘ by their titles, not lines on the page
@@ -211,9 +221,37 @@ describe("TokenUsagePage", () => {
   it("has no By agent from an older hub", async () => {
     hub.agents = false;
     await show(<TokenUsage />);
-    const text = host.textContent ?? "";
-    expect(text).toContain("按电脑 · 最近 7 天");
-    expect(text).not.toContain("按 Agent");
+    const tabs = [...host.querySelectorAll("[data-tu-views] button")].map((b) => b.textContent);
+    expect(tabs).toContain("按电脑");
+    expect(tabs).not.toContain("按 Agent");
+  });
+
+  it("follows one range everywhere: a hub without the range's computers says so for today and shows the week's", async () => {
+    await show(<TokenUsage onProject={() => {}} />);
+    const card = host.querySelector<HTMLElement>('[data-tu="breakdown"]')!;
+    const tab = (name: string) => [...card.querySelectorAll<HTMLButtonElement>("[data-tu-views] button")].find((b) => b.textContent === name)!;
+    const range = (name: string) => [...card.querySelectorAll<HTMLButtonElement>("[role=radio]")].find((b) => b.textContent === name)!;
+    act(() => tab("按电脑").click());
+    expect(card.textContent).toContain("Studio"); // the week: the hours' computers
+    expect(card.querySelectorAll("[data-tu=hours] .tu-grid > span").length).toBe(2 * 24); // the fixture's two days
+    await act(async () => range("今天").click());
+    expect(card.querySelector("[data-tu-range-needs-update]")).not.toBeNull();
+    expect(card.querySelectorAll("[data-tu=hours] .tu-grid > span").length).toBe(24); // today's row alone
+    // by kind is the range's, from the projects' answer
+    expect(card.querySelector("[data-tu=kinds]")?.textContent).toContain("100");
+  });
+
+  it("shows a range's computers and agents when the hub sends them", async () => {
+    hub.rangeParts = true;
+    await show(<TokenUsage onProject={() => {}} />);
+    const card = host.querySelector<HTMLElement>('[data-tu="breakdown"]')!;
+    const range = (name: string) => [...card.querySelectorAll<HTMLButtonElement>("[role=radio]")].find((b) => b.textContent === name)!;
+    await act(async () => range("今天").click());
+    act(() => [...card.querySelectorAll<HTMLButtonElement>("[data-tu-views] button")].find((b) => b.textContent === "按电脑")!.click());
+    expect(card.querySelector("[data-tu-range-needs-update]")).toBeNull();
+    expect(card.textContent).toContain("Today box");
+    act(() => [...card.querySelectorAll<HTMLButtonElement>("[data-tu-views] button")].find((b) => b.textContent === "按 Agent")!.click());
+    expect(card.querySelector(".tu-break-main")?.textContent).toContain("Claude Code");
   });
 
   it("an hour under the pointer or clicked says its tokens", async () => {
@@ -480,11 +518,10 @@ describe("By model (#23284)", () => {
     expect(tip()).toBeNull();
   });
 
-  it("is By project alone from a hub that sends no models", async () => {
+  it("has no By model from a hub that sends no models", async () => {
     hub.models = false;
     await show(<TokenUsage onProject={() => {}} />);
-    expect(section().querySelector("h2 button")).toBeNull();
-    expect(section().querySelector("h2")?.textContent).toBe("按项目");
+    expect([...section().querySelectorAll("[data-tu-views] button")].map((b) => b.textContent)).toEqual(["按项目", "按电脑", "按 Agent"]);
     expect(section().textContent).toContain("acme/app");
   });
 });
