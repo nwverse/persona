@@ -1057,6 +1057,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
 			TodoID            string             `json:"todo_id"`
+			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
@@ -1349,6 +1350,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			a.Cwd = wt.Path
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
+		}
+		if s.settings(sctx).NotesEnabled() && self != "" {
+			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.AgentNotes, params["prompt"].(string))
+			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {

@@ -140,6 +140,8 @@ func TestPromptRuntimeSlimSettings(t *testing.T) {
 		{"conversation_topics_context", func(v Settings) *bool { return v.ConversationTopicsContext }},
 		{"conversation_topics_auto", func(v Settings) *bool { return v.ConversationTopicsAuto }},
 		{"approval_plain_explain", func(v Settings) *bool { return v.ApprovalPlainExplain }},
+		{"agent_notes_dispatch", func(v Settings) *bool { return v.AgentNotesDispatch }},
+		{"agent_background_search", func(v Settings) *bool { return v.AgentBackgroundSearch }},
 	} {
 		t.Run(tc.field, func(t *testing.T) { testOffByDefaultSetting(t, tc.field, tc.saved) })
 	}

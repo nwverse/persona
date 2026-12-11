@@ -238,6 +238,41 @@ test('a stale Agent row cannot toggle the current state or skip destructive conf
   assert.deepEqual(calls, ['agent-a']);
 });
 
+test('project rows place Open and Create Worktree independently of Project Actions in both window classes', () => {
+  const Projects = new Function('secondaryAction', 'tr', stripTypeScriptTypes('class Projects {' +
+    method(component('ProjectsPage'), 'projectActions') + '\n}') + '\nreturn Projects;')(secondaryAction, key => key);
+  const group = 'core/agents.directory-group-actions';
+  const open = 'core/agents.worktree-open';
+  const start = 'core/agents.directory-new-in-group';
+  const create = 'core/agents.worktree-new-child';
+
+  for (const form of windows) {
+    const scope = 'harmony:' + form;
+    let canCreate = true;
+    const tree = { key: 'worktree-a', canStart: true, permits: action => action === 'create' && canCreate };
+    const view = Object.assign(new Projects(), { projectMenuRoots: () => [tree] });
+    const project = (directory = [], worktree = []) => {
+      const snapshot = read([
+        { scope, region_id: 'core/agents.directory-actions', entries: directory },
+        { scope, region_id: 'core/agents.worktree-actions', entries: worktree },
+      ]);
+      view.directoryPlacement = secondaryPlacementLayout(snapshot, form, 'agentDirectory');
+      view.worktreePlacement = secondaryPlacementLayout(snapshot, form, 'worktree');
+      return ['pinned', 'more'].map(position => view.projectActions('project-a', position).map(item => item.id));
+    };
+
+    assert.deepEqual(project(), [[], [group, open, start, create]], form);
+    assert.deepEqual(project([], [{ id: open, visibility: 'pinned' }]), [[open], [group, start, create]], form);
+    assert.deepEqual(project([{ id: group, visibility: 'pinned' }]), [[group], [open, start, create]], form);
+    const hiddenGroup = [{ id: group, visibility: 'hidden' }];
+    assert.deepEqual(project(hiddenGroup), [[], [open, start, create]], form);
+    const worktree = [{ id: open, visibility: 'hidden' }, { id: create, visibility: 'pinned' }];
+    assert.deepEqual(project(hiddenGroup, worktree), [[create], [start]], form);
+    canCreate = false;
+    assert.deepEqual(project(hiddenGroup, worktree), [[], [start]], form);
+  }
+});
+
 test('promoted terminal and worktree removal controls use the existing native confirmation flow', () => {
   const Terminal = new Function(stripTypeScriptTypes('class Terminal {' +
     method(component('HomeTerminalPage'), 'runShellAction') + '\n}') + '\nreturn Terminal;')();
