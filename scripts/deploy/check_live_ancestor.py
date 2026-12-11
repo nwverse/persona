@@ -17,7 +17,15 @@ from typing import Dict, List, Optional, Set, Tuple
 
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 DESCRIBE_HASH_RE = re.compile(r"(?:-g|^)([0-9a-fA-F]{7,40})(-dirty)?-[0-9]{12}$")
-RELEASE_TAG_RE = re.compile(r"^(v[0-9][^\s]*?)(-dirty)?-[0-9]{12}$")
+# An official GitHub release prints the bare semver core the release workflow derived from the tag
+# (${tag#v}, e.g. "0.14.0": no leading v and no build suffix). Direct deploys and release builds may
+# instead keep the leading "v", a "-dirty" marker and/or the 12-digit UTC build suffix. Every form's
+# Git tag is "v" + the core (scripts/ci/desktop-release-gate.sh).
+RELEASE_CORE_RE = re.compile(
+    r"^v?(?P<core>\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)$"
+)
+BUILD_SUFFIX_RE = re.compile(r"-[0-9]{12}$")
+TAG_NAME_RE = re.compile(r"^v[0-9A-Za-z._-]+$")
 DIRTY_VERSION_RE = re.compile(r"-dirty-[0-9]{12}$")
 MAX_LOG_COMMITS = 20
 FETCH_TIMEOUT_SECONDS = 20
@@ -79,6 +87,20 @@ def resolve_tag_commit(repo_dir: str, tag: str) -> Optional[str]:
     return resolve_commit(repo_dir, f"refs/tags/{tag}")
 
 
+def fetch_tag(repo_dir: str, tag: str) -> None:
+    """Fetch one release tag from origin so its commit resolves in a shallow/local-only clone."""
+    if not TAG_NAME_RE.match(tag):
+        return
+    try:
+        git_run(
+            repo_dir,
+            ["fetch", "--no-tags", "--depth=1", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
+            timeout=FETCH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+
+
 def is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
     try:
         res = git_run(repo_dir, ["merge-base", "--is-ancestor", ancestor, descendant])
@@ -122,22 +144,51 @@ def sha_matches_allow(rev: str, allow_tokens: Set[str]) -> Optional[str]:
     return None
 
 
-def resolve_from_version(version: str, repo_dir: str) -> Tuple[str, bool, str]:
+def parse_release_version(version: str) -> Optional[Tuple[str, bool]]:
+    """Map a personad version string to its release tag (with the leading "v") and dirty flag.
+
+    Accepts the forms the build actually reports: the bare official release ("0.14.0", the
+    release workflow's ${tag#v}), that same core with the leading "v" ("v0.14.0"), an optional
+    prerelease ("0.14.0-beta.2"), and any of those with a "-dirty" marker and/or the 12-digit UTC
+    build suffix ("v0.14.0-202612100100", "0.14.0-dirty-202612100100"). Returns None for a
+    non-release version such as a describe string (handled separately) or "dev".
+    """
+    s = (version or "").strip()
+    if not s:
+        return None
+    build = BUILD_SUFFIX_RE.search(s)
+    if build:
+        s = s[: build.start()]
+    dirty = False
+    if s.endswith("-dirty"):
+        dirty = True
+        s = s[: -len("-dirty")]
+    m = RELEASE_CORE_RE.match(s)
+    if not m:
+        return None
+    return "v" + m.group("core"), dirty
+
+
+def resolve_from_version(
+    version: str, repo_dir: str, allow_fetch: bool = False
+) -> Tuple[str, bool, str]:
     ver = (version or "").strip()
     if not ver:
         return "", False, ""
     m = DESCRIBE_HASH_RE.search(ver)
     if m:
         return m.group(1).lower(), bool(m.group(2)), "binary-version"
-    m = RELEASE_TAG_RE.match(ver)
-    if m:
-        tag = m.group(1)
-        dirty = bool(m.group(2))
+    parsed = parse_release_version(ver)
+    if parsed is None:
+        return "", bool(DIRTY_VERSION_RE.search(ver)), ""
+    tag, dirty = parsed
+    commit = resolve_tag_commit(repo_dir, tag)
+    if not commit and allow_fetch:
+        fetch_tag(repo_dir, tag)
         commit = resolve_tag_commit(repo_dir, tag)
-        if commit:
-            return commit, dirty, "binary-version-tag"
-        return "", dirty, ""
-    return "", bool(DIRTY_VERSION_RE.search(ver)), ""
+    if commit:
+        return commit, dirty, "binary-version-tag"
+    return "", dirty, ""
 
 
 def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
@@ -162,16 +213,28 @@ def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
             fields[key] = val.strip()
 
     if not probe_ok:
-        return {"status": "probe_error", "live_rev": "", "live_modified": "unknown", "source": "none"}
+        return {
+            "status": "probe_error", "live_rev": "", "live_modified": "unknown",
+            "source": "none", "live_version": "",
+        }
 
     status = fields.get("STATUS", "")
     if status == "absent":
-        return {"status": "absent", "live_rev": "", "live_modified": "false", "source": "none"}
+        return {
+            "status": "absent", "live_rev": "", "live_modified": "false",
+            "source": "none", "live_version": "",
+        }
     if status != "present":
-        return {"status": "probe_error", "live_rev": "", "live_modified": "unknown", "source": "none"}
+        return {
+            "status": "probe_error", "live_rev": "", "live_modified": "unknown",
+            "source": "none", "live_version": "",
+        }
 
     bin_version = fields.get("BIN_VERSION", "")
     dirty_flag = bool(DIRTY_VERSION_RE.search(bin_version))
+    release_info = parse_release_version(bin_version)
+    if release_info is not None:
+        dirty_flag = dirty_flag or release_info[1]
     go_mod = go_build.get("vcs.modified", "").lower()
     if go_mod == "true":
         dirty_flag = True
@@ -222,6 +285,7 @@ def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
         "live_rev": live_rev,
         "live_modified": live_modified,
         "source": source,
+        "live_version": bin_version,
     }
 
 
@@ -259,7 +323,9 @@ def evaluate(
     norm_rev, rev_dirty = normalize_sha(raw_rev)
     ver_dirty = bool(DIRTY_VERSION_RE.search((live_version or "").strip()))
     if not norm_rev and not raw_rev and live_version:
-        norm_rev, resolved_dirty, _ = resolve_from_version(live_version, repo_dir)
+        norm_rev, resolved_dirty, _ = resolve_from_version(
+            live_version, repo_dir, allow_fetch=not no_fetch
+        )
         ver_dirty = ver_dirty or resolved_dirty
 
     is_dirty = (live_modified or "").strip().lower() == "true" or rev_dirty or ver_dirty
@@ -372,7 +438,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         status = parsed["status"]
         live_rev = parsed["live_rev"]
         live_modified = parsed["live_modified"]
-        live_version = ""
+        # Keep the raw version so evaluate can fetch a release tag parse_probe could not see locally.
+        live_version = parsed.get("live_version", "")
     elif args.absent:
         status = "absent"
         live_rev = ""

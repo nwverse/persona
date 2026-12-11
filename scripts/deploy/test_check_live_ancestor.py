@@ -273,6 +273,131 @@ class CheckLiveAncestorTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 2)
 
+    def test_bare_official_release_version_resolves_to_tag(self):
+        # The GitHub release binary reports the bare "${tag#v}" core with no leading v and no build
+        # suffix (the 0.14.0 incident); the tag is v + that core.
+        self._git(self.repo, "tag", "v0.14.0", self.c_base)
+        for version in ("0.14.0", "v0.14.0", "0.14.0-202612100100", "v0.14.0-202612100100"):
+            parsed = cla.parse_probe(
+                "PERSONA_LIVE_STATUS=present\n"
+                f"PERSONA_LIVE_BIN_VERSION={version}\n"
+                "PERSONA_LIVE_PROBE_OK=1\n",
+                str(self.repo),
+            )
+            self.assertEqual(parsed["live_rev"], self.c_base, version)
+            self.assertEqual(parsed["source"], "binary-version-tag", version)
+            self.assertEqual(parsed["live_version"], version)
+
+    def test_case_dev_build_is_ancestor(self):
+        # Case 1: a development build reports git describe's "-g<hash>-<BUILD>" form; the hash is
+        # read directly and must be an ancestor of HEAD.
+        dev_version = f"v0.14.0-0-g{self.c_base[:10]}-202612100100"
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", dev_version,
+            "--live-modified", "false",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_case_release_ancestor_is_allowed(self):
+        # Case 2: an official release (bare version) whose tag commit is contained in HEAD.
+        self._git(self.repo, "tag", "v0.14.0", self.c_base)
+        probe = (
+            "PERSONA_LIVE_STATUS=present\n"
+            "PERSONA_LIVE_BIN_VERSION=0.14.0\n"
+            "PERSONA_LIVE_PROBE_OK=1\n"
+        )
+        res = self._run_cli("--target", "box-a", "--repo-dir", str(self.repo), "--probe-stdin", stdin_text=probe)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_case_release_not_ancestor_is_refused(self):
+        # Case 3: the release tag points at a commit HEAD does not contain; refuse and name it.
+        self._git(self.repo, "checkout", "-q", "-b", "feat-release", self.c_base)
+        diverged = self._commit(self.repo, "hotfix.txt", "h\n", "release line diverges")
+        self._git(self.repo, "tag", "v9.9.9")
+        self._git(self.repo, "checkout", "-q", "main")
+
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "9.9.9",
+            "--live-modified", "false",
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("not an ancestor of HEAD", res.stderr)
+        self.assertIn("release line diverges", res.stderr)
+        self.assertIn(diverged[:12], res.stderr)
+
+    def test_case_unreadable_commit_fails_closed(self):
+        # Case 4: a present binary whose version names no resolvable release and whose revision is
+        # absent cannot be verified; refuse with the unknown token unless explicitly acknowledged.
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "dev",
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("could not be read", res.stderr)
+        self.assertIn("unknown:box-a", res.stderr)
+        allowed = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "dev",
+            "--no-fetch",
+            "--allow-drop", "unknown:box-a",
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        # A bare release whose tag is absent locally and cannot be fetched is likewise unreadable.
+        missing_tag = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "0.99.0",
+            "--no-fetch",
+        )
+        self.assertEqual(missing_tag.returncode, 2)
+        self.assertIn("unknown:box-a", missing_tag.stderr)
+
+    def test_bare_release_tag_is_fetched_when_missing_locally(self):
+        # The deploy checkout may lack the release tag even though origin has it; the checker fetches
+        # that one tag (and honors --no-fetch by failing closed).
+        peer = self.base / "peer"
+        self._git(self.base, "clone", "-q", str(self.remote), str(peer))
+        self._git(peer, "checkout", "-q", "-b", "rel", self.c_base)
+        self._commit(peer, "rel.txt", "r\n", "release commit on side")
+        self._git(peer, "tag", "v0.15.0")
+        self._git(peer, "push", "-q", "origin", "rel")
+        self._git(peer, "push", "-q", "origin", "v0.15.0")
+        self._git(self.repo, "checkout", "-q", "main")
+        absent = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "refs/tags/v0.15.0"],
+            cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertNotEqual(absent.returncode, 0, "test setup expected the tag to be absent locally")
+
+        # --no-fetch leaves the missing tag unknown rather than guessing.
+        nofetch = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "0.15.0",
+            "--no-fetch",
+        )
+        self.assertEqual(nofetch.returncode, 2)
+        self.assertIn("unknown:box-a", nofetch.stderr)
+
+        # The default run fetches that one tag, then verifies ancestry and refuses the diverged tag.
+        fetched = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "0.15.0",
+        )
+        self.assertEqual(fetched.returncode, 2, fetched.stderr)
+        self.assertIn("not an ancestor of HEAD", fetched.stderr)
+        self.assertIn("release commit on side", fetched.stderr)
+
     def test_prerelease_tag_version_and_dirty_live_version_with_rev(self):
         self._git(self.repo, "tag", "v0.7.0-beta.2", self.c_base)
 
