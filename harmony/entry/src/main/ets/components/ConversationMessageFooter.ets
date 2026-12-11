@@ -14,6 +14,11 @@ export interface MessageActionChoice {
   enabled: boolean;
 }
 
+interface FooterActionRow {
+  action: MessageActionChoice;
+  key: string;
+}
+
 export function translationActionLabel(entry: ReplyTranslationEntry | undefined): string {
   if (entry && entry.running) return tr('reply_translate_stop');
   if (entry && entry.error && !entry.visible) return tr('reply_translate');
@@ -49,6 +54,23 @@ export struct ConversationMessageFooter {
   @Event onRetryTranslation: () => void = () => {};
   @Local private environment: NativeEnvironment = nativeEnvironment;
 
+  @Computed get footerRows(): FooterActionRow[] {
+    return this.actions.map((action: MessageActionChoice): FooterActionRow => ({ action, key: this.actionKey(action) }));
+  }
+
+  private actionKey(action: MessageActionChoice): string {
+    const key = action.id + ':' + action.label + ':' + String(action.enabled);
+    switch (action.id) {
+      case 'core/message.turn-usage': return key + ':' + this.usageLabel;
+      case 'core/message.translate':
+        return key + ':' + translationActionLabel(this.translation) +
+          ':' + String(this.translation?.running) + ':' + String(this.translation?.visible);
+      case 'translation-mode': return key + ':' + String(this.translation?.inPlace);
+      case 'translation-read': return key + ':' + String(this.readingTranslation);
+      default: return key;
+    }
+  }
+
   private translationErrorText(codeOrMessage: string): string {
     const trimmed = (codeOrMessage || '').trim();
     if (!trimmed) return tr('reply_translate_failed');
@@ -61,25 +83,22 @@ export struct ConversationMessageFooter {
     const mapped = trError(trimmed);
     return mapped !== trimmed && mapped !== tr('failed') ? mapped : tr('reply_translate_failed');
   }
-  private translationModeMenuBuilder(entry: ReplyTranslationEntry): CustomBuilder {
-    return (): void => { this.translationModeMenu(entry); };
-  }
-  @Builder translationModeMenu(entry: ReplyTranslationEntry) {
+  @Builder translationModeMenu() {
     Menu() {
       MenuItem({ content: tr('reply_translate_mode_bilingual') })
-        .selected(!entry.inPlace)
+        .selected(this.translation?.inPlace !== true)
         .selectIcon(true)
         .onClick(() => {
           Haptics.selection();
-          entry.setMode('bilingual');
+          this.translation?.setMode('bilingual');
         })
         .id('chat.translate.mode.bilingual')
       MenuItem({ content: tr('reply_translate_mode_translation') })
-        .selected(entry.inPlace)
+        .selected(this.translation?.inPlace === true)
         .selectIcon(true)
         .onClick(() => {
           Haptics.selection();
-          entry.setMode('translation');
+          this.translation?.setMode('translation');
         })
         .id('chat.translate.mode.translation')
     }
@@ -101,8 +120,8 @@ export struct ConversationMessageFooter {
   build() {
     Column({ space: Tokens.fine }) {
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-        ForEach(this.actions, (action: MessageActionChoice) => {
-          if (action.id === 'core/message.translate') {
+        ForEach(this.footerRows, (row: FooterActionRow) => {
+          if (row.action.id === 'core/message.translate') {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               Row({ space: Tokens.spaceXs }) {
                 if (this.translation && this.translation.running) LoadingProgress().width(13).height(13).color(Colors.secondary)
@@ -112,8 +131,8 @@ export struct ConversationMessageFooter {
                 .backgroundColor(this.translation && (this.translation.running || this.translation.visible) ? Colors.selection : Colors.control).borderRadius(Tokens.radiusCapsule)
             }.constraintSize({ minHeight: Tokens.controlBar }).responseRegion(ButtonStyles.barTouchRegion(Tokens.controlBar))
               .backgroundColor(Color.Transparent).padding(0).accessibilityText(translationActionLabel(this.translation))
-              .onClick(() => this.onActivate(action.id)).id('chat.translate.' + this.messageID)
-          } else if (action.id === 'translation-mode' && this.translation) {
+              .onClick(() => this.onActivate(row.action.id)).id('chat.translate.' + this.messageID)
+          } else if (row.action.id === 'translation-mode' && this.translation) {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               Row({ space: 3 }) {
                 this.footerLabel(tr(this.translation.inPlace ? 'reply_translate_mode_translation' : 'reply_translate_mode_bilingual'), Colors.secondary)
@@ -122,8 +141,8 @@ export struct ConversationMessageFooter {
                 .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule)
             }.constraintSize({ minHeight: Tokens.controlBar }).responseRegion(ButtonStyles.barTouchRegion(Tokens.controlBar))
               .backgroundColor(Color.Transparent).padding(0).accessibilityText(tr('reply_translate_mode_menu'))
-              .bindMenu(this.translationModeMenuBuilder(this.translation)).id('chat.translate.mode.' + this.messageID)
-          } else if (action.id === 'translation-read' && this.translation) {
+              .bindMenu(this.translationModeMenu).id('chat.translate.mode.' + this.messageID)
+          } else if (row.action.id === 'translation-read' && this.translation) {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph($r('sys.symbol.speaker_wave_2')).fontSize('13vp').fontColor([this.readingTranslation ? Colors.link : Colors.secondary]).accessibilityLevel('no')
@@ -133,7 +152,7 @@ export struct ConversationMessageFooter {
             }.constraintSize({ minHeight: Tokens.controlBar }).backgroundColor(Color.Transparent).padding(0)
               .accessibilityText(tr(this.readingTranslation ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'))
               .onClick(() => this.onReadTranslation()).id('chat.translate.read.' + this.messageID)
-          } else if (action.id === 'core/message.turn-usage') {
+          } else if (row.action.id === 'core/message.turn-usage') {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               Text(this.usageLabel).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
@@ -142,11 +161,11 @@ export struct ConversationMessageFooter {
                 .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule).maxLines(1)
             }.constraintSize({ minHeight: Tokens.controlBar }).responseRegion(ButtonStyles.touchRegion(Tokens.touch))
               .backgroundColor(Color.Transparent).padding(0).accessibilityText(this.usageLabel + ' · ' + tr('reply_cost_title'))
-              .onClick(() => this.onActivate(action.id)).id('chat.reply.usage.' + this.messageID)
+              .onClick(() => this.onActivate(row.action.id)).id('chat.reply.usage.' + this.messageID)
           } else {
-            this.messageShortcut(action)
+            this.messageShortcut(row.action)
           }
-        }, (action: MessageActionChoice) => action.id + ':' + action.label + ':' + String(action.enabled))
+        }, (row: FooterActionRow) => row.key)
       }.width('100%')
       if (this.translation && this.translation.notice) {
         Text(this.translationErrorText(this.translation.notice)).fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))

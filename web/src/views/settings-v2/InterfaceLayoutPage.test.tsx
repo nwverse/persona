@@ -366,7 +366,16 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(20);
+    expect(WORKBENCH_REGIONS.length).toBe(25);
+    for (const id of [
+      "core/schedules.automation-toolbar",
+      "core/devices.actions",
+      "core/projects.spaces-actions",
+      "core/messages.workspace-toolbar",
+      "core/web-and-document-preview.toolbar",
+    ]) {
+      expect(WORKBENCH_REGIONS.some((r) => r.id === id), `workbench includes ${id}`).toBe(true);
+    }
     for (const region of WORKBENCH_REGIONS) {
       const reg = registryRegions.get(region.id);
       expect(reg, `region ${region.id} must exist in WEB_UI_PLACEMENT_REGISTRY`).toBeDefined();
@@ -882,10 +891,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 20 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 4 regions
-    // (Overview Cards, File Toolbar, File Preview, Inbox Filter Bar)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(21);
+    // Non-fullscreen Feed shows all 25 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 8 regions
+    // (Overview Cards, File Toolbar, File Preview, Inbox Filter Bar, Schedules, Devices, Spaces, Web Preview)
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(26);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -895,7 +904,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(4);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(8);
 
     // Click an item in preview -> opens Notion 36px FloatBar portaled to document.body
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
