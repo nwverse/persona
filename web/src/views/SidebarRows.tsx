@@ -14,7 +14,7 @@ import { firstAndCurrent } from "../lib/persona-nav";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
 import { stripBase } from "../lib/base";
-import { href, navigate, parse, routePath, type Route } from "../lib/router";
+import { href, mainChatHref, navigate, parse, routePath, type Route } from "../lib/router";
 import { recordSmartSessionFocus } from "../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { rememberSessionRow, useStore } from "../lib/store";
@@ -146,7 +146,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
     const anchor = (
       <a
         ref={reg ? reg("persona") : undefined}
-        href={href(to)}
+        href={mainChatHref()}
         onClick={open}
         data-main-chat-row
         {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
@@ -200,7 +200,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   return (
     <a
       data-compact-main-chat
-      href={href(to)}
+      href={mainChatHref()}
       onClick={open}
       {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
       {...hover}

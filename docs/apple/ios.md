@@ -307,7 +307,11 @@ Chat page:
   other websites `WebViewPool`: preload first 3 links in each appearing reply, at most 6 resident WKWebViews (LRU), sharing default disk website data (cache, login),
   requests `returnCacheDataElseLoad`, opening takes the preloaded view. A view serves one opening (#4074): when its sheet closes the pool drops it, with the
   page the user browsed to and its back/forward history, and starts a fresh one on the link, so every tap opens the link's own page with no history from
-  earlier openings (a machine's dev server loads again only when opened). Inside the sheet an edge swipe goes back and forward. Selected web text gets AI edit (enter request, immediately send to Agent) and
+  earlier openings (a machine's dev server loads again only when opened). Inside the sheet an edge swipe goes back and forward.
+  On iOS, tapping a webpage link to another app hands it to the system, including links that request a new window.
+  Other main-frame requests to open another app ask for confirmation. Preloaded pages and automatic subframe requests
+  never hand off to another app through this handler. The sheet keeps its page when the user switches back.
+  Selected web text gets AI edit (enter request, immediately send to Agent) and
   Add as context (quote strip above input, sent with next message); native Lark docs use title-bar Add as context for the whole document. Message context is
   `<persona-context kind="context|edit" title="…" url="…">selected text</persona-context>`, raw tags hidden.
 - This-hub links (#2696, `Shared/HubPageLink.swift`, `App/HubPageRouting.swift`; the route table every client follows: `docs/protocol/deep-links.md`): assistant links to this hub's web pages (#2194) open native App pages, not website cards:

@@ -88,7 +88,8 @@ struct SettingsApprovalDiffView: View {
 
         var body: some View {
             if !rows.isEmpty {
-                DisclosureGroup {
+                // A header that names what it holds: the shared section fold (DESIGN_SYSTEM.md 3.10.1), as the web's.
+                DisclosureSection {
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
                         ForEach(rows.indices, id: \.self) { index in
                             let row = rows[index]
@@ -99,7 +100,7 @@ struct SettingsApprovalDiffView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
-                    Text(verbatim: title).font(Theme.Font.caption)
+                    Text(verbatim: title).font(Theme.Font.caption).tapTargetOutset()
                 }
             }
         }
