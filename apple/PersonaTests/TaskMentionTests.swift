@@ -42,7 +42,7 @@ struct TaskMentionTests {
         #expect(Array(ids(page).prefix(5)) == ["task:t3", "task:t30", "task:t5", "task:t20", "task:t41"])
         #expect(Array(ids(page).dropFirst(5)) == ["task:t0", "task:t4", "task:t6"])
         #expect(page.rows.allSatisfy { !MentionRows.isFinished($0.state ?? .done) })
-        #expect(page.rows.allSatisfy(\.isTask))
+        #expect(page.rows.allSatisfy { $0.isTask })
         #expect(page.rows.allSatisfy { !$0.isContext })
     }
 

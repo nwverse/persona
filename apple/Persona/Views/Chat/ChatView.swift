@@ -4001,11 +4001,11 @@ struct ChatView: View {
                  covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
                  onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
                  openAssistantModel: openAssistantModel)
-            // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
-            .environment(\.mentionRoom, footerRoom)
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
-            .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI))
+            .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI)
+            // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
+            .environment(\.mentionRoom, footerRoom))
     }
 
     /// The agent's "while you were away" recap shown open, while it is the newest thing in the chat and has not been
