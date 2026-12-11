@@ -156,6 +156,7 @@ go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
+go server/internal/assistant/donealert core
 go server/internal/assistant/durablehistory core
 go server/internal/assistant/entitylinks core
 go server/internal/assistant/externalbinding core
@@ -244,6 +245,7 @@ go server/internal/assistant/northstar core
 go server/internal/assistant/notifygate core
 go server/internal/assistant/notifylog core
 go server/internal/assistant/outboundonce core
+go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownconfig core
 go server/internal/assistant/owndb core
@@ -394,6 +396,7 @@ go server/internal/assistant/urgentcall core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
+go server/internal/assistant/visualevidence core
 go server/internal/assistant/webbundlereview core
 go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/webpublishadapt/integration core

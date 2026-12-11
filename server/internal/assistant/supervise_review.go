@@ -870,6 +870,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.State = reviewPending
 			}
 			v.Reviews = append(v.Reviews, r)
+			if verdict == reviewNeedsUser && len(preparedVisual) > 0 {
+				v.decisionAskKey = r.At.UTC().Format(time.RFC3339Nano)
+				for i, p := range preparedVisual {
+					v.decisionImages = append(v.decisionImages, db.DecisionImageInput{Position: i, Mime: p.mime, Name: p.name, Data: p.data})
+				}
+			}
 			if len(v.Reviews) > 20 {
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
@@ -1106,7 +1112,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		conclusion.Outcome, conclusion.Headline, conclusion.Reason, conclusion.EvidenceDetail, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend, decision
 		conclusion.VisualEvidence = decision.VisualEvidence.Clone()
-		applyPreparedVisualEvidence(conclusion.VisualEvidence, preparedVisual)
+		for i, p := range preparedVisual {
+			if i < len(conclusion.VisualEvidence.Screenshots) {
+				conclusion.VisualEvidence.Screenshots[i].preflightName, conclusion.VisualEvidence.Screenshots[i].preflightData = p.name, p.data
+			}
+		}
 		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = checkSource // recurring check, or the internal-delay consent answer path
 		deadline = decisionDeadline
