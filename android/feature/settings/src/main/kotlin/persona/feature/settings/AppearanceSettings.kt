@@ -88,8 +88,11 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         AgentIconOptions(store)
         // Every style supports all four Agents list layouts (#4338 A9).
         if (agentsDisplay != null) AgentsListLayout(agentsDisplay)
+        JSectionHeader(stringResource(R.string.settings_icons_and_navigation))
         SidebarOptions(store)
         SidebarIconOptions(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        SidebarConversationTreeOption(store)
         Spacer(Modifier.height(Tokens.Space.m))
         NeedsYouAutoOpenOption(store)
         Spacer(Modifier.height(Tokens.Space.m))
@@ -153,7 +156,7 @@ private fun SeenAgentsOptions(settings: AgentListDisplaySettings) {
 private fun SidebarOptions(store: AppStyleStore) {
     val picked by store.sidebarChoice.collectAsState()
     val current = SidebarLayout.effective(picked, LocalWindowLayout.current.regular)
-    JSectionHeader(stringResource(R.string.settings_sidebar))
+    JSectionHeader(stringResource(R.string.settings_sidebar), sub = true)
     JSegmented(
         listOf(
             JSegment(stringResource(R.string.settings_sidebar_separate)),
@@ -177,7 +180,7 @@ private fun SidebarOptions(store: AppStyleStore) {
 @Composable
 private fun SidebarIconOptions(store: AppStyleStore) {
     val mode by store.sidebarIconMode.collectAsState()
-    JSectionHeader(stringResource(R.string.settings_sidebar_icons))
+    JSectionHeader(stringResource(R.string.settings_sidebar_icons), sub = true)
     JSegmented(
         listOf(
             JSegment(stringResource(R.string.settings_sidebar_icons_monochrome)),
