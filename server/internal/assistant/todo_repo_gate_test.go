@@ -12,6 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
+// The gate states only the root's tests name (the rules in task/gates read the contract's constants).
+const (
+	repoGateReady         = assistantwire.TodoRepoGateStateReady
+	repoGateReferenceOnly = assistantwire.TodoRepoGateStateReferenceOnly
+)
+
 func TestRepoGateInputsUseExplicitDeliveryLinks(t *testing.T) {
 	const repoURL = "https://github.com/org/core"
 	delivery := TodoPRStatus{URL: repoURL + "/pull/1", State: "merged"}

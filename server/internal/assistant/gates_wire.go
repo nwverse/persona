@@ -32,8 +32,6 @@ const (
 	repoGateAwaitingReview  = assistantwire.TodoRepoGateStateAwaitingReview
 	repoGateChecksPending   = assistantwire.TodoRepoGateStateChecksPending
 	repoGateMissingPR       = assistantwire.TodoRepoGateStateMissingPr
-	repoGateReady           = assistantwire.TodoRepoGateStateReady
-	repoGateReferenceOnly   = assistantwire.TodoRepoGateStateReferenceOnly
 )
 
 func projectRepoGate(t Todo, bound []repository.TaskRepository) *assistantwire.RepoGate {
