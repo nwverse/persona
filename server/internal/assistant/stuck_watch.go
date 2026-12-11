@@ -64,7 +64,7 @@ type stuckIncident struct {
 }
 
 func (inc stuckIncident) matchesWake(g superviseSignal) bool {
-	return g.Kind == sigStuck && g.Key == inc.Key && g.At.Equal(inc.WokeAt) ||
+	return g.Kind == sigStuck && g.Key == inc.Key ||
 		g.Kind == sigFailed && inc.Cause == stuckFailed && g.Generation.Equal(inc.WokeAt)
 }
 
@@ -120,7 +120,7 @@ func (s *Service) stuckWakeDelivery(ctx context.Context, cfg Settings, escalatio
 	b.mu.Unlock()
 	// A receipt is recorded before a confirmed relay leaves the queue.
 	s.readStuckLedger(ctx, func(doc *stuckLedger) {
-		if current := doc.Incidents[escalation.Todo]; current != nil && current.WokeAt.Equal(inc.WokeAt) {
+		if current := doc.Incidents[escalation.Todo]; current != nil && current.Key == inc.Key && current.WokeAt.Equal(inc.WokeAt) {
 			inc.ReceivedAt, inc.QueuedAt = current.ReceivedAt, current.QueuedAt
 		}
 	})
