@@ -644,7 +644,7 @@ function ConversationRowMenuBody({
   const tabAt = baseItems.findIndex((it) => it.key === "open-tab");
   if (tabAt > 0) {
     const [tab] = baseItems.splice(tabAt, 1);
-    baseItems.unshift(tab);
+    baseItems.unshift({ ...tab, divider: false });
     baseItems[1] = { ...baseItems[1], divider: baseItems[1].key !== "direction-detail" };
   }
   if (orderItems.length && !builtIn) {

@@ -209,7 +209,9 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     });
     const legacyMain = captureItems({ s, main: true });
 
+    // a browser's Open in new tab heads every row's menu: host navigation, not a placement entry (2026-12-11)
     expect(legacyOrdinary.map((i) => i.key)).toEqual([
+      "open-tab",
       "group-new",
       "group-move",
       "group-out",
@@ -224,7 +226,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       "delete",
       "end",
     ]);
-    expect(legacyMain.map((i) => i.key)).toEqual(["mark-read", "compact", "clear", "newmain", "copy", "end"]);
+    expect(legacyMain.map((i) => i.key)).toEqual(["open-tab", "mark-read", "compact", "clear", "newmain", "copy", "end"]);
 
     // 2. Unadopted baseline (Hub recommends region, layout hasn't adopted it yet)
     placementState.value = makeSnapshot({ adopted: false });
@@ -274,6 +276,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       order: [s, other],
     });
     expect(items.map((i) => i.key)).toEqual([
+      "open-tab",
       "leader",
       "move-to-direction",
       "rename",
@@ -282,8 +285,10 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       "move-down",
       "end",
     ]);
-    // Hiding the group block must never leave an orphan divider on the first row.
-    expect(items[0]).toEqual({ key: "leader", divider: false });
+    // Hiding the group block must never leave an orphan divider on the first row; the host's Open in new tab keeps its
+    // hairline under it
+    expect(items[0]).toEqual({ key: "open-tab", divider: false });
+    expect(items[1]).toEqual({ key: "leader", divider: true });
   });
 
   it("supports pinned promotion, reordered more entries, and separate web:regular / web:compact scopes", () => {
@@ -319,9 +324,11 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     // Desktop (`web:regular`): archive pinned to top, copy-id reordered before rename
     placementState.narrow = false;
     const regular = captureItems({ s, main: false, canDelete: true });
-    expect(regular.map((i) => i.key)).toEqual(["archive", "leader", "copy", "rename", "delete"]);
+    // the pinned entry above everything; the host's Open in new tab (a browser) keeps its place at the head of the rest
+    expect(regular.map((i) => i.key)).toEqual(["archive", "open-tab", "leader", "copy", "rename", "delete"]);
     expect(regular[0]).toEqual({ key: "archive", divider: false });
-    expect(regular[1]).toEqual({ key: "leader", divider: true });
+    expect(regular[1]).toEqual({ key: "open-tab", divider: true });
+    expect(regular[2]).toEqual({ key: "leader", divider: true });
 
     // Rendered DOM menu respects the projected order
     act(() => {
@@ -344,7 +351,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     // Compact (`web:compact`): rename hidden while regular's pinned/order overrides stay isolated
     placementState.narrow = true;
     const compact = captureItems({ s, main: false, canDelete: true });
-    expect(compact.map((i) => i.key)).toEqual(["leader", "archive", "copy", "delete"]);
+    expect(compact.map((i) => i.key)).toEqual(["open-tab", "leader", "archive", "copy", "delete"]);
   });
 
   it("closes cleanly without rendering an empty popup when all menu actions are hidden", () => {
@@ -360,7 +367,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       ],
     });
 
-    act(() => {
+    const show = () => act(() => {
       root.render(
         <ConversationRowMenu
           s={s}
@@ -373,9 +380,22 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       );
     });
 
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    // in a browser the host's own Open in new tab is left (2026-12-11): the menu holds it alone
+    show();
+    expect([...document.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent?.trim())).toEqual([t("conversation-menu.open_in_new_tab")]);
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => root.render(<></>));
+
+    // the desktop app has no tabs: nothing is left, and the menu closes without an empty popup
+    (window as { personaDesktop?: unknown }).personaDesktop = {};
+    try {
+      show();
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as { personaDesktop?: unknown }).personaDesktop;
+    }
   });
 
   it("honors bucket limit on pinned entries by overflowing excess pinned entries to more", () => {
