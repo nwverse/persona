@@ -410,13 +410,12 @@ func (c *Component) ModelConfigRoutes() {
 			_, snapshotOnly := inheritanceSnapshotFrom(ctx)
 			if !snapshotOnly {
 				ctx = c.withInheritanceSnapshot(ctx)
-				// A task's baseline follows its execution computer. Reuse the same saved-facts evaluation as the catalog.
-				if IsTaskPurpose(p.ID) {
-					evaluated, err = c.modelEvaluator(ctx).evaluate(p, nil, nil)
-					if err != nil {
-						apierr.Write(w, http.StatusInternalServerError, err)
-						return
-					}
+				// The legacy fields can open credentials or discover a task's launcher. The reset preview uses
+				// the same saved facts as the inheritance catalog, including for the baseline's model policy.
+				evaluated, err = c.modelEvaluator(ctx).evaluate(p, nil, nil)
+				if err != nil {
+					apierr.Write(w, http.StatusInternalServerError, err)
+					return
 				}
 			}
 			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)

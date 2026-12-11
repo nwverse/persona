@@ -364,6 +364,22 @@ func TestModelInheritanceResetUsesSavedRoutedCredential(t *testing.T) {
 	}
 }
 
+func TestModelInheritanceDetailUsesTheCatalogBaseline(t *testing.T) {
+	c, h, st := newInheritanceTestHost(t)
+	providers := c.StoredLaunchers(t.Context())
+	providers[0].KeySealed = "corrupted-fixture-value"
+	putInheritanceSetting(t, st, LaunchersManagedKey, providers)
+	catalog := inheritanceTestCatalog(t, h, "en")
+	reset := inheritanceTestRow(t, catalog, PurposeTranslate).Inheritance.Reset
+	var detail struct{ Purpose ModelPurpose }
+	if err := json.Unmarshal(inheritanceTestGet(t, h, "en", "/purposes/translate"), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if reset == nil || reset.EffectiveResolved.Model != "claude-haiku-custom" || !reflect.DeepEqual(detail.Purpose.Inheritance.Reset, reset) {
+		t.Fatalf("detail preview = %+v, catalog preview = %+v", detail.Purpose.Inheritance.Reset, reset)
+	}
+}
+
 func TestModelInheritanceSharedCatalogFixture(t *testing.T) {
 	_, h, _ := newInheritanceTestHost(t)
 	data, err := os.ReadFile("../../../../spec/fixtures/model-inheritance/catalogs.json")
