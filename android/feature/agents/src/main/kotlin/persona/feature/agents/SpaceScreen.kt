@@ -60,7 +60,7 @@ internal fun SpaceScreen(
                 space?.let { shown ->
                     spaceMenu(shown)
                     if (canStart && placement.more(DirectoryNewInGroup)) AgentPlacementMore(listOf(
-                        JAction(stringResource(R.string.agents_space_new_tab), PhIcons.Plus, enabled = !busy) { onNewTab(shown) },
+                        JAction(stringResource(R.string.agents_space_new_tab), PersonaIcons.add, enabled = !busy) { onNewTab(shown) },
                     ))
                 }
             }) {
