@@ -1293,10 +1293,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if readPath != "" {
 			if st, err := pass.stat(readPath); err == nil {
 				m = n.meta(readPath, st)
-				if !n.sessionScopeAllows(m.cwd) {
-					continue
-				}
-				if identity.IsAssistantDir(m.cwd) {
+				if !n.codexAgentEligible(id, src.path, m.cwd, n.keptSessions()) {
 					continue
 				}
 				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.cwd, m.model, snippet(m.lastText), lastUsed(m, st), st.Size()
@@ -1329,7 +1326,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 		} else if t, ok := codexAppThreadOfIn(src, pass); ok {
 			// A Codex App chat whose rollout is gone: its row in the App's database (codex_appdb.go).
-			if !n.sessionScopeAllows(t.Cwd) || identity.IsAssistantDir(t.Cwd) {
+			if !n.codexAgentEligible(id, src.path, t.Cwd, n.keptSessions()) {
 				continue
 			}
 			s.Cwd, s.Title, s.UpdatedAt, s.Rev = t.Cwd, t.Title, t.updated(), t.UpdatedAtMs

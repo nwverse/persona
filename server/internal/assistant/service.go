@@ -529,7 +529,7 @@ type Service struct {
 	switchQ       switchQueue               // agents_switch's switches waiting for their agents' turns to end (agents_switch.go)
 	fleet         fleetBook                 // what comes from the nodes (fleet.go)
 	convAttention convAttentionComponentRef // the main conversation's silent-round unread cache (convattention_wire.go)
-	nextSug       nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
+	nextSug       suggestNextRef            // the hub-made next-message suggestions (suggestnext_wire.go)
 	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches

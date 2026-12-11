@@ -50,7 +50,9 @@ internal object OtpScreenshotGuard {
             // Every visible text that shows the code must belong to an element with bounds.
             val unplaced = textsWithCode.any { text -> hits.none { e -> e.texts().any { normalize(text) in normalize(it) } } }
             if (unplaced) return ScreenshotGuardPlan.Omit(OMIT_REASON)
-            if (hits.isEmpty() && isSplitAcrossBoxes(snapshot, code)) return ScreenshotGuardPlan.Omit(OMIT_REASON)
+            // Checked even when an element shows the whole code (a banner above the boxes): covering that element
+            // would leave the code readable in the boxes.
+            if (isSplitAcrossBoxes(snapshot, code)) return ScreenshotGuardPlan.Omit(OMIT_REASON)
             if (hits.any { !it.hasUsableBounds() }) return ScreenshotGuardPlan.Omit(OMIT_REASON)
             covered += hits
         }
