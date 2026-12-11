@@ -146,13 +146,14 @@ func scheduleRequest(c *Component, method, path, body string) *httptest.Response
 }
 
 // waitRuns is the root's: the runs, once n are recorded. The root polled them with a sleep until a deadline; a run
-// RunDue starts is one of the schedule's in-flight dispatches, so this waits for those to end instead.
+// RunDue starts is one of the schedule's in-flight dispatches, so this waits for those to end instead, with no deadline
+// of its own: a dispatch that never ends is stopped by the package's per-test limit (main_test.go).
 func waitRuns(t *testing.T, c *Component, n int) []ScheduleRun {
 	t.Helper()
 	c.SchedState().Inflight.Wait()
 	_, runs := scheduleState(c)
 	if len(runs) < n {
-		t.Fatalf("timed out waiting for %d runs, have %+v", n, runs)
+		t.Fatalf("want %d runs once the in-flight dispatches ended, have %+v", n, runs)
 	}
 	return runs
 }
