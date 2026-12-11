@@ -1645,11 +1645,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   component exports no function or constant only those tests use. The tests that need no root production code are
   the component's own.
 - **The logical history component** is `assistant/logicalhistory` (#7891): a logical conversation's history read
-  across its segments (its pages, single items and images, user-input index and handoff, each checked against a
-  switch that moved them) and the branches a rewind or an edit leaves (the snapshot taken before a rewind reaches the
-  node, the versions laid over `session.items`, an archived item a client still asks for, the feed cards a branch
-  hides, and the branch route), `logical_history.go` and `conversation_branches.go` moved with the codemod
-  (`server/scripts/assistant_extract/logicalhistory.map` has the replay command). Its book (the edit groups a send
+  across its segments (its pages, single items and images, user-input index, user-input previews, window of items
+  around a position and handoff, each checked against a switch that moved them) and the branches a rewind or an edit
+  leaves (the snapshot taken before a rewind reaches the node, the versions laid over `session.items`, an archived
+  item a client still asks for, the feed cards a branch hides, and the branch route), `logical_history.go` and
+  `conversation_branches.go` moved with the codemod (`server/scripts/assistant_extract/logicalhistory.map` has the
+  replay command; the navigation reads followed later, in their own entry below). Its book (the edit groups a send
   names for a while, and the branches kept in memory without a database) is the component's; the root reaches it
   through `s.logicalHistory()` (`logicalhistory_wire.go`), which makes it on first use in the `Service`'s own
   `branches` field, so the move adds no field. Its `Host` names no root type: the hub, the physical devices and the

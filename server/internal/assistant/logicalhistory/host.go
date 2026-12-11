@@ -1,11 +1,12 @@
 // Package logicalhistory is a conversation's history as the manager reads it across the conversation's segments, and
 // the branches it keeps of it (docs/assistant/assistant.md "Logical assistant conversations", docs/protocol/protocol.md
 // "History branches and in-place edit projection (#18238)"): a logical conversation's pages, single items and images,
-// user-input index and handoff, each read from its physical sources and checked against a switch that moved them; and
-// the branches a rewind or an edit leaves (the snapshot taken before a rewind reaches the node, the overlay of versions
-// on session.items, an archived item a client still asks for, the feed cards a branch hides, and the branch route). It
-// moved out of the root package as one component (docs/server/architecture.md "The assistant root package"): it
-// reaches the rest of the assistant only through its Host, and the root reaches it only through its exported methods.
+// user-input index, user-input previews, window of items around a position and handoff, each read from its physical
+// sources and checked against a switch that moved them; and the branches a rewind or an edit leaves (the snapshot taken
+// before a rewind reaches the node, the overlay of versions on session.items, an archived item a client still asks for,
+// the feed cards a branch hides, and the branch route). It moved out of the root package as one component
+// (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
+// Host, and the root reaches it only through its exported methods.
 //
 //persona:layer application
 package logicalhistory
