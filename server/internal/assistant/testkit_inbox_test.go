@@ -905,7 +905,8 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 		t.Cleanup(s.knowledge.End)
 	}
 	in.svc = s
-	// This fixture's synthetic translation model is exposed through legacy.kb, independently of screening.
+	// Keep the synthetic screening connection separate so tests can script drafting and translation through legacy.kb.
+	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
 	h.Service.inbox.init()
