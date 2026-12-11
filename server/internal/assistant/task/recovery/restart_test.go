@@ -19,22 +19,24 @@ import (
 // fakeHost is the restart recovery's Host in its tests: the platform's fake, one task (task-1 in conversation conv-1,
 // ready unless notReady says otherwise, whose active Agent is mac/s-1), the open asks, the starts on their way, the
 // sessions with an unresolved approval, whether a session is a stopped Agent and whether a failed send may have landed,
-// and what the recovery asked of it, in order.
+// what changes right after the recovery's first read of the task (afterTaskRead), and what the recovery asked of it, in
+// order.
 type fakeHost struct {
 	*platformtest.FakeBase
-	notReady  bool
-	taskErr   error
-	asked     map[string]bool
-	starting  map[string]bool
-	approval  map[string]bool
-	stopped   bool
-	unknown   bool
-	receipt   bool
-	mu        sync.Mutex
-	reports   []db.TodoRecoveryState
-	resumes   []string
-	feed      []string
-	taskReads []string
+	notReady      bool
+	taskErr       error
+	asked         map[string]bool
+	starting      map[string]bool
+	approval      map[string]bool
+	stopped       bool
+	unknown       bool
+	receipt       bool
+	afterTaskRead func(*fakeHost)
+	mu            sync.Mutex
+	reports       []db.TodoRecoveryState
+	resumes       []string
+	feed          []string
+	taskReads     []string
 }
 
 func (h *fakeHost) BootEpoch() string { return "boot-now" }
@@ -49,6 +51,10 @@ func (h *fakeHost) Task(_ context.Context, rec db.TodoRecoveryState) (string, bo
 		return "", false, h.taskErr
 	}
 	origin, ready := h.TaskNow(rec)
+	if then := h.afterTaskRead; then != nil {
+		h.afterTaskRead = nil
+		then(h)
+	}
 	return origin, ready, nil
 }
 
@@ -103,13 +109,14 @@ func (h *fakeHost) note(list *[]string, line string) {
 }
 
 // recoveryStore is the checkpoint store in the tests: the platform's memory store with the recovery's ledger on it,
-// one row per to-do, and the checkpoints and resets the component wrote.
+// one row per to-do, the checkpoints and resets the component wrote, and the pool each ledger read and write asked for.
 type recoveryStore struct {
 	*platformtest.MemStore
 	mu       sync.Mutex
 	rows     map[string]db.TodoRecoveryState
 	recorded []db.TodoRecoveryState
 	resets   []string
+	pools    []db.PoolRole
 }
 
 func newRecoveryStore(rows ...db.TodoRecoveryState) *recoveryStore {
@@ -132,9 +139,10 @@ func (s *recoveryStore) ReleaseManagerBackgroundLease(context.Context, *db.Manag
 	return nil
 }
 
-func (s *recoveryStore) ListTodoRecoveryStates(context.Context) ([]db.TodoRecoveryState, error) {
+func (s *recoveryStore) ListTodoRecoveryStates(ctx context.Context) ([]db.TodoRecoveryState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pools = append(s.pools, db.PoolRoleFromContext(ctx))
 	var out []db.TodoRecoveryState
 	for _, r := range s.rows {
 		out = append(out, r)
@@ -142,9 +150,10 @@ func (s *recoveryStore) ListTodoRecoveryStates(context.Context) ([]db.TodoRecove
 	return out, nil
 }
 
-func (s *recoveryStore) UpdateTodoRecoveryState(_ context.Context, before, after db.TodoRecoveryState) (bool, error) {
+func (s *recoveryStore) UpdateTodoRecoveryState(ctx context.Context, before, after db.TodoRecoveryState) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pools = append(s.pools, db.PoolRoleFromContext(ctx))
 	if s.rows[before.TodoID].OperationID != before.OperationID {
 		return false, nil
 	}
@@ -359,6 +368,99 @@ func TestSweepLeavesATaskItMayNotRecoverNow(t *testing.T) {
 				t.Fatalf("checkpoint = %+v, want no intent and no attempt spent", rec)
 			}
 		})
+	}
+}
+
+// The task and its asks may change between the sweep's read of its target and the resume, so the resume reads the
+// to-do book and the open asks again and sends nothing to a task it may no longer recover.
+func TestSweepReadsTheTaskAndItsAsksAgainBeforeItResumes(t *testing.T) {
+	for name, then := range map[string]func(*fakeHost){
+		"task no longer ready": func(h *fakeHost) { h.notReady = true },
+		"ask opened":           func(h *fakeHost) { h.asked = map[string]bool{"task-1": true} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, st, session := interrupted(t)
+			h.afterTaskRead = then
+			h.HandleCalls(func(context.Context, string, string, any) (any, error) {
+				t.Error("resumed a task the recovery may no longer recover")
+				return nil, nil
+			})
+			if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+				t.Fatal(err)
+			}
+			if h.afterTaskRead != nil || len(h.reports) != 0 || len(h.feed) != 0 {
+				t.Fatalf("task read %t, reports %+v, feed %q", h.afterTaskRead == nil, h.reports, h.feed)
+			}
+			if rec := st.row("task-1"); rec.RecoveryAttempts != 0 || rec.OperationID == "" {
+				t.Fatalf("checkpoint = %+v, want the intent and the attempt budget kept", rec)
+			}
+		})
+	}
+}
+
+// A computer may list a session without its machine id: the sweep takes it as the checkpoint's computer's, so the
+// approval check sees that computer's session.
+func TestSweepTakesASessionListedWithoutItsComputerAsTheCheckpoints(t *testing.T) {
+	for _, approval := range []bool{false, true} {
+		h, st, session := interrupted(t)
+		session.MachineID = ""
+		if approval {
+			h.approval = map[string]bool{"mac/s-1": true}
+		}
+		sends := 0
+		h.HandleCalls(func(context.Context, string, string, any) (any, error) {
+			sends++
+			return nil, nil
+		})
+		if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+			t.Fatal(err)
+		}
+		rec := st.row("task-1")
+		if !approval && (sends != 1 || rec.RecoveryAttempts != 1) {
+			t.Fatalf("no approval: %d sends, checkpoint %+v, want one resume", sends, rec)
+		}
+		if approval && (sends != 0 || rec.RecoveryAttempts != 0 || rec.OperationID != "") {
+			t.Fatalf("an unresolved approval on mac/s-1: %d sends, checkpoint %+v, want no resume", sends, rec)
+		}
+	}
+}
+
+// The sweep is the manager's own work: its ledger reads and writes borrow from the background pool (#18578), whatever
+// pool its caller's ctx names.
+func TestSweepUsesTheBackgroundPool(t *testing.T) {
+	h, st, session := interrupted(t)
+	if err := New(h).Sweep(db.Control(t.Context()), false, time.Now(), sessionsOf(session)); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.pools) < 2 || slices.ContainsFunc(st.pools, func(r db.PoolRole) bool { return r != db.PoolBackground }) {
+		t.Fatalf("ledger pools = %v, want only %q", st.pools, db.PoolBackground)
+	}
+}
+
+// The live send runs to its own bound, not to the sweep's ctx: a sweep whose ctx ends after it picked the task (a
+// shutdown) does not cut the send short.
+func TestSweepSendsTheResumeBeyondTheSweepsCtx(t *testing.T) {
+	h, st, session := interrupted(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.afterTaskRead = func(*fakeHost) { cancel() }
+	var sendErrs []error
+	h.HandleCalls(func(ctx context.Context, _, _ string, _ any) (any, error) {
+		_, bounded := ctx.Deadline()
+		if !bounded {
+			t.Error("the live send has no bound")
+		}
+		sendErrs = append(sendErrs, ctx.Err())
+		return nil, nil
+	})
+	if err := New(h).Sweep(ctx, true, time.Now(), sessionsOf(session)); err != nil {
+		t.Fatal(err)
+	}
+	if len(sendErrs) != 1 || sendErrs[0] != nil || len(h.feed) != 1 {
+		t.Fatalf("send ctx errors %v, feed %q, want one send on a live ctx and its feed item", sendErrs, h.feed)
+	}
+	if rec := st.row("task-1"); rec.RecoveryAttempts != 1 {
+		t.Fatalf("checkpoint after the resume = %+v", rec)
 	}
 }
 
