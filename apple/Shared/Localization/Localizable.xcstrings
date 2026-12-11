@@ -120380,6 +120380,29 @@
         }
       }
     },
+    "Lark is limiting requests from lark-cli on the computer running the Persona server.": {
+      "comment": "Feishu document read error when Lark rate limits the server's lark-cli.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark is limiting requests from lark-cli on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark は Persona サーバーが動作しているコンピューターの lark-cli からのリクエストを制限しています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "飞书正在限制运行 Persona 服务器的电脑上的 lark-cli 发出的请求。"
+          }
+        }
+      }
+    },
     "Lark is turned off on the hub machine, so the Lark bot can't be set up or changed here. Everything you already have stays.": {
       "extractionState": "manual",
       "localizations": {
@@ -187022,6 +187045,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在读取压缩包目录…"
+          }
+        }
+      }
+    },
+    "Reading documents with lark-cli is unavailable on the computer running the Persona server.": {
+      "comment": "Feishu document read error when the server does not offer the lark-cli reader.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading documents with lark-cli is unavailable on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターでは、lark-cli によるドキュメントの読み取りを利用できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上无法通过 lark-cli 读取文档。"
           }
         }
       }
@@ -292675,6 +292721,121 @@
         }
       },
       "extractionState": "manual"
+    },
+    "lark-cli isn't available on the computer running the Persona server.": {
+      "comment": "Feishu document read error when lark-cli is missing or unsupported on the server.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli isn't available on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターでは lark-cli を利用できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上无法使用 lark-cli。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server couldn't read this document.": {
+      "comment": "Generic Feishu document read error from the server's lark-cli.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server couldn't read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli で、このドキュメントを読み取れませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 未能读取此文档。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server doesn't have permission to read this document.": {
+      "comment": "Feishu document read error when the server's lark-cli has insufficient permissions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server doesn't have permission to read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli には、このドキュメントを読む権限がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 没有权限读取此文档。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server isn't signed in to Lark.": {
+      "comment": "Feishu document read error when the server's lark-cli needs to sign in.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server isn't signed in to Lark."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli は Lark にサインインしていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 尚未登录飞书。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server took too long to read this document.": {
+      "comment": "Feishu document read error when the server's lark-cli times out.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server took too long to read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli は、このドキュメントの読み取りに時間がかかりすぎました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 读取此文档时超时了。"
+          }
+        }
+      }
     },
     "lark.agent.pin": {
       "comment": "Messages: pin a personal AI assistant to the shelf",

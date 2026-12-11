@@ -1,4 +1,4 @@
-package assistant
+package livecalls
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -46,15 +48,15 @@ type liveCall struct {
 	until time.Time // over then, unless reported again (a voice call)
 }
 
-// liveCalls is the registry; its zero value is empty.
-type liveCalls struct {
+// Calls is the registry; its zero value is empty. The root's Service keeps one (its calls), which New is handed.
+type Calls struct {
 	mu    sync.Mutex
 	calls map[assistantwire.LiveCallID]*liveCall
 	sweep *time.Timer // fires at the earliest until
 }
 
 // list is the calls going on at now, the oldest first, and whether any was over (taken out).
-func (l *liveCalls) list(now time.Time) ([]assistantwire.LiveCall, bool) {
+func (l *Calls) list(now time.Time) ([]assistantwire.LiveCall, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	dropped := l.dropOverLocked(now)
@@ -71,7 +73,7 @@ func (l *liveCalls) list(now time.Time) ([]assistantwire.LiveCall, bool) {
 	return out, dropped
 }
 
-func (l *liveCalls) dropOverLocked(now time.Time) bool {
+func (l *Calls) dropOverLocked(now time.Time) bool {
 	dropped := false
 	for id, c := range l.calls {
 		if !now.Before(c.until) {
@@ -83,7 +85,7 @@ func (l *liveCalls) dropOverLocked(now time.Time) bool {
 }
 
 // known says whether id is going on at now, and whether it is being ended.
-func (l *liveCalls) known(id assistantwire.LiveCallID, now time.Time) (known, ending bool) {
+func (l *Calls) known(id assistantwire.LiveCallID, now time.Time) (known, ending bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	c, ok := l.calls[id]
@@ -95,7 +97,7 @@ func (l *liveCalls) known(id assistantwire.LiveCallID, now time.Time) (known, en
 
 // put registers c, or refreshes it: until is when it is over unless put again. changed: the apps' list changed (a
 // new call, or the conversation it talks in); ending: another device asked to end it; full: there was no room.
-func (l *liveCalls) put(c assistantwire.LiveCall, until, now time.Time) (changed, ending, full bool) {
+func (l *Calls) put(c assistantwire.LiveCall, until, now time.Time) (changed, ending, full bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	changed = l.dropOverLocked(now)
@@ -118,7 +120,7 @@ func (l *liveCalls) put(c assistantwire.LiveCall, until, now time.Time) (changed
 }
 
 // remove takes id out; false when it was not there.
-func (l *liveCalls) remove(id assistantwire.LiveCallID) bool {
+func (l *Calls) remove(id assistantwire.LiveCallID) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, ok := l.calls[id]
@@ -127,7 +129,7 @@ func (l *liveCalls) remove(id assistantwire.LiveCallID) bool {
 }
 
 // end marks id as being ended; false when it is not going on at now.
-func (l *liveCalls) end(id assistantwire.LiveCallID, now time.Time) bool {
+func (l *Calls) end(id assistantwire.LiveCallID, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	c, ok := l.calls[id]
@@ -139,7 +141,7 @@ func (l *liveCalls) end(id assistantwire.LiveCallID, now time.Time) bool {
 }
 
 // nextOver is the earliest until; zero with no call.
-func (l *liveCalls) nextOver() time.Time {
+func (l *Calls) nextOver() time.Time {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var at time.Time
@@ -152,40 +154,40 @@ func (l *liveCalls) nextOver() time.Time {
 }
 
 // liveCallsChanged tells the apps the list changed; end names the calls another device asked to end.
-func (s *Service) liveCallsChanged(ctx context.Context, end ...assistantwire.LiveCallID) {
-	s.broadcastEvent(ctx, assistantwire.LiveCallsChanged{Type: assistantwire.LiveCallsMessageTypeLiveCalls, End: end})
-	s.armLiveSweep()
+func (c *Component) liveCallsChanged(ctx context.Context, end ...assistantwire.LiveCallID) {
+	c.host.BroadcastLiveCalls(ctx, end...)
+	c.armLiveSweep()
 }
 
 // armLiveSweep has the registry looked at when its earliest call is over, so the apps hear of a call that stopped
 // being reported without anyone reading the list.
-func (s *Service) armLiveSweep() {
-	at := s.calls.nextOver()
-	s.calls.mu.Lock()
-	defer s.calls.mu.Unlock()
-	if s.calls.sweep != nil {
-		s.calls.sweep.Stop()
-		s.calls.sweep = nil
+func (c *Component) armLiveSweep() {
+	at := c.calls.nextOver()
+	c.calls.mu.Lock()
+	defer c.calls.mu.Unlock()
+	if c.calls.sweep != nil {
+		c.calls.sweep.Stop()
+		c.calls.sweep = nil
 	}
 	if at.IsZero() {
 		return
 	}
-	s.calls.sweep = time.AfterFunc(time.Until(at)+time.Second, func() {
-		if _, dropped := s.calls.list(time.Now()); dropped {
-			s.liveCallsChanged(context.Background())
+	c.calls.sweep = time.AfterFunc(time.Until(at)+time.Second, func() {
+		if _, dropped := c.calls.list(time.Now()); dropped {
+			c.liveCallsChanged(context.Background())
 			return
 		}
-		s.armLiveSweep()
+		c.armLiveSweep()
 	})
 }
 
 // describeDevice is the owner's device by credential id, as the hub names it; its id alone when the hub cannot say
 // (an older hub, a credential that is gone).
-func (s *Service) describeDevice(ctx context.Context, id wireids.DeviceID) assistantwire.OwnerDevice {
+func (c *Component) describeDevice(ctx context.Context, id wireids.DeviceID) assistantwire.OwnerDevice {
 	ctx, cancel := context.WithTimeout(ctx, liveDescribeWait)
 	defer cancel()
 	var out assistantwire.DevicesDescribed
-	if err := s.appCall(ctx, assistantwire.AppDevices, assistantwire.DevicesDescribeMethod, assistantwire.DevicesDescribe{Ids: []wireids.DeviceID{id}}, &out); err == nil {
+	if err := c.host.AppCall(ctx, assistantwire.AppDevices, assistantwire.DevicesDescribeMethod, assistantwire.DevicesDescribe{Ids: []wireids.DeviceID{id}}, &out); err == nil {
 		for _, d := range out.Devices {
 			if d.ID == id {
 				return d
@@ -195,40 +197,41 @@ func (s *Service) describeDevice(ctx context.Context, id wireids.DeviceID) assis
 	return assistantwire.OwnerDevice{ID: id}
 }
 
-// reviewCallLive registers or removes review meeting call c after the device it is on (that credential) reported
+// ReviewCallLive registers or removes review meeting call uc after the device it is on (that credential) reported
 // state (#19127): answered puts it, an end takes it out.
-func (s *Service) reviewCallLive(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
-	id := assistantwire.LiveCallID(c.ID)
+func (c *Component) ReviewCallLive(ctx context.Context, uc db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
+	id := assistantwire.LiveCallID(uc.ID)
 	switch state {
 	case urgentcall.CallAnswered:
 		if device == "" {
 			return // the hub's own token: no device to show it on
 		}
-		if known, _ := s.calls.known(id, now); known {
+		if known, _ := c.calls.known(id, now); known {
 			return
 		}
-		call := assistantwire.LiveCall{ID: id, Kind: assistantwire.LiveCallKindReview, Device: s.describeDevice(ctx, device),
-			MachineID: wireids.MachineID(c.MachineID), SessionID: wireids.SessionID(c.Conversation), StartedAt: now}
-		if c.AnsweredAt != nil {
-			call.StartedAt = *c.AnsweredAt
+		call := assistantwire.LiveCall{ID: id, Kind: assistantwire.LiveCallKindReview, Device: c.describeDevice(ctx, device),
+			MachineID: wireids.MachineID(uc.MachineID), SessionID: wireids.SessionID(uc.Conversation), StartedAt: now}
+		if uc.AnsweredAt != nil {
+			call.StartedAt = *uc.AnsweredAt
 		}
-		if changed, _, _ := s.calls.put(call, call.StartedAt.Add(liveReviewMost), now); changed {
-			s.liveCallsChanged(ctx)
+		if changed, _, _ := c.calls.put(call, call.StartedAt.Add(liveReviewMost), now); changed {
+			c.liveCallsChanged(ctx)
 		}
 	case urgentcall.CallEnded, urgentcall.CallDeclined, urgentcall.CallMissed:
-		if s.calls.remove(id) {
-			s.liveCallsChanged(ctx)
+		if c.calls.remove(id) {
+			c.liveCallsChanged(ctx)
 		}
 	}
 }
 
 // ---- the routes ----
 
-func (s *Service) liveCallRoutes() {
-	s.handle("GET /api/v1/assistant/live-calls", s.getLiveCalls)
-	s.handle("PUT /api/v1/assistant/live-calls/{id}", s.putLiveCall)
-	s.handle("DELETE /api/v1/assistant/live-calls/{id}", s.deleteLiveCall)
-	s.handle("POST /api/v1/assistant/live-calls/{id}/end", s.postLiveCallEnd)
+// Routes serves the calls' routes: the list, a reporter's report and end, and another device's end.
+func (c *Component) Routes() {
+	c.host.Handle("GET /api/v1/assistant/live-calls", c.getLiveCalls)
+	c.host.Handle("PUT /api/v1/assistant/live-calls/{id}", c.putLiveCall)
+	c.host.Handle("DELETE /api/v1/assistant/live-calls/{id}", c.deleteLiveCall)
+	c.host.Handle("POST /api/v1/assistant/live-calls/{id}/end", c.postLiveCallEnd)
 }
 
 func liveErr(w http.ResponseWriter, status int, code string) {
@@ -239,21 +242,21 @@ func liveErr(w http.ResponseWriter, status int, code string) {
 // extension token reaches these routes (none opens them: extwire.RouteScopes), so a relayed manager's voice extension,
 // whose token is its own, reports nothing and its calls are not listed; no device reports a call either.
 func callReporter(r *http.Request) bool {
-	return fullRole(r) && r.Header.Get(extwire.HeaderDevice) == ""
+	return requestrole.Full(r) && r.Header.Get(extwire.HeaderDevice) == ""
 }
 
 // ownSignedInDevice: r came from one of the owner's own signed-in apps (a full device credential, not a pairing one,
 // the master token or an extension).
 func ownSignedInDevice(r *http.Request) bool {
-	role := r.Header.Get(RoleHeader)
+	role := r.Header.Get(assistantwire.RoleHeader)
 	return role == roleFull && r.Header.Get(extwire.HeaderDevice) != "" && r.Header.Get(extwire.HeaderPaired) != "1"
 }
 
 // getLiveCalls lists the calls; here marks those on the device asking (its credential), so it shows the others.
-func (s *Service) getLiveCalls(w http.ResponseWriter, r *http.Request) {
-	calls, dropped := s.calls.list(time.Now())
+func (c *Component) getLiveCalls(w http.ResponseWriter, r *http.Request) {
+	calls, dropped := c.calls.list(time.Now())
 	if dropped {
-		s.liveCallsChanged(r.Context())
+		c.liveCallsChanged(r.Context())
 	}
 	if asker := wireids.DeviceID(r.Header.Get(extwire.HeaderDevice)); asker != "" {
 		for i := range calls {
@@ -263,15 +266,15 @@ func (s *Service) getLiveCalls(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, assistantwire.LiveCalls{Calls: calls})
 }
 
-func (s *Service) putLiveCall(w http.ResponseWriter, r *http.Request) {
+func (c *Component) putLiveCall(w http.ResponseWriter, r *http.Request) {
 	if !callReporter(r) {
 		liveErr(w, http.StatusForbidden, "reporter")
 		return
 	}
 	id := r.PathValue("id")
 	var body assistantwire.LiveCallReport
-	if err := decodeBody(w, r, &body, 4<<10); err != nil {
-		writeBodyErr(w, err, err)
+	if err := reqbody.Decode(w, r, &body, 4<<10); err != nil {
+		reqbody.WriteErr(w, err, err)
 		return
 	}
 	now := time.Now()
@@ -284,42 +287,42 @@ func (s *Service) putLiveCall(w http.ResponseWriter, r *http.Request) {
 	if body.StartedAt.After(now) {
 		call.StartedAt = now
 	}
-	if known, _ := s.calls.known(call.ID, now); !known {
-		call.Device = s.describeDevice(r.Context(), body.DeviceID) // once, when it starts: the heartbeat asks nothing
+	if known, _ := c.calls.known(call.ID, now); !known {
+		call.Device = c.describeDevice(r.Context(), body.DeviceID) // once, when it starts: the heartbeat asks nothing
 	}
-	changed, ending, full := s.calls.put(call, now.Add(liveVoiceStale), now)
+	changed, ending, full := c.calls.put(call, now.Add(liveVoiceStale), now)
 	if full {
 		liveErr(w, http.StatusServiceUnavailable, "full")
 		return
 	}
 	if changed {
-		s.liveCallsChanged(r.Context())
+		c.liveCallsChanged(r.Context())
 	}
 	apierr.WriteJSON(w, assistantwire.LiveCallReported{Ending: ending})
 }
 
-func (s *Service) deleteLiveCall(w http.ResponseWriter, r *http.Request) {
+func (c *Component) deleteLiveCall(w http.ResponseWriter, r *http.Request) {
 	if !callReporter(r) {
 		liveErr(w, http.StatusForbidden, "reporter")
 		return
 	}
-	if s.calls.remove(assistantwire.LiveCallID(r.PathValue("id"))) {
-		s.liveCallsChanged(r.Context())
+	if c.calls.remove(assistantwire.LiveCallID(r.PathValue("id"))) {
+		c.liveCallsChanged(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // postLiveCallEnd asks the device a call is on to hang up: from one of the owner's own signed-in devices only.
-func (s *Service) postLiveCallEnd(w http.ResponseWriter, r *http.Request) {
+func (c *Component) postLiveCallEnd(w http.ResponseWriter, r *http.Request) {
 	if !ownSignedInDevice(r) {
 		liveErr(w, http.StatusForbidden, "not_yours")
 		return
 	}
 	id := assistantwire.LiveCallID(r.PathValue("id"))
-	if !s.calls.end(id, time.Now()) {
+	if !c.calls.end(id, time.Now()) {
 		liveErr(w, http.StatusNotFound, "not_found")
 		return
 	}
-	s.liveCallsChanged(r.Context(), id)
+	c.liveCallsChanged(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
 }

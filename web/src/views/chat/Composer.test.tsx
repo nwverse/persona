@@ -719,6 +719,74 @@ describe("Composer files", () => {
     }
   });
 
+  describe("one kind at a time takes one row and no stray gap (#29430)", () => {
+    const area = () => host.querySelector<HTMLElement>("[data-composer-staged-area]");
+    const rowsOf = () => area()!.firstElementChild!.children;
+    const cases: [string, string, (key: string) => Promise<void> | void, (key: string) => void][] = [
+      ["a picture", "[data-composer-attachments]", (key) => putImage(key), () => act(() => host.querySelector<HTMLButtonElement>('button[aria-label="移除 a.png"]')!.click())],
+      ["a file", "[data-composer-attachments]", async () => { await pickNotes(); await until(() => expect(tiles()).toHaveLength(1)); }, () => forget()],
+      ["a context chip", "[data-context-chips]", (key) => act(() => addContext(key, { ...newContext("context", "A reply", "", "Words"), id: "ctx" })), (key) => act(() => removeContext(key, "ctx"))],
+      ["a forward", "[data-forwards]", (key) => act(() => addContext(key, { ...newContext("forward", "Claude", "", "Forwarded"), id: "fwd", attrs: { author: "Claude" } })), (key) => act(() => removeContext(key, "fwd"))],
+      ["a quote", "[data-quotes]", (key) => act(() => void addQuote(key, { text: "Quoted" })), (key) => act(() => setQuotes(key, []))],
+      ["a comment", "[data-quotes]", (key) => act(() => setQuotes(key, [{ id: "c", text: "Words", comment: { body: "Note" } }])), (key) => act(() => setQuotes(key, []))],
+      ["pasted text", "[data-composer-staged]", (key) => act(() => void addComposerPasted(key, "x".repeat(5000))), (key) => act(() => getComposerPasted(key).forEach((b) => removeComposerPasted(key, b.id)))],
+    ];
+    for (const [what, mark, add, drop] of cases) {
+      it(what, async () => {
+        renderOn("a");
+        expect(area()).toBeNull();
+        try {
+          await add("a");
+          await until(() => expect(host.querySelector(mark)).not.toBeNull());
+          expect(rowsOf()).toHaveLength(1);
+          expect(rowsOf()[0].matches(mark) || rowsOf()[0].querySelector(mark) !== null).toBe(true);
+        } finally {
+          drop("a");
+        }
+        expect(area()).toBeNull();
+      });
+    }
+  });
+
+  it("holds several of each kind in its own row, in the order added (#29430)", async () => {
+    const draftKey = "a";
+    const comments = Array.from({ length: 5 }, (_, i) => ({ id: `n${i}`, text: `Words ${i}`, comment: { body: `Note ${i}` } }));
+    const refs = [
+      { ...newContext("context", "First", "", "First words"), id: "ctx-1" },
+      { ...newContext("context", "Second", "", "Second words"), id: "ctx-2" },
+      { ...newContext("forward", "Claude", "", "One chat"), id: "fwd-1", attrs: { author: "Claude" } },
+      { ...newContext("forward", "Codex", "", "Another chat"), id: "fwd-2", attrs: { author: "Codex" } },
+    ];
+    renderOn(draftKey);
+    try {
+      act(() => {
+        setQuotes(draftKey, comments);
+        refs.forEach((r) => addContext(draftKey, r));
+        addComposerPasted(draftKey, "first ".repeat(800));
+        addComposerPasted(draftKey, "second ".repeat(800));
+      });
+      putImage(draftKey);
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      await until(() => expect(host.querySelectorAll("[data-pasted-chip]")).toHaveLength(2));
+      await until(() => expect(host.querySelectorAll("[data-forward-bar]")).toHaveLength(2));
+      const strip = host.querySelector("[data-composer-attachments]")!;
+      // pictures first, then the file, in one strip
+      expect([...strip.children].map((el) => (el.hasAttribute("data-state") ? "file" : "picture"))).toEqual(["picture", "picture", "file"]);
+      expect([...host.querySelectorAll("[data-context-chips] > *")].map((el) => el.textContent)).toEqual([expect.stringContaining("First words"), expect.stringContaining("Second words")]);
+      expect([...host.querySelectorAll("[data-forward-bar]")].map((el) => el.getAttribute("aria-label"))).toEqual([expect.stringContaining("Claude"), expect.stringContaining("Codex")]);
+      expect([...host.querySelectorAll("[data-comment-preview]")].map((el) => el.textContent)).toEqual(["Words 0Note 0", "Words 1Note 1", "Words 2Note 2"]);
+      expect(host.querySelector("[data-comment-chip]")!.textContent).toContain(t("chat-comments.more", { count: 2 }));
+    } finally {
+      act(() => {
+        setQuotes(draftKey, []);
+        refs.forEach((r) => removeContext(draftKey, r.id));
+        getComposerPasted(draftKey).forEach((b) => removeComposerPasted(draftKey, b.id));
+      });
+    }
+  });
+
   it("puts nothing in the words and sends the file as a tag after them", async () => {
     const send = vi.fn(async () => true);
     renderOn("a", send);
