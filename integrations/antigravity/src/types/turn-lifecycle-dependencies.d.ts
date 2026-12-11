@@ -7,5 +7,4 @@ declare module "*/map.js" {
 declare module "*/background.js" {
   type TurnStep = import("../turn-lifecycle.js").TurnStep;
   export function isBackgroundReport(step: TurnStep, rawId: string): boolean;
-  export function extractBackground(steps: readonly TurnStep[], rawId: string): import("../turn-lifecycle.js").BackgroundTasks;
 }

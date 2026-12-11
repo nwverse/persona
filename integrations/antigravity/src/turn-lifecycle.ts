@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { extractBackground, isBackgroundReport } from "./background.js";
+import { isBackgroundReport } from "./background.js";
 import { completedReply, modelWork } from "./map.js";
 
 export const BG_WAIT_GRACE_MS = 5_000;
@@ -26,8 +26,8 @@ interface TurnActivity {
   exportedBaseMax?: number;
   lastBgReplyIndex?: number;
   backgroundReportIndex?: number;
+  wakeCheckedMax?: number;
   bgSettledIndex?: number;
-  startedAt: number;
   lastSessionUpdateAt: number;
   streamingText: string;
   activeThoughtStep: TurnStep | null;
@@ -36,6 +36,7 @@ interface TurnActivity {
   failed?: boolean;
   cancelled?: boolean;
   inactive?: boolean;
+  pendingDetach?: boolean;
 }
 
 export function explicitInput(step: TurnStep): boolean {
@@ -49,17 +50,22 @@ export function explicitInputs(steps: readonly TurnStep[]): number {
 export function captureTurnInputCursor(base: ExportedTurn, pending: readonly TurnStep[], exported: ExportedTurn, max: number) {
   return {
     exportedBaseMax: max,
+    exportBranch: exported.branch,
     wakeCheckedMax: max,
     inputCount: explicitInputs(base.steps) + explicitInputs(pending) + 1,
     exportBaseInputs: explicitInputs(exported.steps),
   };
 }
 
+export function isRelevantTurnStep(step: TurnStep | undefined): boolean {
+  const type = step?.type;
+  return type === "USER_INPUT" || type === "PLANNER_RESPONSE" || type === "GENERIC" || type === "ERROR_MESSAGE";
+}
+
 export function lastRelevantStep(steps: readonly TurnStep[]): TurnStep | undefined {
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i];
-    if (step?.type === "USER_INPUT" || step?.type === "PLANNER_RESPONSE" ||
-        step?.type === "GENERIC" || step?.type === "ERROR_MESSAGE") return step;
+    if (isRelevantTurnStep(step)) return step;
   }
   return undefined;
 }
@@ -85,55 +91,84 @@ export function replyMatchesStep(step: TurnStep, reply: string): boolean {
     reply.startsWith(truncated.prefix) && reply.endsWith(truncated.suffix);
 }
 
-export function backgroundWaitTurnIdle(turn: TurnActivity, { now = Date.now(), graceMs = BG_WAIT_GRACE_MS } = {}): boolean {
-  const lastUpdate = Number.isFinite(turn.lastSessionUpdateAt) ? turn.lastSessionUpdateAt : turn.startedAt;
-  return !!turn.streamingText.trim() && now - lastUpdate >= graceMs && turn.activeThoughtStep == null &&
-    !turn.pendingThought?.trim() && !turn.liveSteps.some((step) => step.status === "RUNNING" && !!step.tool_calls?.length);
+function hasForegroundWork(turn: TurnActivity): boolean {
+  return turn.activeThoughtStep != null || !!turn.pendingThought.trim() ||
+    turn.liveSteps.some((step) => step.status === "RUNNING" && !!step.tool_calls?.length);
 }
 
-export interface BackgroundTasks {
+function canSettle(turn: TurnActivity): boolean {
+  return turn.bgSettledIndex === undefined && !turn.failed && !turn.cancelled && !turn.inactive && !turn.pendingDetach;
+}
+
+export function backgroundWaitTurnIdle(turn: TurnActivity, graceMs: number, now = Date.now()): boolean {
+  return canSettle(turn) && now - turn.lastSessionUpdateAt >= graceMs && !!turn.streamingText.trim() && !hasForegroundWork(turn);
+}
+
+export function quietSettleDue(turn: TurnActivity, quietMs: number, now = Date.now()): boolean {
+  return quietMs > 0 && now - turn.lastSessionUpdateAt >= quietMs && canSettle(turn);
+}
+
+interface BackgroundTasks {
   runningAll?: readonly { started_at: string }[];
   running?: readonly { started_at: string }[];
 }
 
-export function isWaitingOnlyOnBackground(rawId: string, turn: TurnActivity, exported: ExportedTurn, options: {
+interface CompletionCursor {
+  baseMaxIndex: number;
+  inputCount: number;
+  branch: string;
+}
+
+function alignedStep(last: TurnStep | undefined, exported: ExportedTurn, cursor: CompletionCursor): last is TurnStep & { step_index: number } {
+  return last?.step_index !== undefined && Number.isInteger(last.step_index) && last.step_index > cursor.baseMaxIndex &&
+    exported.branch === cursor.branch && explicitInputs(exported.steps) === cursor.inputCount;
+}
+
+interface ForegroundCompletion {
+  cursor: CompletionCursor;
+  history: string;
+  index: number;
+  replyText: string;
+  quiet: boolean;
+}
+
+export function selectForegroundCompletion(turn: TurnActivity & { inputCount: number; exportBranch: string }, exported: ExportedTurn, options: {
   now?: number;
-  graceMs?: number;
-  since?: number;
-  blocked?: boolean;
-  tasks?: BackgroundTasks;
-} = {}): boolean {
-  const base = turn?.exportedBaseMax;
-  if (!rawId || !Array.isArray(exported?.steps) || base === undefined || !Number.isInteger(base) ||
-      !backgroundWaitTurnIdle(turn, options) || options.blocked) return false;
+  graceMs: number;
+  quietMs: number;
+  since: number;
+  blocked: boolean;
+  tasks: () => BackgroundTasks;
+}): ForegroundCompletion | undefined {
+  const { now = Date.now(), graceMs, quietMs, since } = options;
+  const base = turn.exportedBaseMax;
+  if (options.blocked || base === undefined || !Number.isInteger(base) || !canSettle(turn)) return undefined;
+  const stream = turn.streamingText.trim();
+  const silence = now - turn.lastSessionUpdateAt;
+  const fastDue = !!stream && silence >= graceMs;
+  const quietDue = quietMs > 0 && silence >= quietMs;
+  if ((!fastDue && !quietDue) || hasForegroundWork(turn)) return undefined;
+
+  const cursor = {
+    baseMaxIndex: Math.max(base, turn.wakeCheckedMax ?? base, turn.lastBgReplyIndex ?? base, turn.backgroundReportIndex ?? base),
+    inputCount: turn.inputCount,
+    branch: turn.exportBranch,
+  };
   const last = lastRelevantStep(exported.steps);
-  const floor = Math.max(base, turn.lastBgReplyIndex ?? -1, turn.backgroundReportIndex ?? -1);
-  if (!last || !completedReply(last) || last.step_index === undefined || !Number.isInteger(last.step_index) ||
-      last.step_index <= floor || !replyMatchesStep(last, turn.streamingText.trim())) return false;
-  const tasks = options.tasks ?? extractBackground(exported.steps, rawId);
-  const running = tasks.runningAll ?? tasks.running;
-  const since = options.since ?? turn.startedAt;
-  return Array.isArray(running) && running.some((task) => Date.parse(task?.started_at) >= since);
-}
+  if (!last || !completedReply(last) || !alignedStep(last, exported, cursor)) return undefined;
 
-export function quietSettleDue(turn: TurnActivity, quietMs: number): boolean {
-  return quietMs > 0 && turn.bgSettledIndex === undefined && !turn.failed && !turn.cancelled &&
-    !turn.inactive && Date.now() - turn.lastSessionUpdateAt >= quietMs;
-}
+  const streamMatches = !!stream && replyMatchesStep(last, stream);
+  let quick = false;
+  if (fastDue && streamMatches) {
+    const tasks = options.tasks();
+    const running = tasks.runningAll ?? tasks.running;
+    quick = Array.isArray(running) && running.some((task) => Date.parse(task.started_at) >= since);
+  }
+  if (!quick && !quietDue) return undefined;
 
-export function settleBackgroundWaitOnce(turn: TurnActivity, index: number, effects: {
-  endStream?: () => void;
-  remember?: (index: number) => void;
-  flush?: () => void;
-  notify?: () => void;
-} = {}): boolean {
-  if (!turn || turn.bgSettledIndex === index) return false;
-  turn.bgSettledIndex = index;
-  effects.endStream?.();
-  effects.remember?.(index);
-  effects.flush?.();
-  effects.notify?.();
-  return true;
+  // Keep a complete stream that the truncated export proves. A complete export already has the authoritative text.
+  const replyText = streamMatches && last.truncated_fields?.includes("content") ? stream : last.content.trim();
+  return { cursor, history: exported.history, index: last.step_index, replyText, quiet: !quick };
 }
 
 export function findNewBackgroundReport(rawId: string, turn: TurnActivity & { reportScanSteps?: WeakRef<readonly TurnStep[]> }, steps: readonly TurnStep[]): number | undefined {
@@ -218,6 +253,10 @@ function textHash(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+function replyHash(history: string, index: number | undefined, reply: string): string {
+  return textHash([history, index, reply].join("|"));
+}
+
 function edgeHash(history: string, index: number | undefined, bytes: number, prefix: string, suffix: string): string {
   return textHash([history, index, "edges", bytes, prefix, suffix].join("|"));
 }
@@ -237,7 +276,7 @@ export function turnCompletionEvidence(history: string, last: TurnStep | undefin
   }
   if (!completedReply(last)) return null;
   const text = last.content.trim();
-  const full = textHash([history, index, text].join("|"));
+  const full = replyHash(history, index, text);
   const truncated = truncatedReply(last, text);
   return truncated
     ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.prefix, truncated.suffix) }
@@ -253,14 +292,8 @@ function countGenericAfter(steps: readonly TurnStep[], floor: number): number {
   return count;
 }
 
-interface ReceiptCursor {
-  baseMaxIndex: number;
-  inputCount: number;
-  branch: string;
-  persistedKey: string;
-}
-
-type SettledTurn = ReceiptCursor & ({ kind: "idle"; toolResults: number } | { kind: "done"; replyText: string });
+type SettledTurn = CompletionCursor & { persistedKey: string } &
+  ({ kind: "idle"; toolResults: number } | { kind: "done"; replyText: string; index?: number });
 type CompletionStatus = "done" | "idle" | "";
 
 interface MarkerAccess {
@@ -272,7 +305,7 @@ export function createTurnCompletions(markers: MarkerAccess) {
   const settledTurns = new Map<string, SettledTurn>();
 
   function writeSettledMarker(rawId: string, history: string, index: number, reply: string) {
-    const full = textHash([history, index, reply].join("|"));
+    const full = replyHash(history, index, reply);
     const edges = edgeHash(history, index, Buffer.byteLength(reply), reply.slice(0, 8), reply.slice(-8));
     markers.write(rawId, `${full}:${edges}`);
   }
@@ -290,20 +323,22 @@ export function createTurnCompletions(markers: MarkerAccess) {
   function rememberSettledTurn(rawId: string, turn: {
     base: ExportedTurn;
     streamingText: string;
-    quietReply?: string;
+    bgSettledIndex?: number;
     exportedBaseMax: number;
     inputCount: number;
     toolActivity?: boolean;
     liveSteps: readonly TurnStep[];
     liveToolsById: ReadonlyMap<string, unknown>;
   }, exported: ExportedTurn | null, index?: number) {
+    // The native prompt can return after foreground settlement. Its stream has already been recorded.
+    if (turn.bgSettledIndex !== undefined) return;
     const receipt = {
       baseMaxIndex: turn.exportedBaseMax,
       inputCount: turn.inputCount,
       branch: exported?.branch ?? turn.base.branch ?? "",
       persistedKey: "",
     };
-    const replyText = turn.streamingText.trim() || turn.quietReply;
+    const replyText = turn.streamingText.trim();
     if (replyText) {
       const history = exported?.history ?? turn.base.history;
       if (index !== undefined && Number.isInteger(index)) {
@@ -317,13 +352,18 @@ export function createTurnCompletions(markers: MarkerAccess) {
     const toolResults = turn.liveSteps.filter((step) => step.type === "GENERIC" && step.status === "DONE").length;
     if (toolResults === 0 || toolResults < turn.liveToolsById.size) return;
     const last = exported && lastRelevantStep(exported.steps);
-    if (exported && last?.type === "GENERIC" && last.status === "DONE" &&
-        last.step_index !== undefined && Number.isInteger(last.step_index) && last.step_index > turn.exportedBaseMax &&
-        explicitInputs(exported.steps) === turn.inputCount && countGenericAfter(exported.steps, turn.exportedBaseMax) === toolResults) {
+    if (exported && last?.type === "GENERIC" && last.status === "DONE" && alignedStep(last, exported, receipt) &&
+        countGenericAfter(exported.steps, receipt.baseMaxIndex) === toolResults) {
       markers.write(rawId, `idle:${idleHash(exported.history, last)}`);
       receipt.persistedKey = `${exported.history}|${last.step_index}`;
     }
     settledTurns.set(rawId, { ...receipt, kind: "idle", toolResults });
+  }
+
+  function rememberForeground(rawId: string, completion: ForegroundCompletion) {
+    const { cursor, index, history, replyText } = completion;
+    writeSettledMarker(rawId, history, index, replyText);
+    settledTurns.set(rawId, { ...cursor, kind: "done", index, replyText, persistedKey: `${history}|${index}` });
   }
 
   function matchesSettledTurn(rawId: string, transcript: ExportedTurn): CompletionStatus {
@@ -332,10 +372,10 @@ export function createTurnCompletions(markers: MarkerAccess) {
       return readTurnCompletion(rawId, () => turnCompletionEvidence(transcript.history, lastRelevantStep(transcript.steps)));
     }
     const last = lastRelevantStep(transcript.steps);
-    if (last?.step_index !== undefined && Number.isInteger(last.step_index) &&
-        last.step_index > settled.baseMaxIndex && transcript.branch === settled.branch && explicitInputs(transcript.steps) === settled.inputCount) {
+    if (alignedStep(last, transcript, settled)) {
       const key = `${transcript.history}|${last.step_index}`;
-      if (settled.kind === "done" && completedReply(last) && replyMatchesStep(last, settled.replyText)) {
+      if (settled.kind === "done" && (settled.index === undefined || settled.index === last.step_index) &&
+          completedReply(last) && replyMatchesStep(last, settled.replyText)) {
         if (settled.persistedKey !== key) {
           writeSettledMarker(rawId, transcript.history, last.step_index, settled.replyText);
           settled.persistedKey = key;
@@ -355,5 +395,5 @@ export function createTurnCompletions(markers: MarkerAccess) {
     return readTurnCompletion(rawId, () => turnCompletionEvidence(transcript.history, last));
   }
 
-  return { settledTurns, readTurnCompletion, rememberSettledTurn, matchesSettledTurn };
+  return { settledTurns, readTurnCompletion, rememberSettledTurn, rememberForeground, matchesSettledTurn };
 }
