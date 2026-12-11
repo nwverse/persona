@@ -11533,6 +11533,34 @@
       "value": "Hidden"
     },
     {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "Saved Prompt shortcuts"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "These shortcuts belong to the current assistant."
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "No Saved Prompts yet."
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "Above the draft"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "In Quick Commands"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "Insert {name} into draft"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "When the top bar is full, extra actions appear in More."
+    },
+    {
       "name": "conversation_layout_restore",
       "value": "Restore default"
     },

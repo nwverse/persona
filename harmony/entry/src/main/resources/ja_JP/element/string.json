@@ -11533,6 +11533,34 @@
       "value": "非表示"
     },
     {
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "保存済みプロンプトのショートカット"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "この設定は現在のアシスタントに適用されます。"
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "保存済みのプロンプトはありません。"
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "下書きの上に表示"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "クイックコマンドに表示"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "下書きに{name}を挿入"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "上部バーに収まらない操作は「その他」に表示されます。"
+    },
+    {
       "name": "conversation_layout_restore",
       "value": "既定に戻す"
     },
