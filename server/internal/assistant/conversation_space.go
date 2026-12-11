@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/spaceretain"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -117,7 +119,77 @@ func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.Conversa
 		}
 	}
 	b.mu.Unlock()
+	if written && durable {
+		s.adoptSpaceConversations(ctx, st, fresh)
+	}
 	s.spaceBackfillNoted(ids) // noted: no computer need list them for it any more
+}
+
+// spaceCatalogStore is the optional durable catalog behind the Space retention and recovery fallback.
+type spaceCatalogStore interface {
+	SpaceConversations(context.Context) ([]db.SpaceConversation, error)
+	ConversationRegistrations(context.Context, string) ([]db.SpaceConversation, error)
+}
+
+func (s *Service) spaceCatalog(ctx context.Context) []db.SpaceConversation {
+	st, ok := s.store().(spaceCatalogStore)
+	if !ok {
+		return nil
+	}
+	rows, err := st.SpaceConversations(ctx)
+	if err != nil {
+		s.logf("conversation spaces: catalog: %v", err)
+	}
+	return rows
+}
+func (s *Service) spaceKeepRefs(ctx context.Context) []SessionRef {
+	rows := s.spaceCatalog(ctx)
+	if len(rows) == 0 {
+		return nil
+	}
+	selected := spaceretain.Select(rows, func(row db.SpaceConversation) bool { return row.Archived || row.Deleted })
+	return spaceretain.Refs(selected, s.canonical)
+}
+
+// projectSpaceRows builds offline rows for registrations no computer listed, optionally leaving archived rows out.
+func (s *Service) projectSpaceRows(rows []db.SpaceConversation, includeArchived bool) []proto.Session {
+	if !includeArchived {
+		rows = slices.DeleteFunc(slices.Clone(rows), func(row db.SpaceConversation) bool { return row.Archived })
+	}
+	return spaceretain.Sessions(rows, s.canonical)
+}
+func (s *Service) registeredSpaceSessions(ctx context.Context, includeArchived bool) []proto.Session {
+	rows := s.spaceCatalog(ctx)
+	if len(rows) == 0 {
+		return nil
+	}
+	return s.projectSpaceRows(rows, includeArchived)
+}
+func (s *Service) lookupRegisteredConversations(ctx context.Context, id string) []proto.Session {
+	st, ok := s.store().(spaceCatalogStore)
+	if !ok || id == "" {
+		return nil
+	}
+	rows, err := st.ConversationRegistrations(ctx, id)
+	if err != nil {
+		s.logf("conversation spaces: lookup %q: %v", id, err)
+		return nil
+	}
+	return s.projectSpaceRows(rows, true)
+}
+
+// adoptSpaceConversations adopts rows whose durable history is known. historySync retries rows whose first page has
+// not arrived; the database makes repeated and concurrent adoption idempotent.
+func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows []db.ConversationSpace) {
+	launcher := s.settings(ctx).Launcher
+	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) },
+		func(machine string) string {
+			agent := s.models().LauncherAgent(ctx, machine, launcher)
+			if models.AssistantKind(agent) == "" {
+				agent = "claude"
+			}
+			return proto.AssistantExecutionIdentity(agent, "", "", launcher)
+		}, s.physicalAliases, s.logf, s.logicalChanged)
 }
 
 // listedSpace is the space of assistant conversation c as a computer lists it (its own space or its directory's, a

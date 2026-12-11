@@ -18,6 +18,14 @@ import (
 
 const offlineWindow = 7 * 24 * time.Hour
 
+// spaceOfflineWindow keeps Space-directory transcripts readable longer than ordinary workspace sessions. They are
+// counted in their own bucket below, so a busy coding-agent machine cannot crowd them out of the others' budget.
+const spaceOfflineWindow = 30 * 24 * time.Hour
+
+// maxSpaceOffline bounds the separate Space bucket. The manager's keep set is checked before either window/cap and
+// can protect up to its own larger bound; this cap only applies to unkept Space transcripts.
+const maxSpaceOffline = 100
+
 const (
 	// offlineCacheTTL is how long the offline transcript list is reused on a normal machine.
 	offlineCacheTTL = 20 * time.Second
@@ -218,6 +226,7 @@ func (n *Node) scanOffline() []proto.Session {
 		// the session it came from, a scheduled task's earlier runs under its newest): counted apart, so they do not
 		// take the places of the sessions the sidebar lists at the top level (#15279).
 		desktopFolded
+		spaceOnes // transcripts whose directory is inside a Space: outside the others' 80 and held for 30 days
 	)
 	type cand struct {
 		path  string
@@ -250,7 +259,8 @@ func (n *Node) scanOffline() []proto.Session {
 		}
 		// In the desktop app's sidebar: listed however long it has been quiet, and however little it says yet.
 		inDesktop := desktop.listed(id)
-		if !inDesktop && (time.Since(st.ModTime()) > offlineWindow ||
+		age := time.Since(st.ModTime())
+		if !inDesktop && (age > spaceOfflineWindow ||
 			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.ownsLaunch(id)))) {
 			continue
 		}
@@ -265,6 +275,9 @@ func (n *Node) scanOffline() []proto.Session {
 			continue
 		}
 		if assistant {
+			if !inDesktop && age > offlineWindow {
+				continue // the assistant's own quiet transcripts keep their existing window
+			}
 			cands = append(cands, cand{p, st, assistants})
 			continue
 		}
@@ -276,13 +289,29 @@ func (n *Node) scanOffline() []proto.Session {
 			cands = append(cands, cand{p, st, count})
 			continue
 		}
-		cands = append(cands, cand{p, st, others})
+		// A Space directory is known from the transcript's start/current directory, not from the lossy encoded
+		// project name. Read the cached meta before applying the ordinary seven-day cutoff so a 7–30 day old Space
+		// conversation is neither dropped nor charged to the others' budget.
+		m := n.meta(p, st)
+		cwd := m.cwd
+		if cwd == "" {
+			cwd = m.start
+		}
+		inSpace := identity.InSpace(n.assistantHome(id, cwd))
+		if age > offlineWindow && !inSpace {
+			continue
+		}
+		count := others
+		if inSpace {
+			count = spaceOnes
+		}
+		cands = append(cands, cand{p, st, count})
 	}
 	// Newest first, and only what is listed counts: a session the filters below leave out (a blocked or out-of-scope
 	// directory, a probe that never said anything, an older copy) took one of the 80 and pushed a listed one out.
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].st.ModTime().After(cands[j].st.ModTime()) })
 	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: maxDesktopOffline,
-		desktopFolded: maxDesktopFolded}
+		desktopFolded: maxDesktopFolded, spaceOnes: maxSpaceOffline}
 	var counted, ownedCounted [len(limit)]int
 	listed := map[string]bool{}
 	shown := map[string]bool{} // what the desktop app's rules look at: rows are left out before they are counted

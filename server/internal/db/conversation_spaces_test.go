@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"testing"
+	"time"
 )
 
 // The conversations' spaces (#10941): each noted once a computer, the health space's for good; read by session id on
@@ -75,6 +76,74 @@ func TestConversationSpaces(t *testing.T) {
 		if err != nil || !found || string(one) != string(raw) {
 			t.Errorf("%s: batch %s, one by one %s (%v, %v)", id, raw, one, found, err)
 		}
+	}
+}
+
+// The retention catalog carries the newest durable activity and generation for each registered Space chat, and a
+// lookup by id or prefix also finds a history row whose space note is missing.
+func TestSpaceConversationCatalogAndRegistrationLookup(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if err := d.NoteConversationSpaces(ctx, []ConversationSpace{
+		{MachineID: "server", SessionID: "space-new", Space: "qa"},
+		{MachineID: "server", SessionID: "space-old", Space: "qa"},
+		{MachineID: "server", SessionID: "space-main", Space: ""},
+		{MachineID: "laptop", SessionID: "space-other", Space: "other"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	oldAt := newAt.Add(-48 * time.Hour)
+	for _, row := range []struct {
+		machine, id, history string
+		revision             int64
+		at                   time.Time
+	}{
+		{"server", "space-new", "generation-new", 11, newAt},
+		{"server", "space-old", "generation-old", 22, oldAt},
+		{"server", "history-only", "generation-history", 33, oldAt},
+	} {
+		if _, err := d.pool.Exec(ctx, `INSERT INTO conversation_histories
+			(machine_id, session_id, history, revision, updated_at) VALUES ($1,$2,$3,$4,$5)`,
+			row.machine, row.id, row.history, row.revision, row.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE assistant_conversation_spaces SET noted_at=$2
+		WHERE session_id IN ('space-new','space-old','space-main','space-other')`, oldAt.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.SpaceConversations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("space catalog has %d rows, want 3: %+v", len(rows), rows)
+	}
+	byID := map[string]SpaceConversation{}
+	for _, row := range rows {
+		byID[row.SessionID] = row
+	}
+	if _, ok := byID["space-main"]; ok {
+		t.Fatal("the assistant's own conversation is not a Space retention row")
+	}
+	if got := byID["space-new"]; !got.HasHistory || got.History != "generation-new" || got.Revision != 11 || !got.Activity.Equal(newAt) {
+		t.Fatalf("new row = %+v", got)
+	}
+	if got := byID["space-old"]; got.Space != "qa" || !got.Activity.Equal(oldAt) {
+		t.Fatalf("old row = %+v", got)
+	}
+
+	found, err := d.ConversationRegistrations(ctx, "space-ne")
+	if err != nil || len(found) != 1 || found[0].SessionID != "space-new" {
+		t.Fatalf("prefix lookup = %+v, %v", found, err)
+	}
+	found, err = d.ConversationRegistrations(ctx, "history-only")
+	if err != nil || len(found) != 1 || found[0].Space != "" || !found[0].HasHistory {
+		t.Fatalf("history-only lookup = %+v, %v", found, err)
+	}
+	found, err = d.ConversationRegistrations(ctx, "missing")
+	if err != nil || len(found) != 0 {
+		t.Fatalf("missing lookup = %+v, %v", found, err)
 	}
 }
 

@@ -75,7 +75,6 @@ type convArchived struct {
 	At        time.Time `json:"at"`
 	By        string    `json:"by"` // user | assistant
 }
-
 type archiveBook struct {
 	mu     sync.Mutex
 	loaded bool
@@ -125,7 +124,6 @@ func (s *Service) archivedSet() (map[string]string, bool) {
 	}
 	return out, true
 }
-
 func (s *Service) isArchived(id string) bool {
 	rows, _ := s.archiveSnapshot(context.Background())
 	return rows[id] != nil
@@ -218,7 +216,6 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 	}
 	return changed, nil
 }
-
 func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
 	recordSessionSeenAt(s, ctx, machine, id, time.Time{})
 	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
@@ -392,7 +389,6 @@ type relayMsg struct {
 	// laterID is the row id in assistant_relay_later when dedicated persistence is active; unexported so JSON and sameRelayValue ignore it.
 	laterID int64
 }
-
 type relayHop struct {
 	Hop int       `json:"hop"`
 	At  time.Time `json:"at"`
@@ -442,7 +438,6 @@ type relayState struct {
 	// SetupNotified records setup failure codes already reported once to the owner per conversation.
 	SetupNotified map[string][]string `json:"setup_notified,omitempty"`
 }
-
 type relayBook struct {
 	cardWakeActions cardLocks // serialized transcript reconciliation, by conversation
 	mu              sync.Mutex
@@ -643,7 +638,6 @@ const (
 func (s *Service) saveRelayLocked() error {
 	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
-
 func (s *Service) saveRelayBestEffortLocked() {
 	err := s.saveRelayLocked()
 	b := &s.relays
@@ -687,7 +681,6 @@ func (s *Service) retryRelaySave(ctx context.Context) {
 		timer.Reset(relayWriteBackoff)
 	}
 }
-
 func (s *Service) writeRelayLocked(ctx context.Context) error {
 	// An uncertain answer commit may have added a durable relay while this cache was invalidated.
 	if !s.relays.loaded {
@@ -825,7 +818,6 @@ func (s *Service) relayAdmit(r relayRoute, from, to string, now time.Time) (rela
 	}
 	return s.relayAdmitLocked(r, from, to, now, true)
 }
-
 func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time, saveAnswer bool) (relayAdmission, error) {
 	b := &s.relays
 	supervisequeue.PruneSentWindow(b.sent, now, relaySentKeep())
@@ -897,7 +889,6 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 	}
 	return a, nil
 }
-
 func (b *relayBook) turnsLocked(from, to string, now time.Time) int {
 	since := now.Add(-relayRoundWindow)
 	for _, id := range []string{from, to} {
@@ -960,7 +951,6 @@ func (s *Service) queueRelay(to string, msg relayMsg) int {
 	}
 	return n
 }
-
 func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
 	b := &s.relays
 	b.mu.Lock()
@@ -1326,7 +1316,6 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 func (s *Service) assistantConversation(ctx context.Context, id string) (proto.Session, error) {
 	return s.spaceConversation(ctx, id, nil)
 }
-
 func (s *Service) spaceConversation(ctx context.Context, id string, in *string) (proto.Session, error) {
 	cfg := s.settings(ctx)
 	machines := []string{cfg.MachineID}
@@ -1335,7 +1324,6 @@ func (s *Service) spaceConversation(ctx context.Context, id string, in *string) 
 	}
 	return s.lookupConversationOnMachines(ctx, machines, id, func(c proto.Session) bool { return in == nil || spaceOf(c) == *in })
 }
-
 func (s *Service) conversationLookupMachines(ctx context.Context, cfg Settings, id string) []string {
 	machines, seen := []string{cfg.MachineID}, map[string]bool{s.canonical(cfg.MachineID): true}
 	add := func(m string) {
@@ -1351,11 +1339,9 @@ func (s *Service) conversationLookupMachines(ctx context.Context, cfg Settings, 
 	}
 	return machines
 }
-
 func (s *Service) spaceConversationOnMachine(ctx context.Context, machine, id string, in *string) (proto.Session, error) {
 	return s.lookupConversationOnMachines(ctx, []string{machine}, id, func(c proto.Session) bool { return in == nil || spaceOf(c) == *in })
 }
-
 func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []string, id string, allow func(proto.Session) bool) (proto.Session, error) {
 	if len(machines) == 0 {
 		return proto.Session{}, errors.New("the assistant's machine is not configured")
@@ -1406,6 +1392,17 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 			return c, nil
 		}
 	}
+	if len(found) == 0 {
+		for _, c := range s.lookupRegisteredConversations(ctx, id) {
+			if !c.Assistant || allow != nil && !allow(c) {
+				continue
+			}
+			if c.SessionID == id {
+				return c, nil
+			}
+			found = append(found, c)
+		}
+	}
 	found = s.dedupeAssistantConversations(s.settings(ctx), found)
 	switch len(found) {
 	case 1:
@@ -1415,7 +1412,6 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 	}
 	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))
 }
-
 func (s *Service) conversations(ctx context.Context, withArchived bool, space string) ([]proto.Session, string) {
 	return s.conversationsInScope(ctx, withArchived, space, spaceprofileadapt.DefaultScope(space))
 }
@@ -1441,14 +1437,19 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 			list = append(list, c)
 		}
 	}
+	for _, c := range s.registeredSpaceSessions(ctx, withArchived) {
+		targetSpace := spaceOf(c)
+		if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || !listScopeIncludes(scope, targetSpace) {
+			continue
+		}
+		list = append(list, c)
+	}
 	return s.dedupeAssistantConversations(here, list), here.Main
 }
-
 func listScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
 	slug, f := kitoutcome.Unpack(spaceprofileadapt.SlugOf(raw))
 	return f == nil && scope.Includes(slug)
 }
-
 func (s *Service) resolveListScopeJSON(ctx context.Context, self string, raw json.RawMessage) (string, spaceprofile.ListScope, error) {
 	callerSpace, _ := s.knownSpace(ctx, self)
 	resolved, f := kitoutcome.Unpack(spaceprofileadapt.ResolveListScopeJSON(callerSpace, string(raw)))
@@ -1469,7 +1470,6 @@ func conversationName(c proto.Session, main string) string {
 	}
 	return "新对话"
 }
-
 func (s *Service) toolConversationsList(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Query           string `json:"query"`
@@ -1568,7 +1568,6 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 	}
 	return head + ":\n" + b.String(), nil
 }
-
 func (s *Service) toolConversationRead(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		ID    string `json:"id"`
@@ -1598,7 +1597,6 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 	head := fmt.Sprintf("「%s」 %s (%s)", conversationName(c, s.settings(ctx).Main), c.SessionID, stateNames[c.State])
 	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), c.MachineID, c.SessionID, true), res.Items, a.transcriptReadOptions), nil
 }
-
 func (s *Service) toolConversationRename(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		ID        string `json:"id"`
@@ -1659,7 +1657,6 @@ func (s *Service) toolConversationRename(ctx context.Context, self string, args 
 	}
 	return fmt.Sprintf("Renamed %s to 「%s」.", c.SessionID, title), nil
 }
-
 func (s *Service) toolConversationArchive(ctx context.Context, self string, args json.RawMessage, on bool) (string, error) {
 	var a struct {
 		ID string `json:"id"`
@@ -1702,7 +1699,6 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 	}
 	return fmt.Sprintf("Archived 「%s」 (under 已归档 in the app; nothing is deleted).", name), nil
 }
-
 func (s *Service) toolConversationNew(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Text      string   `json:"text"`
@@ -1840,7 +1836,6 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	}
 	return fmt.Sprintf("Started conversation %s; it is working on the message now and is named after its first turn. It shows up in the app's sidebar.%s", c.SessionID, note), nil
 }
-
 func (s *Service) toolConversationSend(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		ID        string `json:"id"`
@@ -1879,8 +1874,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", errors.New("that conversation is a read-only side chat: it takes messages only from the owner")
 	}
 	if c.LogicalPlaceholder && !s.isZeroTurnPlaceholderConversation(ctx, c.MachineID, c.SessionID) {
-		// Its active physical segment is gone. Keep the durable conversation readable, but never manufacture a new execution segment or queue a message for an identity that no longer exists.
-		return "", logicalRefusal(ctx, "unavailable")
+		// The registration and durable history may be fully readable, but no listed physical segment can take a write.
+		return "", logicalRefusal(ctx, "unlisted")
 	}
 	if err := s.dispatchSendGuard(ctx, self, c.MachineID, c.SessionID, a.Text); err != nil {
 		return "", err
@@ -2078,7 +2073,6 @@ func (s *Service) relayFrom(ctx context.Context, self string) (string, error) {
 	}
 	return name, nil
 }
-
 func (s *Service) queuedFor(id string) int {
 	b := &s.relays
 	b.mu.Lock()

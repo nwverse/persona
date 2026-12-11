@@ -7,6 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,14 +22,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The conversations' spaces as the manager notes them (conversation_space.go, #10941): the rule that keeps the health
@@ -121,7 +121,6 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 		q := newQuietTasks(t, e)
 		all := []Todo{q.chat, q.main, q.led, q.health, q.ghost, q.own}
 		wantShown(t, e, "all listed", all, q.chat, q.main, q.led, q.own)
-
 		// A week later the computer lists only the main conversation and the run.
 		main, _, _, _, run := quietSessions()
 		e.sessions("server", main, run)
@@ -149,11 +148,9 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 			}
 		}
 		wantUntold(t, e, "the chats quiet", q.ghost.ID, q.ghost.Title)
-
 		// The computer lists nothing yet.
 		e.sessions("server")
 		wantShown(t, e, "nothing listed", all, q.chat, q.main, q.led, q.own)
-
 		if database == nil {
 			return
 		}
@@ -200,7 +197,6 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 			return []string{assistantwire.EventTodoDecision + " " + td.ID}
 		}
 		told("created, all listed", e.settle(), changed(q.chat), changed(q.main), changed(q.led), changed(q.own))
-
 		main, _, _, _, run := quietSessions()
 		e.sessions("server", main, run)
 		e.must("PATCH", "/api/v1/todos/"+q.chat.ID, `{"title":"Book the movers for Saturday"}`)
@@ -209,11 +205,9 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 		told("retitled once the chats are quiet", e.settle(), changed(q.chat), changed(q.led))
 		decide(q.chat, "Which day?", "Saturday")
 		told("a decision once its chat is quiet", e.told(), decided(q.chat)...)
-
 		e.sessions("server")
 		e.must("PATCH", "/api/v1/todos/"+q.main.ID, `{"title":"Renew the lease this week"}`)
 		told("the main conversation's while nothing is listed", e.settle(), changed(q.main))
-
 		// One never listed: nothing is told of it while its verdict cannot be told, not even after a retry.
 		e.must("PATCH", "/api/v1/todos/"+q.ghost.ID, `{"title":"Find the deeds today"}`)
 		decide(q.ghost, "Which drawer?", "The top one")
@@ -397,13 +391,11 @@ func fakeBackfill(s *Service) *backfillTimers {
 	b.mu.Unlock()
 	return c
 }
-
 func (c *backfillTimers) advance(d time.Duration) {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
 	c.mu.Unlock()
 }
-
 func (c *backfillTimers) fire() {
 	c.mu.Lock()
 	due := c.due
@@ -479,7 +471,6 @@ func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 		if got := keeps(t, e.s, append(quiet, "conv1")...); !got["conv_old"] || !got["conv_gone"] || !got["conv_told"] || !got["conv1"] {
 			t.Fatalf("kept: %v", got)
 		}
-
 		// The computer lists what is kept: conv_old's and conv_told's transcripts are there, conv_gone's is not.
 		toldChat := scopeSession("conv_told", "Deposit", "")
 		toldChat.Assistant = true
@@ -495,7 +486,6 @@ func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 				t.Errorf("an extension's GET %s once conv_old is noted: %d %s", path, got.Code, got.Body)
 			}
 		}
-
 		// conv_gone is kept while the computer is off, however long.
 		e.f.mu.Lock()
 		e.f.down = map[string]bool{"server": true}
@@ -659,7 +649,6 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 		main := scopeSession("conv1", "Persona", "")
 		main.Assistant = true
 		e.sessions("server", main)
-
 		task, err := e.s.createTaskTodo(ctx, title, "", "h0", "", "")
 		if err != nil {
 			t.Fatal(err)
@@ -669,7 +658,6 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
-
 		// An unrelated computer lists an assistant row with default space "" under h0's id,
 		// and even runs origin backfill on its list.
 		spoof := scopeSession("h0", "Not health", "")
@@ -679,13 +667,11 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "listed spaces settled", e.s.listedSpacesWritten)
-
 		if got := e.s.conversationSpaces(ctx, []string{"h0"})["h0"]; got.known {
 			t.Fatalf("unrelated computer told h0's default space: %+v", got)
 		}
 		wantUntold(t, e, "other computer listed assistant row for h0", task.ID, title)
 		noneOf(t, "other computer listed assistant row for h0", extensionDo(e, "GET", "/api/v1/todos", "").Body.Bytes(), title)
-
 		// A legitimate start-time origin computer (studio) still tells its conversation's default space.
 		far := scopeSession("conv_far", "Prints", "")
 		far.Assistant = true
@@ -697,7 +683,6 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 		if w := extensionDo(e, "GET", "/api/v1/todos/"+farTask.ID, ""); w.Code != http.StatusOK {
 			t.Fatalf("farTask on origin computer: %d %s", w.Code, w.Body)
 		}
-
 		// Any computer listing a strict/hidden space still hides h0 (fail-closed).
 		strict := scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
 		strict.Assistant = true
@@ -733,7 +718,6 @@ func newHeldFeedStore(database *db.DB) *heldFeedStore {
 	return &heldFeedStore{Store: repositorystore.New(database), entered: make(chan struct{}), release: make(chan struct{}),
 		answered: make(chan struct{})}
 }
-
 func (s *heldFeedStore) FeedConversations(ctx context.Context, refs, kinds []string) (map[string][]string, error) {
 	if s.held.Load() {
 		s.once.Do(func() { close(s.entered) })
@@ -760,7 +744,6 @@ func TestSpaceBackfillReadHoldsUpNoOwnerWrite(t *testing.T) {
 		t.Fatal(err) // conv_quiet is never listed: quiet since before the manager noted spaces
 	}
 	renamed, closed, deleted := e.create("Water the plants"), e.create("Pay the rent"), e.create("Call the bank")
-
 	// The manager starts again on a store whose read of the to-dos' history does not answer.
 	st := newHeldFeedStore(database)
 	st.held.Store(true)
@@ -815,7 +798,6 @@ func TestSpaceBackfillReadHoldsUpNoOwnerWrite(t *testing.T) {
 	if got := s.spaceBackfillKept(); len(got) != 0 {
 		t.Fatalf("kept before the read answered: %v", got)
 	}
-
 	// The read answers: what it found is kept, and the hub is told.
 	closeOnce(st.release)
 	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
@@ -902,7 +884,6 @@ func TestSpaceBackfillWaitsForAComputerThatIsOff(t *testing.T) {
 		if !keptOn(t, e.s, "laptop", "conv_on_laptop") || !keptOn(t, e.s, "laptop", "conv_gone") {
 			t.Fatal("not kept on the former computer")
 		}
-
 		// The laptop sleeps for far longer than the wait: nothing is given up, and nothing is kept meanwhile.
 		e.f.mu.Lock()
 		e.f.down = map[string]bool{"laptop": true}
@@ -920,7 +901,6 @@ func TestSpaceBackfillWaitsForAComputerThatIsOff(t *testing.T) {
 			}
 		}
 		wantShown(t, e, "waiting for the laptop", all)
-
 		// The laptop wakes: both are kept on it again, and it lists the one it has.
 		e.f.mu.Lock()
 		e.f.down = nil
@@ -938,7 +918,6 @@ func TestSpaceBackfillWaitsForAComputerThatIsOff(t *testing.T) {
 		if keptOn(t, e.s, "laptop", "conv_on_laptop") {
 			t.Fatal("conv_on_laptop still kept once noted")
 		}
-
 		// conv_gone is on no computer: given up once every one was on for the whole wait, not before.
 		clock.advance(spaceBackfillWait / 2)
 		clock.fire()
@@ -1082,7 +1061,6 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 	}
 	all := []Todo{crash, prints}
 	e.s.knowledge.End()
-
 	e, st, clock := start() // the upgrade's first start
 	timers := fakeOutcomeTimers(e.s)
 	wantShown(t, e, "never noted", all)
@@ -1091,7 +1069,6 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 			t.Fatalf("%s not kept on the computer it started on and the assistant's", id)
 		}
 	}
-
 	// The task closes; studio lists its chat as it is kept to while the note cannot be written: told by studio's list,
 	// the outcome line held at the close is written.
 	e.f.outcome = `{"outcome":"fixed the landscape crash, PR merged"}`
@@ -1118,7 +1095,6 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 		t.Fatal("conv_far still kept once noted")
 	}
 	wantShown(t, e, "conv_far noted", all, crash)
-
 	// conv_far_gone: not given up while studio is off, however long; given up once studio was on for the whole wait.
 	e.f.mu.Lock()
 	e.f.down = map[string]bool{"studio": true}
@@ -1147,7 +1123,95 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 		t.Fatal("conv_far given up")
 	}
 	e.s.knowledge.End()
-
 	again, _, _ := start()
 	wantShown(t, again, "after a restart", all, crash)
+}
+func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	s, ctx := e.s, t.Context()
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-space" })
+	if err := database.NoteConversationSpaces(ctx, []db.ConversationSpace{
+		{MachineID: "server", SessionID: "space-a", Space: SpaceHealth},
+		{MachineID: "server", SessionID: "space-b", Space: SpaceHealth},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	has := func(p *Profile, id string) bool {
+		return p != nil && slices.Contains(p.Keep, SessionRef{MachineID: "server", SessionID: id})
+	}
+	p := s.profile(ctx, []TaskView{}, &TodoReport{})
+	if !has(p, "space-a") || !has(p, "space-b") {
+		t.Fatalf("registered Space chats missing from keep: %+v", p)
+	}
+	if _, err := s.setArchived(ctx, "server", "space-b", true, titleByUser); err != nil {
+		t.Fatal(err)
+	}
+	if p = s.profile(ctx, []TaskView{}, &TodoReport{}); !has(p, "space-a") || has(p, "space-b") {
+		t.Fatalf("archived Space chat kept: %+v", p)
+	}
+	raw, _ := json.Marshal(deletedConversation{Machine: "server", ID: "space-a", Space: SpaceHealth})
+	if err := database.PutConversationDeletion(ctx, "server", "space-a", raw); err != nil {
+		t.Fatal(err)
+	}
+	if p = s.profile(ctx, []TaskView{}, &TodoReport{}); has(p, "space-a") {
+		t.Fatalf("deleted Space chat kept: %+v", p)
+	}
+}
+func TestNoteSpaceAdoptsKnownHistoryOnce(t *testing.T) {
+	database := todoTestDB(t)
+	s := newTodoEnv(t, database).s
+	ctx := t.Context()
+	if err := database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "space-adopt", History: "generation-adopt", Revision: 7,
+		ThroughSeq: 1, Tail: true, Items: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := db.ConversationSpace{MachineID: "server", SessionID: "space-adopt", Space: SpaceHealth}
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{row})
+	got, err := database.LogicalConversation(ctx, "server", "space-adopt")
+	if err != nil || got == nil || len(got.Segments) != 1 {
+		t.Fatalf("adopted at registration: %+v, %v", got, err)
+	}
+	s.adoptSpaceConversations(ctx, database, []db.ConversationSpace{row})
+	got, err = database.LogicalConversation(ctx, "server", "space-adopt")
+	if err != nil || got == nil || len(got.Segments) != 1 {
+		t.Fatalf("repeat adoption changed the identity: %+v, %v", got, err)
+	}
+}
+func TestRegisteredUnlistedSpaceConversationIsReadableButNotWritable(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	s, ctx := e.s, t.Context()
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-space" })
+	for _, id := range []string{"space-reader", "space-missing"} {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: id, Space: SpaceHealth}})
+	}
+	if err := database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "space-missing", History: "generation-missing", Revision: 9,
+		ThroughSeq: 2, Tail: true, Items: []proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "original question"},
+			{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "durable answer"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.assistantConversation(ctx, "space-missing")
+	if err != nil || !c.LogicalPlaceholder || c.Space != SpaceHealth {
+		t.Fatalf("lookup fallback = %+v, %v", c, err)
+	}
+	read, err := s.toolConversationRead(ctx, "space-reader", json.RawMessage(`{"id":"space-missing","turns":10}`))
+	if err != nil || !strings.Contains(read, "durable answer") {
+		t.Fatalf("read = %q, %v", read, err)
+	}
+	list, err := s.toolConversationsList(ctx, "space-reader", json.RawMessage(`{"include_archived":true}`))
+	if err != nil || !strings.Contains(list, "space-missing") {
+		t.Fatalf("list = %q, %v", list, err)
+	}
+	_, err = s.toolConversationSend(ctx, "space-reader", json.RawMessage(`{"id":"space-missing","text":"do not send"}`))
+	want := i18n.T(i18n.From(ctx), "assistant-conversation_segments.unlisted")
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("send error = %v, want the explicit unlisted reason", err)
+	}
 }

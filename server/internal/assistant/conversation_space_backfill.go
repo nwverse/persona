@@ -182,12 +182,9 @@ func (s *Service) originMachines(ctx context.Context, ids []string) map[string]s
 	return out
 }
 
-// spaceKeep are the sessions their computers are to list however quiet for the spaces to be told, sorted: the task
-// leaders' agents that opened or supervise an open task, on their own computer (leaderSpace reads one whose links keep
-// no directory from its list), and the backfill's batch on every computer the assistant ran on
-// (spaceBackfillMachines) and the one each one's origin record names. It reads nothing of the store: the to-dos are
-// read for the backfill on their own the first time (spaceBackfillScanSoon), and the batch that fills goes in the next
-// profile.
+// spaceKeep are the sessions their computers list however quiet: open task leaders' agents, the backfill batch on
+// its possible computers, and the newest registered Space conversations (spaceKeepRefs). The to-dos are read for
+// the backfill on their own scan; the batch that fills goes in the next profile.
 func (s *Service) spaceKeep(ctx context.Context, v Settings) []SessionRef {
 	s.spaceBackfillScanSoon(v)
 	seen := map[SessionRef]bool{}
@@ -216,6 +213,9 @@ func (s *Service) spaceKeep(ctx context.Context, v Settings) []SessionRef {
 		}
 	}
 	b.mu.Unlock()
+	for _, ref := range s.spaceKeepRefs(ctx) {
+		seen[ref] = true
+	}
 	out := make([]SessionRef, 0, len(seen))
 	for c := range seen {
 		out = append(out, c)
