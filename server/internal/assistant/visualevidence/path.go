@@ -7,12 +7,10 @@ import (
 	"unicode"
 )
 
-// PathMaxBytes bounds a raw image path before any filesystem access.
-const PathMaxBytes = 512
-
 // ValidateImagePathSyntax enforces strict syntactic path hygiene before any path is stored or
-// read: no control characters, URL schemes, home expansion, traversal segments or backslashes,
-// and only supported raster image extensions. It performs no filesystem access.
+// read: no NUL/control characters, no URL schemes, no home-directory "~" expansion, no ".."
+// traversal segments across "/" or "\", and only supported raster image extensions
+// (.png, .jpg, .jpeg, .webp, .gif). It is pure and performs no filesystem access.
 func ValidateImagePathSyntax(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
@@ -51,7 +49,8 @@ func ValidateImagePathSyntax(raw string) (string, error) {
 	return p, nil
 }
 
-// StrictlyUnderAny reports whether cleanAbs is a strict descendant of one of allowedRoots.
+// StrictlyUnderAny reports whether cleanAbs is a strict descendant of one of allowedRoots
+// (the root itself and "/" are not allowed).
 func StrictlyUnderAny(cleanAbs string, allowedRoots []string) bool {
 	if !strings.HasPrefix(cleanAbs, "/") {
 		return false
