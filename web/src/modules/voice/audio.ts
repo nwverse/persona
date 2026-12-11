@@ -41,6 +41,10 @@ const DRAIN_GRACE_MS = 120;
 export const KEEP_AWAKE_LEVEL = 2 ** -26;
 /** How often the microphone's pace is checked against the wall clock. */
 const PACE_CHECK_MS = 5000;
+/** DTX gaps shorter than 30 ms inside a reply are normal packet jitter and append back-to-back. */
+const AVATAR_GAP_TOLERANCE_US = 30_000;
+/** Gaps of 2 s or longer are treated as a discontinuity rather than a speech pause within a reply. */
+const AVATAR_LONGEST_GAP_US = 2_000_000;
 
 export class BrowserVoiceAudio implements VoiceAudio {
   private readonly capture: AudioContext;
@@ -68,6 +72,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private spans: { start: number; end: number; level: number }[] = [];
   /** Timed avatar audio buffers on the player timeline, for the audio playout clock. */
   private marks: { start: number; end: number; stamp: AvatarMediaStamp }[] = [];
+  /** End of the last scheduled stamped chunk, so DTX pauses inside a reply schedule against the reply anchor instead of accumulating delay. */
+  private lastMark: { gen: number; endPtsUs: number; endTime: number } | null = null;
   private playing = false;
   private drainTimer: ReturnType<typeof setTimeout> | undefined;
   /** Inside a protocol-2 `reply` span (`reply{start}`..`reply{end}`): buffer a small cushion when idle or after a gap. */
@@ -175,9 +181,11 @@ export class BrowserVoiceAudio implements VoiceAudio {
       this.watchDrain();
       return;
     }
-    // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it with no gap.
-    // Once the player is idle (start of the reply, or after a gap between sentences), gather a small cushion first.
-    if (this.held.length === 0 && this.next > this.player.currentTime) {
+    // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it (or at its
+    // reply-anchored pts time across a DTX pause). After a pause whose anchored time is still ahead of the player clock,
+    // schedule directly at that anchor so later words stay at the initial reply cushion instead of accumulating pause time.
+    const now = this.player.currentTime;
+    if (this.held.length === 0 && (this.next > now || this.anchoredStart(stamp, now) !== null)) {
       this.enqueue(samples, rate, stamp);
       this.watchDrain();
       return;
@@ -237,6 +245,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.sources.clear();
     this.spans = [];
     this.marks = [];
+    this.lastMark = null;
     this.next = 0;
     clearTimeout(this.drainTimer);
     if (this.playing) {
@@ -298,6 +307,20 @@ export class BrowserVoiceAudio implements VoiceAudio {
     return typeof lat === "number" && Number.isFinite(lat) && lat > 0 && lat < 1 ? lat : 0;
   }
 
+  /**
+   * Returns the player time for a stamped chunk that follows a DTX pause (30 ms..2 s) in the same reply generation,
+   * provided that anchored time is still safely ahead of `now + LEAD_S`. Otherwise returns null so normal scheduling
+   * or cushion re-buffering takes over without piling up elapsed silence.
+   */
+  private anchoredStart(stamp: AvatarMediaStamp | undefined, now: number): number | null {
+    if (!stamp || !this.lastMark || this.lastMark.gen !== stamp.gen) return null;
+    const gapUs = stamp.ptsUs - this.lastMark.endPtsUs;
+    if (gapUs <= AVATAR_GAP_TOLERANCE_US || gapUs >= AVATAR_LONGEST_GAP_US) return null;
+    const target = this.lastMark.endTime + gapUs / 1_000_000;
+    if (target < now + LEAD_S) return null;
+    return Math.max(target, this.next);
+  }
+
   private enqueue(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void {
     const buffer = this.player.createBuffer(1, samples.length, rate);
     buffer.copyToChannel(samples, 0);
@@ -305,7 +328,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
     node.buffer = buffer;
     node.connect(this.player.destination);
     const now = this.player.currentTime;
-    const at = Math.max(now + (this.next > now ? 0 : LEAD_S), this.next);
+    const anchored = this.anchoredStart(stamp, now);
+    const at = anchored !== null ? anchored : Math.max(now + (this.next > now ? 0 : LEAD_S), this.next);
     node.start(at);
     this.next = at + buffer.duration;
     this.sources.add(node);
@@ -320,6 +344,13 @@ export class BrowserVoiceAudio implements VoiceAudio {
       }
       this.marks.push({ start: at, end: this.next, stamp });
       if (this.marks.length > 400) this.marks.splice(0, this.marks.length - 400);
+      this.lastMark = {
+        gen: stamp.gen,
+        endPtsUs: stamp.ptsUs + Math.round(buffer.duration * 1_000_000),
+        endTime: this.next,
+      };
+    } else {
+      this.lastMark = null;
     }
     if (!this.playing) {
       this.playing = true;

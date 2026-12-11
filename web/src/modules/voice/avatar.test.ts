@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetSignedURLCache, signSocketURL } from "../../lib/url-sign";
 import type { Session } from "../../lib/types";
 import { AvatarOpusDecoder, type DecodedAudioChunk, type OpusDecoderLike } from "./avatar-opus";
-import { probeAvatarCodecs } from "./avatar-probe";
-import { AVATAR_LATE_US, AvatarSchedule } from "./avatar-schedule";
+import { AVATAR_PROBE_TIMEOUT_MS, probeAvatarCodecs } from "./avatar-probe";
+import { AVATAR_LATE_US, AVATAR_QUEUE_MAX, AvatarSchedule } from "./avatar-schedule";
 import { AvatarVideoDecoder, type AvatarPicture, type VideoDecoderLike } from "./avatar-video";
 import {
   AVATAR_FEATURE, AVATAR_FRAME_OPUS, AVATAR_FRAME_PCM, AVATAR_FRAME_VIDEO,
@@ -64,6 +64,7 @@ class FakePicture implements AvatarPicture {
     readonly id: string,
     readonly displayWidth = 512,
     readonly displayHeight = 512,
+    readonly timestamp?: number,
   ) {}
   close() {
     this.closed = true;
@@ -291,6 +292,23 @@ describe("WebCodecs avatar codec probe", () => {
       audioDecoder: { isConfigSupported: async () => ({ supported: false }) },
     })).toBe(false);
   });
+
+  it("times out a hung codec probe after AVATAR_PROBE_TIMEOUT_MS and defaults to no offer", async () => {
+    vi.useFakeTimers();
+    try {
+      expect(AVATAR_PROBE_TIMEOUT_MS).toBe(300);
+      const pending = probeAvatarCodecs({
+        secure: true,
+        hasChunks: true,
+        videoDecoder: { isConfigSupported: () => new Promise(() => {}) },
+        audioDecoder: { isConfigSupported: async () => ({ supported: true }) },
+      });
+      await vi.advanceTimersByTimeAsync(AVATAR_PROBE_TIMEOUT_MS + 10);
+      expect(await pending).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ── 3. Audio-clock frame scheduler ──
@@ -325,6 +343,35 @@ describe("audio-clock avatar frame scheduler", () => {
     expect(d3.show?.picture.id).toBe("early");
     expect(sched.pendingCount).toBe(0);
     expect(AVATAR_LATE_US).toBe(100_000);
+  });
+
+  it("drops and closes a lone frame 200 ms late with nothing shown", () => {
+    const sched = new AvatarSchedule<FakePicture>();
+    const loneLate = new FakePicture("loneLate");
+    sched.add({ gen: 1, ptsUs: 100_000 }, loneLate);
+
+    // Playhead at 300 ms: the only queued frame is 200 ms behind (> 100 ms) -> dropped, closed, nothing shown.
+    const decision = sched.next({ gen: 1, ptsUs: 300_000 }, 1000);
+    expect(decision.show).toBeNull();
+    expect(decision.dropped).toBe(1);
+    expect(loneLate.closed).toBe(true);
+    expect(sched.pendingCount).toBe(0);
+  });
+
+  it("caps buffered decoded frames tightly and immediately closes evicted frames", () => {
+    expect(AVATAR_QUEUE_MAX).toBeLessThanOrEqual(16);
+    const sched = new AvatarSchedule<FakePicture>();
+    const pics: FakePicture[] = [];
+    for (let i = 0; i < AVATAR_QUEUE_MAX + 5; i++) {
+      const pic = new FakePicture(`f${i}`);
+      pics.push(pic);
+      sched.add({ gen: 1, ptsUs: (i + 1) * 40_000 }, pic);
+    }
+    expect(sched.pendingCount).toBe(AVATAR_QUEUE_MAX);
+    for (let i = 0; i < 5; i++) expect(pics[i]!.closed).toBe(true);
+    for (let i = 5; i < pics.length; i++) expect(pics[i]!.closed).toBe(false);
+    sched.reset();
+    expect(pics.every((p) => p.closed)).toBe(true);
   });
 
   it("flushes non-idle frames on clear with nothing left over, keeps idle frames, and rejects late cut-gen frames", () => {
@@ -362,7 +409,7 @@ describe("audio-clock avatar frame scheduler", () => {
 // ── 4. Opus & H.264 decoder lifecycle ──
 
 describe("Opus and H.264 WebCodecs wrappers", () => {
-  it("decodes Opus with DTX silence fill, closes every AudioData, and drops stale output after reset", () => {
+  it("decodes Opus matched by timestamp without injecting blind silence, closes every AudioData, and drops stale output after reset", () => {
     const emitted: { len: number; rate: number; stamp: AvatarMediaStamp }[] = [];
     const closedChunks: boolean[] = [];
     let emitAudio!: (d: DecodedAudioChunk) => void;
@@ -388,8 +435,7 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
       },
     );
 
-    const pushChunk = (gen: number, ptsUs: number, frames: number) => {
-      opus.decode({ stamp: { gen, ptsUs }, data: new Uint8Array([0xfc, 1, 2]) });
+    const emitDecoded = (ptsUs: number, frames: number) => {
       const idx = closedChunks.length;
       closedChunks.push(false);
       emitAudio({
@@ -407,13 +453,16 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
       });
     };
 
-    // 20 ms packet at 0 µs, then 20 ms packet at 120 ms -> 100 ms DTX gap (4800 silent samples) filled first!
-    pushChunk(1, 0, 960);
-    pushChunk(1, 120_000, 960);
-    expect(emitted).toHaveLength(3);
-    expect(emitted[0]).toEqual({ len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 0 } });
-    expect(emitted[1]).toEqual({ len: 4800, rate: 48000, stamp: { gen: 1, ptsUs: 20_000 } });
-    expect(emitted[2]).toEqual({ len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 120_000 } });
+    // Submit 3 chunks; decoder drops the middle one (pts 20_000) and outputs 0 and 120_000 -> matched by timestamp, no blind silence.
+    opus.decode({ stamp: { gen: 1, ptsUs: 0 }, data: new Uint8Array([0xfc, 1, 2]) });
+    opus.decode({ stamp: { gen: 1, ptsUs: 20_000 }, data: new Uint8Array([0xfc, 1, 2]) });
+    opus.decode({ stamp: { gen: 1, ptsUs: 120_000 }, data: new Uint8Array([0xfc, 1, 2]) });
+    emitDecoded(0, 960);
+    emitDecoded(120_000, 960);
+    expect(emitted).toEqual([
+      { len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 0 } },
+      { len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 120_000 } },
+    ]);
     expect(closedChunks.every(Boolean)).toBe(true);
 
     // Queue a chunk, then reset before decoder emits: late AudioData must be discarded and still closed.
@@ -433,13 +482,13 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
       },
     });
     expect(lateClosed).toBe(true);
-    expect(emitted).toHaveLength(3);
+    expect(emitted).toHaveLength(2);
 
     opus.close();
     expect(decoderClosed).toBe(true);
   });
 
-  it("waits for first keyframe, configures H.264 Annex-B without description, and closes frames on shutdown", () => {
+  it("waits for first keyframe, configures H.264 Annex-B without description, matches output by VideoFrame.timestamp, and closes frames on shutdown", () => {
     const configs: VideoDecoderConfig[] = [];
     const received: { stamp: AvatarMediaStamp; pic: FakePicture }[] = [];
     let emitFrame!: (pic: AvatarPicture) => void;
@@ -452,7 +501,9 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
         configs.push(c);
       },
       decode(chunk) {
-        emitFrame(new FakePicture(`${chunk.type}@${chunk.timestamp}`));
+        // Simulate decoder dropping pts 80_000 to verify timestamp matching never shifts later frames.
+        if (chunk.timestamp === 80_000) return;
+        emitFrame(new FakePicture(`${chunk.type}@${chunk.timestamp}`, 512, 512, chunk.timestamp));
       },
       close() {
         closed = true;
@@ -471,21 +522,28 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
     expect(configs).toHaveLength(0);
     expect(received).toHaveLength(0);
 
-    // Keyframe configures Annex-B (no description) from SPS and decodes.
+    // Keyframe configures Annex-B (no description) from SPS; dropped 80_000 does not shift 120_000's stamp/gen.
     dec.decode({ key: true, stamp: { gen: 1, ptsUs: 40_000 }, data: SYNTHETIC_KEY_AU });
     dec.decode({ key: false, stamp: { gen: 1, ptsUs: 80_000 }, data: SYNTHETIC_DELTA_AU });
+    dec.decode({ key: false, stamp: { gen: 2, ptsUs: 120_000 }, data: SYNTHETIC_DELTA_AU });
     expect(configs).toHaveLength(1);
     expect(configs[0]?.codec).toBe("avc1.42e01f");
     expect(configs[0]?.description).toBeUndefined();
     expect(received.map((r) => r.stamp)).toEqual([
       { gen: 1, ptsUs: 40_000 },
-      { gen: 1, ptsUs: 80_000 },
+      { gen: 2, ptsUs: 120_000 },
     ]);
+
+    // Unknown timestamp is closed and ignored instead of guessing a pending stamp.
+    const orphan = new FakePicture("orphan", 512, 512, 999_999);
+    emitFrame(orphan);
+    expect(orphan.closed).toBe(true);
+    expect(received).toHaveLength(2);
 
     dec.close();
     expect(closed).toBe(true);
     // Late output after close is closed immediately.
-    const late = new FakePicture("late");
+    const late = new FakePicture("late", 512, 512, 160_000);
     emitFrame(late);
     expect(late.closed).toBe(true);
   });

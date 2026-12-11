@@ -124,9 +124,11 @@ export function ModuleCard({ module, interaction }: { module: string; interactio
 export interface ChatStageHost {
   host: HTMLDivElement | null;
   visible: boolean;
+  /** True on narrow screens while a waiting card or on-screen keyboard needs vertical room above the dock. */
+  compact?: boolean;
 }
 
-const DEFAULT_STAGE_HOST: ChatStageHost = { host: null, visible: true };
+const DEFAULT_STAGE_HOST: ChatStageHost = { host: null, visible: true, compact: false };
 export const ChatStageContext = createContext<ChatStageHost>(DEFAULT_STAGE_HOST);
 
 export function useChatStageHost(): ChatStageHost {

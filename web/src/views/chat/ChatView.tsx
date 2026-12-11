@@ -2614,7 +2614,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const composerAction = useComposerAction(slotPage);
   const chatBar = useChatBar(slotPage);
   const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
-  const stageHost = useMemo(() => ({ host: stageEl, visible: view === "chat" }), [stageEl, view]);
   // a module's bar in the composer's place (a live voice call): the composer and the Assistant's action rows give way
   const takeover = chatBar.taken;
   // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
@@ -4326,6 +4325,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!targetSid) return undefined;
     return sidebarLocateTarget({ mid: targetMid, sid: targetSid, assistant, main: isMain });
   }, [chrome, session?.machine_id, session?.session_id, mid, sid, assistant, isMain]);
+
+  const stageCompact = compactDock && (waitingCardOpen || keyboard || cardField);
+  const stageHost = useMemo(
+    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact }),
+    [stageEl, view, stageCompact],
+  );
 
   const page = (
     <div className="@container/session flex h-full min-w-0 flex-col">

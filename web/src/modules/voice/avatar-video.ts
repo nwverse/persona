@@ -4,11 +4,13 @@
 import { h264AnnexBCodecFromSPS, type AvatarMediaStamp, type AvatarVideoUnit } from "./avatar-wire";
 
 const DEFAULT_H264_CODEC = "avc1.42E01F";
+const MAX_PENDING_VIDEO = 64;
 
 /** Decoded video frame surface (browser VideoFrame or lightweight test fake). */
 export interface AvatarPicture {
   readonly displayWidth: number;
   readonly displayHeight: number;
+  readonly timestamp?: number;
   close(): void;
 }
 
@@ -82,6 +84,7 @@ export class AvatarVideoDecoder implements AvatarVideoDecoding {
 
     const entry = { stamp: unit.stamp, epoch: this.epoch };
     this.pending.push(entry);
+    if (this.pending.length > MAX_PENDING_VIDEO) this.pending.shift();
     try {
       this.decoder.decode({
         type: unit.key ? "key" : "delta",
@@ -138,12 +141,26 @@ export class AvatarVideoDecoder implements AvatarVideoDecoding {
       safeClose(frame);
       return;
     }
-    const meta = this.pending.shift();
+    const meta = this.takePending(frame.timestamp);
     if (!meta || meta.epoch !== this.epoch) {
       safeClose(frame);
       return;
     }
     this.onFrame(meta.stamp, frame);
+  }
+
+  /** Matches decoded output by `VideoFrame.timestamp` so a dropped decoder output never shifts later frames' gen/pts. */
+  private takePending(timestamp: number | undefined): { stamp: AvatarMediaStamp; epoch: number } | undefined {
+    while (this.pending.length > 0 && this.pending[0]!.epoch !== this.epoch) {
+      this.pending.shift();
+    }
+    if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
+      const idx = this.pending.findIndex((e) => e.stamp.ptsUs === timestamp);
+      if (idx < 0) return undefined;
+      const [match] = this.pending.splice(idx, 1);
+      return match;
+    }
+    return this.pending.shift();
   }
 
   private handleError(from: VideoDecoderLike): void {

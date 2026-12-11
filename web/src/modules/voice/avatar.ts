@@ -316,15 +316,17 @@ export class VoiceAvatarController {
     if (!changed) return;
     const otherKind: AvatarSurfaceKind = kind === "main" ? "pip" : "main";
     this.surfaces[kind] = { visible, canvas, win };
-    // Copy the last painted frame to a newly attached visible canvas (e.g. opening PiP mid-call) without holding a VideoFrame.
+    // Copy the last painted frame to a newly attached visible canvas (e.g. opening or resizing PiP mid-call) without holding a VideoFrame.
     if (visible && canvas && this.showing) {
+      const prevCanvas = prev.canvas && prev.canvas !== canvas && prev.canvas.width > 0 && prev.canvas.height > 0 ? prev.canvas : null;
       const otherCanvas = this.surfaces[otherKind].canvas;
-      if (otherCanvas && otherCanvas.width > 0 && otherCanvas.height > 0) {
+      const srcCanvas = prevCanvas ?? (otherCanvas && otherCanvas.width > 0 && otherCanvas.height > 0 ? otherCanvas : null);
+      if (srcCanvas) {
         const ctx = canvas.getContext("2d");
         if (ctx) {
-          canvas.width = otherCanvas.width;
-          canvas.height = otherCanvas.height;
-          ctx.drawImage(otherCanvas, 0, 0);
+          canvas.width = srcCanvas.width;
+          canvas.height = srcCanvas.height;
+          ctx.drawImage(srcCanvas, 0, 0);
         }
       }
     }

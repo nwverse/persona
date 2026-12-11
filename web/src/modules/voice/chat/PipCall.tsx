@@ -1,8 +1,9 @@
 // The small call window (#20700, docs/web/web.md "Voice chat"): who, what the voice does and for how long, Mute and End,
 // drawn by React into the Document Picture-in-Picture window's own document (../outside.ts opens it, copies the page's
-// styles into it, and closes it when the call ends). When a live talking-head avatar is active, shows the square video
-// above the unobscured call controls and smoothly falls back to the orb whenever frames are unavailable.
-import { useEffect, useRef, useState } from "react";
+// styles into it, tries to resize when avatar mode changes, and closes it when the call ends). Adapts smoothly to the
+// window's actual height so neither toggling the avatar on in a short 340x96 strip nor toggling it off in a tall
+// 296x356 window leaves a squished square or a lone floating row.
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../../i18n";
 import { cx, useNow } from "../../../ui/atoms";
@@ -12,6 +13,9 @@ import { useVoiceSnapshot } from "../calls";
 import { liveClock } from "../live-clock";
 import type { Outside } from "../outside";
 import { VoiceOrb } from "./VoiceBar";
+
+/** Minimum PiP window height (CSS px) to stack a large square or tall audio card above the control strip. */
+export const PIP_TALL_MIN_HEIGHT = 160;
 
 /** Draws the call into window `w`; the returned function takes it out (the window closing). */
 export function mountPipCall(w: Window, o: Outside): () => void {
@@ -23,7 +27,7 @@ export function mountPipCall(w: Window, o: Outside): () => void {
 export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   const snap = useVoiceSnapshot(o.call);
   const now = useNow(1000, true);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
   const targetWin = win ?? (typeof window !== "undefined" ? window : null);
 
   const [reducedMotion, setReducedMotion] = useState(() =>
@@ -31,6 +35,9 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   );
   const [docVisible, setDocVisible] = useState(() =>
     targetWin?.document ? targetWin.document.visibilityState === "visible" : true,
+  );
+  const [winHeight, setWinHeight] = useState(() =>
+    targetWin && typeof targetWin.innerHeight === "number" ? targetWin.innerHeight : 0,
   );
 
   useEffect(() => {
@@ -54,14 +61,21 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
     return () => doc.removeEventListener("visibilitychange", onChange);
   }, [targetWin]);
 
-  const avatarActive = Boolean(
-    snap && snap.avatarNegotiated && snap.avatarEnabled && snap.avatarState !== "off" && !reducedMotion,
-  );
+  useEffect(() => {
+    if (!targetWin) return;
+    const onResize = () => setWinHeight(targetWin.innerHeight || 0);
+    onResize();
+    targetWin.addEventListener?.("resize", onResize);
+    return () => targetWin.removeEventListener?.("resize", onResize);
+  }, [targetWin]);
+
+  // Keep the avatar frame mounted (showing the orb when avatarState goes "off") while negotiated, enabled and unreduced.
+  const avatarActive = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && !reducedMotion);
   const pipVisible = avatarActive && docVisible;
 
   useEffect(() => {
-    o.call.setAvatarSurface?.("pip", pipVisible, pipVisible ? canvasRef.current : null, pipVisible ? targetWin : null);
-  }, [o.call, pipVisible, targetWin]);
+    o.call.setAvatarSurface?.("pip", pipVisible, pipVisible ? canvasEl : null, pipVisible ? targetWin : null);
+  }, [o.call, pipVisible, canvasEl, targetWin]);
 
   useEffect(() => () => {
     o.call.setAvatarSurface?.("pip", false, null, null);
@@ -70,6 +84,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   if (!snap) return null;
   const status = barStatus({ phase: snap.phase, link: snap.link, muted: snap.muted, working: false, tool: snap.tools.at(-1)?.label });
   const showing = Boolean(snap.avatarShowing);
+  const tall = winHeight >= PIP_TALL_MIN_HEIGHT;
 
   const muteBtn = (
     <button
@@ -99,9 +114,76 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   );
 
   if (!avatarActive) {
+    if (tall) {
+      return (
+        <div
+          data-testid="voice-pip"
+          data-pip-layout="tall-audio"
+          className="flex h-screen flex-col bg-page text-ink"
+        >
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-4 py-3 text-center">
+            <div className="flex size-20 items-center justify-center rounded-full bg-surface shadow-hairline">
+              <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} />
+            </div>
+            <div className="max-w-full truncate text-card-title font-semibold">{o.label}</div>
+            <div className="max-w-full truncate text-label text-ink-2 tabular-nums">{`${status.text} · ${liveClock(now - o.since)}`}</div>
+          </div>
+          <div className="flex shrink-0 items-center justify-center gap-3 border-t border-line bg-surface px-3 py-2.5">
+            {muteBtn}
+            {endBtn}
+          </div>
+        </div>
+      );
+    }
     return (
-      <div data-testid="voice-pip" className="flex h-screen items-center gap-2.5 bg-page px-3 text-ink">
+      <div
+        data-testid="voice-pip"
+        data-pip-layout="strip"
+        className="flex h-screen items-center gap-2.5 bg-page px-3 text-ink"
+      >
         <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-meta font-semibold">{o.label}</div>
+          <div className="truncate text-label text-ink-2 tabular-nums">{`${status.text} · ${liveClock(now - o.since)}`}</div>
+        </div>
+        {muteBtn}
+        {endBtn}
+      </div>
+    );
+  }
+
+  if (!tall) {
+    return (
+      <div
+        data-testid="voice-pip"
+        data-pip-avatar="true"
+        data-pip-layout="avatar-strip"
+        data-avatar-showing={showing ? "true" : "false"}
+        className="flex h-screen items-center gap-2.5 bg-page px-2.5 text-ink"
+      >
+        <div className="relative aspect-square h-[min(72px,calc(100vh-16px))] shrink-0 overflow-clip rounded-control border border-line bg-inset shadow-hairline">
+          <div
+            data-testid="voice-pip-avatar-fallback"
+            aria-hidden={showing || undefined}
+            className={cx(
+              "absolute inset-0 flex items-center justify-center bg-inset transition-opacity duration-200 ease-out motion-reduce:transition-none",
+              showing ? "pointer-events-none opacity-0" : "opacity-100",
+            )}
+          >
+            <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
+          </div>
+          <canvas
+            ref={setCanvasEl}
+            role="img"
+            data-testid="voice-pip-avatar-canvas"
+            aria-label={t("voice.avatar_label")}
+            aria-hidden={!showing || undefined}
+            className={cx(
+              "absolute inset-0 size-full transition-opacity duration-200 ease-out motion-reduce:transition-none",
+              showing ? "opacity-100" : "pointer-events-none opacity-0",
+            )}
+          />
+        </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-meta font-semibold">{o.label}</div>
           <div className="truncate text-label text-ink-2 tabular-nums">{`${status.text} · ${liveClock(now - o.since)}`}</div>
@@ -116,6 +198,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
     <div
       data-testid="voice-pip"
       data-pip-avatar="true"
+      data-pip-layout="stacked"
       data-avatar-showing={showing ? "true" : "false"}
       className="flex h-screen flex-col bg-page text-ink"
     >
@@ -126,20 +209,22 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
               data-testid="voice-pip-avatar-fallback"
               aria-hidden={showing || undefined}
               className={cx(
-                "absolute inset-0 flex items-center justify-center bg-inset transition-opacity duration-200 ease-out",
+                "absolute inset-0 flex items-center justify-center bg-inset transition-opacity duration-200 ease-out motion-reduce:transition-none",
                 showing ? "pointer-events-none opacity-0" : "opacity-100",
               )}
             >
               <div className="flex size-16 items-center justify-center rounded-full bg-surface shadow-hairline">
-                <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} />
+                <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
               </div>
             </div>
             <canvas
-              ref={canvasRef}
+              ref={setCanvasEl}
+              role="img"
               data-testid="voice-pip-avatar-canvas"
               aria-label={t("voice.avatar_label")}
+              aria-hidden={!showing || undefined}
               className={cx(
-                "absolute inset-0 size-full transition-opacity duration-200 ease-out",
+                "absolute inset-0 size-full transition-opacity duration-200 ease-out motion-reduce:transition-none",
                 showing ? "opacity-100" : "pointer-events-none opacity-0",
               )}
             />

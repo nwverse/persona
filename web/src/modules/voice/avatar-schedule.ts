@@ -11,8 +11,8 @@ export const AVATAR_IDLE_LAG_US = 40_000;
 export const AVATAR_CATCH_UP_US = 250_000;
 /** Longest a reply's arrived audio holds back the idle clock before playback starts (2 s). */
 export const AVATAR_HOLD_AT_MOST_MS = 2_000;
-/** Upper bound on buffered decoded frames so memory stays bounded even if rendering pauses. */
-export const AVATAR_QUEUE_MAX = 90;
+/** Upper bound on buffered decoded frames so hardware decoder pools never stall (400 ms at 30 fps). */
+export const AVATAR_QUEUE_MAX = 12;
 
 export interface ClosableFrame {
   close(): void;

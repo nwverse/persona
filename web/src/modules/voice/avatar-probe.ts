@@ -31,17 +31,36 @@ function defaultProbeEnv(): AvatarProbeEnv {
   };
 }
 
+/** Maximum time call startup waits for `isConfigSupported` before defaulting to no avatar offer. */
+export const AVATAR_PROBE_TIMEOUT_MS = 300;
+
 let cachedDefault: Promise<boolean> | null = null;
 
-/** Checks whether the browser supports WebCodecs H.264 Annex-B video and Opus audio decoding. */
-export function probeAvatarCodecs(env?: AvatarProbeEnv): Promise<boolean> {
-  if (env) return runProbe(env);
-  return (cachedDefault ??= runProbe(defaultProbeEnv()));
+/** Checks whether the browser supports WebCodecs H.264 Annex-B video and Opus audio decoding, bounded by `timeoutMs`. */
+export function probeAvatarCodecs(env?: AvatarProbeEnv, timeoutMs = AVATAR_PROBE_TIMEOUT_MS): Promise<boolean> {
+  if (env) return runProbeWithTimeout(env, timeoutMs);
+  return (cachedDefault ??= runProbeWithTimeout(defaultProbeEnv(), timeoutMs));
 }
 
 /** Clears the cached browser probe result (tests only). */
 export function resetAvatarProbeCache(): void {
   cachedDefault = null;
+}
+
+function runProbeWithTimeout(env: AvatarProbeEnv, timeoutMs: number): Promise<boolean> {
+  if (!env.secure || !env.videoDecoder || !env.audioDecoder || env.hasChunks === false) {
+    return Promise.resolve(false);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+  });
+  return Promise.race([
+    runProbe(env).catch(() => false),
+    timeout,
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 async function runProbe(env: AvatarProbeEnv): Promise<boolean> {

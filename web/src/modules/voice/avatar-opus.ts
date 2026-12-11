@@ -1,15 +1,11 @@
 // WebCodecs Opus decoder for the voice avatar's lip-synced speech (docs/assistant/voice.md 5.13).
 // Decodes `0x02` Opus packets into mono Float32 PCM stamped with their presentation time so they feed
-// directly into BrowserVoiceAudio's existing jitter buffer and generation-aware `clear`.
-// Handles Opus DTX silence gaps within a reply so speech after a pause stays aligned with video frames.
+// directly into BrowserVoiceAudio's existing jitter buffer, pts-anchored pause handling, and generation-aware `clear`.
 import type { AvatarMediaStamp, AvatarOpusPacket } from "./avatar-wire";
 
 export const AVATAR_OPUS_SAMPLE_RATE = 48000;
 export const AVATAR_OPUS_CHANNELS = 1;
-/** Holes shorter than 30 ms inside a reply are normal packet jitter and are not padded. */
-export const OPUS_GAP_TOLERANCE_US = 30_000;
-/** Holes of 2 s or longer are treated as a discontinuity rather than a speech pause. */
-export const OPUS_LONGEST_GAP_US = 2_000_000;
+const MAX_PENDING_AUDIO = 64;
 
 /** Subset of WebCodecs AudioData needed to copy mono Float32 samples and release resources. */
 export interface DecodedAudioChunk {
@@ -106,7 +102,6 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
   private closed = false;
   private epoch = 0;
   private pending: { stamp: AvatarMediaStamp; epoch: number }[] = [];
-  private nextStamp: AvatarMediaStamp | null = null;
   private failures = 0;
 
   constructor(
@@ -120,6 +115,7 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
     if (!this.ensureConfigured()) return;
     const entry = { stamp: packet.stamp, epoch: this.epoch };
     this.pending.push(entry);
+    if (this.pending.length > MAX_PENDING_AUDIO) this.pending.shift();
     try {
       this.decoder!.decode({ type: "key", timestamp: packet.stamp.ptsUs, data: packet.data });
     } catch {
@@ -133,7 +129,6 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
   reset(): void {
     this.epoch++;
     this.pending = [];
-    this.nextStamp = null;
     this.resetDecoder();
   }
 
@@ -143,7 +138,6 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
     this.closed = true;
     this.epoch++;
     this.pending = [];
-    this.nextStamp = null;
     this.configured = false;
     const d = this.decoder;
     this.decoder = null;
@@ -189,26 +183,13 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
   private handleOutput(from: OpusDecoderLike, data: DecodedAudioChunk): void {
     try {
       if (this.closed || from !== this.decoder) return;
-      const meta = this.pending.shift();
+      const meta = this.takePending(data.timestamp);
       if (!meta || meta.epoch !== this.epoch) return;
       const samples = extractMonoFloat32(data);
       const rate = data.sampleRate || AVATAR_OPUS_SAMPLE_RATE;
       if (samples.length === 0) return;
 
-      // Fill Opus DTX silence gaps within the same reply generation so subsequent speech aligns with video pts_us.
-      if (this.nextStamp && this.nextStamp.gen === meta.stamp.gen) {
-        const gapUs = meta.stamp.ptsUs - this.nextStamp.ptsUs;
-        if (gapUs > OPUS_GAP_TOLERANCE_US && gapUs < OPUS_LONGEST_GAP_US) {
-          const gapFrames = Math.round((gapUs * rate) / 1_000_000);
-          if (gapFrames > 0) {
-            this.onAudio(new Float32Array(gapFrames), rate, this.nextStamp);
-          }
-        }
-      }
-
       this.onAudio(samples, rate, meta.stamp);
-      const durationUs = Math.round((samples.length / rate) * 1_000_000);
-      this.nextStamp = { gen: meta.stamp.gen, ptsUs: meta.stamp.ptsUs + durationUs };
     } finally {
       try {
         data.close();
@@ -216,6 +197,19 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
         // already closed
       }
     }
+  }
+
+  private takePending(timestamp: number): { stamp: AvatarMediaStamp; epoch: number } | undefined {
+    while (this.pending.length > 0 && this.pending[0]!.epoch !== this.epoch) {
+      this.pending.shift();
+    }
+    if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
+      const idx = this.pending.findIndex((e) => e.stamp.ptsUs === timestamp);
+      if (idx < 0) return undefined;
+      const [match] = this.pending.splice(idx, 1);
+      return match;
+    }
+    return this.pending.shift();
   }
 
   private handleError(from: OpusDecoderLike): void {

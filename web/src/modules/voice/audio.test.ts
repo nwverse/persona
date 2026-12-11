@@ -504,4 +504,82 @@ describe("BrowserVoiceAudio reply playback", () => {
     audio.clear();
     expect(audio.playhead()).toBeNull();
   });
+
+  it("keeps reply-cushion latency steady across 500 ms DTX pauses and preserves short in-buffer pauses", async () => {
+    const { AvatarOpusDecoder } = await import("./avatar-opus");
+    const { audio, player } = await startedAudio();
+    const dec = new AvatarOpusDecoder((s, r, st) => audio.playFloat(s, r, st), (output) => {
+      let st = "unconfigured";
+      return {
+        get state() {
+          return st;
+        },
+        configure() {
+          st = "configured";
+        },
+        decode(c) {
+          output({
+            format: "f32",
+            sampleRate: 48000,
+            numberOfFrames: 960,
+            numberOfChannels: 1,
+            timestamp: c.timestamp,
+            copyTo(dst) {
+              (dst as Float32Array).fill(0.2);
+            },
+            close() {},
+          });
+        },
+        reset() {
+          st = "unconfigured";
+        },
+        close() {
+          st = "closed";
+        },
+      };
+    });
+
+    audio.reply(true);
+    const send = (ptsMs: number, atMs = ptsMs) => {
+      player.currentTime = atMs / 1000;
+      dec.decode({ stamp: { gen: 1, ptsUs: ptsMs * 1000 }, data: new Uint8Array([1]) });
+    };
+    const playerTimeOf = (ptsUs: number, fromS: number) => {
+      const keep = player.currentTime;
+      for (let ms = Math.round(fromS * 1000); ms < 10_000; ms++) {
+        player.currentTime = ms / 1000;
+        const h = audio.playhead();
+        if (h && h.ptsUs >= ptsUs) {
+          player.currentTime = keep;
+          return ms;
+        }
+      }
+      player.currentTime = keep;
+      return -1;
+    };
+
+    // Four speech segments separated by 500 ms DTX pauses arriving in real time: latency stays pegged at the 130 ms reply cushion.
+    const segments: [number, number][] = [[0, 500], [1000, 1500], [2000, 2500], [3000, 3500]];
+    const latencies: number[] = [];
+    for (const [a, b] of segments) {
+      for (let t = a; t < b; t += 20) send(t);
+      latencies.push(playerTimeOf(a * 1000, a / 1000) - a);
+    }
+    expect(latencies[0]).toBe(130);
+    for (const l of latencies) expect(Math.abs(l - 130)).toBeLessThanOrEqual(1);
+    expect(player.sources[25]!.startedAt).toBeCloseTo(1.13, 6);
+    expect(player.sources[50]!.startedAt).toBeCloseTo(2.13, 6);
+    expect(player.sources[75]!.startedAt).toBeCloseTo(3.13, 6);
+
+    // Short 60 ms DTX pause while buffered audio is still playing preserves the 60 ms silence on the reply timeline.
+    for (let t = 3560; t < 3660; t += 20) send(t);
+    expect(Math.abs(playerTimeOf(3_560_000, 3.56) - 3560 - 130)).toBeLessThanOrEqual(1);
+    expect(player.sources[100]!.startedAt).toBeCloseTo(3.69, 6);
+
+    // If network jitter pushes a post-pause packet past its anchor (target < now + LEAD_S), it cleanly re-buffers a fresh cushion.
+    for (let i = 0; i < 5; i++) send(4200 + i * 20, 4400 + i * 20);
+    expect(Math.abs(playerTimeOf(4_200_000, 4.4) - 4400 - 130)).toBeLessThanOrEqual(1);
+
+    dec.close();
+  });
 });

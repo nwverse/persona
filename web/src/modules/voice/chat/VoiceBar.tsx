@@ -87,7 +87,7 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     ...(snap.avatarNegotiated ? [{
       key: "avatar",
       label: t("voice.avatar_toggle"),
-      icon: "video" as const,
+      icon: (snap.avatarEnabled ? "video" : "videoOff") as "video" | "videoOff",
       checkbox: true,
       checked: snap.avatarEnabled,
       onSelect: () => call.setAvatarEnabled(!snap.avatarEnabled),
@@ -97,7 +97,7 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
   ];
   return (
     <>
-    <VoiceAvatarStage call={call} phase={status.orb} statusText={status.text} onInterrupt={() => call.interruptSpeech()} />
+    <VoiceAvatarStage call={call} phase={status.orb} statusText={status.text} hasCard={cards.length > 0 || Boolean(snap.askingID)} />
     <div
       data-testid="voice-bar"
       data-voice-phase={snap.phase.kind === "live" ? snap.phase.state : snap.phase.kind}
@@ -134,7 +134,7 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
               snap.avatarEnabled ? "bg-accent-tint text-accent-ink" : "text-ink-3 hover:bg-hover hover:text-ink",
             )}
           >
-            <Icon name="video" size={16} stroke={1.9} />
+            <Icon name={snap.avatarEnabled ? "video" : "videoOff"} size={16} stroke={1.9} />
           </button>
         )}
         <button
@@ -268,7 +268,13 @@ function Announce({ line, ended }: { line: BarLine; ended: boolean }) {
  * works. While the voice speaks it is the "Interrupt the voice" button (it stops the voice, never the agent); otherwise
  * it is only a picture. The level is read about 20 times a second straight into the halo's style: no render per frame.
  */
-export function VoiceOrb({ call, phase, onInterrupt }: { call: VoiceConversation; phase: OrbPhase; onInterrupt: () => void }) {
+export function VoiceOrb({ call, phase, onInterrupt, decorative = false }: {
+  call: VoiceConversation;
+  phase: OrbPhase;
+  onInterrupt?: () => void;
+  /** Renders the animated orb without turning into a second "Interrupt the voice" button (e.g. inside the avatar stage). */
+  decorative?: boolean;
+}) {
   const halo = useRef<HTMLSpanElement>(null);
   const live = phase === "listening" || phase === "hearing" || phase === "speaking" || phase === "working";
   useEffect(() => {
@@ -298,7 +304,9 @@ export function VoiceOrb({ call, phase, onInterrupt }: { call: VoiceConversation
       )}
     </span>
   );
-  if (phase !== "speaking") return <span data-testid="voice-orb" data-orb={phase} className="shrink-0">{body}</span>;
+  if (decorative || phase !== "speaking" || !onInterrupt) {
+    return <span data-testid="voice-orb" data-orb={phase} className="shrink-0">{body}</span>;
+  }
   return (
     <button
       type="button"
