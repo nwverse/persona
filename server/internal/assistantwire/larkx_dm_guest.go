@@ -27,16 +27,18 @@ type LarkxDMGuestTurn struct {
 	SenderID  LarkxDMSenderID      `json:"sender_id"`
 	Question  string               `json:"question"`
 
-	Mode          string   `json:"mode"`
-	ProjectSlugs  []string `json:"project_slugs,omitempty"`
-	TopicSlugs    []string `json:"topic_slugs,omitempty"`
-	MemoryFiles   []string `json:"memory_files,omitempty"`
-	MainSummaries []string `json:"main_summaries,omitempty"`
-	OwnerNote     string   `json:"owner_note,omitempty"`
-	Review        string   `json:"review,omitempty"`
-	OnReviewError string   `json:"on_review_error,omitempty"`
-	MaxAnswer     int      `json:"max_answer,omitempty"`
-	IdleHours     int      `json:"idle_hours,omitempty"`
+	Mode              string   `json:"mode"`
+	ProjectSlugs      []string `json:"project_slugs,omitempty"`
+	TopicSlugs        []string `json:"topic_slugs,omitempty"`
+	MemoryFiles       []string `json:"memory_files,omitempty"`
+	MainSummaries     []string `json:"main_summaries,omitempty"`
+	OwnerNote         string   `json:"owner_note,omitempty"`
+	Review            string   `json:"review,omitempty"`
+	OnReviewError     string   `json:"on_review_error,omitempty"`
+	MaxAnswer         int      `json:"max_answer,omitempty"`
+	IdleHours         int      `json:"idle_hours,omitempty"`
+	WorkspaceRevision string   `json:"workspace_revision,omitempty"`
+	WorkspaceTools    []string `json:"workspace_tools,omitempty"`
 
 	ExpiresAt time.Time `json:"expires_at"`
 }

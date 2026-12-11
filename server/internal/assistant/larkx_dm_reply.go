@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,13 +61,15 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 		b.mu.Unlock()
 		return proto.TextResult("request_id does not match the current visitor request; do not answer an older request", true)
 	}
-	if rec.Answering {
+	if rec.Answering || rec.WorkspaceReading {
 		b.mu.Unlock()
 		return proto.TextResult("this answer is already being delivered; end the turn", true)
 	}
 	rec.Answering = true
 	mode, requestID, chatID, senderID := rec.Mode, rec.RequestID, rec.ChatID, rec.SenderID
 	question, reviewPolicy, reviewError := rec.Question, rec.Review, rec.OnReviewError
+	binding := rec.workspaceBinding()
+	workspace := binding.Revision != ""
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -80,10 +83,14 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 	if questionReview := reviewLarkxDMRules(question); questionReview.Action == "confirm" && review.Action == "allow" {
 		review = larkxDMReview{Action: "confirm", Reason: "sensitive_question_" + questionReview.Reason}
 	}
-	if mode == "auto" && review.Action == "allow" && reviewPolicy == "model_and_rules" {
+	if workspace && (!s.larkxWorkspaceCheck(ctx, binding) || guestworkspace.Restricted(text) || review.Action != "allow") {
+		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, "workspace_review_blocked")
+		return proto.TextResult("workspace answer could not pass review", true)
+	}
+	if review.Action == "allow" && (workspace || (mode == "auto" && reviewPolicy == "model_and_rules")) {
 		modelReview, err := s.reviewLarkxDMWithModel(ctx, question, text)
 		if err != nil {
-			if reviewError == "block" {
+			if workspace || reviewError == "block" {
 				review = larkxDMReview{Action: "block", Reason: "review_unavailable"}
 			} else {
 				review = larkxDMReview{Action: "confirm", Reason: "review_unavailable"}
@@ -91,6 +98,10 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 		} else if modelReview.Action != "allow" {
 			review = modelReview
 		}
+	}
+	if workspace && (review.Action == "block" || !s.larkxWorkspaceCheck(ctx, binding)) {
+		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, "workspace_review_blocked")
+		return proto.TextResult("workspace answer could not pass review", true)
 	}
 	if mode == "shadow" {
 		s.larkxDMAudit(ctx, "shadow_draft", review.Reason, assistantwire.LarkxDMGuestTurn{RequestID: assistantwire.LarkxDMRequestID(requestID), ChatID: assistantwire.LarkxDMRequestChatID(chatID), SenderID: assistantwire.LarkxDMSenderID(senderID)}, session)
@@ -104,7 +115,7 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, review.Reason)
 		return proto.TextResult("this answer may not be sent; give a brief refusal instead", true)
 	}
-	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, text); err != nil {
+	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, text, binding); err != nil {
 		return proto.TextResult("the answer could not be delivered; do not retry blindly", true)
 	}
 	s.finishLarkxDMRecord(ctx, key, larkxDMStateSent, review.Reason)
@@ -127,7 +138,12 @@ func (s *Service) larkxDMKnownSession(ctx context.Context, rec *larkxDMRecord, s
 		(g.RuntimeSession == session || session == rec.SessionID)
 }
 
-func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string) error {
+func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string, binding guestworkspace.Binding) error {
+	if binding.Revision != "" {
+		return s.appCall(ctx, AppPlugins, guestworkspace.Method, guestworkspace.Request{
+			Binding: binding, Action: "send", Text: text,
+		}, nil)
+	}
 	return s.appCall(ctx, AppChannels, ChannelsSend, map[string]any{
 		"channel": "larkx", "ref": "larkxdm:" + requestID, "text": text, "kind": "answer", "reply_to": requestID,
 	}, nil)
@@ -231,6 +247,7 @@ func (s *Service) larkxDMDecisionDecided(ctx context.Context, ref, option string
 		return
 	}
 	draft, chatID := found.Draft, found.ChatID
+	binding := found.workspaceBinding()
 	if option != "send" && option != i18n.T(s.lang(ctx), "assistant-feishu.larkx_dm_decision_send") {
 		found.State, found.Draft, found.Question = larkxDMStateDeclined, "", ""
 		_ = b.save(ctx, s)
@@ -238,7 +255,7 @@ func (s *Service) larkxDMDecisionDecided(ctx context.Context, ref, option string
 		return
 	}
 	b.mu.Unlock()
-	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, draft); err != nil {
+	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, draft, binding); err != nil {
 		return // keep the draft and decision state for an explicit retry, never resend blindly
 	}
 	b.mu.Lock()

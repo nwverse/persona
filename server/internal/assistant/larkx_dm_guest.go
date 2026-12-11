@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,26 +35,30 @@ const (
 // larkxDMRecord is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type larkxDMRecord struct {
-	Key           string    `json:"key"`
-	ChatID        string    `json:"chat_id"`
-	SenderID      string    `json:"sender_id"`
-	MachineID     string    `json:"machine_id"`
-	SessionID     string    `json:"session_id"`
-	RequestID     string    `json:"request_id"`
-	State         string    `json:"state"`
-	Started       bool      `json:"started,omitempty"`
-	Answering     bool      `json:"-"`
-	Mode          string    `json:"mode"`
-	Review        string    `json:"review,omitempty"`
-	OnReviewError string    `json:"on_review_error,omitempty"`
-	Revision      string    `json:"revision,omitempty"`
-	DecisionID    string    `json:"decision_id,omitempty"`
-	Question      string    `json:"question,omitempty"`
-	Draft         string    `json:"draft,omitempty"`
-	DraftHash     string    `json:"draft_hash,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
-	At            time.Time `json:"at"`
-	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	Key               string    `json:"key"`
+	ChatID            string    `json:"chat_id"`
+	SenderID          string    `json:"sender_id"`
+	MachineID         string    `json:"machine_id"`
+	SessionID         string    `json:"session_id"`
+	RequestID         string    `json:"request_id"`
+	State             string    `json:"state"`
+	Started           bool      `json:"started,omitempty"`
+	Answering         bool      `json:"-"`
+	Mode              string    `json:"mode"`
+	Review            string    `json:"review,omitempty"`
+	OnReviewError     string    `json:"on_review_error,omitempty"`
+	Revision          string    `json:"revision,omitempty"`
+	DecisionID        string    `json:"decision_id,omitempty"`
+	Question          string    `json:"question,omitempty"`
+	Draft             string    `json:"draft,omitempty"`
+	DraftHash         string    `json:"draft_hash,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	At                time.Time `json:"at"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	WorkspaceRevision string    `json:"workspace_revision,omitempty"`
+	WorkspaceCalls    int       `json:"workspace_calls,omitempty"`
+	WorkspaceBytes    int       `json:"workspace_bytes,omitempty"`
+	WorkspaceReading  bool      `json:"-"`
 }
 
 type larkxDMBook struct {
@@ -106,11 +112,95 @@ func larkxDMHash(text string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// larkxDMReplyTools is the complete tool list for this guest kind. It is not a connector write tool and can never be
-// offered to an ordinary conversation.
+// larkxDMReplyTools contains the only delivery tool for this guest kind.
 func (s *Service) larkxDMReplyTools() []proto.Tool {
 	return []proto.Tool{{Name: larkxDMReplyTool, Description: "Send the one final answer to the waiting private-chat visitor. Pass the current request_id from the visitor request exactly. The hub reviews the answer before delivery.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"request_id":{"type":"string"},"text":{"type":"string"}},"required":["request_id","text"]}`)}}
+}
+
+func (r *larkxDMRecord) workspaceBinding() guestworkspace.Binding {
+	return guestworkspace.Binding{SenderID: r.SenderID, ChatID: r.ChatID, RequestID: r.RequestID, Revision: r.WorkspaceRevision}
+}
+
+func (s *Service) larkxWorkspaceCheck(ctx context.Context, binding guestworkspace.Binding) bool {
+	return s.appCall(ctx, AppPlugins, guestworkspace.Method, guestworkspace.Request{Binding: binding, Action: "check"}, nil) == nil
+}
+
+func (s *Service) larkxDMTools(ctx context.Context, key, session string) []proto.Tool {
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	if err := b.load(ctx, s); err != nil {
+		b.mu.Unlock()
+		return nil
+	}
+	rec := b.records[key]
+	if rec == nil || !s.larkxDMKnownSession(ctx, rec, session) {
+		b.mu.Unlock()
+		return nil
+	}
+	binding := rec.workspaceBinding()
+	active := rec.State == larkxDMStateAsked && time.Now().Before(rec.ExpiresAt)
+	b.mu.Unlock()
+	if binding.Revision == "" {
+		return s.larkxDMReplyTools()
+	}
+	if !active || !s.larkxWorkspaceCheck(ctx, binding) {
+		return nil
+	}
+	return append(s.larkxDMReplyTools(), guestworkspace.Tools()...)
+}
+
+func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
+	const unavailable = "workspace read is unavailable for this request"
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	if err := b.load(ctx, s); err != nil {
+		b.mu.Unlock()
+		return proto.TextResult(unavailable, true)
+	}
+	rec := b.records[key]
+	if rec == nil || rec.WorkspaceRevision == "" || rec.State != larkxDMStateAsked ||
+		!time.Now().Before(rec.ExpiresAt) || !s.larkxDMKnownSession(ctx, rec, session) ||
+		rec.Answering || rec.WorkspaceReading || rec.WorkspaceCalls >= guestworkspace.MaxCalls {
+		b.mu.Unlock()
+		return proto.TextResult(unavailable, true)
+	}
+	binding, expires := rec.workspaceBinding(), rec.ExpiresAt
+	rec.WorkspaceCalls++
+	if err := b.save(ctx, s); err != nil {
+		b.mu.Unlock()
+		return proto.TextResult(unavailable, true)
+	}
+	rec.WorkspaceReading = true
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		rec.WorkspaceReading = false
+		b.mu.Unlock()
+	}()
+	query, err := guestworkspace.Parse(name, args)
+	if err != nil || query.RequestID != binding.RequestID {
+		return proto.TextResult("workspace tool arguments are outside the allowed scope", true)
+	}
+	readCtx, cancel := context.WithDeadline(ctx, expires)
+	defer cancel()
+	var response guestworkspace.Response
+	req := guestworkspace.Request{Binding: binding, Action: "read", Tool: name, Args: args}
+	if err := s.appCall(readCtx, AppPlugins, guestworkspace.Method, req, &response); err != nil ||
+		response.Text == "" || len(response.Text) > guestworkspace.MaxResult || guestworkspace.Restricted(response.Text) {
+		return proto.TextResult(unavailable, true)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if readCtx.Err() != nil || rec != b.records[key] || rec.State != larkxDMStateAsked ||
+		rec.WorkspaceBytes+len(response.Text) > guestworkspace.MaxTotal {
+		return proto.TextResult(unavailable, true)
+	}
+	rec.WorkspaceBytes += len(response.Text)
+	if err := b.save(ctx, s); err != nil {
+		return proto.TextResult(unavailable, true)
+	}
+	return proto.TextResult(response.Text, false)
 }
 
 // StartLarkxDMGuest accepts one manager-admitted request. It starts or resumes only the visitor's own session and
@@ -129,7 +219,8 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 		b.mu.Unlock()
 		return nil // repeated receipt after acceptance
 	}
-	if rec != nil && rec.State == larkxDMStateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute {
+	if rec != nil && rec.State == larkxDMStateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute &&
+		(rec.WorkspaceRevision == "" || time.Now().Before(rec.ExpiresAt)) {
 		b.mu.Unlock()
 		return &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "the previous question is still being answered"}
 	}
@@ -148,7 +239,8 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	if idleHours <= 0 {
 		idleHours = larkxDMDefaultIdleHoursForAssistant()
 	}
-	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour {
+	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
+		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" {
 		id := newGuestSessionID()
 		rec = &larkxDMRecord{Key: key, ChatID: chatID, SenderID: senderID, SessionID: id}
 		b.records[key] = rec
@@ -157,14 +249,15 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	rec.RequestID, rec.State, rec.Mode = requestID, larkxDMStateAsked, turn.Mode
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
+	rec.WorkspaceRevision = turn.WorkspaceRevision
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
+	session := rec.SessionID
+	rec.MachineID = machine
 	if err := b.save(ctx, s); err != nil {
 		b.mu.Unlock()
 		return err
 	}
-	session := rec.SessionID
-	rec.MachineID = machine
 	b.mu.Unlock()
 	if supersededRequest != "" {
 		s.supersedeLarkxDMDecision(ctx, supersededDecision, supersededRequest, turn, session)
@@ -178,8 +271,14 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
 		Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID, Question: turn.Question, Empty: larkxDMEmptyQuestion(turn.Question),
 		Projects: ref.Projects, Memories: ref.Memories, Published: ref.Published, OwnerNote: turn.OwnerNote})
-	if isNew || rec.SessionID == "" {
-		err = s.startLarkxDMSession(ctx, machine, session, key, prompt)
+	if isNew {
+		tools := []string{larkxDMReplyTool}
+		for _, name := range guestworkspace.Names() {
+			if turn.WorkspaceRevision != "" && slices.Contains(turn.WorkspaceTools, name) {
+				tools = append(tools, name)
+			}
+		}
+		err = s.startLarkxDMSession(ctx, machine, session, key, prompt, tools)
 	} else {
 		err = s.sendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt,
 			"client_msg_id": "larkxdm:" + requestID})
@@ -225,11 +324,8 @@ func larkxDMEmptyQuestion(q string) bool {
 	return q == "" || larkxDMEmptyRequest.MatchString(q)
 }
 
-func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, prompt string) error {
-	if err := s.guestSetLarkxDM(ctx, machine, id, key); err != nil {
-		return err
-	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: []string{larkxDMReplyTool},
+func (s *Service) startLarkxDMSession(ctx context.Context, machine, id, key, prompt string, tools []string) error {
+	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
 		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id)

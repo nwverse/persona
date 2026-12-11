@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,14 +79,14 @@ func TestStartLarkxDMGuestStartsIsolatedSessionOnce(t *testing.T) {
 
 func TestLarkxDMGuestListsOnlyReplyToolAndRefusesOthers(t *testing.T) {
 	s, _, rec := larkxDMTestService(t, "auto")
-	if err := s.guestSetLarkxDM(context.Background(), "mac", rec.SessionID, rec.Key); err != nil {
+	if err := s.guestSetLarkxDM(context.Background(), "mac", rec.SessionID, rec.Key, []string{larkxDMReplyTool}); err != nil {
 		t.Fatal(err)
 	}
 	got := sessionToolNames(t, s, "mac", rec.SessionID)
 	if !slices.Equal(got, []string{larkxDMReplyTool}) {
 		t.Fatalf("guest tools = %v", got)
 	}
-	for _, name := range []string{"larkx_send", "larkx_messages", "kb_search", "conversation_read", "mail_send", "todo_create"} {
+	for _, name := range []string{"larkx_send", "larkx_messages", "kb_search", "conversation_read", "mail_send", "todo_create", guestworkspace.CodeRead} {
 		res, handled, err := s.NodeRequest(context.Background(), "mac", "mcp.call", botHandoffCall(rec.SessionID, name))
 		if err != nil || !handled {
 			t.Fatalf("%s: handled=%v err=%v", name, handled, err)
@@ -94,6 +95,88 @@ func TestLarkxDMGuestListsOnlyReplyToolAndRefusesOthers(t *testing.T) {
 		if !out.IsError {
 			t.Fatalf("%s was allowed", name)
 		}
+	}
+}
+
+func TestLarkxDMWorkspaceToolsAreBoundAndRevocable(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "shadow")
+	rec.WorkspaceRevision = "synthetic-revision"
+	tools := []string{larkxDMReplyTool, guestworkspace.CodeRead, guestworkspace.LogRead}
+	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key, tools); err != nil {
+		t.Fatal(err)
+	}
+	revoked := false
+	reads := 0
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req guestworkspace.Request
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Binding != rec.workspaceBinding() || revoked {
+			return nil, errors.New("not authorized")
+		}
+		if req.Action == "read" {
+			reads++
+		}
+		return guestworkspace.Response{Text: "Approved evidence."}, nil
+	})
+	got := sessionToolNames(t, s, "mac", rec.SessionID)
+	for _, name := range tools {
+		if !slices.Contains(got, name) {
+			t.Fatalf("workspace tool %s missing from %v", name, got)
+		}
+	}
+	valid := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"src/app.go","first_line":1,"last_line":2}`)
+	invalid := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"../outside.go","first_line":1,"last_line":2}`)
+	logArgs := json.RawMessage(`{"request_id":"om_1","resource":"api","keyword":"latency","start":"2026-01-01T01:00:00Z","end":"2026-01-01T01:05:00Z"}`)
+	call := func(name string, args json.RawMessage) proto.ToolResult {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"session_id": rec.SessionID, "name": name, "args": args, "guest": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, handled, err := s.NodeRequest(t.Context(), "mac", "mcp.call", payload)
+		out, ok := response.(proto.ToolResult)
+		if err != nil || !handled || !ok {
+			t.Fatalf("result=%+v handled=%v err=%v", response, handled, err)
+		}
+		return out
+	}
+	if call(guestworkspace.CodeRead, valid).IsError || call(guestworkspace.LogRead, logArgs).IsError || reads != 2 {
+		t.Fatalf("authorized reads=%d", reads)
+	}
+	if !call(guestworkspace.CodeRead, invalid).IsError || !call("workspace_write", valid).IsError || reads != 2 {
+		t.Fatalf("denied calls reached the workspace, reads=%d", reads)
+	}
+	revoked = true
+	if tools := sessionToolNames(t, s, "mac", rec.SessionID); len(tools) != 0 {
+		t.Fatalf("revoked workspace still listed tools: %v", tools)
+	}
+	if !call(guestworkspace.CodeRead, valid).IsError || reads != 2 {
+		t.Fatalf("revoked workspace returned evidence, reads=%d", reads)
+	}
+}
+
+func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "synthetic-revision"
+	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+		return larkxDMReview{}, errors.New("review is down")
+	}
+	var sends int
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req guestworkspace.Request
+		_ = json.Unmarshal(raw, &req)
+		if req.Action == "send" {
+			sends++
+		}
+		return guestworkspace.Response{}, nil
+	})
+	if out := larkxDMTestCall(t, s, rec.SessionID, "Approved evidence."); !out.IsError {
+		t.Fatalf("reply went through after review failure: %+v", out)
+	}
+	if sends != 0 || rec.State != larkxDMStateDeclined || rec.Draft != "" {
+		t.Fatalf("failed review left a send or confirm path: sends=%d state=%s", sends, rec.State)
 	}
 }
 

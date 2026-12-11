@@ -729,6 +729,10 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
 	if ps.h != nil {
+		ps.h.larkxDMLimits.cancelWorkspace(c.ID)
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.larkxDMLimits.cancelWorkspace(c.Old.Record.ID)
+		}
 		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
 		if c.Kind == "enabled" && !prune {
 			next := ps.reg.Snapshot(c.ID)

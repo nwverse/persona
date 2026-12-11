@@ -73,7 +73,7 @@ const guestKindBotHandoff = "bot_handoff"
 // read-only connector tools the owner listed, kept for guestKeep like any guest.
 const guestKindBotGroup = "bot_group"
 
-// guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat. Its only tool is larkx_guest_reply.
+// guestKindLarkxDM is an allowlisted visitor in a one-to-one larkx chat.
 const guestKindLarkxDM = "larkx_dm"
 
 type guestBook struct {
@@ -132,9 +132,9 @@ func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, 
 	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindBotGroup, Group: group})
 }
 
-// guestSetLarkxDM registers a private-DM visitor before the node discovers its single reply tool.
-func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string) error {
-	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: []string{larkxDMReplyTool}, Kind: guestKindLarkxDM, LarkxDM: key})
+// guestSetLarkxDM registers a private-DM visitor before the node discovers its tools.
+func (s *Service) guestSetLarkxDM(ctx context.Context, machine, id, key string, tools []string) error {
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindLarkxDM, LarkxDM: key})
 }
 
 // guestAdoptRuntime mirrors the pre-registered placeholder guest record onto the live runtime session ID

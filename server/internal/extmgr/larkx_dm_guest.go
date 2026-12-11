@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -32,22 +33,25 @@ const (
 )
 
 type larkxDMGuestConfig struct {
-	Enabled       bool
-	Mode          string
-	Senders       map[string]bool
-	Chats         map[string]bool
-	Projects      []string
-	Topics        []string
-	Memory        []string
-	MainSummaries []string
-	OwnerNote     string
-	Review        string
-	ReviewError   string
-	Hourly        int
-	Daily         int
-	QuestionMax   int
-	AnswerMax     int
-	IdleHours     int
+	Enabled          bool
+	Mode             string
+	Senders          map[string]bool
+	Chats            map[string]bool
+	Projects         []string
+	Topics           []string
+	Memory           []string
+	MainSummaries    []string
+	OwnerNote        string
+	Review           string
+	ReviewError      string
+	Hourly           int
+	Daily            int
+	QuestionMax      int
+	AnswerMax        int
+	IdleHours        int
+	WorkspaceEnabled bool
+	WorkspaceGrants  []larkxWorkspaceGrant
+	Revision         string
 }
 
 type larkxDMGuestDescriptor struct {
@@ -95,8 +99,8 @@ func larkxDMConfig(raw json.RawMessage) larkxDMGuestConfig {
 		AnswerMax     int      `json:"guest_dm_max_answer_chars"`
 		IdleHours     int      `json:"guest_dm_conversation_idle_hours"`
 	}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &in) // invalid saved config keeps zero values and therefore fails closed
+	if len(raw) > 0 && json.Unmarshal(raw, &in) != nil {
+		return larkxDMConfig(nil)
 	}
 	c := larkxDMGuestConfig{Enabled: in.Enabled, Mode: in.Mode, Senders: map[string]bool{}, Chats: map[string]bool{},
 		Projects: in.Projects, Topics: in.Topics, Memory: in.Memory, MainSummaries: in.MainSummaries,
@@ -181,11 +185,12 @@ func larkxDMAdmission(c larkxDMGuestConfig, m larkxDMGuestMessage) string {
 // them, while the assistant's own start/send idempotency still prevents most duplicate turns. Durable rate limits are
 // deliberately not claimed in the PR evidence.
 type larkxDMState struct {
-	mu      sync.Mutex
-	seen    map[string]time.Time
-	hours   map[string][]time.Time
-	days    map[string][]time.Time
-	running map[string]bool
+	mu        sync.Mutex
+	seen      map[string]time.Time
+	hours     map[string][]time.Time
+	days      map[string][]time.Time
+	running   map[string]bool
+	workspace map[context.Context]context.CancelFunc
 }
 
 func (s *larkxDMState) init() {
@@ -271,11 +276,14 @@ func (h *Manager) larkxDMConfig() larkxDMGuestConfig {
 	if h.extensions == nil || h.extensions.reg == nil {
 		return larkxDMConfig(nil)
 	}
-	p := h.extensions.reg.Get(larkxDMChannel)
-	if p == nil || p.Manifest == nil {
+	p := h.extensions.reg.Snapshot(larkxDMChannel)
+	if p == nil || p.Manifest == nil || !p.Record.Enabled {
 		return larkxDMConfig(nil)
 	}
-	return larkxDMConfig(h.extensions.reg.Config(p))
+	raw, revision := h.extensions.reg.ConfigSnapshot(p)
+	cfg := larkxDMConfig(p.Schema.Effective(raw))
+	cfg.Revision = revision
+	return cfg
 }
 
 // receiveLarkxDM handles a plugin channel.receive only after the manager's own policy admits it. It never issues an
@@ -295,6 +303,16 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		return true, nil
 	}
 	key := m.Guest.SenderID + "/" + m.ChatID
+	var workspaceTools []string
+	var workspaceRevision string
+	if provider, ok := h.larkxWorkspaceProvider(ctx); ok {
+		applyLarkxWorkspaceConfig(&cfg, provider)
+		if grant, ok := cfg.workspaceGrant(m.Guest.SenderID, m.ChatID); ok {
+			workspaceRevision = larkxWorkspaceRevision(cfg, provider)
+			workspaceTools = grant.Tools
+			cfg.Hourly, cfg.Daily = min(cfg.Hourly, 6), min(cfg.Daily, 20)
+		}
+	}
 	h.larkxDMLimits.init()
 	now := time.Now().UTC()
 	switch why := h.larkxDMLimits.take(key, m.ID, now, cfg.Hourly, cfg.Daily); why {
@@ -312,6 +330,11 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		Question: question, Mode: cfg.Mode, ProjectSlugs: cfg.Projects, TopicSlugs: cfg.Topics,
 		MemoryFiles: cfg.Memory, MainSummaries: cfg.MainSummaries, OwnerNote: cfg.OwnerNote, Review: cfg.Review,
 		OnReviewError: cfg.ReviewError, MaxAnswer: cfg.AnswerMax, IdleHours: cfg.IdleHours, ExpiresAt: time.Now().Add(30 * time.Minute)}
+	if len(workspaceTools) > 0 {
+		turn.WorkspaceRevision = workspaceRevision
+		turn.WorkspaceTools = workspaceTools
+		turn.ExpiresAt = now.Add(guestworkspace.Duration)
+	}
 	h.audit(context.Background(), larkxDMChannel, "larkx_dm_triggered", "", map[string]any{
 		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.Mode,
 	})

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
 )
 
 // What the assistant asks of the connectors and the extensions for its directory (app.call connectors.*,
@@ -70,6 +71,12 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		}
 		h.larkxDMAudit(audit)
 		return map[string]any{}, nil
+	case assistantwire.AppPlugins + " " + guestworkspace.Method:
+		var req guestworkspace.Request
+		if err := json.Unmarshal(p.Params, &req); err != nil {
+			return nil, err
+		}
+		return h.larkxWorkspaceCall(ctx, req)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsMCPServers:
 		return h.extensions.assistantMCPServers(), nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsSkillsNeed:
