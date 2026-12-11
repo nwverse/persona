@@ -98,7 +98,7 @@ final class LinkTextTests: XCTestCase {
         try withLinkLanguage("en") {
             XCTAssertEqual(LinkText.duration(since: since, now: later), "2 h 2 min")
             XCTAssertEqual(LinkText.hub(name: "x", mesh: 2), "Hub “x” · 2 hubs in its mesh")
-            XCTAssertEqual(LinkText.mode(true), "The hub connects to me (passive)")
+            XCTAssertEqual(LinkText.mode(true), "Persona server connects (passive)")
             XCTAssertEqual(LinkText.kinds["lan"], "LAN")
             XCTAssertEqual(StatePill.title(.unpaired), "Not Paired")
             XCTAssertTrue(PairLink.notice(for: .otherApp)?.contains("not for pairing this computer") == true)
