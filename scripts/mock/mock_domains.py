@@ -155,6 +155,7 @@ DOMAINS = [
     "requested_model_mock",  # an Agent started on a model of its own, before its first reply (#27911), MOCK_REQUESTED_MODEL
     "extension_model_fields_mock",  # an extension form with linked model/effort pickers and an object list (#27904), MOCK_EXTENSION_MODEL_FIELDS
     "compact_handoff_mock",  # a to-do's compact handoff: the divider's saved record and its source ranges, MOCK_COMPACT_HANDOFF
+    "supervision_stored_mock",  # supervision digests the hub stored and a grouped one (#29529), MOCK_SUPERVISION_STORED
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

@@ -8,7 +8,7 @@ import { conversationPage } from "../../lib/conversation-page";
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { CollaborationHeader, roleActivityBinding } from "./CollaborationHeader";
-import { parseSupervisionPrompt, supervisionTriggerLabel } from "./supervision-prompt";
+import { readSupervisionPrompt, supervisionFallbackText, supervisionTriggerLabel } from "./supervision-prompt";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { useClamped } from "../../ui/use-clamped";
@@ -70,15 +70,22 @@ export function SourceMessage(props: SourceProps) {
   return <RelayedSourceMessage {...props} />;
 }
 
+/** The words of a supervision input without a reader for it, without the markup written for the model. */
+function supervisionWords(text: string): string {
+  const { title, body } = supervisionFallbackText(text);
+  return [title, body].filter(Boolean).join("\n\n");
+}
+
 function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
   const { scope } = useChatContext();
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}source:${msg.id}`);
   const input = msg.injected?.detail || msg.rawInput?.find((item) => item.kind === "text")?.text || msg.text;
-  const tasks = useMemo(() => parseSupervisionPrompt(input), [input]);
-  const task = tasks?.[0];
+  const prompt = useMemo(() => readSupervisionPrompt(input), [input]);
+  const task = prompt?.tasks[0];
   const name = t("chat-messages.source_supervision");
-  const title = tasks && tasks.length > 1 ? t("chat-supervision.activity_tasks", { count: tasks.length })
+  // A stored digest may list only its first tasks: the title counts them all.
+  const title = prompt && prompt.count > 1 ? t("chat-supervision.activity_tasks", { count: prompt.count })
     : task ? (task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title })
       : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) }))
     : t("chat-supervision.activity_title");
@@ -96,9 +103,9 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
     <div id={detail} hidden={!open} className="flex min-w-0 flex-col gap-2 border-t border-line px-3.5 py-2.5">
       {open && <>
         <Suspense fallback={null}>
-          {tasks || msg.rawInput?.length ? <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
-            tasks={msg.rawInput?.some((item) => item.full_size) ? undefined : tasks} />
-            : <MarkdownOnDemand text={keepLineBreaks(input || msg.injected?.line || "")} mid={mid} small />}
+          {prompt || msg.rawInput?.length ? <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
+            prompt={msg.rawInput?.some((item) => item.full_size) ? undefined : prompt} />
+            : <MarkdownOnDemand text={keepLineBreaks(supervisionWords(input || msg.injected?.line || ""))} mid={mid} small />}
         </Suspense>
         {conversation && <button type="button" className="self-start text-label text-accent-ink hover:underline"
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name })}</button>}

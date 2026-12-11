@@ -72,6 +72,8 @@ function SystemEventCard({
 }: { summary: SystemEventSummary } & ContextLinkProps) {
   const title = summary.title || t("chat-system-event.untitled");
   const status = summary.status ? statusLabel(summary.status) : "";
+  // A stored supervision digest names its source with the server's word for it; people know it by the role's name.
+  const source = summary.source === "supervision" ? t("chat-messages.source_supervision") : summary.source;
   const controlledLink = onLinkClick !== undefined || linkManager !== undefined;
   return (
     <section
@@ -91,9 +93,9 @@ function SystemEventCard({
           </span>
         )}
       </header>
-      {summary.source && (
+      {source && (
         <div className="min-w-0 text-label text-ink-3 [overflow-wrap:anywhere]" data-system-event-source>
-          {t("chat-system-event.source", { source: summary.source })}
+          {t("chat-system-event.source", { source })}
         </div>
       )}
       {summary.excerpt && (
