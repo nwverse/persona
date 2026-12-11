@@ -947,7 +947,7 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 			return nil, err
 		}
 		for _, r := range rows {
-			items = append(items, FeedItem(r))
+			items = append(items, feedwindow.FeedItemOfRow(r))
 		}
 	}
 	return items, nil
