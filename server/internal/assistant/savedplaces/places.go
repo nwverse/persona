@@ -39,8 +39,8 @@ const (
 	placesMax          = 50
 )
 
-// Place is one of the user's saved places.
-type Place struct {
+// place is one of the user's saved places.
+type place struct {
 	ID           string    `json:"id"`
 	Name         string    `json:"name"`
 	Address      string    `json:"address,omitempty"`
@@ -88,20 +88,20 @@ func placeText(s string) bool {
 
 // place checks in and makes it a place (no id or times yet): the name and address trimmed, the coordinates on Earth,
 // the radius defaulted and clamped.
-func (in placeInput) place() (Place, error) {
+func (in placeInput) place() (place, error) {
 	name, address := strings.TrimSpace(in.Name), strings.TrimSpace(in.Address)
 	if name == "" || utf8.RuneCountInString(name) > placeNameMax || !placeText(name) {
-		return Place{}, errPlaceName
+		return place{}, errPlaceName
 	}
 	if utf8.RuneCountInString(address) > placeAddressMax || !placeText(address) {
-		return Place{}, errPlaceAddress
+		return place{}, errPlaceAddress
 	}
 	if in.Latitude == nil || in.Longitude == nil {
-		return Place{}, errPlaceCoordinates
+		return place{}, errPlaceCoordinates
 	}
 	lat, lon := *in.Latitude, *in.Longitude
 	if math.IsNaN(lat) || math.IsNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
-		return Place{}, errPlaceCoordinates
+		return place{}, errPlaceCoordinates
 	}
 	radius := in.RadiusMeters
 	switch {
@@ -112,19 +112,19 @@ func (in placeInput) place() (Place, error) {
 	case radius > placeRadiusMax:
 		radius = placeRadiusMax
 	}
-	return Place{Name: name, Address: address, Latitude: lat, Longitude: lon, RadiusMeters: radius}, nil
+	return place{Name: name, Address: address, Latitude: lat, Longitude: lon, RadiusMeters: radius}, nil
 }
 
 // sameName: two place names are the same place's (case and surrounding space aside).
 func sameName(a, b string) bool { return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) }
 
 // places are the saved places, in the order they were added.
-func (c *Component) places(ctx context.Context) ([]Place, error) {
+func (c *Component) places(ctx context.Context) ([]place, error) {
 	st := c.host.Store()
 	if st == nil {
 		return nil, errPlacesStore
 	}
-	var places []Place
+	var places []place
 	if _, err := st.Setting(ctx, placesKey, &places); err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func (c *Component) places(ctx context.Context) ([]Place, error) {
 }
 
 // changePlaces runs change on the saved places and keeps what it returns; one change at a time.
-func (c *Component) changePlaces(ctx context.Context, change func([]Place) ([]Place, error)) error {
+func (c *Component) changePlaces(ctx context.Context, change func([]place) ([]place, error)) error {
 	c.book.mu.Lock()
 	defer c.book.mu.Unlock()
 	places, err := c.places(ctx)
@@ -147,9 +147,9 @@ func (c *Component) changePlaces(ctx context.Context, change func([]Place) ([]Pl
 }
 
 // addPlace adds p; a place of the same name is an error.
-func (c *Component) addPlace(ctx context.Context, p Place) (Place, error) {
-	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
-		if slices.ContainsFunc(places, func(x Place) bool { return sameName(x.Name, p.Name) }) {
+func (c *Component) addPlace(ctx context.Context, p place) (place, error) {
+	err := c.changePlaces(ctx, func(places []place) ([]place, error) {
+		if slices.ContainsFunc(places, func(x place) bool { return sameName(x.Name, p.Name) }) {
 			return nil, placeNameTaken(p.Name)
 		}
 		if len(places) >= placesMax {
@@ -163,13 +163,13 @@ func (c *Component) addPlace(ctx context.Context, p Place) (Place, error) {
 }
 
 // updatePlace changes place id to p's name, address, coordinates and radius; a name another place has is an error.
-func (c *Component) updatePlace(ctx context.Context, id string, p Place) (Place, error) {
-	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
-		i := slices.IndexFunc(places, func(x Place) bool { return x.ID == id })
+func (c *Component) updatePlace(ctx context.Context, id string, p place) (place, error) {
+	err := c.changePlaces(ctx, func(places []place) ([]place, error) {
+		i := slices.IndexFunc(places, func(x place) bool { return x.ID == id })
 		if i < 0 {
 			return nil, errPlaceNotFound
 		}
-		if slices.ContainsFunc(places, func(x Place) bool { return x.ID != id && sameName(x.Name, p.Name) }) {
+		if slices.ContainsFunc(places, func(x place) bool { return x.ID != id && sameName(x.Name, p.Name) }) {
 			return nil, placeNameTaken(p.Name)
 		}
 		p.ID, p.CreatedAt, p.UpdatedAt = id, places[i].CreatedAt, time.Now().UTC()
@@ -180,11 +180,11 @@ func (c *Component) updatePlace(ctx context.Context, id string, p Place) (Place,
 }
 
 // savePlace adds p, or changes the place of the same name (save_place): it says whether it added one.
-func (c *Component) savePlace(ctx context.Context, p Place) (Place, bool, error) {
+func (c *Component) savePlace(ctx context.Context, p place) (place, bool, error) {
 	added := false
-	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
+	err := c.changePlaces(ctx, func(places []place) ([]place, error) {
 		now := time.Now().UTC()
-		if i := slices.IndexFunc(places, func(x Place) bool { return sameName(x.Name, p.Name) }); i >= 0 {
+		if i := slices.IndexFunc(places, func(x place) bool { return sameName(x.Name, p.Name) }); i >= 0 {
 			p.ID, p.CreatedAt, p.UpdatedAt = places[i].ID, places[i].CreatedAt, now
 			places[i] = p
 			return places, nil
@@ -200,8 +200,8 @@ func (c *Component) savePlace(ctx context.Context, p Place) (Place, bool, error)
 
 // deletePlace removes place id; one that is not there is not an error (deleting twice is fine).
 func (c *Component) deletePlace(ctx context.Context, id string) error {
-	return c.changePlaces(ctx, func(places []Place) ([]Place, error) {
-		return slices.DeleteFunc(places, func(x Place) bool { return x.ID == id }), nil
+	return c.changePlaces(ctx, func(places []place) ([]place, error) {
+		return slices.DeleteFunc(places, func(x place) bool { return x.ID == id }), nil
 	})
 }
 
@@ -231,25 +231,25 @@ func (c *Component) Routes() {
 			return
 		}
 		if places == nil {
-			places = []Place{}
+			places = []place{}
 		}
 		apierr.WriteJSON(w, map[string]any{"places": places})
 	})
 	// readPlace is the place in the request's body; false when it answered an error.
-	readPlace := func(w http.ResponseWriter, r *http.Request) (Place, bool) {
+	readPlace := func(w http.ResponseWriter, r *http.Request) (place, bool) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errPlaceReadOnly)
-			return Place{}, false
+			return place{}, false
 		}
 		var in placeInput
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
-			return Place{}, false
+			return place{}, false
 		}
 		p, err := in.place()
 		if err != nil {
 			writePlaceError(w, err)
-			return Place{}, false
+			return place{}, false
 		}
 		return p, true
 	}

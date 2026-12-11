@@ -24,7 +24,9 @@
 #   literals as they were), with TestChangesHoldTheBook, which holds each change of a component made on each use to
 #   the book it was handed. The root's places_test.go keeps placeDo (the routes' request helper many root tests use),
 #   TestPlaceTools and the tools' halves of the other two, which run the tools through tools.go's dispatch; it names
-#   savedplaces.Place and the two hooks.
+#   the two hooks, and reads the listed places into a listedPlace of its own.
+# - In a commit of its own after the move: Place becomes place, since no code outside the component names it, so the
+#   component exports no record and the root's app-exported-record count loses Place (domain_layers/baseline.txt).
 #
 # What stays in the root, and why: savedplaces_wire.go; the root's tests that run the tools through the whole Service
 # and hold its book to each use (places_test.go); the routes' rows in assistantwire's Routes literal; the tools' rows in

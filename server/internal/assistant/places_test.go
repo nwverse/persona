@@ -20,10 +20,17 @@ func placeDo(s *Service, role, method, path, body string) *httptest.ResponseReco
 	return rec
 }
 
-func listedPlaces(t *testing.T, s *Service) []savedplaces.Place {
+// listedPlace is a saved place as the routes list it, in the fields the root's tests read.
+type listedPlace struct {
+	Address      string  `json:"address"`
+	Latitude     float64 `json:"latitude"`
+	RadiusMeters int     `json:"radius_meters"`
+}
+
+func listedPlaces(t *testing.T, s *Service) []listedPlace {
 	t.Helper()
 	rec := placeDo(s, "", "GET", "/api/v1/assistant/places", "")
-	var out struct{ Places []savedplaces.Place }
+	var out struct{ Places []listedPlace }
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
 		t.Fatalf("list: %d %s", rec.Code, rec.Body)
 	}

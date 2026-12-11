@@ -86,7 +86,6 @@ internal/assistant/repository app-exported-record 10
 internal/assistant/repositorystore app-exported-record 2
 internal/assistant/saved app-exported-record 8
 internal/assistant/saved app-named-primitive 1
-internal/assistant/savedplaces app-exported-record 1
 internal/assistant/schedule app-exported-record 22
 internal/assistant/schedule app-named-primitive 1
 internal/assistant/sessionreview app-exported-record 1

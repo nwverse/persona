@@ -33,10 +33,10 @@ func placeDo(s http.Handler, role, method, path, body string) *httptest.Response
 	return rec
 }
 
-func listedPlaces(t *testing.T, s http.Handler) []Place {
+func listedPlaces(t *testing.T, s http.Handler) []place {
 	t.Helper()
 	rec := placeDo(s, "", "GET", "/api/v1/assistant/places", "")
-	var out struct{ Places []Place }
+	var out struct{ Places []place }
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
 		t.Fatalf("list: %d %s", rec.Code, rec.Body)
 	}
@@ -51,7 +51,7 @@ func TestPlaceRoutes(t *testing.T) {
 		t.Fatalf("none yet is an empty list: %d %s", rec.Code, rec.Body)
 	}
 	rec := placeDo(s, "", "POST", "/api/v1/assistant/places", `{"name":" 家 ","address":"1 Example Road","latitude":31.2304,"longitude":121.4737}`)
-	var created struct{ Place Place }
+	var created struct{ Place place }
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &created) != nil {
 		t.Fatalf("add: %d %s", rec.Code, rec.Body)
 	}
@@ -85,7 +85,7 @@ func TestPlaceRoutes(t *testing.T) {
 	}
 
 	rec = placeDo(s, "", "PUT", "/api/v1/assistant/places/"+home.ID, `{"name":"家","address":"2 Example Road","latitude":31.2,"longitude":121.4,"radius_meters":50}`)
-	var changed struct{ Place Place }
+	var changed struct{ Place place }
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &changed) != nil {
 		t.Fatalf("change: %d %s", rec.Code, rec.Body)
 	}
@@ -172,11 +172,11 @@ func TestChangesHoldTheBook(t *testing.T) {
 	st := &heldStore{MemStore: b.MemStore(), book: book}
 	b.SetStore(st)
 	ctx := t.Context()
-	home, err := New(b, book).addPlace(ctx, Place{Name: "home", Latitude: 1, Longitude: 1, RadiusMeters: placeRadiusDefault})
+	home, err := New(b, book).addPlace(ctx, place{Name: "home", Latitude: 1, Longitude: 1, RadiusMeters: placeRadiusDefault})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(b, book).updatePlace(ctx, home.ID, Place{Name: "home", Latitude: 2, Longitude: 2, RadiusMeters: placeRadiusMin}); err != nil {
+	if _, err := New(b, book).updatePlace(ctx, home.ID, place{Name: "home", Latitude: 2, Longitude: 2, RadiusMeters: placeRadiusMin}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := New(b, book).SaveTool(ctx, json.RawMessage(`{"name":"office","latitude":3,"longitude":3}`)); err != nil {
