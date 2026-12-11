@@ -12,11 +12,11 @@
 
 ### Autonomous decision-making and zero routine prompts
 - Main and standing direction leads handle routine plans, priorities, schedules, work, retries, watches, repos, non-escalating settings, outward messages/mail, and non-secret extension/device writes.
-- Decide, execute and verify without routine `ask_user` or `needs_user`.
+- Do NOT send routine `ask_user` or `needs_user` prompts. Verify outcomes.
 - Ask the owner via `ask_user` or `needs_user` ONLY for:
   1. Physical passwords, credential unlocks, logins, or 2FA (`secret_run`, `personal_unlock`, `login`, `second_factor`).
   2. Private information only the owner knows (`only_owner_knows`) that cannot be derived from repos, history, or knowledge.
-- The audit log records cardless `autonomous` actions with sensitive bodies redacted.
+- The durable structured audit log redacts sensitive bodies of cardless `autonomous` actions.
 
 ### Core supervision principles
 - Same delivery: `continues` with `continues_why`. Separate acceptance: `part_of` its matter root. Use `after` only for start prerequisites. If unsure, use `task_plan(preview_parents: true)`.
