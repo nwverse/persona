@@ -246,14 +246,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             }
             HStack(spacing: Theme.Space.xs) {
                 if expanded, let modesTitle {
-                    let menu = ComposerModesMenu(title: modesTitle, disclosure: modesDisclosure, items: modes())
-                    #if os(iOS)
-                    // In a view graph of its own: the bar and its traits change on every push for its conversation, and
-                    // each change put the open menu back at its first item, next to the button (#29052).
-                    MenuIsland(content: menu)
-                    #else
-                    menu
-                    #endif
+                    ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, modes: modes)
                 }
                 // While the agent works, voice and stop share the line and dictation waits in the card's row.
                 // The one voice entry (#26755, #27743): a tap opens the dictation bar, a hold dictates while held.
@@ -757,6 +750,26 @@ extension ShellComposerBar where Top == EmptyView {
     }
 }
 
+/// Where the composer's model button goes. The menu is made in this body, not the bar's: what making it reads (the
+/// session, the launcher's list, the quota, the outbox) is then followed by this view alone, not by the whole bar
+/// (#29052). On iOS the button and its menu are drawn in a view graph of their own (`MenuIsland`): the composer and its
+/// traits change on every push for its conversation, and each change put the open menu back at its first item, next to
+/// the button. visionOS keeps the menu in the page's graph, as before.
+private struct ComposerModesSlot<Modes: View & Equatable>: View {
+    let title: SessionModes.ComposerTitle
+    let disclosure: Bool
+    let modes: () -> Modes
+
+    var body: some View {
+        let menu = ComposerModesMenu(title: title, disclosure: disclosure, items: modes())
+        #if os(iOS)
+        MenuIsland(content: menu)
+        #else
+        menu
+        #endif
+    }
+}
+
 /// The composer's model button and its menu (`ShellComposerBar`). On iOS it is drawn in a view graph of its own
 /// (`MenuIsland`, #29052): the bar runs again on every push for its conversation (a working agent's last line, its time,
 /// its steps), and SwiftUI handed the open menu to UIKit again each time, even unchanged, which put it back at its first
@@ -772,7 +785,8 @@ struct ComposerModesMenu<Items: View & Equatable>: View, Equatable {
     @Environment(\.buiTheme) private var theme
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.title == b.title && a.disclosure == b.disclosure && a.items == b.items
+        guard a.title == b.title, a.disclosure == b.disclosure else { return false }
+        return a.items == b.items
     }
 
     var body: some View {

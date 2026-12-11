@@ -2123,7 +2123,8 @@ struct StarterComposer: View {
                     attachments
                     #endif
                 } modes: {
-                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource)) {
+                    StarterModesMenu(modes: shell, starter: starterModels, efforts: starterModels.options(for: effortSource),
+                                     listsSource: effortSource) {
                         Task { await starterModels.loadLists(machine, manager: starterManager, revision: model.assistantLauncherRequestRevision) }
                     }
                 }
@@ -2573,6 +2574,9 @@ struct StarterModesMenu: View, Equatable {
     var efforts: [SessionModes.Option]
     /// Reads the launchers' model lists that failed again.
     var retryLists: () -> Void = {}
+    /// Whose lists `retryLists` reads (`AssistantStarterModels.source`: the computer, manager and settings revision):
+    /// an open menu keeps the closure it was made with, so other lists make another menu.
+    var listsSource = ""
     /// The picks as they were when this menu was made, for `==`: `modes` reads them through bindings, which always say
     /// what they are now, so an open menu compared through them would never be replaced by one with a new pick. The
     /// composer draws the menu apart and replaces it only when it differs (`ComposerModesMenu`, #29052); what it reads
@@ -2580,16 +2584,17 @@ struct StarterModesMenu: View, Equatable {
     private let picks: [String?]
 
     init(modes: StarterComposer.ShellModes, starter: AssistantStarterModels, efforts: [SessionModes.Option],
-         retryLists: @escaping () -> Void = {}) {
+         listsSource: String = "", retryLists: @escaping () -> Void = {}) {
         self.modes = modes
         self.starter = starter
         self.efforts = efforts
+        self.listsSource = listsSource
         self.retryLists = retryLists
         picks = [modes.launcher, modes.launcherModel, modes.mode, modes.effort, modes.health ? "health" : nil]
     }
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.starter === b.starter && a.efforts == b.efforts && a.picks == b.picks
+        a.starter === b.starter && a.efforts == b.efforts && a.picks == b.picks && a.listsSource == b.listsSource
     }
 
     /// The button's title: the model the new conversation starts on (Main chat's default with nothing picked, #11472;

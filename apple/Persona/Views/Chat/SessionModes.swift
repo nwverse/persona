@@ -685,7 +685,9 @@ struct SessionModesMenu: View, Equatable {
         }
     }
 
-    /// Equal while it draws and offers the same: closures by whether there is one (each reads what it needs when it runs).
+    /// Equal while it draws and offers the same. The closures count only by whether there is one, so an open menu keeps
+    /// the ones it was made with: they must not capture the session or anything read from it (the page's `requestMode`
+    /// and the sheets they open read the session when they run), or a pick would act on what the session was then.
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.key == b.key && a.picksModel == b.picksModel && a.setsModes == b.setsModes && a.setsEffortOnly == b.setsEffortOnly
             && a.mainConversation == b.mainConversation && a.assistantModelName == b.assistantModelName
@@ -695,12 +697,17 @@ struct SessionModesMenu: View, Equatable {
     }
 
     /// The session as the menu sees it: without what a working agent's pushes change all the time (its last line and
-    /// times, activity, context, steps, counts), none of which the menu draws or acts on. Its model, effort, modes,
-    /// state, capabilities and ultracode stay.
+    /// times, activity, context, steps, counts) and where it works (folder, branch, worktree, which can move mid-turn),
+    /// none of which the menu draws or acts on. Its model, effort, modes, state, capabilities and ultracode stay.
     nonisolated static func drawn(_ session: Session?) -> Session? {
         guard var s = session else { return nil }
         s.rev = nil
         s.title = ""
+        s.cwd = ""
+        s.workspaceCWD = nil
+        s.repoRoot = nil
+        s.worktree = nil
+        s.branch = nil
         s.updatedAt = nil
         s.lastText = nil
         s.stateSince = nil

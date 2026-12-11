@@ -165,7 +165,15 @@ final class MenuIslandController: UIViewController {
         registerForTraitChanges(Self.drawingTraits) { (island: MenuIslandController, _: UITraitCollection) in island.keepTraits() }
     }
 
-    /// The traits that change how the island draws: when one of these changes, the island takes the traits again.
+    /// Made before it is in a window, it takes the traits again as it comes on screen, where they are the window's.
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        keepTraits()
+    }
+
+    /// The traits that change how the island draws: when one of these changes, the island takes the traits again. Not
+    /// the active appearance: the open menu itself turns the window behind it inactive, and taking the traits again then
+    /// replaced the menu just opened, scrolled back to its first item (#29052).
     private static let drawingTraits: [UITrait] = [
         UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, UITraitUserInterfaceLevel.self,
         UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self, UITraitLayoutDirection.self,
@@ -179,14 +187,20 @@ final class MenuIslandController: UIViewController {
     }
 }
 
-/// What of the page's environment a `MenuIsland` draws again for: the look and the type size, the style and its theme
-/// color. The rest it reads from the app model as it changes.
+/// What of the page's environment a `MenuIsland` draws again for: the look and the type size, the style (its font design
+/// too) and its theme color, Bold Text, and whether the page has it enabled. The rest it reads from the app model as it
+/// changes.
+/// The island holds the traits the page hands down (`MenuIslandController`), so nothing of the page's environment
+/// reaches it but what its root carries (`IslandEnvironment`): a `.disabled` around it, or the style's `.fontDesign`,
+/// must be in both (#29052).
 struct IslandLook: Equatable {
     var colorScheme: ColorScheme
     var dynamicTypeSize: DynamicTypeSize
     var readingTypeSize: DynamicTypeSize?
     var locale: Locale
     var layoutDirection: LayoutDirection
+    var legibilityWeight: LegibilityWeight?
+    var isEnabled: Bool
     var style: AppStyle
     var color: ThemeColor
 
@@ -196,6 +210,8 @@ struct IslandLook: Equatable {
         readingTypeSize = env.readingTypeSize
         locale = env.locale
         layoutDirection = env.layoutDirection
+        legibilityWeight = env.legibilityWeight
+        isEnabled = env.isEnabled
         style = AppStyle.current
         color = ThemeColor.current
     }
@@ -222,6 +238,9 @@ struct IslandEnvironment: ViewModifier {
             .environment(\.colorScheme, env.colorScheme)
             .environment(\.locale, env.locale)
             .environment(\.layoutDirection, env.layoutDirection)
+            .environment(\.legibilityWeight, env.legibilityWeight)
+            .fontDesign(AppStyle.current.fontDesign) // RootView's: the style's (Clay's rounded words)
+            .disabled(!env.isEnabled) // what the page disabled around the island (a composer that cannot send)
             .tint(Theme.accent) // RootView's
     }
 }

@@ -1,5 +1,7 @@
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 @testable import Persona
 import PersonaWire
 
@@ -46,6 +48,108 @@ struct ComposerModesMenuTests {
         #expect(menu(s) != menu(s, shown: .init(changingSpeed: true)))
         #expect(menu(s) != menu(s, shown: .init(keepsEffort: true)))
         #expect(menu(s) != SessionModesMenu(key: key, session: s, picksModel: true, shown: .init()), "Other Model… comes and goes")
+        #expect(menu(s) != menu(s, shown: .init(cancelsSwitch: true)), "Cancel Switch comes")
+        let ultracode = UltracodeMenuSection.Shown(sw: Ultracode.switchState(s, ask: nil), note: nil, asked: false, quota: nil)
+        #expect(menu(s) != menu(s, shown: .init(ultracode: ultracode)), "the ultracode switch comes")
+        var on = s
+        on.ultracode = true
+        let turnedOn = UltracodeMenuSection.Shown(sw: Ultracode.switchState(on, ask: nil), note: nil, asked: false, quota: nil)
+        #expect(menu(s, shown: .init(ultracode: ultracode)) != menu(s, shown: .init(ultracode: turnedOn)), "the switch turned on")
+        let reason = UltracodeMenuSection.Shown(sw: ultracode.sw, note: "Update Claude Code", asked: false, quota: nil)
+        #expect(menu(s, shown: .init(ultracode: ultracode)) != menu(s, shown: .init(ultracode: reason)), "the node's reason")
+    }
+
+    @Test func anotherConversationIsAnotherMenu() throws {
+        let s = try session()
+        let other = SessionKey(group: "", machineID: "box", sessionID: "s2")
+        #expect(menu(s) != SessionModesMenu(key: other, session: s, picksModel: true, otherModel: {}, shown: .init()))
+    }
+
+    @Test func whereTheAgentWorksLeavesTheMenuEqual() throws {
+        let s = try session()
+        var moved = s
+        moved.cwd = "/Users/me/code/other"
+        moved.branch = "fix/elsewhere"
+        moved.worktree = "/Users/me/code/other-wt"
+        #expect(menu(s) == menu(moved), "the menu never draws the folder or branch")
+    }
+
+    // The quota's age is read against the clock when the menu is drawn, never in `==` (every push would have replaced the
+    // open menu while the quota is out of date); a new sample of the same numbers is the same menu.
+    @Test func theQuotasAgeIsDrawnNotCompared() throws {
+        let s = try session(#","ultracode":false"#)
+        let sw = Ultracode.switchState(s, ask: nil)
+        let sampled = Date(timeIntervalSince1970: 1_800_000_000)
+        let window = Ultracode.Quota.Window(kind: .fiveHours, percent: 40)
+        let stale = Ultracode.Quota(name: "Claude", windows: [window], warn: false, stale: true, sampledAt: sampled)
+        let shown = UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: stale)
+        #expect(shown == UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: stale))
+        let soon = try #require(shown.words(now: sampled.addingTimeInterval(120)).header)
+        let later = try #require(shown.words(now: sampled.addingTimeInterval(3 * 3600)).header)
+        #expect(soon != later, "the age is written when the menu is drawn: \(soon) / \(later)")
+        let fresh = Ultracode.Quota(name: "Claude", windows: [window], warn: false, stale: false, sampledAt: sampled)
+        var resampled = fresh
+        resampled.sampledAt = sampled.addingTimeInterval(300)
+        #expect(UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: fresh)
+            == UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: resampled), "the same numbers, sampled again")
+        var used = fresh
+        used.windows = [Ultracode.Quota.Window(kind: .fiveHours, percent: 60)]
+        #expect(UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: fresh)
+            != UltracodeMenuSection.Shown(sw: sw, note: nil, asked: false, quota: used), "new numbers")
+    }
+
+    // A new conversation's menu: its picks as they were when it was made (bindings would say what they are now), the
+    // effort levels, the starter's lists and whose lists Retry reads.
+    @Test func aNewConversationsMenuComparesItsPicks() {
+        var launcher: String? = "claude"
+        var launcherModel: String? = nil
+        var mode = ""
+        var effort = "high"
+        let modes = StarterComposer.ShellModes(launcher: Binding(get: { launcher }, set: { launcher = $0 }),
+                                               launcherModel: Binding(get: { launcherModel }, set: { launcherModel = $0 }),
+                                               mode: Binding(get: { mode }, set: { mode = $0 }),
+                                               effort: Binding(get: { effort }, set: { effort = $0 }))
+        let starter = AssistantStarterModels()
+        func make(_ source: String = "box|claude", starter: AssistantStarterModels? = nil) -> StarterModesMenu {
+            StarterModesMenu(modes: modes, starter: starter ?? AssistantStarterModels(), efforts: SessionModes.effortLevels, listsSource: source)
+        }
+        let open = StarterModesMenu(modes: modes, starter: starter, efforts: SessionModes.effortLevels, listsSource: "box|claude")
+        #expect(open == StarterModesMenu(modes: modes, starter: starter, efforts: SessionModes.effortLevels, listsSource: "box|claude"))
+        effort = "max"
+        let picked = StarterModesMenu(modes: modes, starter: starter, efforts: SessionModes.effortLevels, listsSource: "box|claude")
+        #expect(open != picked, "a new effort, though both menus read it through the same binding")
+        #expect(picked != StarterModesMenu(modes: modes, starter: starter, efforts: SessionModes.effortLevels, listsSource: "mini|claude"),
+                "Retry reads another computer's lists")
+        #expect(picked != StarterModesMenu(modes: modes, starter: starter, efforts: Array(SessionModes.effortLevels.prefix(3)),
+                                           listsSource: "box|claude"), "other effort levels")
+        #expect(picked != make(starter: AssistantStarterModels()), "another starter")
+        _ = (launcher, launcherModel, mode)
+    }
+
+    // The island holds the traits the page hands down, so what the page sets around it reaches it only through its root:
+    // its look (`IslandLook`, a change makes a new root) and the environment the root carries (`IslandEnvironment`).
+    @Test func theIslandCarriesWhatThePageSetsAroundIt() {
+        let page = EnvironmentValues()
+        var disabled = page
+        disabled.isEnabled = false
+        var bold = page
+        bold.legibilityWeight = .bold
+        #expect(IslandLook(page).isEnabled && !IslandLook(disabled).isEnabled)
+        #expect(IslandLook(page) != IslandLook(disabled), "a composer that cannot send")
+        #expect(IslandLook(page) != IslandLook(bold), "Bold Text")
+
+        var around = page
+        around.isEnabled = false
+        around.legibilityWeight = .bold
+        let seen = SeenEnvironment()
+        let host = UIHostingController(rootView: SeeEnvironment(seen: seen).modifier(IslandEnvironment(around)))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 120, height: 80))
+        window.rootViewController = host
+        window.isHidden = false
+        host.view.layoutIfNeeded()
+        #expect(seen.isEnabled == false)
+        #expect(seen.legibilityWeight == .bold)
+        window.isHidden = true
     }
 
     @Test func theButtonsWordsMakeADifferentMenu() throws {
@@ -53,5 +157,25 @@ struct ComposerModesMenuTests {
         let opus = ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "High"), disclosure: false, items: items)
         #expect(opus != ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "Max"), disclosure: false, items: items))
         #expect(opus != ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "High"), disclosure: true, items: items))
+    }
+}
+
+/// What a view in an island's root sees of the environment (`theIslandCarriesWhatThePageSetsAroundIt`).
+private final class SeenEnvironment {
+    var isEnabled: Bool?
+    var legibilityWeight: LegibilityWeight?
+}
+
+private struct SeeEnvironment: View {
+    let seen: SeenEnvironment
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.legibilityWeight) private var legibilityWeight
+
+    var body: some View {
+        let _ = {
+            seen.isEnabled = isEnabled
+            seen.legibilityWeight = legibilityWeight
+        }()
+        Color.clear
     }
 }

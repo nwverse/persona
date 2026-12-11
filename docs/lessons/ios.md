@@ -3439,6 +3439,9 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
 - `MenuIslandController` now holds the traits it hands to the island's hosting controller as a whole collection
   (`setOverrideTraitCollection(_:forChild:)`, deprecated, but `traitOverrides` can only set traits it names) and takes them
   again only when a trait that changes the drawing does. What the island draws from the page's environment comes in its root.
+- Once the traits are held, nothing of the page's environment reaches the island but what its root carries: the composer's
+  `.disabled` while it cannot send stayed out until `IslandLook` and `IslandEnvironment` carried it, and the root now sets
+  the style's `.fontDesign` (Clay's rounded words) itself, which `EnvironmentValues` does not expose (`ComposerModelButtonTests`). Anything else the page sets around an island goes there too.
 - The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
   (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
   a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the
