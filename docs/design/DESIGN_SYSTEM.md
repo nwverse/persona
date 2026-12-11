@@ -3082,6 +3082,12 @@ background model calls immediately.
 
 ### 4.8 Pending requests
 
+Settings approvals use the existing permission card. Each profile and tier has an ordered candidate list with the model,
+launcher, effort, and permission on each row. A replacement shows adjacent removal and addition rows. An unchanged
+candidate appears once in secondary ink, and a move names both positions. Marks and accessible labels accompany the shared
+diff colors. The tier description has its own labeled line, with model identifiers available in a disclosure below.
+Other supported settings use labeled before and after values. The existing approval controls apply to the entire card.
+
 Question evidence uses the same Android visual answer preference in chat and Needs You. Text Only shows the plain-text summary. Compact makes the evidence expandable from its summary. Auto draws it inline. Graph steps and table sort order are local display controls. Evidence does not open links, send actions, change the view model, or push pages.
 
 For people answering Assistant questions, the headline should summarize the decision in one or two sentences.
