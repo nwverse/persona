@@ -190,7 +190,7 @@ type batch struct {
 	// directions are the directions offered by the id the model is shown, standing what the answer took for a standing
 	// instruction, by the line's id as shown (#29466).
 	directions map[string]standing
-	standing   map[string]standing
+	standing   map[string][]standing
 }
 
 // standing is a line's standing instruction for a direction (#29466): the direction's id and name, and why the model
@@ -435,7 +435,7 @@ func (b *batch) write(ctx context.Context, g ground, j judge, sorted []sortingad
 			}
 			continue
 		}
-		if st, ok := b.standing[rec.Line]; ok {
+		for _, st := range b.standing[rec.Line] {
 			g.standing(ctx, r, st)
 		}
 		count(report, rec)
@@ -601,16 +601,17 @@ func joinOf(r answerRow, shown map[string]bool) string {
 }
 
 // standingOf is what the answer lists under "standing" (#29466), by the line's id as shown: each entry that names a
-// line of the batch and a direction it offered, a line's first only. An entry that does not hold is left out, never
-// guessed: a standing instruction only tells a direction's leader more, and none is the outcome of a line.
-func (b *batch) standingOf(answer string) map[string]standing {
+// line of the batch and a direction it offered, the first for each line and direction. An entry that does not hold is
+// left out, never guessed: a standing instruction only tells a direction's leader more, and none is the outcome of a
+// line.
+func (b *batch) standingOf(answer string) map[string][]standing {
 	var top struct {
 		Standing []json.RawMessage `json:"standing"`
 	}
 	if json.Unmarshal([]byte(answer), &top) != nil {
 		return nil
 	}
-	out := map[string]standing{}
+	out := map[string][]standing{}
 	for _, raw := range top.Standing {
 		var e struct {
 			Direction string `json:"direction"`
@@ -621,9 +622,10 @@ func (b *batch) standingOf(answer string) map[string]standing {
 			continue
 		}
 		d, offered := b.directions[e.Direction]
-		if _, twice := out[e.Line]; offered && !twice {
+		twice := slices.ContainsFunc(out[e.Line], func(s standing) bool { return s.Direction == d.Direction })
+		if offered && !twice {
 			d.Reason = textfmt.OneLine(e.Reason)
-			out[e.Line] = d
+			out[e.Line] = append(out[e.Line], d)
 		}
 	}
 	return out

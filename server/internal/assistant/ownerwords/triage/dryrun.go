@@ -60,7 +60,7 @@ type dryRow struct {
 	Doubt   string `json:"doubt,omitempty"`  // why the triage was not sure, when the model's answer did not hold
 	Answer  string `json:"answer,omitempty"` // what the model wrote for the line then, as written ("" for no row)
 	// Standing is the name of the direction the line is the owner's standing instruction for, StandingReason why
-	// (#29466); "" for none.
+	// (#29466), each "; "-separated for a line for several; "" for none.
 	Standing       string `json:"standing,omitempty"`
 	StandingReason string `json:"standing_reason,omitempty"`
 }
@@ -380,8 +380,9 @@ func (g *dryGround) sorted(_ context.Context, s db.OwnerUtteranceSorting) error 
 func (g *dryGround) standing(_ context.Context, r db.OwnerUtteranceRow, s standing) {
 	line := lineIDPrefix + strconv.FormatInt(r.ID, 10)
 	for i := len(g.rows) - 1; i >= 0; i-- {
-		if g.rows[i].Line == line {
-			g.rows[i].Standing, g.rows[i].StandingReason = s.Name, s.Reason
+		if g.rows[i].Line == line { // a line for several directions: each name and reason, "; " between them
+			g.rows[i].Standing = strings.TrimPrefix(g.rows[i].Standing+"; "+s.Name, "; ")
+			g.rows[i].StandingReason = strings.TrimPrefix(g.rows[i].StandingReason+"; "+s.Reason, "; ")
 			return
 		}
 	}

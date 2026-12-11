@@ -274,12 +274,12 @@ input, never a rule.
   an Agent taking the direction over later, never heard of it. Now each batch offers the directions a leader leads (the
   ids in `assistant.leaders` other than the main conversation, each with a direction record that has not ended and has
   a name: `triage/directions.go`), as `d1`…, with their names and projects (`prompts.OwnerWordsTriageDirection`), and
-  the answer lists under `standing` each line that is such an instruction, with the one direction whose work it governs
-  (the service, project, ticket, MRs or task it names, the turn before it, the direction of the task it belongs to; not
-  merely the conversation it was typed in, and a direction that carries other directions' matters to the owner, such as
-  an approval desk, only for an instruction about its own way of working) and a reason. A question, an answer for the matter in hand, a step in the
-  conversation's own flow ("next one", "the two most urgent first", "what needs me today") or a one-off request is not
-  one, and a line no one direction plainly fits is not one. It is apart from the line's outcome: the line is still
+  the answer lists under `standing` each line that is such an instruction, once for each direction whose work it
+  governs (the service, project, ticket, MRs or task it names, the turns around it, the direction of the task it belongs
+  to; not merely the conversation it was typed in, and a direction that carries other directions' matters to the owner,
+  such as an approval desk, only for an instruction about its own way of working), with a reason. A question, an answer
+  for the matter in hand, a step in the conversation's own flow ("next one", "the two most urgent first", "what needs me
+  today") or a one-off request is not one, and a line no direction plainly fits is not one. It is apart from the line's outcome: the line is still
   attached, suggested, `not_task` or unsure, and a line attached to a task waiting on the owner still wakes its
   supervisor; both happen. An entry naming a direction the batch did not offer is left out; nothing is written for it
   (the line's row is unchanged), and the hub's log says which line was taken for which direction.

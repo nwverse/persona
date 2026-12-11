@@ -21,7 +21,7 @@ import (
 
 // standingAnswer attaches each line to the task its words name before a colon ("Ship the release: hold it"), else
 // calls it not a task, and lists a line saying "[for <name>]" as the owner's standing instruction for the direction of
-// that name (an id the batch did not offer when it offered none of that name).
+// that name (an id the batch did not offer when it offered none of that name), once for each such mark.
 func standingAnswer(in prompts.OwnerWordsTriageInput) string {
 	var lines, standing []string
 	for _, l := range in.Lines {
@@ -31,7 +31,8 @@ func standingAnswer(in prompts.OwnerWordsTriageInput) string {
 		} else {
 			lines = append(lines, `{"id":"`+l.ID+`","decision":"not_task","reason":"Said then."}`)
 		}
-		if _, rest, ok := strings.Cut(l.Text, "[for "); ok {
+		for rest := l.Text; strings.Contains(rest, "[for "); {
+			_, rest, _ = strings.Cut(rest, "[for ")
 			name, _, _ := strings.Cut(rest, "]")
 			id := "d9"
 			for _, d := range in.Directions {
@@ -109,6 +110,20 @@ func TestAStandingInstructionTellsItsDirectionsLeader(t *testing.T) {
 	}
 	if woken := w.host.Woken(); len(woken) != 1 || woken[0].Task != "todo_ship" {
 		t.Errorf("woken = %+v, want the release's supervisor too", woken)
+	}
+}
+
+// A line that governs several directions' work tells each of their leaders; the same direction listed twice for a
+// line is told once, the dry run's row names both.
+func TestAStandingInstructionForSeveralDirectionsTellsEachLeader(t *testing.T) {
+	w := newStandingWorld(t)
+	w.run(t)
+	both := w.put(time.Minute, "chat-1", "No MR goes through review this week [for Search service][for Approval desk][for Search service]", chat)
+	w.round(t)
+	led := w.host.Led()
+	if len(led) != 2 || led[0].Task == led[1].Task || led[0].Key != "line:"+lineID(both) || led[1].Key != "line:"+lineID(both) ||
+		strings.Count(led[0].Detail, "No MR goes") != 1 {
+		t.Fatalf("led = %+v, want each leader told the line once", led)
 	}
 }
 
@@ -229,13 +244,14 @@ func TestADryRunShowsStandingInstructions(t *testing.T) {
 	lines := windowLines()
 	lines[1].Text = "Please pause the release notes until 2.5 [for Search service]."
 	lines[3].Text = "Thanks! [for Nobody]"
+	lines[2].Text = "No merges [for Search service][for Approval desk]"
 	var out bytes.Buffer
 	if err := triage.DryRun(t.Context(), st, client, i18n.En, lines, &out, true, 1); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
-	if !strings.Contains(text, "standing instructions for a direction: 1\n") {
-		t.Errorf("the output does not count one standing instruction:\n%s", text)
+	if !strings.Contains(text, "standing instructions for a direction: 2\n") {
+		t.Errorf("the output does not count two lines of standing instructions:\n%s", text)
 	}
 	for _, l := range strings.Split(text, "\n") {
 		var r struct {
@@ -245,7 +261,8 @@ func TestADryRunShowsStandingInstructions(t *testing.T) {
 		if json.Unmarshal([]byte(l), &r) != nil || r.Line == "" {
 			continue
 		}
-		want := map[string][2]string{"m2": {"Search service", "It pauses Search service's work."}}[r.Line]
+		want := map[string][2]string{"m2": {"Search service", "It pauses Search service's work."},
+			"m3": {"Search service; Approval desk", "It pauses Search service's work.; It pauses Approval desk's work."}}[r.Line]
 		if got := [2]string{r.Standing, r.StandingReason}; got != want {
 			t.Errorf("row %s: standing %q, want %q", r.Line, got, want)
 		}
