@@ -177,6 +177,7 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/extensions/{id}/logs/stream
 -                    GET /api/v1/admin/extensions/{id}/metrics
 -                    GET /api/v1/admin/machines
+-                    GET /api/v1/admin/managers
 -                    GET /api/v1/admin/managers/{id}/owner
 -                    GET /api/v1/admin/mesh
 -                    GET /api/v1/admin/network
@@ -444,6 +445,7 @@ launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/health
 -                    GET /api/v1/launchers/import
 -                    GET /api/v1/launchers/presets
+-                    GET /api/v1/launchers/quotas
 -                    GET /api/v1/launchers/{name}
 -                    GET /api/v1/launchers/{name}/quota
 -                    GET /api/v1/launchers/{name}/uses
@@ -598,6 +600,7 @@ agents.read          GET /api/v1/saved-agent-searches
 agents.read          GET /api/v1/sessions
 agents.archive_idle  GET /api/v1/sessions/archive-idle/audit
 agents.read          GET /api/v1/sessions/archived
+-                    GET /api/v1/sessions/content-search
 -                    GET /api/v1/sessions/{mid}/{sid}/agent-messages
 agents.read          GET /api/v1/sessions/{mid}/{sid}/info
 agents.read          GET /api/v1/sessions/{mid}/{sid}/items
@@ -648,6 +651,7 @@ todos.read           GET /api/v1/todos/places
 todos.read           GET /api/v1/todos/{id}
 -                    GET /api/v1/todos/{id}/backend-workspace
 -                    GET /api/v1/todos/{id}/backend-workspace/operations/{operation_id}
+-                    GET /api/v1/todos/{id}/condition
 todos.read           GET /api/v1/todos/{id}/decisions
 -                    GET /api/v1/todos/{id}/deliverables
 -                    GET /api/v1/todos/{id}/handoffs
@@ -1178,6 +1182,7 @@ todos.write          POST /api/v1/todos/from-source
 -                    POST /api/v1/todos/{id}/backend-workspace/start
 -                    POST /api/v1/todos/{id}/blockers
 -                    POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy
+-                    POST /api/v1/todos/{id}/condition/evaluate
 -                    POST /api/v1/todos/{id}/decision-dismiss
 -                    POST /api/v1/todos/{id}/decision-undo-dismiss
 todos.write          POST /api/v1/todos/{id}/decisions
@@ -1381,6 +1386,7 @@ todos.write          PUT /api/v1/tasks/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    PUT /api/v1/todos/{id}/category
 -                    PUT /api/v1/todos/{id}/category/rule
+-                    PUT /api/v1/todos/{id}/condition
 -                    PUT /api/v1/todos/{id}/decision-later
 todos.write          PUT /api/v1/todos/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/repositories

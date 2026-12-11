@@ -46,6 +46,7 @@ export function SidebarFullscreenButton({ placementId }: { placementId: string }
   };
 
   return (
+    // ui-placement-ok: renders the projected sidebar fullscreen action
     <button
       type="button"
       data-sidebar-fullscreen-btn

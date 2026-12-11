@@ -4,7 +4,7 @@ import { Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRe
 import { formatList, t } from "../../i18n";
 import { useApprovalReview } from "./ApprovalReview";
 import { offersHandBack } from "../../lib/card-actions";
-import { approvalAction, approvalCommand, sentenceCaseActions } from "../../lib/approval-action";
+import { approvalAction, approvalCommand, isDangerousConfirmImpact, sentenceCaseActions } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
 import { gatedCommandRiskLabel } from "../../lib/inbox";
 import { lazyPage } from "../../lib/lazy-page";
@@ -26,6 +26,7 @@ import { CommandInputCard } from "./CommandInputCard";
 import { RowConfirm } from "../settings/SettingsParts";
 import { Card, permissionFrom, resolve, useCardKeys } from "./Interactions";
 import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
+import { SettingsApprovalDiff, settingsApprovalDiff } from "./SettingsApprovalDiff";
 import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
 import { usePermissionText } from "./permission-text";
@@ -161,8 +162,8 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     void goAllow(body, "allow");
   };
   const allowAlways = () => {
-    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks) return;
-    if (review.request("allow")) return;
+    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks || ix.fields?.length) return;
+    if (review.request("always")) return;
     const body = allowResolution();
     if (body) void goAllow({ ...body, always: true }, "always");
   };
@@ -177,6 +178,10 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     }
     const body = allowResolution();
     if (!body) return;
+    if (choice === "always") {
+      void goAllow({ ...body, always: true }, "always");
+      return;
+    }
     void goAllow(body, "allow");
   };
   // Enter allows (the Allow button), except while the independent question
@@ -197,6 +202,8 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     ? t(`approval-action.${impactLine}`) : t(`approval-impact.${impactLine}`)];
   if (gated?.risk === "unknown" && impactLine !== "unknown") subtitleParts.push(t("chat-interactions.gated_script_unknown"));
   if (gated?.local_files) subtitleParts.push(t("chat-interactions.gated_local_files"));
+  const dangerousConfirm = isDangerousConfirmImpact(review.impact);
+  const canOfferAlways = !dangerousConfirm && !hasHardBlocks && !ix.fields?.length && !sender.hasOptions && offersAlways(ix) && !editable.changed;
   const dotTone = impactLine === "local_read" || impactLine === "local_change" && !review.impact ? "needs" : "warm";
   return (
     <Card
@@ -237,8 +244,8 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
             </Button>
             <RowConfirm open={confirming && canAllow} onCancel={review.cancel} onConfirm={confirm} alignEnd
               confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap items-center justify-end gap-2">
-              {/* Only where an Always is kept (offersAlways): never on the manager's own cards or sender-option cards. */}
-              {!review.impact && !sender.hasOptions && offersAlways(ix) && !editable.changed && (
+              {/* Only where an Always is kept (offersAlways): never on the manager's own cards, fields, sender-option cards, or dangerous outward actions while confirmation is on. */}
+              {canOfferAlways && (
                 <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
                   {t("chat-interactions.always_allow")}
                 </Button>
@@ -289,7 +296,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       ))}
       {editable.editor}
       {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={closeQuestion} editor={question} /></Suspense>}
-      {!review.impact && !sender.hasOptions && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
+      {canOfferAlways && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
     </Card>
   );
 }
@@ -561,7 +568,8 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const input = ix.tool_input ?? {};
   const hasInput = Object.keys(input).length > 0;
   const detail = permissionDetail(ix.tool_name, input);
-  const settingsChange = settingsTextChange(ix);
+  const approvalDiff = settingsApprovalDiff(ix);
+  const settingsChange = approvalDiff ? null : settingsTextChange(ix);
   const settingsDiffs = useMemo(
     () => (settingsChange ? [lineDiff(settingsChange.before, settingsChange.after)] : null),
     [settingsChange?.before, settingsChange?.after],
@@ -571,12 +579,16 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const summary = summaryForPermissionBody(ix);
   const extra = detail ? summaryExtra(summary, detail.fields) : "";
   const extraShown = extra && extra !== detail?.note && extra !== reason && !detail?.fields.some((f) => f.value === extra);
-  const lead = detail || settingsChange ? undefined : summary?.trim();
-  const hasPreview = Boolean(detail || settingsChange || lead);
+  const lead = detail || approvalDiff || settingsChange ? undefined : summary?.trim();
+  const hasPreview = Boolean(detail || approvalDiff || settingsChange || lead);
   const look = ix.format === "markdown" ? "markdown" : "text";
   const outward = ix.outward_write === true;
   const title = detailsTitle(ix);
-  const inputText = hasInput ? JSON.stringify(input, null, 2) : "";
+  // The optional presentation never falls through into Original for an unreadable or redacted card.
+  const originalInput = ix.tool_name === "persona_settings" && Object.hasOwn(input, "settings_diff")
+    ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "settings_diff"))
+    : input;
+  const inputText = hasInput ? JSON.stringify(originalInput, null, 2) : "";
   // the card's Details hold the whole lead with the raw input: the lead offers none of its own then
   const leadInDetails = Boolean(lead) && (hasInput || look === "markdown");
   return (
@@ -589,6 +601,7 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
           <CardText id={`${ix.id}:field:${f.label}`} title={title} text={f.value} look="code" lines={4} />
         </div>
       ))}
+      {approvalDiff && <SettingsApprovalDiff diff={approvalDiff} />}
       {settingsChange && settingsDiffs && (
         <div className="flex flex-col gap-2" data-settings-change>
           {(settingsChange.setting || (settingsStats && (settingsStats.add > 0 || settingsStats.del > 0))) && (

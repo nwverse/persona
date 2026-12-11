@@ -1,143 +1,10 @@
 package inboxautoagent
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
-
-// ValidateSuggestionFields trims and validates an inbox_suggest payload's pure field constraints.
-// reportedText should already be single-line trimmed/clipped by the caller.
-func ValidateSuggestionFields(
-	kind, text, outcome, machine, session, item, due, recap string,
-	handback, hasFollow, hasReported, hasTaskLink bool,
-	reportedText, reportedBy string,
-	changesCount, mentionsCount int,
-	validateTaskLink func() error,
-	findPlaceholder func(string) string,
-	checkDue func(string) error,
-) (outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, errMsg string) {
-	outKind = strings.TrimSpace(kind)
-	outText = strings.TrimSpace(text)
-	outOutcome = strings.TrimSpace(outcome)
-	outMachine = strings.TrimSpace(machine)
-	outSession = strings.TrimSpace(session)
-	outDue = strings.TrimSpace(due)
-	outRepBy = reportedBy
-
-	if outKind != "" && hasFollow {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-			"give either kind (reply, agent, handoff, conclusion or todo) or follow, not both: follow says this turn only waits on the other side"
-	}
-	if hasReported {
-		outRepBy = strings.TrimSpace(reportedBy)
-		if reportedText == "" {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				"reported.text is required: say one thing that was actually done"
-		}
-		switch outRepBy {
-		case "":
-			outRepBy = "assistant"
-		case "agent", "assistant":
-		default:
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				fmt.Sprintf("reported.by %q: one of agent, assistant", outRepBy)
-		}
-	}
-	if hasTaskLink && validateTaskLink != nil {
-		if err := validateTaskLink(); err != nil {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, err.Error()
-		}
-	}
-	switch outKind {
-	case "":
-		if strings.TrimSpace(recap) == "" && !hasReported && !hasTaskLink && !hasFollow {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				"give kind (reply, agent, handoff, conclusion or todo) with text, at least recap, a reported step, follow, or task_link"
-		}
-		if outSession != "" {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				"session goes with kind handoff only"
-		}
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, ""
-	case "reply", "agent", "handoff", "conclusion", "todo":
-	default:
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-			fmt.Sprintf("kind %q: one of reply, agent, handoff, conclusion, todo", outKind)
-	}
-	if outText == "" {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, "text is required"
-	}
-	if outKind == "reply" && !handback && findPlaceholder != nil {
-		if p := findPlaceholder(outText); p != "" {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				fmt.Sprintf("the reply leaves %s to fill in, and it goes out as it is: leave out what you could not find (say so in note) and submit again", p)
-		}
-	}
-	if outKind == "handoff" {
-		if strings.TrimSpace(item) != "" {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				"a handoff is suggested by the conversation that processes the item, not one it was handed to"
-		}
-		if outMachine == "" || outSession == "" {
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				"handoff requires both machine and session: choose an eligible conversation listed in the prompt, or fall back to reply/agent"
-		}
-	} else if outSession != "" {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-			"session goes with kind handoff only"
-	}
-	if outKind == "todo" {
-		if checkDue != nil {
-			if err := checkDue(outDue); err != nil {
-				return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, err.Error()
-			}
-		}
-	} else if outDue != "" {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, "due goes with a to-do only"
-	}
-	if outKind != "reply" && changesCount > 0 {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, "changes go with a reply only"
-	}
-	if outKind != "reply" && mentionsCount > 0 {
-		return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, "mentions go with a reply only"
-	}
-	if outKind == "conclusion" {
-		switch outOutcome {
-		case "":
-			outOutcome = "fyi"
-		case "fyi", "done":
-		default:
-			return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy,
-				fmt.Sprintf("outcome %q: fyi or done", outOutcome)
-		}
-	}
-	return outKind, outText, outOutcome, outMachine, outSession, outDue, outRepBy, ""
-}
-
-// SuggestionChainText returns the localized chain label for a non-conclusion suggestion.
-func SuggestionChainText(lang i18n.Lang, kind string, handback, handoffMain bool, handoffTitle string) string {
-	switch {
-	case handback:
-		return i18n.T(lang, "assistant-inbox_chain.suggested_handback")
-	case kind == "handoff":
-		if handoffMain {
-			return i18n.T(lang, "assistant-inbox_chain.suggested_handoff_main")
-		}
-		if handoffTitle != "" {
-			return i18n.T(lang, "assistant-inbox_chain.suggested_handoff", i18n.Args{"title": handoffTitle})
-		}
-		return i18n.T(lang, "assistant-inbox_chain.suggested_handoff_generic")
-	case kind == "agent":
-		return i18n.T(lang, "assistant-inbox_chain.suggested_agent")
-	case kind == "todo":
-		return i18n.T(lang, "assistant-inbox_chain.suggested_todo")
-	default:
-		return i18n.T(lang, "assistant-inbox_chain.suggested_reply")
-	}
-}
 
 // ReconcileSuggestionAutoStart computes whether an existing kind="agent" suggestion's auto_start_at / auto_start_paused
 // fields need an update after a config or policy change.
@@ -173,4 +40,205 @@ func CollectDebounceWake(alarm *WakeAlarm, deadlines []time.Time, now time.Time,
 func SyncFutureDebounceWake(alarm *WakeAlarm, deadlines []time.Time, now time.Time, wakeNow func()) {
 	_, earliest := NextDebounceWake(deadlines, now)
 	alarm.Sync(earliest, now, wakeNow)
+}
+
+// CollectMapDeadlines extracts active deadlines from a map of items.
+func CollectMapDeadlines[K comparable, V any](items map[K]V, extract func(V) (time.Time, bool)) []time.Time {
+	var out []time.Time
+	for _, it := range items {
+		if ts, ok := extract(it); ok && !ts.IsZero() {
+			out = append(out, ts)
+		}
+	}
+	return out
+}
+
+// SyncOpenItemWake locks, collects future deadlines from items, and aligns alarm (stopping it when inactive).
+func SyncOpenItemWake[K comparable, V any](
+	loaded, enabled bool,
+	alarm *WakeAlarm,
+	items map[K]V,
+	lock, unlock func(),
+	extract func(V) (time.Time, bool),
+	now time.Time,
+	wakeNow func(),
+) {
+	if !loaded || !enabled {
+		alarm.Stop()
+		return
+	}
+	lock()
+	deadlines := CollectMapDeadlines(items, extract)
+	unlock()
+	SyncFutureDebounceWake(alarm, deadlines, now, wakeNow)
+}
+
+// ScanAutoAgentSweep scans open items for running auto-agents, auto-start candidates, and debounce deadlines.
+func ScanAutoAgentSweep[K comparable, V any, C any](
+	items map[K]V,
+	isOpen func(V) bool,
+	isRunning func(V) bool,
+	candidate func(V) (C, bool),
+	debounce func(V) time.Time,
+) (cands []C, debounceDeadlines []time.Time, running int) {
+	for _, it := range items {
+		if !isOpen(it) {
+			continue
+		}
+		if isRunning(it) {
+			running++
+		}
+		if c, ok := candidate(it); ok {
+			cands = append(cands, c)
+		}
+		if d := debounce(it); !d.IsZero() {
+			debounceDeadlines = append(debounceDeadlines, d)
+		}
+	}
+	return cands, debounceDeadlines, running
+}
+
+// EvaluateAutoStartBlocked reports whether a due auto-start suggestion must be cleared rather than launched,
+// and what pause reason (if any) should be persisted on the suggestion card.
+func EvaluateAutoStartBlocked(allowed, twinNever, visExcluded, legacyBlocked, policyBlocked bool, pauseReason, itemLast, lastAutoStartOf string) (blocked bool, persistedPause string) {
+	blocked = !allowed || twinNever || visExcluded || legacyBlocked || policyBlocked || (itemLast != "" && itemLast == lastAutoStartOf)
+	if blocked && !allowed && !twinNever {
+		persistedPause = pauseReason
+	}
+	return blocked, persistedPause
+}
+
+// MapWrites collects non-zero write objects across a map while the caller holds its lock.
+func MapWrites[K comparable, V any, W any](items map[K]V, build func(V) (W, bool)) []W {
+	var writes []W
+	for _, it := range items {
+		if w, ok := build(it); ok {
+			writes = append(writes, w)
+		}
+	}
+	return writes
+}
+
+// RunReadyNotification orchestrates the lock -> send -> lock-and-clear -> save lifecycle for auto-agent ready pushes.
+func RunReadyNotification[V any](
+	lock, unlock func(),
+	prepare func() (V, assistantwire.Notification, bool),
+	send func(assistantwire.Notification),
+	clear func(V) bool,
+	save func(V),
+) {
+	lock()
+	it, n, ok := prepare()
+	unlock()
+	if !ok {
+		return
+	}
+	send(n)
+	lock()
+	cleared := clear(it)
+	unlock()
+	if cleared {
+		save(it)
+	}
+}
+
+// CheckAutoConfirmGuard validates whether an in-flight auto-started Agent launch must abort because
+// the item closed, the AI twin was disabled, or auto-start policy paused it.
+func CheckAutoConfirmGuard(
+	liveMatch, itemOpen, enabled, allowed bool,
+	pauseReason string,
+	clearNotify func(),
+	restorePaused func(pauseReason string),
+	releaseDisabled func(),
+) (aborted, saveItem bool) {
+	if !liveMatch || !itemOpen {
+		clearNotify()
+		return true, false
+	}
+	if !enabled || !allowed {
+		clearNotify()
+		if enabled {
+			restorePaused(pauseReason)
+		} else {
+			releaseDisabled()
+		}
+		return true, true
+	}
+	return false, false
+}
+
+// RunAutoStartCandidate executes the locked-evaluate -> save -> start -> release-in-flight lifecycle
+// for one due auto-start candidate.
+func RunAutoStartCandidate[W any](
+	candID string,
+	lock, unlock func(),
+	prepare func() (clearW, startW W, hasClear, hasStart bool),
+	saveClear func(W),
+	saveStart func(W) bool,
+	launch func(),
+	releaseInFlight func(),
+) {
+	lock()
+	clearW, startW, hasClear, hasStart := prepare()
+	unlock()
+	if hasClear {
+		saveClear(clearW)
+		return
+	}
+	if !hasStart {
+		return
+	}
+	if !saveStart(startW) {
+		lock()
+		releaseInFlight()
+		unlock()
+		return
+	}
+	launch()
+	lock()
+	releaseInFlight()
+	unlock()
+}
+
+// RunDueAutoStartSweep filters due auto-start candidates, refreshes config per step, and dispatches
+// eligible items while keeping the auto-start wake alarm aligned with remaining future deadlines.
+func RunDueAutoStartSweep[C any, Cfg any](
+	cands []C,
+	atOf func(C) time.Time,
+	idOf func(C) string,
+	now time.Time,
+	running int,
+	fetchCfg func() (Cfg, bool),
+	enabledOf func(Cfg) bool,
+	concurrencyOf func(Cfg) int,
+	onDisabled func(),
+	syncWake func(Cfg),
+	runOne func(C, Cfg),
+) {
+	if len(cands) == 0 {
+		return
+	}
+	freshCfg, ok := fetchCfg()
+	if !ok {
+		return
+	}
+	if !enabledOf(freshCfg) {
+		onDisabled()
+		return
+	}
+	defer syncWake(freshCfg)
+	due := DueCandidates(cands, atOf, idOf, now, running, concurrencyOf(freshCfg), MaxPerSweep)
+	for i, cand := range due {
+		stepCfg := freshCfg
+		if i > 0 {
+			if stepCfg, ok = fetchCfg(); !ok {
+				return
+			}
+			if !enabledOf(stepCfg) {
+				onDisabled()
+				return
+			}
+		}
+		runOne(cand, stepCfg)
+	}
 }

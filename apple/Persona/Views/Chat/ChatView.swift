@@ -29,7 +29,7 @@ enum ChatStyle {
 
 nonisolated enum AssistantReplyPresentation {
     static let preferenceKey = "assistant.minimalReplies"
-    static let enabledByDefault = true
+    static let enabledByDefault = false
 }
 
 private struct RouteAttachmentPrompt: Equatable {
@@ -3849,6 +3849,7 @@ struct ChatView: View {
                         QueueStrip(key: key, queued: queued, own: session?.ownQueuedCount ?? queued.count, sending: sending,
                                    photoMarks: model.chat(key).queuePhotoMarks,
                                    sendsNow: session?.steersQueue == true, reorders: session?.reordersQueue == true,
+                                   edits: session?.canEditQueue == true,
                                    persona: session?.assistant == true ? model.assistantShownName : nil,
                                    agentName: session?.agentLabel ?? "Claude")
                     }
@@ -4477,6 +4478,7 @@ struct ChatView: View {
         .environment(menu)
         .environment(\.chatPin, pin)
         #if os(iOS)
+        .environment(\.messagePlacementHub, model.link(shownKey.group))
         .background {
             FullPageEnvironmentReader(page: fullPage)
             FullPageAnchor { [fullPage] in fullPage.setAnchor($0) }
@@ -4538,6 +4540,9 @@ struct ChatView: View {
         let presented = hooked.stackSegment()
         .sheet(item: $menu.sharing) { m in MessageShareSheet(message: m) }
         #if os(iOS)
+        .sheet(isPresented: Binding(get: { menu.turnUsage != nil }, set: { if !$0 { menu.turnUsage = nil } })) {
+            if let usage = menu.turnUsage { ReplyUsageDetails(detail: usage.detail, lines: usage.lines) }
+        }
         .sheet(item: $menu.forwarding, onDismiss: forwardDone) { d in ForwardSheet(draft: d) { forwardPicked = $0 } }
         .sheet(item: $exporting) { r in ChatExportSheet(request: r, pick: pick).presentationDetents([.large]) }
         .sheet(item: $forwardNewAgent) { f in
@@ -6695,10 +6700,7 @@ struct ChatView: View {
         }
         menu.edit = putIntoComposer
         menu.viewingHistory = { [editBranches] in editBranches.viewingHistory }
-        let eligibilityForItem: (String) -> RewindEditEligibility? = { [model, key] itemID in
-            let chatStore = model.chat(key)
-            let items = chatStore.itemsWithBranchGroups
-            guard let item = items.first(where: { $0.id == itemID }) else { return nil }
+        let eligibility: (Item, [Item], ChatStore) -> RewindEditEligibility = { [model, key] item, items, chatStore in
             // Sending now (or rewinding) is Working; a message waiting in this phone's outbox is Queued (#22457, the web's rule).
             let localSending = chatStore.pending.contains { $0.state == .sending } || model.rewinding.contains(key)
             let localQueued = chatStore.pending.contains { $0.state == .waiting }
@@ -6711,7 +6713,30 @@ struct ChatView: View {
                 localQueued: localQueued
             )
         }
+        let eligibilityForItem: (String) -> RewindEditEligibility? = { [model, key] itemID in
+            let chatStore = model.chat(key)
+            let items = chatStore.items
+            guard let item = items.first(where: { $0.id == itemID }) else { return nil }
+            return eligibility(item, items, chatStore)
+        }
         menu.editEligibility = eligibilityForItem
+        #if os(iOS)
+        menu.shortcutEligibility = { [model, key] item in
+            let chatStore = model.chat(key)
+            let items = chatStore.items
+            // ChatStore keeps transcript items in sequence order. Search directly for this line.
+            var low = items.startIndex
+            var high = items.endIndex
+            while low < high {
+                let middle = low + (high - low) / 2
+                if items[middle].seq < item.seq { low = middle + 1 }
+                else { high = middle }
+            }
+            let line = items[low...].prefix { $0.seq == item.seq }
+            guard let current = line.first(where: { $0.id == item.id }) else { return nil }
+            return eligibility(current, Array(line), chatStore)
+        }
+        #endif
         menu.editByID = { [model, key, editBranches] itemID, fallbackText in
             let chatStore = model.chat(key)
             let items = chatStore.itemsWithBranchGroups
@@ -6773,6 +6798,8 @@ struct ChatView: View {
             guard let menu else { return }
             var draft = Self.forwardDraft(bar, key: key, model: model, menu: menu)
             draft.selects = true
+            let placement = model.link(key.group)?.uiPlacementProjection(in: MessageFooterPlacement.region.id)
+            if placement?.deviceVisibility(of: MessageFooterPlacement.shareImage.id) != nil { draft.share = nil }
             menu.forwarding = draft
         }
         // Select Messages (#9468): the long-press bar's row starts selecting with the pressed message picked; a reply's
@@ -7447,6 +7474,11 @@ struct Composer: View, Equatable {
     private var usesShellComposer: Bool { shellChat || shell != nil || ChatComposerKind.card }
     /// The current assistant's saved prompts for the "/" lists (#9436); observed through the store, which changes only when
     /// the list does, never while typing.
+    #if os(iOS)
+    private var composerPlacement: UIPlacementProjection? {
+        model.link(key.group)?.uiPlacementProjection(in: ComposerActionPlacement.region.id)
+    }
+    #endif
     private var savedPrompts: SavedPromptStore { .shared }
     let key: SessionKey
     var status: SessionStatus
@@ -7501,6 +7533,7 @@ struct Composer: View, Equatable {
     #if os(iOS)
     /// The iPhone's 「+」 panel (`AttachSheet`, Telegram's attachment menu).
     @State private var attachPanel = AttachPanel()
+    @State private var mentionFilter: MentionSource.Filter?
     #endif
     @State private var selection: TextSelection?
     @State private var declarations = ExtensionTextContributions()
@@ -7826,16 +7859,21 @@ struct Composer: View, Equatable {
     /// sessions. The frozen Mac and visionOS composers keep their existing resources.
     private var mentionSource: MentionSource {
         let session = model.session(key)
+        #if os(iOS)
+        let filter = mentionFilter
+        #else
+        let filter: MentionSource.Filter? = nil
+        #endif
         let directions: MentionSource.Directions?
-        if usesShellComposer, offersWorkspaceMentions, session?.inSpace == false {
+        if filter == nil, usesShellComposer, offersWorkspaceMentions, session?.inSpace == false {
             directions = .init(manager: session?.manager ?? model.assistantItemManagers[key] ?? model.namedMachine(key.machineRef)?.manager)
         } else {
             directions = nil
         }
         return MentionSource(machine: key.machineRef, cwd: session?.cwd,
                              files: { MentionRows.usedPaths(model.chat(key).items) }, except: key,
-                             workspaces: offersWorkspaceMentions, roles: offersRoleMentions,
-                             rolesOnly: !usesShellComposer, directions: directions)
+                             workspaces: filter == nil && offersWorkspaceMentions, roles: filter == nil && offersRoleMentions,
+                             rolesOnly: !usesShellComposer, directions: directions, filter: filter)
     }
 
     private var offersRoleMentions: Bool { model.collaborationRolesEnabled(for: key) }
@@ -7854,7 +7892,17 @@ struct Composer: View, Equatable {
             .accessibilityIdentifier("composer-menu-mention")
     }
 
+    #if os(iOS)
+    private func reference(_ action: AttachContextAction) {
+        typeMention()
+        mentionFilter = action.filter
+    }
+    #endif
+
     private func typeMention() {
+        #if os(iOS)
+        mentionFilter = nil
+        #endif
         // An unfocused field's selection is stale (a restored draft's): then at the end.
         let caret = focused ? PathInsert.range(selection, in: text)?.lowerBound : nil
         let r = MentionToken.typing(in: text, caret: caret ?? text.utf16.count)
@@ -8175,10 +8223,16 @@ struct Composer: View, Equatable {
                     #if os(iOS)
                     // The iPhone's tap opens the panel, its touch and hold this menu; the iPad's + is the menu, with
                     // Photos and Files first.
-                    if attachOpener == nil {
+                    let filesPlacement = composerPlacement?.deviceVisibility(of: ComposerActionPlacement.attachLocal.id)
+                    if attachOpener == nil || filesPlacement == .more {
                         Section {
-                            Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
-                            Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
+                            if attachOpener == nil {
+                                Button { showPhotos = true } label: { Label("Photos", systemImage: Theme.Icon.photos) }
+                            }
+                            if filesPlacement == nil || filesPlacement == .more {
+                                Button { showFiles = true } label: { Label("Files", systemImage: Theme.Icon.file) }
+                                    .accessibilityIdentifier("composer-menu-files")
+                            }
                         }
                     }
                     AttachMenuItems(sections: attachMenuSections)
@@ -8213,8 +8267,12 @@ struct Composer: View, Equatable {
                     if !covered, allowsSend {
                         PinnedSavedPromptRow(key: key) { id, epoch in fillSavedPrompt(id, epoch: epoch, pinned: true) }
                     }
+                    ComposerAttachmentShortcuts(placement: composerPlacement, files: { showFiles = true }, mention: reference)
                     #endif
                 }
+                #if os(iOS)
+                .environment(\.composerPlacement, composerPlacement)
+                #endif
             } else if AppStyle.current.usesBeautifulUI {
                 // The BeautifulUI style's prompt bar; every other style keeps the original input line. Its direct
                 // model action opens the main chat's Change Model sheet, including on macOS (#6542).
@@ -8454,6 +8512,9 @@ struct Composer: View, Equatable {
         .mediaPicker(isPresented: $showPhotos, selection: $picks, limit: model.imageLimits(key.group).perMessage + VideoAttachments.most)
         #if os(iOS)
         .modifier(attachHost)
+        .onChange(of: mentionToken != nil) { _, open in
+            if !open { mentionFilter = nil }
+        }
         .task { if attachOpener != nil { AttachLibrary.prewarm() } }
         .sheet(item: $contextPick) { kind in
             ContextPickerSheet(kind: kind) { ref in
@@ -8529,11 +8590,11 @@ struct Composer: View, Equatable {
                         videoRoom: max(0, VideoAttachments.most - videos.items.count),
                         camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                         scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
-                        files: { showFiles = true }, allPhotos: { showPhotos = true },
+                        files: { showFiles = true }, placement: composerPlacement, allPhotos: { showPhotos = true },
                         reference: { action in
                             switch action {
-                            case .mention: typeMention()
                             case .pick(let kind): contextPick = kind
+                            default: reference(action)
                             }
                         },
                         finish: attachFinished)
@@ -8544,7 +8605,7 @@ struct Composer: View, Equatable {
         var sections = AttachMenuSection.common(camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
                                                 modules: Modules.registry.composerActions, open: { moduleSheet = $0 },
-                                                mention: { typeMention() }, context: { contextPick = $0 })
+                                                placement: composerPlacement, mention: reference, context: { contextPick = $0 })
         if let prompts = AttachMenuSection.prompts(declarations.prompts, fill: { prompt in
             text = ExtensionTextContributions.filling(prompt)
             selection = TextSelection(insertionPoint: text.endIndex)

@@ -461,6 +461,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
         actions={
           <div className="flex shrink-0 items-center gap-1">
             {showSwitcher && (
+              // ui-placement-ok: switches between messages in the pins panel
               <button
                 type="button"
                 data-pinned-panel-switcher
@@ -479,6 +480,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
               </button>
             )}
             {canLocate && (
+              // ui-placement-ok: returns to the pinned message in the transcript
               <button
                 type="button"
                 data-pinned-panel-locate=""
@@ -491,6 +493,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
               </button>
             )}
             {text.trim() && (
+              // ui-placement-ok: unpins or pins the message open in this panel
               <button
                 type="button"
                 data-pinned-panel-pin
@@ -572,6 +575,7 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
       </ChatActionsContext.Provider>
 
       {switcherAnchor && switcherItems.length > 0 && (
+        // ui-placement-ok: lists the messages in the pins panel
         <Menu anchor={switcherAnchor} onClose={() => setSwitcherAnchor(null)} items={switcherItems} width={280} />
       )}
 
@@ -615,6 +619,7 @@ function PinnedSelectionToolbar({
     >
       {visible.map((id) =>
         id === "core/message.selection-copy" ? (
+          // ui-placement-ok: projected copy action for pinned message selection
           <button
             key={id}
             type="button"
@@ -628,6 +633,7 @@ function PinnedSelectionToolbar({
             <Icon name="copy" size={13} />
           </button>
         ) : (
+          // ui-placement-ok: projected share action for pinned message selection
           <button
             key={id}
             type="button"

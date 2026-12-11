@@ -280,14 +280,14 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 				{"action": "set", "key": "assistant.leader_acceptance_prompt", "value": guidance},
 				{"action": "set", "key": "assistant.max_rework_rounds", "value": 4},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "Work Box", "directory": "~/projects/demo/"}},
 				{"action": "remove", "key": "tasks.trust", "value": map[string]any{"machine": "RETIRED-NODE", "directory": "/srv/old/app/"}},
 			},
-			"reason":     "Enable model-led orchestration and update workspace trust",
-			"user_quote": "switch to model_led and update trust list",
+			"reason":     "Use prompt-only read-only tasks and update workspace trust",
+			"user_quote": "switch read-only tasks to prompt and update trust list",
 		})
 	}()
 
@@ -298,12 +298,12 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	for _, want := range []string{
 		"Apply 5 setting changes:",
 		"1. ", "2. ", "3. ", "4. ", "5. ",
-		"guided -> model_led",
+		"sandbox -> prompt",
 		guidance,
 		"Work Box", "/srv/dev/projects/demo",
 		"retired-node", "/srv/old/app",
-		"Enable model-led orchestration and update workspace trust",
-		"switch to model_led and update trust list",
+		"Use prompt-only read-only tasks and update workspace trust",
+		"switch read-only tasks to prompt and update trust list",
 	} {
 		if !strings.Contains(card.Summary, want) {
 			t.Errorf("batch card summary missing %q:\n%s", want, card.Summary)
@@ -338,7 +338,7 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 		key  string
 		want string
 	}{
-		{"assistant.orchestration_policy", "model_led"},
+		{"assistant.readonly_mode", "prompt"},
 		{"assistant.leader_acceptance_prompt", guidance},
 		{"assistant.max_rework_rounds", "4"},
 	} {
@@ -432,7 +432,7 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 	)
 	s := newBatchService(t, hub, store)
 
-	validFirst := map[string]any{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"}
+	validFirst := map[string]any{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"}
 	cases := []struct {
 		name      string
 		sessionID string
@@ -445,7 +445,7 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 		{"missing offline trust remove", "main-session", map[string]any{"action": "remove", "key": "tasks.trust", "value": map[string]any{"machine": "retired", "directory": "/srv/old/missing"}}},
 		{"unknown non-managed setting", "main-session", map[string]any{"action": "set", "key": "inbox.rules", "value": "x"}},
 		{"non-main standing authorizations", "side-session", map[string]any{"action": "set", "key": "assistant.standing_authorizations", "value": map[string]any{"revision": 0, "authorizations": []any{}}}},
-		{"conflicting duplicate key", "main-session", map[string]any{"action": "set", "key": "assistant.orchestration_policy", "value": "guided"}},
+		{"conflicting duplicate key", "main-session", map[string]any{"action": "set", "key": "assistant.readonly_mode", "value": "sandbox"}},
 	}
 
 	for _, tc := range cases {
@@ -455,9 +455,9 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 		if !res.IsError || hub.pendingCardCount() != 0 {
 			t.Fatalf("%s: expected error and 0 cards, got res=%+v cards=%d", tc.name, res, hub.pendingCardCount())
 		}
-		got := callSettingsTool(ctx, s, "main-session", map[string]any{"action": "get", "key": "assistant.orchestration_policy"})
-		if got.Content[0].Text != "guided" {
-			t.Fatalf("%s: partial write leaked! orchestration_policy=%q", tc.name, got.Content[0].Text)
+		got := callSettingsTool(ctx, s, "main-session", map[string]any{"action": "get", "key": "assistant.readonly_mode"})
+		if got.Content[0].Text != "sandbox" {
+			t.Fatalf("%s: partial write leaked! readonly_mode=%q", tc.name, got.Content[0].Text)
 		}
 	}
 
@@ -490,7 +490,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/repo"}},
 			},
 		})
@@ -501,8 +501,8 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content[0].Text, "declined") {
 		t.Fatalf("declined batch result = %+v", res)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.orchestration_policy"}); got.Content[0].Text != "guided" {
-		t.Fatalf("declined batch changed orchestration_policy: %q", got.Content[0].Text)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
+		t.Fatalf("declined batch changed readonly_mode: %q", got.Content[0].Text)
 	}
 	if got := readStoredTrust(t, store); !slices.Equal(got, []string{"retired|/srv/old/app|edit"}) {
 		t.Fatalf("declined batch changed tasks.trust: %v", got)
@@ -513,7 +513,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/repo"}},
 			},
 		})
@@ -527,8 +527,8 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content[0].Text, "fresh approval") {
 		t.Fatalf("expected stale fresh-approval message, got %+v", res)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.orchestration_policy"}); got.Content[0].Text != "guided" {
-		t.Fatalf("stale batch partially wrote orchestration_policy: %q", got.Content[0].Text)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
+		t.Fatalf("stale batch partially wrote readonly_mode: %q", got.Content[0].Text)
 	}
 	if got := readStoredTrust(t, store); slices.Contains(got, "box|/srv/dev/repo|edit") {
 		t.Fatalf("stale batch partially wrote tasks.trust: %v", got)
@@ -572,7 +572,7 @@ func TestPersonaSettingsBatchSecurityBoundariesAndLocales(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 				{"action": "set", "key": "assistant.recording_audio_days", "value": 7},
 			},
 		})
@@ -632,10 +632,10 @@ func TestPersonaSettingsBatchSecurityBoundariesAndLocales(t *testing.T) {
 		t.Fatalf("partial noop batch result = %+v", res)
 	}
 
-	// 4. All-noop batch emits 0 cards.
+	// 4. All-noop batch emits 0 cards; the retired model_led is guided, a no-op here, never a hard error.
 	noopRes := callSettingsTool(ctx, sJa, "c1", map[string]any{
 		"changes": []map[string]any{
-			{"action": "set", "key": "assistant.orchestration_policy", "value": "guided"},
+			{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
 			{"action": "set", "key": "assistant.max_rework_rounds", "value": 3},
 		},
 	})
@@ -659,7 +659,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/app"}},
 			},
 		})
@@ -679,8 +679,8 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	if stateAfter, _, _, _, _, _ := store.GetPreparedApproval(ctx, card.ID); stateAfter != db.PreparedApprovalCompleted {
 		t.Fatalf("durable batch approval final state = %q, want %q", stateAfter, db.PreparedApprovalCompleted)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.orchestration_policy"}); got.Content[0].Text != "model_led" {
-		t.Fatalf("durable batch did not apply orchestration_policy: %+v", got)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "prompt" {
+		t.Fatalf("durable batch did not apply readonly_mode: %+v", got)
 	}
 	if got := readStoredTrust(t, store.MemStore); !slices.Equal(got, []string{"box|/srv/dev/app|edit"}) {
 		t.Fatalf("durable batch did not apply tasks.trust: %v", got)
@@ -691,8 +691,8 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	go func() {
 		doneSingle <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"action": "set",
-			"key":    "assistant.orchestration_policy",
-			"value":  "guided",
+			"key":    "assistant.readonly_mode",
+			"value":  "sandbox",
 		})
 	}()
 	singleCard := awaitBatchCard(t, hub)
@@ -701,7 +701,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	if singleRes.IsError {
 		t.Fatalf("single-key set failed: %+v", singleRes)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.orchestration_policy"}); got.Content[0].Text != "guided" {
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
 		t.Fatalf("single-key set did not apply: %+v", got)
 	}
 
@@ -716,7 +716,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 				"input": map[string]any{
 					"action": "batch",
 					"changes": []map[string]any{
-						{"action": "set", "key": "assistant.orchestration_policy", "value": "model_led"},
+						{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
 					},
 				},
 			},
