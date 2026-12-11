@@ -55,7 +55,10 @@ func TestSpaceWorkspaceSiblingIsolationReuseAndClaudeAccess(t *testing.T) {
 		t.Fatalf("reuse disturbed work: %q %v", raw, err)
 	}
 
-	settingsPath, dirs := n.applySpaceClaudeLaunch(created.Path, "", nil)
+	settingsPath, dirs, err := n.applySpaceClaudeLaunch(created.Path, "", nil)
+	if err != nil {
+		t.Fatalf("Claude Space settings: %v", err)
+	}
 	if len(dirs) != 1 || dirs[0] != space {
 		t.Fatalf("additional dirs = %v, want %q", dirs, space)
 	}

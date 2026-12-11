@@ -309,15 +309,19 @@ func (n *Node) spaceLaunchContext(cwd string) (spaceWorkspaceReceipt, bool) {
 
 // applySpaceClaudeLaunch gives a Claude Code worker access to its Space data directory while excluding the Space's
 // assistant instructions and control tree. The receipt, not the model, supplies the Space path and categories.
-func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (string, []string) {
+func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (string, []string, error) {
 	receipt, ok := n.spaceLaunchContext(cwd)
 	if !ok {
-		return settingsPath, dirs
+		return settingsPath, dirs, nil
 	}
 	dirs = appendUniqueStrings(dirs, receipt.SpaceDir)
 	settings := map[string]any{}
 	if settingsPath != "" {
-		if current, err := readSettingsFile(settingsPath); err == nil && current != nil {
+		current, err := readSettingsFile(settingsPath)
+		if err != nil {
+			return settingsPath, dirs, fmt.Errorf("read Claude settings for Space workspace: %w", err)
+		}
+		if current != nil {
 			settings = current
 		}
 	}
@@ -353,10 +357,11 @@ func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (
 		env[categoriesEnv] = receipt.Categories
 		settings["env"] = env
 	}
-	if path, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", settings); err == nil {
-		settingsPath = path
+	path, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", settings)
+	if err != nil {
+		return settingsPath, dirs, fmt.Errorf("write Claude settings for Space workspace: %w", err)
 	}
-	return settingsPath, dirs
+	return path, dirs, nil
 }
 
 func stringSlice(v any) []string {

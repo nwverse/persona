@@ -204,8 +204,12 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	case "space":
 		t.Cwd = ""
 		t.Workspace = &TaskWorkspace{Mode: workspaceSpace, Space: result.Space, TargetSubpath: result.TargetSubpath, SpaceDir: spaceDir}
-		if t.Machine == "" && hasHost {
-			s.pinSpaceTaskToHost(ctx, hostMachine, t)
+		if t.Machine == "" && host != "" {
+			if hasHost {
+				s.pinSpaceTaskToHost(ctx, hostMachine, t)
+			} else {
+				t.Machine, t.MachinePolicy = host, machineFixed // an offline host still must not be replaced silently
+			}
 		}
 	case "scratch":
 		if caller != "" && t.Machine == "" && t.MachinePolicy != machineFlexible && hasHost && hostMachine.ScratchWorkspace {
