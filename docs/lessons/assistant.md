@@ -941,9 +941,9 @@ written it after the first of two session-list rebuilds inside the send and was 
 time ran out, so every later drain wrote it again: one conversation read the same message 32 times in an hour, and the
 messages queued behind it waited. A send in doubt is not a failure. Relays now carry one `once_id` per message
 (`relayMsgID`), which the node sends once while it remembers the id (`sentLog`). Save the attempt with the queued
-message before sending (#10690). Look for its line in the latest turns (`relayArrived`) using its text, time and
-sending conversation. A context-only relay also carries its `once_id` in its message-source metadata, so it can be
-found even if the transcript reader removes its original context. A failed read or
+message before sending (#10690). Look for its line in the latest turns (`relayArrived`) using the relay ID when
+available. Older transcripts can still match by text, time and sending conversation. Message-source metadata keeps
+the relay ID even when the transcript reader removes the original context. A failed read or
 a late transcript write can hide the line, so check again on a bounded schedule before retrying. The send pushes
 the session list in the background, waiting for it only briefly
 (`notifySessionsSoon`, `listPushWait`). The id is deliberately not a `client_msg_id`: a line tied to one reads as the
@@ -1008,6 +1008,9 @@ keyed to the event that told of the turn, not to the turn.
   lock, ask who reads it and what they hold: in-memory state that a hot path needs gets a lock that is held across
   nothing, and the order is written on the struct in one sentence a reader can check. Test it by stalling the store,
   not by reading the code.
+
+When the node replies with `queued: true`, keep that exact attempt in the durable queue and check for its transcript
+item before retiring it (#29501).
 
 ## Reconciling a lost start needs an exact id, not a shape match (2026-11-13, #6908)
 

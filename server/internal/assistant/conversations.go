@@ -293,8 +293,7 @@ type relayMsg struct {
 	// Withdrawn marks a supervision message whose remaining text must not be sent or retried. A send already in flight
 	// still finishes, but its failed queue head and every later restart drain drop it instead (#5732).
 	Withdrawn bool `json:"withdrawn,omitempty"`
-	// DoubtedAt is when a supervision send whose answer was lost began. It stays with the queued head across restart
-	// until that head is removed, so a late-visible original line can still acknowledge its remaining signals (#5732).
+	// DoubtedAt preserves an unresolved send's start even if the queued text is withdrawn (#5732).
 	DoubtedAt time.Time `json:"doubted_at,omitzero"`
 	// State is a task notice's state (quiet.go: done | needs | interrupted | failed) or an extension event's severity
 	// (extension_event.go: info | warning | critical); "" for other relays.
@@ -953,47 +952,53 @@ func relayText(msg relayMsg, w quoteWords) string {
 // (relay_drain.go). The queue is kept in the order the messages came; drainRelays picks by rank. A turn held by an
 // ask_user waiting for the owner lets go of it after a while (ask_release.go).
 func (s *Service) queueRelay(to string, msg relayMsg) int {
+	n, _ := s.admitRelay(to, msg, msg.Tool == superviseTool || msg.Tool == "conversation_send")
+	if n > 0 {
+		s.handoverSet(msg.Handover, handoverQueued, "", nil)
+		go s.releaseHeldAsks(to)
+	}
+	return n
+}
+
+func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
 	b := &s.relays
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !s.relayLocked(context.Background()) {
-		b.mu.Unlock()
-		return 0
+		return 0, errors.New("the relay queue cannot be read")
 	}
 	if msg.Tool == superviseTool && msg.DoubtedAt.IsZero() {
 		msg.DoubtedAt = b.doubted[relayMsgID(to, msg)] // a direct send became doubtful before it was queued
 	}
 	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
 	previousQueue, hadQueue := b.st.Queue[to]
-	previousPending := maps.Clone(b.st.SupervisePending)
-	b.st.Queue[to] = append(b.st.Queue[to], msg)
+	var previousPending map[string]superviseSignal
+	b.st.Queue[to] = append(previousQueue, msg)
 	if msg.Tool == superviseTool {
 		if signals, structured := decodeDigestSignals(msg.Signals); structured {
 			// Queue admission and outbox acknowledgment share this one durable write (#5732).
+			previousPending = maps.Clone(b.st.SupervisePending)
 			ackSupervisePendingLocked(b.st.SupervisePending, signals)
 			if len(b.st.SupervisePending) == 0 {
 				b.st.SupervisePending = nil
 			}
 		}
 	}
-	if msg.Tool != superviseTool {
+	if !durable {
 		s.saveRelayBestEffortLocked()
 	} else if err := s.saveRelayLocked(); err != nil {
-		// A supervision queue is not admitted until its queue and outbox acknowledgment are durable together. Restore
-		// both memory forms so deliverDigest releases its reservation and leaves the turn untold for recovery (#5732).
+		// A receipt requires durable admission. Roll back the queue and its supervision outbox acknowledgment together.
 		if hadQueue {
 			b.st.Queue[to] = previousQueue
 		} else {
 			delete(b.st.Queue, to)
 		}
-		b.st.SupervisePending = previousPending
-		b.mu.Unlock()
-		return 0
+		if previousPending != nil {
+			b.st.SupervisePending = previousPending
+		}
+		return 0, err
 	}
-	n := len(b.st.Queue[to])
-	b.mu.Unlock()
-	s.handoverSet(msg.Handover, handoverQueued, "", nil) // a hand-over of the owner's words waits (relay_handover.go)
-	go s.releaseHeldAsks(to)
-	return n
+	return len(b.st.Queue[to]), nil
 }
 
 // queueRelayDurable is the supervision delivery boundary. Unlike best-effort conversation relays, a supervision
@@ -1003,37 +1008,10 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	if !supervisionRelayAllowed(s.supervisionMode(context.Background()), msg) {
 		return 0, errSupervisionSuppressed // nothing the mode drops waits in a queue (supervise_switch.go)
 	}
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(context.Background()) {
-		b.mu.Unlock()
-		return 0, errors.New("the relay queue cannot be read")
-	}
-	if msg.Tool == superviseTool && msg.DoubtedAt.IsZero() {
-		msg.DoubtedAt = b.doubted[relayMsgID(to, msg)] // a direct send became doubtful before it was queued
-	}
-	previous := b.st.Queue
-	previousPending := maps.Clone(b.st.SupervisePending)
-	b.st.Queue = maps.Clone(previous)
-	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(previous[to])+1
-	b.st.Queue[to] = append(slices.Clone(previous[to]), msg)
-	if msg.Tool == superviseTool {
-		if signals, structured := decodeDigestSignals(msg.Signals); structured {
-			// Queue admission and outbox acknowledgment share this one durable write (#5732).
-			ackSupervisePendingLocked(b.st.SupervisePending, signals)
-			if len(b.st.SupervisePending) == 0 {
-				b.st.SupervisePending = nil
-			}
-		}
-	}
-	if err := s.saveRelayLocked(); err != nil {
-		b.st.Queue = previous
-		b.st.SupervisePending = previousPending
-		b.mu.Unlock()
+	n, err := s.admitRelay(to, msg, true)
+	if err != nil {
 		return 0, err
 	}
-	n := len(b.st.Queue[to])
-	b.mu.Unlock()
 	if msg.TodoDeliveryID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
 		if err := s.noteTodoRelay(ctx, msg, false); err != nil {
@@ -1129,33 +1107,6 @@ func (msg relayMsg) source() *proto.MessageSource {
 	)
 }
 
-// deliverRelay sends one message into an assistant conversation and notes the hop it is working on. A quiet task's
-// notice (quiet.go) is its own text, and the work it starts is not a hop of any chain.
-func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
-	_, err := s.deliverRelayWithReply(ctx, machine, to, msg)
-	return err
-}
-
-func (s *Service) deliverRelayWithReply(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, error) {
-	if s.holdMainBackground(ctx, to, msg) {
-		return superviseRoundReply{}, nil // kept beside the main chat: it goes in with the owner's own next message there
-	}
-	res, round, err := s.sendRelay(ctx, machine, to, msg)
-	if err != nil {
-		return res, err
-	}
-	// When a held supervision/routed-card send is accepted into a downstream queue (res.Queued),
-	// delivery has not landed in the transcript yet; callers defer the hold and confirm arrival.
-	if res.Queued && msg.holdsSupervisionTurn() {
-		return res, nil
-	}
-	if round {
-		s.superviseRoundAnswered(to, res)
-	}
-	s.relayDelivered(ctx, to, msg)
-	return res, nil
-}
-
 // sendRelay performs the assistant.send RPC for a relayed message without marking supervision delivery complete.
 // Supervision callers confirm the user item in the destination transcript before completing delivery (#12567).
 func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, bool, error) {
@@ -1179,9 +1130,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Logical delivery receipts are internal to the transport. Keep the supervision
-	// attempt ID in the transcript envelope so a delayed read can identify it.
-	if spilled || msg.holdsSupervisionTurn() || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
+	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
@@ -2037,67 +1987,79 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s",
 			name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
-	if effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
+	interject := effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
 		!s.relayReplacing(c.SessionID) && !s.relayHasUnresolvedSupervision(c.SessionID) &&
 		!s.directionClearInProgress(ctx, c.MachineID, c.SessionID) &&
-		(!s.a2aOwnerTurnActive(c.SessionID, time.Now()) || relaypriority.CanPreemptOwnerTurn(quote != nil)) {
-		msg.Interject = true
-		err := s.tryDirectRelay(ctx, c.MachineID, c.SessionID, &msg)
-		msg.Interject = false // never persisted in the relay queue
-		if err == nil {
-			fanoutAccepted = true
-			s.spawnReported(self, c.SessionID)
-			return fmt.Sprintf("Sent urgently to %q (%s) by interjecting into its running turn.%s", name, c.SessionID, back), nil
-		}
-		if f := relayFailureOf(err); f != relayFailedInDoubt && f != relayFailedNotNow && f != relayFailedBusy {
-			return "", err
-		}
-	}
-	if running := c.Status == proto.StatusWorking || c.Starting; running || s.relayWaitsWith(c.SessionID, msg, cfg.UrgentRelay) || s.directionClearInProgress(ctx, c.MachineID, c.SessionID) {
+		(!s.a2aOwnerTurnActive(c.SessionID, time.Now()) || relaypriority.CanPreemptOwnerTurn(quote != nil))
+	running := c.Status == proto.StatusWorking || c.Starting
+	if !interject && (running || s.relayWaitsWith(c.SessionID, msg, cfg.UrgentRelay) || s.directionClearInProgress(ctx, c.MachineID, c.SessionID)) {
 		n := s.queueRelay(c.SessionID, msg)
-		if n > 0 {
-			fanoutAccepted = true
-			s.spawnReported(self, c.SessionID) // a conversation conversation_new opened reports back (spawned.go)
-			// Hold the cross-conversation message for the receiver's next in-turn tool block; the durable queue is the end-of-turn fallback.
-			s.holdConversationInTurn(ctx, c.SessionID, msg)
+		if n == 0 {
+			return "", errors.New("not queued: the relay queue could not be read or saved; try again shortly")
 		}
+		fanoutAccepted = true
+		s.spawnReported(self, c.SessionID)
+		s.holdConversationInTurn(ctx, c.SessionID, msg)
 		s.publish(ctx) // the receiver shows it waiting above its composer
 		if running {
-			if n > 0 {
-				s.drainIfIdle(ctx, c.MachineID, c.SessionID)
-			}
+			s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) and goes in when its current turn ends.%s", name, n, back), nil
 		}
 		s.drainRelays(c.MachineID, []proto.Session{c}) // deliver eligible messages after the current turn
 		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
 	}
-	if err := s.tryDirectRelay(ctx, c.MachineID, c.SessionID, &msg); err != nil {
-		if f := relayFailureOf(err); f != relayFailedInDoubt && f != relayFailedNotNow {
-			// Back to the sender, nothing queued: a refusal for good, a conversation that is gone, a setup the owner fixes, the manager's own refusal (its model or connection gone, a pick that cannot be read), and, until #11393's decision 1 says otherwise, a conversation at work or away (relayFailedBusy). Fail closed.
-			return "", err
+	msg.Interject = interject
+	kept, err := s.tryDirectRelayWithHold(ctx, c.MachineID, c.SessionID, &msg)
+	msg.Interject = false // queued delivery uses the normal turn boundary
+	if err == nil {
+		fanoutAccepted = true
+		s.spawnReported(self, c.SessionID)
+		if kept {
+			s.publish(ctx)
+			return i18n.T(s.lang(ctx), "assistant-conversations.relay_kept_for_next_turn", i18n.Args{"name": name, "note": back}), nil
 		}
-		// It could not take the message now (it did not start, its computer is away, the answer did not come): kept in its queue and tried again, under the same once_id, until it goes in (#10194). Never dropped.
+		if interject {
+			return fmt.Sprintf("Sent urgently to %q (%s) by interjecting into its running turn.%s", name, c.SessionID, back), nil
+		}
+		return fmt.Sprintf("Sent to 「%s」 (%s).%s", name, c.SessionID, back), nil
+	}
+	f := relayFailureOf(err)
+	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
+		return "", err
+	}
+	if !interject && msg.LookAfter.IsZero() {
 		b := &s.relays
 		b.mu.Lock()
-		if b.failedAt != nil && !relayInDoubt(err) {
+		if b.failedAt != nil {
 			now := time.Now()
 			b.failedAt[c.SessionID] = now
 			b.recordMsgFailedLocked(c.SessionID, msg, now)
 		}
 		b.mu.Unlock()
-		n := s.queueRelay(c.SessionID, msg)
-		if n == 0 {
-			return "", err
-		}
-		fanoutAccepted = true
-		s.spawnReported(self, c.SessionID)
-		s.publish(ctx)
-		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)
-		return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
+	}
+	n := s.queueRelay(c.SessionID, msg)
+	if n == 0 {
+		return "", fmt.Errorf("the relay queue could not be saved: %w", err)
 	}
 	fanoutAccepted = true
 	s.spawnReported(self, c.SessionID)
-	return fmt.Sprintf("Sent to 「%s」 (%s).%s", name, c.SessionID, back), nil
+	s.publish(ctx)
+	if !msg.LookAfter.IsZero() {
+		s.drainAfter(c.MachineID, c.SessionID, max(time.Until(msg.LookAfter), 0))
+		lang := s.lang(ctx)
+		if msg.DeliveryQueued {
+			return i18n.T(lang, "assistant-conversations.relay_queued_at_receiver", i18n.Args{
+				"name": name, "waited": relaypriority.FormatWait(time.Since(msg.TriedAt), lang), "note": back}), nil
+		}
+		return i18n.T(lang, "assistant-conversations.relay_pending_confirmation", i18n.Args{"name": name, "note": back}), nil
+	}
+	if interject {
+		s.holdConversationInTurn(ctx, c.SessionID, msg)
+		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
+	} else {
+		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)
+	}
+	return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 }
 
 // relayFrom is the sending conversation's name (its message's hop is relayAllowed's).

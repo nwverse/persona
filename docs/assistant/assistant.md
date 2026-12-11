@@ -2411,6 +2411,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
+  A node's `queued: true` receipt keeps the message in the relay queue until its transcript confirms delivery.
+  If the send reply was lost, the sender sees that delivery is awaiting confirmation. A requested interjection
+  gets an interjection receipt only when the node accepts it for immediate delivery. Queue reminders show the
+  wait and the queue position when Persona can determine it. The receiving runtime may report queuing without a position.
 
   What a failed relay send means is decided once, by `relayFailureOf` (`server/internal/assistant/relay_refusal.go`,
   #11393), for every path that relays into an assistant conversation: `conversation_send`, the queue's drain,

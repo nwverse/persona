@@ -176,13 +176,13 @@ func DeliveryQueuedExpired(since, now time.Time, maxWait time.Duration) bool {
 }
 
 // DeliveryQueuedGap returns the bounded poll gap for a downstream queued delivery.
-func DeliveryQueuedGap(elapsed, lookGap, midAfter, midGap, longAfter, longGap, maxWait time.Duration) time.Duration {
+func DeliveryQueuedGap(elapsed, lookGap, maxWait time.Duration) time.Duration {
 	gap := lookGap
 	switch {
-	case elapsed >= longAfter:
-		gap = max(lookGap, longGap)
-	case elapsed >= midAfter:
-		gap = max(lookGap, midGap)
+	case elapsed >= 5*time.Minute:
+		gap = max(lookGap, time.Minute)
+	case elapsed >= time.Minute:
+		gap = max(lookGap, 30*time.Second)
 	}
 	if maxWait > 0 {
 		if remaining := maxWait - elapsed; remaining > 0 && remaining < gap {
@@ -402,9 +402,12 @@ func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration
 func RenderRelayQueueTimeout(
 	lang i18n.Lang, promptLang string, loc *time.Location,
 	to, name, excerpt string, queuedAt time.Time, waited time.Duration,
-	running, starting, ownerTurn, ownerPres, rateLimit, offline bool, pos, total int,
+	running, starting, ownerTurn, ownerPres, rateLimit, offline bool, pos, total int, attemptWait string,
 ) string {
 	reason := relaypriority.DescribeRelayWait(lang, running, starting, ownerTurn, ownerPres, rateLimit, offline, pos, total)
+	if attemptWait != "" {
+		reason = i18n.T(lang, attemptWait)
+	}
 	return prompts.RenderRelayQueueTimeout(prompts.RelayQueueTimeout{
 		Language: promptLang, To: to, ToTitle: name,
 		At: queuedAt.In(loc).Format("15:04"), Waited: relaypriority.FormatWait(waited, lang),
