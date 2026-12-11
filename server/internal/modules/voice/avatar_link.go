@@ -13,13 +13,13 @@ import (
 // avatarEvents are what an avatar session reports. Each runs on one of the session's goroutines, never with
 // conversation.mu held.
 type avatarEvents struct {
-	started  func()                                               // the avatar's lk.playback_started
-	finished func(position time.Duration, interrupted bool)       // its lk.playback_finished
-	audio    func(pkt []byte, pts, dur time.Duration)             // one Opus packet of its audio, at pts on the session's timeline
-	video    func(au []byte, key bool, pts time.Duration)         // one H.264 access unit (accessUnit's form), at pts
-	gone     func(why string)                                     // the avatar or the room went away
-	pushed   func(t *avatarTurn, audio, took time.Duration)       // a reply's stream was written and closed: how much in how long
-	cleared  func(t *avatarTurn, took time.Duration, failed bool) // lk.clear_buffer was sent (or could not be) for the cut up to t
+	started  func()                                         // the avatar's lk.playback_started
+	finished func(position time.Duration, interrupted bool) // its lk.playback_finished
+	audio    func(pkt []byte, pts, dur time.Duration)       // one Opus packet of its audio, at pts on the session's timeline
+	video    func(au []byte, key bool, pts time.Duration)   // one H.264 access unit (accessUnit's form), at pts
+	gone     func(why string)                               // the avatar or the room went away
+	pushed   func(t *avatarTurn, audio, took time.Duration) // a reply's stream was written and closed: how much in how long
+	cleared  func(clear uint64, answered bool)              // the avatar answered lk.clear_buffer clear, or will not
 }
 
 // avatarLink is one avatar session in its room. Its calls may block on the network: the stage makes them only from
@@ -27,9 +27,11 @@ type avatarEvents struct {
 type avatarLink interface {
 	// openStream begins one reply's lk.audio_stream to the avatar: PCM16LE mono at rate.
 	openStream(rate int) (avatarStream, error)
-	// clearBuffer sends the RPC lk.clear_buffer, in order with the streams, and returns without waiting for its answer
-	// (the avatar acknowledges a clear with lk.playback_finished{interrupted: true}).
-	clearBuffer() error
+	// clearBuffer sends the RPC lk.clear_buffer after what was sent before it and returns without waiting for its
+	// answer. answered is called once, on another goroutine: true when the avatar's answer came (it cleared what it
+	// had), false when it will not (an error answer, the avatar gone, no answer in time). An error is a request that
+	// was not sent, and answered is not called.
+	clearBuffer(answered func(ok bool)) error
 	// requestKeyframe asks the avatar's video track for a keyframe (PLI).
 	requestKeyframe()
 	// close ends the session: the dialect's end, the avatar removed from the room, the room deleted, the extension
@@ -71,19 +73,21 @@ type avatarOp struct {
 	turn *avatarTurn
 	pcm  []byte
 	rate int
+	// clear numbers an opClear (avatarStage.clears).
+	clear uint64
 }
 
 const (
 	opOpen  = iota // begin turn's stream
 	opWrite        // write pcm to it
 	opEnd          // close it
-	opClear        // lk.clear_buffer, for the cut of turn.gen
+	opClear        // lk.clear_buffer, numbered clear
 	opClose        // end the session (the last op; what was queued before it is dropped)
 )
 
 // avatarSender does a session's network work in order, off conversation.mu: a reply's stream opened, written and
-// closed, an interrupt's lk.clear_buffer (in order with the streams: a reply pushed after a clear reaches the avatar
-// after it; sent without waiting for its answer), the session's end. Its queue is unbounded: what goes in is a reply's PCM, made as
+// closed, a clear's lk.clear_buffer (after the cut replies' streams; sent without waiting for its answer, which comes
+// back through ev.cleared), the session's end. Its queue is unbounded: what goes in is a reply's PCM, made as
 // fast as the TTS makes it, and the stream writes do not wait for the avatar (avatar_livekit.go "F1").
 type avatarSender struct {
 	link avatarLink
@@ -169,10 +173,15 @@ func (s *avatarSender) run() {
 					}
 				}
 			case opClear:
-				began := time.Now()
-				err := s.link.clearBuffer()
-				if s.ev.cleared != nil {
-					s.ev.cleared(op.turn, time.Since(began), err != nil)
+				k := op.clear
+				answered := func(ok bool) {
+					if s.ev.cleared != nil {
+						s.ev.cleared(k, ok)
+					}
+				}
+				if err := s.link.clearBuffer(answered); err != nil {
+					s.logf("avatar: lk.clear_buffer was not sent: %v", err)
+					answered(false)
 				}
 			case opClose:
 				for t, st := range streams {

@@ -26,7 +26,8 @@ import (
 // An avatar session in a LiveKit room (docs/assistant/voice.md "Avatar"): the LiveKit avatar participant protocol over
 // LiveKit's Go SDK. The extension creates the call's room, joins it as the call's agent and has the avatar service join
 // it with a token of its own that publishes on the agent's behalf; it sends each reply as an lk.audio_stream byte
-// stream, interrupts with the RPC lk.clear_buffer, hears lk.playback_started / lk.playback_finished, and reads the
+// stream, cuts with the RPC lk.clear_buffer (whose answer says the avatar has cleared), hears lk.playback_started /
+// lk.playback_finished, and reads the
 // avatar's Opus audio and H.264 video, mapped onto one timeline by RTCP sender reports (the SDK's synchronizer).
 //
 // F1: the SDK's own byte stream writer (LocalParticipant.StreamBytes) waits before every chunk until the reliable data
@@ -57,16 +58,16 @@ const (
 	lkPlaybackFinished  = "lk.playback_finished"
 	lkPublishOnBehalf   = "lk.publish_on_behalf"
 	lkStreamMime        = "application/octet-stream"
-	avatarRPCTimeout    = 2 * time.Second // what the clear's request says it waits; nothing waits on it here
-	avatarVideoMaxLate  = 256             // packets the video's sample builder holds for a late one (room for a large keyframe)
+	avatarVideoMaxLate  = 256 // packets the video's sample builder holds for a late one (room for a large keyframe)
 	avatarRoomPrefix    = "persona-call-"
 	avatarAgentPrefix   = "persona-voice-"
 	avatarServicePrefix = "persona-avatar-"
 )
 
-// avatarVideoStall: this long with packets coming and no frame out of the sample builder, it is waiting for a packet
+// avatarVideoStall: the sample builder holding packets this long without letting a frame out is waiting for a packet
 // that is lost: what came after the hole goes on (the hole's frame dropped), so a loss costs this, not the builder's
-// whole buffer (2×avatarVideoMaxLate packets, seconds of video).
+// whole buffer (2×avatarVideoMaxLate packets, seconds of video). It is counted from the first packet it held, not from
+// its last frame out: a pause in the video is no wait.
 var avatarVideoStall = 300 * time.Millisecond
 
 // avatarHTTP sends the dialect's requests. It follows no redirect: the key goes to avatar_url only.
@@ -108,7 +109,7 @@ func dialLiveKitAvatar(ctx context.Context, ep AvatarEndpoint, rate int, ev avat
 	_ = r.RegisterRpcMethod(lkPlaybackStarted, l.onStarted)
 	_ = r.RegisterRpcMethod(lkPlaybackFinished, l.onFinished)
 	l.mu.Lock()
-	l.r, l.pub = r, r.LocalParticipant
+	l.r, l.pub, l.rpc = r, r.LocalParticipant, r.LocalParticipant
 	l.mu.Unlock()
 	// The join and the dialect's start go in parallel: the avatar's join waits for nothing of the extension's.
 	joined := make(chan error, 1)
@@ -155,6 +156,7 @@ type lkLink struct {
 	mu                  sync.Mutex
 	r                   *lksdk.Room   // nil until the room is made (and in tests)
 	pub                 dataPublisher // r's local participant
+	rpc                 rpcCaller     // r's local participant
 	videoSSRC           webrtc.SSRC
 	once                sync.Once
 }
@@ -315,7 +317,8 @@ type avatarVideoRelay struct {
 	marked   bool // the last packet out ended an access unit (its marker bit)
 	broken   bool
 	lastKey  time.Time
-	lastOut  time.Time // a sample last came out of the builder
+	// waitSince: the builder has held packets since then without a sample out (zero: it let out what it had).
+	waitSince time.Time
 }
 
 func newAvatarVideoRelay(clockRate uint32, pts ptsSource, emit func([]byte, bool, time.Duration), keyframe func()) *avatarVideoRelay {
@@ -351,11 +354,14 @@ func (r *avatarVideoRelay) push(pkt *rtp.Packet, now time.Time) {
 		out = true
 		r.take(pkts, now)
 	}
-	if out || r.lastOut.IsZero() {
-		r.lastOut = now
+	switch {
+	case out:
+		r.waitSince = time.Time{}
 		return
-	}
-	if now.Sub(r.lastOut) < avatarVideoStall {
+	case r.waitSince.IsZero():
+		r.waitSince = now // it holds this packet: the wait starts here
+		return
+	case now.Sub(r.waitSince) < avatarVideoStall:
 		return
 	}
 	// The builder waits for a packet that does not come: what came after the hole goes on, the hole's frame dropped.
@@ -367,7 +373,7 @@ func (r *avatarVideoRelay) push(pkt *rtp.Packet, now time.Time) {
 		}
 		r.take(pkts, now)
 	}
-	r.lastOut = now
+	r.waitSince = time.Time{}
 }
 
 // take is one sample (a partition) out of the builder, in sequence order.
@@ -480,20 +486,35 @@ func (l *lkLink) openStream(rate int) (avatarStream, error) {
 	return s, s.open(rate)
 }
 
-// clearBuffer sends the RPC lk.clear_buffer to the avatar and does not wait for its answer: the request goes in order
-// with the streams (a reply pushed after it reaches the avatar after it), and the clear's acknowledgement is the
-// avatar's lk.playback_finished{interrupted: true}. The SDK's PerformRpc would wait at least 8 s for the answer, and a
-// session's sender would wait with it. The avatar's ack and answer then reach the SDK as answers to a request it did
-// not make: it notes them in its log, which is discarded.
-func (l *lkLink) clearBuffer() error {
-	pub := l.publisher()
-	if pub == nil {
+// rpcCaller makes an RPC to a participant and waits for its answer: the SDK's LocalParticipant (tests put their own).
+type rpcCaller interface {
+	PerformRpc(params lksdk.PerformRpcParams) (*string, error)
+}
+
+func (l *lkLink) caller() rpcCaller {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rpc
+}
+
+// clearBuffer sends the RPC lk.clear_buffer to the avatar with the SDK's PerformRpc, the one way to see its answer (the
+// SDK takes the answers to its own requests only), on a goroutine of its own: PerformRpc waits for the answer, up to
+// its own limit (its documentation says at least 8 s), and the session's sender does not wait with it. The stage waits
+// at most avatarClearAckMost and sends nothing to the avatar meanwhile, so nothing overtakes the request; what went
+// before it (the cut replies' streams) was sent already. The avatar answers once it has cleared what it had, playing
+// or not, on the same channel as its lk.playback_started and lk.playback_finished: every word it said before the clear
+// comes before the answer.
+func (l *lkLink) clearBuffer(answered func(bool)) error {
+	rpc := l.caller()
+	if rpc == nil {
 		return errors.New("not in the room")
 	}
-	return pub.PublishDataPacket(lkPacket{&livekit.DataPacket{DestinationIdentities: []string{l.avatar},
-		Value: &livekit.DataPacket_RpcRequest{RpcRequest: &livekit.RpcRequest{Id: randomHex(16), Method: lkClearBuffer,
-			ResponseTimeoutMs: uint32(avatarRPCTimeout / time.Millisecond), Version: 1}}}},
-		lksdk.WithDataPublishReliable(true), lksdk.WithDataPublishDestination([]string{l.avatar}))
+	wait := avatarClearAckMost
+	go func() {
+		_, err := rpc.PerformRpc(lksdk.PerformRpcParams{DestinationIdentity: l.avatar, Method: lkClearBuffer, ResponseTimeout: &wait})
+		answered(err == nil)
+	}()
+	return nil
 }
 
 func (l *lkLink) requestKeyframe() {

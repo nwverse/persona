@@ -227,10 +227,11 @@ func (c *conversation) confirmCutIn(now time.Time, by string) {
 }
 
 // ttsCutIn drops the TTS speech the user cut in on (mu held); why is what told, for the log, with how far into the
-// speech the app was (as the extension sent it) or that none of it had come yet.
+// speech the app was (as the extension sent it) or that none of it had come yet. The avatar's speech comes at real
+// time, so between two of its packets the app may have nothing queued (jitter): its reply is still under way.
 func (c *conversation) ttsCutIn(now time.Time, why string) {
 	into := "before its audio"
-	if now.Before(c.pace.playEnd) && !c.ttsRunAt.IsZero() {
+	if (now.Before(c.pace.playEnd) || c.avatarHeard()) && !c.ttsRunAt.IsZero() {
 		into = logDur(now.Sub(c.ttsRunAt)).String() + " into its speech"
 	}
 	c.logf("the user cut in on the model (%s, %s): TTS speech is dropped", why, into)

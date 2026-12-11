@@ -137,12 +137,14 @@ func TestAvatarQueuedReplyCheckedWhenAudioEndsTheOneBefore(t *testing.T) {
 	}
 }
 
-// S5: a fallback's clear does not stretch an earlier interrupt's tail: idle video goes on with generation 0.
+// S5: a fallback's clear does not stretch an earlier interrupt's tail: idle video goes on with generation 0, even in
+// the drain after that interrupt's answer.
 func TestAvatarFallbackLeavesNoStaleTail(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
 	setVar(t, &avatarAnswerMost, 200*time.Millisecond)
-	setVar(t, &avatarDrain, 50*time.Millisecond)
+	setVar(t, &avatarDrain, time.Second) // the fallback comes in the interrupt's drain
 	ac, s := liveAvatarCall(t, 480*200)
+	s.hold()
 	sock := ac.openVideo(t)
 	ac.a.send(map[string]any{"type": "avatar_view", "on": true})
 	s.next(t, "key")
@@ -159,11 +161,12 @@ func TestAvatarFallbackLeavesNoStaleTail(t *testing.T) {
 	if f := ac.frame(); f["type"] != "clear" {
 		t.Fatalf("got %v", f)
 	}
-	s.next(t, "clear") // not acknowledged: its tail carries gen 1
+	s.next(t, "clear") // not answered yet: its tail carries gen 1
 	s.ev.video(deltaAU(), false, 40*time.Millisecond)
 	if _, gen := videoHead(t, sock); gen != 1 {
 		t.Fatalf("tail gen %d", gen)
 	}
+	s.answer(t, true)
 
 	ac.reply("r2", "Nobody answers this.")
 	s.next(t, "open")
@@ -434,4 +437,48 @@ func TestAvatarVideoSocketWithoutTTS(t *testing.T) {
 	if b[0] != avatarFrameVideo || b[1] != avatarVideoKey || binary.BigEndian.Uint64(b[6:14]) != 80000 {
 		t.Fatalf("frame % x", b[:14])
 	}
+}
+
+// A call without TTS speaks at the upstream's rate: a wake's session is started at it. (The first one is dialed
+// before the upstream has said its rate, at the default.)
+func TestAvatarWakeDialsAtTheUpstreamRate(t *testing.T) {
+	up := newFakeUpstream(t, func(u *fakeUpstream, c *websocket.Conn, f map[string]any) {
+		if f["type"] == "session.start" {
+			u.send(c, map[string]any{"type": "session.started", "session": map[string]any{
+				"audio": map[string]any{"format": map[string]any{"rate": 16000}}}})
+		}
+	})
+	cfg := liveProvider(up)
+	withAvatar(&cfg)
+	pl := testPlugin(t, cfg, agentHub(t).server(t))
+	fake := newFakeAvatar()
+	pl.avatarDial = fake.dial
+	a := dialApp(t, pl, boundStart("a1", avatarStartMore))
+	if ready := a.until(ofType("ready")); ready["output_rate"] != float64(16000) {
+		t.Fatalf("ready %v", ready)
+	}
+	s := fake.session(t)
+	s.ev.video(keyAU(), true, 0)
+	a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarLive })
+	a.send(map[string]any{"type": "hold", "on": true})
+	a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarOff })
+	a.send(map[string]any{"type": "hold", "on": false})
+	if s2 := fake.session(t); s2.rate != 16000 {
+		t.Fatalf("the woken session was started at %d Hz, the call speaks 16000", s2.rate)
+	}
+}
+
+// The user cutting in while the app has none of the avatar's audio queued (its next packet is late: jitter): the log
+// says how far into its speech, not "before its audio".
+func TestAvatarCutInLogBetweenPackets(t *testing.T) {
+	setVar(t, &ttsEchoSettle, 0)
+	ac, s := liveAvatarCall(t, 480*200)
+	logs := captureLog(t, ac.pl)
+	ac.pushed(t, s, "r1", "A long answer.")
+	s.ev.started()
+	ac.replyFrame(t, replyStart)
+	ac.relayOne(t, s, 0)
+	after(100 * time.Millisecond) // its next packet is late
+	ac.interrupt(t)
+	logs.wait("the user cut in on the model (", " into its speech): TTS speech is dropped")
 }

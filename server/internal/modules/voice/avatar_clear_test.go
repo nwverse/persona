@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// A clear's late words (docs/assistant/voice.md "Avatar", "Reply generations"): what the avatar said of the replies it
-// cleared before the clear reached it is matched to them, never to the next reply, and a clear never holds the next
-// reply back beyond that.
+// A clear's late words (docs/assistant/voice.md "Avatar", "Reply generations"): what the avatar says of the replies it
+// cleared comes before its answer to the clear, and is theirs; the replies begun meanwhile wait for the answer, and go
+// to the avatar then, or are spoken as PCM when it does not come.
 
 // interrupt has the user talk over the avatar's speech and returns the clear's generation.
 func (ac *avatarCall) interrupt(t *testing.T) float64 {
@@ -49,16 +49,18 @@ func (ac *avatarCall) pushed(t *testing.T, s *fakeAvatarSession, id, text string
 func TestAvatarClearLateWords(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
 	setVar(t, &avatarDrain, 50*time.Millisecond)
-	// A reply cut before its start was seen: its start may still come. It is the cut reply's: it opens no window, and
-	// its tail goes nowhere; the next reply's own start, even before the clear's acknowledgement, opens that one.
+	// A reply cut before its start was seen: its start may still come, before the clear's answer. It opens nothing,
+	// and its audio goes nowhere; the next reply waits for the answer, and its own start opens it.
 	t.Run("a start on its way", func(t *testing.T) {
 		ac, s := liveAvatarCall(t, 480*200)
+		s.hold()
 		ac.pushed(t, s, "r1", "A long answer.")
 		if gen := ac.interrupt(t); gen != 1 {
 			t.Fatalf("clear gen %v", gen)
 		}
 		s.next(t, "clear")
-		ac.pushed(t, s, "r2", "Next answer.")
+		ac.reply("r2", "Next answer.")
+		ac.waitTurns(t, 1)
 		s.ev.started() // r1's, late
 		for i := range 3 {
 			s.ev.audio(opusPacket(byte(i)), time.Duration(i)*20*time.Millisecond, 20*time.Millisecond)
@@ -67,7 +69,12 @@ func TestAvatarClearLateWords(t *testing.T) {
 		if ac.replyStarts(50 * time.Millisecond) {
 			t.Fatal("the cut reply's start opened the next reply")
 		}
-		s.ev.started() // r2's own, before any acknowledgement
+		s.answer(t, true)
+		s.next(t, "open") // r2 goes now
+		// The media the avatar had queued for r1 still comes after the answer: r1's late start did not make it r2's.
+		s.ev.audio(opusPacket(4), 80*time.Millisecond, 20*time.Millisecond)
+		ac.noBinary(100 * time.Millisecond)
+		s.ev.started()
 		if !ac.replyStarts(time.Second) {
 			t.Fatal("the next reply's start was taken for the cut one's")
 		}
@@ -75,18 +82,22 @@ func TestAvatarClearLateWords(t *testing.T) {
 			t.Fatalf("gen %d", gen)
 		}
 	})
-	// A reply cut while it played: its natural end may still come; it does not end the next reply.
+	// A reply cut while it played: its natural end may still come before the answer; it does not end the next reply.
 	t.Run("an end on its way", func(t *testing.T) {
 		ac, s := liveAvatarCall(t, 480*200)
+		s.hold()
 		ac.pushed(t, s, "r1", "A long answer.")
 		s.ev.started()
-		ac.replyStarts(time.Second)
+		ac.replyFrame(t, replyStart)
 		ac.relayOne(t, s, 0)
 		ac.interrupt(t)
-		ac.a.within(time.Second, "reply") // its end
+		ac.replyFrame(t, replyEnd)
 		s.next(t, "clear")
-		ac.pushed(t, s, "r2", "Next answer.")
+		ac.reply("r2", "Next answer.")
+		ac.waitTurns(t, 1)
 		s.ev.finished(time.Second, false) // r1's, late
+		s.answer(t, true)
+		s.next(t, "open")
 		s.ev.started()
 		if !ac.replyStarts(time.Second) {
 			t.Fatal("no start for the next reply")
@@ -94,14 +105,104 @@ func TestAvatarClearLateWords(t *testing.T) {
 		if gen := ac.relayOne(t, s, time.Second); gen != 2 {
 			t.Fatalf("gen %d", gen)
 		}
-		s.ev.finished(500*time.Millisecond, false)
-		if f := ac.a.within(time.Second, "reply"); f == nil || f["state"] != replyEnd {
-			t.Fatalf("got %v, want the next reply's end", f)
+		// The avatar says it stopped r1 once its clear is done, which may be after its answer and r2's start.
+		s.ev.finished(time.Second, true)
+		if f := ac.a.within(4*avatarDrain, "reply"); f != nil {
+			t.Fatalf("got %v: a clear's playback_finished ended the next reply", f)
 		}
+		if gen := ac.relayOne(t, s, 1020*time.Millisecond); gen != 2 {
+			t.Fatalf("gen %d", gen)
+		}
+		s.ev.finished(500*time.Millisecond, false)
+		ac.replyFrame(t, replyEnd)
 	})
 }
 
-// An interrupt in the last reply's drain (the avatar had finished it, so it acknowledges nothing): the next reply's
+// No answer to a clear within avatarClearAckMost: the reply that waited for it is spoken as PCM (none of it went to
+// the avatar), a late answer changes nothing, and the next reply goes to the avatar again.
+func TestAvatarClearUnanswered(t *testing.T) {
+	setVar(t, &ttsEchoSettle, 0)
+	setVar(t, &avatarClearAckMost, 300*time.Millisecond)
+	setVar(t, &avatarDrain, 50*time.Millisecond)
+	ac, s := liveAvatarCall(t, 480*10)
+	s.hold()
+	ac.pushed(t, s, "r1", "Cut.")
+	ac.interrupt(t)
+	s.next(t, "clear")
+	ac.reply("r2", "It waits, then it is voice.")
+	ac.fallenBack(t)
+	s.answer(t, true) // too late
+	s.none(t, "open", 100*time.Millisecond)
+	ac.pushed(t, s, "r3", "The avatar again.")
+	s.ev.started()
+	if !ac.replyStarts(time.Second) {
+		t.Fatal("no start for the reply after")
+	}
+	if gen := ac.relayOne(t, s, time.Second); gen != 3 {
+		t.Fatalf("gen %d", gen)
+	}
+}
+
+// A reply that waited for a clear's answer longer than avatarAnswerMost is not late: its first-audio check starts
+// when it goes to the avatar, at the answer.
+func TestAvatarClearAnswerStartsTheCheck(t *testing.T) {
+	setVar(t, &ttsEchoSettle, 0)
+	setVar(t, &avatarAnswerMost, 200*time.Millisecond)
+	setVar(t, &avatarDrain, 50*time.Millisecond)
+	ac, s := liveAvatarCall(t, 480*200)
+	s.hold()
+	ac.pushed(t, s, "r1", "A long answer.")
+	s.ev.started()
+	ac.replyFrame(t, replyStart)
+	ac.relayOne(t, s, 0)
+	ac.interrupt(t)
+	ac.replyFrame(t, replyEnd)
+	s.next(t, "clear")
+	ac.reply("r2", "Next answer.")
+	ac.waitTurns(t, 1)
+	s.none(t, "clear", 2*avatarAnswerMost) // no fallback while it waits
+	s.answer(t, true)
+	s.next(t, "open")
+	s.ev.started()
+	if !ac.replyStarts(time.Second) {
+		t.Fatal("no start for the reply that waited")
+	}
+	if gen := ac.relayOne(t, s, time.Second); gen != 2 {
+		t.Fatalf("gen %d", gen)
+	}
+}
+
+// From a service that sends no lk.playback_started, audio that is not silence before a clear's answer is the cut
+// reply's: it opens no window for the reply that waits; after the answer (and its drain) the next reply's does.
+func TestAvatarClearHoldsAudioWithoutPlaybackStarted(t *testing.T) {
+	setVar(t, &ttsEchoSettle, 0)
+	setVar(t, &avatarDrain, 50*time.Millisecond)
+	ac, s := liveAvatarCall(t, 480*200)
+	s.hold()
+	ac.pushed(t, s, "r1", "A long answer.")
+	s.ev.audio(opusPacket(1), 0, 20*time.Millisecond) // its window opens at its first audio
+	ac.replyFrame(t, replyStart)
+	opusOf(t, ac.binary())
+	ac.interrupt(t)
+	ac.replyFrame(t, replyEnd)
+	s.next(t, "clear")
+	ac.reply("r2", "Next answer.")
+	ac.waitTurns(t, 1)
+	for i := range 5 { // the cut reply's, before the answer
+		s.ev.audio(opusPacket(byte(i)), time.Duration(20+i*20)*time.Millisecond, 20*time.Millisecond)
+	}
+	ac.noBinary(150 * time.Millisecond)
+	s.answer(t, true)
+	s.next(t, "open")
+	after(2 * avatarDrain)
+	s.ev.audio(opusPacket(9), time.Second, 20*time.Millisecond)
+	ac.replyFrame(t, replyStart)
+	if gen, _, _ := opusOf(t, ac.binary()); gen != 2 {
+		t.Fatalf("gen %d", gen)
+	}
+}
+
+// An interrupt in the last reply's drain (the avatar had finished it, and answers the clear at once): the next reply's
 // start opens it at once.
 func TestAvatarClearInTheDrain(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
@@ -117,26 +218,22 @@ func TestAvatarClearInTheDrain(t *testing.T) {
 	ac.pushed(t, s, "r2", "Next answer.")
 	s.ev.started()
 	if !ac.replyStarts(time.Second) {
-		t.Fatal("the next reply waited for an acknowledgement that does not come")
+		t.Fatal("the next reply waited after the clear's answer")
 	}
 	if gen := ac.relayOne(t, s, time.Second); gen != 2 {
 		t.Fatalf("gen %d", gen)
 	}
 }
 
-// A reply the avatar did not answer is cleared and spoken as PCM; the avatar acknowledges nothing; the next reply it
-// answers is relayed (no cascade of fallbacks).
+// A reply the avatar did not answer is cleared and spoken as PCM; once the avatar has answered that clear, the next
+// reply it answers is relayed (no cascade of fallbacks).
 func TestAvatarNextReplyAfterAFallback(t *testing.T) {
 	setVar(t, &avatarAnswerMost, 200*time.Millisecond)
 	setVar(t, &avatarDrain, 50*time.Millisecond)
 	ac, s := liveAvatarCall(t, 480*10)
 	ac.pushed(t, s, "r1", "Nobody answers this.")
 	s.next(t, "clear")
-	ac.replyStarts(time.Second)
-	ac.a.within(time.Second, "reply") // its end, after its PCM
-	for len(ac.a.audio) > 0 {
-		<-ac.a.audio
-	}
+	ac.fallenBack(t)
 	ac.pushed(t, s, "r2", "This one it answers.")
 	s.ev.started()
 	if !ac.replyStarts(time.Second) {
@@ -148,34 +245,40 @@ func TestAvatarNextReplyAfterAFallback(t *testing.T) {
 	s.none(t, "clear", 400*time.Millisecond)
 }
 
-// Two interrupts: the first clear's acknowledgement does not end the second's wait, so the second cut reply's late
-// start does not open the third reply.
+// Two interrupts, the second before the first's answer: the reply cut by the second never reached the avatar, so it
+// needs no clear of its own; what the avatar says before the first's answer opens nothing, and only the reply after
+// them goes to the avatar at the answer.
 func TestAvatarDoubleInterrupt(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
 	setVar(t, &avatarDrain, 50*time.Millisecond)
 	ac, s := liveAvatarCall(t, 480*200)
+	s.hold()
 	ac.pushed(t, s, "r1", "A long answer.")
 	s.ev.started()
-	ac.replyStarts(time.Second)
+	ac.replyFrame(t, replyStart)
 	ac.relayOne(t, s, 0)
 	ac.interrupt(t)
-	ac.a.within(time.Second, "reply") // r1's end
+	ac.replyFrame(t, replyEnd)
 	s.next(t, "clear")
-	ac.pushed(t, s, "r2", "Another long answer.")
+	ac.reply("r2", "Another long answer.")
+	ac.waitTurns(t, 1)
 	if gen := ac.interrupt(t); gen != 2 {
 		t.Fatalf("second clear gen %v", gen)
 	}
-	s.next(t, "clear")
-	ac.pushed(t, s, "r3", "The third.")
-	s.ev.finished(100*time.Millisecond, true) // the first clear's acknowledgement
-	s.ev.started()                            // r2's, late
+	s.none(t, "clear", 100*time.Millisecond)
+	ac.reply("r3", "The third.")
+	ac.waitTurns(t, 1)
+	s.ev.started() // r1's tail of words
 	s.ev.audio(opusPacket(1), time.Second, 20*time.Millisecond)
 	ac.noBinary(150 * time.Millisecond)
 	if ac.replyStarts(50 * time.Millisecond) {
-		t.Fatal("the second cut reply's start opened the third reply")
+		t.Fatal("a word before the answer opened the third reply")
 	}
-	s.ev.finished(100*time.Millisecond, true) // the second's
-	s.ev.started()                            // r3's
+	s.answer(t, true)
+	if open, _ := s.next(t, "open"); open.stream != 2 {
+		t.Fatalf("stream %d opened at the answer, want the third reply's (the second's never went)", open.stream)
+	}
+	s.ev.started() // r3's
 	if !ac.replyStarts(time.Second) {
 		t.Fatal("no start for the third reply")
 	}
@@ -184,13 +287,15 @@ func TestAvatarDoubleInterrupt(t *testing.T) {
 	}
 }
 
-// A pause ends the session with what its clears waited for: the woken session's first reply starts at once.
-func TestAvatarPauseForgetsTheClears(t *testing.T) {
+// A pause ends the session with the clear it waited for: the woken session's first reply goes and starts at once.
+func TestAvatarPauseForgetsTheClear(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
 	setVar(t, &avatarDrain, 50*time.Millisecond)
 	ac, s := liveAvatarCall(t, 480*200)
+	s.hold()
 	ac.pushed(t, s, "r1", "A long answer.")
-	ac.interrupt(t) // before its start was seen (one may still come), and never acknowledged
+	ac.interrupt(t) // never answered
+	s.next(t, "clear")
 	ac.a.send(map[string]any{"type": "hold", "on": true})
 	ac.a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarOff })
 	ac.a.send(map[string]any{"type": "hold", "on": false})

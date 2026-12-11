@@ -19,7 +19,7 @@ import (
 //
 // It opens a session as a call does (the room created, the generic dialect, the join), waits for the first video
 // frame, pushes a 3 s reply and waits for its playback and audio, pushes another and interrupts it, and ends the
-// session. It logs numbers only: the session's first frame, the reply's latencies, the interrupt's acknowledgement.
+// session. It logs numbers only: the session's first frame, the reply's latencies, the clear's answer.
 func TestAvatarRealSessionE2E(t *testing.T) {
 	avatarURL := strings.TrimSpace(os.Getenv("PERSONA_VOICE_AVATAR_E2E_URL"))
 	if avatarURL == "" {
@@ -77,7 +77,7 @@ func TestAvatarRealSessionE2E(t *testing.T) {
 		},
 		gone:    func(why string) { t.Logf("session gone: %s", why) },
 		pushed:  func(t2 *avatarTurn, audio, took time.Duration) { t.Logf("pushed %v of audio in %v", audio, took) },
-		cleared: func(*avatarTurn, time.Duration, bool) {},
+		cleared: func(uint64, bool) {},
 	}
 	wait := func(what string, d time.Duration) {
 		t.Helper()
@@ -134,8 +134,18 @@ func TestAvatarRealSessionE2E(t *testing.T) {
 	_ = st.close()
 	wait("started", 3*time.Second)
 	cut := time.Now()
-	if err := link.clearBuffer(); err != nil {
+	answered := make(chan bool, 1)
+	if err := link.clearBuffer(func(ok bool) { answered <- ok }); err != nil {
 		t.Fatalf("lk.clear_buffer: %v", err)
+	}
+	select {
+	case ok := <-answered:
+		t.Logf("interrupt: clear → its answer (%v) %v", ok, time.Since(cut))
+		if !ok {
+			t.Error("the avatar answered lk.clear_buffer with an error")
+		}
+	case <-time.After(avatarClearAckMost + time.Second):
+		t.Error("the avatar did not answer lk.clear_buffer")
 	}
 	wait("finished", avatarClearAckMost+time.Second)
 	mu.Lock()

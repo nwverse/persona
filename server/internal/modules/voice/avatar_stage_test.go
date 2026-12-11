@@ -86,6 +86,9 @@ type fakeAvatarSession struct {
 	ops     chan fakeOp
 	mu      sync.Mutex
 	streams int
+	// held: the avatar answers lk.clear_buffer only when the test says (answer); else at once, as it clears.
+	held    bool
+	answers []func(bool)
 }
 
 type fakeAvatarStream struct {
@@ -112,9 +115,39 @@ func (st *fakeAvatarStream) close() error {
 	return nil
 }
 
-func (s *fakeAvatarSession) clearBuffer() error {
+func (s *fakeAvatarSession) clearBuffer(answered func(bool)) error {
+	s.mu.Lock()
+	held := s.held
+	if held {
+		s.answers = append(s.answers, answered)
+	}
+	s.mu.Unlock()
 	s.ops <- fakeOp{kind: "clear", at: time.Now()}
+	if !held {
+		answered(true)
+	}
 	return nil
+}
+
+// hold makes the avatar answer the clears from now on only when the test says (answer).
+func (s *fakeAvatarSession) hold() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held = true
+}
+
+// answer has the avatar answer the oldest clear it has not answered: ok, or an error.
+func (s *fakeAvatarSession) answer(t *testing.T, ok bool) {
+	t.Helper()
+	s.mu.Lock()
+	if len(s.answers) == 0 {
+		s.mu.Unlock()
+		t.Fatal("no clear to answer")
+	}
+	f := s.answers[0]
+	s.answers = s.answers[1:]
+	s.mu.Unlock()
+	f(ok)
 }
 
 func (s *fakeAvatarSession) requestKeyframe() { s.ops <- fakeOp{kind: "key", at: time.Now()} }
@@ -397,11 +430,13 @@ func TestAvatarSpeaksReplies(t *testing.T) {
 
 // The user talking over the avatar's speech: the app gets clear with the cut generation and its reply's end, the
 // avatar gets lk.clear_buffer at once, and nothing of the cut reply reaches the app afterwards (the watermark); video
-// frames carry the cut generation until the avatar acknowledges the clear, then 0; the next reply speaks again.
+// frames carry the cut generation until the avatar answers the clear and for the drain after it (the media it had
+// queued), then 0; the next reply speaks again.
 func TestAvatarBargeInClearsAndWatermarks(t *testing.T) {
 	setVar(t, &ttsEchoSettle, 0)
-	setVar(t, &avatarDrain, 50*time.Millisecond)
+	setVar(t, &avatarDrain, 100*time.Millisecond)
 	ac, s := liveAvatarCall(t, 480*200) // 4 s of speech
+	s.hold()
 	videoSock := ac.openVideo(t)
 	ac.a.send(map[string]any{"type": "avatar_view", "on": true})
 	s.next(t, "key")
@@ -447,10 +482,16 @@ func TestAvatarBargeInClearsAndWatermarks(t *testing.T) {
 	if _, gen := videoHead(t, videoSock); gen != 1 {
 		t.Fatalf("tail video gen %d, want the cut generation", gen)
 	}
-	s.ev.finished(500*time.Millisecond, true)
+	s.answer(t, true)
+	answeredAt := time.Now()
 	s.ev.video(deltaAU(), false, 120*time.Millisecond)
+	if _, gen := videoHead(t, videoSock); gen != 1 && time.Since(answeredAt) < avatarDrain {
+		t.Fatalf("video gen %d in the answer's drain, want the cut generation", gen)
+	}
+	<-time.After(time.Until(answeredAt.Add(avatarDrain + 20*time.Millisecond)))
+	s.ev.video(deltaAU(), false, 160*time.Millisecond)
 	if _, gen := videoHead(t, videoSock); gen != 0 {
-		t.Fatalf("video gen %d after the acknowledgement, want 0", gen)
+		t.Fatalf("video gen %d after the answer's drain, want 0", gen)
 	}
 
 	ac.reply("r2", "Next answer.")
@@ -628,6 +669,7 @@ func TestAvatarFallsBackToVoice(t *testing.T) {
 		setVar(t, &avatarAnswerMost, 200*time.Millisecond)
 		setVar(t, &avatarDrain, 50*time.Millisecond)
 		ac, s := liveAvatarCall(t, 480*10)
+		s.hold()
 		ac.reply("r1", "Nobody answers this.")
 		s.next(t, "open")
 		_, pushed := s.next(t, "end")
@@ -649,9 +691,10 @@ func TestAvatarFallsBackToVoice(t *testing.T) {
 		if f := ac.frame(); f["type"] != "reply" || f["state"] != replyEnd {
 			t.Fatalf("got %v, want reply end", f)
 		}
-		s.ev.started() // the avatar wakes up late: its audio of the cleared reply is not relayed
+		s.ev.started() // the avatar wakes up late, before the clear's answer: its audio of the cleared reply is not relayed
 		s.ev.audio(opusPacket(1), time.Second, 20*time.Millisecond)
 		ac.noBinary(150 * time.Millisecond)
+		s.answer(t, true)
 
 		ac.reply("r2", "This one it answers.")
 		if op, _ := s.next(t, "open"); op.stream != 2 {

@@ -3,6 +3,7 @@ package voice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -197,50 +198,102 @@ func (p *packetLog) PublishDataPacket(pck lksdk.DataPacket, _ ...lksdk.DataPubli
 	return nil
 }
 
-// S1: lk.clear_buffer goes in order with the streams and returns at once: nothing waits for the avatar's answer (the
-// SDK's PerformRpc would wait at least 8 s, and every reply after it with it).
-func TestAvatarClearDoesNotWaitForTheAnswer(t *testing.T) {
-	log := &packetLog{}
-	l := &lkLink{avatar: "persona-avatar-x", pub: log}
-	st, err := l.openStream(24000)
-	if err != nil {
-		t.Fatal(err)
+// fakeRPC is a participant's PerformRpc that answers when the test says.
+type fakeRPC struct {
+	params chan lksdk.PerformRpcParams
+	answer chan error
+}
+
+func (f *fakeRPC) PerformRpc(p lksdk.PerformRpcParams) (*string, error) {
+	f.params <- p
+	if err := <-f.answer; err != nil {
+		return nil, err
 	}
+	ok := "ok"
+	return &ok, nil
+}
+
+// lk.clear_buffer goes with PerformRpc, the one way to see its answer, and the session's sender does not wait for that
+// answer; only the avatar's answer is one (an error, its own or the SDK's, is not).
+func TestAvatarClearWaitsForItsAnswerOffTheSender(t *testing.T) {
+	rpc := &fakeRPC{params: make(chan lksdk.PerformRpcParams, 1), answer: make(chan error, 1)}
+	l := &lkLink{avatar: "persona-avatar-x", rpc: rpc}
+	answered := make(chan bool, 1)
 	began := time.Now()
-	if err := l.clearBuffer(); err != nil {
+	if err := l.clearBuffer(func(ok bool) { answered <- ok }); err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(began); took > 100*time.Millisecond {
 		t.Fatalf("the clear waited %v", took)
 	}
-	if err := st.write([]byte{1, 2}); err != nil {
-		t.Fatal(err)
+	p := <-rpc.params
+	if p.DestinationIdentity != l.avatar || p.Method != lkClearBuffer || p.ResponseTimeout == nil || *p.ResponseTimeout != avatarClearAckMost {
+		t.Fatalf("PerformRpc %+v", p)
 	}
-	if len(log.pkts) != 3 {
-		t.Fatalf("%d packets", len(log.pkts))
+	select {
+	case ok := <-answered:
+		t.Fatalf("answered (%v) before the avatar did", ok)
+	case <-time.After(50 * time.Millisecond):
 	}
-	rpc := log.pkts[1].GetRpcRequest()
-	if log.pkts[0].GetStreamHeader() == nil || rpc == nil || rpc.GetMethod() != lkClearBuffer || rpc.GetVersion() != 1 ||
-		rpc.GetId() == "" || len(log.pkts[1].GetDestinationIdentities()) != 1 || log.pkts[2].GetStreamChunk() == nil {
-		t.Fatalf("packets %v", log.pkts)
+	rpc.answer <- nil
+	if ok := <-answered; !ok {
+		t.Fatal("the avatar's answer was not taken")
+	}
+	for _, code := range []lksdk.RpcErrorCode{lksdk.RpcResponseTimeout, lksdk.RpcRecipientDisconnected, lksdk.RpcUnsupportedMethod} {
+		if err := l.clearBuffer(func(ok bool) { answered <- ok }); err != nil {
+			t.Fatal(err)
+		}
+		<-rpc.params
+		rpc.answer <- lksdk.NewRpcError(code, "", nil)
+		if ok := <-answered; ok {
+			t.Fatalf("error %d taken for an answer", code)
+		}
+	}
+	if err := (&lkLink{avatar: "x"}).clearBuffer(func(bool) { t.Error("answered a clear that was not sent") }); err == nil {
+		t.Fatal("a clear sent outside the room")
 	}
 }
 
-// blockingLink is an avatarLink whose first write waits for release.
+// A clear the sender could not send has no answer to wait for: the stage hears so at once.
+func TestAvatarSenderClearNotSent(t *testing.T) {
+	l := &blockingLink{release: make(chan struct{}), writing: make(chan struct{}), closed: make(chan struct{}), clearErr: true}
+	got := make(chan [2]any, 1)
+	s := newAvatarSender(l, avatarEvents{cleared: func(k uint64, ok bool) { got <- [2]any{k, ok} }}, t.Logf)
+	s.add(avatarOp{kind: opClear, clear: 7})
+	select {
+	case g := <-got:
+		if g[0] != uint64(7) || g[1] != false {
+			t.Fatalf("cleared %v", g)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stage was not told")
+	}
+	s.add(avatarOp{kind: opClose})
+	<-l.closed
+}
+
+// blockingLink is an avatarLink whose first write waits for release (clearErr: its clears are not sent).
 type blockingLink struct {
-	release chan struct{}
-	writing chan struct{}
-	writes  atomic.Int32
-	closed  chan struct{}
-	once    sync.Once
+	release  chan struct{}
+	writing  chan struct{}
+	writes   atomic.Int32
+	closed   chan struct{}
+	once     sync.Once
+	clearErr bool
 }
 
 type blockingStream struct{ l *blockingLink }
 
 func (l *blockingLink) openStream(int) (avatarStream, error) { return blockingStream{l}, nil }
-func (l *blockingLink) clearBuffer() error                   { return nil }
 func (l *blockingLink) requestKeyframe()                     {}
 func (l *blockingLink) close()                               { close(l.closed) }
+
+func (l *blockingLink) clearBuffer(func(bool)) error {
+	if l.clearErr {
+		return errors.New("not in the room")
+	}
+	return nil
+}
 
 func (s blockingStream) write([]byte) error {
 	if s.l.writes.Add(1) == 1 {
@@ -344,12 +397,12 @@ func TestAvatarVideoRelayDamagedKeyframe(t *testing.T) {
 	v := newVideoRelay(nil)
 	v.key(0)
 	v.delta(1)
-	lossAt := v.now
 	v.push(h264Pkt(v.next(), 2*3600, false, testSPS...), h264Pkt(v.next(), 2*3600, false, testPPS...),
 		h264Pkt(v.next(), 2*3600, false, 0x7c, 0x85, 1, 2)) // slice 1's first fragment
 	v.next()                                                   // its middle: lost
-	v.push(h264Pkt(v.next(), 2*3600, false, 0x7c, 0x45, 5, 6), // its last
-		h264Pkt(v.next(), 2*3600, false, 0x7c, 0x85, 7, 8), // slice 2
+	v.push(h264Pkt(v.next(), 2*3600, false, 0x7c, 0x45, 5, 6)) // its last: the builder waits from here
+	heldAt := v.now
+	v.push(h264Pkt(v.next(), 2*3600, false, 0x7c, 0x85, 7, 8), // slice 2
 		h264Pkt(v.next(), 2*3600, true, 0x7c, 0x45, 9, 10))
 	for f := uint32(3); f < 16; f++ {
 		v.delta(f)
@@ -357,13 +410,12 @@ func TestAvatarVideoRelayDamagedKeyframe(t *testing.T) {
 	if len(v.out) != 2 {
 		t.Fatalf("%d access units after the damaged keyframe (key %v), want none", len(v.out)-2, v.out[len(v.out)-1].key)
 	}
-	if len(v.keyAt) == 0 || v.keyAt[0].Sub(lossAt) > avatarVideoStall+300*time.Millisecond {
-		t.Fatalf("keyframe asked for at %v after the loss (%d requests)", func() time.Duration {
-			if len(v.keyAt) == 0 {
-				return -1
-			}
-			return v.keyAt[0].Sub(lossAt)
-		}(), len(v.keyAt))
+	// Asked at the first packet avatarVideoStall after the builder began to wait (packets come every 40 ms).
+	if len(v.keyAt) == 0 {
+		t.Fatal("no keyframe asked for")
+	}
+	if d := v.keyAt[0].Sub(heldAt); d < avatarVideoStall || d >= avatarVideoStall+40*time.Millisecond {
+		t.Fatalf("keyframe asked for %v after the builder began to wait, want within 40 ms after %v", d, avatarVideoStall)
 	}
 	v.key(20)
 	v.delta(21)
@@ -381,5 +433,27 @@ func TestAvatarVideoRelaySkipsParameterSetsOnly(t *testing.T) {
 	v.delta(2)
 	if len(v.out) != 2 || v.out[1].key || v.keys != 0 {
 		t.Fatalf("relayed %d, %d keyframe requests", len(v.out), v.keys)
+	}
+}
+
+// POC5: the stall is counted from the first packet the builder held, not from its last frame out: after a pause in
+// the video longer than avatarVideoStall, two packets of the next frame 1 ms out of order are put back together, not
+// taken for a loss.
+func TestAvatarVideoRelayPauseIsNoWait(t *testing.T) {
+	v := newVideoRelay(nil)
+	v.key(0)
+	v.delta(1)
+	first := h264Pkt(v.next(), 2*3600, false, 0x7c, 0x81, 1, 2) // a fragmented slice: its start
+	last := h264Pkt(v.next(), 2*3600, true, 0x7c, 0x41, 3, 4)   // and its end
+	v.now = v.now.Add(avatarVideoStall + 100*time.Millisecond)
+	v.r.push(last, v.now)
+	v.now = v.now.Add(time.Millisecond)
+	v.r.push(first, v.now)
+	v.delta(3)
+	if len(v.out) != 4 || v.keys != 0 {
+		t.Fatalf("relayed %d of 4 access units, %d keyframe requests", len(v.out), v.keys)
+	}
+	if want := []byte{0, 0, 0, 1, 0x61, 1, 2, 3, 4}; !bytes.Equal(v.out[2].au, want) {
+		t.Fatalf("frame 2: % x", v.out[2].au)
 	}
 }
