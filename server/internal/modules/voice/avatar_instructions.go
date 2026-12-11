@@ -13,8 +13,8 @@ import (
 //   - The others (live, codex, Volcengine) are told once, as the session starts, and keep it for the session's life:
 //     the line is in when the face is expected on screen then (avatarOnScreen), without waiting for its first video
 //     frame, which a call's first session nearly always starts before. A change waits for the next session (a
-//     reconnect, a wake): no injection into a live session is silent (docs/lessons/voice.md "No upstream injection is
-//     guaranteed silent"), so the avatar going away within one is not said there.
+//     reconnect, a wake): nothing put into a running session is sure to stay unspoken (docs/lessons/voice.md
+//     "Implementation reminders"), so the avatar going away within one is not said there.
 
 // avatarShown: the user sees the avatar's video now (mu held): the app asked for the avatar and the extension has one
 // (c.av), its session is live (its first video frame came), and the app shows its video (the last avatar_view said

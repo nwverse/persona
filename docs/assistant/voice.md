@@ -779,7 +779,7 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
 | `target.md` | New (#3502) | Bound chat: main / assistant / Agent variants; opening snapshot in `<agent_output>` |
 | `meeting.md` | New (#3862 phase 4; #17843: optional `TTS` includes `tts_after_ack.md`) | A meeting call's instructions instead of `instructions.md` (4.17): others in the room hear it; it hears only Talk; every question about the meeting (earlier meetings, people, projects, anything to look up or do) goes to the meeting conversation with `delegate_task` (or a delegation without tools), and it says only the answer that comes back, nothing of its own; short answers; no prefixes. Only the owner's name and the language (`VoiceMeeting` has no `Notes`); the room's title and last questions and answers in `<agent_output>`; a resumed or reconnected session's "The conversation so far" (the call's own captions) and "Still waiting" |
 | `tts_after_ack.md` | New (#17843) | Included only when `TTS` is true on `instructions.md` and `meeting.md`: after a brief acknowledgement following an interruption, stop and wait for the user instead of adding an unprompted second line |
-| `avatar.md` | New (#29854) | Included only when `Avatar` is true on `instructions.md` (5.13, "What the model is told"): the user sees its animated face, whose lips move with its voice; it cannot see or change the face, does not know the portrait, never says it is voice only, and brings it up only when asked or relevant |
+| `avatar.md` | New (#29854) | Included only when `Avatar` is true on `instructions.md` (5.13, "What the model is told"): the user's screen shows its image, an animated face made from a portrait whose lips move with its voice while the video plays; it cannot see the screen or change the face, does not know the portrait, never says it is voice only, and brings it up only when asked or relevant |
 | `handoff.md` | Removed (#3501) | Nothing returned on delegation receipt (4.5 first "During the call" row) |
 | `delegated.md` | Changed (#3501) | Main-chat message: task first, then `<persona-context kind="context" title="语音对话">` (Voice chat) block (relayed speech, recognition errors possible, brief reply, recent original utterances) |
 | `agent_message.md` | New (#3502) | Agent message: "User speech relayed by voice assistant, possible recognition errors; ask for clarification if ambiguous" + originals |
@@ -1458,19 +1458,27 @@ before the upgrade. The call's token is a capability for its video: no log carri
   (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's, unless a session failed
   to start (`create_failed`, `create_timeout`, `join_failed`, `no_video`) in the last 5 minutes: then the avatar stays
   `off` and the wake sends no `avatar{starting}`.
-- **What the model is told** (#29854; `avatar_instructions.go`, `prompts/voice/avatar.md`). The upstream session's
-  instructions say that the user sees its animated face: its lips move with its voice; it cannot see or change the face
-  and does not know what the portrait looks like; it never says it is voice only, and mentions the face only when asked.
-  They say so only while the face is really on the user's screen: the call negotiated the avatar, its session is `live`,
-  and the app's last `avatar_view` said `on` (the apps send `off` for Show Avatar off, Reduce Motion, Low Power, and a
-  minimised or hidden call page). Otherwise they are byte for byte a call's without the avatar, which say nothing about a
-  face or about being voice only. A realtime-dialect session is told again at each change: a `session.update` with
-  only `type` and `instructions`. The other dialects set instructions only as a session starts (the live dialect
-  refuses changes within a session, `immutable_field_update`; codex and Volcengine are not known to take them), so they
-  claim less: a session that starts before the avatar is live, as a call's first session nearly always does, says
-  nothing about the face for its whole life, and one that starts with the face shown keeps saying so until the next
-  session (a reconnect or a wake). A stall the app handles on its own (its own picture after 1 s without video) is not
-  sent to the hub and changes nothing here.
+- **What the model is told** (#29854; `avatar_instructions.go`, `prompts/voice/avatar.md`). While the avatar is on the
+  user's screen, the upstream session's instructions say so, in words that also hold for the still image the app
+  shows without video: the screen shows its image, an animated face made from a portrait whose lips move with its
+  voice while the video plays; it cannot see the screen or change the face, does not know what the portrait looks
+  like, never says it is voice only, and mentions it only when asked or relevant. Without that, the instructions are
+  byte for byte a call's without the avatar, which say nothing about a face or about being voice only. When a session
+  learns it depends on its dialect:
+  - **Realtime** takes new instructions within a session: the line is in while the video is shown (the avatar `live`
+    and the app's last `avatar_view` `on`), and the session is told again at each change by a `session.update` with
+    only `type` and `instructions`.
+  - **Live, codex and Volcengine** are told once, as a session starts: the live service refuses instruction changes
+    within a session (`immutable_field_update`), the others are not known to take them. The line is in when the call
+    negotiated the avatar, the avatar is not `off` (starting counts: its first video frame is not waited for, which a
+    call's first session nearly always starts before), and the app has not said it stopped showing it: no
+    `avatar_view` yet (the apps send their first after `ready`, after the first session started), the last one `on`
+    (the apps send `off` for Show Avatar off, Reduce Motion, Low Power, and a minimised or hidden call page), or the
+    last `off` sent while the avatar was `off` (the apps say again once it starts, which a wake races). Nothing is sent
+    into a running session when this changes: no injection is sure to stay unspoken (a thinking spoke in 8 of 35
+    measured, a typed line always does; docs/lessons/voice.md "Implementation reminders"). So an
+    avatar that fails, leaves or is hidden keeps the line until the next session (a reconnect or a wake), which starts
+    without it.
 - **Accounting.** While the avatar speaks a reply, its PCM goes only to the avatar; what the call counts as played
   (the insertion gate's `playEnd`, the echo tail) is counted as the avatar's audio is relayed to the app (`speakOut`,
   the one place every speech source counts). The start of the speech for the barge-in rule's settle window (#29002)
