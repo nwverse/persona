@@ -164,19 +164,13 @@
     }
   },
   "conversation.composer-actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/chat/Composer.tsx",
-        "web/src/views/chat/ComposerField.tsx",
-        "web/src/views/chat/CollapsibleComposer.tsx",
         "web/src/views/chat/ComposerPanel.tsx",
-        "web/src/views/chat/ComposerDictation.tsx",
-        "web/src/views/chat/ContextMeter.tsx",
-        "web/src/views/chat/PickerMenu.tsx",
-        "web/src/views/chat/AssistantComposerPanel.tsx",
-        "web/src/views/chat/AssistantModelPanel.tsx",
-        "web/src/core/ChatSlots.tsx"
+        "web/src/views/chat/ComposerPinnedTool.tsx",
+        "web/src/views/chat/ContextMeter.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chat/ChatView.swift",
@@ -293,13 +287,12 @@
     }
   },
   "conversation.message-footer": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/chat/MessageActions.tsx",
-        "web/src/views/chat/Messages.tsx",
-        "web/src/views/chat/ActionRow.tsx",
-        "web/src/views/chat/ReplyBar.tsx"
+        "web/src/views/chat/ReplyBar.tsx",
+        "web/src/views/chat/ReplyTranslationButton.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chat/ChatView.swift",
@@ -338,16 +331,11 @@
     }
   },
   "conversation.message-selection": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/chat/Picking.tsx",
         "web/src/views/chat/CommentBar.tsx",
-        "web/src/views/chat/CommentBarOverlay.tsx",
-        "web/src/views/chat/CommentMarks.tsx",
-        "web/src/views/chat/QuotePreview.tsx",
-        "web/src/text-lookup/popover.tsx",
-        "web/src/text-lookup/host.tsx"
+        "web/src/views/chat/PinnedMessagePanel.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chat/MessageMenu.swift"
@@ -615,15 +603,10 @@
     }
   },
   "files.preview-surface": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/session/PreviewPanel.tsx",
-        "web/src/views/session/files/FileView.tsx",
-        "web/src/views/session/files/HtmlPreview.tsx",
-        "web/src/views/session/files/CodeEditor.tsx",
-        "web/src/views/session/files/ArchiveView.tsx",
-        "web/src/views/chat/FileImagePreview.tsx"
+        "web/src/views/session/files/FileView.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chat/FileViewer.swift",
@@ -693,15 +676,13 @@
     }
   },
   "inbox.list-toolbar-and-selection": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/inbox/Inbox.tsx",
-        "web/src/views/inbox/InboxList.tsx",
         "web/src/views/inbox/InboxFolders.tsx",
-        "web/src/views/inbox/InboxScopes.tsx",
-        "web/src/views/inbox/InboxTaskDialogsHost.tsx",
-        "web/src/views/inbox/InboxHistory.tsx"
+        "web/src/views/inbox/InboxList.tsx",
+        "web/src/views/inbox/InboxScopes.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Inbox/InboxView.swift",
@@ -817,7 +798,7 @@
     }
   },
   "navigation.mobile-tab-bar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/PhoneTabBar.tsx"
@@ -836,16 +817,13 @@
     }
   },
   "navigation.sidebar-conversation-content": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/Sidebar.tsx",
-        "web/src/views/SidebarRows.tsx",
-        "web/src/views/SidebarSpaces.tsx",
-        "web/src/views/SidebarDirections.tsx",
-        "web/src/views/SidebarDirectionContents.tsx",
-        "web/src/views/SidebarRowHoverCard.tsx",
-        "web/src/views/SidebarTree.tsx"
+        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/SidebarDisplayControls.tsx",
+        "web/src/views/SidebarRail.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Assistant/AssistantSidebar.swift",
@@ -891,13 +869,14 @@
     }
   },
   "navigation.sidebar-header": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/Sidebar.tsx",
-        "web/src/views/AssistantSwitcher.tsx",
         "web/src/views/AssistantSwitcherMenu.tsx",
-        "web/src/views/SidebarResize.tsx"
+        "web/src/views/Sidebar.tsx",
+        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/SidebarFullscreenButton.tsx",
+        "web/src/views/SidebarRail.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Assistant/AssistantSidebar.swift",
