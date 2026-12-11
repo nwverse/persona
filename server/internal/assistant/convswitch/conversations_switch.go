@@ -734,6 +734,11 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 	}
 	target := item.Target
 	target.PermissionMode = permission
+	if batch.Fallback != nil && proto.IsAgyAccountLauncher(current.Launcher) &&
+		!s.host.Models().AgyFallbackStillAllowed(ctx, current.Machine, target.Launcher) {
+		item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the Antigravity account fallback is no longer enabled"
+		return true
+	}
 	if level := s.host.Models().ExecDecl(ctx).ClassifySwitch(current, target); !item.FreshSegment && level != models.SwitchHandoff {
 		return s.runConversationSwitchInPlace(ctx, item, level)
 	}

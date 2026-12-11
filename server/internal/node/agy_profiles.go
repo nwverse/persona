@@ -20,7 +20,7 @@ import (
 const (
 	agyProfileDir      = "agy-profiles"
 	agyProfileRegistry = "profiles.json"
-	agyProfileSource   = "agy-profile"
+	agyProfileSource   = proto.AgyProfileSource
 	agyProfilePrefix   = "agy@"
 )
 
@@ -50,7 +50,7 @@ func validNodeLauncherName(name string) bool {
 	return shellcmd.NameRe.MatchString(name)
 }
 
-func agyProfileScope(id string) string { return agyProfileSource + ":" + id }
+func agyProfileScope(id string) string { return proto.AgyProfileUsageSource(proto.AgyProfileID(id)) }
 
 func openAgyProfileRegistry(home string, create bool) (*os.Root, error) {
 	if !filepath.IsAbs(home) {
@@ -123,7 +123,11 @@ func readAgyProfiles(root *os.Root) ([]agyProfile, error) {
 }
 
 func writeAgyProfiles(root *os.Root, profiles []agyProfile) error {
-	const stage = ".profiles.json.tmp"
+	return writeAgyProfileFile(root, agyProfileRegistry, profiles)
+}
+
+func writeAgyProfileFile(root *os.Root, name string, value any) error {
+	stage := "." + name + ".tmp"
 	if err := root.Remove(stage); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -134,14 +138,14 @@ func writeAgyProfiles(root *os.Root, profiles []agyProfile) error {
 	defer root.Remove(stage)
 	enc := json.NewEncoder(file)
 	enc.SetIndent("", "  ")
-	err = enc.Encode(profiles)
+	err = enc.Encode(value)
 	if err == nil {
 		err = file.Sync()
 	}
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	return root.Rename(stage, agyProfileRegistry)
+	return root.Rename(stage, name)
 }
 
 func lockAgyProfiles(root *os.Root, name string) (*os.File, error) {
@@ -190,6 +194,13 @@ func AddAgyProfile(home, id, name string, priority int) error {
 
 // RemoveAgyProfile unregisters a profile. Purge also removes its local data.
 func RemoveAgyProfile(home, id string, purge bool) error {
+	if purge {
+		return removeAgyProfile(home, id, func(root *os.Root, id string) error { return root.RemoveAll(id) })
+	}
+	return removeAgyProfile(home, id, nil)
+}
+
+func removeAgyProfile(home, id string, cleanup func(*os.Root, string) error) error {
 	if !validAgyProfileID(id) {
 		return errors.New("agy-profile: invalid profile ID")
 	}
@@ -217,16 +228,11 @@ func RemoveAgyProfile(home, id string, purge bool) error {
 		if err := writeAgyProfiles(root, slices.Delete(profiles, index, index+1)); err != nil {
 			return err
 		}
-	} else if !purge {
+	} else if cleanup == nil {
 		return errors.New("agy-profile: unknown profile")
 	}
-	if purge {
-		if _, err := root.Lstat(id); errors.Is(err, os.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		return root.RemoveAll(id)
+	if cleanup != nil {
+		return cleanup(root, id)
 	}
 	return nil
 }

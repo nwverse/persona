@@ -923,6 +923,7 @@ func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, e
 						windows = map[string]int{}
 					}
 					windows[strings.ToLower(id)] = w
+					models[len(models)-1].ContextWindow = w
 					break
 				}
 			}

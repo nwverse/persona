@@ -8,6 +8,25 @@ import (
 
 type AgyProfileID string
 
+const AgyProfileSource = "agy-profile"
+
+func IsAgyAccountLauncher(name string) bool {
+	return name == "agy" || strings.HasPrefix(name, "agy@")
+}
+
+func AgyProfileUsageSource(id AgyProfileID) string {
+	return AgyProfileSource + ":" + string(id)
+}
+
+func (l Launcher) IsAgyProfile() bool {
+	return l.Source == AgyProfileSource && l.Agent == "agy" && l.BaseURL == "" && l.ProfileID != "" &&
+		l.Name == "agy@"+string(l.ProfileID) && l.QuotaScope == AgyProfileUsageSource(l.ProfileID)
+}
+
+func ActiveAgySession(s *Session) bool {
+	return IsAgyAccountLauncher(s.Launcher) && (s.Starting || s.Status == StatusWorking) && !s.IsDeleted()
+}
+
 type Launcher struct {
 	Name string `json:"name"`
 	// QuotaScope is the opaque execution account instance advertised by the node.
@@ -276,9 +295,10 @@ type ModelPrice struct {
 
 // AgentModel is one model of the list: Claude Code's initialize, Codex's model/list.
 type AgentModel struct {
-	ID          string `json:"id"` // what --model takes (Claude's aliases too: opus, sonnet…)
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	ID            string `json:"id"` // what --model takes (Claude's aliases too: opus, sonnet…)
+	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
+	ContextWindow int    `json:"context_window,omitempty"`
 	// Resolved: the model an alias stands for with this launcher's settings (opus → its model id).
 	Resolved string `json:"resolved,omitempty"`
 	// ResolvedOffered: the gateway's own catalog also lists Resolved verbatim as a selectable ID.

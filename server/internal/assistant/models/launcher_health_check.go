@@ -830,6 +830,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 // (ResolveLaunch: New Agent, tasks, the assistant's agent_start), which says it ran this one instead and why: no
 // launcher is swapped unsaid.
 func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, list []proto.Launcher) string {
+	if proto.IsAgyAccountLauncher(name) {
+		return ""
+	}
 	now := time.Now()
 	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
 		return ""
@@ -839,7 +842,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	for _, l := range list {
-		if l.Name == name || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
+		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
 		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {

@@ -239,7 +239,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if agent == "" && rec != nil {
 		agent = rec.Agent
 	}
-	agyModel := (agent == "agy" || launcher == "agy") && r.Model != ""
+	agyModel := (agent == "agy" || proto.IsAgyAccountLauncher(launcher)) && r.Model != ""
 	if agyModel {
 		families = []string{"model:" + strings.ToLower(r.Model)}
 	}
@@ -773,7 +773,7 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 	if (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) && sess.LastText != "" && sess.Model != "" {
 		if text, _ := c.host.LatestTurnError(sess); text == "" {
 			c.ClearModelCapacityCooldown(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model, sess.UpdatedAt)
-			if sess.Agent == "agy" || sess.Launcher == "agy" {
+			if sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher) {
 				if h, found := c.LauncherHealth(ctx, machine, sess.Launcher); found && h.Kind == ErrKindUsageLimit && sess.UpdatedAt.After(h.CheckedAt) {
 					if _, blocked := h.AgyModelQuota(sess.Model); blocked {
 						c.RecordHealth(ctx, machine, sess.Launcher, HealthResult{Ok: true, Agent: "agy", Model: sess.Model, Scope: cmp.Or(sess.QuotaScope(), h.QuotaScope), Source: HealthSourceSession, At: sess.UpdatedAt})
@@ -802,7 +802,7 @@ func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine stri
 	}
 	now := time.Now()
 	res := HealthResult{Err: lim.TurnError, Agent: sess.Agent, Model: sess.Model, Scope: sess.QuotaScope(), Source: HealthSourceSession, Kind: ErrKindUsageLimit}
-	agy := sess.Agent == "agy" || sess.Launcher == "agy"
+	agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher)
 	if agy {
 		res.At = lim.UpdatedAt
 	}

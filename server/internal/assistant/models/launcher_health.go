@@ -1367,7 +1367,7 @@ func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher stri
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
 	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		return sess.QuotaScope() == "" && sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit &&
-			sess.TurnError != "" && (sess.Agent == "agy" || launcher == "agy" || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
+			sess.TurnError != "" && (sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher) || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
 			(!ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
 	})
 	for _, sess := range limited {
