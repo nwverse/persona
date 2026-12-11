@@ -7,6 +7,15 @@ public struct UIPlacementHello: Decodable, Sendable {
     public static let invalidationType = "ui_placements_changed"
     public static let path = "/api/v1/navigation/placements"
 
+    public static func privatePath(_ manager: UIPlacementManagerID) throws -> String {
+        let id = manager.rawValue
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard !id.isEmpty, id != ".", id != "..", let segment = id.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        return "/api/v1/managers/\(segment)/navigation/placements"
+    }
+
     public let owner: UIPlacementOwnerRef?
     public let advertisesPlacements: Bool
     public var canRead: Bool { owner != nil && advertisesPlacements }
@@ -30,8 +39,8 @@ public struct UIPlacementHello: Decodable, Sendable {
     }
 }
 
-/// Per-pairing placement state for one native region. The last good projection stays usable for the same
-/// public owner while it is offline. Editing requires both a current snapshot and a writer for that pairing.
+/// Per-pairing placement state for the regions owned by one layout. The last good projection stays usable for the same
+/// owner while it is offline. Editing requires both a current snapshot and a writer for that pairing.
 @MainActor @Observable
 public final class UIPlacementReader {
     public typealias Read = @MainActor () async throws -> Data
@@ -72,51 +81,89 @@ public final class UIPlacementReader {
         }
     }
 
-    public private(set) var projection: UIPlacementProjection?
+    public var projection: UIPlacementProjection? { projection(in: defaultRegion) }
+    private var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
     @ObservationIgnored public var onProjectionChanged: (() -> Void)?
     @ObservationIgnored public var onEditorChanged: (() -> Void)?
+    private var hasCurrentProjection = false
     private var status: Status = .loading {
-        didSet { if oldValue != status { onEditorChanged?() } }
+        didSet {
+            switch status {
+            case .legacyHub, .unavailable, .readOnly:
+                if hasCurrentProjection { hasCurrentProjection = false }
+            case .ready:
+                if !hasCurrentProjection { hasCurrentProjection = true }
+            case .loading, .saving:
+                break
+            }
+            if oldValue != status { onEditorChanged?() }
+        }
     }
     private var feedback: Feedback? {
         didSet { if oldValue != feedback { onEditorChanged?() } }
     }
-    private var entries: [UIPlacementID: UIPlacementProjection.EditEntry] = [:]
+    private var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
     @ObservationIgnored private var owner: UIPlacementOwnerRef?
     @ObservationIgnored private var document: Document?
     @ObservationIgnored private var read: Read?
     @ObservationIgnored private var write: Write?
     @ObservationIgnored private var canRead = false
     @ObservationIgnored private var refresh: Task<Void, Never>?
+    @ObservationIgnored private var save: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pendingRevision: UIPlacementRevision?
-    @ObservationIgnored private var reconnectedWhileSaving = false
+    @ObservationIgnored private var readAfterSave = false
     private let scope: AppleUIPlacementScope
-    private let region: UIPlacementRegion
+    private let defaultRegion: UIPlacementRegionID
+    private let regions: [UIPlacementRegion]
 
-    public init(scope: AppleUIPlacementScope, region: UIPlacementRegion) {
+    public convenience init(scope: AppleUIPlacementScope, region: UIPlacementRegion) {
+        self.init(scope: scope, region: region, additionalRegions: [])
+    }
+
+    public init(scope: AppleUIPlacementScope, region: UIPlacementRegion, additionalRegions: [UIPlacementRegion]) {
         self.scope = scope
-        self.region = region
+        defaultRegion = region.id
+        regions = [region] + additionalRegions
+    }
+
+    public func projection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        projections[region]
+    }
+
+    /// A surface that falls back to native placement when editing is unavailable can use the current projection.
+    public func currentProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        hasCurrentProjection ? projection(in: region) : nil
     }
 
     @discardableResult
-    public func hello(_ hello: UIPlacementHello, write: Write? = nil, read: @escaping Read) -> Task<Void, Never>? {
+    public func hello(_ hello: UIPlacementHello, privateManager: UIPlacementManagerID? = nil,
+                      write: Write? = nil, read: @escaping Read) -> Task<Void, Never>? {
+        let target = hello.owner.map { publicOwner in
+            privateManager.map {
+                UIPlacementOwnerRef(kind: .assistantPrivate, hubScope: publicOwner.hubScope, managerId: $0)
+            } ?? publicOwner
+        }
+        // A full-access hello identifies the Hub even if its public owner is offline. The private route
+        // negotiates support with the addressed assistant independently.
+        let supported = privateManager == nil ? hello.canRead : target != nil
         refresh?.cancel()
-        let sameOwner = owner == hello.owner
-        if !sameOwner { install(nil) }
-        owner = hello.owner
+        let sameOwner = owner == target
+        if !sameOwner { reset() }
+        owner = target
         self.read = owner == nil ? nil : read
         self.write = owner == nil ? nil : write
-        canRead = hello.canRead
-        if sameOwner, status == .saving, hello.canRead {
-            reconnectedWhileSaving = true
+        canRead = supported
+        if sameOwner, status == .saving, canRead {
+            readAfterSave = true
             return nil
         }
+        save?.cancel()
         generation += 1
         pendingRevision = nil
-        reconnectedWhileSaving = false
+        readAfterSave = false
         feedback = nil
-        if hello.canRead { return reread() }
+        if canRead { return reread() }
         status = owner != nil ? .unavailable : hello.advertisesPlacements ? .readOnly : .legacyHub
         return nil
     }
@@ -136,23 +183,29 @@ public final class UIPlacementReader {
 
     public func reset() {
         refresh?.cancel()
+        save?.cancel()
+        refresh = nil
+        save = nil
         generation += 1
         owner = nil
         read = nil
         write = nil
         canRead = false
         pendingRevision = nil
-        reconnectedWhileSaving = false
+        readAfterSave = false
         feedback = nil
         install(nil)
+        if hasCurrentProjection { hasCurrentProjection = false }
         status = .loading
     }
 
-    public func editor(for id: UIPlacementID) -> Editor {
-        let entry = entries[id]
-        return Editor(status: status == .ready && (entry == nil || write == nil) ? .readOnly : status,
-                      visibility: projection?.entries.first { $0.id == id }?.visibility,
-                      hasOverride: entry?.hasOverride == true,
+    public func editor(for id: UIPlacementID? = nil, in region: UIPlacementRegionID? = nil) -> Editor {
+        let region = region ?? defaultRegion
+        let editable = entries[region]
+        let entry = id.flatMap { editable?[$0] }
+        return Editor(status: status == .ready && (write == nil || (id != nil && entry == nil)) ? .readOnly : status,
+                      visibility: id.flatMap { projection(in: region)?.visibility(of: $0) },
+                      hasOverride: id == nil ? editable?.values.contains(where: \.hasOverride) == true : entry?.hasOverride == true,
                       canRetry: status == .unavailable && canRead,
                       feedback: feedback)
     }
@@ -163,10 +216,17 @@ public final class UIPlacementReader {
         reread()
     }
 
-    public func edit(_ edit: Edit, entry id: UIPlacementID) async {
-        guard status == .ready, let write, let read, let document, let entry = entries[id] else { return }
+    /// A library change can change the recommendation without changing the layout revision.
+    public func recommendationChanged() {
+        guard canRead else { return }
+        if status == .saving { readAfterSave = true } else { reread() }
+    }
+
+    public func edit(_ edit: Edit, entry id: UIPlacementID, in region: UIPlacementRegionID? = nil) async {
+        let region = region ?? defaultRegion
+        guard status == .ready, let document, let entry = entries[region]?[id] else { return }
         let layout = document.layout
-        let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region.id, id: id)
+        let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
         let operations: [UIPlacementOp]
         switch edit {
         case .setVisibility(let visibility):
@@ -185,46 +245,77 @@ public final class UIPlacementReader {
             operations = [.clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))]
         }
 
+        await apply(operations)
+    }
+
+    /// Clears this device's visibility choices while preserving the accepted bindings and the other scopes.
+    public func restoreDefaults(in region: UIPlacementRegionID) async {
+        guard status == .ready, let entries = entries[region] else { return }
         let generation = self.generation
-        let patch = UIPlacementPatch(owner: layout.owner, revision: layout.revision, operations: operations)
+        let ids = entries.keys.filter { entries[$0]?.hasOverride == true }.sorted { $0.rawValue < $1.rawValue }
+        // The protocol accepts 64 operations per PATCH. Saved prompt libraries may be larger.
+        let limit = 64
+        for start in stride(from: 0, to: ids.count, by: limit) {
+            let batch = ids[start..<min(start + limit, ids.count)]
+            await apply(batch.map { id in
+                let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
+                return .clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))
+            })
+            guard self.generation == generation, status == .ready, feedback == nil else { return }
+        }
+    }
+
+    private func apply(_ operations: [UIPlacementOp]) async {
+        guard !operations.isEmpty, status == .ready, let write, let read, let document else { return }
+        let generation = self.generation
+        let patch = UIPlacementPatch(owner: document.layout.owner, revision: document.layout.revision, operations: operations)
         feedback = nil
         status = .saving
+        let task = Task {
+            await commit(patch, recommendation: document.recommendation, generation: generation, read: read, write: write)
+            if generation == self.generation { save = nil }
+        }
+        save = task
+        await task.value
+    }
+
+    private func commit(_ patch: UIPlacementPatch, recommendation: UIPlacementRecommendation, generation: Int,
+                        read: Read, write: Write) async {
         do {
+            try Task.checkCancellation()
             let data = try await write(patch)
-            let answer = try await snapshot(data, for: layout.owner, using: document.recommendation)
-            guard generation == self.generation else { return }
+            let answer = try await snapshot(data, for: patch.owner, using: recommendation)
+            guard generation == self.generation, !Task.isCancelled else { return }
             install(answer)
             status = .ready
         } catch {
-            guard generation == self.generation else { return }
+            guard generation == self.generation, !Task.isCancelled else { return }
             if let failure = error as? HTTPFailure, failure.requiresReread {
                 // Write conflicts require a fresh GET, followed by another explicit choice from the user.
                 pendingRevision = nil
-                reconnectedWhileSaving = false
+                readAfterSave = false
                 do {
                     let data = try await read()
-                    let answer = try await snapshot(data, for: layout.owner)
-                    guard generation == self.generation else { return }
+                    let answer = try await snapshot(data, for: patch.owner)
+                    guard generation == self.generation, !Task.isCancelled else { return }
                     install(answer)
                     status = .ready
                     feedback = .conflict
                 } catch {
-                    guard generation == self.generation else { return }
-                    status = .unavailable
+                    guard generation == self.generation, !Task.isCancelled else { return }
+                    status = Self.readFailure(error)
                 }
-            } else if let failure = error as? HTTPFailure, failure.status == 503 {
-                status = .unavailable
-            } else if let failure = error as? HTTPFailure, failure.status == 403 {
-                status = .readOnly
+            } else if let failure = error as? HTTPFailure, [403, 404, 405, 503].contains(failure.status) {
+                status = Self.readFailure(failure)
             } else {
                 status = .ready
                 feedback = .saveFailed
             }
         }
         let revision = pendingRevision
-        let needsRead = reconnectedWhileSaving || (revision != nil && revision != self.document?.layout.revision)
+        let needsRead = readAfterSave || (revision != nil && revision != self.document?.layout.revision)
         pendingRevision = nil
-        reconnectedWhileSaving = false
+        readAfterSave = false
         if needsRead { reread() }
     }
 
@@ -244,19 +335,27 @@ public final class UIPlacementReader {
                 self.status = .ready
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.status = .unavailable
+                self?.status = Self.readFailure(error)
             }
         }
         refresh = task
         return task
     }
 
+    private static func readFailure(_ error: Error) -> Status {
+        switch (error as? HTTPFailure)?.status {
+        case 403: .readOnly
+        case 404, 405: .legacyHub
+        default: .unavailable
+        }
+    }
+
     private func install(_ answer: Snapshot?) {
         document = answer?.document
         entries = answer?.entries ?? [:]
-        let value = answer?.projection
-        guard value != projection else { return }
-        projection = value
+        let value = answer?.projections ?? [:]
+        guard value != projections else { return }
+        projections = value
         onProjectionChanged?()
     }
 
@@ -267,18 +366,18 @@ public final class UIPlacementReader {
 
     private struct Snapshot: Sendable {
         let document: Document
-        let projection: UIPlacementProjection
-        let entries: [UIPlacementID: UIPlacementProjection.EditEntry]
+        let projections: [UIPlacementRegionID: UIPlacementProjection]
+        let entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]]
     }
 
     private func snapshot(_ data: Data, for owner: UIPlacementOwnerRef,
                           using recommendation: UIPlacementRecommendation? = nil) async throws -> Snapshot {
-        try await Self.decode(data, for: owner, using: recommendation, scope: scope, region: region)
+        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions)
     }
 
     @concurrent private static func decode(_ data: Data, for owner: UIPlacementOwnerRef,
                                            using recommendation: UIPlacementRecommendation?, scope: AppleUIPlacementScope,
-                                           region: UIPlacementRegion) async throws -> Snapshot {
+                                           regions: [UIPlacementRegion]) async throws -> Snapshot {
         let document: Document
         if let recommendation {
             let receipt = try JSON.decoder.decode(UIPlacementReceipt.self, from: data)
@@ -289,10 +388,14 @@ public final class UIPlacementReader {
         guard document.layout.owner == owner, !document.layout.revision.rawValue.isEmpty else {
             throw CocoaError(.coderInvalidValue)
         }
-        let projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
-                                               scope: scope, region: region)
-        let entries = UIPlacementProjection.editEntries(layout: document.layout, recommendation: document.recommendation,
-                                                        scope: scope, region: region)
-        return Snapshot(document: document, projection: projection, entries: entries)
+        var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
+        var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
+        for region in regions {
+            projections[region.id] = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+                                                           scope: scope, region: region)
+            entries[region.id] = UIPlacementProjection.editEntries(layout: document.layout, recommendation: document.recommendation,
+                                                                  scope: scope, region: region)
+        }
+        return Snapshot(document: document, projections: projections, entries: entries)
     }
 }

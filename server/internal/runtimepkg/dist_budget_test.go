@@ -486,7 +486,22 @@ func TestDistBudget(t *testing.T) {
 	// The OpenCode 2.x ACP startup/permission-ask fix (#29327) grows the packed acp.js and companion.js lib files
 	// (its test files are not packed) by 774 B (452,774 B -> 453,548 B), measured at main tip 365fe8f78a with the
 	// releasecheck tag and the module-pinned Go toolchain (issue #29350).
-	const budget = 453_548
+	// Main at 296342a39 measured 453,936 B after later runtime merges, and #29416 adds 58 B. Preserving a
+	// current_mode_update observed during an explicit set_mode request adds 95 B packed; the union measures
+	// 454,089 B after merging main b71868653. Raise the ceiling to that size rather than weakening the check.
+	// Counting a Swarm coordinator's running workers as live work for the agy prompt watchdog and the stalled-worker
+	// replacement in `integrations/antigravity/lib/runtime.js` (#29258) adds 441 B packed (454,089 B -> 454,530 B),
+	// measured after merging main 0ec0fb6d02.
+	// Adding strict `isInboxPersonaMcpEnvelope` verification with three-channel (`rawInput`/`input`/`args`) parity
+	// in `integrations/antigravity/lib/{inbox-policy,runtime}.js` (preventing Inbox `bypassPermissions` from
+	// misclassifying verified Persona MCP envelopes as shell commands on `kind: "execute"` while validating
+	// `agy 1.5.29` `toolCall.args` consistently across Inbox and Guest gates) measures 454,907 B packed on main
+	// b9c15936bd (+404 B over clean base 454,503 B; +377 B over the 454,530 B ceiling, Go 1.27.1).
+	// Distinguishing the same-value set_mode acknowledgement echo from a differing native mode update and keeping
+	// the requested explicit mode across a real drift in `integrations/antigravity/lib/runtime.js` (regression of
+	// #29431) adds 101 B packed on clean main 99e83f91dc (454,826 B -> 454,927 B, Go 1.27.1). The previous ceiling
+	// had 81 B of headroom, so raise it by the measured 20 B rather than weakening the check.
+	const budget = 454_927
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

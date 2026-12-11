@@ -17,6 +17,7 @@ import {
   TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
+import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
 import { setSidebarUsageMode, setUsageAlertAt, SIDEBAR_USAGE_MODES, USAGE_ALERT_STEP } from "../../lib/sidebar-usage-settings";
 import { setSidebarIconMode, useSidebarIconMode } from "../../lib/sidebar-icons";
@@ -46,7 +47,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { AgentIconPreview, PhoneNavPreviews, ReplyHighlightPreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { AgentIconPreview, PhoneNavPreviews, ReplyHighlightPreview, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
@@ -152,6 +153,20 @@ export function RecentChatsRow() {
     <Row label={t("ui-look.recent_chats")} hint={t("ui-look.recent_chats_hint")} wrapHint stackOnNarrow anchor="recent-chats">
       <Segmented label={t("ui-look.recent_chats")} value={String(count)} options={RECENT_COUNTS.map((n) => ({ v: String(n), label: String(n) }))} onChange={(v) => setRecentCount(Number(v))} />
     </Row>
+  );
+}
+
+export function SidebarConversationTreeRow() {
+  const enabled = useSidebarConversationTreeEnabled();
+  const label = t("ui-look.sidebar_conversation_tree");
+  const hintId = useId();
+  return (
+    <div>
+      <Row label={label} hint={t("ui-look.sidebar_conversation_tree_hint")} hintId={hintId} wrapHint wrapLabel anchor="sidebar-conversation-tree">
+        <Switch on={enabled} onChange={writeSidebarConversationTreeEnabled} label={label} describedBy={hintId} />
+      </Row>
+      <SidebarConversationTreePreview enabled={enabled} />
+    </div>
   );
 }
 

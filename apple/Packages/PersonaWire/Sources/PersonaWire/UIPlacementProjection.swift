@@ -29,12 +29,23 @@ public struct UIPlacementRegion: Sendable {
     public let id: UIPlacementRegionID
     public let entries: Set<UIPlacementID>
     public let variants: Set<UIPlacementVariantID>
+    private let acceptsEntry: @Sendable (UIPlacementID) -> Bool
 
     public init(id: UIPlacementRegionID, entries: Set<UIPlacementID>, variants: Set<UIPlacementVariantID> = []) {
         self.id = id
         self.entries = entries
         self.variants = variants
+        acceptsEntry = { entries.contains($0) }
     }
+
+    init(id: UIPlacementRegionID, acceptsEntry: @escaping @Sendable (UIPlacementID) -> Bool) {
+        self.id = id
+        entries = []
+        variants = []
+        self.acceptsEntry = acceptsEntry
+    }
+
+    func contains(_ id: UIPlacementID) -> Bool { acceptsEntry(id) }
 }
 
 /// A host's projection of one region. The accepted sheets determine placement. The recommendation only
@@ -44,22 +55,37 @@ public struct UIPlacementProjection: Equatable, Sendable {
         public let id: UIPlacementID
         public let visibility: UIPlacementVisibility
         public let group: String?
+        public let deviceVisibility: UIPlacementVisibility?
     }
 
     public let entries: [Entry]
+    public let pinnedDeviceEntries: [UIPlacementID]
     public let limit: Int?
     public let variant: UIPlacementVariantID?
 
+    public func visibility(of id: UIPlacementID) -> UIPlacementVisibility? {
+        entries.first { $0.id == id }?.visibility
+    }
+
+    /// The explicit visibility choice written for this device scope.
+    public func deviceVisibility(of id: UIPlacementID) -> UIPlacementVisibility? {
+        entries.first { $0.id == id }?.deviceVisibility
+    }
+
     public init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
                 scope: AppleUIPlacementScope, region: UIPlacementRegion) {
-        let accepted = scope.buckets(layout.baseline, in: region.id) + scope.buckets(layout.overrides, in: region.id)
+        let overrides = scope.buckets(layout.overrides, in: region.id)
+        let accepted = scope.buckets(layout.baseline, in: region.id) + overrides
+        let local = Self.combine(overrides.filter { $0.scope.rawValue == scope.rawValue })
         let available = Set(Self.combine(scope.buckets(recommendation.baseline, in: region.id)).filter(scope.implements).map(\.id))
         entries = Self.combine(accepted).compactMap { entry in
-            guard region.entries.contains(entry.id), available.contains(entry.id), scope.implements(entry),
+            guard region.contains(entry.id), available.contains(entry.id), scope.implements(entry),
                   let visibility = entry.visibility else { return nil }
             if case .unknown = visibility { return nil }
-            return Entry(id: entry.id, visibility: visibility, group: entry.binding?.group)
+            let deviceVisibility = local.first { $0.id == entry.id }?.visibility
+            return Entry(id: entry.id, visibility: visibility, group: entry.binding?.group, deviceVisibility: deviceVisibility)
         }
+        pinnedDeviceEntries = entries.compactMap { $0.deviceVisibility == .pinned ? $0.id : nil }
         limit = accepted.reversed().lazy.compactMap(\.limit).first
         variant = accepted.reversed().lazy.compactMap(\.variant).first(where: region.variants.contains)
     }
@@ -76,7 +102,7 @@ public struct UIPlacementProjection: Equatable, Sendable {
         let local = overrides.first { $0.scope.rawValue == scope.rawValue }?.entries ?? []
         let available = combine(scope.buckets(recommendation.baseline, in: region.id))
         var entries: [UIPlacementID: EditEntry] = [:]
-        for entry in available where region.entries.contains(entry.id) && scope.implements(entry) {
+        for entry in available where region.contains(entry.id) && scope.implements(entry) {
             let visibility = local.first { $0.id == entry.id }?.visibility
             if case .unknown? = visibility { continue }
             let requiresAdoption = !accepted.contains(entry.id)

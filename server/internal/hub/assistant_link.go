@@ -751,7 +751,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 // placedFor is hello's placement for manager id, which acts only on the machines it owns (#5760, ownership.go): the
 // machines it owns, the hub's default machine when it owns that one (else its first own one, a local one first; ""
 // with none), and the launchers of its own machines only. Its manager.json's assistant.machine goes over that only
-// when it names one of them (assistant/ownconfig.go).
+// when it names one of them (assistant/ownconfig).
 func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hello {
 	own := []string{}
 	for _, mid := range hello.Assistant.Machines {

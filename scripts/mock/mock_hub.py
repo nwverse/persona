@@ -389,6 +389,7 @@ def mock_workspaces():
 # GET /api/v1/machines/{mid}/doctor and POST …/doctor/fix: the report `personad node doctor` prints, as the hub relays it.
 #   MOCK_TOKENS=none (a hub without per-machine token usage: no card tokens, the usage route 404s) | empty (nothing ran)
 #               | lopsided (the server ran nearly everything, the others a thousandth as much)
+#               | older-ranges (usage/projects' ranges without their machines and agents: a hub before #29451)
 #   MOCK_DOCTOR=healthy (default) | stale (hooks and MCP files out of date, "Repair" puts them right) | broken (node.sock gone)
 #                | mixed (stale files, the user's own PermissionRequest hook, no runtime.sock) | old (the node has no such method)
 #                | error (the check fails) | slow (the check takes MOCK_DOCTOR_SECONDS, default 3)
@@ -601,6 +602,62 @@ def metric_latest(mid):
     if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
         out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
+
+
+def machine_resources():
+    """GET /api/v1/assistant/machine-resources (#29570): each computer's load now, from the samples /metrics draws, and
+    the placement recommendations the hub ranks: the eligible computers first (more free memory, then a lower load per
+    core), then the ones it would not put work on, each with why. Summaries and reasons in the hub's words (Chinese,
+    as the mock's other answers). MOCK_RESOURCES=none: a hub before the route (404)."""
+    def gb(n):
+        return f"{n / GB:.1f} GB"
+    machines, ranked, out = [], [], []
+    for m in MACHINES:
+        mid = m["id"]
+        if not kept(mid):
+            continue
+        lat, sys_ = metric_latest(mid), SYSTEMS.get(mid, {})
+        cores = sys_.get("cores")
+        online = bool(m["online"] and lat)
+        working = sum(1 for x in SESSIONS if x.get("machine_id") == mid and x.get("status") == "working")
+        mem_total = lat["mem_total"] if lat else sys_.get("memory")
+        mem_free = (lat["mem_total"] - lat["mem_used"]) if lat else None
+        summary = {"id": mid, "name": m["name"], "state": "online" if online else "offline", "online": online,
+                   "os": sys_.get("os"), "arch": sys_.get("arch"), "cores": cores,
+                   "cpu_busy_percent": lat["cpu"] if lat else None, "load_1m": lat["load"] if lat else None,
+                   "memory_available_bytes": mem_free, "memory_total_bytes": mem_total,
+                   "disk_free_bytes": (lat["disk_total"] - lat["disk_used"]) if lat else None, "disk_total_bytes": lat["disk_total"] if lat else None,
+                   "rx_bytes_per_sec": lat["net_rx"] if lat else None, "tx_bytes_per_sec": lat["net_tx"] if lat else None,
+                   "sample_age_seconds": 4 if lat else None, "working_agents": working if online else None,
+                   "failing_launchers": [], "is_hub": mid == "server"}
+        machines.append(summary)
+        per_core = (lat["load"] / cores) if lat and cores else None
+        headroom = {"memory_available_bytes": mem_free, "memory_total_bytes": mem_total, "working_agents": working,
+                    "cores": cores, "load_1m": lat["load"] if lat else None,
+                    "load_per_core": round(per_core, 2) if per_core is not None else None}
+        why = []
+        if not online:
+            why.append({"key": "offline", "reason": "电脑离线，连不上"})
+        else:
+            if lat["cpu"] >= 90 or (per_core or 0) >= 1.5:
+                why.append({"key": "load_per_core", "reason": f"负载太高：每核 {per_core:.1f}（上限 1.5），CPU {lat['cpu']:.0f}%",
+                            "args": {"load": f"{per_core:.1f}", "limit": "1.5"}})
+            if mem_free is not None and mem_free < 8 * GB:
+                why.append({"key": "min_memory", "reason": f"可用内存 {gb(mem_free)}，低于 8.0 GB",
+                            "args": {"available": gb(mem_free), "limit": "8.0 GB"}})
+        rec = {"machine_id": mid, "name": m["name"], "eligible": not why, "is_hub": mid == "server",
+               "headroom": headroom if online else None}
+        if why:
+            rec["summary"] = "暂不建议：" + "；".join(w["reason"] for w in why)
+            rec["exclusions"] = why
+        else:
+            rec["summary"] = f"可用内存 {gb(mem_free)}，每核负载 {per_core:.1f}，{working} 个 Agent 在跑"
+        ranked.append((not rec["eligible"], -(mem_free or 0), per_core or 0, rec))
+    for i, (_, _, _, rec) in enumerate(sorted(ranked, key=lambda x: x[:3])):
+        if rec["eligible"]:
+            rec["rank"] = i + 1
+        out.append(rec)
+    return {"machines": machines, "recommendations": out, "complete": True, "excluded_count": 0}
 
 
 def machine_metrics(mid, span, step):
@@ -902,7 +959,15 @@ def usage_projects():
                      "tokens": per[key]}
                     for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
         projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
-        ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
+        # the same range by machine and by agent (#29451), the hours' shares, largest first
+        weights = {m["id"]: USAGE_SCALE[m["id"]] for m in MACHINES if m["id"] in USAGE_SCALE}
+        all_w = sum(weights.values()) or 1
+        machines = sorted(({"key": m["id"], "name": m["name"], "tokens": mock_scaled(total, weights[m["id"]] / all_w)}
+                           for m in MACHINES if m["id"] in weights), key=lambda x: -mock_tokens_total(x["tokens"]))
+        agents = [{"key": a, "tokens": mock_scaled(total, f)}
+                  for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
+        ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split,
+                       **({} if MOCK_TOKENS == "older-ranges" else {"machines": machines, "agents": agents})})
     out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
     if USAGE_MODELS:
         usage_models(out, days)
@@ -5283,9 +5348,14 @@ def manager_moves_route(h, method, p, raw):
     return h.send_json({"source": src, "manager": m["id"], "from": body.get("from") or MANAGERS["default"]}) or True
 
 
+def _client_wants(client, feature):
+    # Like client.wants in server/internal/hub/clientmeta.go, opt-in events accept either declaration.
+    return feature in client["asked"] or feature in client["features"]
+
+
 def _managers_changed():
     with FAULT_LOCK:
-        targets = [c["send"] for c in CLIENTS.values() if "managers" in c["features"]]
+        targets = [c["send"] for c in CLIENTS.values() if _client_wants(c, "managers")]
     for send in targets:
         try: send({"type": "managers"})
         except OSError: pass
@@ -18973,13 +19043,22 @@ def viewed_images(run, page):
 
 
 def fold_task_snapshots(items):
-    """Capture successful TodoWrite snapshots used by the conversation fixtures."""
+    """Capture successful TodoWrite snapshots, and TaskCreate / TaskUpdate entries, used by the conversation fixtures."""
     uses = {x.get("tool_use_id"): x for x in items if x["kind"] == "tool_use"}
     snapshots = []
     for result in items:
         if result["kind"] != "tool_result" or result.get("is_error"):
             continue
         use = uses.get(result.get("tool_use_id"))
+        if use and use.get("tool_name") in ("TaskCreate", "TaskUpdate"):
+            inp = use.get("tool_input") or {}
+            made = re.search(r"Task #(\w+) created successfully", result.get("text") or "")
+            tid = made.group(1) if use["tool_name"] == "TaskCreate" and made else inp.get("taskId")
+            if tid:
+                entry = {"id": "task:%s" % tid, **{k: inp[k] for k in ("subject", "description", "status") if isinstance(inp.get(k), str)}}
+                snapshots.append({**({"fallback_status": "pending"} if use["tool_name"] == "TaskCreate" else {}), "entries": [entry],
+                                  "source_item_id": use["id"], "source_tool_use_id": use["tool_use_id"], "source_seq": use["seq"]})
+            continue
         if not use or use.get("tool_name") != "TodoWrite":
             continue
         try:
@@ -19199,6 +19278,7 @@ def fold_work(items):
             out += run
         else:
             tasks, images = fold_task_snapshots(run), viewed_images(run, items)
+            plan_snapshot = next((x["plan_snapshot"] for x in reversed(run) if x.get("plan_snapshot")), None)
             latest = next((x for x in reversed(run) if x["kind"] == "thinking" and (x.get("text") or "").strip()), None)
             narration = {}
             if latest:
@@ -19212,7 +19292,8 @@ def fold_work(items):
                         "fold": {"items": len(run), "tools": sum(x["kind"] == "tool_use" for x in run),
                                  "thoughts": sum(x["kind"] == "thinking" and bool((x.get("text") or "").strip()) for x in run),
                                  "until": run[-1]["ts"], "through_seq": run[-1]["seq"], "through_id": run[-1]["id"],
-                                 **({"tasks": tasks} if tasks else {}), **({"images": images} if images else {}), **narration,
+                                 **({"tasks": tasks} if tasks else {}), **({"plan_snapshot": plan_snapshot} if plan_snapshot else {}),
+                                 **({"images": images} if images else {}), **narration,
                                  "changes": fold_changes(run), **({"usage": usage} if usage else {}),
                                  **({"sources": sources} if sources else {})}})
         i = j
@@ -21644,7 +21725,7 @@ def search_index_text(item):
     return text if text.strip() else None
 
 
-# A reply's Markdown as the chat shows it (#7072): the manager's searchPlain (server/internal/assistant/chatsearch/text.go),
+# A reply's Markdown as the chat shows it (#7072): the manager's searchPlain (server/internal/chatsearch/text.go),
 # pattern for pattern; spec/fixtures/chat-search checks both.
 _PLAIN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _PLAIN_RULE = re.compile(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -23955,6 +24036,62 @@ def set_session_state(query):
                    rev=(session.get("rev") or 0) + 1)
     push_machine(mid)
     return {"session": stamp_row(with_fold(decorated_session(session)))}, 200
+
+
+# GET /mock/session_send?mid=&sid=&send=0|1: a session that cannot take messages now (send=0: `capabilities.send` false,
+# a view-only session), then can again (send=1: the capabilities it had before), pushed in its computer's sessions as
+# the hub pushes them. The composer of a view-only session is disabled, its model button included (#29052).
+SEND_BEFORE = {}  # each session's capabilities before session_send changed them (absent: it had none)
+
+
+def set_session_send(query):
+    if set(query) != {"mid", "sid", "send"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+        return {"error": "Provide exactly one mid, sid and send"}, 400
+    mid, sid, send = (query[key][0] for key in ("mid", "sid", "send"))
+    if send not in ("0", "1"):
+        return {"error": "send is 0 or 1"}, 400
+    session = next((s for s in SESSIONS + ASSISTANT if s["machine_id"] == mid and s["session_id"] == sid), None)
+    if session is None:
+        return {"error": "Session not found"}, 404
+    key = (mid, sid)
+    if send == "0":
+        if key not in SEND_BEFORE: SEND_BEFORE[key] = copy.deepcopy(session.get("capabilities"))
+        caps = dict(session.get("capabilities") or {"read": True, "interrupt": True, "approve": True, "answer_questions": True,
+                                                    "terminal": True, "attach": True})
+        session["capabilities"] = dict(caps, send=False)
+    elif key in SEND_BEFORE:
+        before = SEND_BEFORE.pop(key)
+        if before is None: session.pop("capabilities", None)
+        else: session["capabilities"] = before
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    session.update(updated_at=now, rev=(session.get("rev") or 0) + 1)
+    push_machine(mid)
+    return {"session": stamp_row(with_fold(decorated_session(session)))}, 200
+
+
+# GET /mock/manager_online?id=<manager>&online=0|1: a manager goes offline or comes back, as the hub tells the clients:
+# the `managers` push to clients that declared it in the WebSocket URL or client_hello (they read the roster again),
+# then the computers and the sessions with their manager's state.
+# While it is offline, nothing goes to its conversations: their composer is disabled (#29052).
+def set_manager_online(query):
+    if set(query) != {"id", "online"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+        return {"error": "Provide exactly one id and online"}, 400
+    mid, online = query["id"][0], query["online"][0]
+    if online not in ("0", "1"):
+        return {"error": "online is 0 or 1"}, 400
+    manager = next((m for m in MANAGERS["list"] if m["id"] == mid), None)
+    if manager is None:
+        return {"error": "Manager not found"}, 404
+    manager["online"] = online == "1"
+    if manager["online"]: manager.pop("last_seen", None)
+    else: manager["last_seen"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    _managers_changed()
+    for send, _ in list(LIVE):
+        try: send({"type": "machines", "machines": out_machines()})
+        except Exception: pass
+    for m in MACHINES:
+        if machine_manager(m["id"]) == mid: push_machine(m["id"])
+    return {"manager": roster_entry(manager)}, 200
 
 
 def incoming_message(query):
@@ -27790,6 +27927,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"usage": usage_history_days(int(q.get("days", ["140"])[0]))})
         if p == "/api/v1/usage/hours":
             return self.send_json({"usage": usage_history_hours(int(q.get("days", ["7"])[0]))})
+        if p == "/api/v1/assistant/machine-resources":  # each computer's load and where to put work (#29570)
+            if os.environ.get("MOCK_RESOURCES") == "none":
+                return self.send_json({"error": "not found"}, 404)
+            return self.send_json(machine_resources())
         if p == "/api/v1/metrics":
             # MOCK_METRICS_FAIL=1: every /metrics fails; =after: it answers for 5 s after the first ask, then fails (the
             # page's 10 s refreshes)
@@ -28003,6 +28144,12 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(set_wf_review_step(int(q.get("step", ["0"])[0] or 0)))
         if p == "/mock/session_state":
             body, status = set_session_state(q)
+            return self.send_json(body, status)
+        if p == "/mock/session_send":
+            body, status = set_session_send(q)
+            return self.send_json(body, status)
+        if p == "/mock/manager_online":
+            body, status = set_manager_online(q)
             return self.send_json(body, status)
         if p == "/mock/incoming":
             body, status = incoming_message(q)
@@ -30858,10 +31005,8 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(bytes([0x88, len(body)]) + body); self.wfile.flush()
             self.connection.shutdown(socket.SHUT_RDWR)
 
-        # ?features=managers: the roster event (hub/managers.go); the rest of ?features= keeps its old meaning here,
-        # and stays in asked for the opt-in events a hub sends on either declaration (todo_view_mock.py)
-        client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "asked": set(asked),
-                  "close": close_going_away}
+        # Keep client_hello capabilities separate from URL opt-ins.
+        client = {"send": send, "features": set(), "asked": set(asked), "close": close_going_away}
         ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or ws_auth.token(self.headers)
         if not ws_token:
             ws_token = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
@@ -31083,10 +31228,11 @@ class H(BaseHTTPRequestHandler):
                 if msg.get("type") == "subscribe":
                     sid, mid = msg.get("session_id"), msg.get("machine_id")
                     subscribed.add(sid)
-                    if LIVE_STATUS and "session_live" in asked:
-                        live_status_subscribe(send, mid, sid)
-                    if WORK_TIMELINE and "session_live" in asked:
-                        work_timeline_live(send, mid, sid)
+                    if _client_wants(client, "session_live"):
+                        if LIVE_STATUS:
+                            live_status_subscribe(send, mid, sid)
+                        if WORK_TIMELINE:
+                            work_timeline_live(send, mid, sid)
                     items = find_items(sid)
                     since = msg.get("since_seq") or 0
                     if GAP and sid == SESSIONS[0]["session_id"] and not GAP_STATE["started"]:
@@ -31763,7 +31909,7 @@ MOCK_HELP.append("MOCK_INBOX_ITEM_UI=1  （和 MOCK_EXTENSIONS=1 一起）收件
 
 
 # ---------- MOCK_LIVE_STATUS: a working Claude's status line (session.live, #1963) ----------
-# MOCK_LIVE_STATUS=1: a connection that declared session_live (?features=) and subscribes to a Claude session gets a
+# MOCK_LIVE_STATUS=1: a connection that declared session_live (URL or client_hello) and subscribes to a Claude session gets a
 # run of `live` pushes for it, one per MOCK_LIVE_STATUS_TICK seconds (default 1): thinking, "thought for 3s", tokens
 # growing, the verb changing, the count holding still for a tick; then `live: null` and the session goes idle (the
 # turn is over). Subscribing again once it is over starts another run (the session working again).

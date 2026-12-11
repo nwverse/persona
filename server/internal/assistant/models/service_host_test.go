@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -93,6 +94,8 @@ type serviceHost struct {
 	// The hub's plugins app: the launcher presets and the extensions granted models.
 	presets   []LauncherPreset
 	modelExts []assistantwire.ModelExtension
+	// quotas: plugins.quota's answer by launcher name, a report or an error (none: no extension knows it)
+	quotas map[string]any
 	// ownModels: the test sets the hello's models itself, so it gets no fake model.
 	ownModels bool
 	// prefs is the root's settingsBook for the component made last: its own settings as read last.
@@ -531,10 +534,25 @@ func launcherAgent(name string) string {
 }
 
 // AppCall is the fake hub's answer to the plugins app's methods the models call (fakeHub.AppCall).
-func (h *serviceHost) AppCall(_ context.Context, app, method string, _ any, out any) error {
+func (h *serviceHost) AppCall(_ context.Context, app, method string, params any, out any) error {
 	h.mu.Lock()
 	var res any
 	switch app + " " + method {
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsQuota:
+		name, _ := params.(map[string]any)["name"].(string)
+		answer, ok := h.quotas[name]
+		h.mu.Unlock()
+		if err, isErr := answer.(error); isErr {
+			return err
+		}
+		if !ok {
+			return quota.ErrUnsupported
+		}
+		raw, err := json.Marshal(map[string]any{"report": answer})
+		if err != nil || out == nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsPresets:
 		res = map[string]any{"presets": h.presets}
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsVoice:

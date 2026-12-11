@@ -61,10 +61,6 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
-func (s *Service) toolTodoList(ctx context.Context, args json.RawMessage) (string, error) {
-	return s.toolTodoListFor(ctx, "", args)
-}
-
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Status         string `json:"status"`
@@ -219,6 +215,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
+	if t.Audience != "" {
+		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
+	}
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}

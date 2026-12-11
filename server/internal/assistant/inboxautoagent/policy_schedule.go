@@ -60,9 +60,21 @@ func ApplyTwinChanged(cfg *assistantwire.InboxAgentConfig, change assistantwire.
 	}
 	cfg.Enabled = change.Enabled
 	cfg.AutoStartAgent = change.AutoStartAgent
-	if change.AutoStartDelayMinutes != nil {
-		d := *change.AutoStartDelayMinutes
-		cfg.AutoStartDelayMinutes = &d
+	if change.AutoStartDelaySeconds != nil {
+		sec := *change.AutoStartDelaySeconds
+		cfg.AutoStartDelaySeconds = &sec
+		if change.AutoStartDelayMinutes != nil {
+			m := *change.AutoStartDelayMinutes
+			cfg.AutoStartDelayMinutes = &m
+		} else {
+			m := sec / 60
+			cfg.AutoStartDelayMinutes = &m
+		}
+	} else if change.AutoStartDelayMinutes != nil {
+		m := *change.AutoStartDelayMinutes
+		cfg.AutoStartDelayMinutes = &m
+		sec := m * 60
+		cfg.AutoStartDelaySeconds = &sec
 	}
 	cfg.AutoStartOffHoursOnly = change.AutoStartOffHoursOnly
 	if change.AutoStartOffHoursDelayMinutes != nil {
@@ -76,6 +88,17 @@ func ApplyTwinChanged(cfg *assistantwire.InboxAgentConfig, change assistantwire.
 	}
 	if change.GroupDebounceSeconds != nil {
 		cfg.GroupDebounceSeconds = *change.GroupDebounceSeconds
+	}
+	if change.DMDebounceSeconds != nil {
+		cfg.DMDebounceSeconds = *change.DMDebounceSeconds
+	}
+	if change.ActiveChatCooldownSeconds != nil {
+		d := *change.ActiveChatCooldownSeconds
+		cfg.ActiveChatCooldownSeconds = &d
+	}
+	if change.SessionReuseWindowMinutes != nil {
+		m := *change.SessionReuseWindowMinutes
+		cfg.SessionReuseWindowMinutes = &m
 	}
 }
 
@@ -111,10 +134,11 @@ func SelectPolicy[P any, O any](
 	return best
 }
 
-// IsWorkHours reports whether t falls within standard workday hours (Mon–Fri 09:00–19:00) in loc.
+// IsWorkHours reports whether t falls within standard workday hours (Mon–Fri 09:00–19:00) in loc, the user's time zone
+// (callers pass the assistant's location). Without one it reads UTC, the hub's zone, never the machine's.
 func IsWorkHours(t time.Time, loc *time.Location) bool {
 	if loc == nil {
-		loc = time.Local
+		loc = time.UTC
 	}
 	lt := t.In(loc)
 	if wd := lt.Weekday(); wd == time.Saturday || wd == time.Sunday {
@@ -190,8 +214,16 @@ func PlanSchedule(
 	return &at, ""
 }
 
+// PromptAutoStartDelay returns the effective auto-start flag and wait duration (whole minutes and total seconds)
+// shown to the AI twin for a specific item.
+func PromptAutoStartDelay(cfg assistantwire.InboxAgentConfig, policyAutoAgent string, now time.Time, loc *time.Location) (bool, int, int) {
+	allowed, _ := AllowsAutoStartAt(cfg, policyAutoAgent, now, loc)
+	sec := int(EffectiveDelayAt(cfg, now, loc) / time.Second)
+	return allowed, sec / 60, sec
+}
+
 // PromptAutoStart returns the effective auto-start flag and wait minutes shown to the AI twin for a specific item.
 func PromptAutoStart(cfg assistantwire.InboxAgentConfig, policyAutoAgent string, now time.Time, loc *time.Location) (bool, int) {
-	allowed, _ := AllowsAutoStartAt(cfg, policyAutoAgent, now, loc)
-	return allowed, int(EffectiveDelayAt(cfg, now, loc) / time.Minute)
+	allowed, mins, _ := PromptAutoStartDelay(cfg, policyAutoAgent, now, loc)
+	return allowed, mins
 }

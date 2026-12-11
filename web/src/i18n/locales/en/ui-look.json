@@ -135,5 +135,13 @@
   "nav_rail_side": "Side for message markers",
   "nav_rail_side_hint": "Click the marks at the edge of a chat to jump to your messages. They are on the right by default. Applies only in this browser.",
   "nav_rail_side_right": "Right",
-  "nav_rail_side_left": "Left"
+  "nav_rail_side_left": "Left",
+  "sidebar_conversation_tree": "Expand tasks & agents in sidebar",
+  "sidebar_conversation_tree_hint": "Show progress rings and inline task/agent disclosure for Main chat and unpinned chats, with progress summaries on hover. Off by default; saved in this browser.",
+  "sidebar_conversation_tree_preview": "Sidebar preview",
+  "sidebar_conversation_tree_preview_pinned": "Community garden",
+  "sidebar_conversation_tree_preview_recent": "Weekend trail plan",
+  "sidebar_conversation_tree_preview_plain": "Library visit",
+  "sidebar_conversation_tree_preview_task": "Pick a meetup time",
+  "sidebar_conversation_tree_preview_agent": "Check the forecast"
 }

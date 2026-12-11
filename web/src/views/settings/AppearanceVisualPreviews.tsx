@@ -1,6 +1,7 @@
 import { useId, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { useConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
+import { stateName } from "../../lib/state-labels";
 import { hue } from "../../lib/extension-ui-colors";
 import { useNavRailSide } from "../../lib/nav-rail-side";
 import { PHONE_NAV_MODES, type PhoneNavMode } from "../../lib/phone-nav";
@@ -10,6 +11,8 @@ import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon, type IconName } from "../../ui/icons";
 import { TRAY_HEIGHTS, type SurfaceStyle, type TrayHeight } from "../../ui/look";
 import { onSegmentKey } from "../../ui/Segmented";
+import { PersonaProgressOrbit, StatusMark } from "../../ui/StatusMark";
+import { PersonaAvatar } from "../assistant/Persona";
 
 const previewPanel = "mx-4 mb-3.5 rounded-card border border-line bg-inset/70 px-3.5 py-3";
 
@@ -324,5 +327,59 @@ export function PhoneNavPreviews(props: ChoiceProps<PhoneNavMode>) {
         sketch: <PhoneSketch mode={value} />,
       }))}
     />
+  );
+}
+
+function PreviewRow({ title, mark, disclosure, selected }: {
+  title: string;
+  mark: ReactNode;
+  disclosure?: "collapsed" | "expanded" | "spacer";
+  selected?: boolean;
+}) {
+  return (
+    <div className={cx("sidebar-row flex items-center gap-1.5 rounded-control ps-1.5 pe-2 text-submeta", selected && "bg-hover-2 font-medium")}>
+      {disclosure && <span className="sidebar-conversation-disclosure flex shrink-0 items-center justify-center text-ink-3" data-conversation-preview-slot={disclosure}>
+        {disclosure !== "spacer" && <Icon name={disclosure === "expanded" ? "chevron" : "chevronRight"} size={10} />}
+      </span>}
+      <span className="relative inline-flex shrink-0 items-center justify-center">{mark}</span>
+      <span className="min-w-0 truncate">{title}</span>
+    </div>
+  );
+}
+
+/** One illustrative sidebar follows the setting as it is toggled. */
+export function SidebarConversationTreePreview({ enabled }: { enabled: boolean }) {
+  return (
+    <figure data-sidebar-conversation-tree-preview={enabled ? "on" : "off"} className="mx-4 mb-3.5 max-w-sm rounded-card border border-line bg-inset/70 px-3 py-2.5">
+      <figcaption className="mb-1.5 text-submeta font-medium text-ink-3">{t("ui-look.sidebar_conversation_tree_preview")}</figcaption>
+      <div aria-hidden="true" className="text-ink">
+        <PreviewRow title={t("sidebar.main_chat")} selected disclosure={enabled ? "expanded" : undefined} mark={<>
+          <PersonaAvatar size={18} />
+          {enabled && <PersonaProgressOrbit />}
+        </>} />
+        {enabled && <div className="sidebar-conversation-children" data-conversation-preview-children="main">
+          <div className="sidebar-row flex items-center gap-1.5 px-2 text-submeta">
+            <Icon name="todo" size={13} className="shrink-0 text-ink-3" />
+            <span className="min-w-0 flex-1 truncate">{t("ui-look.sidebar_conversation_tree_preview_task")}</span>
+            <span className="shrink-0 text-orange">{stateName("working")}</span>
+          </div>
+        </div>}
+
+        <div className="mt-1 px-1.5 text-submeta font-medium text-ink-3">{t("sidebar.directions")}</div>
+        <PreviewRow title={t("ui-look.sidebar_conversation_tree_preview_pinned")} disclosure="collapsed" mark={<StatusMark state="idle" size="sm" label={false} />} />
+
+        <div className="mt-1 px-1.5 text-submeta font-medium text-ink-3">{t("sidebar.recent_chats")}</div>
+        <PreviewRow title={t("ui-look.sidebar_conversation_tree_preview_recent")} disclosure={enabled ? "expanded" : undefined} mark={<StatusMark state={enabled ? "working" : "idle"} size="sm" label={false} />} />
+        {enabled && <div className="sidebar-conversation-children" data-conversation-preview-children="recent">
+          <div data-conversation-preview-agent className="sidebar-row flex items-center gap-1.5 px-2 text-submeta">
+            <StatusMark state="working" size="sm" label={false} />
+            <CodingAgentAvatar session={{ agent: "codex" }} size={16} markSize={15} ring="surface" decorative />
+            <span className="min-w-0 flex-1 truncate">{t("ui-look.sidebar_conversation_tree_preview_agent")}</span>
+            <span className="shrink-0 text-orange">{stateName("working")}</span>
+          </div>
+        </div>}
+        <PreviewRow title={t("ui-look.sidebar_conversation_tree_preview_plain")} disclosure={enabled ? "spacer" : undefined} mark={<StatusMark state="idle" size="sm" label={false} />} />
+      </div>
+    </figure>
   );
 }

@@ -696,6 +696,8 @@ var errProxyOnlyNone = &proxyError{key: "link-errors.proxy_only_none"}
 // Why SetProxyAlways refuses to turn proxy-only mode on.
 var (
 	ErrProxyAlwaysNeedsURL  = NewTextError("link-errors.proxy_always_needs_url", nil)
+	ErrProxyFirstNeedsURL   = NewTextError("link-errors.proxy_first_needs_url", nil)
+	ErrProxyFirstSSHAlways  = NewTextError("link-errors.proxy_first_ssh_always", nil)
 	ErrProxyAlwaysSSHAlways = NewTextError("link-errors.proxy_always_ssh_always", nil)
 	ErrSSHAlwaysProxyAlways = NewTextError("link-errors.ssh_always_proxy_always", nil)
 )
@@ -1302,6 +1304,12 @@ func routeOrder(c *Config, proxy bool, last string) []string {
 	}
 	if c.ProxyAlways {
 		return []string{KindProxy}
+	}
+	if c.ProxyFirst && proxy {
+		if c.SSH != nil {
+			return []string{KindProxy, "", KindSSH}
+		}
+		return []string{KindProxy, ""}
 	}
 	if c.SSH != nil && len(c.Endpoints) == 0 {
 		return []string{KindSSH}
