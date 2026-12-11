@@ -45,6 +45,10 @@ var startWrappers = map[string]string{
 	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
 	// component reaches as Host.StartTaskConversation: its caller, runTaskOnce, is the entry.
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
+	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
+	// a briefing's start in the node's native session that it then resumes with the prompt.
+	"startScheduledConversation":   "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
+	"startBriefingInNativeSession": "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -204,13 +208,18 @@ func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 			if !ok {
 				f = pkgFunc{file: path, calls: map[string]bool{}, idents: map[string]bool{}}
 			}
+			// A component's methods call each other on their own receiver (c.startScheduledConversation), not on s.
+			self := "s"
+			if fd.Recv != nil && len(fd.Recv.List) == 1 && len(fd.Recv.List[0].Names) == 1 {
+				self = fd.Recv.List[0].Names[0].Name
+			}
 			ast.PreorderStack(fd.Body, nil, func(n ast.Node, parents []ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CallExpr:
 					f.hasCall = true
 					switch fn := x.Fun.(type) {
-					case *ast.SelectorExpr: // the Service's own methods only (s.start, not a timer's or a process's)
-						if recv, ok := fn.X.(*ast.Ident); ok && recv.Name == "s" {
+					case *ast.SelectorExpr: // the receiver's own methods only (s.start, not a timer's or a process's)
+						if recv, ok := fn.X.(*ast.Ident); ok && (recv.Name == "s" || recv.Name == self) {
 							f.calls[fn.Sel.Name] = true
 						}
 						// A component starts through its Host (c.host.StartResolvedFrom): the Host method only

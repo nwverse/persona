@@ -149,6 +149,84 @@ import Testing
         #expect(reader.editor(for: entry).visibility == nil)
     }
 
+    @Test func editsAndRestoresEachRegionAgainstOnePublicDocument() async throws {
+        let footerID = UIPlacementRegionID("core/message.footer")
+        let copy = UIPlacementID("core/message.copy")
+        let quote = UIPlacementID("core/message.quote")
+        let footer = UIPlacementRegion(id: footerID, entries: [copy, quote])
+        let reader = UIPlacementReader(scope: .iPhone, region: region, additionalRegions: [footer])
+        let recommendedFooter = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: footerID, entries: [
+            UIPlacementEntry(id: copy, binding: binding, visibility: .pinned),
+            UIPlacementEntry(id: quote, binding: binding, visibility: .more)
+        ])
+        var rec = recommendation
+        rec.baseline.append(recommendedFooter)
+        var initial = layout("before", baseline: [
+            bucket("global", binding: binding, visibility: .more),
+            UIPlacementBucket(scope: UIPlacementScope("global"), regionId: footerID,
+                              entries: [UIPlacementEntry(id: quote, binding: binding, visibility: .more)])
+        ])
+        let other = bucket("ios:compact", visibility: .hidden)
+        let regular = UIPlacementBucket(scope: UIPlacementScope("ios:regular"), regionId: footerID,
+                                        entries: [UIPlacementEntry(id: quote, visibility: .hidden)])
+        initial.overrides = [other, regular]
+
+        var edited = initial
+        edited.revision = UIPlacementRevision("edited")
+        edited.baseline.append(UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: footerID,
+                                                  entries: [UIPlacementEntry(id: copy, binding: binding, visibility: .pinned)]))
+        edited.overrides.append(UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: footerID,
+                                                  entries: [UIPlacementEntry(id: copy, visibility: .pinned),
+                                                            UIPlacementEntry(id: quote, visibility: .hidden)]))
+        var restored = edited
+        restored.revision = UIPlacementRevision("restored")
+        restored.overrides = [other, regular]
+
+        var reads = 0
+        var patches: [UIPlacementPatch] = []
+        let snapshots = [edited, restored]
+        await reader.hello(hello, write: { patch in
+            patches.append(patch)
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: snapshots[patches.count - 1]))
+        }) {
+            reads += 1
+            return try JSON.encoder.encode(Document(layout: initial, recommendation: rec))
+        }?.value
+
+        #expect(reads == 1)
+        #expect(reader.editor(for: copy, in: footerID).visibility == nil)
+        #expect(reader.projection?.visibility(of: entry) == .hidden)
+        #expect(reader.currentProjection(in: footerID)?.deviceVisibility(of: quote) == nil)
+
+        await reader.edit(.setVisibility(.pinned), entry: copy, in: footerID)
+        let target = UIPlacementTarget(scope: UIPlacementScope("ios:compact"), regionId: footerID, id: copy)
+        #expect(patches.first?.operations == [
+            .adoptRecommendation(.init(revision: initial.revision, recommendationDigest: rec.digest,
+                                       confirmed: [.init(target: target, leaf: .binding)])),
+            .setVisibility(.init(target: target, visibility: .pinned))
+        ])
+        #expect(reader.currentProjection(in: footerID)?.deviceVisibility(of: copy) == .pinned)
+        #expect(reader.editor(in: footerID).hasOverride)
+
+        await reader.restoreDefaults(in: footerID)
+        #expect(patches.last?.revision == edited.revision)
+        #expect(patches.last?.operations == [copy, quote].map { id in
+            .clearOverride(.init(target: .init(scope: UIPlacementScope("ios:compact"), regionId: footerID, id: id), leaf: .visibility))
+        })
+        #expect(reader.currentProjection(in: footerID)?.visibility(of: copy) == .pinned)
+        #expect(reader.currentProjection(in: footerID)?.deviceVisibility(of: copy) == nil)
+        #expect(!reader.editor(in: footerID).hasOverride)
+        #expect(reader.projection?.visibility(of: entry) == .hidden)
+
+        await reader.hello(hello) { throw UIPlacementReader.HTTPFailure(status: 503) }?.value
+        #expect(reader.currentProjection(in: footerID) == nil)
+        #expect(reader.editor(in: footerID).status == .unavailable)
+        #expect(reader.projection(in: footerID)?.visibility(of: copy) == .pinned)
+        await reader.hello(hello) { throw UIPlacementReader.HTTPFailure(status: 404) }?.value
+        #expect(reader.editor(in: footerID).status == .legacyHub)
+        #expect(reader.currentProjection(in: footerID) == nil)
+    }
+
     private var hello: UIPlacementHello { UIPlacementHello(features: [UIPlacementHello.feature], owner: owner) }
     private var region: UIPlacementRegion { UIPlacementRegion(id: regionID, entries: [entry]) }
     private var recommendation: UIPlacementRecommendation {

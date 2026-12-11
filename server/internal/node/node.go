@@ -49,6 +49,7 @@ type Node struct {
 	readonlyReports          map[string]readonlyReportGrant
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
+	pollDirNames             pollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool             *agyModelRunPool
 	segmentStarts            segmentStarts

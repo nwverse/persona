@@ -967,7 +967,7 @@ def inventory(request, *, inspect=False):
             if not manager.get("moved_to_own_database", {}).get("at"):
                 database = None  # Its live tables are still in the Hub database.
             elif manager.get("database_name"):
-                # Match provisionOwn: a named database on the effective Hub
+                # Match owndb.ProvisionOwn: a named database on the effective Hub
                 # server takes precedence over a previously saved URL.
                 url = urlsplit(hub_database)
                 database = urlunsplit(url._replace(path="/" + manager["database_name"]))

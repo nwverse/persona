@@ -61,6 +61,11 @@ import { FileExternalReviewsBanner } from "./FileExternalReviewsBanner";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../../lib/viewport";
 import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_DOWNLOAD,
+  projectFileBrowserToolbar,
+} from "./file-browser-toolbar-placements";
+import {
   FILE_EDIT,
   FILE_PREVIEW_HISTORY,
   FILE_PREVIEW_RELOAD,
@@ -68,7 +73,7 @@ import {
   FILE_REVIEW_COMMENTS,
   FILE_VIEW_MODE,
   projectFilePreviewToolbar,
-  type FilePreviewToolbarEntryID,
+  type FileViewHeaderEntryID,
 } from "./file-preview-toolbar-placements";
 
 const ReviewShareDialog = lazyOverlay(() => import("../../../sharing/ReviewShareDialog").then((m) => m.default));
@@ -438,9 +443,13 @@ export function FileView({
     () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+  const browserPlacement = useMemo(
+    () => projectFileBrowserToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const problem = f ? editProblem(f, doc.next === 0) : null;
   const downloadLabel = saving ? t("session-files-fileview.downloading") : t("session-files-fileview.download");
-  const governedActions: Record<FilePreviewToolbarEntryID, HeaderAction | null> = {
+  const governedActions: Record<FileViewHeaderEntryID, HeaderAction | null> = {
     [FILE_VIEW_MODE]: views ? {
       key: "view",
       node: (
@@ -527,6 +536,15 @@ export function FileView({
     .map((id) => governedActions[id])
     .filter((item): item is HeaderAction => item !== null);
   const moreGoverned: MenuItem[] = toolbarPlacement.more.flatMap((id) => governedActions[id]?.menu ?? []);
+  const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
+  const downloadVis = browserPlacement.visibility[FILE_BROWSER_DOWNLOAD];
+  const copyPathMenu: MenuItem =
+    // ui-placement-ok: keeps path copying reachable in narrow headers or when tucked into More
+    { key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) };
+  const moreItems: MenuItem[] = [
+    ...moreGoverned,
+    ...(copyPathVis === "more" ? [copyPathMenu] : []),
+  ];
   // the buttons fold into ⋯ from the end as the panel narrows, the switch last (ui/HeaderActions.tsx)
   const items: HeaderAction[] = [
     ...pinnedGoverned,
@@ -540,20 +558,17 @@ export function FileView({
         { key: "folder", label: t("files-nav.show_in_files"), icon: "folder" as const, onSelect: () => onShowInFolder(f?.path || path) },
       ],
     }] : []),
-    {
+    ...(copyPathVis === "pinned" ? [{
       key: "copy",
       node:
-        // ui-placement-ok: copies the current file path
+        // ui-placement-ok: projected core/files.copy-path header action
         <IconButton icon="copy" label={t("session-files-fileview.copy_path")} onClick={() => copyText(f?.path || path)} />,
-      menu: [
-        // ui-placement-ok: keeps path copying reachable in narrow headers
-        { key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) },
-      ],
-    },
-    ...(kind !== "directory" ? [{
+      menu: [copyPathMenu],
+    }] : []),
+    ...(kind !== "directory" && downloadVis !== "hidden" ? [{
       key: "download",
       node:
-        // ui-placement-ok: downloads the current file from the preview
+        // ui-placement-ok: projected core/files.download preview action
         <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
       menu: [
         // ui-placement-ok: keeps file download reachable in narrow headers
@@ -561,7 +576,7 @@ export function FileView({
       ],
     }] : []),
   ];
-  const actions = <HeaderActions items={items} menu={moreGoverned} label={t("session-files-fileview.more_actions")} />;
+  const actions = <HeaderActions items={items} menu={moreItems} label={t("session-files-fileview.more_actions")} />;
 
   let body: React.ReactNode;
   if (doc.changed) {
