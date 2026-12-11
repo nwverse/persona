@@ -34,3 +34,9 @@ const InputMax = inputMax
 
 // ReplyMax is how much of an assistant reply the model is shown, in characters.
 const ReplyMax = replyMax
+
+// SetNow makes now t's clock for the supervisors it wakes (time.Now in production); set it before t's loop runs.
+func SetNow(t *Triage, now func() time.Time) { t.now = now }
+
+// Flush tells the lines held for the supervisors told long enough ago, as the loop does at each tick.
+var Flush = (*Triage).flush

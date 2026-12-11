@@ -27,25 +27,18 @@ func TestOwnerPresentWakesSupervisorOnAppOnlineAndDedupes(t *testing.T) {
 	f.mu.Lock()
 	f.known["sup1"] = true
 	f.mu.Unlock()
-	f.setSessions("server",
-		proto.Session{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{MachineID: "server", SessionID: "sup1", Assistant: true, Status: proto.StatusIdle},
-	)
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{MachineID: "server", SessionID: "sup1", Assistant: true, Status: proto.StatusIdle})
 
 	// Simulate two expired secret_run cards in the same supervisor conversation (same matter).
 	for _, id := range []string{"ix_exp_1", "ix_exp_2"} {
-		ix := proto.Interaction{
-			ID: id, MachineID: "server", SessionID: "sup1",
-			Kind: proto.IxPermission, ToolName: proto.SecretRunTool,
-			Summary: "Run sudo backup on box-a",
-			Fields:  []proto.Field{{Key: "password", Label: "Password", Secret: true}},
-		}
+		ix := proto.Interaction{ID: id, MachineID: "server", SessionID: "sup1", Kind: proto.IxPermission, ToolName: proto.SecretRunTool,
+			Summary: "Run sudo backup on box-a", Fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}}
 		r, err := s.waitInteraction(context.Background(), ix)
 		if err != nil || !r.Dismiss || r.Outcome() != proto.OutcomeExpired {
 			t.Fatalf("card %s waitInteraction = %+v, %v; want expired", id, r, err)
 		}
 	}
-
 	// User opens the app -> hub emits fleet.clients with AppOnline=true.
 	onlineRaw, _ := json.Marshal(assistantwire.Clients{AppOnline: true})
 	if !s.FleetEvent(context.Background(), assistantwire.EventClients, onlineRaw) {
@@ -80,23 +73,17 @@ func TestOwnerPresentWakesSupervisedTaskOnUserSpokeAndDedupes(t *testing.T) {
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
 	ctx := context.Background()
-
 	now := time.Now().UTC()
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{
-			At:       now,
-			Verdict:  reviewNeedsUser,
-			WhyOwner: whyOnlyOwnerKnow,
-			Reason:   "Need owner sudo password to finish install",
-		})
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewNeedsUser, WhyOwner: whyOnlyOwnerKnow,
+			Reason: "Need owner sudo password to finish install"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	before := len(sentTextsTo(f, "conv1"))
-
 	// User speaks in an unrelated conversation.
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "other_chat"})
 
@@ -135,16 +122,12 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 	}
 
 	before := len(sentTextsTo(f, "conv1"))
-
 	// Put a live secret_run card on the supervisor conversation.
 	cardCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
-		_, _ = s.waitInteraction(cardCtx, proto.Interaction{
-			ID: "ix_live", MachineID: "server", SessionID: "conv1",
-			Kind: proto.IxPermission, ToolName: proto.SecretRunTool,
-			Fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}},
-		})
+		_, _ = s.waitInteraction(cardCtx, proto.Interaction{ID: "ix_live", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
+			ToolName: proto.SecretRunTool, Fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}})
 	}()
 	waitFor(t, "live secret_run card pending", func() bool {
 		_, ok := s.pendingIx("ix_live")
@@ -156,4 +139,21 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 	if got := len(sentTextsTo(f, "conv1")); got != before {
 		t.Fatalf("expected no extra nudges while live owner card is pending, got %d (before=%d)", got, before)
 	}
+}
+
+// The triage's wake (ownerwords/triage/wake.go, #29394) goes to the task's supervisor as a supervision message with its
+// text; each one is its own entry, so a second one waiting with the first does not replace it.
+func TestOwnerWordsWakeTellsTheTasksSupervisor(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	h, ctx := ownerWordsHost{s: s}, context.Background()
+	if got := h.Supervisor(ctx, todo.ID); got != "conv1" || h.Supervisor(ctx, "todo_none") != "" {
+		t.Fatalf("Supervisor = %q, want conv1, and none for a task it does not have", got)
+	}
+	before := len(sentTextsTo(f, "conv1"))
+	h.WakeSupervisor(todo.ID, "line:1", "the owner said: go ahead")
+	h.WakeSupervisor(todo.ID, "line:2", "the owner said: not on Friday")
+	waitFor(t, "the supervisor told both", func() bool {
+		all := strings.Join(sentTextsTo(f, "conv1")[before:], "\n")
+		return strings.Contains(all, "signal=owner_words") && strings.Contains(all, "go ahead") && strings.Contains(all, "not on Friday")
+	})
 }
