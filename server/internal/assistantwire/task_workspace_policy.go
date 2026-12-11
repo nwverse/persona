@@ -24,17 +24,15 @@ const (
 // TaskWorkspace is a task-level policy, separate from its resolved checkout. The
 // object variants leave room for future repository entries without changing cwd.
 type TaskWorkspace struct {
-	Mode      string
-	Existing  string
-	Queue     bool
-	Branch    string
-	Backend   *BackendWorkspaceSelection
-	Container *ContainerWorkspaceSelection
-	// Space and TargetSubpath are hub-owned after dispatchworkspace resolves a Space input. SpaceDir is the Space
-	// root on Machine, kept for retries and prompts; a tool call cannot set it.
-	Space         string
-	TargetSubpath string
-	SpaceDir      string
+	Mode          string                       `json:"mode,omitempty"`
+	Existing      string                       `json:"existing,omitempty"`
+	Queue         bool                         `json:"queue,omitempty"`
+	Branch        string                       `json:"branch,omitempty"`
+	Backend       *BackendWorkspaceSelection   `json:"backend,omitempty"`
+	Container     *ContainerWorkspaceSelection `json:"container,omitempty"`
+	Space         string                       `json:"space,omitempty"`
+	TargetSubpath string                       `json:"target_subpath,omitempty"`
+	SpaceDir      string                       `json:"space_dir,omitempty"`
 }
 
 // BackendWorkspaceSelection references a saved naming plan for the target to-do.
