@@ -884,9 +884,10 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
+	// A launcher describes the current process, even on a same-ID external resume.
+	s.StartedByPersona = n.startedByPersona(s)
 	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
-		s.StartedByPersona = true
 		s.Launcher = st.Launcher
 		if st.InheritedTitle != "" && !s.TitleManual && s.TitleSource != proto.TitleSourceManual {
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle, true, proto.TitleSourceManual
@@ -1296,6 +1297,7 @@ func (n *Node) visibleSessionsWithCounts(list []proto.Session) ([]proto.Session,
 	return visible, counts
 }
 
+// startedByPersona resolves the original session launch for live rows, filtering and history.
 func (n *Node) startedByPersona(row *proto.Session) bool {
 	if owned, known := n.state.launchOrigin(row.SessionID); known {
 		return owned
