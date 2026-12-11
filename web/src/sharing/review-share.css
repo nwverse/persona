@@ -37,3 +37,8 @@
 .review-share-untrusted > svg { flex-shrink: 0; margin-top: 2px; color: var(--orange); }
 
 .review-share-quote { margin: 0; padding-left: var(--share-space-m); border-left: 2px solid var(--line-strong); font-size: var(--share-caption); color: var(--ink-2); }
+
+/* A comment thread in the Review Center: a raised card without a border; the one a section or quote points at gets
+   the accent bar at its start. */
+.review-thread { box-shadow: var(--shadow-hairline); }
+.review-thread-highlighted { box-shadow: inset 3px 0 0 var(--accent), var(--shadow-hairline); }

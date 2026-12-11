@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { formatDate, t } from "../i18n";
+import { t } from "../i18n";
 import { navigate } from "../lib/router";
 import { Button, Dialog, Pill, Spinner, Switch, writeClipboard, type PillTone } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
@@ -14,7 +14,6 @@ import { TabPanel, Tabs } from "../ui/Tabs";
 import { Field, inputClass } from "../views/assistant/parts";
 import { defaultReviewTitle, resolveLocalReviewAssets, type ResolvedReviewAsset } from "./review-assets";
 import {
-  buildSignedInviteURL,
   createReviewInvite,
   createReviewShare,
   getReviewShare,
@@ -32,6 +31,7 @@ import {
   type ReviewSnapshotSummary,
 } from "./review-client";
 import { refreshReviewsUnread, setReviewsUnreadCount, sumUnreadReviewComments } from "./review-unread";
+import { absoluteReviewURL, REVIEW_EXPIRY_HOURS, ReviewInvites, reviewExpiryLabel, reviewTime, type NewReviewInvite } from "./ReviewInvites";
 import { ShareChoice } from "./ShareChoice";
 import "./review-share.css";
 
@@ -52,21 +52,10 @@ export interface ReviewDraftInput {
 
 const label = (key: string, params?: Record<string, string | number>) => t(`review-sharing.${key}`, params);
 
-/** Expiry choices in hours; 0 never expires. Publishing and inviting offer the same set. */
-const EXPIRY_HOURS = [24, 72, 168, 720, 0] as const;
-const expiryLabel = (hours: number) =>
-  label(hours === 24 ? "expiry_24h" : hours === 72 ? "expiry_3d" : hours === 168 ? "expiry_7d" : hours === 720 ? "expiry_30d" : "expiry_never");
-
-function formatTime(iso: string | null): string {
-  if (!iso) return label("expiry_never");
-  return formatDate(iso, { dateStyle: "medium", timeStyle: "short" }) || iso;
-}
-
-function absoluteURL(raw: string): string {
-  if (/^https?:\/\//i.test(raw)) return raw;
-  if (typeof window !== "undefined" && raw.startsWith("/")) return `${window.location.origin}${raw}`;
-  return raw;
-}
+const EXPIRY_HOURS = REVIEW_EXPIRY_HOURS;
+const expiryLabel = reviewExpiryLabel;
+const formatTime = reviewTime;
+const absoluteURL = absoluteReviewURL;
 
 /** The opening of the document for the preview card: whole blocks up to about 1,200 characters, never a cut line. */
 export function reviewExcerpt(markdown: string, limit = 1200): string {
@@ -129,11 +118,6 @@ export default function ReviewShareDialog({
 
   // Invite & digest state
   const [baseURLInputs, setBaseURLInputs] = useState<Record<string, string>>({});
-  const [inviteLabel, setInviteLabel] = useState("");
-  const [inviteBypassPasscode, setInviteBypassPasscode] = useState(false);
-  const [inviteExpiryHours, setInviteExpiryHours] = useState<number>(168);
-  const [inviteBusy, setInviteBusy] = useState(false);
-  const [copiedInviteState, setCopiedInviteState] = useState<{ id: string; ok: boolean } | null>(null);
   const [digestBusy, setDigestBusy] = useState(false);
   const [digestResult, setDigestResult] = useState<{
     digested_count: number;
@@ -144,7 +128,6 @@ export default function ReviewShareDialog({
 
   const tabsID = useId();
   const passID = useId();
-  const bypassID = useId();
   const lockID = useId();
 
   useEffect(() => {
@@ -185,9 +168,6 @@ export default function ReviewShareDialog({
     setBusy(true);
     setError("");
     setDigestResult(null);
-    setCopiedInviteState(null);
-    setInviteLabel("");
-    setInviteBypassPasscode(false);
     try {
       const res = await getReviewShare(id);
       const invites = Array.isArray(res.invites)
@@ -290,34 +270,19 @@ export default function ReviewShareDialog({
     setCopyState((await writeClipboard(createdURL)) ? "copied" : "failed");
   };
 
-  const handleCopyInvite = async (inviteId: string, value: string) => {
-    const ok = await writeClipboard(value);
-    setCopiedInviteState({ id: inviteId, ok });
-  };
-
-  const handleCreateInvite = async (reviewId: string) => {
-    const trimmed = inviteLabel.trim();
-    if (!trimmed || inviteBusy || busy) return;
-    setInviteBusy(true);
+  const handleCreateInvite = async (reviewId: string, input: NewReviewInvite): Promise<boolean> => {
     setError("");
     try {
-      const res = await createReviewInvite(reviewId, {
-        reviewer_label: trimmed,
-        bypass_passcode: inviteBypassPasscode,
-        expires_in_hours: inviteExpiryHours || null,
-      });
+      const res = await createReviewInvite(reviewId, input);
       setSelected((cur) => (cur ? { ...cur, invites: [res.invite, ...cur.invites] } : cur));
-      setInviteLabel("");
-      setInviteBypassPasscode(false);
+      return true;
     } catch {
       setError(label("error"));
-    } finally {
-      setInviteBusy(false);
+      return false;
     }
   };
 
   const handleRevokeInvite = async (reviewId: string, inviteId: string) => {
-    setInviteBusy(true);
     setError("");
     try {
       const res = await revokeReviewInvite(reviewId, inviteId);
@@ -331,8 +296,6 @@ export default function ReviewShareDialog({
       );
     } catch {
       setError(label("error"));
-    } finally {
-      setInviteBusy(false);
     }
   };
 
@@ -386,8 +349,6 @@ export default function ReviewShareDialog({
 
   const knownCreatedURL = selected ? createdURLsById[selected.review.id] ?? "" : "";
   const pastedBaseURL = selected ? baseURLInputs[selected.review.id] ?? "" : "";
-  const rawBaseURL = knownCreatedURL || pastedBaseURL.trim();
-  const effectiveBaseURL = rawBaseURL ? absoluteURL(rawBaseURL) : "";
 
   const activeReviews = reviews.filter((r) => r.status === "active" || r.status === "locked");
   const pastReviews = reviews.filter((r) => r.status !== "active" && r.status !== "locked");
@@ -582,132 +543,21 @@ export default function ReviewShareDialog({
         </div>
       </div>
 
-      <section className="share-stack" data-review-invites-section>
+      <section className="share-stack">
         <h3>{label("invites_heading", { count: selected.invites.length })}</h3>
-        <p className="share-label">{label("invites_help")}</p>
-
-        {knownCreatedURL ? (
-          <div className="share-link share-link-box" data-review-known-base-url>
-            {knownCreatedURL}
-          </div>
-        ) : (
-          <Field label={label("invite_base_url_label")}>
-            <input
-              className={inputClass}
-              value={pastedBaseURL}
-              disabled={busy}
-              placeholder={label("invite_base_url_placeholder")}
-              onChange={(e) => {
-                const val = e.target.value;
-                const revID = selected.review.id;
-                setBaseURLInputs((prev) => ({ ...prev, [revID]: val }));
-              }}
-            />
-          </Field>
-        )}
-
-        {selected.review.status !== "revoked" && selected.review.status !== "expired" && (
-          <div className="share-box share-stack">
-            <Field label={label("invite_reviewer_label")}>
-              <input
-                className={inputClass}
-                value={inviteLabel}
-                maxLength={40}
-                disabled={busy || inviteBusy}
-                placeholder={label("invite_reviewer_placeholder")}
-                onChange={(e) => setInviteLabel(e.target.value)}
-              />
-            </Field>
-            <div className="share-stack share-setting">
-              <strong>{label("invite_expiry_label")}</strong>
-              <ShareChoice label={label("invite_expiry_label")} value={String(inviteExpiryHours)} disabled={busy || inviteBusy}
-                options={EXPIRY_HOURS.map((h) => ({ v: String(h), label: expiryLabel(h) }))}
-                onChange={(v) => setInviteExpiryHours(Number(v))} />
-            </div>
-            <div className="share-toggle review-share-toggle">
-              <div id={bypassID}>
-                <strong>{label("invite_bypass_passcode")}</strong>
-                <p className="share-label">{label("invite_bypass_help")}</p>
-              </div>
-              <Switch
-                label={label("invite_bypass_passcode")}
-                describedBy={bypassID}
-                on={inviteBypassPasscode}
-                disabled={busy || inviteBusy}
-                onChange={setInviteBypassPasscode}
-              />
-            </div>
-            <div className="share-buttons">
-              <Button
-                tone="primary"
-                busy={inviteBusy}
-                onClick={() => void handleCreateInvite(selected.review.id)}
-                disabled={busy || inviteLabel.trim().length === 0}
-              >
-                {label("invite_create")}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {selected.invites.length === 0 ? (
-          <p className="share-label">{label("invites_empty")}</p>
-        ) : (
-          selected.invites.map((inv) => {
-            const queryParam = `?inv=${encodeURIComponent(inv.signed_token)}`;
-            const fullInviteURL = effectiveBaseURL ? buildSignedInviteURL(effectiveBaseURL, inv.signed_token) : "";
-            const displayURL = fullInviteURL || queryParam;
-            return (
-              <div key={inv.id} className="share-link-card" data-review-invite-id={inv.id}>
-                <div className="share-link-row">
-                  <div className="review-share-row-head">
-                    <strong className="review-share-row-title">{inv.reviewer_label}</strong>
-                    <Pill tone={inv.status === "active" ? "green" : inv.status === "revoked" ? "red" : undefined}>{label(`status_${inv.status}`)}</Pill>
-                    {inv.bypass_passcode && <Pill tone="outline">{label("invite_bypass_badge")}</Pill>}
-                  </div>
-                  <div className="share-link-bar">
-                    <span className="share-link share-link-box" title={displayURL}>
-                      <Icon name="link" size={14} className="share-link-icon" />
-                      <span className="share-link-text" data-review-invite-url>{displayURL}</span>
-                    </span>
-                  </div>
-                  <div className="share-link-meta">
-                    <span className="share-label">
-                      {inv.expires_at ? label("expires_on", { date: formatTime(inv.expires_at) }) : label("expiry_never")}
-                      {inv.last_used_at ? ` · ${label("invite_last_used", { time: formatTime(inv.last_used_at) })}` : ""}
-                    </span>
-                    <div className="share-link-actions">
-                      {fullInviteURL && (
-                        <Button size="sm" icon="copy" onClick={() => void handleCopyInvite(inv.id, fullInviteURL)} disabled={busy}>
-                          {label("invite_copy_url")}
-                        </Button>
-                      )}
-                      <Button size="sm" tone="quiet" onClick={() => void handleCopyInvite(inv.id, queryParam)} disabled={busy}>
-                        {label("invite_copy_param")}
-                      </Button>
-                      {inv.status === "active" && (
-                        <Button
-                          size="sm"
-                          tone="quiet"
-                          className="share-stop"
-                          onClick={() => void handleRevokeInvite(selected.review.id, inv.id)}
-                          disabled={busy || inviteBusy}
-                        >
-                          {label("invite_revoke")}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                  {copiedInviteState?.id === inv.id && (
-                    <p role="status" className={copiedInviteState.ok ? "share-label" : "share-error share-label"}>
-                      {label(copiedInviteState.ok ? "copied" : "copy_failed")}
-                    </p>
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
+        <ReviewInvites
+          status={selected.review.status}
+          invites={selected.invites}
+          knownBaseURL={knownCreatedURL || undefined}
+          pastedBaseURL={pastedBaseURL}
+          onPasteBaseURL={(val) => {
+            const revID = selected.review.id;
+            setBaseURLInputs((prev) => ({ ...prev, [revID]: val }));
+          }}
+          disabled={busy}
+          onCreate={(input) => handleCreateInvite(selected.review.id, input)}
+          onRevoke={(inviteId) => handleRevokeInvite(selected.review.id, inviteId)}
+        />
       </section>
 
       <section className="share-stack">
