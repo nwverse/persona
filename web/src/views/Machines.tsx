@@ -29,15 +29,23 @@ import { useMachineMetrics } from "../lib/machine-metrics";
 import { BUILTIN_MANAGER, chooseManager } from "../lib/manager-choice";
 import { offlineHandoffAgents } from "../lib/machine-handoff";
 import { onHubEvent, useStore } from "../lib/store";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { useFullAgentSessions } from "../lib/sessions";
 import { documentPage, visiblePoll } from "../lib/visible-poll";
 import type { Machine, MachineMetrics, Session } from "../lib/types";
-import { Button, cx, EASE, IconButton, Loading, Pill, toast } from "../ui/atoms";
+import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
+import { NARROW, useMedia } from "../ui/media-query";
 import { Empty } from "./assistant/parts";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
+import {
+  DEVICES_ADD_COMPUTER,
+  DEVICES_LOAD_DEFINITION,
+  DEVICES_VIEW_MODE,
+  projectDevicesActions,
+} from "./machines/devices-actions-placements";
 import { MachineMetricsSummary } from "./machines/MachineMetricsSummary";
 import { AlertChips } from "./machines/MachineAlertChips";
 import { MachineAlertSheet } from "./machines/MachineAlertSheet";
@@ -87,6 +95,18 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // Hubs without machines_add get the plain how-to instead of the in-app flow.
   const [helping, setHelping] = useState(false);
   const [answering, setAnswering] = useState("");
+  const [loadDefOpen, setLoadDefOpen] = useState(false);
+  const headerMoreMenu = useMenu();
+  const viewModeMenu = useMenu();
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const devicesPlacement = useMemo(
+    () => projectDevicesActions(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const addVis = devicesPlacement.visibility[DEVICES_ADD_COMPUTER];
+  const viewModeVis = devicesPlacement.visibility[DEVICES_VIEW_MODE];
+  const loadDefVis = devicesPlacement.visibility[DEVICES_LOAD_DEFINITION];
   const { metrics, error } = useMachineMetrics();
   // the computers bound to a cloud instance and the enabled providers: one read of each, no program asked
   const cloud = useCloudStore();
@@ -226,19 +246,47 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   }
 
   const fleetWidth = machines.length === 1 ? "max-w-3xl" : "max-w-[1560px]";
-  const add = (
-    <Button tone="primary" icon="plus" onClick={() => (canAdd ? setAdding({ again: null }) : setHelping(true))}>
-      {t("machines.add")}
-    </Button>
-  );
+  const triggerAdd = () => (canAdd ? setAdding({ again: null }) : setHelping(true));
+  const add = addVis === "pinned" ? (
+    <span data-ui-placement={DEVICES_ADD_COMPUTER} className="inline-flex">
+      {/* ui-placement-ok: projected add-computer action */}
+      <Button tone="primary" icon="plus" onClick={triggerAdd}>
+        {t("machines.add")}
+      </Button>
+    </span>
+  ) : undefined;
+  const viewModeOptions: { v: MachinesView; label: string }[] = [
+    { v: "cards", label: t("machines.view_cards") },
+    ...(machines.length > 1 ? [{ v: "capabilities" as const, label: t("machines.view_capabilities") }] : []),
+    { v: "resources", label: t("resources.assistant_resources") },
+  ];
 
   return (
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+        {/* ui-placement-ok: host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("machines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <h1 className="text-[14px] font-semibold text-ink">{t("machines.title")}</h1>
         <div className="flex-1" />
         {machines.length > 0 && canAdd && add}
+        {machines.length > 0 && canAdd && addVis === "more" && (
+          <>
+            {/* ui-placement-ok: overflow menu trigger for tucked add-computer action */}
+            <IconButton icon="more" label={t("machines.add")} active={Boolean(headerMoreMenu.anchor)} onClick={headerMoreMenu.open} />
+            {headerMoreMenu.anchor && (
+              /* ui-placement-ok: overflow menu for projected add-computer action */
+              <Menu
+                anchor={headerMoreMenu.anchor}
+                onClose={headerMoreMenu.close}
+                align="right"
+                items={[
+                  // ui-placement-ok: overflow row for projected add-computer action
+                  { key: "add-computer", label: t("machines.add"), icon: "plus", onSelect: triggerAdd },
+                ]}
+              />
+            )}
+          </>
+        )}
       </header>
       <FleetScroll view={view}>
         <div className="mx-auto max-w-[1560px] px-5 pt-4 pb-10 sm:px-8">
@@ -250,13 +298,32 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <div className="rs-section" id="resources-computers">
           <h2>{t("machines.res_computers")}</h2>
           {machines.length > 0 && <span className="rs-meta">{t("machines.res_online", { online: machines.filter((m) => m.online).length, total: machines.length })}</span>}
-          <div className="rs-end machine-views w-fit max-w-full">
-            <Segmented<MachinesView> compact wrap value={view} onChange={chooseView} label={t("machines.view_label")} options={[
-              { v: "cards", label: t("machines.view_cards") },
-              ...(machines.length > 1 ? [{ v: "capabilities" as const, label: t("machines.view_capabilities") }] : []),
-              { v: "resources", label: t("resources.assistant_resources") },
-            ]} />
-          </div>
+          {viewModeVis === "pinned" && (
+            <div className="rs-end machine-views w-fit max-w-full" data-ui-placement={DEVICES_VIEW_MODE}>
+              <Segmented<MachinesView> compact wrap value={view} onChange={chooseView} label={t("machines.view_label")} options={viewModeOptions} />
+            </div>
+          )}
+          {viewModeVis === "more" && (
+            <div className="rs-end" data-ui-placement={DEVICES_VIEW_MODE}>
+              {/* ui-placement-ok: overflow menu trigger for projected devices view-mode switcher */}
+              <IconButton icon="more" label={t("machines.view_label")} active={Boolean(viewModeMenu.anchor)} onClick={viewModeMenu.open} />
+              {viewModeMenu.anchor && (
+                /* ui-placement-ok: overflow menu for projected devices view-mode switcher */
+                <Menu
+                  anchor={viewModeMenu.anchor}
+                  onClose={viewModeMenu.close}
+                  align="right"
+                  items={viewModeOptions.map((opt) => ({
+                    key: opt.v,
+                    label: opt.label,
+                    radio: true,
+                    checked: view === opt.v,
+                    onSelect: () => chooseView(opt.v),
+                  }))}
+                />
+              )}
+            </div>
+          )}
         </div>
         {/* two columns, three on a wide screen: the cards used to stop at 1000px and leave half a wide window empty; a full-row item takes col-span-full, since md:col-span-2 alone leaves a third of the row to the next card */}
         <div className={cx("grid grid-cols-1 gap-3", machines.length === 1 ? fleetWidth : "md:grid-cols-2 2xl:grid-cols-3")}>
@@ -311,8 +378,19 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               />
           ))}
           {/* what load counts, under the cards that show it (#12519; the apps' footnote) */}
-          {view === "cards" && metrics && machines.length > 0 && (
-            <p className="col-span-full px-1 text-submeta leading-relaxed text-ink-3" data-testid="load-definition">{loadDefinition()}</p>
+          {view === "cards" && metrics && machines.length > 0 && loadDefVis === "pinned" && (
+            <p className="col-span-full px-1 text-submeta leading-relaxed text-ink-3" data-testid="load-definition" data-ui-placement={DEVICES_LOAD_DEFINITION}>{loadDefinition()}</p>
+          )}
+          {view === "cards" && metrics && machines.length > 0 && loadDefVis === "more" && (
+            <div className="col-span-full px-1" data-ui-placement={DEVICES_LOAD_DEFINITION}>
+              {/* ui-placement-ok: disclosure toggle for tucked load-definition footnote */}
+              <Button tone="quiet" icon="info" onClick={() => setLoadDefOpen((open) => !open)}>
+                {t("machines.res_computers")}
+              </Button>
+              {loadDefOpen && (
+                <p className="mt-1 text-submeta leading-relaxed text-ink-3" data-testid="load-definition">{loadDefinition()}</p>
+              )}
+            </div>
           )}
           {view === "cards" && machines.length > 0 && !!cloud.providers?.length && (
             <Suspense fallback={null}><CloudUnbound machines={machines} /></Suspense>
@@ -426,6 +504,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
           )}
         </div>
         {!m.online && !expectedDisconnect && !pending && !managerOffline && (
+          /* ui-placement-ok: host-owned offline machine reconnect control */
           <Button tone="secondary" icon="retry" onClick={() => onReconnect(m.id)}>
             {t("machines.reconnect")}
           </Button>
@@ -472,19 +551,23 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
           <span className="flex shrink-0 items-center gap-4">
             {m.online ? (
               <>
+                {/* ui-placement-ok: host-protected trust-pending rejection control */}
                 <Button tone="quiet" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
                   {t("machines.reject")}
                 </Button>
+                {/* ui-placement-ok: host-protected trust-pending confirmation control */}
                 <Button tone="primary" busy={answering} onClick={() => void onAnswer(m, "confirm")}>
                   {t("machines.confirm")}
                 </Button>
               </>
             ) : (
               <>
+                {/* ui-placement-ok: host-protected trust-pending removal control */}
                 <Button tone="quiet" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
                   {t("machines.remove")}
                 </Button>
                 {canAdd && (
+                  /* ui-placement-ok: host-owned retry pairing link for pending computer */
                   <Button tone="primary" onClick={() => onAddAgain({ id: m.id, name: m.name })}>
                     {t("machines.new_code")}
                   </Button>
@@ -518,6 +601,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         <MachineDeploy machine={m} hostedManagers={hostedManagers} className="mt-2" onDetails={() => onAlert(m.id, m.deploy_error ? "deploy_failed" : "mismatch")} onClose={NOOP} />
       )}
       {onlyComputer && !pending && m.online && <div className="flex flex-wrap gap-2 px-4 py-2">
+        {/* ui-placement-ok: quick-start agent entry on single-computer status card */}
         <Button tone="primary" className="[@media(pointer:coarse)]:min-h-11" icon="plus" onClick={() => openNewAgent({ machineId: m.id })}>{t("space-page.new_agent")}</Button>
         {(["files", "storage"] as const).map(subview => {
           const to = { ...detail, subview };
