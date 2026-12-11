@@ -519,7 +519,7 @@ func (b *BusHub) storeHello(h Hello) Hello {
 			}
 			var lo ownConfig
 			if json.Unmarshal(b.legacy, &lo) == nil {
-				h = lo.over(h) // under manager.json's, which a manager that did not start from them lacks
+				h = lo.Over(h) // under manager.json's, which a manager that did not start from them lacks
 			}
 		} else {
 			b.legacy = nil
@@ -537,7 +537,7 @@ func (b *BusHub) storeHello(h Hello) Hello {
 	if err != nil {
 		b.opts.Logf("assistant: %s: %v (the sections it last read are kept until it is fixed)", b.opts.ConfigFile, err)
 	}
-	h = own.over(h)
+	h = own.Over(h)
 	b.mu.Lock()
 	b.hello = h
 	b.mu.Unlock()

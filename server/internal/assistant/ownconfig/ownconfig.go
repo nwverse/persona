@@ -1,4 +1,10 @@
-package assistant
+// Package ownconfig reads the sections of the manager's manager.json that the hub's hello used to carry
+// (docs/operations/config.md "manager.json"): whose assistant it is and where it runs, the Agents business's limits,
+// the knowledge base, the models, the hook timeout and the project review. It checks them as it reads, and lays them
+// over the hello section by section.
+//
+//persona:layer application
+package ownconfig
 
 import (
 	"encoding/json"
@@ -38,12 +44,12 @@ func (b *defaultTrueBool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ownConfig is what the manager's manager.json says that the hub's hello used to (docs/operations/config.md "manager.json"):
+// Config is what the manager's manager.json says that the hub's hello used to (docs/operations/config.md "manager.json"):
 // whose assistant it is, where it runs by default, the Agents business's limits, the knowledge base, the models and how
 // long a card waits. A section manager.json has replaces the hello's; one it has not keeps it (an older hub still
 // sends them).
-type ownConfig struct {
-	ProjectReview projectReviewConfig `json:"project_review"`
+type Config struct {
+	ProjectReview ProjectReviewConfig `json:"project_review"`
 	Assistant     *struct {
 		Owner                         *string                     `json:"owner"`
 		Notes                         *string                     `json:"notes"`
@@ -101,38 +107,42 @@ type ownConfig struct {
 	HookTimeoutMinutes *int `json:"hook_timeout_minutes"`
 }
 
-type projectReviewConfig struct {
-	Enabled           bool       `json:"enabled"`
-	Target            SessionRef `json:"target"`
-	Model             string     `json:"model"`
-	Projects          []string   `json:"projects"`
-	AppInputs         bool       `json:"app_inputs"`
-	FeishuOwnerInputs bool       `json:"feishu_owner_inputs"`
-	ReviewUnassigned  bool       `json:"review_unassigned_tasks"`
+// ProjectReviewConfig is manager.json's project_review section: whether the project review runs, the session it
+// reports to and its model, the projects it follows, and which owner inputs it takes.
+type ProjectReviewConfig struct {
+	Enabled           bool                     `json:"enabled"`
+	Target            assistantwire.SessionRef `json:"target"`
+	Model             string                   `json:"model"`
+	Projects          []string                 `json:"projects"`
+	AppInputs         bool                     `json:"app_inputs"`
+	FeishuOwnerInputs bool                     `json:"feishu_owner_inputs"`
+	ReviewUnassigned  bool                     `json:"review_unassigned_tasks"`
 }
 
-var projectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
+// ProjectReviewRef is what a project review's target, model, project and every reference it records look like.
+var ProjectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
 
-func (c projectReviewConfig) validate() error {
+func (c ProjectReviewConfig) validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if !projectReviewRef.MatchString(c.Target.MachineID) || !projectReviewRef.MatchString(c.Target.SessionID) ||
-		!projectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
+	if !ProjectReviewRef.MatchString(c.Target.MachineID) || !ProjectReviewRef.MatchString(c.Target.SessionID) ||
+		!ProjectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
 		return errors.New("project_review: valid target and model required, at most 512 projects")
 	}
 	for _, project := range c.Projects {
-		if !projectReviewRef.MatchString(project) {
+		if !ProjectReviewRef.MatchString(project) {
 			return errors.New("project_review: invalid project slug")
 		}
 	}
 	return nil
 }
 
-// readOwnConfig reads file's sections; a missing file is none (the hello's stand). One that does not read is an
+// Read reads file's sections; a missing file is none (the hello's stand). One that does not read is an
 // error: the manager does not start with it (moveConfig), and one running keeps what it last read (setHello).
-func readOwnConfig(file string) (ownConfig, error) {
-	var c ownConfig
+// maxSupervisionBatchMinutes is the largest assistant.supervision_batch_minutes it takes.
+func Read(file string, maxSupervisionBatchMinutes int) (Config, error) {
+	var c Config
 	if file == "" {
 		return c, nil
 	}
@@ -181,8 +191,8 @@ func readOwnConfig(file string) (ownConfig, error) {
 	return c, c.ProjectReview.validate()
 }
 
-// over is h with c's sections in place of the hello's.
-func (c ownConfig) over(h Hello) Hello {
+// Over is h with c's sections in place of the hello's.
+func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 	// This approval bypass is manager-file-only: unlike legacy hello sections, a missing assistant section must not
 	// preserve a value supplied by the hub.
 	h.Assistant.AutoApproveReversibleSettings = c.Assistant != nil && c.Assistant.AutoApproveReversibleSettings
@@ -262,9 +272,10 @@ func (c ownConfig) over(h Hello) Hello {
 	return h
 }
 
-// readCommandGatePolicy reads the file-only assistant.command_gate policy from manager.json.
-func readCommandGatePolicy(file string) (proto.CommandGatePolicy, error) {
-	c, err := readOwnConfig(file)
+// ReadCommandGatePolicy reads the file-only assistant.command_gate policy from manager.json, which reads as Read
+// reads it.
+func ReadCommandGatePolicy(file string, maxSupervisionBatchMinutes int) (proto.CommandGatePolicy, error) {
+	c, err := Read(file, maxSupervisionBatchMinutes)
 	if err != nil || c.Assistant == nil || c.Assistant.CommandGate == nil {
 		return proto.CommandGatePolicy{}, err
 	}
