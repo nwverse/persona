@@ -50,6 +50,29 @@ func TestACorrectionLocksAndTeachesARule(t *testing.T) {
 	}
 }
 
+// A correction into a paused category locks the to-do there but offers no rule, and a rule into it is refused.
+func TestACorrectionIntoAPausedCategoryOffersNoRule(t *testing.T) {
+	c, h := newFake(t)
+	cfg := save(t, h, assistantwire.TodoCategorySettings{Enabled: true, Categories: []assistantwire.TodoCategory{
+		{Name: "Paused", Paused: true}, {Name: "Delivery"},
+	}})
+	paused := cfg.Categories[0].ID
+	h.put("t1", "Release checklist")
+	corrected := must[assistantwire.TodoCategoryCorrection](t, h, http.MethodPut, "/api/v1/todos/t1/category",
+		map[string]string{"category_id": string(paused)})
+	locked := assistantwire.TodoCategoryAssignment{CategoryID: paused, CategorySource: assistantwire.TodoCategoryManual}
+	if corrected.TodoCategoryAssignment != locked || corrected.Rule != nil {
+		t.Fatalf("correction into a paused category = %+v", corrected)
+	}
+	if got := assignment(t, c, "t1"); got != locked {
+		t.Fatalf("t1 = %+v, want %+v", got, locked)
+	}
+	body := `{"category_id":"` + string(paused) + `","rule":{"kind":"keyword","value":"release checklist"}}`
+	if w := h.do(http.MethodPut, "/api/v1/todos/t1/category/rule", body, ""); w.Code != http.StatusConflict {
+		t.Fatalf("a rule into a paused category: %d %s", w.Code, w.Body)
+	}
+}
+
 // What the correction routes refuse: a to-do that is not there or is a concern, a category that is not, a missing
 // category_id, a read-only device, and to-dos that cannot be loaded.
 func TestTheCorrectionRoutesRefuse(t *testing.T) {

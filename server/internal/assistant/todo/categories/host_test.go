@@ -118,6 +118,13 @@ func save(t *testing.T, h *fakeHost, cfg assistantwire.TodoCategorySettings) ass
 	return must[assistantwire.TodoCategorySettings](t, h, http.MethodPut, "/api/v1/todos/categories", cfg)
 }
 
+// queueIdle says whether no model call is queued or running.
+func queueIdle(c *Component) bool {
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	return c.categories.running == nil && len(c.categories.pending) == 0
+}
+
 // assignment is to-do id's category as the lists show it.
 func assignment(t *testing.T, c *Component, id string) assistantwire.TodoCategoryAssignment {
 	t.Helper()
