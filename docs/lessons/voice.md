@@ -682,8 +682,8 @@ box and building the stage taught:
   right after the reply's first audio frame enters its AV synchronizer and finished when the last one did; the media
   reaches the hub about 100–160 ms later (its 100 ms queue, the encoder, the SFU). A reply's end therefore waits a short
   drain after finished, or its last words are cut. The stock runner's clear leaves up to about 150 ms of the old reply in
-  its queues (F5): the hub's watermark drops that audio, and video frames carry the cut generation until the avatar's
-  `finished{interrupted}` so the app hides them.
+  its queues (F5; its clear handler never flushes the AV synchronizer): the hub's watermark drops that audio, and video
+  frames carry the cut generation until a drain after the clear's answer so the app hides them.
 - **A frame the app hides must still be decoded.** H.264 deltas refer to the frames before them: skipping one breaks the
   picture until the next IDR. The hub never skips a frame inside a run; it ends a run (overflow, a lost packet, the app
   hiding the video) and starts the next at a keyframe it asks for (PLI), and the app hides frames by generation without
@@ -691,11 +691,11 @@ box and building the stage taught:
 - **Rate-limiting keyframe requests must not starve a new run.** A request answered a moment ago (its keyframe went to
   the old socket) leaves a new socket waiting seconds for the encoder's next periodic one; only hold a request back while
   the one before it has not been answered.
-- **`PerformRpc` waits at least 8 s.** The SDK raises any response timeout below 8000 ms to it, and the session's one
-  ordered sender would wait with it, holding back the next reply and the room's deletion. The extension publishes the
-  RPC request packet itself (`PublishDataPacket`), in order with the streams, and never waits for the answer: the
-  clear's real acknowledgement is `lk.playback_finished{interrupted: true}`. The SDK then logs the avatar's ack and
-  answer as unexpected, into the discarded logger.
+- **`PerformRpc` is the only way to see an RPC's answer, and it blocks.** The SDK hands an incoming `RpcResponse` only to
+  the `PerformRpc` call that registered its request id (anything else it logs as unexpected and drops), and its
+  documentation raises any response timeout below 8000 ms to 8 s. Run it on a goroutine of its own, never on the
+  session's ordered sender (it would hold back the next reply and the room's deletion), and bound the wait with a timer
+  of your own.
 - **LiveKit's sample builder says little about loss.** Its `WithPacketDroppedHandler` fires only when it throws away
   an incomplete frame; a frame lost whole is skipped silently once later packets move its window (and
   `media.Sample.PrevDroppedPackets` is never set). Check the sequence between consecutive popped samples too. Its
@@ -705,21 +705,24 @@ box and building the stage taught:
 - **Real-time audio is never "ahead".** PCM is sent faster than real time, so "the app had nothing left to play" marks a
   new start of speech; the avatar's Opus arrives at real time, so that is true at nearly every packet (jitter, DTX).
   Restarting #29002's settle window there held every real barge-in. Only a reply's first relayed packet starts it.
-- **A clear has echoes, and not every clear is acknowledged.** The avatar's `lk.playback_started` and `finished` for
-  the cut reply can still be on their way when the next reply is pushed; taken at face value they open the next
-  reply's window over the cut reply's tail. But ignoring every word for 2 s after a clear went wrong too: the stock
-  runner acknowledges a clear only if it was playing (an interrupt in a reply's 300 ms drain, or of a reply it never
-  started, gets no acknowledgement), so the next reply's own start was dropped, it fell back to PCM after 1.5 s, and
-  that fallback's clear did the same to the reply after it. Count what can still come per clear (a start for a reply
-  cut before its start was seen, a finish for one cut while it played, an acknowledgement only if one of them was
-  unfinished) and use the avatar's own order: its words come in order, so the acknowledgement, or any word of a reply
-  pushed after the clear, means the cleared replies' words are all in. Two clears are two records: the first one's
-  acknowledgement does not end the second's wait.
+- **Sync on the clear's answer, not on the avatar's playback words.** `lk.playback_started` and `finished` carry no reply
+  id, and the stock runner says nothing at all of a reply it had not begun when the clear came, nor sends
+  `finished{interrupted}` unless it was playing. Two rounds of counting the words that could still come per clear each
+  failed an order the avatar really produces: a clear before the cut reply began ate the next reply's start, a
+  fallback's clear left a record no word ever settled, a service without `playback_started` cascaded into PCM, and a
+  slow reply's late start opened the next reply. What works: the avatar answers `lk.clear_buffer` once it has cleared,
+  playing or not, on the same channel and after everything it said before it. Until that answer every word, packet and
+  frame is the cleared replies'; the next reply waits at the hub (its PCM kept) and goes at the answer, its first-audio
+  check from then, so it cannot be confused with them on either side. No answer within 2 s: speak the waiting reply as
+  PCM and try the avatar again with the next. `finished{interrupted}` can come after the answer: never let it end a
+  reply.
 - **The sample builder waits for a lost packet as long as its buffer lasts.** With `maxLate` 256 a hole holds every
   later frame until 2×256 packets have come (seconds at 25 fps), and when it gives up, the other slices of the damaged
   keyframe come out complete: with the last SPS and PPS in front they look like a keyframe and decode to a broken
-  picture. Cut the wait short by time (`ForcePopPackets` after 300 ms without a frame out) and drop everything of the
-  damaged RTP timestamps (the release handler names the dropped packets while the drop handler's drop runs).
+  picture. Cut the wait short by time (`ForcePopPackets` after 300 ms of holding packets without a frame out) and drop
+  everything of the damaged RTP timestamps (the release handler names the dropped packets while the drop handler's
+  drop runs). Count that wait from the first packet the builder held, not from its last frame out: after a pause in the
+  video a 1 ms reorder would look like a 300 ms stall and drop a whole frame.
 - **The SDK logs to stderr by default** (a `stdr` logger at every level), with addresses: give the room and the SDK a
   discard logger and keep the call log's own numbers-only lines.
 - **Reaching a LiveKit server through a TCP port forward.** WebRTC media does not follow a forwarded signalling port:

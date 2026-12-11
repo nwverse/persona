@@ -1347,21 +1347,24 @@ below); within one, a gap in `pts_us` (the avatar's encoder sends nothing for si
 **Reply generations (`gen`).** Each reply the extension pushes to the avatar gets the call's next generation, 1, 2, 3
 and so on, never reused and never 0. Opus frames carry their reply's `gen`. Video frames carry the `gen` of the reply
 being played, from its `reply{start}` until its `reply{end}`; between replies (the idle picture) they carry 0.
-After a `clear` of generation N, video frames that still come before the avatar has stopped the cut reply (its
-`lk.playback_finished{interrupted: true}`, at most 2 s; for a reply the avatar had already finished, the rest of its
-300 ms drain) carry N, so the app hides that tail; after that, 0 again. The
-extension itself relays no Opus of a generation ≤ N after the clear (its watermark); the app's rule is the second guard.
-A reply the avatar did not answer in time (below) is cleared at the avatar without a `clear` to the app: its
-generation is used up and nothing of it is relayed, and video frames go on with 0 (an earlier interrupt's tail
-generation ends there too). What the avatar says of the cleared replies after a clear (it said it before the clear
-reached it) is matched to them, never to the next reply: an `lk.playback_started` of a reply cut before its start was
-seen, an `lk.playback_finished` of one cut while it played. The avatar's words come in order, so its acknowledgement of
-the clear, or a word of a reply pushed after it, ends that; the next reply's own `lk.playback_started` opens it at once,
-acknowledged or not, and a clear never makes the next reply fall back.
+After a `clear` of generation N, video frames carry N until the avatar has answered the clear (below; at most 2 s) and
+for 300 ms after its answer (the media it had queued for the cut reply still comes), so the app hides that tail; after
+that, 0 again. The extension itself relays no Opus of a generation ≤ N after the clear (its watermark); the app's rule
+is the second guard. A reply the avatar did not answer in time (below) is cleared at the avatar without a `clear` to
+the app: its generation is used up and nothing of it is relayed, and video frames go on with 0 (an earlier interrupt's
+tail generation ends there too).
+
+**The clear's answer.** Every clear at the avatar (an interrupt, or a reply it did not answer in time) waits for the
+avatar's answer to `lk.clear_buffer`, which it sends once it has cleared, after everything it said of the cleared
+replies. Until that answer (at most 2 s) whatever the avatar says or sends is the cleared replies': no Opus is relayed
+and no `reply{start}` goes. A reply begun meanwhile waits at the extension and goes to the avatar at the answer, so
+its `reply{start}` comes after the answer, about one round trip to the avatar later than it would have without the
+clear; its 1.5 s first-audio check (below) starts at the answer. When the answer does not come in 2 s, the replies that
+waited are spoken as PCM (`0x01`) in reply frames of their own, and the next reply goes to the avatar again.
 
 **Replies.** On an avatar reply `reply{start}` goes when the extension relays the reply's first audio (at the avatar's
 `lk.playback_started`; from a service that has not sent one this session, at its first audio that is not silence after
-the reply's push) and
+the reply's push, and after a clear not before 300 ms after its answer) and
 `reply{end}` once its audio is over: about 300 ms after `lk.playback_finished`, which the avatar sends as the last
 audio enters its own queue, before that audio reaches the hub. A cut sends `clear` and then `reply{end}` as before.
 Starts and ends stay paired, and Opus frames go only between them: no idle or comfort-noise audio between replies.
@@ -1401,7 +1404,8 @@ before the upgrade.
   go to its decoder (decoded, not displayed): later frames refer to it. A packet lost on the way from the avatar ends
   the run there: nothing more of that frame's RTP timestamp is sent (not its other slices either), nothing at all until
   the next keyframe (asked for at once, and again every 200 ms while it does not come), which starts the next run; the
-  extension waits at most 300 ms for a missing packet. A frame is sent only whole: the packets of one RTP timestamp up
+  extension waits at most 300 ms for a missing packet (counted from the first packet held behind it, so a pause in
+  the video is no wait). A frame is sent only whole: the packets of one RTP timestamp up
   to the one with the marker bit, with at least one slice (parameter sets alone are kept for the next keyframe, not
   sent). `avatar_view{on: false}` drops the video still queued for the socket.
 - **Bounded queue.** About 300 ms of video waits for the socket at most. Past that the queue is emptied and a new run
@@ -1429,14 +1433,16 @@ before the upgrade.
   `avatar_url` only). LiveKit's example dispatcher (`POST /launch {room_name,url,token}`) takes it as is; extra fields
   are ignored there.
 - Each reply is one byte stream on topic `lk.audio_stream` to the avatar (attributes `sample_rate` = the call's output
-  rate, `num_channels` = `1`) of PCM16LE, written as it is generated and closed at the reply's end. An interrupt sends
-  the RPC request `lk.clear_buffer` to the avatar in order with the streams, without waiting for its answer (the SDK's
-  `PerformRpc` would wait at least 8 s), and takes `lk.playback_finished{interrupted: true}` within 2 s as its
-  acknowledgement. A session that ends drops whatever was still queued for it.
+  rate, `num_channels` = `1`) of PCM16LE, written as it is generated and closed at the reply's end. Every clear (an
+  interrupt, or a reply the avatar did not answer) closes the cut replies' streams and then sends the RPC
+  `lk.clear_buffer` with the SDK's `PerformRpc`, the only way to see its answer, on a goroutine of its own: the
+  session's sender does not wait for it, and the extension waits for the answer at most 2 s ("The clear's answer"
+  above). Only a success is an answer; an error (the avatar's own, or the SDK giving up) counts as none. A session
+  that ends drops whatever was still queued for it.
 - **Falling back to voice.** `create` slower than 10 s or failing, a join that fails, or no video frame 5 s after the
   join: `avatar{off}`, the session is ended, and the call goes on with PCM. A reply with no audio back 1.5 s after it
-  could start (its first push, or the end of the reply before it at the avatar), even if its `lk.playback_started`
-  came, or one the avatar says it finished without any of its audio reaching the hub (after the 300 ms drain), is
+  could start (its first push, the end of the reply before it at the avatar, or the answer to a clear it waited for),
+  even if its `lk.playback_started` came, or one the avatar says it finished without any of its audio reaching the hub (after the 300 ms drain), is
   cleared at the avatar and played as PCM from its start, with the replies pushed after it; the next reply tries the
   avatar again. The app shows its own
   avatar while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
@@ -1455,8 +1461,10 @@ before the upgrade.
   `timed out` / `could not connect`); one line per avatar reply, times from its first push:
   `avatar turn N: first audio pushed 0, playback_started +Ams, first video +Cms, first audio relayed +Bms, frames F, dropped D audio/V video so far, pushed Xms in Yms, lasted Lms, over|cut|voice instead|…`
   (`-` for what did not happen: a reply started but never heard says `first audio relayed -`),
-  where `pushed Xms in Yms` is how long the reply's stream took to write (F1 below); and after an interrupt
-  `avatar: clear → finished{interrupted} in Wms`. The LiveKit SDK's own log is not kept (its lines carry addresses).
+  where `pushed Xms in Yms` is how long the reply's stream took to write (F1 below), and times are from its push at
+  the answer for a reply that waited for a clear; and per clear `avatar: lk.clear_buffer answered in Wms`, or
+  `avatar: lk.clear_buffer had no answer after Wms: voice for the N replies after it`. The LiveKit SDK's own log is not
+  kept (its lines carry addresses).
 - **F1, the SDK's stream writer.** LiveKit's Go SDK (server-sdk-go v2.20.1, the latest release) writes a byte stream
   chunk by chunk and waits before each until the reliable data channel's buffered amount is at or below its low
   threshold, which it never sets (0): every chunk waits for the one before it to be acknowledged, and a reply reached
