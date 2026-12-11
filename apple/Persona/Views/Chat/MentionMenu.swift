@@ -528,12 +528,60 @@ extension EnvironmentValues {
     @Entry var mentionRoom: FooterRoom? = nil
 }
 
-/// What a hardware keyboard does to an open @ list (an iPad's, a Mac's): ↑ and ↓ move along its rows, Return picks the
-/// row they are on (the first while none is), Escape puts the list away. A swipe down at its top puts it away too. The
-/// composer owns it and hands the field's keys to it (`EnvironmentValues.composerListKeys`); the list reads it.
+/// What a hardware key does to an open @ list, with no view: the composer's keys go through `key(_:modifiers:composing:)`
+/// and `step(_:highlight:count:)`, and `MentionMenuKeys` only applies the outcome. ↑ and ↓ move along the rows, wrapping
+/// at either end (from none, ↓ goes to the second row, since the first is the one marked; ↑ to the last); Return and Tab
+/// pick the row the arrows are on, the first while none is; Escape puts the list away. A list with no rows leaves ↑ ↓
+/// Return and Tab to the field. A keyboard still composing (marked text: Pinyin, kana) and Shift-, Option- or ⌘- keys
+/// keep their own meaning.
+nonisolated enum MentionKeyStep {
+    enum Key: Equatable, Sendable { case up, down, pick, escape }
+
+    enum Outcome: Equatable, Sendable {
+        /// Not the list's: the field keeps the key.
+        case ignored
+        /// The arrows are on this row now.
+        case move(to: Int)
+        /// This row is picked.
+        case pick(Int)
+        /// The list goes until its @word does.
+        case dismiss
+    }
+
+    /// The list's key for a press, or nil when the press is not one: Return and Tab with no modifier (Caps Lock and the
+    /// keypad's Enter count as none), the arrows with none, Escape; nothing while the keyboard is composing.
+    static func key(_ key: KeyEquivalent, modifiers: EventModifiers, composing: Bool) -> Key? {
+        guard !composing, modifiers.subtracting([.capsLock, .numericPad]).isEmpty else { return nil }
+        switch key {
+        case .upArrow: return .up
+        case .downArrow: return .down
+        case .return, .tab: return .pick
+        case .escape: return .escape
+        default: return nil
+        }
+    }
+
+    /// What `key` does to a list of `count` rows whose arrows are on `highlight` (nil: none pressed yet).
+    static func step(_ key: Key, highlight: Int?, count: Int) -> Outcome {
+        if key == .escape { return .dismiss }
+        guard count > 0 else { return .ignored }
+        let current = highlight.map { min(max($0, 0), count - 1) } ?? 0
+        switch key {
+        case .down: return .move(to: (current + 1) % count)
+        case .up: return .move(to: (current - 1 + count) % count)
+        case .pick: return .pick(current)
+        case .escape: return .dismiss
+        }
+    }
+}
+
+/// An open @ list's hardware keys as the composer and the list share them (an iPad's, a Mac's), applying
+/// `MentionKeyStep`'s outcomes: the row the arrows are on, a pick asked for, and the @word whose list Escape or a swipe
+/// down put away. The composer owns it and hands the field's keys to it (`EnvironmentValues.composerListKeys`); the list
+/// reads it.
 @MainActor @Observable
 final class MentionMenuKeys {
-    enum Key: Equatable { case up, down, pick, escape }
+    typealias Key = MentionKeyStep.Key
 
     /// The row the arrows are on, an index into the list's rows; nil until one is pressed.
     private(set) var highlight: Int?
@@ -569,37 +617,27 @@ final class MentionMenuKeys {
         if highlight != nil { highlight = nil }
     }
 
-    /// What a key does to the list open for `token`; false: the key is not the list's and the field keeps it (↑ ↓ and
-    /// Return over a list with no rows).
+    /// Applies what `key` does to the list open for `token` (`MentionKeyStep.step`); false: the key is not the list's
+    /// and the field keeps it.
     func press(_ key: Key, token: MentionToken) -> Bool {
-        switch key {
-        case .escape:
-            dismiss(token)
-            return true
-        case .up, .down:
-            guard count > 0 else { return false }
-            highlight = ((highlight ?? 0) + (key == .down ? 1 : -1) + count) % count
-            return true
-        case .pick:
-            guard count > 0 else { return false }
+        switch MentionKeyStep.step(key, highlight: highlight, count: count) {
+        case .ignored:
+            return false
+        case .move(let row):
+            highlight = row
+        case .pick(let row):
+            if highlight != row { highlight = row }
             pickRequest &+= 1
-            return true
+        case .dismiss:
+            dismiss(token)
         }
+        return true
     }
 
-    /// The field's key press, as the composer hands it over while the list is open (`composerListKeys`): Shift-,
-    /// Option- or ⌘-Return and a keyboard still composing keep Return's own meaning.
+    /// The field's key press, as the composer hands it over while the list is open (`composerListKeys`).
     func handle(_ press: KeyPress, token: MentionToken) -> KeyPress.Result {
-        let key: Key
-        switch press.key {
-        case .upArrow: key = .up
-        case .downArrow: key = .down
-        case .escape: key = .escape
-        case .return:
-            guard ReturnSends.keySends(press.modifiers, composing: TypedText.composingFocused) else { return .ignored }
-            key = .pick
-        default: return .ignored
-        }
+        guard let key = MentionKeyStep.key(press.key, modifiers: press.modifiers, composing: TypedText.composingFocused)
+        else { return .ignored }
         return self.press(key, token: token) ? .handled : .ignored
     }
 

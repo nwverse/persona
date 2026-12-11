@@ -170,3 +170,95 @@ struct TaskMentionTests {
         #expect(keys.shows(MentionToken(start: 9, end: 10, query: "")))
     }
 }
+
+/// The @ list's hardware keys as a pure step (`MentionKeyStep`): every key, at the first and last rows, with no row
+/// marked yet and over an empty list, and the presses that are not the list's. `MentionMenuKeys` only applies these.
+struct MentionKeyStepTests {
+    private typealias Step = MentionKeyStep
+
+    @Test func downMovesAndWrapsAtTheLastRow() {
+        #expect(Step.step(.down, highlight: nil, count: 3) == .move(to: 1)) // the first is the one marked: ↓ goes past it
+        #expect(Step.step(.down, highlight: 0, count: 3) == .move(to: 1))
+        #expect(Step.step(.down, highlight: 1, count: 3) == .move(to: 2))
+        #expect(Step.step(.down, highlight: 2, count: 3) == .move(to: 0)) // last → first
+        #expect(Step.step(.down, highlight: nil, count: 1) == .move(to: 0))
+    }
+
+    @Test func upMovesAndWrapsAtTheFirstRow() {
+        #expect(Step.step(.up, highlight: nil, count: 3) == .move(to: 2)) // none yet: the last
+        #expect(Step.step(.up, highlight: 0, count: 3) == .move(to: 2)) // first → last
+        #expect(Step.step(.up, highlight: 2, count: 3) == .move(to: 1))
+        #expect(Step.step(.up, highlight: 0, count: 1) == .move(to: 0))
+    }
+
+    @Test func returnAndTabPickTheMarkedRowOrTheFirst() {
+        #expect(Step.step(.pick, highlight: nil, count: 4) == .pick(0))
+        #expect(Step.step(.pick, highlight: 0, count: 4) == .pick(0))
+        #expect(Step.step(.pick, highlight: 3, count: 4) == .pick(3))
+        // A row the list no longer has (it got shorter): the last one it has.
+        #expect(Step.step(.pick, highlight: 9, count: 4) == .pick(3))
+        #expect(Step.key(.return, modifiers: [], composing: false) == .pick)
+        #expect(Step.key(.tab, modifiers: [], composing: false) == .pick)
+    }
+
+    @Test func escapePutsTheListAwayEvenWithNoRows() {
+        #expect(Step.step(.escape, highlight: nil, count: 3) == .dismiss)
+        #expect(Step.step(.escape, highlight: 2, count: 3) == .dismiss)
+        #expect(Step.step(.escape, highlight: nil, count: 0) == .dismiss)
+        #expect(Step.key(.escape, modifiers: [], composing: false) == .escape)
+    }
+
+    @Test func aListWithNoRowsLeavesTheOtherKeysToTheField() {
+        for key in [Step.Key.up, .down, .pick] {
+            #expect(Step.step(key, highlight: nil, count: 0) == .ignored)
+            #expect(Step.step(key, highlight: 2, count: 0) == .ignored)
+        }
+    }
+
+    @Test func theArrowsAreTheListsOnlyWithoutModifiers() {
+        #expect(Step.key(.upArrow, modifiers: [], composing: false) == .up)
+        #expect(Step.key(.downArrow, modifiers: [], composing: false) == .down)
+        #expect(Step.key(.downArrow, modifiers: .shift, composing: false) == nil) // selecting text
+        #expect(Step.key(.upArrow, modifiers: .command, composing: false) == nil) // to the top of the text
+    }
+
+    @Test func modifiedReturnAndTabStayTheFields() {
+        #expect(Step.key(.return, modifiers: .shift, composing: false) == nil) // a new line
+        #expect(Step.key(.return, modifiers: .option, composing: false) == nil)
+        #expect(Step.key(.return, modifiers: .command, composing: false) == nil) // the send shortcut
+        #expect(Step.key(.tab, modifiers: .shift, composing: false) == nil)
+        // Caps Lock and the keypad's Enter are no modifiers.
+        #expect(Step.key(.return, modifiers: .capsLock, composing: false) == .pick)
+        #expect(Step.key(.return, modifiers: .numericPad, composing: false) == .pick)
+    }
+
+    @Test func aKeyboardStillComposingKeepsEveryKey() {
+        for key in [KeyEquivalent.upArrow, .downArrow, .return, .tab, .escape] {
+            #expect(Step.key(key, modifiers: [], composing: true) == nil) // Return confirms the Pinyin, ↑ ↓ pick a candidate
+        }
+    }
+
+    @Test func otherKeysAreNotTheLists() {
+        for key in [KeyEquivalent.leftArrow, .rightArrow, .space, .delete, "a", "@"] {
+            #expect(Step.key(key, modifiers: [], composing: false) == nil)
+        }
+    }
+
+    @MainActor @Test func theKeysObjectAppliesTheSteps() {
+        let keys = MentionMenuKeys()
+        let token = MentionToken(start: 0, end: 1, query: "")
+        keys.rows(0)
+        #expect(!keys.press(.down, token: token)) // empty: the field's
+        #expect(!keys.press(.pick, token: token))
+        keys.rows(2)
+        #expect(keys.press(.down, token: token))
+        #expect(keys.highlight == 1)
+        let before = keys.pickRequest
+        #expect(keys.press(.pick, token: token))
+        #expect(keys.pickRequest == before + 1)
+        #expect(keys.target == 1)
+        #expect(keys.press(.escape, token: token))
+        #expect(!keys.shows(token))
+    }
+}
+

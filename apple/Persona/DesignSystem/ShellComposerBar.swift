@@ -460,8 +460,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 #endif
             }
             .focused(focused)
-            // A list over the box (the @ list) moves and picks with the arrows and Return, and goes with Escape.
-            .onKeyPress(keys: [.upArrow, .downArrow, .return, .escape], phases: .down) { press in
+            // A list over the box (the @ list) moves and picks with the arrows, Return and Tab, and goes with Escape.
+            .onKeyPress(keys: [.upArrow, .downArrow, .return, .tab, .escape], phases: .down) { press in
                 listKeys?.handle(press) ?? .ignored
             }
             #if os(iOS)
@@ -1254,7 +1254,7 @@ private struct DictationBarOrder: Hashable {
 
 extension EnvironmentValues {
     @Entry var composerPlacement: UIPlacementProjection? = nil
-    /// A list over the composer that takes a hardware keyboard's ↑ ↓ Return and Escape (the @ list's
+    /// A list over the composer that takes a hardware keyboard's ↑ ↓ Return, Tab and Escape (the @ list's
     /// `MentionMenuKeys`), set only while it is up: the field hands it those keys first, and Return Key Sends waits.
     @Entry var composerListKeys: ComposerListKeys? = nil
 }

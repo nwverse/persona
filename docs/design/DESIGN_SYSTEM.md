@@ -1966,8 +1966,10 @@ the composer that moves with the keyboard: at most five and a half rows, and nev
 the keyboard, so the header stays clear; it scrolls inside. While it is open the cards over the composer (the question
 pager, an Agent's pending cards) step aside, as on the new conversation's page (`MentionMenuOpen`). It closes with its @word (deleting the @, sending, hiding
 the keyboard, a tap outside, another conversation), and a swipe down at its top or Escape puts it away while the
-@word stays; a new @word opens it again. With a hardware keyboard ↑ and ↓ move along its rows (the first is marked
-while a keyboard is attached) and Return picks; Return Key Sends waits while it is up.
+@word stays; a new @word opens it again. With a hardware keyboard ↑ and ↓ move along its rows, wrapping at either end
+(the first is marked while a keyboard is attached), Return or Tab picks, and Escape puts it away; while the keyboard is
+still composing, or with Shift, Option or ⌘ held, the keys keep their own meaning (iOS `MentionKeyStep`, a pure step the
+view only applies). Return Key Sends waits while it is up.
 
 New chat's @ (iOS `StarterComposer` with `MentionSource(machine:)`, Android `starterMentionSource`; #4339 C16, workspaces #2599): a
 conversation that doesn't exist yet has no tasks, files or folder, so on iPhone and iPad the list offers Persona's workspaces,
