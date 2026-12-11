@@ -1963,7 +1963,8 @@ list ("Message a Task" over them), the files, workspaces and sessions after them
 them, so the list takes no more room above the keyboard than before; visionOS, whose composer has no @ list of its
 own, draws the same compact list above the action bar. That list (iOS `MentionMenu`) is a compact card anchored to
 the composer that moves with the keyboard: at most five and a half rows, and never more than 40% of the page above
-the keyboard, so the header stays clear; it scrolls inside. It closes with its @word (deleting the @, sending, hiding
+the keyboard, so the header stays clear; it scrolls inside. While it is open the cards over the composer (the question
+pager, an Agent's pending cards) step aside, as on the new conversation's page (`MentionMenuOpen`). It closes with its @word (deleting the @, sending, hiding
 the keyboard, a tap outside, another conversation), and a swipe down at its top or Escape puts it away while the
 @word stays; a new @word opens it again. With a hardware keyboard ↑ and ↓ move along its rows (the first is marked
 while a keyboard is attached) and Return picks; Return Key Sends waits while it is up.
