@@ -379,6 +379,7 @@ func TestAvatarWakeAfterAFailedStart(t *testing.T) {
 			for fake.dialCount() < 1 {
 				after(5 * time.Millisecond)
 			}
+			fake.joined(t) // the call has taken the failure: a hold before that stops the dial, and its failure is not kept
 			ac.a.send(map[string]any{"type": "hold", "on": true})
 			ac.a.until(func(f map[string]any) bool { return f["type"] == "link" && f["state"] == linkPaused })
 			ac.a.send(map[string]any{"type": "hold", "on": false})
