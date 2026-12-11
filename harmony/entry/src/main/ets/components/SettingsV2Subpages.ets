@@ -1857,8 +1857,7 @@ export struct DiscoveredLaunchersSection {
   @Local private saving: boolean = false;
   @Local private unsupported: boolean = false;
   @Local private error: string = '';
-  @Local private pendingKey: string = '';
-  private pendingValue: boolean = false;
+  @Local private pendingChanges: Map<string, boolean> = new Map<string, boolean>();
   private mounted: boolean = false;
   private epoch: number = 0;
   private readSeq: number = 0;
@@ -1870,7 +1869,7 @@ export struct DiscoveredLaunchersSection {
   reset(): void {
     this.epoch++;
     this.tools = [];
-    this.pendingKey = '';
+    this.pendingChanges = new Map<string, boolean>();
     this.error = '';
     this.loading = false;
     this.saving = false;
@@ -1893,11 +1892,16 @@ export struct DiscoveredLaunchersSection {
   }
 
   private title(row: Record<string, Object>): string {
-    return Wire.text(row, 'display_name') || Wire.text(row, 'launcher');
+    const display = Wire.text(row, 'display_name');
+    const launcher = Wire.text(row, 'launcher');
+    return display && display !== launcher ? display + ' (' + launcher + ')' : launcher;
   }
 
   private location(row: Record<string, Object>): string {
-    return (Wire.text(row, 'machine_name') || Wire.text(row, 'machine')) + ' · ' + Wire.text(row, 'source');
+    const machine = Wire.text(row, 'machine_name');
+    const machineId = Wire.text(row, 'machine');
+    const source = Wire.text(row, 'source');
+    return (machine && machine !== machineId ? machine + ' (' + machineId + ')' : machineId) + ' · ' + source;
   }
 
   private applyInventory(result: Record<string, Object>): void {
@@ -1905,8 +1909,12 @@ export struct DiscoveredLaunchersSection {
     this.tools = Wire.rows(result, 'tools').filter((row: Record<string, Object>) =>
       !!Wire.text(row, 'machine') && !!Wire.text(row, 'source') && !!Wire.text(row, 'launcher') &&
       typeof row['enabled'] === 'boolean');
-    if (this.pendingKey && this.tools.some((row: Record<string, Object>) =>
-      this.toolKey(row) === this.pendingKey && Wire.bool(row, 'enabled') === this.pendingValue)) this.pendingKey = '';
+    const unresolved = new Map<string, boolean>();
+    for (const row of this.tools) {
+      const key = this.toolKey(row), requested = this.pendingChanges.get(key);
+      if (requested !== undefined && Wire.bool(row, 'enabled') !== requested) unresolved.set(key, requested);
+    }
+    this.pendingChanges = unresolved;
   }
 
   private async read(): Promise<void> {
@@ -1927,16 +1935,27 @@ export struct DiscoveredLaunchersSection {
     }
   }
 
+  private canChange(row: Record<string, Object>): boolean {
+    return !this.saving && !this.loading && !this.pendingChanges.has(this.toolKey(row)) &&
+      (!this.error || this.error === 'pending_action') && !Wire.bool(row, 'hidden');
+  }
+
+  private markPending(key: string, enabled: boolean): void {
+    const changes = new Map<string, boolean>(this.pendingChanges);
+    changes.set(key, enabled);
+    this.pendingChanges = changes;
+  }
+
   private confirm(row: Record<string, Object>): void {
     const current = this.admission(), next = !Wire.bool(row, 'enabled'), key = this.toolKey(row);
-    if (!current() || this.saving || this.loading || this.pendingKey || Wire.bool(row, 'hidden')) return;
+    if (!current() || !this.canChange(row)) return;
     this.getUIContext().showAlertDialog({
       title: tr(next ? 'wave44b_enable_tool' : 'wave44b_disable_tool').replace('{tool}', this.title(row)),
       message: this.location(row),
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('confirm'), action: () => {
-        if (current() && !this.saving && !this.pendingKey && this.tools.some((tool: Record<string, Object>) =>
-          this.toolKey(tool) === key && !Wire.bool(tool, 'hidden') && Wire.bool(tool, 'enabled') !== next)) {
+        if (current() && this.tools.some((tool: Record<string, Object>) =>
+          this.toolKey(tool) === key && this.canChange(tool) && Wire.bool(tool, 'enabled') !== next)) {
           void this.save(row, next, current);
         }
       } }
@@ -1947,20 +1966,22 @@ export struct DiscoveredLaunchersSection {
     const key = this.toolKey(row);
     this.saving = true;
     this.error = '';
-    this.pendingValue = enabled;
     try {
       const body = Wire.payload(['machine', 'source', 'launcher', 'enabled'],
         [Wire.text(row, 'machine'), Wire.text(row, 'source'), Wire.text(row, 'launcher'), enabled]);
       const result = await this.model.repo().call('/api/v1/execution/discovered', 'PUT', body, '', current,
         false, undefined, false, undefined, managerHeader(this.manager()));
       if (!current()) return;
-      this.pendingKey = key;
+      this.markPending(key, enabled);
       if (Array.isArray(result['tools'])) this.applyInventory(result);
-      if (this.pendingKey) await this.read();
+      if (this.pendingChanges.has(key)) await this.read();
     } catch (err) {
       if (!current()) return;
-      if (err instanceof HttpFailure && (err.status === 202 || err.resultUnknown)) {
-        this.pendingKey = key;
+      if (err instanceof HttpFailure && err.code === 'pending_action') {
+        // A previous PUT owns this path. No request was sent for this tool.
+        this.error = 'pending_action';
+      } else if (err instanceof HttpFailure && (err.status === 202 || err.resultUnknown)) {
+        this.markPending(key, enabled);
         await this.read();
       } else {
         this.error = 'failed';
@@ -1992,16 +2013,16 @@ export struct DiscoveredLaunchersSection {
           }.width('100%').constraintSize({ minHeight: Tokens.touch }).focusable(true)
             .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.SWITCH)
             .accessibilityText(this.title(row) + ' · ' + this.location(row)).accessibilityChecked(Wire.bool(row, 'enabled'))
-            .enabled(!this.loading && !this.saving && !this.pendingKey && !this.error && !Wire.bool(row, 'hidden'))
+            .enabled(this.canChange(row))
             .onClick(() => this.confirm(row))
         }, (row: Record<string, Object>) => [this.toolKey(row), this.title(row), this.location(row), String(row['hidden']), String(row['enabled'])].join('\u0000'))
-        if (this.error || this.pendingKey || (!this.loading && !this.tools.length)) {
-          Text(tr(this.error || (this.pendingKey ? 'wave44b_discovered_pending' : 'wave44b_discovered_empty')))
+        if (this.error || this.pendingChanges.size > 0 || (!this.loading && !this.tools.length)) {
+          Text(tr(this.error || (this.pendingChanges.size > 0 ? 'wave44b_discovered_pending' : 'wave44b_discovered_empty')))
             .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(this.error ? Colors.danger : Colors.secondary)
         }
-        if (this.error || this.pendingKey) {
+        if (this.error || this.pendingChanges.size > 0) {
           Button(tr('agent_comm_pending_retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))

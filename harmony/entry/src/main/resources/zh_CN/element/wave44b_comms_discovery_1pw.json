@@ -13,6 +13,8 @@
     {"name": "wave44b_store_title", "value": "确认更新密码管理器"},
     {"name": "wave44b_store_check_target", "value": "允许写入前，请核对保险库、项目和字段。"},
     {"name": "wave44b_store_missing_target", "value": "目标信息不完整，请重新请求确认。"},
-    {"name": "wave44b_store_authorize", "value": "请在设置中打开「扩展 › 1Password › 连接」，选择「再次检查」。在电脑上批准后重试写入。"}
+    {"name": "wave44b_store_authorize", "value": "请在设置中打开「扩展 › 1Password › 连接」，选择「再次检查」。在电脑上批准后重试写入。"},
+    {"name": "wave44b_session_speed_ultrafast", "value": "极速"},
+    {"name": "wave44b_session_speed_ultrafast_detail", "value": "使用此模型公布的最快档位"}
   ]
 }

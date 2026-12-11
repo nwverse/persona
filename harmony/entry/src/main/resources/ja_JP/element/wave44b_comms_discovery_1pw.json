@@ -13,6 +13,8 @@
     {"name": "wave44b_store_title", "value": "パスワードマネージャーの更新を確認"},
     {"name": "wave44b_store_check_target", "value": "書き込みを許可する前に、保管庫、アイテム、フィールドを確認してください。"},
     {"name": "wave44b_store_missing_target", "value": "保存先の情報が不足しています。新しい承認カードをリクエストしてください。"},
-    {"name": "wave44b_store_authorize", "value": "設定で「拡張機能 › 1Password › 接続」を開き、「再確認」を選びます。コンピューターで承認してから、書き込みを再試行してください。"}
+    {"name": "wave44b_store_authorize", "value": "設定で「拡張機能 › 1Password › 接続」を開き、「再確認」を選びます。コンピューターで承認してから、書き込みを再試行してください。"},
+    {"name": "wave44b_session_speed_ultrafast", "value": "超高速"},
+    {"name": "wave44b_session_speed_ultrafast_detail", "value": "このモデルが提供する最速のティアを使う"}
   ]
 }
