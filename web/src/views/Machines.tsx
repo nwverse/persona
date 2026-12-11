@@ -56,6 +56,7 @@ const ResourcesPanel = lazyPage(() => import("./machines/ResourcesPanel").then((
 // the page's sections under the cards: in chunks of their own, read when the page opens
 const TokenSection = lazy(() => import("./machines/TokenSection"));
 const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
+const GatewayQuotas = lazy(() => import("./machines/GatewayQuotas").then((m) => ({ default: m.GatewayQuotas })));
 
 /** Brings a section of the page into view (a card's title, or a link from elsewhere with `resourcesSection`). */
 function showSection(s: ResourcesSection) {
@@ -325,6 +326,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <div className="rounded-card bg-surface p-3 shadow-card">
           <Suspense fallback={<Loading />}><UsagePanel inPage onClose={NOOP} /></Suspense>
         </div>
+        <Suspense fallback={null}><GatewayQuotas /></Suspense>
         </div>
       </FleetScroll>
       <AlertSheetHost sheet={sheet} machines={machines} metrics={metrics} sessions={full.sessions} known={known} records={records} launcherIssues={launcherIssues} roster={roster} onKind={openAlert} onClose={() => setSheet(null)} onReconnect={reconnect} />

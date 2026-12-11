@@ -82,5 +82,8 @@
   "res_no_numbers": "还没有在线电脑的数据",
   "res_quotas": "订阅额度",
   "res_left": "剩余",
-  "res_more_accounts": "还有 {count} 个账号"
+  "res_more_accounts": "还有 {count} 个账号",
+  "res_gateway_quotas": "网关额度",
+  "res_gateway_for": "用于 {launchers}",
+  "res_list_separator": "、"
 }

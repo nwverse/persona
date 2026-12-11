@@ -82,5 +82,8 @@
   "res_no_numbers": "オンラインのコンピューターの数値はまだありません",
   "res_quotas": "サブスクの利用枠",
   "res_left": "残り",
-  "res_more_accounts": "ほか {count} アカウント"
+  "res_more_accounts": "ほか {count} アカウント",
+  "res_gateway_quotas": "ゲートウェイの利用枠",
+  "res_gateway_for": "{launchers} が使用",
+  "res_list_separator": "、"
 }

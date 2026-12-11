@@ -84,5 +84,8 @@
   "res_no_numbers": "No numbers from an online computer yet",
   "res_quotas": "Subscription quotas",
   "res_left": "Left",
-  "res_more_accounts": "{count} more accounts"
+  "res_more_accounts": "{count} more accounts",
+  "res_gateway_quotas": "Gateway quotas",
+  "res_gateway_for": "Used by {launchers}",
+  "res_list_separator": ", "
 }

@@ -105,3 +105,12 @@
 .rs-skel-stats { display: flex; gap: 28px; }
 .rs-skel-pair { display: grid; grid-template-columns: 1fr; column-gap: 12px; }
 @container (min-width: 820px) { .rs-skel-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* the gateway quotas under the subscription quotas (GatewayQuotas.tsx): a card per gateway and key, two across */
+.rs-gateways { container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 12px; }
+@container (min-width: 720px) { .rs-gateways { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.rs-gateway { min-width: 0; padding: 12px 14px; border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-card); }
+.rs-gateway-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--text-meta); font-weight: 600; color: var(--ink); }
+.rs-gateway-head > .rs-account-label, .rs-gateway-head > .rs-meta { font-weight: 400; }
+.rs-gateway-for { margin: 2px 0 4px 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-submeta); color: var(--ink-3); }
+.rs-gateway-error { margin-top: 6px; font-size: var(--text-label); color: var(--orange); }
