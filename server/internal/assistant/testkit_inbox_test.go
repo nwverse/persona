@@ -22,8 +22,10 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -63,7 +65,8 @@ type fakeInbox struct {
 	mail    *fakeMail
 	changed []assistantwire.InboxChanged
 	kicks   int
-	asked   []AppCall // the inbox methods asked, in order
+	asked   []AppCall                       // the inbox methods asked, in order
+	drafts  []*assistantwire.InboxDraftSent // the model's drafts the replies (inbox.reply) carried, nil for none (#28305)
 	// sent are the send ids of the replies that went out (inbox.reply, inbox.reply_mail): the same one again is
 	// answered already, as the hub does; inDoubt makes the next reply's answer cut off after it went out.
 	sent    map[string]bool
@@ -324,12 +327,16 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 		})
 	case assistantwire.InboxReply:
 		var a struct {
-			Source         string               `json:"source"`
-			Reply          connector.InboxReply `json:"reply"`
-			SendID         string               `json:"send_id"`
-			SenderIdentity string               `json:"sender_identity"`
+			Source         string                        `json:"source"`
+			Reply          connector.InboxReply          `json:"reply"`
+			SendID         string                        `json:"send_id"`
+			SenderIdentity string                        `json:"sender_identity"`
+			Draft          *assistantwire.InboxDraftSent `json:"draft"`
 		}
 		_ = json.Unmarshal(p.Params, &a)
+		in.mu.Lock()
+		in.drafts = append(in.drafts, a.Draft)
+		in.mu.Unlock()
 		inb, ok := connector.As[connector.Inbox](in.conn(a.Source))
 		if !ok {
 			return nil, true, errors.New("this item cannot be replied to")
@@ -433,12 +440,12 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 					ResolvedName:      opt.ResolvedName,
 					Disabled:          opt.Disabled,
 					UnavailableReason: opt.UnavailableReason,
-					Hint:              sanitizeOutboundDisplay(opt.Hint, 200),
+					Hint:              outboundtext.SanitizeDisplay(opt.Hint, 200),
 				})
 			}
 			entries = append(entries, phase1Entry{
 				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
-				replyPreview: sanitizeOutboundDisplay(pr.ReplyPreview, maxOutboundReplyPreviewRunes),
+				replyPreview: outboundtext.SanitizeDisplay(pr.ReplyPreview, outboundtext.MaxReplyPreviewRunes),
 				options:      opts, supported: true,
 			})
 		}
@@ -1041,6 +1048,28 @@ func onlyCall(t *testing.T, calls []capturedCall) capturedCall {
 	return calls[0]
 }
 
+// isTabNamingCall reports whether a captured call is the detached agent.title naming turn rather than the inbox
+// judge. The title call is best-effort and can land after a test swapped in its capture model (#27459), so judge
+// assertions count only the real turn.
+func isTabNamingCall(c capturedCall) bool {
+	return strings.Contains(c.System, "Name the Agent session after what the user is asking it to do")
+}
+
+// onlyJudgeCall is onlyCall excluding best-effort agent.title naming calls.
+func onlyJudgeCall(t *testing.T, calls []capturedCall) capturedCall {
+	t.Helper()
+	var judge []capturedCall
+	for _, c := range calls {
+		if !isTabNamingCall(c) {
+			judge = append(judge, c)
+		}
+	}
+	if len(judge) != 1 {
+		t.Fatalf("%d judge model calls (of %d total), want 1", len(judge), len(calls))
+	}
+	return judge[0]
+}
+
 // sourceOf is a connector as a round names it (what the inbox may ask of it), without its things.
 func sourceOf(c connector.Connector) assistantwire.InboxSource {
 	src := assistantwire.InboxSource{ID: c.ID(), Name: c.Name(), MetaDescription: strings.TrimSpace(c.Manifest().MetaDescription)}
@@ -1601,6 +1630,58 @@ func turnInboxTodoForwardOn(t *testing.T, s *Service) {
 	}
 }
 
+// forwardHub is a service whose main chat is conv1, with a ready inbox (visibility vis), the to-do forward switch on,
+// a one-millisecond gather window and a to-do repository store the test fills in.
+func forwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, *fakeTodoRepoStore) {
+	t.Helper()
+	repoStore := &fakeTodoRepoStore{
+		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+		repos:        map[string][]repository.TaskRepository{},
+	}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, repoStore)
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTimes.gather = time.Millisecond
+	return s, f, forwardInbox(t, s, f, vis), repoStore
+}
+
+func artifactInboxItem(s *Service, id, url string) *InboxItem {
+	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
+		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
+		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
+	s.inbox.mu.Lock()
+	s.inbox.items[id] = it
+	s.inbox.mu.Unlock()
+	return it
+}
+
+// forwardInbox attaches a ready fake inbox (visibility vis) to s and turns the to-do forward switch on.
+func forwardInbox(t *testing.T, s *Service, f *fakeHub, vis *assistantwire.InboxVisibilityConfig) *fakeInbox {
+	t.Helper()
+	in := newFakeInbox()
+	in.cfg.Visibility = vis
+	f.inbox, in.svc = in, s
+	if err := s.inboxReady(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	turnInboxTodoForwardOn(t, s)
+	return in
+}
+
+// prForwardHub is forwardHub with an Agent task (session sec00001 on box) whose PR is example/repo pull 777.
+func prForwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Service, *fakeHub, *fakeInbox, Todo) {
+	t.Helper()
+	s, f, in, _ := forwardHub(t, vis)
+	todoPR := agentTask(t, s, f)
+	f.setSessions("box",
+		proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "PR Agent", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()},
+	)
+	setTodoPRURL(s, "https://github.com/example/repo/pull/777", todoPR)
+	return s, f, in, todoPR
+}
+
 func goldenCall(t *testing.T, name string, c capturedCall) {
 	t.Helper()
 	golden(t, name+".system", c.System)
@@ -1627,14 +1708,14 @@ func goldenItems(t *testing.T) map[string]*InboxItem {
 	return map[string]*InboxItem{
 		"dm": {ID: "lark:f2:1", Kind: KindDM, Title: "张三", Context: "张三：1013 合了吗？", Summary: "张三问 1013 是否合入", UpdatedAt: at,
 			Lark: &InboxLark{FeedID: "f2"}, Agent: agent},
-		"mention": {ID: "lark:f1:1", Kind: KindMention, Title: "发布群", Context: "张三：@我 周五灰度能提前吗", UpdatedAt: at,
-			Lark: &InboxLark{FeedID: "f1", IsGroup: true}, Agent: agent},
+		"mention": {ID: "lark:f1:1", Kind: KindMention, Title: "发布群", Context: "张三（@了我）：@我 周五灰度能提前吗", UpdatedAt: at,
+			Lark: &InboxLark{FeedID: "f1", IsGroup: true, AtMe: true}, Agent: agent},
 		"group": {ID: "lark:f3:1", Kind: KindGroup, Title: "闲聊群", Context: "李四：午饭吃啥", UpdatedAt: at, Lark: &InboxLark{FeedID: "f3"}},
 		"bot":   {ID: "lark:f9:1", Kind: KindBot, Title: "告警机器人", Context: "告警：示例服务 5xx 升高", UpdatedAt: at, Lark: &InboxLark{FeedID: "f9"}},
 		"doc_rows": {ID: "doc:1", Kind: KindDoc, Title: "排期表", Context: "表格「排期表」第 3 行 @我：状态 进行中", UpdatedAt: at,
-			Doc: &InboxDoc{URL: "https://example.feishu.cn/sheets/AbC", Rows: []DocRow{{}}}, Agent: agent},
+			Doc: &InboxDoc{URL: "https://example.feishu.cn/sheets/AbC", Notice: "mention", Rows: []DocRow{{}}}, Agent: agent},
 		"doc_plain": {ID: "doc:2", Kind: KindDoc, Title: "设计文档", Context: "评论：这里要改吗", UpdatedAt: at,
-			Doc: &InboxDoc{URL: "https://example.feishu.cn/docx/AbC"}, Agent: agent},
+			Doc: &InboxDoc{URL: "https://example.feishu.cn/docx/AbC", Notice: "comment"}, Agent: agent},
 		"moment": {ID: "moment:1", Kind: KindMoment, Title: "我的帖子", Context: "王五评论：写得好", UpdatedAt: at,
 			Moment: &InboxMoment{PostID: "p1", Notice: "comment"}, Agent: agent},
 		"mail_direct": {ID: "mail:1", Kind: KindMail, Title: "季度汇报", Context: "来信：请周五前提交", UpdatedAt: at,
@@ -2156,6 +2237,17 @@ func githubItem(id, kind string, n string) *InboxItem {
 			Tags: []connector.Tag{{Key: "repo", Value: "example/project"}}}}
 }
 
+// setTodoPRURL points each of todos at the pull request prURL.
+func setTodoPRURL(s *Service, prURL string, todos ...Todo) {
+	s.todos.mu.Lock()
+	for _, td := range todos {
+		if cur := s.todos.todos[td.ID]; cur != nil {
+			cur.PRURL = prURL
+		}
+	}
+	s.todos.mu.Unlock()
+}
+
 func setNotes(s *Service, id, notes string) {
 	s.todos.mu.Lock()
 	s.todos.todos[id].Notes = notes
@@ -2299,8 +2391,9 @@ func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTim
 	}
 	s := newServiceOnOpts(t, f, st, opts)
 	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
-	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), and only
-	// then are the timings above put back.
+	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), then the relay
+	// drains all these started, whose retry timers would fire into later tests, and only then are the timings put back.
+	quiesceRelaysBeforeRestore(t, s)
 	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)
 	superviseTimed(t, s, times)
@@ -2390,7 +2483,7 @@ func (f failingSupervisionStore) PutTodoSupervision(context.Context, db.TodoSupe
 // keepFor keeps the owner's message id with text for conv1 on "server", as the hub does after a failed send.
 func keepFor(t *testing.T, s *Service, id, text string) proto.UndeliveredMessage {
 	t.Helper()
-	kept, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
+	kept, err := s.keptMessages().KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
 		Params: map[string]any{"text": text, "client_msg_id": id, "session_id": "conv1", "live_snapshot": "not kept"}, Human: true})
 	if err != nil {
 		t.Fatalf("keep %s: %v", id, err)
@@ -2400,11 +2493,23 @@ func keepFor(t *testing.T, s *Service, id, text string) proto.UndeliveredMessage
 
 func undeliveredOf(t *testing.T, s *Service, sid string) []keptMessage {
 	t.Helper()
-	views, ok := s.undeliveredViews(context.Background())
+	views, ok := s.keptMessages().Views(context.Background())
 	if !ok {
 		t.Fatal("the kept messages could not be read")
 	}
 	return views[sid]
+}
+
+// The kept messages' test hooks (internal/assistant/undelivered hooks.go) under their names from before the move.
+func (s *Service) undeliveredPass(ctx context.Context, now time.Time) {
+	s.keptMessages().RunKeptPass(ctx, now)
+}
+func (s *Service) undeliveredSend(ctx context.Context, id string) string {
+	return s.keptMessages().SendKeptOf(ctx, id)
+}
+func (s *Service) undeliveredCount(id string) int { return s.keptMessages().KeptCountOf(id) }
+func (s *Service) updateKeptLocked(sid, mid string, f func(*keptMessage)) error {
+	return s.keptMessages().UpdateKeptHeld(sid, mid, f)
 }
 
 // ownerSends are the session.send calls that carried an owner's kept message, by client_msg_id.
@@ -2428,7 +2533,7 @@ func tryInDoubt(t *testing.T, s *Service, f *fakeHub, id string) {
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	failSends(f, nil)
 	q := undeliveredOf(t, s, "conv1")
-	if len(q) != 1 || q[0].ID != id || q[0].State != proto.UndeliveredWaiting || !q[0].inDoubt() || q[0].LookUntil.IsZero() {
+	if len(q) != 1 || q[0].ID != id || q[0].State != proto.UndeliveredWaiting || !q[0].TryInDoubt() || q[0].LookUntil.IsZero() {
 		t.Fatalf("after a try in doubt: %+v", q)
 	}
 }
@@ -2436,7 +2541,7 @@ func tryInDoubt(t *testing.T, s *Service, f *fakeHub, id string) {
 // keepUnknown keeps the owner's message id as the hub does after its own first try ended with the outcome unknown.
 func keepUnknown(t *testing.T, s *Service, id, text string, started time.Time) {
 	t.Helper()
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
+	if _, err := s.keptMessages().KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{MachineID: "server", SessionID: "conv1",
 		Params: map[string]any{"text": text, "client_msg_id": id}, Human: true, Code: assistantwire.CodeDeliveryUnknown, TriedAt: started}); err != nil {
 		t.Fatal(err)
 	}
@@ -2444,9 +2549,7 @@ func keepUnknown(t *testing.T, s *Service, id, text string, started time.Time) {
 
 // endLook has the look for kept message id run out: its next look is its last.
 func endLook(s *Service, id string) {
-	s.undelivered.mu.Lock()
-	defer s.undelivered.mu.Unlock()
-	s.updateKeptLocked("conv1", id, func(m *keptMessage) { m.LookUntil = time.Now().Add(-time.Second) })
+	s.keptMessages().ChangeKept("conv1", id, func(m *keptMessage) { m.LookUntil = time.Now().Add(-time.Second) })
 }
 
 // failedMaybeIn checks kept message id gave up for the owner to decide, saying it may already have gone in.
@@ -2573,19 +2676,19 @@ type callTest struct {
 }
 
 // newCallTest is a manager with urgent calls on (when on) and one phone that takes calls.
-func newCallTest(t *testing.T, on bool, edit func(*urgentCallSettings)) *callTest {
+func newCallTest(t *testing.T, on bool, edit func(*urgentcall.CallSettings)) *callTest {
 	t.Helper()
 	ft := newFleetTest(t)
 	st := &callStore{fleetMem: ft.st, calls: map[string]db.UrgentCall{}}
 	ft.s.setStore(func() Store { return st })
 	h := &ringHub{fakeHub: ft.f, phones: 1}
 	setHub(ft.s, h)
-	set := defaultUrgentCallSettings()
+	set := urgentcall.DefaultCallSettings()
 	set.Enabled = on
 	if edit != nil {
 		edit(&set)
 	}
-	if err := st.PutSetting(context.Background(), urgentCallSettingsKey, set); err != nil {
+	if err := st.PutSetting(context.Background(), urgentcall.SettingsKey, set); err != nil {
 		t.Fatal(err)
 	}
 	return &callTest{fleetTest: ft, st: st, hub: h}
@@ -2594,7 +2697,7 @@ func newCallTest(t *testing.T, on bool, edit func(*urgentCallSettings)) *callTes
 func (ct *callTest) call(args map[string]any) string {
 	ct.t.Helper()
 	b, _ := json.Marshal(args)
-	out, err := ct.s.toolUrgentCall(context.Background(), "mac", "conv", b)
+	out, err := ct.s.urgentcall().Tool(context.Background(), "mac", "conv", b)
 	if err != nil {
 		ct.t.Fatalf("urgent_call: %v", err)
 	}
@@ -2625,4 +2728,28 @@ func keptFor(s *Service, to string) []relayMsg {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
 	return slices.Clone(s.relays.st.Later[to])
+}
+
+type fakeToneModel struct {
+	fn    func(ctx context.Context, req ai.Request) (ai.Reply, error)
+	calls atomic.Int32
+}
+
+func (f *fakeToneModel) Chat(ctx context.Context, req ai.Request) (ai.Reply, error) {
+	f.calls.Add(1)
+	return f.fn(ctx, req)
+}
+
+func postToneAdapt(t *testing.T, s *Service, body string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/outbound/adapt-tone", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
 }

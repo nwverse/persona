@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var confirmUnpair = false
     @State private var showPair = false
     @State private var search = ""
+    #if !os(iOS)
     @State private var searchResults: [SettingsEntry] = []
     @State private var plugins: [HubExtension]?
 
@@ -27,6 +28,7 @@ struct SettingsView: View {
         var depth: Int
         var revision: Int
     }
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -37,22 +39,22 @@ struct SettingsView: View {
         SplitNavigation(path: Bindable(model).settingsPath, destinations: SettingsDestinations()) {
             Group {
                 #if os(iOS)
-                if SettingsV2Registry.isEnabled(state: model.assistantConfig) {
-                    SettingsV2Home(search: $search, showPair: $showPair)
-                } else {
-                    legacySettingsList
-                }
+                SettingsV2Home(search: $search, showPair: $showPair)
                 #else
                 legacySettingsList
                 #endif
             }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
+                #if !os(iOS)
                 plugins = nil
+                #endif
             }
             .onChange(of: model.hub?.id) {
                 model.settingsPath = NavigationPath()
+                #if !os(iOS)
                 plugins = nil
+                #endif
             }
             .pageToolbar {
                     // As a sheet over the shell (docs/apple/ios.md「New shell」): ✕ at the leading corner, as every presented
@@ -88,6 +90,16 @@ struct SettingsView: View {
         }
     }
 
+    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
+    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
+    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
+    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
+    /// search stays immediately visible on standard iPhones and iPads.
+    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
+        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
+    }
+
+    #if !os(iOS)
     private var legacySettingsList: some View {
         List {
             if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -118,15 +130,6 @@ struct SettingsView: View {
         .themedPage()
         .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
         .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
-    }
-
-    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
-    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
-    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
-    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
-    /// search stays immediately visible on standard iPhones and iPads.
-    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
-        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -233,6 +236,7 @@ struct SettingsView: View {
             Text("Appearance, language, storage, devices and more.")
         }
     }
+    #endif
 
     #if DEBUG
     /// Once per launch: a new look rebuilds the tree (and this view's state), and the route would undo a page opened since.
@@ -243,7 +247,9 @@ struct SettingsView: View {
         let d = UserDefaults.standard
         if let value = d.string(forKey: "openAppearance"), value.hasPrefix("search:") {
             search = String(value.dropFirst("search:".count))
+            #if !os(iOS)
             searchResults = SettingsCatalog.search(search, for: model)
+            #endif
             Self.debugOpened = true
             return
         }
@@ -362,6 +368,7 @@ struct SettingsView: View {
         }
         else if d.string(forKey: "openKnowledgeSelection") != nil { p.append(SettingsPage.knowledgeSelection) } // (rule | chat | doc: with that sheet)
         else if d.string(forKey: "openAppearance") == "layout" { p.append(SettingsPage.layout) } // Layout (#2530)
+        else if d.string(forKey: "openAppearance") == "conversationLayout" { p.append(SettingsPage.conversationLayout) }
         else if d.string(forKey: "openAppearance") == "navigation" { p.append(SettingsPage.navigation) } // Navigation (#6332)
         else if d.string(forKey: "openAppearance") == "sidebarPages" { p.append(SettingsPage.navigation); p.append(SettingsPage.sidebarPages) } // Sidebar Pages (#23392)
         else if d.string(forKey: "openAppearance") == "language" { p.append(SettingsPage.language) } // Language and dictation (#5005)
@@ -401,6 +408,7 @@ enum SettingsPage: Hashable {
     /// Settings v2 (#24134): focused native list for a multi-entry v2 category.
     case v2Category(SettingsV2Registry.Category)
     case repositories
+    case launcherQuota(String)
     #endif
     case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, messages, notifications, storage, translation, modelConfiguration
     /// Settings › Connectors › This iPhone › iPhone Control: the guided setup (#8199).
@@ -429,6 +437,7 @@ enum SettingsPage: Hashable {
     case agentFollowUp
     /// Settings › Appearance › Layout (#2530): how the Agents list draws its agents.
     case layout
+    case conversationLayout
     /// Settings › Appearance › Navigation (#6332): Separate or Sidebar (`NavigationLayout`).
     case navigation
     /// Settings › Appearance › Sidebar › Sidebar Pages (#23392): cross-device sidebar page order and visibility.
@@ -502,6 +511,7 @@ private struct SettingsDestinations: ViewModifier {
             .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
+            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in DiscoveredToolsView().splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
             .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
@@ -531,7 +541,12 @@ private struct SettingsDestinations: ViewModifier {
         case .models: ModelConfigurationView()
         case .advanced: SettingsAdvancedPage()
         case .templates: NativeTemplatesView()
-        case .agents: SettingsAgentView()
+        case .agents:
+            #if os(iOS)
+            SettingsAgentView(inSettingsV2: true)
+            #else
+            SettingsAgentView()
+            #endif
         case .labs: LabsSettingsView()
         case .appearance: AppearanceSettingsPage()
         case .about: SettingsAboutPage()
@@ -550,6 +565,7 @@ private struct SettingsDestinations: ViewModifier {
         case .language: LanguageSettingsPage()
         #if os(iOS)
         case .layout: LayoutSettingsPage()
+        case .conversationLayout: ConversationLayoutSettingsPage()
         case .navigation: NavigationSettingsPage()
         case .sidebarPages:
             #if canImport(PersonaNavigationSchedules)
@@ -560,12 +576,18 @@ private struct SettingsDestinations: ViewModifier {
         case .knowledgeSelection: KnowledgeSelectionView()
         #else
         case .layout: EmptyView()
+        case .conversationLayout: EmptyView()
         case .navigation: EmptyView()
         case .sidebarPages: EmptyView()
         case .knowledgeSelection: EmptyView()
         #endif
         case .colorScheme: ColorSchemeSettingsPage()
-        case .assistant: AssistantProfileView()
+        case .assistant:
+            #if os(iOS)
+            SettingsV2AssistantPage()
+            #else
+            AssistantProfileView()
+            #endif
         case .assistantProfile(let route): route.destination
         case .defaultPermissions: DefaultPermissionsView()
         case .claude: ClaudeSettingsView()
@@ -590,6 +612,10 @@ private struct SettingsDestinations: ViewModifier {
         case .alarms: AlarmsPage()
         case .v2Category(let category): SettingsV2CategoryView(category: category)
         case .repositories: RepositoriesCatalogPage()
+        case .launcherQuota(let name):
+            SettingsForm { LauncherQuotaSection(name: name) }
+                .themedGroupedPage()
+                .detailTitle(String(localized: "Quota"))
         #endif
         case .module(let id): Modules.registry.settingsEntry(id: id)?.page()
         case .messages: MessagesSettingsView()

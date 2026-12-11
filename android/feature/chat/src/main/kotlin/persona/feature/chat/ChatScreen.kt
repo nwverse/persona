@@ -984,8 +984,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val restoreItem = restoreLine?.replyItem()?.takeIf {
         !(decodedBotmux && isBotmuxNothingToSend(it)) && !(messageActions.turnFix != null && restoreLine == pageLines.lines.firstOrNull())
     }
-    val replyReady = restoreItem == null || !restoreItem.isLongReply(inputs.textUpdates[restoreItem.id]?.text) ||
-        virtualReplies.hasPlan(restoreLine?.contentKey.orEmpty(), restoreItem)
+    val replyReady = restoreItem == null || virtualReplies.hasPlan(restoreLine?.contentKey.orEmpty(), restoreItem)
     val navigationKey: suspend (String) -> String = { lineKey ->
         val line = pageLines.lines.firstOrNull { it.contentKey == lineKey }
         val reply = line?.replyItem()
@@ -1806,6 +1805,7 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         machineName = ctx.pageSources.machines.value.firstOrNull { it.id == ctx.key.machineId }?.name,
         subagentCards = ctx.pageLines.subagentCards, messageMenu = ctx.messageMenu,
         turnLauncher = ctx.session?.launcher, hasPendingCards = ctx.pageRequests.requests.isNotEmpty(),
+        supervisionActivities = ctx.pageLines.assistantPresentation.supervisionActivities,
     )
 }
 

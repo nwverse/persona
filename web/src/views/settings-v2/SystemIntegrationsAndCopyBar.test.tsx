@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 // Settings v2 PR 4 (#23508):
-// - Polished Integrations, Modules (+ Voice & Meetings / Weekly Review / Task Workspace subpages),
-//   Devices, Hub (+ Recovery subpage), and Labs (official Settings v2 rollback) pages.
+// - Integrations and their configuration details, Devices, Hub and Labs.
 // - AssistantScopeBar wired to #23400 multi-assistant portable settings copy API (preview, apply, conflict, all 5 statuses).
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -32,7 +31,7 @@ import { MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/
 import { resetRoster, setRoster, type Manager } from "../../lib/managers";
 import { writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
-import { getState, patchAssistant, refreshAssistant, reset as resetStore } from "../../lib/store";
+import { patchAssistant, refreshAssistant, reset as resetStore } from "../../lib/store";
 import { readIntegrationsAddress } from "../settings/integrations/compat/legacy-routes";
 import { AssistantScopeBar, PORTABLE_COPY_KEYS } from "./AssistantScopeBar";
 import { SettingsV2Shell } from "./SettingsV2Shell";
@@ -198,172 +197,143 @@ describe("Settings v2 System & Integrations pages", () => {
     expect(readIntegrationsAddress(location.search)?.route.view).toEqual({ kind: "markets" });
   });
 
-  it("renders Modules overview and dedicated voice-meetings, weekly-review, and task-workspace subpages with Back to Modules", async () => {
-    registerModule({
-      id: "voice",
-      title: () => "Voice",
-      description: () => "Voice dictation",
-      load: async () => ({}),
-    });
-    registerModule({
-      id: "weekly-review",
-      title: () => "Weekly Review",
-      description: () => "Weekly review schedule",
-      settingsTabs: [
-        {
-          key: "weekly-review",
-          label: () => "Weekly Review",
-          hint: () => "Schedule and sources",
-          icon: "history",
-          group: "assistant",
-        },
-      ],
-      load: async () => ({
-        settings: {
-          "weekly-review": () => <div data-testid="weekly-review-form">Weekly Review Dedicated Form</div>,
-        },
-      }),
-    });
-    registerModule({
-      id: "task-workspace",
-      title: () => "Task Workspace",
-      description: () => "Workspace rules and direction notes",
-      settingsTabs: [
-        {
-          key: "task-workspace",
-          label: () => "Task Workspace",
-          hint: () => "Workspace rules",
-          icon: "checklist",
-          group: "assistant",
-        },
-      ],
-      load: async () => ({
-        settings: {
-          "task-workspace": () => <div data-testid="task-workspace-form">Task Workspace Dedicated Form</div>,
-        },
-      }),
-    });
-
-    const putBodies: Array<Record<string, unknown>> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const method = (init?.method ?? "GET").toUpperCase();
-        if (url.endsWith("/api/v1/assistant") && method === "GET") {
-          return json({
-            manager: "m-default",
-            dictation_transcription_mode: "auto",
-            dictation_transcription_extension: "",
-            dictation_transcription_ready: true,
-            meeting_attendance_default: "listener",
-            meeting_transcription_extension: "",
-            meeting_glossary: ["Persona"],
-            meeting_quiet_minutes: 20,
-            meeting_limit_minutes: 180,
-            meeting_quiet_auto_end: false,
-            recording_audio_days: 30,
-            recording_text_days: 0,
-            minutes_days: 0,
-          });
-        }
-        if (url.endsWith("/api/v1/assistant") && method === "PUT") {
-          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-          putBodies.push(parsed);
-          return json({
-            manager: "m-default",
-            dictation_transcription_mode: "auto",
-            meeting_attendance_default: "participant",
-            ...parsed,
-          });
-        }
-        if (url.endsWith("/api/v1/extensions")) {
-          return json({ extensions: [] });
-        }
-        return json({});
-      }),
-    );
-
-    history.replaceState(null, "", "/settings?tab=modules");
-    await act(async () => {
-      root.render(
-        <Suspense fallback={null}>
-          <SettingsV2Shell onToggleSidebar={() => {}} />
-        </Suspense>,
-      );
-    });
+  it("explains why auto-end is disabled when the silence reminder is off and preserves its saved value", async () => {
+    setRoster({ default: "m-default", managers: [makeManager("m-default", "Home")] });
+    let profile = {
+      manager: "m-default",
+      meeting_quiet_minutes: 0,
+      meeting_limit_minutes: 120,
+      meeting_quiet_auto_end: true,
+    };
+    const writes: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/v1/assistant/modules")) return json({ loaded: ["recording"] });
+      if (!String(input).endsWith("/api/v1/assistant")) return json({});
+      if (init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body));
+        writes.push(patch);
+        profile = { ...profile, ...patch };
+      }
+      return json(profile);
+    }));
+    history.replaceState(null, "", "/settings?tab=integrations&integration=builtin_module%3Arecording");
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    // Overview lists all three module subpage entries and optional features toggles.
-    expect(host.querySelector('[data-settings-v2-page="modules"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-row="module-entry-voice-meetings"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-row="module-entry-weekly-review"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-row="module-entry-task-workspace"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="optional-features"]')).not.toBeNull();
+    const reminders = host.querySelector('[data-settings-group="meeting-reminders"]')!;
+    const quiet = reminders.querySelector("select")!;
+    const autoEnd = reminders.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    const description = document.getElementById(autoEnd.getAttribute("aria-describedby") ?? "");
+    expect(quiet.value).toBe("0");
+    expect(autoEnd.disabled).toBe(true);
+    expect(autoEnd.getAttribute("aria-checked")).toBe("true");
+    expect(description?.textContent).toContain(t("settings-assistantsettings.meeting_quiet_auto_end_inactive_hint"));
 
-    // Right-rail TOC appears on Modules overview with 2 clear entries once ModuleFeaturesForm loads.
-    const modulesRail = host.querySelector('[data-settings-toc="rail"]');
-    expect(modulesRail).not.toBeNull();
-    const modulesToc = [...modulesRail!.querySelectorAll("button")].map((b) => b.textContent?.trim());
-    expect(modulesToc).toEqual(["Module Settings", "Features in this browser"]);
-
-    // Open Voice & Meetings subpage: strictly dedicated 4 cards, NO monolithic AssistantSettings sections.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-settings-row="module-entry-voice-meetings"]')!.click();
+      quiet.value = "20";
+      quiet.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    expect(writes).toEqual([{ meeting_quiet_minutes: 20 }]);
+    expect(autoEnd.disabled).toBe(false);
+    expect(autoEnd.getAttribute("aria-checked")).toBe("true");
+    expect(description?.textContent).not.toContain(t("settings-assistantsettings.meeting_quiet_auto_end_inactive_hint"));
+  });
+
+  it("opens migrated settings in integrations and returns to the catalog on an older Manager", async () => {
+    setRoster({ default: "m-default", managers: [makeManager("m-default", "Home")] });
+    for (const id of ["weekly-review", "task-workspace"]) {
+      registerModule({
+        id,
+        title: () => id,
+        description: () => "",
+        settingsTabs: [{ key: id, label: () => id, hint: () => "", icon: "history", group: "assistant" }],
+        load: async () => ({ settings: { [id]: ({ manager }) => <div data-testid={id}>{manager}</div> } }),
+      });
+    }
+
+    let profile = {
+      manager: "m-default",
+      dictation_transcription_mode: "auto",
+      dictation_transcription_extension: "",
+      dictation_transcription_ready: true,
+      meeting_attendance_default: "listener",
+      meeting_transcription_extension: "",
+      meeting_glossary: ["Persona"],
+      meeting_quiet_minutes: 20,
+      meeting_limit_minutes: 180,
+      meeting_quiet_auto_end: false,
+      recording_audio_days: 30,
+      recording_text_days: 0,
+      minutes_days: 0,
+    };
+    const putBodies: Array<{ owner: string | null; patch: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/assistant/modules")) {
+        return json({ loaded: ["voice", "recording", "weekly-review", "task-workspace"] });
+      }
+      if (url.endsWith("/api/v1/assistant")) {
+        if (init?.method === "PUT") {
+          const patch = JSON.parse(String(init.body));
+          putBodies.push({ owner: new Headers(init.headers).get(MANAGER_HEADER), patch });
+          profile = { ...profile, ...patch };
+        }
+        return json(profile);
+      }
+      if (url.endsWith("/api/v1/extensions")) return json({ extensions: [] });
+      return json({});
+    }));
+
+    history.replaceState(null, "", "/settings?tab=integrations");
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    expect(host.querySelector("[data-settings-subpage-back]")?.textContent).toContain("Modules");
-    expect(host.querySelector("[data-settings-v2-voice-meetings]")).not.toBeNull();
+    expect(host.querySelectorAll("[data-settings-v2-tab]")).toHaveLength(18);
+    expect(host.querySelector('[data-settings-v2-tab="modules"]')).toBeNull();
+    const clickIntegration = async (id: string) => {
+      const row = host.querySelector<HTMLButtonElement>(`[data-integration-id="${id}"]`);
+      expect(row).not.toBeNull();
+      await act(async () => row!.click());
+      await act(async () => vi.dynamicImportSettled());
+      await flush();
+      expect(host.querySelector(`[data-integration-detail="${id}"]`)).not.toBeNull();
+    };
+    const closeDetail = async () => {
+      const close = host.querySelector<HTMLButtonElement>("[data-integration-detail-close] button");
+      expect(close).not.toBeNull();
+      await act(async () => close!.click());
+      await flush();
+      expect(host.querySelector("[data-integration-detail]")).toBeNull();
+      expect(location.search).toBe("?tab=integrations");
+    };
+
+    await clickIntegration("voice");
     expect(host.querySelector('[data-settings-group="voice-dictation"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="meetings"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="meeting-reminders"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="recordings"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="knows"]')).toBeNull();
-    expect(host.querySelector('[data-settings-group="default-permissions"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="meetings"]')).toBeNull();
+    await closeDetail();
 
-    // Verify 1:1 right-rail TOC registration for the 4 Voice & Meetings groups.
-    const rail = host.querySelector('[data-settings-toc="rail"]');
-    expect(rail).not.toBeNull();
-    expect(rail!.querySelectorAll("button")).toHaveLength(4);
-
-    // Changing meeting attendance saves via PUT /api/v1/assistant.
-    const attendanceSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-group="meetings"] select',
-    )!;
+    await clickIntegration("recording");
+    for (const anchor of ["meetings", "meeting-reminders", "recordings"]) {
+      expect(host.querySelector(`[data-settings-group="${anchor}"]`)).not.toBeNull();
+    }
+    expect(host.querySelector('[data-settings-group="meetings"]')?.textContent).toContain(t("settings-assistantsettings.meeting_glossary"));
+    expect(host.querySelector('[data-settings-group="voice-dictation"]')).toBeNull();
+    const attendance = host.querySelector<HTMLSelectElement>('[data-settings-group="meetings"] select')!;
     await act(async () => {
-      attendanceSelect.value = "participant";
-      attendanceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      attendance.value = "participant";
+      attendance.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    expect(putBodies.some((b) => b.meeting_attendance_default === "participant")).toBe(true);
+    expect(putBodies).toEqual([{ owner: "m-default", patch: { meeting_attendance_default: "participant" } }]);
+    await closeDetail();
 
-    // Back to Modules overview.
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>("[data-settings-subpage-back]")!.click();
-    });
-    await flush();
-    expect(host.querySelector('[data-settings-v2-page="modules"]')).not.toBeNull();
-
-    // Open Weekly Review subpage.
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-settings-row="module-entry-weekly-review"]')!.click();
-    });
-    await flush();
-    expect(host.querySelector('[data-testid="weekly-review-form"]')).not.toBeNull();
-    expect(host.querySelector("[data-settings-subpage-back]")).not.toBeNull();
-
-    // Back to Modules and open Task Workspace subpage.
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>("[data-settings-subpage-back]")!.click();
-    });
-    await flush();
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-settings-row="module-entry-task-workspace"]')!.click();
-    });
-    await flush();
-    expect(host.querySelector('[data-testid="task-workspace-form"]')).not.toBeNull();
-    expect(host.querySelector("[data-settings-subpage-back]")).not.toBeNull();
+    for (const id of ["weekly-review", "task-workspace"]) {
+      await clickIntegration(id);
+      expect(host.querySelector(`[data-testid="${id}"]`)?.textContent).toBe("m-default");
+      await closeDetail();
+    }
   });
 
   it("renders Devices with paired tokens, DesktopSettings, This Browser, and local preferences guidance", async () => {
@@ -466,7 +436,7 @@ describe("Settings v2 System & Integrations pages", () => {
     expect(host.querySelector('[data-settings-group="hub-version"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="hub-recovery"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="hubs"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="about-persona"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="about-persona"]')).toBeNull();
 
     // Open Recovery subpage.
     const recoveryRow = host.querySelector<HTMLButtonElement>('[data-settings-group="hub-recovery"] button');
@@ -476,7 +446,7 @@ describe("Settings v2 System & Integrations pages", () => {
 
     expect(host.querySelector('[data-settings-v2-page="hub-recovery"]')).not.toBeNull();
     expect(host.querySelector("[data-recovery-page]")).not.toBeNull();
-    expect(host.querySelector("[data-settings-subpage-back]")?.textContent).toContain("Hub");
+    expect(host.querySelector("[data-settings-subpage-back]")?.textContent).toContain("Persona server");
 
     // Return to Hub overview.
     await act(async () => {
@@ -486,39 +456,26 @@ describe("Settings v2 System & Integrations pages", () => {
     expect(host.querySelector('[data-settings-v2-page="hub"]')).not.toBeNull();
   });
 
-  it("renders Labs with official one-click Settings v2 rollback alongside lazy LabsSettings", async () => {
-    const calls: Array<{ url: string; method: string; manager: string | null; body: unknown }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const method = (init?.method ?? "GET").toUpperCase();
-        const headers = new Headers(init?.headers);
-        if (url.endsWith("/api/v1/assistant") && method === "PUT") {
-          const body = JSON.parse(String(init?.body ?? "{}"));
-          calls.push({ url, method, manager: headers.get(MANAGER_HEADER), body });
-          return json({ manager: "m-default", settings_v2: false, settings_revision: "rev-1" });
-        }
-        if (url.endsWith("/api/v1/assistant")) {
-          return json({
-            manager: "m-default",
-            settings_v2: true,
-            todos_v2: true,
-            tasks_kernel: false,
-            timeline_highlights: false,
-            agents_highlights: false,
-            visual_answers_density: "auto",
-            intelligent_ui_v1: true,
-            visual_answers_lane2b: false,
-            settings_revision: "rev-0",
-          });
-        }
-        return json({});
-      }),
-    );
+  it("renders active experiments in Labs with unique TOC labels", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/v1/assistant")) {
+        return json({
+          manager: "m-default",
+          settings_v2: false,
+          todos_v2: true,
+          tasks_kernel: false,
+          timeline_highlights: false,
+          agents_highlights: false,
+          visual_answers_density: "auto",
+          intelligent_ui_v1: true,
+          visual_answers_lane2b: false,
+        });
+      }
+      return json({});
+    }));
 
     installMockObservers(840);
-    act(() => patchAssistant({ machine_id: "mac-1", manager: "m-default", settings_v2: true }));
+    act(() => patchAssistant({ machine_id: "mac-1", manager: "m-default", settings_v2: false }));
     history.replaceState(null, "", "/settings?tab=labs");
     await act(async () => {
       root.render(
@@ -537,33 +494,16 @@ describe("Settings v2 System & Integrations pages", () => {
     expect(labsRail).not.toBeNull();
     const labsToc = [...labsRail!.querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
     expect(labsToc.length).toBeGreaterThanOrEqual(5);
-    expect(labsToc[0]).toBe("Settings v2");
-    expect(labsToc).toContain(t("settings-labs.todos_v2_title"));
-    expect(labsToc).toContain(t("settings-labs.tasks_kernel_title"));
-    expect(labsToc).toContain("Settings preview");
+    expect(labsToc).toContain(t("settings-labs.timeline_highlights_title"));
     expect(labsToc).toContain("Visual answers");
     expect(labsToc).toContain("Terminal");
     expect(labsToc).not.toContain("Trial");
+    expect(host.querySelector('[data-configuration="assistant-todos-v2"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="assistant-tasks-kernel"]')).toBeNull();
     expect(labsToc.every((label) => label.length > 0)).toBe(true);
     expect(new Set(labsToc).size).toBe(labsToc.length);
 
-    const rollbackBtn = host.querySelector<HTMLButtonElement>('[data-testid="settings-v2-rollback-btn"]');
-    expect(rollbackBtn).not.toBeNull();
-
-    await act(async () => rollbackBtn!.click());
-    await flush();
-
-    expect(calls).toEqual([
-      {
-        url: "/api/v1/assistant",
-        method: "PUT",
-        manager: "m-default",
-        body: { settings_v2: false },
-      },
-    ]);
-    expect(getState().assistant?.settings_v2).toBe(false);
-    // Restore for afterEach hygiene.
-    act(() => patchAssistant({ settings_v2: true }));
+    expect(host.querySelector('[data-configuration-field="settings_v2"], [data-testid="settings-v2-rollback-btn"]')).toBeNull();
   });
 });
 
@@ -780,5 +720,57 @@ describe("AssistantScopeBar multi-assistant portable copy (#23400)", () => {
     expect(errBox).not.toBeNull();
     expect(errBox?.textContent).toContain("changed since preview");
     expect(document.body.querySelector('[data-testid="settings-copy-refresh"]')).not.toBeNull();
+  });
+
+  it.each([
+    { step: "preview", status: 404, body: {} },
+    { step: "preview", status: 403, body: { code: "settings_v2_disabled" } },
+    { step: "apply", status: 404, body: {} },
+    { step: "apply", status: 403, body: { code: "settings_v2_disabled" } },
+  ])("invalidates a loaded preview when $step returns $status", async ({ step, status, body }) => {
+    const roster = {
+      default: "m-default",
+      managers: [makeManager("m-default", "Main", true, true), makeManager("m-work", "Work")],
+    };
+    setRoster(roster);
+    const copyPath = "/api/v1/assistant/settings/copy";
+    const preview = {
+      source: "m-default",
+      source_revision: "source-revision",
+      source_values: [{ key: "main_tasks_quiet", value: true }],
+      targets: [{ manager: "m-work", status: "ok", revision: "work-revision", changed_keys: ["main_tasks_quiet"] }],
+    };
+    let rejectCopy = false;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith("/api/v1/managers")) return json(roster);
+      if (path.endsWith(`${copyPath}/preview`)) return rejectCopy ? json(body, status) : json(preview);
+      if (path.endsWith(copyPath)) return json(body, status);
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await act(async () => root.render(<AssistantScopeBar assistantScoped />));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-copy-open"]')!.click());
+    await flush();
+    const apply = document.querySelector<HTMLButtonElement>('[data-testid="settings-copy-apply"]')!;
+    const dialog = document.querySelector('[data-settings-copy-dialog]')!;
+    const key = (id: string) => dialog.querySelector(`[data-settings-copy-key="${id}"]`)!;
+    expect(apply.disabled).toBe(false);
+    expect(key("main_tasks_quiet").textContent).toContain(t("settings-v2.copy_value_on"));
+
+    rejectCopy = true;
+    await act(async () => {
+      if (step === "preview") key("idle_auto_compact").querySelector("input")!.click();
+      else apply.click();
+    });
+    await flush();
+
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(t("settings-v2.copy_unavailable"));
+    expect(key("main_tasks_quiet").textContent).toBe(t("settings-v2.copy_key_main_tasks_quiet"));
+    expect(apply.disabled).toBe(true);
+    await act(async () => apply.click());
+    const copyPaths = fetcher.mock.calls.map(([input]) => String(input)).filter((path) => path.includes("/api/v1/assistant"));
+    expect(copyPaths).toEqual([copyPath + "/preview", step === "preview" ? copyPath + "/preview" : copyPath]);
   });
 });

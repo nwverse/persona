@@ -421,6 +421,27 @@ test('guest policy helpers enforce fail-closed schema, 0600 isolated settings, a
       'mcp__persona__meeting_say',
       { _meta: { toolName: 'mcp_persona_persona_tool_call' }, rawInput: { name: 'meeting_say', arguments: { text: 'hi' } } },
     ],
+    [
+      'call_mcp_tool shared-ACP hex-suffixed server alias -> allowlisted tool',
+      'mcp__persona__meeting_say',
+      {
+        _meta: { toolName: 'call_mcp_tool' },
+        kind: 'execute',
+        rawInput: { ServerName: 'persona_19d68ad7', ToolName: 'meeting_say', Arguments: { text: 'hi' } },
+      },
+    ],
+    [
+      'call_mcp_tool shared-ACP hex-suffixed folded persona_call -> allowlisted tool',
+      'mcp__persona__meeting_skip',
+      {
+        name: 'default_api:call_mcp_tool',
+        rawInput: {
+          ServerName: 'persona_0123456789abcdef',
+          ToolName: 'persona_call',
+          Arguments: { name: 'meeting_skip', arguments: {} },
+        },
+      },
+    ],
   ]) {
     assert.equal(isGuestToolAllowed({ toolName, rawToolCall, allowedTools: allowed }), true, `${label} must be allowed`)
   }
@@ -473,6 +494,21 @@ test('guest policy helpers enforce fail-closed schema, 0600 isolated settings, a
       'call_mcp_tool padded ServerName denied',
       'mcp__persona__meeting_say',
       { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: ' persona ', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool short hex alias ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_1234567', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool non-hex alias ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_zzzzzzzz', ToolName: 'meeting_say', Arguments: {} } },
+    ],
+    [
+      'call_mcp_tool persona_a2a hashed ServerName denied',
+      'mcp__persona__meeting_say',
+      { _meta: { toolName: 'call_mcp_tool' }, rawInput: { ServerName: 'persona_a2a_19d68ad7', ToolName: 'meeting_say', Arguments: {} } },
     ],
     [
       'call_mcp_tool title-only spoofing denied',
@@ -599,7 +635,7 @@ test('guest start advertises caps.guest_isolation, attests strictly before MCP l
   const sid = started.session.session_id
   assert.ok(sid.startsWith('agy-'))
   assert.equal(started.session.permission_mode, undefined)
-  assert.deepEqual(started.session.capabilities, { rewind: false, permission_modes: ['default'] })
+  assert.deepEqual(started.session.capabilities, { rewind: false, fork: false, permission_modes: ['default'] })
 
   assert.equal(order.length, 1)
   assert.equal(order[0].resumeSeen, false, 'session.attest_guest MUST complete strictly before session/resume injects MCP')
@@ -774,7 +810,10 @@ test('guest permission gate allows only allowlisted Persona MCP via allow_once, 
   assert.deepEqual(elicitResp.result, { action: 'cancel' })
   assert.equal(node.asked.length, 0, 'guest session must never prompt owner phone')
 
-  // 6. Mode escalation, rewind, and fork are all refused.
+  // 6. Listed capabilities advertise rewind=false and fork=false; mode escalation, rewind, and fork are all refused.
+  const listedGuest = node.last('runtime.sessions')?.sessions?.find((s) => s.session_id === sid)
+  assert.equal(listedGuest?.capabilities?.rewind, false, 'guest row must advertise rewind: false')
+  assert.equal(listedGuest?.capabilities?.fork, false, 'guest row must advertise fork: false')
   await assert.rejects(
     node.peer.call('session.modes', { session_id: sid, assistant: true, permission_mode: 'bypassPermissions' }),
     (err) => err.code === 'invalid_permission_mode',

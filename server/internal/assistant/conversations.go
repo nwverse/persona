@@ -1155,7 +1155,7 @@ func (msg relayMsg) source() *proto.MessageSource {
 	return supervisequeue.RelayMessageSource(
 		msg.Tool, msg.From, msg.FromTitle, msg.State, approvalResultFrom, msg.ApprovalResultMarker,
 		superviseTool, noticeTool, askAnswerTool, extensionEventTool, externalQuietTool,
-		relayNoticeSourceTools, msg.standalonePermission(), msg.watchesCardWake(), prompts.ParseInjected(msg.Text) == nil,
+		relayNoticeSourceTools, msg.standalonePermission(), msg.Owner, prompts.ParseInjected(msg.Text) == nil,
 		msg.Quote != nil, // only a quote the hub verified for this sender (relay_quote.go) is the owner's words
 	)
 }
@@ -1168,6 +1168,9 @@ func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg rela
 }
 
 func (s *Service) deliverRelayWithReply(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, error) {
+	if s.holdMainBackground(ctx, to, msg) {
+		return superviseRoundReply{}, nil // kept beside the main chat: it goes in with the owner's own next message there
+	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
 	if err != nil {
 		return res, err
@@ -1535,7 +1538,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		} else if list[i].Assistant && list[i].Cwd == "" && list[i].Space == "" {
 			placeholders[i] = s.isLogicalOfflineRow(list[i])
 		}
-		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID) || s.directionClearInProgress(ctx, machine, list[i].SessionID) || s.isShadowedAssistant(cfg, machine, list[i].SessionID)
+		undeliveredWaiting[i] = s.keptMessages().HasWaiting(list[i].SessionID) || s.directionClearInProgress(ctx, machine, list[i].SessionID) || s.isShadowedAssistant(cfg, machine, list[i].SessionID)
 	}
 	b := &s.relays
 	b.mu.Lock()
@@ -1720,10 +1723,12 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			suppressed := false       // it was not sent because automatic supervision messages are off (supervise_switch.go)
 			confirmExhausted := false // an unconfirmed supervision head hit supervisionConfirmRetryLimit and is retired
+			validationDeferred := false
 			if !stale && !keep && !landed && msg.Tool == superviseTool {
 				var checked relayMsg
 				var triedMismatch bool
 				checked, stale, keep, triedMismatch = s.recheckQueuedDigestDetailed(ctx, id, original)
+				validationDeferred = keep && !triedMismatch
 				if !stale && !keep {
 					original, msg = checked, checked
 				} else if triedMismatch {
@@ -1957,7 +1962,13 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					b.stuck[id] = msg // the next drain takes another one first (pickLocked)
 				}
 			}
-			if retry > 0 {
+			if validationDeferred && len(b.st.Queue[id]) > 1 {
+				now := b.clock()
+				b.recordMsgFailedLocked(id, msg, now)
+				// The selected digest waits while the queue considers any eligible siblings.
+				_, wait := b.pickLocked(id, leads[id], now, cfg.UrgentRelay)
+				s.drainAfterLocked(machine, id, wait)
+			} else if retry > 0 {
 				s.drainAfterLocked(machine, id, retry)
 			} else if err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && relayRetryGap > 0 {
 				s.drainAfterLocked(machine, id, relayRetryGap)
@@ -2788,7 +2799,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		if n > 0 {
 			fanoutAccepted = true
 			s.spawnReported(self, c.SessionID) // a conversation conversation_new opened reports back (spawned.go)
-			// X7/G22: hold the cross-conversation message for the receiver's next in-turn tool block; the durable queue is the end-of-turn fallback.
+			// Hold the cross-conversation message for the receiver's next in-turn tool block; the durable queue is the end-of-turn fallback.
 			s.holdConversationInTurn(ctx, c.SessionID, msg)
 		}
 		s.publish(ctx) // the receiver shows it waiting above its composer
@@ -2798,8 +2809,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			}
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) and goes in when its current turn ends.%s", name, n, back), nil
 		}
-		s.drainRelays(c.MachineID, []proto.Session{c}) // what may go goes; the rest when the hold for the user ends
-		return fmt.Sprintf("%q has messages waiting, or the user is talking in it: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
+		s.drainRelays(c.MachineID, []proto.Session{c}) // deliver eligible messages after the current turn
+		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
 	}
 	if err := s.tryDirectRelay(ctx, c.MachineID, c.SessionID, &msg); err != nil {
 		if f := relayFailureOf(err); f != relayFailedInDoubt && f != relayFailedNotNow {

@@ -40,9 +40,8 @@ final class MessageMenu {
     /// Quote: the text, the message's id, whether it is the user's own, and the part quoted (nil: the whole message;
     /// `ContextRef.selectionPart`: words picked in Select Text).
     @ObservationIgnored var quote: ((String, String, Bool, String?) -> Void)?
-    /// A message dragged to the left is quoted (Telegram's reply, #1058): Agents chats. The assistant's pages sit in
-    /// the shell's pager, whose own sideways swipe this would take. Observed: the chat turns it on as it appears, after
-    /// its first rows may have been drawn without it (they never got the drag, now and then).
+    /// A message dragged to the left is quoted (Telegram's reply, #1058) in Agents chats and in Assistant chats
+    /// outside the horizontal shell pager (#26355). Observed so visible rows update when the chat's navigation changes.
     var swipeQuotes = false
     @ObservationIgnored var edit: ((String) -> Void)?
     /// In-place edit or edit-as-new by message item id (#18238); falls back to `edit` when unset.
@@ -80,6 +79,47 @@ final class MessageMenu {
     static let row = "message-menu-row"
     @ObservationIgnored private var pressing = false
     @ObservationIgnored private var pressEnded = Date.distantPast
+    #if os(iOS)
+    private(set) var copyToast: Toast?
+    @ObservationIgnored private var copyToastTask: Task<Void, Never>?
+    #endif
+
+    func copy(_ text: String, asMarkdown: Bool = true, to pasteboard: UIPasteboard = .general) {
+        if asMarkdown {
+            RichClipboard.copyMarkdown(text, to: pasteboard)
+        } else {
+            pasteboard.string = text
+        }
+        confirmCopy()
+    }
+
+    func copySelection(_ selection: NSAttributedString, to pasteboard: UIPasteboard = .general) {
+        RichClipboard.copy(ReplyText.copyText(selection), formatted: ReplyText.richCopy(selection), to: pasteboard)
+        confirmCopy()
+    }
+
+    private func confirmCopy() {
+        Haptics.success()
+        #if os(iOS)
+        let toast = Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200))
+        copyToastTask?.cancel()
+        copyToast = toast
+        AccessibilityNotification.Announcement(toast.message).post()
+        copyToastTask = Task { [weak self] in
+            try? await Task.sleep(for: ToastCapsule.shown(toast))
+            guard !Task.isCancelled else { return }
+            self?.clearCopyToast()
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    func clearCopyToast() {
+        copyToastTask?.cancel()
+        copyToastTask = nil
+        copyToast = nil
+    }
+    #endif
 
     func shareMessage(text: String, isUser: Bool, date: Date?) -> ShareMessage {
         let session = session()
@@ -128,6 +168,31 @@ final class MessageMenu {
     }
 }
 
+#if os(iOS)
+/// The chat footer owns the anchor so the toast follows the composer and keyboard without moving either.
+struct MessageCopyToast: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let menu: MessageMenu
+
+    var body: some View {
+        ZStack {
+            if let toast = menu.copyToast {
+                ToastCapsule(toast: toast)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("message-copy-toast")
+                    .transition(.opacity)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.bottom, Theme.Space.s)
+        .alignmentGuide(.top) { $0[.bottom] }
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? nil : Theme.Motion.standard, value: menu.copyToast != nil)
+    }
+}
+#endif
+
 struct RewindAsk: Identifiable, Equatable {
     var id: String
     var text: String
@@ -155,7 +220,7 @@ extension MessageMenu {
 #if os(iOS)
 /// A drag to the left on a message, Telegram's reply (#1058). It fails as soon as the finger goes another way, and
 /// the scroll views around it (the chat list, a pager) wait for that: scrolling starts as it always did, while a drag
-/// that does go left moves the message and not the list. The left edge's swipe back goes right, so never starts it.
+/// that does go left moves the message and not the list. The drawer and Back take right swipes from the left edge.
 /// On something in the message that scrolls sideways and can still go on to the right (a wide table or code block,
 /// #5737) it fails too, so that scrolls; at its right end, or anywhere else, the drag quotes.
 final class LeftDragRecognizer: UIPanGestureRecognizer {
@@ -170,7 +235,7 @@ final class LeftDragRecognizer: UIPanGestureRecognizer {
         if state == .possible, let start, let p = touches.first?.location(in: view) {
             let dx = p.x - start.x, dy = p.y - start.y
             if hypot(dx, dy) > MessageSwipe.decide {
-                guard dx < 0, abs(dx) > abs(dy) * MessageSwipe.slope, !scrollsInstead(at: start) else {
+                guard MessageSwipe.takes(dx: dx, dy: dy), !scrollsInstead(at: start) else {
                     state = .failed
                     return
                 }
@@ -398,6 +463,10 @@ enum MessageSwipe {
     /// Past the threshold the message follows the finger at this rate (a rubber band).
     static let stretch: CGFloat = 0.25
 
+    static func takes(dx: CGFloat, dy: CGFloat) -> Bool {
+        -dx > abs(dy) * slope
+    }
+
     /// Where the message sits for a drag of `x` (≤ 0).
     static func offset(_ x: CGFloat) -> CGFloat {
         x >= -threshold ? x : -threshold + (x + threshold) * stretch
@@ -406,6 +475,7 @@ enum MessageSwipe {
 
 private struct MessageActionBarHost: ViewModifier {
     @Environment(MessageMenu.self) private var menu: MessageMenu?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @Environment(\.layoutDirection) private var direction
     #endif
@@ -436,7 +506,7 @@ private struct MessageActionBarHost: ViewModifier {
                 .zIndex(menu.selected == id ? 1 : 0)
         } else {
             content.contextMenu {
-                CopyButton(text: text)
+                CopyButton(text: text, asMarkdown: !isUser)
                 if let delete {
                     Button(role: .destructive, action: delete.run) { Label(delete.title, systemImage: Theme.Icon.delete) }
                 }
@@ -487,7 +557,7 @@ private struct MessageActionBarHost: ViewModifier {
     private func ended(_ x: CGFloat) {
         if armed { menu?.quote?(text, id, isUser, nil) }
         armed = false
-        withAnimation(Theme.Motion.springBack) { drag = 0 }
+        withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { drag = 0 }
     }
 }
 
@@ -608,8 +678,7 @@ struct MessageActionBar: View {
     private var items: [Item] {
         var all = [Item(title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
             // A reply copies what shows: its translation while one does (#20662).
-            UIPasteboard.general.string = isUser ? text : ReplyTranslations.shared.copied(text: text)
-            Haptics.success()
+            menu.copy(isUser ? text : ReplyTranslations.shared.copied(text: text), asMarkdown: !isUser)
         }]
         // "Select Text", not "Select": next to Copy a bare Select reads as picking messages (WeChat's multi-select); the
         // Japanese name keeps "text" too (#5019). It selects all of the lifted message's words where they are

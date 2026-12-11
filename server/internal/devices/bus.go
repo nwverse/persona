@@ -189,15 +189,21 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 }
 
 func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
+	m.configureMu.Lock()
 	reply, theirs := m.d.hubConnected(ctx, m, at)
 	switch {
 	case theirs:
-		return m.configureNode(ctx, peer, nil, false) == nil
+		reply = nil
 	case initial || reply != nil:
-		return m.configureNode(ctx, peer, m.d.withOwn(ctx, m.cfg.ID, reply), true) == nil
+		reply = m.d.withOwn(ctx, m.cfg.ID, reply)
 	default:
+		m.configureMu.Unlock()
 		return false
 	}
+	err := m.configureNode(ctx, peer, reply, !theirs)
+	m.configureMu.Unlock()
+	m.callAfterNodeConfigure(ctx, peer, reply, !theirs)
+	return err == nil
 }
 
 // withOwn adds the manager's own part of a connection (Options.Own) to the hub's reply (nil: the hub is not there).
@@ -352,6 +358,8 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("PUT /api/v1/machines/{mid}/agent-dirs/hidden", d.putHiddenAgentDirs)
 	route("GET /api/v1/machines/{mid}/claude-live-replies", d.getLiveReplies)
 	route("PUT /api/v1/machines/{mid}/claude-live-replies", d.putLiveReplies)
+	route("GET /api/v1/machines/{mid}/live-replies", d.getLiveRepliesGeneral)
+	route("PUT /api/v1/machines/{mid}/live-replies", d.putLiveRepliesGeneral)
 	route("GET /api/v1/machines/{mid}/clipboard", d.getClipboard)
 	route("PUT /api/v1/machines/{mid}/clipboard", d.putClipboard)
 	route("GET /api/v1/machines/{mid}/clipboard/settings", d.getClipboardSettings)

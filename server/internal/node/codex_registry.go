@@ -788,6 +788,7 @@ type codexListPass struct {
 	liveRows         map[string]proto.Session // healthy live Codex pane rows observed on this pass, for stall fallback
 	real             map[string]string        // path → realPath
 	links            map[string]listPathLinks
+	storedNames      map[storedNameKey]storedName // (on-disk parent, typed component) → first result for this pass, including misses (workspaceDiskCaseIn)
 	evalPath         func(string) (string, error)
 	stats            map[string]codexStat // exact path → file metadata or lookup error for this pass
 	statPath         func(string) (os.FileInfo, error)
@@ -824,6 +825,19 @@ type codexListPass struct {
 	liveClaudesSet bool
 	liveClaudes    []claudeProc
 	liveClaudeByID map[string]claudeProc
+	// claudeProjectDirs pins Node.projectDirs for one list rebuild. Every row's
+	// transcript lookup otherwise re-runs existingClaudeDirs discovery (expiry
+	// probes + resolution) even though the root set is fixed for the pass; with
+	// hundreds of rows and many ephemeral roots that is a metadata-syscall
+	// storm per rebuild (#27051).
+	claudeProjectDirsSet bool
+	claudeProjectDirs    []string
+	// claudeTranscriptIndex maps a session id (<id>.jsonl base) to every main
+	// transcript path carrying that id across the projects roots, built once per
+	// rebuild from cached directory entries. Per-row literal globs otherwise
+	// Lstat every projects root for every row (#27051). Nil until built; an empty
+	// non-nil map means the pass enumerated the roots and found nothing.
+	claudeTranscriptIndex map[string][]string
 }
 
 func (p *codexListPass) markHomeUnavailable(home string, failure codexHomeFailure) {
@@ -1112,7 +1126,7 @@ func (p *codexListPass) ownPersona(n *Node) ownPersona {
 	}
 	if p.persona == nil {
 		homeReal := n.listHomeAlias.resolve(n.home, time.Now(), realHome)
-		o := ownPersonaWithHome(n.home, homeReal, p, n.dir, identity.DataDir(n.home))
+		o := ownPersonaWithHome(n.home, homeReal, p, guestPathCaseFold(), n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}
 	return *p.persona

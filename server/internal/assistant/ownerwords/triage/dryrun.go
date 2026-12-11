@@ -34,6 +34,7 @@ import (
 // DryStore is what a dry run reads of the manager's database, read-only.
 type DryStore interface {
 	TriageTasks(ctx context.Context, span db.TriageTaskSpan, limit int) ([]db.TriageTask, error)
+	Setting(ctx context.Context, key string, out any) (bool, error) // the directions (#29256)
 	SearchTurnReply(ctx context.Context, machine, session, item string, before, replies int) ([]db.SearchItemRow, []db.SearchItemRow, error)
 	SearchLaterTurns(ctx context.Context, machine, session, item string, exchanges int) ([]db.SearchItemRow, error)
 	OwnerUtteranceCorrections(ctx context.Context, limit int) ([]db.OwnerUtteranceRow, error)
@@ -90,15 +91,7 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	for from := 0; from < len(ordered); from += batchSize {
 		batches = append(batches, ordered[from:min(from+batchSize, len(ordered))])
 	}
-	ground := func() *dryGround {
-		g := &dryGround{st: st, queue: slices.Contains(tables, "owner_utterances"),
-			links: map[int64]db.TaskWordsLink{}, lines: map[int64]db.OwnerUtteranceRow{}, titles: map[string]string{},
-			opened: map[string]bool{}, logw: &bytes.Buffer{}}
-		for _, l := range ordered {
-			g.lines[l.ID] = l
-		}
-		return g
-	}
+	ground := func() *dryGround { return newDryGround(st, tables, ordered) }
 	// Each batch's outcome, in order: one ground for all of them one after another, one each when several run at once.
 	type done struct {
 		ran     bool
@@ -127,8 +120,8 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 		fmt.Fprint(out, r.notes)
 		add(&report, r.report)
 		if r.err != nil {
-			report.Left += len(batches[i])
-			fmt.Fprintf(out, "batch %d: the model call failed, its %d lines left unsorted: %v\n", i+1, len(batches[i]), r.err)
+			report.Left += r.report.Left
+			fmt.Fprintf(out, "batch %d: the model call failed, %d of its lines left unsorted: %v\n", i+1, r.report.Left, r.err)
 		}
 		spent.calls += r.spent.calls
 		spent.usage = spent.usage.Add(r.spent.usage)
@@ -214,6 +207,17 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	return cut
 }
 
+// newDryGround is a dry run's ground over st (whose tables are tables) for lines, nothing kept yet.
+func newDryGround(st DryStore, tables []string, lines []db.OwnerUtteranceRow) *dryGround {
+	g := &dryGround{st: st, queue: slices.Contains(tables, "owner_utterances"),
+		links: map[int64]db.TaskWordsLink{}, lines: map[int64]db.OwnerUtteranceRow{}, titles: map[string]string{},
+		opened: map[string]bool{}, logw: &bytes.Buffer{}}
+	for _, l := range lines {
+		g.lines[l.ID] = l
+	}
+	return g
+}
+
 // dryGround is a dry run's ground: the database read-only, and what the run would have written kept in memory.
 type dryGround struct {
 	st    DryStore
@@ -233,10 +237,16 @@ type dryGround struct {
 
 // openTasks are the tasks the run would have opened, the latest first, then the database's tasks open while the
 // batch's lines were written, as a window run's (windowGround.openTasks).
-func (g *dryGround) openTasks(ctx context.Context, from, to time.Time) ([]db.TriageTask, error) {
-	stored, err := g.st.TriageTasks(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter)}, taskOffer)
+func (g *dryGround) openTasks(ctx context.Context, from, to time.Time, direction string) ([]db.TriageTask, error) {
+	stored, err := g.st.TriageTasks(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter), Direction: direction}, offerOf(direction))
 	if err != nil {
 		return nil, err
+	}
+	if direction != "" { // a direction's: the tasks the run would open belong to none
+		for _, t := range stored {
+			g.titles[t.ID] = t.Title
+		}
+		return stored, nil
 	}
 	out := slices.Clone(g.tasks)
 	slices.Reverse(out)
@@ -245,6 +255,10 @@ func (g *dryGround) openTasks(ctx context.Context, from, to time.Time) ([]db.Tri
 		out = append(out, t)
 	}
 	return out[:min(len(out), taskOffer)], nil
+}
+
+func (g *dryGround) directions(ctx context.Context) (directionBook, error) {
+	return readDirections(ctx, g.st)
 }
 
 func (g *dryGround) latest(_ context.Context, tasks []string) ([]db.TaskWordsLine, error) {

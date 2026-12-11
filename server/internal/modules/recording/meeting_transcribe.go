@@ -79,12 +79,13 @@ type hubRun struct {
 	audioAt time.Time
 
 	// The timeline: meeting.json's union and what the socket said since; role is the meeting's own (before the
-	// timeline's first change). openFrom is a speaking span open now (since openAt), openText the answer being said in
-	// it (its speaking on's text) and openOn the socket that sent its speaking on; held the sentences waiting for it to
-	// close, in order. openAssumed: it was held echoHoldMost without closing, and is assumed open since: sentences are
-	// no longer held for it but judged with it (assumedSpanLocked) until a speaking off or the timeline closes it.
+	// timeline's first change). canSpeak tracks whether an active capture feed negotiated bidirectional speaking
+	// support (protocol 2), and speakWhy why it cannot speak when its source says (#28501); both reset when the feed
+	// detaches.
 	timeline    recordingwire.Timeline
 	role        string
+	canSpeak    bool
+	speakWhy    recordingwire.SpeakUnavailable
 	openFrom    *float64
 	openText    string
 	openAt      time.Time
@@ -389,19 +390,26 @@ func (r *hubRun) begin(p audioPeer, t *recordingwire.Timeline, from float64, gap
 // detach: socket p is over; ended says the phone sent end (else it is down from now).
 func (r *hubRun) detach(p audioPeer, ended bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.phone != p {
+		r.mu.Unlock()
 		return
 	}
 	wasReady := r.phoneReady
-	r.phone, r.phoneReady = nil, false
+	wasSpeak := r.canSpeak || r.speakWhy != ""
+	r.phone, r.phoneReady, r.canSpeak, r.speakWhy = nil, false, false, ""
 	r.clearInterimLocked()
 	if ended {
 		r.ended = true
-		return
-	}
-	if wasReady || r.downSince.IsZero() {
+	} else if wasReady || r.downSince.IsZero() {
 		r.downSince = time.Now() // a socket that never started leaves the time it is down from as it was
+	}
+	r.mu.Unlock()
+	if wasSpeak {
+		r.s.event(context.WithoutCancel(r.s.runCtx()), map[string]any{
+			"type":         "meeting_live",
+			"recording_id": r.id,
+			"changed":      []string{recordingwire.PartRoom},
+		})
 	}
 }
 
@@ -411,6 +419,67 @@ func (r *hubRun) socketOpen() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.phone != nil && !r.ended || r.finishing
+}
+
+func (r *hubRun) setCanSpeak(p audioPeer, canSpeak bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phone != p || r.stopped || r.ended || r.canSpeak == canSpeak {
+		return false
+	}
+	r.canSpeak = canSpeak
+	return true
+}
+
+// setSpeakUnavailable keeps why socket p's source cannot speak; whether the live view's room part changed. A source
+// refused the meeting's live audio (recordingwire.SpeakRealtimeRefused) sends none, so the fallback starts at once:
+// its uploaded text (a meeting bot's captions) fills the live log rather than nothing for the whole meeting.
+func (r *hubRun) setSpeakUnavailable(p audioPeer, why recordingwire.SpeakUnavailable) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phone != p || r.stopped || r.ended || r.speakWhy == why {
+		return false
+	}
+	r.speakWhy = why
+	r.fallbackCheckLocked(time.Now())
+	return true
+}
+
+// speakState is whether the source of the meeting's open feed can speak now and, when it cannot, why ("" when it says
+// nothing); neither while no feed is open.
+func (r *hubRun) speakState() (canSpeak bool, why recordingwire.SpeakUnavailable) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return false, ""
+	}
+	if r.canSpeak {
+		return true, ""
+	}
+	return false, r.speakWhy
+}
+
+// speakReason is why the source of the meeting's open feed cannot speak, when it says ("" while it can speak or says
+// nothing), and whether a feed is open at all to say it (roomRole).
+func (r *hubRun) speakReason() (why recordingwire.SpeakUnavailable, open bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return "", false
+	}
+	if r.canSpeak {
+		return "", true
+	}
+	return r.speakWhy, true
+}
+
+func (r *hubRun) notifyAttendance(attendance string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.ended || r.phone == nil {
+		return
+	}
+	r.phone.send(map[string]any{"type": "attendance", "attendance": attendance})
 }
 
 // audio is audio the phone's socket stored, from recording second at: what lies past the live edge goes to the live
@@ -471,6 +540,9 @@ func (r *hubRun) speaking(p audioPeer, on bool, at float64, text string) {
 	}
 	if r.openFrom == nil {
 		return // a span the socket never saw open: the uploads' timeline has it
+	}
+	if t := recordingwire.SpokenText(text); t != "" {
+		r.openText = t
 	}
 	from := *r.openFrom
 	r.closeSpanLocked(from, max(at, from))

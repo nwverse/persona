@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
+import persona.core.navigation.CapabilityDetailRoute
 import persona.core.navigation.ChannelRoute
 import persona.core.navigation.ConnectorRoute
 import persona.core.navigation.EngineRoute
@@ -76,6 +77,21 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             externalSources = extSources,
             onOpenTodo = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
+    entry<CapabilityDetailRoute> { route ->
+        val current = currentAssistant()
+        val targetManager = route.manager?.takeIf(String::isNotBlank) ?: current.id
+        CapabilityDetailPage(
+            capabilitiesApi = services.capabilitiesCatalog.takeUnless { demo },
+            modulesApi = services.assistantModules.takeUnless { demo },
+            managersApi = services.managers.takeUnless { demo },
+            managerId = targetManager,
+            kind = route.kind,
+            id = route.id,
+            onBack = navigator::back,
+            onNavigate = navigator::navigate,
+            onOpenPage = { page -> navigator.navigate(persona.core.navigation.SettingsPageRoute(page)) },
+        )
+    }
     entry<ExtensionUiRoute> { route ->
         val groups by (services.hubs?.groups ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
         val groupKey = if (groups.isNotEmpty()) groups.firstOrNull { it.selected }?.namespace else persona.core.designsystem.LocalManagerGroup.current
@@ -85,6 +101,7 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onPush = { navigator.navigate(it.copy(manager = it.manager ?: route.manager)) }, manager = route.manager,
             notificationActionToken = route.notificationActionToken,
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
+            onPhoneSettings = { navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.PhoneData)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
             onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
             onConversation = { machine, session ->

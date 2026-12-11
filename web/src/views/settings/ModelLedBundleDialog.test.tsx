@@ -16,10 +16,11 @@ vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
 vi.mock("../../ui/atoms", async (original) => ({ ...await original<typeof import("../../ui/atoms")>(), toast: vi.fn() }));
 
 import { initI18n } from "../../i18n";
@@ -266,14 +267,14 @@ describe("ModelLedBundleDialog & AssistantSettings integration", () => {
     });
     await openAdvanced();
 
-    expect(host.textContent).toContain("4 recommended settings are not enabled yet");
-    const reviewBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Review bundle")!;
+    expect(host.textContent).toContain("4 recommended changes to review");
+    const reviewBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Review settings")!;
     expect(reviewBtn).toBeTruthy();
     await act(async () => reviewBtn.click());
     await flush();
 
     const dialog = document.body.querySelector("[data-model-led-bundle-dialog]")!;
-    expect(dialog.textContent).toContain("No additional bound project folders need to be trusted.");
+    expect(dialog.textContent).toContain("There are no additional project folders to review.");
     const applySelected = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.includes("Apply selected (4)"))!;
     expect(applySelected).toBeTruthy();
   });

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
@@ -66,54 +67,23 @@ var errRenameMain = i18n.Err("assistant-start.rename_main")
 // claudeMD is the assistant directory's CLAUDE.md (prompts/assistant/claude_md.md) for its machine here. Its machine
 // list identifies the local computer and the computers available for Agent work. The ssh_host aliases are only
 // meaningful from the hub machine.
-func isPhoneSystemOpTool(name string) bool {
-	for _, prefix := range []string{
-		"phone_contacts_",
-		"phone_messages_",
-		"phone_call_",
-		"phone_maps_",
-		"phone_media_",
-		"phone_alarm_",
-		"phone_alarms_",
-		"phone_timer_",
-		"phone_shortcuts_",
-		"phone_home_",
-	} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) string {
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
 
 func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
 	hello := s.hello(ctx)
-	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
+	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
-		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentPrompt(ctx),
+		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
+		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
 		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
-	for _, tool := range s.phoneTools(ctx) {
-		if strings.HasPrefix(tool.Name, "phone_") && !strings.HasPrefix(tool.Name, "phone_write_queue_") &&
-			!strings.HasPrefix(tool.Name, "phone_calendar_") {
-			d.PhoneTools = true
-		}
-		if tool.Name == "phone_reminders_create" {
-			d.PhoneLocationReminders = true
-		}
-		if isPhoneSystemOpTool(tool.Name) {
-			d.PhoneSystemOps = true
-		}
-		if tool.Name == "phone_calendar_events" {
-			d.PhoneCalendar = true
-		}
-		if tool.Name == "phone_calendar_update_event" || tool.Name == "phone_calendar_delete_event" {
-			d.PhoneCalendarWrite = true
-		}
+	phoneTools := s.phoneTools(ctx)
+	phoneNames := make([]string, len(phoneTools))
+	for i, tool := range phoneTools {
+		phoneNames[i] = tool.Name
 	}
+	instprep.ApplyPhoneToolFlags(&d, phoneNames)
 	devices := s.devices(ctx)
 	if i := slices.IndexFunc(devices, func(d Device) bool { return d.ID == here }); i >= 0 {
 		d.OnHub = devices[i].Kind == "local"
@@ -127,19 +97,6 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 			AgentsOnly: !local && !(d.OnHub && m.Kind == "ssh")})
 	}
 	return d
-}
-
-func renderAssistantInstructionVariants(d prompts.AssistantClaudeMD, workGuide bool) nodeproto.AssistantInstructionVariants {
-	var variants nodeproto.AssistantInstructionVariants
-	d.FullViewGuide = true
-	variants.Full = prompts.RenderAssistantClaudeMD(d)
-	if workGuide {
-		d.WorkGuide = true
-		variants.WorkGuide = prompts.RenderAssistantClaudeMD(d)
-	}
-	d.FullViewGuide = false
-	variants.Views = prompts.RenderAssistantClaudeMD(d)
-	return variants
 }
 
 // prepare tells machine's node what it needs before a message to the assistant (node assistant.prepare) and answers
@@ -196,8 +153,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		return "", false, err
 	}
 	var plugins struct {
-		Instructions string          `json:"instructions"`
-		Skills       json.RawMessage `json:"skills"`
+		Instructions      string                                    `json:"instructions"`
+		InstructionBlocks []assistantwire.ExtensionInstructionBlock `json:"instruction_blocks"`
+		Skills            json.RawMessage                           `json:"skills"`
 	}
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
@@ -208,10 +166,10 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if tmpl == trackTemplateAssistant {
 		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
 		workGuide := settings.workGuideOn()
-		variants := renderAssistantInstructionVariants(d, workGuide)
+		variants := instprep.RenderInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
 		d.NonClaude = true
-		nonClaude = renderAssistantInstructionVariants(d, workGuide)
+		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
 	}
@@ -221,25 +179,27 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if len(plugins.Skills) == 0 {
 		plugins.Skills = json.RawMessage("null")
 	}
-	md := own + plugins.Instructions
+	var prepExt instprep.PreparedExtensions
 	switch tmpl {
+	case trackTemplateAssistant:
+		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		md = s.healthClaudeMD(ctx, machine)
+		own = s.healthClaudeMD(ctx, machine)
 	case trackTemplateSpace:
-		// Like the health space's: its own baseline, without the instructions plugins give the main chat; their
-		// skills still go there. The owner's work guide goes there too: the shared persona-work skill, and the
-		// baseline that points to it once the node has put it in (work_guide_md below).
-		md = s.spaceClaudeMD(ctx, machine, track, false)
+		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
 			onDemand = s.spaceClaudeMD(ctx, machine, track, true)
 		}
 	}
+	assembled := instprep.AssembleVariants(instprep.NewVariantInputs(own, onDemand, viewsGuide, nonClaude, tmpl != trackTemplateSpace, prepExt))
+	md := assembled.ClaudeMD()
 	var workGuideFeatures nodeproto.WorkGuideFeatures
-	if onDemand != "" {
-		workGuideFeatures.TasksKernel = settings.tasksKernelOn()
+	if assembled.WorkGuideMD() != "" {
+		workGuideFeatures.TasksKernel = true
 		// Consult the loaded tool catalog so built-out or switched-off modules contribute no guidance.
-		_, workGuideFeatures.PersonalTodos = s.modules.MCPTool("personal_todo_list")
-		_, workGuideFeatures.TaskWorkspace = s.modules.MCPTool("workspace_task_trace")
+		modules := s.moduleKernel(ctx)
+		_, workGuideFeatures.PersonalTodos = modules.MCPTool("personal_todo_list")
+		_, workGuideFeatures.TaskWorkspace = modules.MCPTool("workspace_task_trace")
 	}
 	digests, files := skillDigests(plugins.Skills)
 	deny := s.trackDenyDirs(ctx)
@@ -254,12 +214,18 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		}
 	}
 	node, _ := s.device(ctx, machine)
-	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: onDemand != "", workGuideFeatures: workGuideFeatures,
-		viewsGuide: viewsGuide != "", settingsV2: settings.settingsV2On(), deny: string(denyKey),
-		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown}
+	var mounts assistantwire.AssistantMCPMounts
+	var skillPins assistantwire.PinnedSkillSelection
+	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && nodes.NodeAnnounced(machine, nodeproto.AssistantCapabilitySetup) {
+		mounts = s.fleet.telemetry.MCPMounts(ctx, s.models().OpenKey)
+		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
+	}
+	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
+		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
+		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
-	if onlyChanged && !files && tmpl != trackTemplateSpace {
+	if onlyChanged && !files && len(skillPins.Names) == 0 && tmpl != trackTemplateSpace {
 		s.preparedMu.Lock()
 		same := s.prepared[key] == given
 		s.preparedMu.Unlock()
@@ -268,29 +234,29 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		}
 	}
 	params := map[string]any{"dir": dir, "claude_md": md,
-		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
-	if given.settingsV2 {
-		params["settings_v2"] = true
+		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny,
+		"settings_v2": true, // Older nodes need this flag to install the settings skill.
+	}
+	if mounts.Revision != "" {
+		params["mcp_mounts"] = mounts
+	}
+	if len(skillPins.Names) > 0 {
+		params["pinned_skills"] = skillPins
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
-	if onDemand != "" {
-		if tmpl != trackTemplateSpace {
-			onDemand += plugins.Instructions
-		}
-		params["work_guide_md"] = onDemand
+	if assembled.WorkGuideMD() != "" {
+		params["work_guide_md"] = assembled.WorkGuideMD()
 		params["work_guide_features"] = workGuideFeatures
 	}
-	if viewsGuide != "" {
-		params["views_guide_md"] = viewsGuide + plugins.Instructions
+	if assembled.ViewsGuideMD() != "" {
+		params["views_guide_md"] = assembled.ViewsGuideMD()
 	}
-	if nonClaude.Full != "" {
-		nonClaude.Full += plugins.Instructions
-		nonClaude.Views += plugins.Instructions
-		if nonClaude.WorkGuide != "" {
-			nonClaude.WorkGuide += plugins.Instructions
-		}
-		params["non_claude_instructions"] = nonClaude
+	if assembled.NonClaude().Full != "" {
+		params["non_claude_instructions"] = assembled.NonClaude()
+	}
+	if assembled.Index() != nil {
+		params["extension_instructions_index"] = assembled.Index()
 	}
 	if tmpl == trackTemplateSpace {
 		params["space"] = map[string]any{"slug": track.Slug, "initial_space_md": s.initialSpaceMD(ctx, track)}
@@ -339,9 +305,12 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 // The node build identifies when those same instructions may need a fresh built-in skill sync.
 type preparedState struct {
 	md, skills, deny, nodeVersion string
+	mcpRevision                   string
+	pinnedSkills                  bool
+	extGuidesDigest               string
 	workGuide                     bool
 	workGuideFeatures             nodeproto.WorkGuideFeatures
-	viewsGuide, settingsV2        bool
+	viewsGuide                    bool
 	trackKind                     string
 	categories                    string
 	categoriesKnown               bool
@@ -349,29 +318,7 @@ type preparedState struct {
 	spaceMD string
 }
 
-// skillDigests are the plugin skills of a plugins.assistant answer as prepareSpaceIf compares them, each one's plugin,
-// name and digest, and whether it is granted a built-in's place (a grant taken or withdrawn goes to the node even
-// though the skill did not change); files says whether any comes with its files.
-func skillDigests(raw json.RawMessage) (digests string, files bool) {
-	var skills []struct {
-		Name    string                     `json:"name"`
-		Plugin  string                     `json:"plugin"`
-		Digest  string                     `json:"digest"`
-		Files   map[string]json.RawMessage `json:"files"`
-		Granted bool                       `json:"granted"`
-	}
-	_ = json.Unmarshal(raw, &skills) // null from a manager without plugins: none
-	var b strings.Builder
-	for _, sk := range skills {
-		fmt.Fprintf(&b, "%s/%s %s", sk.Plugin, sk.Name, sk.Digest)
-		if sk.Granted {
-			b.WriteString(" granted")
-		}
-		b.WriteString("\n")
-		files = files || len(sk.Files) > 0
-	}
-	return b.String(), files
-}
+func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDigests(raw) }
 
 // instructionsEvery is how often refreshInstructions looks at the CLAUDE.md the assistant's machine should have.
 const instructionsEvery = time.Minute
@@ -433,10 +380,11 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 
 func (s *Service) startOnResult(ctx context.Context, machine string, p StartParams, main bool) (proto.Session, bool, error) {
 	preparing := time.Now()
+	spaceDispatchEffort := false
 	if p.Space != "" && p.Purpose == "" && p.GuestTools == nil && strings.TrimSpace(cmp.Or(p.Launcher, p.Runtime, p.Channel, p.Model)) == "" {
-		if e, ok := s.spaceTrack(ctx, p.Space); ok && e.Config.Dispatch != nil {
-			dp := e.Config.Dispatch
+		if dp := s.spaceConversationDispatch(ctx, p.Space); dp != nil {
 			p.Launcher, p.Runtime, p.Channel, p.Model, p.Effort = dp.Launcher, dp.Runtime, dp.Channel, dp.Model, cmp.Or(strings.TrimSpace(p.Effort), dp.Effort)
+			spaceDispatchEffort = dp.Effort != ""
 		}
 	}
 	p, err := s.models().ProjectConversationStart(ctx, machine, p)
@@ -499,7 +447,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	// send their saved assistant.newEffort on every start) is not a pick: Model
 	// configuration still holds, matching keepStartPick (model_pick.go).
 	effort := strings.TrimSpace(p.Effort)
-	if !p.TaskExecution && p.Purpose == "" && strings.TrimSpace(p.Launcher) == "" && strings.TrimSpace(p.Model) == "" &&
+	if !p.TaskExecution && p.Purpose == "" && !spaceDispatchEffort && strings.TrimSpace(p.Launcher) == "" && strings.TrimSpace(p.Model) == "" &&
 		strings.TrimSpace(p.Runtime) == "" && strings.TrimSpace(p.Channel) == "" {
 		effort = ""
 	}
@@ -646,6 +594,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		s.interactiveTurnTiming("prepare_start", used, preparing, nil)
 	}
 	runtimeStart := time.Now()
+	ctx, toneStart := s.tonecards().Starting(ctx, p.NewSessionID) // its first message's tone card, for the id it gets
 	err = s.call(ctx, machine, DeviceAssistantSend, params, &res)
 	if fromSetting && (nodeOutdated(err) || profileRefused(err)) {
 		// A node too old to be told a profile starts it where it always has; a launcher running another agent than
@@ -653,10 +602,11 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		delete(params, "config_dir")
 		err = s.call(ctx, machine, DeviceAssistantSend, params, &res)
 	}
+	s.tonecards().Started(toneStart, res.SessionID) // "" when it failed
 	if ctx.Value(appStartTimingKey{}) != nil {
 		s.interactiveTurnTiming("start_runtime", used, runtimeStart, err)
 	}
-	s.startRefused(ctx, machine, used, err) // Claude Code or the launcher missing: the readiness's claude step
+	s.readiness().StartRefused(ctx, machine, used, err) // Claude Code or the launcher missing: the readiness's claude step
 	if err != nil {
 		if d, ok := s.device(ctx, machine); ok {
 			err = apierr.OnMachine(err, d.Name) // claude_missing on a sample user's MacBook (docs/assistant/onboarding.md 4.6)
@@ -1524,11 +1474,6 @@ func (s *Service) startRoutes() {
 			return s.reconcileAppConversationStart(rctx, lang, p, opID)
 		})
 	})
-	// What this hub's assistant can do that an extension asks before relying on it: an older hub answers 404 and
-	// would ignore what it does not know (a guest conversation started as an ordinary one).
-	s.handle("GET /api/v1/assistant/capabilities", func(w http.ResponseWriter, r *http.Request) {
-		apierr.WriteJSON(w, map[string]any{"guest_conversations": true})
-	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/compact", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			MachineID string `json:"machine_id"` // "" is the assistant's machine
@@ -2126,7 +2071,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 		return nil, badRequest(errRenameMain, s.lang(ctx)) // the apps show the persona there (#1313)
 	}
 	if c, found := s.session(ctx, p.MachineID, p.SessionID); found && !c.Assistant {
-		return s.renameAgent(ctx, p, c)
+		return s.agentNaming().Rename(ctx, p, c)
 	}
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
 		p.MachineID == s.settings(ctx).MachineID && s.isLeader(ctx, p.SessionID)

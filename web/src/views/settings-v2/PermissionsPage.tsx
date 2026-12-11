@@ -3,7 +3,7 @@
 // & approval routing, device-local outward action confirmations (LocalApprovalSettings), exact approval
 // replies, outbound message policy (lazy OutboundMessages), and standing authorizations (lazy
 // StandingAuthorizations) — preserving every safety confirmation, warning, and lazy chunk boundary.
-import { Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useId, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
@@ -11,7 +11,7 @@ import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { textareaClass } from "../assistant/parts";
 import { PageBoundary } from "../PageBoundary";
-import { LocalApprovalSettings } from "../SettingsLegacy";
+import { LocalApprovalSettings } from "../settings/LocalApprovalSettings";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { SafetyApprovalsSettings } from "../settings/SafetyApprovalsSettings";
 import { Group, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
@@ -51,6 +51,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const [outboundRevision, setOutboundRevision] = useState(0);
+  const readonlyHintId = useId();
   const changed = useCallback(() => setOutboundRevision((n) => n + 1), []);
 
   const scopedApi: typeof api = useCallback(
@@ -148,6 +149,13 @@ function PermissionsPageInner({ manager }: { manager: string }) {
 
       {/* 2. Read-only protection & approval routing */}
       <Group anchor="protection-routing" title={t("settings-v2.section_protection_routing")}>
+        <Row
+          anchor="assistant-write-boundary"
+          label={t("settings-v2.cli_write_boundary_title")}
+          hint={t("settings-v2.cli_write_boundary_owner")}
+          wrapHint
+          wrapLabel
+        />
         {!info && !error ? (
           <div className="px-4 py-3"><Loading /></div>
         ) : error ? (
@@ -163,11 +171,13 @@ function PermissionsPageInner({ manager }: { manager: string }) {
               anchor="readonly-mode"
               label={t("settings-assistantsettings.readonly_mode")}
               hint={t("settings-assistantsettings.readonly_mode_hint")}
+              hintId={readonlyHintId}
               wrapHint
               stackOnNarrow
             >
               <select
                 aria-label={t("settings-assistantsettings.readonly_mode")}
+                aria-describedby={readonlyHintId}
                 value={info.readonly_mode ?? "sandbox"}
                 disabled={readOnly || readonlyBusy}
                 className={settingsFieldClass}
@@ -235,6 +245,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
             <OwnerApprovalPhrasesField
               value={info.owner_reply_approval_phrases}
               disabled={ownerApprovalBusy}
+              muted={!info.owner_reply_approval}
               onSave={setOwnerApprovalPhrases}
             />
           </Group>
@@ -272,12 +283,15 @@ function PermissionsPageInner({ manager }: { manager: string }) {
 function OwnerApprovalPhrasesField({
   value,
   disabled,
+  muted,
   onSave,
 }: {
   value: string[];
   disabled: boolean;
+  muted: boolean;
   onSave: (phrases: string[]) => Promise<void>;
 }) {
+  const hintId = useId();
   const [draft, setDraft] = useState(value.join("\n"));
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -300,22 +314,24 @@ function OwnerApprovalPhrasesField({
 
   return (
     <div className="px-4 py-3">
-      <label className="mb-2 block text-meta font-medium text-ink" htmlFor="v2-owner-approval-phrases">
+      <label className={cx("mb-2 block text-meta font-medium", muted ? "text-ink-2" : "text-ink")} htmlFor="v2-owner-approval-phrases">
         {t("settings-assistantsettings.owner_approval_phrases")}
       </label>
       <textarea
         id="v2-owner-approval-phrases"
         aria-label={t("settings-assistantsettings.owner_approval_phrases")}
-        className={cx(textareaClass, "min-h-24 font-mono")}
+        aria-describedby={hintId}
+        className={cx(textareaClass, "min-h-24 font-mono", muted && "opacity-60")}
         value={draft}
         disabled={disabled || saving}
         onChange={(e) => setDraft(e.target.value)}
       />
       <div className="mt-2 flex items-center gap-3">
-        <p className="min-w-0 flex-1 text-label leading-relaxed text-ink-3">
+        <p id={hintId} className="min-w-0 flex-1 text-label leading-relaxed text-ink-3">
+          {muted && <span className="block text-ink-2">{t("settings-assistantsettings.owner_approval_phrases_inactive_hint")}</span>}
           {t("settings-assistantsettings.owner_approval_phrases_hint")}
         </p>
-        <Button disabled={disabled || saving || !changed || phrases.length === 0} onClick={() => void save()}>
+        <Button className={muted ? "opacity-60" : undefined} disabled={disabled || saving || !changed || phrases.length === 0} onClick={() => void save()}>
           {t("settings-assistantsettings.owner_approval_save_phrases")}
         </Button>
       </div>

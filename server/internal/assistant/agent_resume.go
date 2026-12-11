@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -45,14 +46,25 @@ func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c 
 	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, ok && d.Reachable, machineOffline(am.Name), codexAppSpace, stoppedAgent(c))
 }
 
+type inboxAgentResumeKey struct{}
+
+func withInboxAgentResume(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inboxAgentResumeKey{}, true)
+}
+
+func inboxAgentResumeAuthorized(ctx context.Context) bool {
+	ok, _ := ctx.Value(inboxAgentResumeKey{}).(bool)
+	return ok
+}
+
 // resumeAllowed checks a resume before anything is asked or started: stop cause, reason, reachability, compactability,
 // and a task of self's it will be on (one it is on, or task, which the send's checks go on with).
 func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c proto.Session, why string, task *sendTask, review resumeReview) error {
 	if err := s.resumePrecheck(ctx, self, am, c, why, review); err != nil {
 		return err
 	}
-	if task != nil {
-		return nil // sendTaskAllowed checks it next, as for any hand-off
+	if task != nil || inboxAgentResumeAuthorized(ctx) {
+		return nil // sendTaskAllowed checks task next; owner-confirmed Inbox follow-ups are tracked by the Inbox item
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
@@ -259,10 +271,6 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 
 func eventMayResume(c proto.Session) error { return taskapp.EventMayResume(c, agentLabel(c)) }
 
-func userResumeOnly(archived bool, cause proto.StopCause) string {
-	return taskapp.UserResumeOnly(archived, cause)
-}
-
 func contextFull(c proto.Session) bool { return taskapp.ContextFull(c) }
 
 func compactable(c proto.Session) bool {
@@ -270,8 +278,6 @@ func compactable(c proto.Session) bool {
 }
 
 const codexAppSpace = "codex_app"
-
-func notCompactable(c proto.Session) string { return taskapp.NotCompactable(c, codexAppSpace) }
 
 func compactFailed(c proto.Session, am Device, err error, resumed bool) error {
 	return taskapp.CompactFailed(agentLabel(c), am.Name, err, resumed, agentQuit(err))
@@ -357,7 +363,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			if sendUnknown(err) {
 				return "", task.sendFailed(sctx, s, err)
 			}
-			if errCode(err) == proto.CodeCompactFailed {
+			if northstar.ErrCode(err) == proto.CodeCompactFailed {
 				return "", task.sendFailed(sctx, s, compactFailed(c, am, err, true))
 			}
 			return "", task.sendFailed(sctx, s, fmt.Errorf("resumed %s on %s, but the text did not go in: %w", agentLabel(c), am.Name, err))

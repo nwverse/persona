@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/scriptcli"
 	"github.com/nwverse/persona/server/internal/toolcli"
+	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
 
 // Build is what the program was built as (its -X flags).
@@ -95,6 +96,9 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, resourceCommand(ctx, rest)
 	case "gate":
 		os.Exit(gateCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
+	case ossandbox.Command:
+		stop()
+		return true, ossandbox.Run(rest)
 	case sandbox.AgentExecCommand:
 		stop()
 		return true, sandbox.RunAgentExec(rest)
@@ -108,6 +112,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
 	case "agy": // agy with a language-server token the node can read, for a terminal no engine runs (agy.go)
 		return true, runAgy(stop, rest)
+	case nodeclient.CodexBoundaryCommand:
+		nodeclient.RunCodexBoundary(ctx, rest, os.Stdin, os.Stdout)
 	case node.CodexHookCommand:
 		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
@@ -157,7 +163,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, json.NewEncoder(os.Stdout).Encode(nodeupdate.Check{
 			Version: b.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Program: b.Program,
 			ResidentHandover: node.ResidentHandoverSupported, SocketHandover: node.SocketHandoverSupported, AdoptionMarker: true,
-			PTYHandover:     node.PTYHandoverSupported,
+			SocketHandoverIdentity: node.SocketHandoverSupported, PTYHandover: node.PTYHandoverSupported,
 			RuntimePackages: runtimepkg.Embedded(), RuntimePackagesReported: true,
 		})
 	case "node-update-watch":
@@ -213,6 +219,8 @@ func runNode(ctx context.Context, args []string, b Build) error {
 			return node.AgyHooksCommand(args[1:], os.Stdout)
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
 			return node.AgyDesktopMCPCommand(args[1:], os.Stdout)
+		case "cursor-hooks": // Persona's entries in the Cursor CLI's hooks file (node/cursorhooks.go)
+			return node.CursorHooksCommand(args[1:], os.Stdout)
 		case "reset-uid":
 			if err := noExtraArgs("reset-uid", args[1:]); err != nil {
 				exitNodeUsage(err)
@@ -228,7 +236,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	osproc.SealInherited()
 	procs.AtStart() // the resident node's too, above
 	relayed, err := node.Relay(ctx, os.Stdin, os.Stdout)
-	if relayed {
+	if relayed || err != nil {
 		if errors.Is(err, io.EOF) {
 			err = nil
 		}
@@ -245,8 +253,9 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	n.Edition = b.Edition
 	// A resident node that starts later (a Mac's at the desktop sign-in, or one a deploy restarted) takes the
 	// connection over once that cuts no work: this one then ends cleanly, and the hub's next is relayed there.
-	n.ResidentSocket = node.AttachSocketPath()
-	if err = n.ServeStdio(ctx); stdioEndedClean(ctx, err) {
+	local := node.DefaultLocalConfig()
+	n.ResidentSocket = local.AttachPath
+	if err = node.ServeStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
 		err = nil
 	}
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

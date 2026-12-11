@@ -18,17 +18,20 @@ state cards = []
 state draft = ""
 state error = ""
 state sending = false
+state terminalPlacement = "pinned"
+state savedPromptChoices = []
 
 func base() = "/api/v1/sessions/\(seg(params.mid))/\(seg(params.sid))"
+func terminalPath() = "/terminal/\(seg(params.mid))/\(seg(params.sid))"
 // The transcript's words (proto.Item text items); thoughts, tool calls and notices are not bubbles.
 func itemText(it) = it.text ?? ""
 func mine(it) = it.role == "user"
 func bubble(it) = it.kind == "text" && (it.role == "user" || it.role == "assistant") && trim(it.text ?? "") != ""
 // A bare Allow / Deny settles only a permission card that asks for nothing more, as the web's quick answers
 // (web/src/lib/quick-answers.ts needsFieldValues, lib/supervisor-held.ts) and CardAnswers.quickPermission: no field
-// values, no sender choice, not a password run, secret hand-off or command line, and not held by a task's supervisor.
-// Those are answered in the session.
-func quickPermission(c) = c.kind == "permission" && c.delegating != true && count(c.fields ?? []) == 0 && count(c.sender_options ?? []) == 0 && !contains(["secret_run", "secret_handoff", "command_input"], c.tool_name ?? "")
+// values, no sender choice, no editable outbound text, no voice-lint hard blocks, not a password run, secret hand-off
+// or command line, and not held by a task's supervisor. Those are answered in the session.
+func quickPermission(c) = c.kind == "permission" && c.delegating != true && count(c.fields ?? []) == 0 && count(c.sender_options ?? []) == 0 && c.editable_text == nil && count(c.lint_report?.hard_blocks ?? []) == 0 && !contains(["secret_run", "secret_handoff", "command_input"], c.tool_name ?? "")
 // This screen answers permission cards only (parity.json); questions, plans and forms are answered on the web page.
 func ownCard(c) = c.kind == "permission" && c.session_id == params.sid && c.machine_id == params.mid
 
@@ -41,6 +44,7 @@ on appear() {
         info = r[0]
         // /info carries no title for a live session (the hub adds one only to an archived one's): the list has it
         let row = first(filter(r[3].sessions ?? [], s => s.session_id == params.sid && s.machine_id == params.mid))
+        if row != nil { app.selectPromptConversation(params.mid, params.sid, row.manager ?? "") }
         title = row?.title ?? info.title ?? ""
         items = filter(r[1].items ?? [], it => bubble(it))
         cards = filter(r[2].interactions ?? [], c => ownCard(c))
@@ -65,6 +69,13 @@ exclusive on resolve(id, allow) {
     }
 }
 
+on fillSavedPrompt(choice) {
+    if choice.machine == params.mid && choice.session == params.sid {
+        let text = app.savedPromptDraft(choice)
+        if text != nil { draft = text }
+    }
+}
+
 exclusive on send() {
     let text = trim(draft)
     if text != "" {
@@ -83,7 +94,13 @@ exclusive on send() {
 Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info.cwd ?? "")") {
     slot actions {
         HStack(spacing: 8) {
-            Button(l10n("Session.Terminal")) { app.open("/terminal/\(seg(params.mid))/\(seg(params.sid))") }.id("terminal")
+            if terminalPlacement == "pinned" {
+                Button(l10n("Session.Terminal")) { app.open(terminalPath()) }.id("terminal")
+            } else if terminalPlacement == "more" {
+                Button(l10n("Settings.More")) {
+                    app.openTerminalMenu(terminalPath())
+                }.accessibilityLabel(l10n("Session.MoreActions")).id("session-more")
+            }
             Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(seg(params.mid))/\(seg(params.sid))") }.id("web")
         }
     }
@@ -112,6 +129,7 @@ Page(title: title != "" ? title : params.sid, subtitle: "\(params.mid) · \(info
             }
         }.padding(v: 10)
     }.grow().id("items")
+    SavedPromptStrip(choices: savedPromptChoices, draft: draft)
     HStack(spacing: 8, alignment: .bottom) {
         TextField(l10n("Session.Composer"), text: $draft).onTap { emit("send") }.lineLimit(6)
             .padding(h: 4).background(.surface).cornerRadius(10).grow().id("composer")

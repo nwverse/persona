@@ -58,6 +58,7 @@ func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.In
 }
 
 func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[string]bool) (inboxview.TaskBatch, error) {
+	ctx = s.moduleRuntime.Capture(ctx)
 	cfg, _ := s.settingsLastGood(ctx)
 	rows, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
 	if err != nil {
@@ -69,7 +70,8 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 	}
 	tasks, personal, hints := make(map[string]assistantwire.TaskSummary), make(map[string]assistantwire.InboxLinkedPersonalTodo), make(map[string]inboxview.TaskOwnerHints)
 	// Without the personal checklist, Tasks lists every owner to-do (#26743): each linked one is a task, shown once.
-	checklist, listedIDs := s.modules.Loaded(modapi.PersonalTodosModule), []string(nil)
+	modules := s.moduleKernel(ctx)
+	checklist, listedIDs := modules.Loaded(modapi.PersonalTodosModule), []string(nil)
 	for i, row := range rows {
 		view := views.tasks[i]
 		if view.listed {
@@ -91,7 +93,7 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 		return batch, nil
 	}
 	var progress map[string]db.TaskWorkspaceProgressRow
-	if s.modules != nil && s.modules.Loaded("task-workspace") {
+	if modules.Loaded("task-workspace") {
 		if st, ok := s.store().(inboxview.TaskWorkspaceProgressStore); ok {
 			if p, pErr := st.ListTaskWorkspaceProgress(ctx, listedIDs); pErr != nil {
 				s.logf("inbox: read task workspace progress: %v", pErr)
@@ -389,7 +391,8 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 	}
 	b.mu.Unlock()
-	if admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC()); len(admitted) > 0 {
+	admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC())
+	if len(admitted) > 0 {
 		b.mu.Lock()
 		for _, c := range admitted {
 			it := candItems[c.ItemID()]
@@ -418,6 +421,13 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		if !failed[it.ID] {
 			kept = append(kept, it)
 		}
+	}
+	// handPass runs the forward pass before this exact-link pass, so a link newly
+	// admitted here (an event arrived before its task/PR binding existed) would wait
+	// for the next collection round. Re-trigger the single-flight forward now; the
+	// forward ledger makes the extra pass idempotent (#26188).
+	if len(admitted) > 0 && s.inboxTodoForwardOn(ctx) {
+		s.forwardInboxSoon(ctx)
 	}
 	s.superviseInbox(ctx, kept, linked)
 	s.fileTaskDone(ctx, kept)

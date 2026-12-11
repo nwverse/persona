@@ -61,7 +61,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if effectivePerm == "" {
 		effectivePerm = srcPerm
 	}
-	if err := s.checkContinuationBlockers(ctx, todo, effectivePerm, effectivePerm == "plan", true, false); err != nil {
+	if err := s.checkContinuationBlockers(ctx, todo, targetMachine, effectivePerm, effectivePerm == "plan", true, false); err != nil {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, continuationBlockerCode(err, "handoff_blocked"), err
 	}
 
@@ -129,14 +129,16 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if prompt == "" {
 		prompt = fmt.Sprintf("Continue to-do %s (%s) from the recorded handoff context above.", todo.ID, todo.Title)
 	}
-	resolved.RequestedPreset = req.Tier
+	resolved.RequestedPreset = cmp.Or(resolved.RequestedPreset, req.Tier)
 	var dispatch *models.TaskDispatch
 	taskLauncher, taskModel := launcher, resolved.EffectiveModel()
+	if picked != nil {
+		dispatch = picked.TaskDispatch(nil, false)
+	}
 	if picked != nil && !picked.Bypass {
 		// Preserve the selection as a role request when starting. A selected fallback launcher is
 		// not an explicit override of the role's first candidate.
 		taskLauncher, taskModel = req.Launcher, req.Model
-		dispatch = picked.Dispatch()
 	}
 	resolvedCopy := resolved
 	return ownerTodoHandoffPlan{
@@ -464,7 +466,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 	if live, ok := s.session(ctx, snapshot.SourceMachine.String(), snapshot.SourceSession.String()); ok && live.PermissionMode != "" {
 		pred.session, pred.hasSess = live, true
 	}
-	return todo, checkContinuationPermission(todo.ID, pred, task.Permission, task.Readonly, task.ReadonlyOwnerApproved || ownerStarts(ctx))
+	return todo, s.checkContinuationPermission(ctx, todo, pred, task.Machine, task.Permission, task.Readonly, task.ReadonlyOwnerApproved || ownerStarts(ctx))
 }
 
 func checkHandoffBrief(task *PlanTask, snapshot TodoContextHandoff) error {

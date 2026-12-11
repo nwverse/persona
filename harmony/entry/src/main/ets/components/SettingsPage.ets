@@ -2,7 +2,8 @@ import { DeviceMark } from '../design/DeviceMark';
 import type { MachinePlatform } from '../models/DeviceIdentity';
 import { machinePlatform } from '../models/DeviceIdentity';
 import { bindingPermission } from '../core/PhoneSettingsPermissions';
-import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
+import { modelProviderInfos, modelProviderOptionLabels } from '../core/ModelProviderLabels';
+import { PhoneSectionTitle, PhoneSettingsRow, PhoneStyle } from '../design/PhoneStyle';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Symbols } from '../design/Symbols';
 import { IconActions } from '../design/IconActions';
@@ -31,6 +32,8 @@ import type { TriageSwitchKey } from '../core/TriageSettings';
 import { AgentWorkspace } from '../models/AgentWorkspace';
 import { Colors } from '../design/Colors';
 import { PhoneAppearanceSettings } from './PhoneAppearanceSettings';
+import { ConversationLayoutSettings } from './ConversationLayoutSettings';
+import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { DeviceLookPicker } from './DeviceLookPicker';
 import { LicenseNotices } from './LicenseNotices';
 import { LiveViewSettingsCard } from './LiveViewSettingsCard';
@@ -44,7 +47,6 @@ import { SettingsV2View } from './SettingsV2View';
 import { RepositoriesSettingsPage, SkillsSettingsPage } from './SettingsV2Subpages';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
 import { isSettingsV2CategoryPage, parseSettingsV2CategoryPage } from '../core/SettingsV2Registry';
-import { settingsV2StateStore, SettingsV2StateStore } from '../models/SettingsV2State';
 import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
 import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
 import { extractCodeIntelContributionsFromExtension } from '../core/CodeIntelligence';
@@ -136,6 +138,7 @@ export struct SettingsPage {
   @Local machineOwner: ClientModel | undefined;
   @Param agentLayoutOnly: boolean = false;
   @Param phoneAppearanceRoute: string = '';
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
   @Param initialMachine: ResourceRow | undefined = undefined;
   @Local machineDirectoryKey: string = '';
   @Local namingMachine: string = '';
@@ -159,7 +162,9 @@ export struct SettingsPage {
   @Event onComputer: (row: ResourceRow) => void = () => {};
   @Event onChat: (row: ResourceRow) => void = () => {};
   @Event onStartFirstChat: () => void = () => {};
-  @Local private settingsV2Store: SettingsV2StateStore = settingsV2StateStore;
+  @Event onPair: () => void = () => {};
+  @Event onDemo: () => void = () => {};
+  @Event onExitDemo: () => void = () => {};
   @Local management: ManagementModel = new ManagementModel();
   @Local extensionConfigFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local extensionSecretFieldsBindings: BoundRow<ManagementInput>[] = [];
@@ -276,7 +281,7 @@ export struct SettingsPage {
     return index < 0 ? 0 : index;
   }
 
-  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.settingsV2Store.sync(this.model); this.syncCatalogRows(); this.syncManagementRows(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
+  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
   private async loadLook(): Promise<void> {
     if (!this.mounted || !this.active || this.page !== 'appearance') return;
     const owner = this.model, scope = owner.scope(), generation = owner.connectionGeneration(), pairing = owner.pairingRevision();
@@ -293,9 +298,9 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
-    if (this.page === 'integrations' || this.page === 'assistant_watches' || this.page === 'settings_v2' ||
+    if (this.page === '' || this.page === 'integrations' || this.page === 'assistant_watches' || this.page === 'settings_v2' ||
       this.page === 'repositories' || this.page === 'skills' ||
-      isSettingsV2CategoryPage(this.page) || (this.page === '' && this.settingsV2Store.isEnabled(this.model))) return;
+      isSettingsV2CategoryPage(this.page)) return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -348,9 +353,8 @@ export struct SettingsPage {
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
   @Monitor('management.extensionDetailMissing') extensionRemoved(): void { if (this.mounted && this.active && this.page === 'extension_detail' && this.management.extensionDetailMissing) this.onBack(); }
   @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); this.syncConnectorStartPoll(); } }
-  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { this.settingsV2Store.sync(this.model); if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
-  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.settingsV2Store.sync(this.model); this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
-  @Monitor('model.assistantSettingsRevision') settingsV2RevisionChanged(): void { this.settingsV2Store.sync(this.model); }
+  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
+  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
   @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); else if (this.mounted && this.active && ['models', 'privacy'].includes(this.page)) void this.loadApprovalPlainExplain(this.model); this.syncConnectorStartPoll(); }
   @Monitor('management.catalogRows') catalogRowsChanged(): void { this.syncCatalogRows(); }
 
@@ -469,13 +473,8 @@ export struct SettingsPage {
     });
   }
   private providerOptions(): SelectOption[] {
-    const values: SelectOption[] = [];
-    const inherited: SelectOption = { value: tr('automatic') }; values.push(inherited);
-    for (const provider of this.purposeProviders()) {
-      const option: SelectOption = { value: Wire.text(provider, 'name', Wire.text(provider, 'id')) };
-      values.push(option);
-    }
-    return values;
+    return this.selectOptions([tr('automatic')].concat(this.purposeProviders.map((provider: Record<string, Object>): string =>
+      this.purposeProviderLabel(Wire.text(provider, 'id')))));
   }
   private modeOptionsFor(field: string): string[] {
     if (field === 'service_tier') return speedOptionsForSession(this.model.selected.data()).map((opt: SpeedOption) => opt.id);
@@ -512,17 +511,28 @@ export struct SettingsPage {
     if (!value && field === 'model') return tr('unknown');
     return value ? this.modeName(field, value) : tr('automatic');
   }
-  private purposeProviders(): Record<string, Object>[] {
+  @Computed get purposeProviders(): Record<string, Object>[] {
     const purpose = this.management.purpose, kind = Wire.text(purpose, 'kind', 'launcher');
     const ids = Wire.strings(purpose, 'provider_ids');
-    return this.management.providers.filter((item: Record<string, Object>) =>
-      ids.length ? ids.includes(Wire.text(item, 'id')) : Wire.text(item, 'kind', 'launcher') === kind);
+    const currentId = this.management.purposeDraft.provider;
+    const effectiveId = Wire.text(Wire.object(purpose, 'effective'), 'provider');
+    return this.management.providers.filter((item: Record<string, Object>): boolean => {
+      const id = Wire.text(item, 'id');
+      const listed = ids.length ? ids.includes(id) : Wire.text(item, 'kind', 'launcher') === kind;
+      return listed && (!Wire.bool(item, 'hidden') || id === currentId || id === effectiveId);
+    });
+  }
+  @Computed get purposeProviderLabels(): Map<string, string> {
+    return modelProviderOptionLabels(modelProviderInfos(this.purposeProviders), tr('model_provider_hidden'));
+  }
+  private purposeProviderLabel(id: string): string {
+    if (!id) return tr('automatic');
+    const provider = this.management.providers.find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === id);
+    return this.purposeProviderLabels.get(id) || Wire.text(provider || {}, 'name', id);
   }
   private providerIndex(): number {
     const id = this.management.purposeDraft.provider;
-    if (!id) return 0;
-    const index = this.purposeProviders().findIndex((item: Record<string, Object>) => Wire.text(item, 'id') === id);
-    return index < 0 ? 0 : index + 1;
+    return id ? this.purposeProviders.findIndex((item: Record<string, Object>): boolean => Wire.text(item, 'id') === id) + 1 : 0;
   }
   private modelIndex(): number {
     const index = this.management.providerModels.findIndex((item: Record<string, Object>) =>
@@ -848,6 +858,17 @@ export struct SettingsPage {
     }
     this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
   }
+  @Computed get dailyModelRows(): Record<string, Object>[] {
+    const rows = this.management.modelCatalogRows();
+    return this.model.collaborationRoleDispatchSupported()
+      ? rows.filter((row: Record<string, Object>): boolean => Wire.text(row, 'id') !== 'agent.new') : rows;
+  }
+
+  @Computed get manualAgentPurpose(): Record<string, Object> | undefined {
+    if (!this.model.collaborationRoleDispatchSupported()) return undefined;
+    return this.management.modelCatalogRows().find((row: Record<string, Object>): boolean => Wire.text(row, 'id') === 'agent.new');
+  }
+
   @Builder modelCatalogPage() {
     List({space:8}) {
       if (this.management.loading) ListItem() { LoadingProgress().height(30).width(30) }
@@ -864,9 +885,9 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>{this.loadSettingsPage();})
       } }
-      if (this.management.modelCatalogRows().length) {
+      if (this.dailyModelRows.length) {
         ListItem() { PhoneSectionTitle({text:tr('collaboration_daily_models')}) }
-        ForEach(this.management.modelCatalogRows(),(row:Record<string,Object>)=>{
+        ForEach(this.dailyModelRows,(row:Record<string,Object>)=>{
           ListItem() {
             Button({type:ButtonType.Normal}) {
               Row({space:10}) {
@@ -968,6 +989,19 @@ export struct SettingsPage {
       }
       this.safetyApprovalSection()
       ListItem() { PhoneSectionTitle({text:tr('phone_settings_advanced')}) }
+      if (this.manualAgentPurpose) {
+        ListItem() {
+          Button(tr('phone_model_manual_agent_defaults'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .onClick((): void => {
+              const purpose = this.manualAgentPurpose;
+              if (purpose) this.openPurpose(purpose);
+            }).id('model-purpose-manual-agent-defaults')
+        }
+      }
       ListItem() {
         Button(tr('phone_model_provider_keys'),{buttonStyle:ButtonStyleMode.TEXTUAL})
           .constraintSize({minHeight:Tokens.controlBar})
@@ -995,16 +1029,21 @@ export struct SettingsPage {
           ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('purpose'),
             secondaryText: Wire.text(this.management.purpose, 'name', Wire.text(this.management.purpose, 'id')) }) }) }
           ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('model_provider'),
-            secondaryText: Wire.text(this.modelProvider(), 'name', Wire.text(this.modelProvider(), 'id', tr('automatic'))) }) }) }
+            secondaryText: this.purposeProviderLabel(Wire.text(this.modelProvider(), 'id')) }) }) }
             .enabled(this.fieldSupported('provider'))
           if (this.fieldSupported('provider')) ListItem() {
             Select(this.providerOptions()).attributeModifier(SelectStyles.inline)
-              .selected(this.providerIndex()).value(this.providerIndex() === 0 ? tr('automatic') : Wire.text(this.purposeProviders()[this.providerIndex() - 1], 'name', Wire.text(this.purposeProviders()[this.providerIndex() - 1], 'id')))
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.controlTouch })
+              .responseRegion({ width: '100%', height: '100%' })
+              .optionWidth(OptionWidthMode.FIT_TRIGGER)
+              .accessibilityText(tr('model_provider') + ' · ' + this.purposeProviderLabel(this.management.purposeDraft.provider))
+              .selected(this.providerIndex()).value(this.purposeProviderLabel(this.management.purposeDraft.provider))
               .onSelect((index: number) => {
-                const provider = index === 0 ? '' : Wire.text(this.purposeProviders()[index - 1], 'id');
+                const provider = index === 0 ? '' : Wire.text(this.purposeProviders[index - 1], 'id');
                 this.management.changePurposeDraft('provider', provider);
                 this.management.loadPurposeModels(this.model);
-              })
+              }).id('model-purpose-provider')
           }
           ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('model_id'),
             secondaryText: this.management.purposeDraft.model || Wire.text(Wire.object(this.management.purpose, 'effective'), 'model', tr('automatic')) }) }) }
@@ -3934,7 +3973,9 @@ export struct SettingsPage {
     return (): void => { if (this.appearanceCurrent(owner, revision, scope, generation)) this.loadLook(); };
   }
   @Builder phoneLookPage() {
-    if (this.phoneAppearanceRoute === 'phone_look_avatar') {
+    if (this.phoneAppearanceRoute === 'phone_look_conversation_layout') {
+      ConversationLayoutSettings({ model: this.model, formFactor: this.placementFormFactor, active: this.active })
+    } else if (this.phoneAppearanceRoute === 'phone_look_avatar') {
       List() {
         DeviceLookPicker({model:this.look,showAccent:false,active:this.appearanceCurrent(this.model,this.appearanceRevision,this.model.scope(),this.model.connectionGeneration()),
           onAvatarSelected:this.appearanceAvatarAction(this.appearanceRevision,false),onRefresh:this.appearanceRefreshAction(this.appearanceRevision)})
@@ -4026,6 +4067,19 @@ export struct SettingsPage {
           }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
         }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
           .onClick(() => { Haptics.selection(); this.onOpen('navigation_order'); }).id('appearance.navigation-order')
+        Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+        PhoneSettingsRow({
+          label: tr('phone_look_conversation_layout'),
+          symbol: Symbols.spaces,
+          tint: Colors.teal,
+          last: true,
+          identity: 'settings.appearance.conversation-layout',
+          action: () => {
+            if (this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration())) {
+              this.onOpen('phone_look_conversation_layout');
+            }
+          }
+        }).accessibilityRole(AccessibilityRoleType.BUTTON)
       }
       .width('100%')
       .clip(true)
@@ -4746,17 +4800,19 @@ export struct SettingsPage {
         model: this.model,
         onOpenSavedPrompts: () => { this.savedPromptsOpen = true; }
       })
-      else if (this.page === 'settings_v2' || isSettingsV2CategoryPage(this.page) ||
-        (this.page === '' && this.settingsV2Store.isEnabled(this.model))) {
+      else if (this.page === '' || this.page === 'settings_v2' || isSettingsV2CategoryPage(this.page)) {
         SettingsV2View({
           model: this.model,
           category: parseSettingsV2CategoryPage(this.page),
           onOpen: (targetPage: string) => this.onOpen(targetPage),
+          onPair: () => this.onPair(),
+          onDemo: () => this.onDemo(),
+          onExitDemo: () => this.onExitDemo(),
           onStartFirstChat: () => this.onStartFirstChat()
         })
       }
       else this.delegatedPage()
-      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'repositories', 'skills', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
+      if (this.management.error && !['', 'models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'repositories', 'skills', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

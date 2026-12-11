@@ -9,7 +9,11 @@ package prompts
 // assistant's notes, memory or snapshot.
 type MeetingAnswer struct {
 	Owner, Today, Language string
+	Assistant              string // what the owner calls the assistant; "" is Persona
 	EarlierAvailable       bool
+	// Captions: the question is a caption that named the assistant (a meeting bot without the meeting's audio), answered
+	// only when it speaks to the assistant; otherwise question and answer stay empty.
+	Captions bool
 }
 
 func RenderMeetingAnswer(d MeetingAnswer) string { return render("meeting/answer", d) }
@@ -79,6 +83,7 @@ func RenderMeetingAnswerInput(in MeetingAnswerInput) string {
 // and show the lists only now and then, and to read the newest lines before answering about what was just said.
 type MeetingRoomClaudeMD struct {
 	Owner, Language string
+	Assistant       string // what the owner calls the assistant; "" is Persona
 	Lean            bool
 }
 
@@ -93,13 +98,34 @@ type MeetingRoomHeader struct {
 
 func RenderMeetingRoomHeader(d MeetingRoomHeader) string { return render("meeting/room_header", d) }
 
+// MeetingRoomRole tells a meeting's room its role (meeting/room_role): the meeting's title and the role now, worded as
+// the header words it; Why, for a participant the meeting bot cannot let speak now, the reason (a
+// recordingwire.SpeakUnavailable value); Changed when it was told another role before.
+type MeetingRoomRole struct {
+	Title, Role, Why string
+	Changed          bool
+}
+
+func RenderMeetingRoomRole(d MeetingRoomRole) string { return render("meeting/room_role", d) }
+
 // MeetingRoomHeard is a heard question for the room (meeting/room_heard): the lines before the tap at At.
 type MeetingRoomHeard struct {
 	Owner, At string
 	Lines     []MeetingLine
+	// Captions: the last line is a caption that named Persona, answered only when it speaks to Persona; the room
+	// replies MeetingNoAnswer alone otherwise.
+	Captions bool
 }
 
-func RenderMeetingRoomHeard(d MeetingRoomHeard) string { return render("meeting/room_heard", d) }
+// MeetingNoAnswer is a room's whole reply to a caption question that was not for Persona.
+const MeetingNoAnswer = "NO_ANSWER"
+
+func RenderMeetingRoomHeard(d MeetingRoomHeard) string {
+	return render("meeting/room_heard", struct {
+		MeetingRoomHeard
+		NoAnswer string
+	}{d, MeetingNoAnswer})
+}
 
 // MeetingRoomPhoto is the text that goes into the room with a photo, the image beside it (meeting/room_photo): its
 // number, its time in the meeting, the owner's caption and the text the phone recognized in it.

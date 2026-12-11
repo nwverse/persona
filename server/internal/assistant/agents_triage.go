@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,7 +50,7 @@ type triageOut struct {
 func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine string, c proto.Session) (w *proto.WorkState, same bool, err error) {
 	ask, reply := s.triageRead(ctx, machine, c)
 	if reply == "" {
-		reply = turnReplyText(c.LastText, false)
+		reply = turnread.ReplyText(c.LastText, false)
 	}
 	if reply == "" {
 		return &proto.WorkState{}, false, nil
@@ -65,7 +66,7 @@ func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine stri
 	}
 	in := prompts.AgentTriageInput{
 		Now: time.Now().In(s.location(ctx)).Format("2006-01-02 15:04 Mon"), Agent: agentLabel(c), Machine: name,
-		Cwd: c.Cwd, Ask: clipMiddleRunes(ask, 500), Reply: clipMiddleRunes(reply, 1500), Others: others,
+		Cwd: c.Cwd, Ask: textfmt.ClipMiddle(ask, 500), Reply: textfmt.ClipMiddle(reply, 1500), Others: others,
 		Project: strings.Join(first(s.projectsFor(ctx, machine, c.SessionID, c.Cwd), 3), "、"),
 	}
 	s.work.mu.Lock()
@@ -243,7 +244,7 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 	if ok && t.read != nil && sameTurn(c, t.turn) {
 		return t.read.ask, t.read.reply
 	}
-	ask, reply, items, err := s.lastTurnRead(ctx, machine, c.SessionID)
+	ask, reply, items, err := turnread.Last(ctx, s, machine, c.SessionID)
 	var re *rpc.Error
 	if err != nil && !(errors.As(err, &re) && re.Code == proto.CodeNotLoaded) {
 		return "", ""
@@ -255,6 +256,16 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 	}
 	s.work.mu.Unlock()
 	return ask, reply
+}
+
+// clipMiddleRunes keeps a long text's first and last n runes: a last answer says what was done first and what is
+// left last.
+func clipMiddleRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= 2*n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
 }
 
 // lastTurnOf is a session's latest turn: what the user asked in it ("" when none) and its last reply ("" when none);
@@ -274,18 +285,8 @@ func (s *Service) lastTurnRead(ctx context.Context, machine, sid string) (ask, a
 	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return "", "", nil, err
 	}
-	ask, answer = turnExchange(res.Items)
+	ask, answer = turnread.Exchange(res.Items)
 	return ask, answer, res.Items, nil
-}
-
-// clipMiddleRunes keeps a long text's first and last n runes: a last answer says what was done first and what is
-// left last.
-func clipMiddleRunes(s string, n int) string {
-	if utf8.RuneCountInString(s) <= 2*n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
 }
 
 func first[T any](s []T, n int) []T {

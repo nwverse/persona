@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -32,10 +33,11 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
-	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile")
-	// ST2 MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
+	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "wait_until")
+	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
+	newTools = append(newTools, "remain_silent", "task_dispatch", "agent_send_advanced")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -57,6 +59,10 @@ func TestMCPLegacyBytes(t *testing.T) {
 
 func TestMCPScheduleRunQuietGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_schedule_run_quiet.json", "schedule_run_quiet")
+}
+
+func TestMCPRemainSilentGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_remain_silent.json", "remain_silent")
 }
 
 func TestMCPExpandEventGoldens(t *testing.T) {
@@ -164,56 +170,8 @@ func withoutDescriptions(v any) any {
 	return v
 }
 
-func TestMCPSettingsV2Golden(t *testing.T) {
-	type schema struct {
-		Type                 string                     `json:"type"`
-		Properties           map[string]json.RawMessage `json:"properties"`
-		AdditionalProperties bool                       `json:"additionalProperties"`
-	}
-	added := make(map[string]map[string]json.RawMessage)
-	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		legacy, enabled := Tool("persona_settings", lang), SettingsV2Tool(lang)
-		var off, on schema
-		if err := json.Unmarshal(legacy.InputSchema, &off); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(enabled.InputSchema, &on); err != nil {
-			t.Fatal(err)
-		}
-		added[lang] = make(map[string]json.RawMessage)
-		for _, name := range []string{"category", "query", "scope", "target"} {
-			raw := on.Properties[name]
-			if !strings.Contains(string(raw), `"type":"string"`) || (name != "scope" && strings.Contains(string(raw), `"enum"`)) {
-				t.Fatalf("%s %s must be an open string: %s", lang, name, raw)
-			}
-			added[lang][name] = raw
-			delete(on.Properties, name)
-		}
-		added[lang]["action"] = on.Properties["action"]
-		withoutReset := strings.Replace(string(on.Properties["action"]), `,"reset"`, "", 1)
-		if withoutReset == string(on.Properties["action"]) || withoutReset != string(off.Properties["action"]) {
-			t.Fatalf("%s: unexpected change to the Settings v2 actions", lang)
-		}
-		on.Properties["action"] = off.Properties["action"]
-		if enabled.Name != legacy.Name || enabled.Description == legacy.Description || !reflect.DeepEqual(on, off) {
-			t.Fatalf("%s: changes outside the optional Settings v2 properties", lang)
-		}
-	}
-	raw, err := json.MarshalIndent(added, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw = append(raw, '\n')
-	path := "testdata/mcp_settings_v2.golden"
-	if os.Getenv("UPDATE_GOLDEN") == "1" {
-		if err := os.WriteFile(path, raw, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want, err := os.ReadFile(path)
-	if err != nil || string(raw) != string(want) {
-		t.Fatalf("%s changed (%v); rerun with UPDATE_GOLDEN=1 and review the diff", path, err)
-	}
+func TestMCPSettingsGolden(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_settings.json", "persona_settings")
 }
 
 func TestMCPLanguagesKeepSchemasAndSourceContracts(t *testing.T) {
@@ -287,6 +245,26 @@ func TestMCPAgentCommunicationGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
 }
 
+func TestMCPWatchApprovalRecheckIsOptional(t *testing.T) {
+	const option = "recheck_url_if_approval_required"
+	for _, name := range []string{"task_review", "wait_until"} {
+		for _, lang := range []string{"en", "zh-Hans", "ja"} {
+			var schema struct {
+				Required   []string `json:"required"`
+				Properties map[string]struct {
+					Type string `json:"type"`
+				} `json:"properties"`
+			}
+			if err := json.Unmarshal(Tool(name, lang).InputSchema, &schema); err != nil {
+				t.Fatalf("%s/%s schema: %v", name, lang, err)
+			}
+			if schema.Properties[option].Type != "string" || slices.Contains(schema.Required, option) {
+				t.Errorf("%s/%s must offer %s as an optional URL string", name, lang, option)
+			}
+		}
+	}
+}
+
 func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
 		tool := Tool("task_review", lang)
@@ -318,7 +296,7 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 				t.Errorf("task_review/%s wake_on missing property %s", lang, field)
 			}
 		}
-		if got, want := wakeOn.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
+		if got, want := wakeOn.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli", "whatsapp"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("task_review/%s wake_on.source enum = %v, want %v", lang, got, want)
 		}
 		if !strings.Contains(ev.Description, "wake_on") || !strings.Contains(schema.Properties["waiting_on"].Description, "wake_on") {
@@ -339,7 +317,7 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 		if !reflect.DeepEqual(fuWake.Required, []string{"source", "chat"}) {
 			t.Errorf("schedule_followup/%s wake_on required = %v, want [source chat]", lang, fuWake.Required)
 		}
-		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
+		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli", "whatsapp"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("schedule_followup/%s wake_on.source enum = %v, want %v", lang, got, want)
 		}
 	}
@@ -351,5 +329,43 @@ func TestMCPComputerRunDocumentsLCUTopLevelJS(t *testing.T) {
 		if !strings.Contains(desc, "Illegal return statement") || !strings.Contains(desc, "top-level `return`") {
 			t.Errorf("computer_run/%s description missing LCU top-level return guidance: %q", lang, desc)
 		}
+	}
+}
+
+func TestRoleDispatchToolLocalization(t *testing.T) {
+	languages := []string{"", "zh-Hans", "en", "ja"}
+	for _, canonical := range []string{"task_plan", "leader_task_plan", "agent_start"} {
+		name := canonical
+		if name == "leader_task_plan" {
+			name = "task_plan"
+		}
+		t.Run(canonical, func(t *testing.T) {
+			for _, src := range languages {
+				tool := RoleDispatchTool(canonical, src)
+				legacy := Tool(canonical, src)
+				tool.Name = name
+				for _, omitted := range []string{`"launcher":`, `"runtime":`, `"channel":`} {
+					if strings.Contains(string(tool.InputSchema), omitted) || !strings.Contains(string(legacy.InputSchema), omitted) {
+						t.Errorf("%s should appear only in the legacy schema (%s)", omitted, src)
+					}
+				}
+				for _, retained := range []string{`"tier":`, `"host":`, `"model":`, `"effort":`, `"speed":`} {
+					if !strings.Contains(string(tool.InputSchema), retained) {
+						t.Errorf("role dispatch schema omitted %s (%s)", retained, src)
+					}
+				}
+				for _, dst := range languages {
+					want := RoleDispatchTool(canonical, dst)
+					want.Name = name
+					if got := LocalizeTool(tool, dst); !reflect.DeepEqual(got, want) {
+						t.Errorf("localized %s to %s lost the built-in role variant", src, dst)
+					}
+				}
+				tool.Description += " Custom description."
+				if got := LocalizeTool(tool, "en"); !reflect.DeepEqual(got, tool) {
+					t.Error("rewrote a custom tool with a reused role schema")
+				}
+			}
+		})
 	}
 }

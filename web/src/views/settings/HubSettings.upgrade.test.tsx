@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../../../spec/fixtures/hub-upgrade/events.json";
 import { initI18n } from "../../i18n";
 import { ApiError } from "../../lib/api";
+import { dropToastsSaying, Toasts } from "../../ui/atoms";
 import {
   type HubUpdateBackup,
   type HubUpdateEvent,
@@ -169,7 +170,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     onGetUpdate = getStatus;
 
     await mount(status);
-    expect(host.textContent).toContain("This hub is too old to check and update its version here.");
+    expect(host.textContent).toContain("This Persona server is too old to check and update its version here.");
     expect(button("Check for updates")).toBeUndefined();
 
     if (trigger === "reconnect") {
@@ -183,22 +184,22 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     }
 
     expect(getStatus).toHaveBeenCalledTimes(2);
-    expect(host.textContent).not.toContain("This hub is too old to check and update its version here.");
+    expect(host.textContent).not.toContain("This Persona server is too old to check and update its version here.");
     expect(button("Check for updates")?.disabled).toBe(false);
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
   });
 
   it("renders zero extra DOM for legacy Hubs without upgrade and for empty upgrade snapshots", async () => {
     await mount(baseStatus({ upgrade: undefined }));
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
     expect(button("Check for updates")?.disabled).toBe(false);
 
     await pushHubUpdate(baseStatus({ upgrade: { epoch: EPOCH, revision: 1, checks: [] } }), false);
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
   });
 
   it("renders tiered blocking, warning, and info checks across all five categories and gates Update hub", async () => {
@@ -275,12 +276,12 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(panel.textContent).toContain("Clients");
     expect(panel.textContent).toContain("API & MCP");
     expect(panel.textContent).toContain("Configuration");
-    expect(panel.textContent).toContain("Affected: Hub database, Assistant database");
+    expect(panel.textContent).toContain("Affected: Persona server database, Assistant database");
     expect(panel.textContent).toContain("Affected: Active clients, Offline clients");
-    expect(panel.textContent).toContain("Affected: Hub API, MCP tools");
+    expect(panel.textContent).toContain("Affected: Persona server API, MCP tools");
     expect(panel.textContent).toContain("Check backup storage, permissions, and free disk space before retrying.");
 
-    const updateBtn = button("Update hub")!;
+    const updateBtn = button("Update Persona server")!;
     expect(updateBtn.disabled).toBe(true);
     const gateReason = updateCard().querySelector("[data-upgrade-gate-reason]")!;
     expect(gateReason.textContent).toContain("Resolve 2 blocking issues above before updating.");
@@ -298,7 +299,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     onCheck = () => baseStatus({ upgrade: { epoch: EPOCH, revision: 2, candidate_id: CANDIDATE, checks: [] } });
     await act(async () => checkBtn.click());
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
   });
 
   it("keeps Update hub enabled when only warning and info checks are present", async () => {
@@ -316,7 +317,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
 
     expect(updateCard().querySelector("[data-upgrade-status]")).not.toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    const updateBtn = button("Update hub")!;
+    const updateBtn = button("Update Persona server")!;
     expect(updateBtn.disabled).toBe(false);
 
     await act(async () => updateBtn.click());
@@ -396,7 +397,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     // Recovery blocked: shows alert guidance, disables Update hub, keeps Check for updates enabled.
     await pushHubUpdate(baseStatus({
       state: "failed",
-      error: "The hub needs recovery. Check the recovery instructions on the hub machine.",
+      error: "The Persona server needs recovery. Check the recovery instructions on the computer running the Persona server.",
       upgrade: {
         epoch: EPOCH,
         revision: 7,
@@ -408,11 +409,11 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(recoveryAlert.getAttribute("role")).toBe("alert");
     expect(recoveryAlert.textContent).toContain("Automatic rollback is blocked");
     expect(recoveryAlert.textContent).toContain("Do not force a downgrade.");
-    expect(recoveryAlert.textContent).toContain("Inspect the local recovery checklist on the hub machine.");
-    expect(button("Update hub")?.disabled).toBe(true);
+    expect(recoveryAlert.textContent).toContain("Inspect the local recovery checklist on the computer running the Persona server.");
+    expect(button("Update Persona server")?.disabled).toBe(true);
     expect(button("Check for updates")?.disabled).toBe(false);
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")?.textContent).toContain(
-      "Updating is disabled until recovery is completed on the hub machine.",
+      "Updating is disabled until recovery is completed on the computer running the Persona server.",
     );
   });
 
@@ -463,7 +464,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
         expect(updateCard().querySelector("[data-upgrade-status]")).not.toBeNull();
       }
       if (sample.name === "candidate checks" || sample.name === "recovery") {
-        expect(button("Update hub")?.disabled).toBe(true);
+        expect(button("Update Persona server")?.disabled).toBe(true);
         expect(button("Check for updates")?.disabled).toBe(false);
       }
     }
@@ -550,7 +551,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(folderInput.value).toBe("/srv/private-backups");
     expect(updateCard().textContent).toContain("Authorized candidate release notes");
     expect(updateCard().querySelector('[data-upgrade-category="db"]')).not.toBeNull();
-    expect(button("Update hub")?.disabled).toBe(true);
+    expect(button("Update Persona server")?.disabled).toBe(true);
 
     // A newer push overtakes the in-flight GET refresh; when the stale GET resolves later it must not revert the UI.
     const staleResolve = resolveRefresh;
@@ -664,6 +665,39 @@ describe("Settings › Hub controlled upgrade status UI", () => {
       }
       await act(async () => root.unmount());
       root = createRoot(host);
+    }
+  });
+
+  it("does not show a false copied toast when copying a Docker update command fails", async () => {
+    await initI18n("en");
+    dropToastsSaying("Copied");
+    dropToastsSaying("Couldn't copy");
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const prevExecCommand = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => { throw new Error("denied"); }) },
+    });
+    document.execCommand = vi.fn(() => false);
+    try {
+      current = baseStatus({ channel: "docker", can_update: false });
+      await act(async () => root.render(<><HubSettings /><Toasts /></>));
+      const copyBtn = updateCard().querySelector<HTMLButtonElement>('button[aria-label="Copy"]');
+      expect(copyBtn).not.toBeNull();
+      await act(async () => {
+        copyBtn!.click();
+        await Promise.resolve();
+      });
+      const toasts = [...document.querySelectorAll('[aria-live="polite"] > div')].map((el) => el.textContent);
+      expect(toasts).toEqual(["Couldn't copy"]);
+    } finally {
+      if (prevClipboard) Object.defineProperty(navigator, "clipboard", prevClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      document.execCommand = prevExecCommand;
+      act(() => {
+        dropToastsSaying("Copied");
+        dropToastsSaying("Couldn't copy");
+      });
     }
   });
 });

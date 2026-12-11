@@ -1,8 +1,10 @@
 // Click-only switcher content: roster rows, appearance, other hubs and the shared Menu. The eager owner keeps all dialog state.
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../i18n";
-import { managerOrder, statusLine, switcherLine, switcherManagers, type Manager, type ManagerList } from "../lib/managers";
+import { managerHostName, managerOrder, statusLine, switcherLine, switcherManagers, type Manager, type ManagerList } from "../lib/managers";
 import { navigate } from "../lib/router";
+import { useStore } from "../lib/store";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { NARROW, useMedia } from "../lib/viewport";
 import { AssistantAvatar } from "../ui/AssistantAvatar";
 import { Menu, type MenuItem } from "../ui/atoms";
@@ -10,6 +12,7 @@ import { type IconName } from "../ui/icons";
 import { ASSISTANT_MENU_WIDTH } from "../ui/menu-model";
 import { pageIconStyle, type NavPage } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
+import { projectSidebarHeader } from "./sidebar-placements";
 import { setTheme, useTheme, type Theme } from "./theme";
 
 interface BaseProps {
@@ -32,8 +35,10 @@ interface SidebarProps extends ListProps {
   mode: "sidebar";
   hasAssistant: boolean;
   otherHubs: MenuItem[];
-  /** Pages drawn as rows under the assistants (none from the sidebar now: every page is in its list); Settings has its own row unless one of them is Settings. */
+  /** Pages drawn as rows under the assistants. */
   pages?: readonly NavPage[];
+  /** The sidebar already has a direct Settings link. */
+  settingsInSidebar?: boolean;
   /** The sidebar's open row, so the page open now is checked. */
   activeKey?: string;
   onDisconnect: () => void;
@@ -76,7 +81,8 @@ function useFullscreenMenu() {
   }, []);
   const standard = typeof root.requestFullscreen === "function" && typeof doc.exitFullscreen === "function" && doc.fullscreenEnabled !== false;
   const webkit = typeof root.webkitRequestFullscreen === "function" && typeof doc.webkitExitFullscreen === "function" && doc.webkitFullscreenEnabled !== false;
-  const available = narrow && !standalone && !(navigator as Navigator & { standalone?: boolean }).standalone && (standard || webkit);
+  const supported = !standalone && !(navigator as Navigator & { standalone?: boolean }).standalone && (standard || webkit);
+  const available = narrow && supported;
   const toggle = () => {
     try {
       const result = current()
@@ -87,10 +93,11 @@ function useFullscreenMenu() {
       // The browser can deny a full-screen request even when it advertises the API.
     }
   };
-  return { available, full, toggle };
+  return { available, supported, full, toggle };
 }
 
-function assistantItems({ roster, current, badges, now, onSwitch, onShowCode, onNewAssistant }: ListProps): MenuItem[] {
+function useAssistantItems({ roster, current, badges, now, onSwitch, onShowCode, onNewAssistant }: ListProps): MenuItem[] {
+  const machines = useStore((s) => s.machines);
   if (!roster) return [];
   const installed = managerOrder(roster);
   const installing = roster.managers.filter((m) => m.installing);
@@ -101,7 +108,7 @@ function assistantItems({ roster, current, badges, now, onSwitch, onShowCode, on
     key: `assistant:${m.id}`,
     label: m.name,
     tag: several && m.id === roster.default ? t("settings-managers.default") : undefined,
-    detail: switcherLine(m, now),
+    detail: switcherLine(m, now, managerHostName(m, machines)),
     lead: <AssistantAvatar id={m.id} name={m.name} isDefault={m.id === roster.default} size={28} status={statusLine(m, now).tone} ring="ring-surface" />,
     // an offline one: the whole row faded (avatar, name and line), still chosen like the others
     dim: !m.online && !m.installing,
@@ -114,14 +121,23 @@ function assistantItems({ roster, current, badges, now, onSwitch, onShowCode, on
   return [
     ...[...listed, ...installing].map(row),
     { key: "new-assistant", label: t("sidebar.new_assistant"), icon: "plus" as const, divider: true, onSelect: onNewAssistant },
-    { key: "manage-assistants", label: t("sidebar.manage_assistants"), icon: "gear" as const, onSelect: () => navigate("/settings?tab=managers") },
+    { key: "manage-assistants", label: t("sidebar.manage_assistants"), icon: "users" as const, onSelect: () => navigate("/settings?tab=managers") },
   ];
 }
 
 function SidebarMenu(props: SidebarProps) {
-  const { anchor, onClose, beforeBackClose, hasAssistant, otherHubs, pages = [], activeKey, onDisconnect } = props;
+  const { anchor, onClose, beforeBackClose, hasAssistant, otherHubs, pages = [], activeKey, settingsInSidebar, onDisconnect } = props;
+  const assistants = useAssistantItems(props);
   const theme = useTheme();
   const fullscreen = useFullscreenMenu();
+  const narrow = useMedia(NARROW);
+  const publicPlacements = usePublicUIPlacements();
+  const headerPlacement = useMemo(
+    () => projectSidebarHeader(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const showTheme = headerPlacement.showThemeInMenu;
+  const showFullscreen = headerPlacement.showFullscreenInMenu && (headerPlacement.fullscreenPinned ? fullscreen.supported : fullscreen.available);
   const themes: { k: Theme; label: string; icon: IconName }[] = [
     { k: "system", label: t("sidebar.theme_system"), icon: "monitor" },
     { k: "light", label: t("sidebar.theme_light"), icon: "sun" },
@@ -147,23 +163,24 @@ function SidebarMenu(props: SidebarProps) {
     divider: i === 0 && hasAssistant,
     onSelect: () => navigate(p.to),
   }));
-  const settingsRow = pages.some((p) => p.k === "settings");
+  const settingsRow = settingsInSidebar || pages.some((p) => p.k === "settings");
+  const showAppearance = showTheme || showFullscreen;
   const items: MenuItem[] = [
-    ...(hasAssistant ? assistantItems(props) : []),
+    ...(hasAssistant ? assistants : []),
     ...pageRows,
     // Keep the appearance rows in this menu: a narrow-screen submenu would cover Settings and Disconnect.
-    ...(hasAssistant ? [{ key: "appearance", label: t("sidebar.appearance"), heading: true, divider: true, onSelect: () => {} }] : []),
-    ...themes.map((x) => ({ key: x.k, label: x.label, icon: x.icon, checked: theme === x.k, onSelect: () => setTheme(x.k) })),
-    ...(fullscreen.available ? [{ key: "fullscreen", label: t(fullscreen.full ? "sidebar.exit_fullscreen" : "sidebar.enter_fullscreen"), icon: (fullscreen.full ? "collapse" : "expand") as IconName, onSelect: fullscreen.toggle }] : []),
+    ...(hasAssistant && showAppearance ? [{ key: "appearance", label: t("sidebar.appearance"), heading: true, divider: true, onSelect: () => {} }] : []),
+    ...(showTheme ? themes.map((x) => ({ key: x.k, label: x.label, icon: x.icon, checked: theme === x.k, onSelect: () => setTheme(x.k) })) : []),
+    ...(showFullscreen ? [{ key: "fullscreen", label: t(fullscreen.full ? "sidebar.exit_fullscreen" : "sidebar.enter_fullscreen"), icon: (fullscreen.full ? "collapse" : "expand") as IconName, onSelect: fullscreen.toggle }] : []),
     ...otherHubs,
-    ...(settingsRow ? [] : [{ key: "settings", label: t("sidebar.nav_settings"), icon: "gear" as const, divider: otherHubs.length > 0, onSelect: () => navigate({ name: "settings" }) }]),
+    ...(settingsRow ? [] : [{ key: "settings", label: t("sidebar.nav_settings"), icon: "gear" as const, divider: otherHubs.length > 0 || (hasAssistant && !showAppearance), onSelect: () => navigate({ name: "settings" }) }]),
     { key: "logout", label: t("sidebar.disconnect"), icon: "logout", danger: true, divider: settingsRow, onSelect: onDisconnect },
   ];
   return <Menu anchor={anchor} onClose={onClose} beforeBackClose={beforeBackClose} width={hasAssistant ? ASSISTANT_MENU_WIDTH.roster : ASSISTANT_MENU_WIDTH.product} header={hasAssistant ? t("sidebar.assistants") : t("sidebar.appearance")} items={items} />;
 }
 
 function SettingsMenu(props: SettingsProps) {
-  return <Menu anchor={props.anchor} onClose={props.onClose} beforeBackClose={props.beforeBackClose} width={264} header={t("sidebar.assistants")} items={assistantItems(props)} />;
+  return <Menu anchor={props.anchor} onClose={props.onClose} beforeBackClose={props.beforeBackClose} width={264} header={t("sidebar.assistants")} items={useAssistantItems(props)} />;
 }
 
 function HubMenu({ anchor, onClose, beforeBackClose, otherHubs }: HubProps) {

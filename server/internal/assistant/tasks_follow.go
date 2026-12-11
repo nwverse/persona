@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -294,6 +295,7 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
+	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {
@@ -328,6 +330,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	}
 	s.interruptsSoon()          // an interrupted receipt of it reads resumed now (interruptions.go)
 	s.clearTaskCheck(ctx, t.ID) // it judged the work before this turn (task_check.go)
+	s.cancelAgentWaitOnWork(ctx, t)
 	if t.hasTaskRuntime() || t.runtimeBlock != nil {
 		s.taskRuntimeWorking(ctx, t, now)
 	} else {
@@ -508,7 +511,7 @@ const interruptedSummary = assistantwire.InterruptedSummary
 // Stop interrupted it (stopped: stopFor found that Stop), proto.TurnErrorNoOutput when nothing did (silentTurn). "" for
 // a turn with output, one the user stopped themselves (Esc: theirs to go on with), or one that could not be read.
 func quietTurnKind(items []proto.Item, stopped bool) string {
-	none, userStopped := turnWithoutOutput(items)
+	none, userStopped := turnread.WithoutOutput(items)
 	switch {
 	case !none:
 		return ""
@@ -518,18 +521,6 @@ func quietTurnKind(items []proto.Item, stopped bool) string {
 		return ""
 	}
 	return proto.TurnErrorNoOutput
-}
-
-// sameTurnRow: now is agent row last still, stopped: nothing was written to its transcript since (the same Rev, or the
-// same time where the node gives no Rev).
-func sameTurnRow(now, last proto.Session) bool {
-	if now.Status == proto.StatusWorking || now.Starting {
-		return false
-	}
-	if now.Rev != 0 || last.Rev != 0 {
-		return now.Rev == last.Rev
-	}
-	return now.UpdatedAt.Equal(last.UpdatedAt)
 }
 
 // silentTurnErrorIn is the interrupted receipt's detail for a turn with no output at all (silentTurn, #2349), in l.
@@ -958,7 +949,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if taskAgentSettled(inboxRecipient) && !limitTakenUp(inboxRecipient, time.Now()) {
 			items, read := s.lastTurnItems(ctx, machine, sid)
 			if _, closed := turnEndOf(items); read && closed &&
-				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, silentTurn(items)) {
+				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, turnread.Silent(items)) {
 				return settleTaken
 			}
 		}
@@ -1109,7 +1100,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if cut.SessionID != "" {
 		s.forgetStop(last.MachineID, last.SessionID, stop)
 		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted); again {
-			if read && silentTurn(items) {
+			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
 			}
 			return settleTaken // this very turn was taken up before: no second receipt
@@ -1131,7 +1122,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if s.closedWhileRead(t.ID) {
 			return settleTaken
 		}
-		if read && silentTurn(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
+		if read && turnread.Silent(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
 			return settleTaken
 		}
 		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
@@ -1167,7 +1158,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		// The verdict is the turn's that was read: the row must not have moved while its transcript was (the row was
 		// taken before the read). Moved, it is looked at again, the row and the transcript read together.
 		now, presence, _ := s.sessionState(cctx, last.MachineID, last.SessionID)
-		if presence != sessionPresencePresent || !sameTurnRow(now, last) {
+		if presence != sessionPresencePresent || !turnread.SameRow(now, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			if presence == sessionPresenceMissing && quiet == proto.TurnErrorNoOutput {
 				// Only a confirmed-missing recipient owes its recorded source a failure notice.
@@ -1224,8 +1215,8 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.taskInboxTurnEnded(cctx, t, last, items, false)
 	}
 	// The whole last reply, as Markdown: the session list's last_text is one line cut at 200 characters.
-	_, answer := turnExchange(items)
-	replyAt := taskReplyItem(items).TS
+	_, answer := turnread.Exchange(items)
+	replyAt := turnread.ReplyItem(items).TS
 	text := answer
 	if text == "" && !isUnlinkedAgyPane(last, items) {
 		text = strings.TrimSpace(last.LastText)

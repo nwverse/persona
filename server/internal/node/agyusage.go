@@ -600,11 +600,19 @@ func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bo
 	return agySessionMeta{}, false
 }
 
+func agyMetaKey(dir, conversation, rel string) string {
+	base := filepath.Join(dir, conversation)
+	if rel == agyFullTranscriptPath {
+		return filepath.Join(base, rel)
+	}
+	return base
+}
+
 func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel string) (agySessionMeta, bool) {
 	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
-	key := filepath.Join(dir, conversation)
+	key := agyMetaKey(dir, conversation, rel)
 	cached := n.cachedAgyMeta(key)
 	files := probeAgyMetaFiles(dir, conversation, rel)
 	if files.conversationMissing {
@@ -697,6 +705,8 @@ func (m *agySessionMeta) ownStrings() {
 	m.first = strings.Clone(m.first)
 	m.systemPrompt = strings.Clone(m.systemPrompt)
 	m.turn.lastText = strings.Clone(m.turn.lastText)
+	m.turn.activity = strings.Clone(m.turn.activity)
+	m.turn.activityWords = strings.Clone(m.turn.activityWords)
 	m.turn.turnError = strings.Clone(m.turn.turnError)
 }
 
@@ -711,6 +721,7 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.apply(s)
+		n.applyAgyActivity(s, u.turn) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.model != "" {
 			s.Model = u.model
 		}

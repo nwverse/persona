@@ -26,7 +26,7 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 		return nil, err
 	}
 	var r Request
-	if json.Unmarshal(raw, &r) != nil || r.Name != "report_to_supervisor" || r.Assistant || r.Guest || (r.Pane == "" && r.CodexThreadID == "") {
+	if json.Unmarshal(raw, &r) != nil || r.Name != "report_to_supervisor" || r.Assistant || r.Guest || r.ReadonlyReportToken != "" || (r.Pane == "" && r.CodexThreadID == "") {
 		return send(ctx, req)
 	}
 	var args map[string]json.RawMessage

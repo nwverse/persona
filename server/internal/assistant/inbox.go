@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The unified inbox (docs/assistant/inbox.md) is the manager's: Feishu messages, mail and the connectors' threads in one list,
@@ -77,7 +79,7 @@ type InboxItem struct {
 	Conversation *wire.MessagingConversationRef `json:"conversation,omitempty"`
 	Mail         *InboxMail                     `json:"mail,omitempty"`
 	Doc          *InboxDoc                      `json:"doc,omitempty"` // a Feishu document's @me / comment (inbox_blocks.go)
-	// Translations by target language: new foreign mail, translated before it is opened (inbox_translate.go).
+	// Translations by target language: new foreign mail, translated before it is opened (inboxtranslate_wire.go).
 	Translations map[string]*InboxTranslation `json:"translations,omitempty"`
 	Moment       *InboxMoment                 `json:"moment,omitempty"` // a Moments (company feed) post's comments / @me (inbox_blocks.go)
 	// Connector: a thread of a connector's (GitHub…), Source being its id (inbox_connectors.go).
@@ -181,10 +183,15 @@ type InboxItem struct {
 	ReplyContextTruncated bool     `json:"reply_context_truncated,omitempty"`
 	// ReplyInstruction preserves an outstanding owner rewrite instruction even when merge resequences and trims the
 	// display chain. RejectedReplyDraft is the legacy last-rejected value; RejectedReplyDrafts retains every exact
-	// rejected on-demand text so rejecting a replacement cannot make an older card sendable. None is listed.
-	ReplyInstruction     *InboxChainEntry `json:"reply_instruction,omitempty"`
-	RejectedReplyDraft   string           `json:"rejected_reply_draft,omitempty"`
-	RejectedReplyDrafts  []string         `json:"rejected_reply_drafts,omitempty"`
+	// rejected on-demand text so rejecting a replacement cannot make an older card sendable. HandedDrafts are the last
+	// drafts POST /draft handed the composer outside reply-policy scope since the item's last send (HandDraft, noteSent):
+	// the next "Send" of one, as it was or edited, is kept in the sent-as-user ledger as the model's (#28305), with the
+	// tone card it was written with (HandedCards, #28985). Not listed.
+	ReplyInstruction     *InboxChainEntry          `json:"reply_instruction,omitempty"`
+	RejectedReplyDraft   string                    `json:"rejected_reply_draft,omitempty"`
+	RejectedReplyDrafts  []string                  `json:"rejected_reply_drafts,omitempty"`
+	HandedDrafts         []string                  `json:"handed_drafts,omitempty"`
+	HandedCards          outboundvoice.HandedCards `json:"handed_cards,omitempty"`
 	replyClassifySerial  uint64
 	receivedInCollection bool
 	// RuleOf is Last when a rule tier stands while later passes retry the model (inbox_triage.go, #8298).
@@ -297,6 +304,26 @@ func (it *InboxItem) shown() InboxItem {
 	return c
 }
 
+// sourceCopy is a copy of it whose source fields (Lark, Mail with its UIDs, Doc, Moment, Connector) are its own, for a
+// reply to read while collection rewrites them. Under b.mu.
+func (it *InboxItem) sourceCopy() InboxItem {
+	c := *it
+	c.Lark, c.Doc, c.Moment, c.Connector = ownCopy(it.Lark), ownCopy(it.Doc), ownCopy(it.Moment), ownCopy(it.Connector)
+	if c.Mail = ownCopy(it.Mail); c.Mail != nil {
+		c.Mail.UIDs = slices.Clone(it.Mail.UIDs)
+	}
+	return c
+}
+
+// ownCopy is a copy of *p of its own; nil for nil.
+func ownCopy[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
+}
+
 // listed is the item as the list shows it (no context).
 func (it *InboxItem) listed() InboxItem {
 	c := *it
@@ -322,7 +349,7 @@ func (it *InboxItem) listed() InboxItem {
 	c.ReplyApproval = nil
 	c.ReplyPolicy = nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
-	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts = nil, "", nil
+	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts, c.HandedDrafts, c.HandedCards = nil, "", nil, nil, nil
 	c.Status = it.status()
 	c.Now, c.TitleBy = it.nowKey(), ""
 	if it.DoneBy == "replied" && it.DoneAt != nil && it.hasChainEventAt(ChainSelfReplied, *it.DoneAt) {
@@ -343,15 +370,16 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if g := currentSuggestion(it); g != nil {
 		g := *g
+		if g.AutoStartAt != nil {
+			t := *g.AutoStartAt
+			g.AutoStartAt = &t
+		}
 		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && replySuggestionTargetChanged(it, &g)
-		g.Mentions, g.Changes, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), ""
+		g.Mentions, g.Changes, g.Links, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), slices.Clone(g.Links), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
-		g.Owner, g.SourceOf, g.ReplyInstruction = nil, "", ""
-		g.ReplyPublicationFailed = false
-		g.OnDemand, g.ReplyPublicationPending = false, false
-		g.ReplyPolicy = nil
+		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard = nil, "", "", proto.ToneCardRef{}
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed = false, false, false
-		g.ReplyInstruction = ""
+		g.ReplyPolicy, g.TelemetryLintReport = nil, nil
 		g.InboxSuggestionOffers = suggestionOffers(&g)
 		c.Suggestion = &g
 		if c.Handling == nil && g.Conversation == nil && it.Agent != nil { // an old draft: its conversation is done with this round
@@ -376,10 +404,12 @@ func (it *InboxItem) listed() InboxItem {
 				a.State = AgentSkipped
 			}
 		}
-		a.Pending, a.Wake, a.SentOf, a.Lost = nil, false, "", nil
-		a.ProcessingTurn = ""
+		a.Pending, a.Wake, a.SentOf, a.Lost, a.RecoveryAttempts = nil, false, "", nil, 0
+		a.SpawnedTodoIDs = nil
+		a.ProcessingTurn, a.ToneCard = "", proto.ToneCardRef{}
 		a.InterruptedByDisable = false
 		a.DeferredAt, a.WakeSlot = nil, false
+		a.AutoAgentNotify, a.AutoStartOf, a.DebounceUntil = nil, "", time.Time{}
 		c.Agent = &a
 	}
 	if it.TodoForward != nil {

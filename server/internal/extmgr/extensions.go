@@ -179,6 +179,11 @@ type hubExtension struct {
 	status    string       // when proc is nil
 	err       string
 
+	// standIn: its program is the built-in voice standing in for an outdated official voice package (voice_standin.go),
+	// decided when the program was started; it runs outside any sandbox and is restarted as the built-in is. Atomic:
+	// the voice upstreams' restart check reads it while a start may be setting it.
+	standIn atomic.Bool
+
 	// gateCommands are the commands of its assistant gates (the gate files' command), read when it starts, for an enabled
 	// extension without a problem whether or not it runs a program (the ones assistantGates reads): which writes the
 	// node's gate proxy reports (lark.sent) are its own (sent_recall_gate.go).
@@ -303,26 +308,27 @@ type extensions struct {
 	// once registered, "" when there is none (voice_extension.go).
 	voice            *ExtensionConfig
 	voiceID          string
+	voiceConfigID    string // accepted config entry for the built-in program, even with the module off
 	voiceGatewaySent string
 	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
 	voiceVolcSent string
 	// hubRelay is how a relayed manager's extensions reach the hub's API (hub_relay.go).
 	hubRelay hubRelay
-	// moduleSwitch is the manager's run-time module switch (Options.Modules), given when it made the extensions.
-	moduleSwitch moduleswitch.Set
 }
+
+func (ps *extensions) modules() moduleswitch.Set { return ps.h.modules() }
 
 // newExtensions is the registry with hub.json's plugins: a bad entry is logged and skipped. Built-in and installed ones
 // join when the hub attaches its database (attachExtensions).
 func newExtensions(dir string, cfgs []ExtensionConfig, logf func(string, ...any)) *extensions {
-	return newExtensionsWith(dir, cfgs, logf, moduleswitch.Set{})
+	return newExtensionsWith(dir, cfgs, logf, nil)
 }
 
 // newExtensionsWith is newExtensions under the manager's run-time module switch: a hub.json entry that runs a
 // switched-off module's program is not taken over by its built-in extension.
-func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...any), modules moduleswitch.Set) *extensions {
+func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...any), h *Manager) *extensions {
 	root := extensionsRoot(dir, logf)
-	ps := &extensions{moduleSwitch: modules, dir: dir, root: root, reg: extension.NewRegistry(root, nil, nil, 0), journal: logf, byID: map[string]*hubExtension{},
+	ps := &extensions{h: h, dir: dir, root: root, reg: extension.NewRegistry(root, nil, nil, 0), journal: logf, byID: map[string]*hubExtension{},
 		stats: newExtensionMetrics(), resolves: checkLimiter{most: secretResolvesMost, window: secretResolveWindow}}
 	// The hub's lines about an extension go into its log too (the host's own go there through the spec's Observe).
 	ps.logf = func(format string, args ...any) {
@@ -354,6 +360,9 @@ func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...
 				logf("plugin %q: skipped (duplicate id)", c.ID)
 				continue
 			}
+		}
+		if ps.voiceConfigID == "" && takesOverVoice(moduleswitch.Set{}, c) {
+			ps.voiceConfigID = c.ID
 		}
 		// Known before it runs: its socket (the model settings ask a voice plugin for its models through it).
 		hp := &hubExtension{id: c.ID, kind: kind, socket: socket, status: host.StateStarting, pending: true, stats: ps.stats.of(c.ID)}
@@ -576,11 +585,14 @@ func (s hubSealer) Open(sealed string) (string, error) { return s.h.openKey(seal
 // registers the connectors plugins contribute (startConnectors calls it between the hub's own connectors and Start).
 func (h *Manager) attachExtensions(ctx context.Context) {
 	if h.extensions == nil {
-		h.extensions = newExtensionsWith(h.dataDirOrTemp(), nil, h.logf, h.modules())
+		h.extensions = newExtensionsWith(h.dataDirOrTemp(), nil, h.logf, h)
 	}
 	ps := h.extensions
 	ps.mu.Lock()
-	ps.h, ps.ctx = h, ctx
+	if ps.h == nil {
+		ps.h = h
+	}
+	ps.ctx = ctx
 	ps.mu.Unlock()
 	var store extension.Store
 	if s, ok := h.store.(extension.Store); ok {
@@ -595,16 +607,10 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.CanEnable = h.canEnableExtension // the inbox's rules (extension_inbox.go)
 	reg.PlanCandidates = h.extensionPlanCandidates
 	reg.PlanGuard = h.guardExtensionPlan
-	// The voice extension's key goes with its address (voice_extension.go).
-	reg.BoundSecrets = func(p *extension.Extension, old, next json.RawMessage) []string {
-		return append(ps.voiceKeyFollowsURL(p, old, next), directUsageKeysToClear(p, old, next)...)
-	}
-	reg.SecretNeeds = func(p *extension.Extension, name string, config json.RawMessage) error {
-		if err := ps.voiceKeyNeedsURL(p, name, config); err != nil {
-			return err
-		}
-		return directUsageKeyNeedsURL(p, name, config)
-	}
+	// A direct usage source's key goes with its HTTPS address (extension_usage_query.go). The voice extension's keys
+	// do not: they stay when its addresses change (#28946).
+	reg.BoundSecrets = directUsageKeysToClear
+	reg.SecretNeeds = directUsageKeyNeedsURL
 	reg.SettingsCheck = ps.settingsCheck // settings_check (extension_settings_check.go)
 	// The official imessage package is the built-in Messages connector's hand-off successor with the same inbox
 	// admission (its Inbox items enter through the host's built-in path, not extension triage), and its manifest
@@ -764,16 +770,17 @@ func (ps *extensions) changed(c extension.Change) {
 	p, hp := ps.applyRuntime(ctx, c.ID, rollbackFrom)
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
 	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
-	if ps.voiceID != "" && c.ID != ps.voiceID {
+	if vid := ps.voiceUpstreamsID(); vid != "" && c.ID != vid {
 		next, nextVolc := string(ps.voiceGatewaySpec(ctx)), string(ps.voiceVolcSpec(ctx, true))
 		ps.mu.Lock()
 		changedGW := next != ps.voiceGatewaySent || nextVolc != ps.voiceVolcSent
 		ps.mu.Unlock()
 		if changedGW {
-			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec): a package that took its id
-			// is not restarted, which would drop its calls.
-			if vp := ps.reg.Get(ps.voiceID); vp != nil && vp.Record.Enabled && ps.isVoice(vp) {
-				ps.apply(ctx, ps.voiceID)
+			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec), also where it stands in
+			// for an outdated package (voice_standin.go): a package running its own program is not restarted, which
+			// would drop its calls.
+			if vp := ps.reg.Get(vid); vp != nil && vp.Record.Enabled && (ps.isVoice(vp) || ps.voiceStandingIn(vid)) {
+				ps.apply(ctx, vid)
 			}
 		}
 	}
@@ -1007,8 +1014,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	}
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(id)
 	if p == nil {
-		// An alias still owns this slot; only a genuine removal forgets its preferences.
-		if ps.reg.Get(id) == nil {
+		// An alias or dormant module still owns this slot.
+		if ps.reg.Get(id) == nil && !ps.reg.ModuleHeld(id) {
 			ps.forgetSandbox(ctx, id)
 		}
 		return nil, nil
@@ -1155,6 +1162,10 @@ func (hp *hubExtension) closeIdle() {
 // serveExtensionHTTP hands one request to the plugin's HTTP side, counted by route (extension_metrics_relay.go).
 func (hp *hubExtension) serveExtensionHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Del("Cache-Control") // set by the hub's auth for its own answers: the plugin's own goes instead
+	// The relay stream's HTTP/1 server (relayServer) would close the request's body as the plugin's answer starts, while
+	// the proxy's transport may still read it once more to see it end: the answer was then cut off. HTTP/2 is always
+	// full duplex. docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	if hp.stats == nil {
 		hp.proxy.ServeHTTP(w, r)
 		return
@@ -1182,7 +1193,9 @@ func (ps *extensions) spec(ctx context.Context, p *extension.Extension, hp *hubE
 	s, err := ps.specOf(ctx, p, hp)
 	if err == nil {
 		ps.applyResourcePolicy(p, &s)
-		err = ps.confine(ctx, p, hp, &s) // its sandbox and the egress proxy (extension_sandbox.go)
+		if !hp.standIn.Load() { // the built-in standing in was chosen on the sandbox state read then (voiceStandIn)
+			err = ps.confine(ctx, p, hp, &s) // its sandbox and the egress proxy (extension_sandbox.go)
+		}
 	}
 	// The HTTP socket the manager hands out, where confine left it; the program binds it itself. One that serves only
 	// HTTP has nothing to run without it. One that speaks the protocol still starts and its log says why its HTTP side
@@ -1205,6 +1218,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			p, settingsEpoch = snapshot, &epoch
 		}
 	}
+	standIn := false
+	if q := ps.voiceStandIn(ctx, p); q != nil { // an outdated official voice package: the built-in in its slot (voice_standin.go)
+		p, standIn = q, true
+	}
+	hp.standIn.Store(standIn)
 	m := p.Manifest
 	id := p.Record.ID
 	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf()}
@@ -1329,7 +1347,8 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			"PERSONA_PLUGIN_CONFIG=" + string(ps.reg.Config(p))}
 		s.Env = append(s.Env, managerEnv...)
 		// Its command-line programs (manifest.tools, installed with this version) first on PATH, for it and what it runs.
-		if len(ps.reg.Tools(id, p.Record.Version)) > 0 {
+		// Not for the built-in voice standing in for a package (voice_standin.go): it holds the hub's own credential.
+		if p.Record.Source != extension.SourceBuiltin && len(ps.reg.Tools(id, p.Record.Version)) > 0 {
 			s.Env = append(s.Env, "PATH="+ps.reg.ToolPath(id, p.Record.Version, os.Getenv("PATH")))
 		}
 		for k, v := range rt.Env {
@@ -1360,7 +1379,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			b, _ := json.Marshal(secrets)
 			s.Env = append(s.Env, "PERSONA_PLUGIN_CONFIG="+string(ps.reg.Config(p)), "PERSONA_PLUGIN_SECRETS="+string(b))
 		}
-		ps.voiceSpec(p, &s) // what the hub.json entry it took over had (voice_extension.go)
+		ps.voiceSpec(p, &s, standIn) // what the hub.json entry it took over had (voice_extension.go)
 	}
 	s.Init = func(ctx context.Context) (extension.InitializeParams, error) {
 		secrets, err := ps.programSecrets(ctx, id)
@@ -1477,13 +1496,17 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		switch method {
 		case kbImportCheckpoint, kbSentMarkers:
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
-		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc":
+		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc",
+			assistantwire.MethodKBPutSpeakerTurns, assistantwire.MethodKBReadRecordingAudio, assistantwire.MethodKBRegenerateRecap:
 			return ps.extensionKBCall(ctx, id, method, params)
 		case "assistant.conversations", "assistant.messages", assistantwire.MethodAssistantSessionPlaces, "assistant.memory", assistantwire.MethodAssistantEntriesList,
 			assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantMemoryDeliveriesList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)
 			return ps.extensionAssistantCall(ctx, id, method, params)
 		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)
 			return ps.extensionRulebookCall(ctx, id, method, params)
+		case assistantwire.MethodStyleResolve, assistantwire.MethodStyleCurrent, assistantwire.MethodStylePropose,
+			assistantwire.MethodStyleProposal: // style.read / style.write (extension_style.go)
+			return ps.extensionStyleCall(ctx, id, method, params)
 		case "machines.pair_link", "machines.status": // machines.pair / machines.read (extension_machines.go)
 			return ps.extensionMachinesCall(ctx, id, method, params)
 		case "browser.machines", "browser.run": // browser.run (extension_browser.go)
@@ -1688,16 +1711,16 @@ func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	return m
 }
 
-// hubEnv is what a plugin granted hub_api (and every hub.json one) gets from a manager that is not relayed (the
-// built-in one): the hub's address and token on this machine. A relayed manager's get a token of every scope instead
-// (hubStartEnv): none of the hub's own, even should its directory hold a hub.json with one.
+// hubEnv is what a plugin granted hub_api (and every hub.json one) gets from the co-located built-in child: the hub's
+// address and token on this machine. A relayed manager's get a token of every scope instead (hubStartEnv): none of
+// the hub's own, even should its directory hold a hub.json with one.
 func (ps *extensions) hubEnv() []string {
 	if ps.h == nil || ps.h.cfg == nil || ps.h.relayed() {
 		return nil
 	}
 	// A plugin granted it is configured or accepted by whoever runs the hub, so it gets the hub's own credential to
 	// call its API with (the knowledge base, the agents, …): like a node, it is part of the hub.
-	return identity.Environment(nil, "PERSONA_HUB_URL="+hubLocalURL(ps.h.cfg.Listen), "PERSONA_HUB_TOKEN="+ps.h.cfg.Token)
+	return identity.Environment(nil, "PERSONA_HUB_URL="+hubDirectURL(ps.h.cfg.Listen), "PERSONA_HUB_TOKEN="+ps.h.cfg.Token)
 }
 
 // hubStartEnv is the hub's address and p's new token of the hub's API at each start of its program (all: of every
@@ -1870,8 +1893,10 @@ func expandHome(p string) string {
 	return p
 }
 
-// hubLocalURL is how a plugin on this machine reaches the hub's API.
-func hubLocalURL(listen string) string {
+// hubDirectURL is how a plugin in the hub's child process reaches the hub's API in the same network namespace. It is
+// never used for a built-in manager running as a service of its own: there Config.Listen belongs to a hub.json copy,
+// not necessarily to a listener the plugin can reach (hub_relay.go).
+func hubDirectURL(listen string) string {
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
 		return "http://127.0.0.1:18660"

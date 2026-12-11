@@ -102,11 +102,43 @@ func agentModelsToChannelModels(models []proto.AgentModel) []proto.ChannelModel 
 		if m.Default && defaultIdx < 0 {
 			defaultIdx = len(concrete)
 		}
+		efforts := slices.Clone(m.Efforts)
+		var effortMap map[string]string
+		for k, v := range m.EffortModels {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			if effortMap == nil {
+				effortMap = map[string]string{}
+			}
+			effortMap[k] = v
+		}
+		for _, opt := range m.EffortOptions {
+			id := strings.TrimSpace(string(opt.ID))
+			if id == "" {
+				continue
+			}
+			if !slices.Contains(efforts, id) {
+				efforts = append(efforts, id)
+			}
+			if mod := strings.TrimSpace(opt.Model); mod != "" {
+				if effortMap == nil {
+					effortMap = map[string]string{}
+				}
+				effortMap[id] = mod
+			}
+		}
+		var effortWire *proto.EffortWire
+		if len(effortMap) > 0 {
+			effortWire = &proto.EffortWire{Via: proto.EffortModelSuffix, Map: effortMap}
+		}
 		concrete = append(concrete, proto.ChannelModel{
 			Canonical:     m.ID,
 			Name:          m.Name,
-			Efforts:       slices.Clone(m.Efforts),
+			Efforts:       efforts,
 			DefaultEffort: m.DefaultEffort,
+			EffortWire:    effortWire,
 		})
 	}
 	if defaultIdx > 0 {
@@ -259,7 +291,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		if len(preloaded) > 0 {
 			devs = preloaded
 		} else {
-			devs = s.host.Devices(ctx)
+			devs = s.host.DeviceList(ctx)
 		}
 	}
 	_, managedClaude := storedByName["claude"]
@@ -394,7 +426,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 					}
 					d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
 				}
-				// X6: a native START whose sign-in / auth-refresh failed is direct dispatch evidence even without an
+				// A native START whose sign-in / auth-refresh failed is direct dispatch evidence even without an
 				// explicit sign-in check or a coded not-logged-in refusal (the #24277 picker contract via
 				// LauncherHealth.SignedOut / SignedOutAt is left untouched). Record it in ExecDecl.channelNotLoggedIn
 				// for the trust window: the existing channelReadyOnMachine / validatePairOnMachine path then excludes
@@ -472,7 +504,7 @@ func (d ExecDecl) catalog(machine string) proto.ExecutionCatalog {
 }
 
 // foldNativeStartAuthFailure records a recent native START sign-in / auth-refresh failure as the neutral
-// not-logged-in channel flag on d (X6). It feeds the same ExecDecl.channelNotLoggedIn fact an explicit sign-in
+// not-logged-in channel flag on d. It feeds the same ExecDecl.channelNotLoggedIn fact an explicit sign-in
 // check's recent SignedOut record feeds, so ProjectCatalog excludes the channel, selectBestPair and
 // runnableAlternatives skip it, and validatePairOnMachine rejects a single- or double-dimension explicit dead
 // channel with launch.channel.not_logged_in and the healthy alternatives list; implicit dispatch switches to a

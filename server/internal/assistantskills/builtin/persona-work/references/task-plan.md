@@ -1,19 +1,23 @@
-# `task_plan` fields and edge cases
+# Advanced task planning
 
-`task_plan(tasks, supervisor?, wait_seconds?)` takes `title`, `prompt`, `role`, `readonly`, `user_requested` and `why` per task. Writable tasks need `done_when` and read-only tasks need `goal`.
+Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
 
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.
-- Main or lead plans, read-only, explicitly requested and preapproved tasks can start immediately. Plans with `owner_step` need Start, unless the `autonomous` orchestration tier starts them with an audit entry. Confirm actual start from the task record.
+- Main or lead plans, read-only, explicitly requested and preapproved tasks can start immediately. Plans with `owner_step` need Start. Autonomous mode can release eligible money or outward plans with an audit entry. Every irreversible plan requires its own Start. Use the task record to distinguish waiting for Start, queued, running and awaiting review.
+- After a completed read-only inventory, if the owner wants to consider execution, use `task_plan` with `owner_step: irreversible` to propose the cleanup as its own writable task. Put the reviewed targets, execution bounds and effects in the task prompt and the card's brief (`goal`, `done_when`, `out_of_bounds`). Use `ask_user` for facts the owner still needs to supply. For a change to these targets, bounds or effects, withdraw the pending plan with `task_plan_withdraw` and propose a fresh Start card. Respect a dismissal or cancellation.
 
 ## Placement
 
 - Omit `machine` for automatic placement; `placement_constraints` then narrows it: `os` (linux, darwin, windows), `capabilities` (up to 16), `require_hub` (default false: the hub is excluded), `workload` (light, standard, heavy), `candidate_machines` (up to 32).
 - `pool` is a pool id or alias; it picks the computer. `machine_policy` is `fixed` (default) or `flexible` (health-based moves for portable work).
 - `cwd` is an absolute or `~/` directory; omit it for scratch, backend or container workspaces.
-- `runtime` selects an Agent runtime (such as `claude`, `codex`, `agy`); `channel` selects a runtime channel; `capability` sets the unified privilege level (`readonly`, `plan`, `workspace`, `full`). `launcher` is a legacy alias; omit it for the Coding default. `host` is `agy` (companion) or an enabled engine.
-- `tier` is a preset shortcut; an explicit `launcher`, `model`, `effort` or `speed` overrides it. `model` is a model id or alias (empty: launcher default). `model_aliases` sets Claude Code IDs: `sonnet_model`, `haiku_model`, `opus_model`, `fable_model`, `subagent_model`. `effort`: omit for the tier or purpose default. `speed` applies to a new start: `standard`/omitted is the default; Codex takes `fast`/`ultrafast`, Claude Code `fast`.
+- When `<persona-context>` lists collaboration roles, match the task to their descriptions and pass the best-matching handle in `tier`. If none fits, omit `tier` to use the configured dispatch fallback. Persona tries the role’s ordered fallback configurations on the selected computer. Set `model`, `effort`, or `speed` only if explicitly requested by the user, and pass a requested model name verbatim.
+- With collaboration roles off, `tier` is a profile preset shortcut. Omitting `tier` and a launcher, runtime, or channel uses the Coding default. Explicit fields still take precedence over preset values.
+- With collaboration roles off, `runtime` selects an Agent runtime (such as `claude`, `codex`, `agy`); `channel` selects a runtime channel; `launcher` is a legacy alias. In either mode, `capability` sets the privilege level (`readonly`, `plan`, `workspace`, `full`) and `host` is `agy` (companion) or an enabled engine.
+- `model` is a model id or alias (empty uses the selected role's model or the launcher default). `model_aliases` sets Claude Code IDs: `sonnet_model`, `haiku_model`, `opus_model`, `fable_model`, `subagent_model`. `effort` defaults to the role or purpose. `speed` applies to a new start: `standard` is the launcher default; Codex takes `fast`/`ultrafast`, Claude Code `fast`.
+- Pass a requested model verbatim in `model`. If the target cannot run it, fix the binding using the options in the error and retry with the same model and scope.
 - `permission` (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`); empty is the writable default; TRAE and omp take none.
 
 ## Leads and supervision
@@ -36,11 +40,11 @@
 
 ## Brief and completion
 
-- `prompt` holds the goal, bounds and new facts; the manager adds project context, criteria and rules. `context` holds extra facts, no project background. `skip_project_memory: true` leaves project and direction memory out of the prompt.
+- `title` names the deliverable. `prompt` holds the goal, bounds and new facts, and the manager adds project context, criteria and rules. `context` holds extra facts outside project background. `skip_project_memory: true` leaves project and direction memory out of the prompt.
 - Writable tasks need `done_when` (up to 6 checkable results, shared with the Agent; ignored with `continues`). Read-only tasks need `goal`; a writable task's goal defaults to its title.
 - `out_of_bounds`: optional forbidden actions or areas, one per entry (up to 6).
 - `completion_mode` (new task): `inherit` uses the assistant settings, `draft` is a draft artifact, `ready` is ready for review, `landed` is merged or published, `verified` is confirmed live.
-- `user_requested` is true only when the owner's latest message asked for it. `started_why` saves the reason for a start the owner did not request. `owner_step` is `money`, `outward` (speaking for the owner) or `irreversible` (an irreversible step not yet agreed).
+- `user_requested` is true only when the owner's latest message asked for it. `started_why` saves the reason for a start the owner did not request. `owner_step` is `money`, `outward` (speaking for the owner) or `irreversible` (including deletion).
 - `why`: one line on the machine, directory and model choice.
 - `due`: a date, RFC 3339, or `2h`/`3d`; omit to keep or auto-set. `expect_minutes` overrides the expected minutes (0 or omitted: automatic or 60 minutes).
 - `attachments`: up to 8 absolute paths of chat files (Claude or app); they are copied and mentions updated.
@@ -48,11 +52,14 @@
 
 ## Overlap, continuations and pieces
 
-- For overlap with live work use `task_scope`, then `agent_send` (this restarts `user_check`).
+{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{end}}For legacy to-dos, use `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for unassigned items.
+
+- Use separate tasks for independent deliverables. For overlap or scope changes with a live Agent, use `task_scope`, then `agent_send` (this restarts `user_check`).
 - `distinct_from` (new tasks only) explains each conflicting open to-do (`todo_id` plus a nonblank `reason`, kept in the brief). It needs separate scope or independent validation; "not deployed yet" or new requirements do not count.
 - `continues` takes the original to-do id and needs `continues_why` (one-line replacement reason). It reuses the to-do and brief, stops prior Agents and reopens a closed to-do. After a scope change pass the exact `task_scope` `scope_revision`. Use `task_retry` for failed starts.
-- `todo_id` is the caller's open or failed-start to-do with no live Agent (use it for unassigned tasks); it must equal `continues` when both are set. Pass `todo_id` with a saved backend or container `operation_id`.
-- `part_of` names the parent request. `after` lists prerequisite pieces of that request.
+- Use `todo_id` for an open or failed-start task this conversation opened or supervises and that has no live Agent. It must equal `continues` when both are set. Pass `todo_id` with a saved backend or container `operation_id`. Preserve the existing task relationship after a scope or ownership refusal.
+{{if .PersonalTodos}}- For an owner-requested handoff from the personal checklist, call `personal_todo_delegate(id)` and check the returned `task_id` before planning on it. The checklist item keeps its own completion status.
+{{end}}- `part_of` names the parent request. For a legacy personal item, set it to the original to-do ID and leave that item open for owner review. `after` lists prerequisite pieces of the request.
 - `inbox_item`: an Inbox id, or `none` to skip. Omitted, a strong match is inferred outside continuations. It never files or replies.
 
 ## Workspaces

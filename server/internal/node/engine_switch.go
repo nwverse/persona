@@ -266,13 +266,20 @@ func (n *Node) planEngineSwitch(ctx context.Context, id string, ps proto.Pending
 
 // validEngineEffort refuses an effort the start of engine to cannot take ("" and "auto": the launcher's own).
 func validEngineEffort(to, effort string) error {
-	if to == "codex" && effort != "" && effort != effortAuto && !slices.Contains(codexEffortLevels, effort) {
-		return fmt.Errorf("unknown effort level %q", effort)
+	switch to {
+	case "codex":
+		if effort != "" && effort != effortAuto && !slices.Contains(codexEffortLevels, effort) {
+			return fmt.Errorf("unknown effort level %q", effort)
+		}
+		return nil
+	case agyAgent:
+		if effort != "" && effort != effortAuto && !slices.Contains(proto.EffortLevels, effort) {
+			return fmt.Errorf("unknown effort level %q", effort)
+		}
+		return nil
+	default:
+		return validModes("", effort)
 	}
-	if to == agyAgent && effort != "" && effort != effortAuto && !slices.Contains(proto.EffortLevels, effort) {
-		return fmt.Errorf("unknown effort level %q", effort)
-	}
-	return validModes("", effort)
 }
 
 // agyCwd is the directory an Antigravity terminal session runs in.
@@ -954,7 +961,7 @@ func (n *Node) resumeParkedCodex(ctx context.Context, c *engineCarry, prompt str
 	if had {
 		n.state.setEngineHistory(id, c.legs) // before it shows in the pane: one row for the conversation from then on
 	}
-	err = n.resumeCodex(ctx, launch, id, sessionState{Cwd: p.parkedCwd}, argv, prompt, p.a.WorkspaceID, "")
+	err = n.resumeCodex(ctx, launch, id, sessionState{Cwd: p.parkedCwd, Launcher: ps.Launcher, AppMode: c.mode}, argv, prompt, p.a.WorkspaceID, "")
 	if err != nil {
 		if maybeDelivered(err) {
 			codexResumes.Store(id, time.Now()) // it may still come up in the pane: no second writer of the thread
@@ -1001,7 +1008,7 @@ func (n *Node) comeBack(ctx context.Context, c *engineCarry, shells []string, di
 	if err != nil {
 		return err
 	}
-	return n.resumeCodex(sctx, launch, c.id, sessionState{Cwd: p.cwd}, codexTaskArgs(argv, codexKeptTaskInstructions(c.prev)), "", p.a.WorkspaceID, "")
+	return n.resumeCodex(sctx, launch, c.id, sessionState{Cwd: p.cwd, Launcher: p.own, AppMode: c.prev.AppMode}, codexTaskArgs(argv, codexKeptTaskInstructions(c.prev)), "", p.a.WorkspaceID, "")
 }
 
 // codexResumeArgv is the host a resume of a Codex thread starts on (ctx's) and the words it runs through launcher

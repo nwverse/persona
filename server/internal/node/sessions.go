@@ -78,6 +78,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.traexLive = curTraexLive
 	onList := n.onAgentsList // replaced whole with n.agents (setAgentsAt), never changed in place
 	n.mu.Unlock()
+	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
 	// Hand the row agents to the pass so per-row transcript lookup can skip the TRAE probe for non-TRAE rows.
 	if pass != nil {
@@ -108,7 +109,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	size := int(n.listRows.Load())
 	out := make([]proto.Session, 0, size+4) // room for a few new sessions; more regrow it once
 	seen := make(map[string]bool, size)
-	livePanes := map[string]bool{} // panes whose screens are read for a dialog
+	cursorLinked := map[string]string{} // cursor-cli-<uuid> -> the pane row running it (cursor_pane.go)
+	livePanes := map[string]bool{}      // panes whose screens are read for a dialog
 	liveBusyAgy := map[string]bool{}
 	now := time.Now()
 	paneDeadline := now.Add(n.codexHomeListBudget())
@@ -309,6 +311,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
 			}
 		}
+		// A live Claude that worked with no transcript found: once it has for long, its page says so (transcript_missing.go).
+		n.missingTranscripts.observe(id, !onList[id] && claudeWorked(a.Agent, a.AgentStatus) && rolloutPath == "", now)
 		if codexPaneHome != "" && pass.homeUnavailable(codexPaneHome) {
 			emitUnavailableCodex()
 			continue
@@ -387,6 +391,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					caps.QueueSendNow = proto.Bool(true)
 				}
 				s.Capabilities = caps
+			}
+			if a.Agent == cursorAgent {
+				n.decorateCursorPane(&s, id, a, seen, cursorLinked) // its linked conversation (cursor_pane.go)
 			}
 			hasRuntimeRow := false
 			var companionPreview agyPreview
@@ -536,7 +543,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
 	out = n.runtimes.appendSessions(out)
-	out = out[:from+len(n.boundQuietAgyAssistants(out[from:], now))] // filtered in place (agyassistants_bound.go)
+	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agyassistants_bound.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
@@ -552,8 +559,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if seen[s.SessionID] {
 			continue
 		}
-		n.decorateState(s, false)
-		isAssistant := n.runtimeAssistant(s.SessionID)
+		st, _ := n.decorateState(s, false)
+		isAssistant := n.runtimeAssistantIn(s.SessionID, pass)
 		if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
 			if m := n.assistantModeOf(s.SessionID); m != "" {
 				s.PermissionMode = m
@@ -598,9 +605,16 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
+					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
+					// The switch suppresses only this transcript-derived step overlay, never activity supplied by the
+					// companion itself. With no step to show, that companion activity stays as it was.
+					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable && u.turn.activity != "" && !n.live.agyOff.Load() {
+						n.applyAgyActivity(s, u.turn)
+					}
 				}
 			}
 		}
+		n.runtimeRewindCaps(s, st, isAssistant, pass)
 		seen[s.SessionID] = true
 		if j != i {
 			out[j] = *s
@@ -649,9 +663,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// omp's stopped sessions (ompdisk.go)
 	out = append(out, n.ompOfflineRows(seen)...)
+	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
+	// and the ones a Cursor pane runs are seen already.
+	n.cursorPanes.setLinked(cursorLinked)
+	out = append(out, n.cursorOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
-		n.markStopped(&out[i]) // read-only (stopped.go, #4754)
+		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)
 	}
 	// Fileless compaction-done snapshots are the last-resort rows: the first-turn overflow heal removed the only
 	// JSONL and started no replacement process, so at settle time no real source has a row for the id and the
@@ -716,6 +734,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 			}
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
+			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
+				clearForkCap(s)
+			}
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -733,7 +754,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	out = out[:j]
 	n.nameAgyAliases(out, agyConversations) // the ids an agy conversation went by, on the row listing it (agyaliases.go)
 	n.markAgyStopped(out, agyRuntimeIDs)    // and one the user closed, stopped by them (agystopped.go)
-	n.markAgyExited(out)                    // and one whose agy CLI exited outside Persona, offline (agyexited.go)
+	n.markAgyExitedIn(out, pass)            // and one whose agy CLI exited outside Persona, offline (agyexited.go)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
 	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
 		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
@@ -781,6 +802,7 @@ func settleDownstreamArchived(s *proto.Session) {
 	s.Archived = true
 	s.Asks, s.AsksRead = "", true
 	s.CanFork = false
+	clearForkCap(s)
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts
@@ -875,7 +897,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 			classifyTaskTurnFailure(s)
 		}
 		if managesModel {
-			model := st.Model
+			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
+			// else the start's, never what a gateway's replies report (the apps' model pill names this one, #26534)
+			model := cmp.Or(n.pickedModel(s.SessionID), st.Model)
 			s.RequestedModel = &model
 		}
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
@@ -884,6 +908,12 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		n.restoreSessionCwd(s, st)
 		if st.IsSubagent && !s.Assistant {
 			n.applySubagentState(s, st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin)
+		}
+	} else if managesModel && n.state != nil {
+		if raw, exists := n.state.get(s.SessionID); exists && raw.ExternalResume && raw.Launcher == "" {
+			if model := cmp.Or(n.pickedModel(s.SessionID), raw.Model); model != "" {
+				s.RequestedModel = &model
+			}
 		}
 	}
 	return st, ok
@@ -969,7 +999,18 @@ func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origi
 }
 
 func snippet(s string) string {
-	const most = 200
+	return snippetLimit(s, 200)
+}
+
+// approvalContextText is the assistant's explanation attached to a permission card as its background. It keeps
+// more of the message than the one-line preview (the card folds the rest), but stays bounded for the wire and store.
+func approvalContextText(last string) string {
+	return snippetLimit(last, approvalContextMaxRunes)
+}
+
+const approvalContextMaxRunes = 1200
+
+func snippetLimit(s string, most int) string {
 	s = wire.AssistantCardText(s)
 	// One pass instead of strings.Fields, Join and []rune over the whole reply: runs of white space become one space,
 	// leading and trailing space go, and the walk stops once there is more than most runes to show.

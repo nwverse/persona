@@ -19,13 +19,18 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -63,6 +68,15 @@ func replyJSON(t *testing.T, v any) json.RawMessage {
 	}
 	return b
 }
+
+const (
+	snapshotTaskLimit     = livesnapshot.TaskLimit
+	snapshotOpenTodoLimit = livesnapshot.OpenTodoLimit
+)
+
+var scopeSnapshot = livesnapshot.Scope
+
+func fitSnapshot(s prompts.Snapshot) string { return livesnapshot.Fit(s, snapshotBudget) }
 
 // bigSnapshot fills every section the snapshot can carry, in Chinese as the real one is (a character is three bytes,
 // the budget counts characters), with lines as long as the sources let them be (#3203).
@@ -1920,7 +1934,7 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 const routeText = "There's an issue with the selected model (model-a). It may not exist or you may not have access to it."
 
 // getReadiness is GET /api/v1/assistant/readiness (query: its query string) as the hub relays it, in lang.
-func getReadiness(t *testing.T, s *Service, query, lang string) Readiness {
+func getReadiness(t *testing.T, s *Service, query, lang string) readiness.Readiness {
 	t.Helper()
 	header := map[string][]string{}
 	if lang != "" {
@@ -1934,14 +1948,14 @@ func getReadiness(t *testing.T, s *Service, query, lang string) Readiness {
 	if res.Status != 200 {
 		t.Fatalf("readiness: %d %s", res.Status, res.Body)
 	}
-	var out Readiness
+	var out readiness.Readiness
 	if err := json.Unmarshal(res.Body, &out); err != nil {
 		t.Fatalf("readiness: %s", res.Body)
 	}
 	return out
 }
 
-func readinessStep(t *testing.T, r Readiness, id string) ReadinessStep {
+func readinessStep(t *testing.T, r readiness.Readiness, id string) readiness.ReadinessStep {
 	t.Helper()
 	for _, st := range r.Steps {
 		if st.ID == id {
@@ -1949,7 +1963,7 @@ func readinessStep(t *testing.T, r Readiness, id string) ReadinessStep {
 		}
 	}
 	t.Fatalf("no step %s in %+v", id, r.Steps)
-	return ReadinessStep{}
+	return readiness.ReadinessStep{}
 }
 
 // readyMachine is a hub with the assistant's machine "server" on Claude Code 2.1.308, its main conversation m1.
@@ -2196,6 +2210,35 @@ func stopHolds(t *testing.T, s *Service) {
 			tm.Stop()
 			delete(b.holds, id)
 		}
+	})
+}
+
+// quiesceRelaysBeforeRestore, at the test's end, waits for s's relay drains to end and stops the timers they and the test
+// armed (holds), so no drain of s runs on into the package vars a later cleanup or test writes.
+func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
+	t.Helper()
+	t.Cleanup(func() {
+		waitFor(t, "relay drains to finish", func() bool {
+			s.relays.mu.Lock()
+			defer s.relays.mu.Unlock()
+			for id, timer := range s.relays.holds {
+				if timer != nil {
+					timer.Stop()
+				}
+				delete(s.relays.holds, id)
+			}
+			for _, active := range s.relays.draining {
+				if active {
+					return false
+				}
+			}
+			for _, count := range s.relays.drainActive {
+				if count > 0 {
+					return false
+				}
+			}
+			return true
+		})
 	})
 }
 
@@ -2678,4 +2721,80 @@ func titleInputForTest(user, reply, hint string) prompts.SessionTitleInput {
 func elapse(d time.Duration) {
 	<-time.After(d)
 	synctest.Wait()
+}
+
+// The switch book's names (internal/assistant/convswitch) as the root's direction-machine test still spells them,
+// which keeps that test's file as it is.
+
+// conversationsSwitchArgs is a batch switch's arguments (convswitch.ConversationsSwitchArgs).
+type conversationsSwitchArgs convswitch.ConversationsSwitchArgs
+
+// validate trims a's fields and checks them (convswitch.ValidateArgs).
+func (a *conversationsSwitchArgs) validate(status bool) error {
+	return convswitch.ValidateArgs((*convswitch.ConversationsSwitchArgs)(a), status)
+}
+
+// conversationSwitchReport is a batch's report (convswitch.ConversationSwitchReport).
+type conversationSwitchReport = convswitch.ConversationSwitchReport
+
+// conversationSwitchReady is an item that can switch now (convswitch.Ready).
+const conversationSwitchReady = convswitch.Ready
+
+// conversationSwitchSummary is what the owner confirms for items (convswitch.SwitchSummary).
+func conversationSwitchSummary(items []convswitch.ConversationSwitchItem, a conversationsSwitchArgs) string {
+	return convswitch.SwitchSummary(items, convswitch.ConversationsSwitchArgs(a))
+}
+
+// toneTestHost is a tone cards Host and store over one fixed set, for the tone card tests: only what resolving a place
+// reads.
+type toneTestHost struct {
+	tonecards.Host
+	tonecards.Sets
+	set assistantwire.ToneSet
+}
+
+func (h toneTestHost) Store() tonecards.Sets                                  { return h }
+func (h toneTestHost) Now() time.Time                                         { return time.Now() }
+func (h toneTestHost) Owner(context.Context) string                           { return "" }
+func (h toneTestHost) AssistantName(context.Context) string                   { return "" }
+func (h toneTestHost) Lang(context.Context) assistantwire.ToneLang            { return assistantwire.ToneLangEN }
+func (h toneTestHost) Current(context.Context) (assistantwire.ToneSet, error) { return h.set, nil }
+
+// The sentinel cards: one bound to the owner audience, one to the public professional setting (and more bindings).
+const ownerSentinel, outwardSentinel = "TONE-SENTINEL-owner-7f3a", "TONE-SENTINEL-outward-7f3a"
+
+func storeToneSentinels(s *Service, more ...assistantwire.ToneBinding) {
+	card := func(id, rules string) assistantwire.ToneCard {
+		return assistantwire.ToneCard{ID: assistantwire.ToneCardID(id), Version: 1, Name: id, Rules: rules, Source: assistantwire.ToneCardSourceHandWritten}
+	}
+	s.rulebooksComponent.tone.Store(tonecards.New(toneTestHost{set: assistantwire.ToneSet{Revision: 1,
+		Cards: []assistantwire.ToneCard{card("tc_00000000000000b1", ownerSentinel), card("tc_00000000000000b2", outwardSentinel)},
+		Bindings: append([]assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000b1"},
+			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000b2"}}, more...)}}))
+	s.ownerstyle().SetTone(s.tonecards().Resolve) // the owner style chain resolves with these, made before or after
+}
+
+// styleFleet has s's nodes take style_instructions, machine's node list the assistant conversations in its directory,
+// and the sentinel cards stored.
+func styleFleet(s *Service, machine string, list ...proto.Session) *fleetDevs {
+	fd := newFleetDevs()
+	fd.add(machine, machine)
+	s.devs = &styleNodes{fleetDevs: fd}
+	m, _ := s.fleetMachine(machine)
+	for i := range list {
+		list[i].Cwd, list[i].Assistant = m.assistantCwd(), true
+	}
+	fd.setSessions(machine, list)
+	storeToneSentinels(s)
+	return fd
+}
+
+// styleNodes are nodes that take style_instructions unless old.
+type styleNodes struct {
+	*fleetDevs
+	old atomic.Bool
+}
+
+func (d *styleNodes) NodeAnnounced(_, capability string) bool {
+	return !d.old.Load() && capability == nodeproto.AssistantStyleInstructions
 }

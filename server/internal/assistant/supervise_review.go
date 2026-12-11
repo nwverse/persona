@@ -119,10 +119,11 @@ type taskReviewArgs struct {
 	// conclusion card or push, its decision card closed as superseded (never recorded as the owner's choice).
 	WithdrawNeedsUser bool `json:"withdraw_needs_user"`
 	// parked (parked.go): until when it waits (a duration or a time; reason says for what), and on what kind of thing.
-	Until     string         `json:"until"`
-	WaitingOn string         `json:"waiting_on"`
-	Evidence  *ParkEvidence  `json:"evidence"`
-	Findings  *findingReview `json:"findings_review"`
+	Until      string         `json:"until"`
+	WaitingOn  string         `json:"waiting_on"`
+	Evidence   *ParkEvidence  `json:"evidence"`
+	RecheckURL *string        `json:"recheck_url_if_approval_required,omitempty"`
+	Findings   *findingReview `json:"findings_review"`
 }
 
 // taskReviewCall is a task_review call that passed every check which needs no data: the arguments read, the owner's
@@ -231,6 +232,8 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 			return taskReviewCall{}, err
 		}
 		park = p
+	} else if a.RecheckURL != nil {
+		return taskReviewCall{}, errors.New("recheck_url_if_approval_required applies to parked only")
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
@@ -401,7 +404,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if parkDelayConsent {
 		// An internal date delay is not admitted silently. Turn this same call into a needs_user consent decision;
 		// the original park is kept on the review and appended only after the owner explicitly agrees.
-		decision = parkDelayDecisionForLang(s.botLang(ctx), park, s.location(ctx))
+		loc := s.location(ctx)
+		plan, _ := s.loadPlan(ctx, t.PlanID)
+		decision = parkDelayDecisionForLang(s.botLang(ctx), park, committedDue(t, plan, loc), loc)
 		decided = true
 		verdict = reviewNeedsUser
 		checkSource = parkDelayCheck
@@ -527,11 +532,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
-		if park.Evidence != nil && park.Evidence.Watch != nil {
-			ask := parkWatchAsk{Todo: t, Session: self, Target: park.Evidence.Target, Wake: park.Evidence.Wake, Reason: park.Reason}
-			if err := s.approveParkWatch(ctx, ask, park.Evidence.Watch); err != nil {
-				return "", err
-			}
+		ask := parkWatchAsk{Todo: t, Session: self}
+		if err := s.approveParkWatchOrRecheck(ctx, ask, &park, a.RecheckURL, park.Evidence.Target, a.Until); err != nil {
+			return "", err
 		}
 		if park.Evidence != nil && park.Evidence.WakeOn != nil {
 			var sentAt time.Time
@@ -670,7 +673,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if cur.DoneAt != nil {
 					return true
 				}
-				if verdict == reviewAccepted && !a.UserCheck && (cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || !ownerDelivery.current(s, cur)) {
+				if verdict == reviewAccepted && !a.UserCheck &&
+					(cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || cur.Audience != t.Audience || !ownerDelivery.current(s, cur)) {
 					ownerResultChanged = true
 					return false
 				}
@@ -1187,6 +1191,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if !background {
 			ans += s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewParked)
 		}
+		if park.Evidence.isScheduledRecheck() {
+			return watchRecheckAnswer(t.ID, park.Until, assistantwire.WaitRecheckParked, ans), nil
+		}
 		return ans, nil
 	}
 	s.clearBacklogHintForTask(self, t.ID)
@@ -1538,8 +1545,13 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 }
 
 // pickTaskAgent is the agent of a task that most needs what is sent to it: one waiting for the user, then working,
-// then done unseen, then the latest.
+// then done unseen, then the latest. No agent picks no agent: every caller lists a task's agents and checks the list
+// before sending, and one that cannot must get the zero Session — an index past the end here reaches a background
+// goroutine with no recover, which takes the whole manager down with it (#27079).
 func pickTaskAgent(agents []proto.Session) proto.Session {
+	if len(agents) == 0 {
+		return proto.Session{}
+	}
 	rank := map[string]int{proto.StateNeedsYou: 0, proto.StateWorking: 1, proto.StateUnread: 2}
 	list := slices.Clone(agents)
 	sort.SliceStable(list, func(i, j int) bool {
@@ -1642,7 +1654,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 				return nil
 			}
 		}
-		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text}, nil); err != nil {
+		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.TaskInputSource(cmp.Or(t.Origin, supervisorOf(t)), text)}, nil); err != nil { // Persona's words, not the owner typing there (#28883)
 			return err
 		}
 		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,

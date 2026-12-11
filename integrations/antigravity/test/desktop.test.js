@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { PACKAGES, packageHash, readShipped, storeVersion } from '../../runtime-sdk/index.js'
+import { PACKAGES, RpcError, packageHash, readShipped, storeVersion } from '../../runtime-sdk/index.js'
 import { startFakeNode, until as waitUntil } from '../../runtime-sdk/testing/fake-node.js'
 import { conversationRpc, createDesktopRuntime, extractModelEntries, resolveModel, rpc, findHub } from '../lib/desktop.js'
 import { cleanUserText } from '../lib/map.js'
@@ -2028,4 +2028,1116 @@ test('desktop clears stale archivedIds when a conversation is unarchived directl
   }]
   const resolved = await node.peer.call('session.resolve_call', { kind: 'cli', tool_name: 'web_publish' })
   assert.deepEqual(resolved, { session_id: sessionId, matches: 1 })
+})
+
+test('listHistory filters deleted/probe conversations, deduplicates mixed-case UUIDs, and preserves recentlyCreated cwd (#27476)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-history-filter-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const nowIso = new Date().toISOString()
+
+  const probeId = '11111111-1111-4222-8333-111111111111'
+  const deletedTopId = '22222222-1111-4222-8333-222222222222'
+  const deletedStateId = '33333333-1111-4222-8333-333333333333'
+  const archivedId = '44444444-1111-4222-8333-444444444444'
+  const mixedDiskId = 'bbbbbbbb-1111-4222-8333-444444444444'
+  const mixedHubId = mixedDiskId.toUpperCase()
+  const mixedTrajId = 'BbBbBbBb-1111-4222-8333-444444444444'
+  const freshId = 'eeeeeeee-1111-4222-8333-eeeeeeeeeeee'
+
+  // Put brain/<uuid> dirs on disk for probe, deleted, archived, and lowercase mixed-case conversation.
+  for (const id of [probeId, deletedTopId, deletedStateId, archivedId, mixedDiskId]) {
+    mkdirSync(join(dir, 'brain', id), { recursive: true })
+  }
+
+  let deleteFreshOnHub = false
+  const workspaceCwd = '/tmp/desktop-custom-workspace'
+  const mixedWorkspaceCwd = '/tmp/desktop-mixed-case-ws'
+
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5301, httpPort: 51237, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListConversations') {
+        const conversations = [
+          { id: probeId, metadata: { createTime: nowIso, tags: ['persona-probe'] }, annotations: { title: 'Probe' }, state: { updateTime: nowIso } },
+          { id: deletedTopId, deleted: true, metadata: { createTime: nowIso }, annotations: { title: 'Deleted Top' }, state: { updateTime: nowIso } },
+          { id: deletedStateId, metadata: { createTime: nowIso }, annotations: { title: 'Deleted State' }, state: { deleted: true, updateTime: nowIso } },
+          { id: archivedId, metadata: { createTime: nowIso }, annotations: { title: 'Kept Archived', archived: true }, state: { updateTime: nowIso } },
+          { id: mixedHubId, metadata: { createTime: nowIso }, annotations: { title: 'Hub Enriched Title', archived: true }, state: { updateTime: nowIso } },
+        ]
+        if (deleteFreshOnHub) {
+          conversations.push({ id: freshId.toUpperCase(), deleted: true, metadata: { createTime: nowIso }, state: { updateTime: nowIso } })
+        }
+        return { conversations }
+      }
+      if (method === 'CreateConversation') {
+        return {
+          conversation: {
+            id: freshId,
+            metadata: { createTime: nowIso },
+            annotations: { title: params?.title || 'Fresh Session' },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'ListModels') return { models: [] }
+      return {}
+    },
+    call: async (_hub, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [mixedTrajId]: {
+              summary: 'Traj Summary',
+              lastModifiedTime: nowIso,
+              stepCount: 7,
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file://' + mixedWorkspaceCwd }],
+            },
+          },
+        }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  // Start a fresh session in a custom workspace; it stays in recentlyCreated (not on disk / not in ListConversations).
+  await node.peer.call('session.start', { cwd: workspaceCwd, title: 'Fresh Session' })
+
+  const hist = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 50,
+  })
+  const rows = hist.rows
+  const idsLower = rows.map(r => r.session_id.toLowerCase())
+
+  // 1. Deleted and persona-probe conversations must be excluded even though brain/<uuid> dirs exist on disk.
+  assert.ok(!idsLower.includes('desktop-agy-' + probeId), 'probe conversation leaked into sessions.history')
+  assert.ok(!idsLower.includes('desktop-agy-' + deletedTopId), 'deleted conversation leaked into sessions.history')
+  assert.ok(!idsLower.includes('desktop-agy-' + deletedStateId), 'state.deleted conversation leaked into sessions.history')
+
+  // Archived conversations stay in history marked archived: true.
+  const archivedRow = rows.find(r => r.session_id === 'desktop-agy-' + archivedId)
+  assert.ok(archivedRow, 'archived conversation should remain in sessions.history')
+  assert.equal(archivedRow.archived, true)
+
+  // 2. Mixed-case UUID across brain/<uuid>, hub ListConversations, and trajectories must deduplicate and enrich.
+  const mixedRows = rows.filter(r => r.session_id.toLowerCase() === 'desktop-agy-' + mixedDiskId)
+  assert.equal(mixedRows.length, 1, `expected 1 deduplicated row for mixed-case UUID, got ${mixedRows.length}`)
+  assert.equal(mixedRows[0].session_id, 'desktop-agy-' + mixedDiskId)
+  assert.equal(mixedRows[0].title, 'Hub Enriched Title')
+  assert.equal(mixedRows[0].archived, true)
+  assert.equal(mixedRows[0].cwd, mixedWorkspaceCwd)
+  assert.equal(mixedRows[0].rev, 7)
+
+  // 3. recentlyCreated fallback must preserve sessionMeta.cwd instead of hardcoding homedir().
+  const freshRow = rows.find(r => r.session_id === 'desktop-agy-' + freshId)
+  assert.ok(freshRow, 'recentlyCreated session missing from sessions.history')
+  assert.equal(freshRow.cwd, workspaceCwd)
+  assert.equal(freshRow.space_id, workspaceCwd)
+  assert.equal(freshRow.space_name, 'desktop-custom-workspace')
+
+  // 4. If a recentlyCreated conversation is deleted on the hub (even with different UUID case), exclude it too.
+  deleteFreshOnHub = true
+  const histAfterDelete = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 50,
+  })
+  assert.ok(
+    !histAfterDelete.rows.some(r => r.session_id.toLowerCase() === 'desktop-agy-' + freshId),
+    'deleted recentlyCreated conversation leaked into sessions.history',
+  )
+})
+
+test('follow-up send honors explicit model and effort overrides without mutating cached userConfig (#28020)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-send-override-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const cascadeId = '12121212-3434-4567-89ab-121212121212'
+  const sessionId = 'desktop-agy-' + cascadeId
+  const nowIso = new Date().toISOString()
+
+  const previousUserConfig = {
+    plannerConfig: {
+      requestedModel: { model: 'gemini-4-neon-high' },
+      keepFlag: true,
+    },
+  }
+  const sent = []
+  let failStepsTooLarge = false
+  let listModelsCalls = 0
+
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5401, httpPort: 51241, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: [{
+            id: cascadeId,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Follow-up Override' },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          }],
+        }
+      }
+      if (method === 'ListModels') {
+        listModelsCalls += 1
+        return {
+          models: [
+            { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', default: true },
+            { id: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+            { id: 'pro', displayName: 'Antigravity Pro (Auto)' },
+          ],
+        }
+      }
+      return {}
+    },
+    call: async (_hub, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [cascadeId]: {
+              summary: 'Follow-up Override',
+              lastModifiedTime: nowIso,
+              stepCount: 2,
+              lastUserInputStepIndex: 0,
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (failStepsTooLarge) throw new Error('message larger than max')
+        return { steps: [{ userInput: { userConfig: previousUserConfig } }] }
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sent.push(structuredClone(body))
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+  await waitUntil('session listed', () => node.last('runtime.sessions')?.sessions?.some(s => s.session_id === sessionId))
+
+  // 1. Explicit display-name model + effort on follow-up loads catalog on demand and overrides requestedModel without mutating previousUserConfig.
+  await node.peer.call('session.send', {
+    session_id: sessionId,
+    text: 'switch to low',
+    model: 'Gemini 4 Neon (High)',
+    effort: 'low',
+  })
+  assert.equal(listModelsCalls, 1, 'send should discover Desktop catalog on demand for display-name/effort overrides')
+  assert.deepEqual(sent.at(-1).cascadeConfig, {
+    plannerConfig: {
+      requestedModel: { model: 'gemini-4-neon-low' },
+      keepFlag: true,
+    },
+  })
+  assert.equal(previousUserConfig.plannerConfig.requestedModel.model, 'gemini-4-neon-high', 'previousUserConfig must not be mutated in place')
+
+  // 2. When GetCascadeTrajectorySteps fails with too-large and send falls back to meta.lastUserConfig, explicit effort-only still overrides requestedModel.
+  failStepsTooLarge = true
+  await node.peer.call('session.send', {
+    session_id: sessionId,
+    text: 'back to high',
+    effort: 'high',
+  })
+  assert.deepEqual(sent.at(-1).cascadeConfig, {
+    plannerConfig: {
+      requestedModel: { model: 'gemini-4-neon-high' },
+      keepFlag: true,
+    },
+  })
+
+  // 3. Plain follow-up without model/effort preserves the cached cascadeConfig.
+  await node.peer.call('session.send', {
+    session_id: sessionId,
+    text: 'plain follow-up',
+  })
+  assert.deepEqual(sent.at(-1).cascadeConfig, {
+    plannerConfig: {
+      requestedModel: { model: 'gemini-4-neon-high' },
+      keepFlag: true,
+    },
+  })
+})
+
+test('listSessions deduplicates mixed-case UUIDs and archive clears lowercase verifiedActive and pending waitingAsks (#28020)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-mixed-archive-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const upperId = 'AAAAAAAA-1111-4222-8333-444444444444'
+  const lowerId = upperId.toLowerCase()
+  const nowIso = new Date().toISOString()
+  mkdirSync(join(dir, 'brain', lowerId, '.system_generated', 'logs'), { recursive: true })
+  writeFileSync(join(dir, 'brain', lowerId, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Canonical transcript check' }) + '\n')
+  let archived = false
+  let omitFromList = false
+  let releaseBlockedList = null
+  let blockList = false
+  const updateCalls = []
+
+  const waitingStep = {
+    stepIndex: 1,
+    step: {
+      status: 'CORTEX_STEP_STATUS_WAITING',
+      requestedInteraction: { runCommand: {} },
+      runCommand: { commandLine: 'rm -rf /tmp/demo' },
+    },
+  }
+
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5402, httpPort: 51242, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListConversations') {
+        if (blockList) await new Promise(resolve => { releaseBlockedList = resolve })
+        if (omitFromList) return { conversations: [] }
+        return {
+          conversations: [{
+            id: upperId,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Mixed Case', archived },
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso },
+          }],
+        }
+      }
+      if (method === 'GetConversation') {
+        return {
+          conversation: {
+            id: upperId,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Mixed Case', archived },
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'UpdateConversation') {
+        updateCalls.push(params)
+        if (params?.annotations?.archived === true) archived = true
+        return {}
+      }
+      if (method === 'ListModels') return { models: [] }
+      return {}
+    },
+    call: async (_hub, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [lowerId]: {
+              summary: 'Mixed Case',
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              lastModifiedTime: nowIso,
+              stepCount: 2,
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///tmp/mixed-ws' }],
+              waitingSteps: [waitingStep],
+            },
+          },
+        }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  let releaseAsk
+  node.resolve = () => new Promise(resolve => { releaseAsk = resolve })
+
+  await runtime.start()
+  await node.ready
+
+  // Verify stores lowerId in verifiedActive while ListConversations returns upperId and trajectories return lowerId.
+  const verified = await node.peer.call('session.verify', { session_id: 'desktop-agy-' + upperId })
+  assert.equal(verified.active, true)
+
+  await runtime.pushNow()
+  await waitUntil('single deduplicated mixed-case session listed with waiting ask', () => {
+    const rows = node.last('runtime.sessions')?.sessions || []
+    return rows.length > 0 && node.asked.length === 1
+  })
+  const rows = node.last('runtime.sessions').sessions
+  assert.equal(rows.length, 1, `expected 1 deduplicated session, got ${rows.map(r => r.session_id).join(', ')}`)
+  assert.equal(rows[0].session_id, 'desktop-agy-' + lowerId, 'mixed-case row must emit canonical lowercase session_id')
+  assert.equal(rows[0].cwd, '/tmp/mixed-ws', 'case-mismatched trajectory workspace cwd should enrich listed row')
+  const itemsRes = await node.peer.call('session.items', { session_id: rows[0].session_id })
+  assert.equal(itemsRes.items[0]?.text, 'Canonical transcript check')
+  const card = node.asked[0]
+  assert.equal(card.session_id, 'desktop-agy-' + lowerId)
+
+  // Archive using canonical lowercase session_id: must send retained hub ID to UpdateConversation,
+  // cancel pending ask immediately before listSessions completes, and clear lowercase verifiedActive.
+  omitFromList = true
+  blockList = true
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + lowerId })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: upperId, annotations: { archived: true } })
+  await waitUntil('pending ask cancelled immediately on archive', () => node.last('interaction.cancel')?.id === card.id)
+  releaseAsk?.({ dismiss: true })
+  blockList = false
+  releaseBlockedList?.()
+  await waitUntil('archived mixed-case session removed', () => (node.last('runtime.sessions')?.sessions?.length ?? 1) === 0)
+})
+
+test('start, listHistory, exclusion probe, rename, and unarchive canonicalize mixed-case hub IDs (#28049)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-canonical-all-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const createdUpper = 'BBBBBBBB-1111-4222-8333-444444444444'
+  const createdLower = createdUpper.toLowerCase()
+  const directArchivedUpper = 'DDDDDDDD-1111-4222-8333-444444444444'
+  const directArchivedLower = directArchivedUpper.toLowerCase()
+  const archivedHubUpper = 'CCCCCCCC-1111-4222-8333-444444444444'
+  const archivedHubLower = archivedHubUpper.toLowerCase()
+  const nowIso = new Date().toISOString()
+
+  let directArchivedInDesktop = false
+  let archivedHubArchived = true
+  const getConvIds = []
+  const updateCalls = []
+
+  const runtime = createDesktopRuntime({
+    dir,
+    home: '/workspace/home',
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5409, httpPort: 51249, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListModels') return { models: [{ id: 'pro', displayName: 'Pro', default: true }] }
+      if (method === 'CreateConversation') {
+        return {
+          conversation: {
+            id: createdUpper,
+            metadata: { createTime: nowIso },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'ListConversations') {
+        const list = []
+        if (!directArchivedInDesktop) {
+          list.push({
+            id: directArchivedUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Direct Archive Target', archived: false },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          })
+        }
+        if (params?.includeArchived || !archivedHubArchived) {
+          list.push({
+            id: archivedHubUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: 'Hub History Row', archived: archivedHubArchived },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          })
+        }
+        return { conversations: list }
+      }
+      if (method === 'GetConversation') {
+        getConvIds.push(params?.conversationId)
+        // Strict case-sensitive hub: only the original uppercase ID succeeds.
+        if (params?.conversationId === directArchivedUpper) {
+          return {
+            conversation: {
+              id: directArchivedUpper,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Direct Archive Target', archived: directArchivedInDesktop },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        if (params?.conversationId === archivedHubUpper) {
+          return {
+            conversation: {
+              id: archivedHubUpper,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Hub History Row', archived: archivedHubArchived },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        throw new Error('conversation not found for non-hub casing: ' + params?.conversationId)
+      }
+      if (method === 'UpdateConversation') {
+        updateCalls.push(params)
+        if (params?.conversationId === archivedHubUpper && params?.annotations?.archived === false) {
+          archivedHubArchived = false
+        }
+        return {}
+      }
+      return {}
+    },
+    call: async (_hub, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [directArchivedLower]: { summary: 'Direct Archive Target', lastModifiedTime: nowIso, stepCount: 3 },
+          },
+        }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  // Seed convIds with directArchivedUpper via initial ListConversations.
+  await runtime.pushNow()
+  await waitUntil('direct-archive target listed with canonical lowercase id', () =>
+    (node.last('runtime.sessions')?.sessions || []).some(r => r.session_id === 'desktop-agy-' + directArchivedLower))
+
+  // 1. start() canonicalizes mixed-case hub ID, retains hub casing for UpdateConversation, and keeps sessionMeta/recentlyCreated aligned with listSessions().
+  const started = await node.peer.call('session.start', {
+    cwd: '/workspace/project-alpha',
+    title: 'Initial Title',
+    model: 'pro',
+  })
+  assert.equal(started.session.session_id, 'desktop-agy-' + createdLower)
+
+  await runtime.pushNow()
+  await waitUntil('started session listed with canonical lowercase id and preserved meta', () => {
+    const rows = node.last('runtime.sessions')?.sessions || []
+    return rows.some(r => r.session_id === 'desktop-agy-' + createdLower)
+  })
+  const listed = node.last('runtime.sessions').sessions.find(r => r.session_id === 'desktop-agy-' + createdLower)
+  assert.equal(listed.cwd, '/workspace/project-alpha')
+  assert.equal(listed.started_by_persona, true)
+  assert.equal(listed.model, 'pro')
+
+  // Rename using uppercase or lowercase session_id sends retained hub ID and updates cached meta/recentlyCreated.
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + createdUpper, title: 'Renamed Title' })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: createdUpper, annotations: { title: 'Renamed Title' } })
+  await runtime.pushNow()
+  await waitUntil('renamed title reflected in listSessions', () =>
+    node.last('runtime.sessions')?.sessions?.some(r => r.session_id === 'desktop-agy-' + createdLower && r.title === 'Renamed Title'))
+
+  // 2. Archived directly in Desktop (omitted from ListConversations, still in trajectories under lowerId):
+  // the conv === null GetConversation exclusion probe must use retained hub casing (directArchivedUpper) and exclude it.
+  directArchivedInDesktop = true
+  await runtime.pushNow()
+  await waitUntil('exclusion probe uses retained hub ID and filters directly archived session', () =>
+    getConvIds.includes(directArchivedUpper) &&
+    !(node.last('runtime.sessions')?.sessions || []).some(r => r.session_id === 'desktop-agy-' + directArchivedLower))
+
+  // 3. listHistory() emits canonical lowercase session_id for hub-only uppercase archived rows and retains convIds so unarchive() sends archivedHubUpper.
+  const hist = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 20,
+  })
+  const histRow = hist.rows.find(r => r.session_id === 'desktop-agy-' + archivedHubLower)
+  assert.ok(histRow, `expected lowercase history row, got ${hist.rows.map(s => s.session_id).join(', ')}`)
+  assert.equal(histRow.archived, true)
+
+  await node.peer.call('session.unarchive', { session_id: 'desktop-agy-' + archivedHubLower })
+  assert.deepEqual(updateCalls.at(-1), { conversationId: archivedHubUpper, annotations: { archived: false } })
+})
+
+test('desktop preserves hub cascadeId casing in send/interrupt/waiting/resolveCall, persists initial send model override, and canonicalizes disk brain IDs in listHistory (#28090)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-hub-casing-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t)
+  const mixedUpper = 'EEEEEEEE-1111-4222-8333-555555555555'
+  const mixedLower = mixedUpper.toLowerCase()
+  const freshUpper = 'FFFFFFFF-1111-4222-8333-666666666666'
+  const freshLower = freshUpper.toLowerCase()
+  const parentUpper = '99999999-1111-4222-8333-777777777777'
+  const parentLower = parentUpper.toLowerCase()
+  const childLower = '88888888-1111-4222-8333-888888888888'
+  const diskOnlyUpper = 'AAAAAAAA-9999-4222-8333-999999999999'
+  const diskOnlyLower = diskOnlyUpper.toLowerCase()
+  const nowIso = new Date().toISOString()
+
+  mkdirSync(join(dir, 'brain', diskOnlyUpper, '.system_generated', 'logs'), { recursive: true })
+  writeFileSync(
+    join(dir, 'brain', diskOnlyUpper, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Disk only mixed case' }) + '\n',
+  )
+
+  const stepCalls = []
+  const sendCalls = []
+  const cancelCalls = []
+  const interactCalls = []
+  let showWaiting = true
+  let showResolveCall = false
+
+  const waitingStep = {
+    stepIndex: 1,
+    step: {
+      status: 'CORTEX_STEP_STATUS_WAITING',
+      requestedInteraction: { runCommand: {} },
+      runCommand: { commandLine: 'echo hello' },
+    },
+  }
+
+  const runtime = createDesktopRuntime({
+    dir,
+    home: '/workspace/home',
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    hubCacheMs: 0,
+    discover: async () => ({ pid: 5410, httpPort: 51250, csrfToken: 'tok' }),
+    conversationCall: async (_hub, method, params) => {
+      if (method === 'ListModels') {
+        return {
+          models: [
+            { id: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', default: true },
+            { id: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+            { id: 'pro', displayName: 'Antigravity Pro (Auto)' },
+          ],
+        }
+      }
+      if (method === 'CreateConversation') {
+        return {
+          conversation: {
+            id: freshUpper,
+            metadata: { createTime: nowIso },
+            annotations: { title: params?.title || 'Fresh' },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+          },
+        }
+      }
+      if (method === 'ListConversations') {
+        return {
+          conversations: [
+            {
+              // Hub ConversationService returns lowercase while trajectories use uppercase.
+              id: mixedLower,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Mixed Traj' },
+              state: { runState: showWaiting || showResolveCall ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+            {
+              id: childLower,
+              metadata: { createTime: nowIso },
+              annotations: { title: 'Child' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          ],
+        }
+      }
+      if (method === 'GetConversation') {
+        if (params?.conversationId === freshUpper) {
+          return {
+            conversation: {
+              id: freshUpper,
+              metadata: { createTime: nowIso },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        if (params?.conversationId === mixedLower) {
+          return {
+            conversation: {
+              id: mixedLower,
+              metadata: { createTime: nowIso },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: nowIso },
+            },
+          }
+        }
+        throw new Error('not found: ' + params?.conversationId)
+      }
+      return {}
+    },
+    call: async (_hub, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [mixedUpper]: {
+              summary: 'Mixed Traj',
+              status: showWaiting || showResolveCall ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 2,
+              lastUserInputStepIndex: 0,
+            },
+            [parentUpper]: {
+              summary: 'Parent',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 1,
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/parent-project' }],
+            },
+            [childLower]: {
+              summary: 'Child',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: nowIso,
+              stepCount: 1,
+              trajectoryMetadata: { parentConversationId: parentUpper },
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        stepCalls.push(body.cascadeId)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong cascadeId casing: ' + body.cascadeId)
+        if (showResolveCall) {
+          return {
+            steps: [{
+              status: 'CORTEX_STEP_STATUS_RUNNING',
+              runCommand: { commandLine: '~/.persona/bin/persona-node tool web_publish \'{"title":"Case"}\'' },
+            }],
+          }
+        }
+        if (showWaiting) return { steps: [waitingStep] }
+        return {
+          steps: [{
+            userInput: {
+              userConfig: { plannerConfig: { requestedModel: { model: 'gemini-4-neon-high' } } },
+            },
+          }],
+        }
+      }
+      if (method === 'HandleCascadeUserInteraction') {
+        interactCalls.push(body)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong interaction cascadeId casing: ' + body.cascadeId)
+        showWaiting = false
+        return {}
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sendCalls.push(structuredClone(body))
+        return {}
+      }
+      if (method === 'CancelCascadeInvocation') {
+        cancelCalls.push(body.cascadeId)
+        if (body.cascadeId !== mixedUpper) throw new Error('wrong cancel cascadeId casing: ' + body.cascadeId)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  node.resolve = async () => ({ allow: true })
+
+  await runtime.start()
+  await node.ready
+
+  // 1. refreshWaiting uses uppercase hub cascadeId for GetCascadeTrajectorySteps and HandleCascadeUserInteraction,
+  // while keeping canonical lowercase session_id on the interaction card.
+  await waitUntil('waiting interaction handled with hub cascadeId casing', () => interactCalls.length === 1)
+  assert.equal(node.asked[0].session_id, 'desktop-agy-' + mixedLower)
+  assert.equal(interactCalls[0].cascadeId, mixedUpper)
+  assert.equal(interactCalls[0].interaction.trajectoryId, mixedUpper)
+
+  // 2. listSessions inherits parent cwd when parent trajectory key is uppercase.
+  await runtime.pushNow()
+  await waitUntil('child row listed with inherited parent cwd', () => {
+    const child = (node.last('runtime.sessions')?.sessions || []).find(s => s.session_id === 'desktop-agy-' + childLower)
+    return child?.cwd === '/workspace/parent-project'
+  })
+
+  // 3. send() and interrupt() preserve mixedUpper trajectory cascadeId.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + mixedLower, text: 'hello mixed' })
+  assert.equal(sendCalls.at(-1).cascadeId, mixedUpper)
+  await node.peer.call('session.interrupt', { session_id: 'desktop-agy-' + mixedLower })
+  assert.equal(cancelCalls.at(-1), mixedUpper)
+
+  // 4. resolveCall() matches trajectory under mixedUpper even when ListConversations returned mixedLower.
+  showResolveCall = true
+  const resolved = await node.peer.call('session.resolve_call', { kind: 'cli', tool_name: 'web_publish' })
+  assert.deepEqual(resolved, { session_id: 'desktop-agy-' + mixedLower, matches: 1 })
+  showResolveCall = false
+
+  // 5. Initial send() with explicit model/effort on a freshly created conversation uses freshUpper
+  // AND persists the overridden model in sessionMeta so listSessions reflects it immediately.
+  const started = await node.peer.call('session.start', { cwd: '/workspace/fresh', title: 'Fresh', model: 'pro' })
+  assert.equal(started.session.session_id, 'desktop-agy-' + freshLower)
+  await node.peer.call('session.send', {
+    session_id: 'desktop-agy-' + freshLower,
+    text: 'first prompt with override',
+    model: 'gemini-4-neon-high',
+    effort: 'low',
+  })
+  assert.equal(sendCalls.at(-1).cascadeId, freshUpper)
+  assert.equal(sendCalls.at(-1).cascadeConfig?.plannerConfig?.requestedModel?.model, 'gemini-4-neon-low')
+  await runtime.pushNow()
+  await waitUntil('fresh session reflects persisted initial send model override', () => {
+    const row = (node.last('runtime.sessions')?.sessions || []).find(s => s.session_id === 'desktop-agy-' + freshLower)
+    return row?.model === 'gemini-4-neon-low'
+  })
+
+  // 6. listHistory() emits canonical lowercase session_id for mixed-case brain/<UUID> directories on disk.
+  const hist = await node.peer.call('sessions.history', {
+    since: new Date(Date.now() - 86400e3).toISOString(),
+    until: new Date(Date.now() + 86400e3).toISOString(),
+    limit: 50,
+  })
+  assert.ok(
+    hist.rows.some(r => r.session_id === 'desktop-agy-' + diskOnlyLower),
+    `expected canonical lowercase session_id for mixed-case disk brain dir, got ${hist.rows.map(r => r.session_id).join(', ')}`,
+  )
+  assert.ok(
+    !hist.rows.some(r => r.session_id === 'desktop-agy-' + diskOnlyUpper),
+    'mixed-case disk brain dir must not emit non-canonical uppercase session_id',
+  )
+})
+
+test('concurrent refreshWaiting deduplicates asks without orphaning controllers, drops stale out-of-order responses, and aborts on archive (#28498)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-refresh-race-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cidA = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const cidB = 'bbbbbbbb-2222-4222-8222-222222222222'
+  const cidC = 'cccccccc-3333-4333-8333-333333333333'
+  const nowIso = new Date().toISOString()
+  const waitingStep = {
+    status: 'CORTEX_STEP_STATUS_WAITING',
+    requestedInteraction: { runCommand: {} },
+    runCommand: { commandLine: 'pwd' },
+  }
+  const doneStep = { status: 'CORTEX_STEP_STATUS_DONE' }
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    return { promise, resolve }
+  }
+  const node = await startFakeNode(t)
+  node.resolve = () => new Promise(() => {})
+
+  let activeCids = [cidA]
+  const gates = { [cidA]: [], [cidB]: [], [cidC]: [] }
+  const maxGates = { [cidA]: 2, [cidB]: 2, [cidC]: 1 }
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 0,
+    discover: async () => ({}),
+    conversationCall: async (_, method) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: activeCids.map(id => ({
+            id,
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso, summary: id },
+          })),
+        }
+      }
+      if (method === 'UpdateConversation') return {}
+      return {}
+    },
+    call: async (_, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: Object.fromEntries(activeCids.map(id => [id, {
+            trajectoryId: id,
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            lastModifiedTime: nowIso,
+            stepCount: 1,
+          }])),
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (gates[body.cascadeId].length < maxGates[body.cascadeId]) {
+          const g = deferred()
+          gates[body.cascadeId].push(g)
+          return await g.promise
+        }
+        return { steps: [waitingStep] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  // 1. Overlapping refreshWaiting across a node reconnect before waitingAsks has an entry for cidA:
+  //    both GetCascadeTrajectorySteps calls return the same waiting step,
+  //    yet only ONE ask card may be emitted and archiving must cancel it.
+  await runtime.start()
+  await node.ready
+  await waitUntil('first refreshWaiting in flight for cidA', () => gates[cidA].length >= 1)
+  node.peer.close()
+  await waitUntil('runtime reconnected and started second refreshWaiting for cidA', () => node.hellos >= 2 && gates[cidA].length >= 2)
+  gates[cidA][0].resolve({ steps: [waitingStep] })
+  gates[cidA][1].resolve({ steps: [waitingStep] })
+  await waitUntil('sessions pushed after concurrent refreshWaiting', () => node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidA))
+  await waitUntil('ask emitted for cidA', () => node.asked.length >= 1)
+  assert.equal(node.asked.length, 1, 'overlapping refreshWaiting must not emit duplicate asks or orphan the first controller')
+
+  // Archiving cidA must cancel the single ask (proving no orphaned controller).
+  const firstAskId = node.asked[0].id
+  activeCids = []
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + cidA })
+  await waitUntil('single ask cancelled on archive', () => node.all('interaction.cancel').some(c => c.id === firstAskId))
+  assert.equal(node.asked.length, 1)
+
+  // 2. Out-of-order refreshWaiting completion for cidB across reconnect:
+  //    newer call finishes first with waiting step; older call finishes second with stale done steps
+  //    and must NOT abort the ask created by the newer call.
+  activeCids = [cidB]
+  void runtime.pushNow()
+  await waitUntil('first refreshWaiting in flight for cidB', () => gates[cidB].length >= 1)
+  node.peer.close()
+  await waitUntil('second refreshWaiting in flight for cidB', () => node.hellos >= 3 && gates[cidB].length >= 2)
+  gates[cidB][1].resolve({ steps: [waitingStep] })
+  await waitUntil('ask emitted for cidB', () => node.asked.some(a => a.session_id === 'desktop-agy-' + cidB))
+  const cidBAskId = node.asked.find(a => a.session_id === 'desktop-agy-' + cidB).id
+  gates[cidB][0].resolve({ steps: [doneStep] })
+  await new Promise(r => setImmediate(r))
+  await new Promise(r => setImmediate(r))
+  assert.equal(node.all('interaction.cancel').some(c => c.id === cidBAskId), false, 'stale older refreshWaiting must not abort ask created by newer refreshWaiting')
+
+  // 3. Archive racing with in-flight refreshWaiting for cidC:
+  //    archive runs while GetCascadeTrajectorySteps is pending; when it resolves, ZERO asks may be created.
+  activeCids = [cidC]
+  const pc1 = runtime.pushNow()
+  await waitUntil('refreshWaiting in flight for cidC', () => gates[cidC].length >= 1)
+  activeCids = []
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + cidC })
+  gates[cidC][0].resolve({ steps: [waitingStep] })
+  await pc1
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidC), false, 'refreshWaiting resolved after archive must not create a stale ask')
+})
+
+test('offline transition and externally dropped sessions abort in-flight refreshWaiting queries before ask creation (#28698)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-pending-clear-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cidOffline = 'dddddddd-4444-4444-8444-444444444444'
+  const cidDropped = 'eeeeeeee-5555-4555-8555-555555555555'
+  const cidKeep = 'ffffffff-6666-4666-8666-666666666666'
+  const nowIso = new Date().toISOString()
+  const waitingStep = {
+    status: 'CORTEX_STEP_STATUS_WAITING',
+    requestedInteraction: { runCommand: {} },
+    runCommand: { commandLine: 'ls' },
+  }
+  const doneStep = { status: 'CORTEX_STEP_STATUS_DONE' }
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    return { promise, resolve }
+  }
+  const node = await startFakeNode(t)
+  node.resolve = () => new Promise(() => {})
+
+  let online = true
+  let sessionMode = { [cidOffline]: 'running' }
+  let gateSteps = { [cidOffline]: true, [cidDropped]: false, [cidKeep]: false }
+  const gates = { [cidOffline]: [], [cidDropped]: [], [cidKeep]: [] }
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    hubCacheMs: 0,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 0,
+    discover: async () => (online ? {} : null),
+    conversationCall: async (_, method) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: Object.entries(sessionMode).map(([id, mode]) => ({
+            id,
+            state: { runState: mode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: nowIso, summary: id },
+          })),
+        }
+      }
+      return {}
+    },
+    call: async (_, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: Object.fromEntries(Object.entries(sessionMode).map(([id, mode]) => [id, {
+            trajectoryId: id,
+            status: mode === 'running' ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+            lastModifiedTime: nowIso,
+            stepCount: 1,
+          }])),
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (gateSteps[body.cascadeId]) {
+          const g = deferred()
+          gates[body.cascadeId].push(g)
+          return await g.promise
+        }
+        return { steps: [doneStep] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  // 1. Desktop goes offline while refreshWaiting for cidOffline is in flight (before waitingAsks has cidOffline),
+  //    then returns online with cidOffline now IDLE (so the new pass skips GetCascadeTrajectorySteps and lists cidOffline).
+  //    When the stale pre-offline GetCascadeTrajectorySteps resolves, it must NOT emit a phantom ask.
+  await runtime.start()
+  await node.ready
+  await waitUntil('pre-offline refreshWaiting in flight for cidOffline', () => gates[cidOffline].length === 1)
+  online = false
+  node.peer.close()
+  await waitUntil('offline pass pushed empty sessions', () => node.hellos >= 2 && Array.isArray(node.last('runtime.sessions')?.sessions) && node.last('runtime.sessions').sessions.length === 0)
+  online = true
+  sessionMode = { [cidOffline]: 'idle' }
+  gateSteps[cidOffline] = false
+  node.peer.close()
+  await waitUntil('post-recovery idle session listed', () => node.hellos >= 3 && node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidOffline))
+  gates[cidOffline][0].resolve({ steps: [waitingStep] })
+  // Round-trip over the same socket so any phantom interaction.create queued before this response arrives at node.asked.
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + cidOffline, title: '' })
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidOffline), false, 'pre-offline refreshWaiting must be aborted on offline transition and not emit a phantom ask')
+
+  // 2. cidDropped is active and refreshWaiting is in flight (before waitingAsks has cidDropped).
+  //    cidDropped disappears from Desktop (externally archived/deleted) on the next pass, then reappears IDLE
+  //    on a later pass (or while cidKeep stays listed). Resolving the stale pre-removal flight must NOT emit a phantom ask.
+  sessionMode = { [cidDropped]: 'running', [cidKeep]: 'running' }
+  gateSteps = { [cidOffline]: false, [cidDropped]: true, [cidKeep]: false }
+  node.peer.close()
+  await waitUntil('refreshWaiting in flight for cidDropped', () => node.hellos >= 4 && gates[cidDropped].length === 1)
+  sessionMode = { [cidKeep]: 'running' }
+  node.peer.close()
+  await waitUntil('removal pass listed only cidKeep', () => {
+    if (node.hellos < 5) return false
+    const sessions = node.last('runtime.sessions')?.sessions ?? []
+    return sessions.length === 1 && sessions[0].session_id === 'desktop-agy-' + cidKeep
+  })
+  sessionMode = { [cidDropped]: 'idle', [cidKeep]: 'running' }
+  gateSteps[cidDropped] = false
+  node.peer.close()
+  await waitUntil('cidDropped re-listed as idle', () => node.hellos >= 6 && node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidDropped))
+  gates[cidDropped][0].resolve({ steps: [waitingStep] })
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + cidKeep, title: '' })
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidDropped), false, 'refreshWaiting for externally dropped session must be aborted and not emit a phantom ask')
+})
+
+test('desktop waiting cards retry after transient hub/node unavailability and deliver on hub reconnect without re-popping user dismissals (#28951)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-unavailable-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // Part 1: transient RpcError ('hub_away' then 'state_loading') makes rt.ask resolve to
+  // { dismiss: true, unavailable: true }. refreshWaiting must keep the original interaction ID
+  // for unavailable retries so a kept resumable card on the hub is rejoined rather than duplicated,
+  // while still minting a fresh ID if post-answer HandleCascadeUserInteraction fails (HTTP 500).
+  {
+    const id = '11111111-2222-4333-8444-555555555555'
+    const node = await startFakeNode(t)
+    const handled = []
+    let polls = 0
+    let attempts = 0
+    node.resolve = () => {
+      attempts++
+      if (attempts === 1) throw new RpcError('hub unavailable', 'hub_away')
+      if (attempts === 2) throw new RpcError('state loading', 'state_loading')
+      return { allow: true }
+    }
+    const runtime = createDesktopRuntime({
+      dir,
+      socketPath: node.path,
+      refreshMs: 0,
+      workingPollMs: 25,
+      hubCacheMs: 60000,
+      discover: async () => ({}),
+      call: async (_hub, method, params) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          polls++
+          return {
+            trajectorySummaries: {
+              [id]: {
+                trajectoryId: id,
+                waitingSteps: [{
+                  stepIndex: 4,
+                  step: { status: 'WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' } },
+                }],
+              },
+            },
+          }
+        }
+        if (method === 'HandleCascadeUserInteraction') {
+          handled.push(params)
+          if (handled.length === 1) throw Object.assign(new Error('HTTP 500'), { code: 'HTTP 500' })
+        }
+        return {}
+      },
+    })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('card retried after unavailable errors and HTTP 500', () => handled.length === 2, 2000)
+    assert.equal(attempts, 4)
+    assert.equal(node.asked.length, 4)
+    assert.equal(new Set(node.asked.slice(0, 3).map(card => card.id)).size, 1, 'unavailable retries must reuse the original interaction ID to rejoin kept hub cards')
+    assert.notEqual(node.asked[3].id, node.asked[2].id, 'post-answer delivery failure must still mint a fresh interaction ID')
+    assert.deepEqual(handled[1], {
+      cascadeId: id,
+      interaction: {
+        trajectoryId: id,
+        stepIndex: 4,
+        runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' },
+      },
+    })
+    const settledPolls = polls
+    await waitUntil('subsequent polls do not re-ask after successful delivery', () => polls >= settledPolls + 2, 2000)
+    assert.equal(node.asked.length, 4)
+    runtime.stop()
+  }
+
+  // Part 2: when the hub starts disconnected (hub: false), Desktop keeps the session blocked
+  // without spamming interaction.create, then immediately sends the waiting card on hub reconnect
+  // (even with refreshMs: 0 and workingPollMs: 0). Meanwhile, an ordinary user dismissal
+  // ({ dismiss: true } without unavailable) must stay deduplicated across polls and hub reconnects.
+  {
+    const id = '22222222-3333-4444-8555-666666666666'
+    const node = await startFakeNode(t, { hub: false })
+    let resolvedReply = { dismiss: true }
+    node.resolve = () => resolvedReply
+    const runtime = createDesktopRuntime({
+      dir,
+      socketPath: node.path,
+      refreshMs: 0,
+      workingPollMs: 0,
+      hubCacheMs: 60000,
+      discover: async () => ({}),
+      call: async (_hub, method) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          return {
+            trajectorySummaries: {
+              [id]: {
+                trajectoryId: id,
+                waitingSteps: [{
+                  stepIndex: 2,
+                  step: { status: 'WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'ls' } },
+                }],
+              },
+            },
+          }
+        }
+        return {}
+      },
+    })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('blocked session listed while hub is disconnected', () =>
+      node.last('runtime.sessions')?.sessions?.[0]?.status === 'blocked', 2000)
+    await node.peer.call('session.rename', { session_id: 'desktop-agy-' + id, title: '' })
+    assert.equal(node.asked.length, 0, 'must not spam interaction.create while hub is disconnected')
+
+    node.setHub(true)
+    await waitUntil('waiting card sent immediately after hub reconnect', () => node.asked.length === 1, 2000)
+
+    // The user explicitly dismissed the card ({ dismiss: true }); hub bounce must NOT re-pop it.
+    node.setHub(false)
+    node.setHub(true)
+    await node.peer.call('session.rename', { session_id: 'desktop-agy-' + id, title: '' })
+    assert.equal(node.asked.length, 1, 'ordinary user dismissal must stay deduplicated across polls and hub reconnects')
+  }
 })

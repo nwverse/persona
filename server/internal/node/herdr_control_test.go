@@ -183,6 +183,13 @@ func mkdir(t *testing.T, p string) string {
 	return p
 }
 
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // session.start (async, the app's path): a new tab, not focused, in the workspace named after the directory and in
 // that directory; the launcher runs the session in its mode and effort, within the Agent's bounds; the trust dialog is
 // accepted, then the first message prompted once. The pane is bound to the session from then on, and herdr resumes it
@@ -240,6 +247,7 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 // answered when ready) runs the launcher with --resume and prompts no first message, and herdr's restore resumes it
 // through the same launcher (#1879).
 func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
+	knownProbes(t, "work_claude")
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "fresh"))
 	writeTranscript(t, home, cwd, startID, time.Now(),
@@ -541,6 +549,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 	}
 
 	t.Run("fallback channel bare resume succeeds without kept instructions", func(t *testing.T) {
+		knownProbes(t, "fallback_wrapper")
 		const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a43"
 		const rules = "Keep the health scope"
 		n, f, home := herdrNode(t)
@@ -1030,6 +1039,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 // resumed with the launcher the hub sends ("New Agent"'s), not plain claude; the launcher Persona started it with
 // still wins over the hub's.
 func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
+	probedLaunchers(t, map[string]string{"work": "claude", "mine": "claude"})
 	for _, tc := range []struct {
 		name, recorded, want string
 	}{

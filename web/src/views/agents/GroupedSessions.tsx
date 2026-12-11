@@ -22,7 +22,7 @@ import { onShownHint } from "../../lib/shown-hints";
 import { useFolded } from "../../lib/use-folded";
 import { nestUnderParents, type StableRowOrder } from "../../lib/side-sessions";
 import { useHeldOrder } from "../../lib/sidebar-engaged";
-import { Button, Collapse, cx, Menu, sidebarFoldMotion } from "../../ui/atoms";
+import { Button, Collapse, cx, Menu, SidebarFoldChevron } from "../../ui/atoms";
 import type { MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { SESSION_LIST_METRICS, SESSION_LIST_STYLE } from "../../ui/list-metrics";
@@ -31,6 +31,7 @@ import { HeadingMenuButton } from "../SidebarTree";
 import { GroupCount, NeedsCount, Section, ShowMoreRow, SidebarGroup } from "../SidebarSection";
 import ClearSeenButton from "./ClearSeenButton";
 import { ListLoading } from "../../ui/ListError";
+import { SidebarOrderMark } from "../SidebarOrderMark";
 
 /** Held-seen rows kept in their state sections during a visit (#12585): merged into open sections and offered to Clear seen. */
 export interface HeldSeenGroups<T> {
@@ -254,7 +255,7 @@ function ComputerGroup<T>({ section, first, machine, ...p }: SectionProps<T> & {
             <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", online ? "bg-green" : "bg-line-strong")} />
             <span className={cx("min-w-0 truncate text-label font-semibold", online ? "text-ink" : "text-ink-3")}>{p.machineName(section.machine)}</span>
             <span className="sr-only">{state}</span>
-            <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+            <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-3 transition-transform" />
           </button>
           {!online && <span aria-hidden className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{state}</span>}
           <NeedsCount n={section.needs} />
@@ -319,6 +320,8 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
   const title = <>{name}{group.qualifier ? <span className="font-normal"> · {group.qualifier}</span> : computer && <span className="font-normal"> · {computer}</span>}</>;
   return (
     <div data-session-group={group.key} data-group-open={!folded}>
+      {/* where it starts, for Forward to's order (in the sidebar only); a folded group's rows are not read yet */}
+      <SidebarOrderMark title={[name, group.qualifier || computer].filter(Boolean).join(" · ")} />
       <Section first={first} folded={folded} onToggle={toggle}
         onMenu={showMenu ? (at) => openMenu(at) : undefined}
         title={lead || tip ? <span className="flex min-w-0 items-center gap-1.5">{lead}<span className="min-w-0 truncate" title={tip}>{title}</span></span> : title}

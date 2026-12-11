@@ -26,7 +26,11 @@ func antigravityAccountIdentity(a proto.UsageAccount) string {
 	if canonicalUsageProvider(a.Provider) != antigravityUsageProvider {
 		return ""
 	}
-	head, _, _ := strings.Cut(a.Name, "·")
+	name := cmp.Or(a.AccountLabel, a.Name)
+	if a.AccountLabel == "" && a.Name == a.Plan {
+		return ""
+	}
+	head, _, _ := strings.Cut(name, "·")
 	head = strings.ToLower(strings.TrimSpace(head))
 	if head == "" || head == antigravityUsageProvider || head == "agy" {
 		return ""
@@ -291,6 +295,9 @@ func reconcileAntigravityUsage(accounts []proto.UsageAccount, now time.Time) []p
 			}
 			remote.Machines = uniqueSorted(slices.Concat(remote.Machines, a.Machines))
 			remote.MachineIDs = uniqueSortedMachineIDs(slices.Concat(remote.MachineIDs, a.MachineIDs))
+			if len(a.LocalReadings) > 0 {
+				remote.LocalReadings = append(slices.Clone(remote.LocalReadings), a.LocalReadings...)
+			}
 			if to.window < 0 {
 				remote.Windows = append(remote.Windows, w)
 			} else if reading.preferredTo(usageAccountReading(accounts[to.account], now)) {

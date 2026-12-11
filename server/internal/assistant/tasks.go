@@ -141,10 +141,10 @@ type PlanTask struct {
 	MultiIssueReport      bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
-	UserRequested bool `json:"user_requested,omitempty"`
-	// OwnerStep: the task spends money (money), speaks outward as the owner (outward) or takes an irreversible step
-	// they have not agreed to (irreversible), as the planner says; "" for none. Any of them keeps the plan waiting for
-	// the owner's Start even when its supervisor releases it (task_plan, decision rights).
+	UserRequested          bool `json:"user_requested,omitempty"`
+	OwnerRequestedVerified bool `json:"owner_requested_verified,omitempty"`
+	// OwnerStep declares spending (money), speaking as the owner (outward), or irreversible work (irreversible).
+	// Irreversible plans always wait for the owner's Start. Other steps can be released by the autonomous policy.
 	OwnerStep string `json:"owner_step,omitempty"`
 	Why       string `json:"why,omitempty"`
 	// OwnerStarted: the owner tapped Start on the plan's card (POST …/start), as against the hub starting it without
@@ -588,6 +588,10 @@ func clonePlan(p *TaskPlan) *TaskPlan {
 }
 
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
+	for i := range p.Tasks {
+		t := p.Tasks[i]
+		s.todos.confirmedPlacements.InvalidateIfPending(t.TodoID, t.Placement != nil && t.Placement.isPending())
+	}
 	st := s.store()
 	if st == nil {
 		s.tasks.mu.Lock()
@@ -745,6 +749,7 @@ func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, chang
 			task.run = task.Run
 			task.startAttempt = task.StartAttempt
 			change(&task.PlanTask)
+			s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
 			task.Run = task.run
 			task.StartAttempt = task.startAttempt
 			return json.Marshal(task)
@@ -765,6 +770,7 @@ func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, chang
 		return nil
 	}
 	change(&p.Tasks[i])
+	s.todos.confirmedPlacements.InvalidateIfPending(p.Tasks[i].TodoID, p.Tasks[i].Placement != nil && p.Tasks[i].Placement.isPending())
 	if ok, err := s.movePlan(ctx, p, planStarted); err != nil || !ok {
 		return err
 	}

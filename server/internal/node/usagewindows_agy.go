@@ -189,6 +189,7 @@ func (n *Node) collectAgyWrapperUsage(
 				updates[target.name] = agyUsageProbe{next: started.Add(agyUsageMinInterval)}
 				delete(failedSources, sourceKey)
 				account.SourceKey = sourceKey
+				account.Launchers = []string{target.name}
 				found[sourceKey] = account
 				return nil
 			})
@@ -390,7 +391,7 @@ func hasBuiltinAgyNamedOrKeyedEntry(accounts map[string]proto.UsageNodeAccount) 
 		if strings.HasPrefix(k, prefix) {
 			return true
 		}
-		if k == base && !strings.EqualFold(strings.TrimSpace(existing.Name), "Antigravity") {
+		if k == base && agyUsageLabel(existing.UsageAccount) != "" {
 			return true
 		}
 	}
@@ -405,8 +406,66 @@ func invalidateAgyIdentityCache() {
 	agyIdentityCache.mu.Unlock()
 }
 
+func isBuiltinAgyRuntimeSource(source string) bool {
+	return source == "runtime:"+agyRuntimeID || strings.HasPrefix(source, "runtime:"+agyRuntimeID+":")
+}
+
+func mergeUsageLaunchers(existing, extra []string) []string {
+	var out []string
+	add := func(items []string) {
+		for _, raw := range items {
+			name := strings.TrimSpace(raw)
+			if name != "" && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	add(existing)
+	add(extra)
+	slices.Sort(out)
+	return out
+}
+
+func agySampleLaunchers(source string, account proto.UsageNodeAccount) []string {
+	if isBuiltinAgyRuntimeSource(source) {
+		return mergeUsageLaunchers(account.Launchers, []string{agyAgent})
+	}
+	return mergeUsageLaunchers(nil, account.Launchers)
+}
+
+func (n *Node) backfillAgyWrapperLaunchers(view map[string]proto.UsageNodeAccount) {
+	need := false
+	for source, account := range view {
+		if strings.HasPrefix(source, agyUsagePrefix) && len(account.Launchers) == 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	bySource := make(map[string]string)
+	for _, l := range n.cachedLaunchers() {
+		if !isAgyWrapperLauncher(l) {
+			continue
+		}
+		source := proto.AgyLauncherUsageSource(l.Name)
+		if _, exists := bySource[source]; !exists {
+			bySource[source] = l.Name
+		}
+	}
+	for source, account := range view {
+		if strings.HasPrefix(source, agyUsagePrefix) && len(account.Launchers) == 0 {
+			if name := bySource[source]; name != "" {
+				account.Launchers = []string{name}
+				view[source] = account
+			}
+		}
+	}
+}
+
 // dedupeAgyUsage keeps the newest sample per account, using an unambiguous email when a key is missing.
-// A tied runtime sample wins.
+// A tied runtime sample wins. Launchers from deduplicated sources are preserved on the surviving sample.
 func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 	isAgySample := func(source string, account proto.UsageNodeAccount) bool {
 		return isAgyUsageProvider(account.Provider) &&
@@ -417,7 +476,7 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 		if !isAgySample(source, account) || account.AccountKey == "" {
 			continue
 		}
-		if email := agyUsageEmail(account.Name); email != "" {
+		if email := agyUsageEmail(cmp.Or(account.AccountLabel, account.Name)); email != "" {
 			if key, seen := emailKeys[email]; seen && key != account.AccountKey {
 				emailKeys[email] = "" // The email cannot identify a unique keyed account.
 			} else {
@@ -431,9 +490,11 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 		if !isAgySample(source, account) {
 			continue
 		}
+		account.Launchers = agySampleLaunchers(source, account)
+		accounts[source] = account
 		group := "key:" + account.AccountKey
 		if account.AccountKey == "" {
-			email := agyUsageEmail(account.Name)
+			email := agyUsageEmail(cmp.Or(account.AccountLabel, account.Name))
 			key, seen := emailKeys[email]
 			if email == "" || seen && key == "" {
 				continue
@@ -451,11 +512,17 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 			latest[group] = source
 			continue
 		}
-		order := account.SampledAt.Compare(accounts[previous].SampledAt)
+		prevAccount := accounts[previous]
+		mergedLaunchers := mergeUsageLaunchers(account.Launchers, prevAccount.Launchers)
+		order := account.SampledAt.Compare(prevAccount.SampledAt)
 		if order > 0 || order == 0 && source > previous {
+			account.Launchers = mergedLaunchers
+			accounts[source] = account
 			delete(accounts, previous)
 			latest[group] = source
 		} else {
+			prevAccount.Launchers = mergedLaunchers
+			accounts[previous] = prevAccount
 			delete(accounts, source)
 		}
 	}
@@ -537,7 +604,8 @@ func withAgyWrapperIdentity(account proto.UsageNodeAccount, id agyUserIdentity) 
 	if len(account.Windows) == 0 {
 		return account
 	}
-	account.Name = cmp.Or(id.name, "Antigravity")
+	account.Name = cmp.Or(id.plan, "Antigravity")
+	account.AccountLabel = id.name
 	account.Plan = id.plan
 	account.AccountKey = id.accountKey
 	return account
@@ -830,7 +898,7 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 	}
 	return proto.UsageNodeAccount{
 		UsageAccount: proto.UsageAccount{
-			Provider: agyAgent, Name: cmp.Or(id.name, "Antigravity"), Plan: id.plan,
+			Provider: agyAgent, Name: cmp.Or(id.plan, "Antigravity"), Plan: id.plan, AccountLabel: id.name,
 			SampledAt: sampledAt, Windows: windows,
 		},
 		AccountKey: id.accountKey,
@@ -1081,11 +1149,11 @@ func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Ti
 	if !isAgyUsageProvider(a.Provider) || *accountKey != "" {
 		return false
 	}
-	if email := agyUsageEmail(a.Name); email != "" {
+	if email := agyUsageEmail(agyUsageLabel(*a)); email != "" {
 		*accountKey = agyAccountKey(email)
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
+	if agyUsageLabel(*a) != "" {
 		return false
 	}
 	id, ok := cachedAgyUserStatus(now)
@@ -1283,4 +1351,23 @@ func cleanAgyText(s string, maxBytes int) string {
 		n = i + w
 	}
 	return strings.TrimSpace(cleaned[:n])
+}
+
+// Older companions used the account label as the title. Keep that metadata without changing identity keys.
+func normalizeAgyUsageTitle(a *proto.UsageAccount) {
+	if !isAgyUsageProvider(a.Provider) {
+		return
+	}
+	a.AccountLabel = cleanAgyText(agyUsageLabel(*a), 128)
+	a.Name = cmp.Or(a.Plan, "Antigravity")
+}
+
+func agyUsageLabel(a proto.UsageAccount) string {
+	if a.AccountLabel != "" {
+		return a.AccountLabel
+	}
+	if a.Name == a.Plan || strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
+		return ""
+	}
+	return a.Name
 }

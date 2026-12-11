@@ -72,12 +72,18 @@ final class KeepTappedRowTests: XCTestCase {
         "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
     }
 
-    private func launchPersona() throws {
+    /// Persona's main conversation. `detailed`: with Minimal Replies off (`AssistantReplyPresentation`, on by default
+    /// on a compact iPhone since #28165), so each turn's work line has its full header, where these cases tap it.
+    /// `minimal`: with it on whatever the default, so a settled turn shows its reply and a folded steps row under it.
+    private func launchPersona(detailed: Bool = false, minimal: Bool = false) throws {
         let env = ProcessInfo.processInfo.environment
         let hub = try env["PERSONA_FOLDS_HUB"] ?? env["PERSONA_MOCK_HUB"]
             ?? UITestHub.url("PERSONA_FOLDS_HUB", flags: "MOCK_LONG_ASSISTANT=1 MOCK_FOLD_DELAY=2")
         app = XCUIApplication()
-        launch(["-pairURL", pair(hub), "-dev.openChat", "", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main],
+        let detail = detailed ? ["-assistant.minimalReplies", "NO"]
+            : minimal ? ["-assistant.minimalReplies", "YES"] : []
+        launch(["-pairURL", pair(hub), "-dev.openChat", "", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main]
+               + detail,
                page: "assistant")
     }
 
@@ -128,6 +134,19 @@ final class KeepTappedRowTests: XCTestCase {
         return nil
     }
     private func lowestHeader() -> XCUICoordinate? { heads().max(by: { $0.frame.midY < $1.frame.midY }).map(point) }
+
+    /// The lowest work line header wholly above the footer: Persona's capsules (`action-bar`), or the composer's
+    /// field without them. With Minimal Replies a settled turn's steps row sits under its reply, just above the
+    /// capsules, lower than `openBottom` leaves room for.
+    private func lowestHeaderAboveTheFooter() -> XCUICoordinate? {
+        let h = app.windows.firstMatch.frame.height
+        let bar = app.descendants(matching: .any)["action-bar"].firstMatch
+        let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
+        let foot = bar.exists ? bar.frame.minY : field.frame.minY
+        return app.buttons.matching(identifier: "work-head").allElementsBoundByIndex
+            .filter { $0.isHittable && $0.frame.midY > h * 0.15 && $0.frame.maxY < foot }
+            .max(by: { $0.frame.midY < $1.frame.midY }).map(point)
+    }
     private func highestHeader() -> XCUICoordinate? { heads().min(by: { $0.frame.midY < $1.frame.midY }).map(point) }
 
     /// A work line header is still under `point`.
@@ -229,7 +248,7 @@ final class KeepTappedRowTests: XCTestCase {
     }
 
     @MainActor func testPersonaAtTheNewestEnd() throws {
-        try launchPersona()
+        try launchPersona(detailed: true)
         guard let work = lowestHeader() else { return XCTFail("no work line on screen at the newest end") }
         rises("persona newest", work)
         // Folded from where it rose to.
@@ -237,8 +256,21 @@ final class KeepTappedRowTests: XCTestCase {
         followsBack("persona newest", risen)
     }
 
+    /// Minimal Replies, what a compact iPhone shows by default (#28165): the newest turn's folded steps row, under its
+    /// reply, opened and folded again. Opened at the newest end it goes up with what opens and stops under the top bar;
+    /// folded, the list comes back to the newest end, smoothly.
+    @MainActor func testPersonaMinimalRepliesAtTheNewestEnd() throws {
+        try launchPersona(minimal: true)
+        guard let steps = lowestHeaderAboveTheFooter() else {
+            return XCTFail("no steps row on screen at the newest end")
+        }
+        rises("persona minimal newest", steps)
+        guard let risen = lowestHeaderAboveTheFooter() else { return XCTFail("the opened steps row left the screen") }
+        followsBack("persona minimal newest", risen)
+    }
+
     @MainActor func testPersonaAtTheOldestEnd() throws {
-        try launchPersona()
+        try launchPersona(detailed: true)
         toOldest()
         sleep(2)
         guard let work = highestHeader() else { return XCTFail("no work line on screen at the oldest end") }

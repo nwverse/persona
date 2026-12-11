@@ -8,10 +8,11 @@ vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
 vi.mock("../../ui/atoms", async (original) => ({ ...await original<typeof import("../../ui/atoms")>(), toast: vi.fn() }));
 import { initI18n, t } from "../../i18n";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
@@ -97,25 +98,25 @@ it("renders three-tier segmented picker, requires explicit confirmation for auto
   expect(group.getAttribute("role")).toBe("radiogroup");
   expect(selectedValue()).toBe("guided");
   expect([...group.querySelectorAll('[role="radio"]')].map((n) => n.textContent)).toEqual([
-    "Conservative",
-    "Balanced",
-    "Autonomous",
+    "Guided",
+    "Fewer check-ins",
+    "Full autonomy",
   ]);
-  expect(host.textContent).toContain("step-by-step workflow guidance");
+  expect(host.textContent).toContain("step-by-step workflow and asks for the usual approvals");
 
   // Switching to Balanced works directly when bundle endpoint returns 404.
   await clickOption("model_led");
   expect(writes).toEqual([{ manager: "assistant", body: { orchestration_policy: "model_led" } }]);
   expect(selectedValue()).toBe("model_led");
-  expect(host.textContent).toContain("safety and approval guardrails");
+  expect(host.textContent).toContain("usual safety checks and approvals still apply");
 
   // Clicking Autonomous opens confirmation dialog and sends NO PUT until confirmed.
   await clickOption("autonomous");
   const dialog = document.body.querySelector("[data-autonomous-confirm-dialog]");
   expect(dialog).not.toBeNull();
-  expect(dialog!.textContent).toContain("physical passwords");
-  expect(dialog!.textContent).toContain("AI tools can never self-escalate");
-  expect(dialog!.textContent).toContain("step down");
+  expect(dialog!.textContent).toContain("You still enter passwords");
+  expect(dialog!.textContent).toContain("Only you can turn on Full autonomy");
+  expect(dialog!.textContent).toContain("Switch back to Guided or Fewer check-ins anytime");
   expect(writes).toHaveLength(1);
 
   // Cancelling keeps Balanced and sends zero PUTs.

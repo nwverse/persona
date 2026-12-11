@@ -354,6 +354,162 @@ test('steers mid-turn immediately when steer: true carries unchanged Assistant o
   await until('session settles cleanly', () => fx.row()?.status !== 'working', SLOW)
 })
 
+test('keeps steering after a foreground reply settles while a background command runs', { timeout: 20_000 }, async (t) => {
+  const fx = await startFixture(t, {}, { bgWaitGraceMs: 0, exportPollMs: 20 })
+  const request = 'Start a background check.'
+  const reply = 'The check has started.'
+  const opts = { model: 'test-model', effort: 'high', assistant: true }
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: request, ...opts })
+  await fx.n.peer.call('session.watch', { session_id: fx.pid, since_seq: 0 })
+  const prompts = () => fx.calls().filter((call) => call.method === 'session/prompt')
+  await until('first prompt reached ACP', () => prompts().length === 1)
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } })
+  await until('the foreground reply is streaming', () => fx.n.last('session.delta')?.text === reply)
+
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const marker = join(brain, '.persona-turn-completion')
+  const at = new Date().toISOString()
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: request, created_at: at },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }], created_at: at },
+    { step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + SESSION + '/task-1', created_at: at },
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: reply, created_at: at },
+  ]
+  const exportSteps = () => {
+    for (const file of ['transcript.jsonl', 'transcript_full.jsonl']) {
+      writeFileSync(join(brain, '.system_generated', 'logs', file), steps.map((step) => JSON.stringify(step)).join('\n') + '\n')
+    }
+  }
+  exportSteps()
+  await until('the foreground reply settled', () => readFileSync(marker, 'utf8').trim())
+  assert.equal(fx.runtime.idle(), false, 'the ACP prompt is still pending')
+  const firstSettlement = readFileSync(marker, 'utf8')
+
+  const sendSteer = (text) => fx.n.peer.call('session.send', { session_id: fx.pid, text, steer: true, ...opts })
+  const first = 'Tell me the next step.'
+  assert.deepEqual(await sendSteer(first), { ok: true })
+  await until('first steer reached ACP', () => prompts().length === 2)
+  assert.equal(readFileSync(marker, 'utf8').trim(), '', 'the old reply must stop settling the resumed turn')
+  const resumedReply = 'Review the output.'
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: resumedReply } })
+  await until('the resumed reply is streaming', () => fx.n.last('session.delta')?.text === resumedReply)
+  assert.ok(fx.n.last('session.live')?.live, 'the settled live tracker must resume with the prompt')
+
+  const second = 'Summarize it too.'
+  assert.deepEqual(await sendSteer(second), { ok: true })
+  await until('second steer reached the same ACP worker', () => prompts().length === 3)
+  assert.equal(fx.row()?.queued, undefined)
+  assert.equal(fx.calls().filter((call) => call.method === 'session/cancel').length, 0)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, first, second])
+
+  steps.push(
+    { ...steps[0], step_index: 4, content: first },
+    { ...steps[3], step_index: 5, content: resumedReply },
+    { ...steps[0], step_index: 6, content: second },
+    { ...steps[3], step_index: 7, content: 'The output is clear.' },
+  )
+  exportSteps()
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The output is clear.' } })
+  fx.pushUpdate({ end: true })
+  await until('the new reply settles', () => fx.runtime.idle() && readFileSync(marker, 'utf8').trim() && readFileSync(marker, 'utf8') !== firstSettlement)
+})
+
+test('publishes foreground completion after repeated background task wakes and accepts a relay', async (t) => {
+  const fx = await startFixture(t, {}, { bgWaitGraceMs: 0, exportPollMs: 20 })
+  const opts = { model: 'test-model', effort: 'high', assistant: true }
+  const request = 'Run the checks.'
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: request, ...opts })
+  const prompts = () => fx.calls().filter((call) => call.method === 'session/prompt')
+  await until('the prompt reached ACP', () => prompts().length === 1)
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const marker = join(brain, '.persona-turn-completion')
+  const steps = []
+  const step = (type, fields = {}) => steps.push({
+    step_index: steps.length, type, status: 'DONE', created_at: new Date().toISOString(), ...fields,
+  })
+  const exportSteps = () => {
+    const content = steps.map((s) => JSON.stringify(s)).join('\n') + '\n'
+    for (const file of ['transcript.jsonl', 'transcript_full.jsonl']) {
+      writeFileSync(join(brain, '.system_generated', 'logs', file), content)
+    }
+  }
+  const startShell = (description) => {
+    const id = `${SESSION}/task-${steps.length + 1}`
+    const at = new Date().toISOString()
+    step('PLANNER_RESPONSE', { tool_calls: [{ name: 'run_command', args: { CommandLine: 'example-check' } }] })
+    step('GENERIC', {
+      status: 'RUNNING', created_at: at,
+      content: `Created At: ${at}\nTool is running as a background task with task id: ${id}\nTask Description: ${description}`,
+    })
+    return id
+  }
+  const finishShell = (id) => {
+    const at = new Date().toISOString()
+    step('SYSTEM_MESSAGE', { created_at: at,
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at} sender=${id} priority=MESSAGE_PRIORITY_HIGH content=Task id "${id}" finished with result: OK\n</SYSTEM_MESSAGE>`,
+    })
+    exportSteps()
+  }
+  const reply = (content) => {
+    step('PLANNER_RESPONSE', { content })
+    exportSteps()
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: content } })
+  }
+  const running = () => fx.row()?.background?.map(({ id }) => id) ?? []
+  const ended = () => fx.row()?.background_ended?.map(({ id }) => id) ?? []
+
+  step('USER_INPUT', { content: request, source: 'USER_EXPLICIT' })
+  const long = startShell('Keep the watcher running')
+  const first = startShell('Check the first report')
+  reply('The checks have started.')
+  await until('the first reply was recorded', () => readFileSync(marker, 'utf8').trim())
+  await until('the first foreground reply releases Working', () => fx.row()?.status === 'done', 2500)
+  assert.deepEqual(running(), [long, first])
+  const worker = fx.row().agy_acp_pid
+  assert.ok(Number.isInteger(worker) && worker > 0)
+
+  finishShell(first)
+  await until('the first completion wakes the foreground', () => fx.row()?.status === 'working')
+  const second = startShell('Check the second report')
+  reply('The first report is ready.')
+  await until('the second foreground reply settles', () => fx.row()?.status === 'done' && running().includes(second))
+  assert.deepEqual(running(), [long, second])
+  assert.deepEqual(ended(), [first])
+
+  finishShell(second)
+  await until('the second completion wakes the foreground', () => fx.row()?.status === 'working')
+  reply('Both reports are ready.')
+  await until('the final foreground reply settles', () => fx.row()?.status === 'done')
+  assert.deepEqual(running(), [long])
+  assert.deepEqual(ended(), [first, second])
+  assert.equal(fx.row().agy_acp_pid, worker)
+  assert.equal(fx.runtime.idle(), false, 'the ACP request still owns the background command')
+
+  const relay = 'Please summarize both reports.'
+  assert.deepEqual(await fx.n.peer.call('session.send', {
+    session_id: fx.pid, text: relay, client_msg_id: 'relay-example', ...opts,
+  }), { ok: true })
+  await until('the relay reaches the same ACP as the first prompt', () => prompts().length === 2)
+  const queued = ['Compare the reports.', 'List any follow-up actions.']
+  for (const text of queued) {
+    assert.deepEqual(await fx.n.peer.call('session.send', {
+      session_id: fx.pid, text, ...opts,
+    }), { ok: true, queued: true })
+  }
+  await until('both messages are queued', () => fx.row()?.queued?.length === 2)
+  step('USER_INPUT', { content: relay, source: 'USER_EXPLICIT' })
+  reply('Here is a summary.')
+  await until('the first queued message reaches ACP', () => prompts().length === 3)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, relay, queued[0]])
+  await until('the second queued message stays queued', () => fx.row()?.queued?.length === 1)
+  assert.deepEqual(fx.row().queued, [queued[1]])
+  step('USER_INPUT', { content: queued[0], source: 'USER_EXPLICIT' })
+  reply('Here is the comparison.')
+  await until('the second queued message reaches ACP after the comparison', () => prompts().length === 4)
+  assert.deepEqual(prompts().map((call) => call.params.prompt[0].text), [request, relay, ...queued])
+  assert.equal(fx.calls().some((call) => call.method === 'session/cancel'), false)
+})
+
 test('queues steer: true instead of steering mid-turn when model, mode, effort, or orchestrator changes', async (t) => {
   for (const tc of [
     { name: 'model changed', patch: { model: 'other-model' } },
@@ -769,25 +925,29 @@ test('steered mid-turn USER_INPUT persists .persona-steered-inputs before brain 
   assert.deepEqual(steerRes, { ok: true })
   await until('steered prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
 
-  const liveItems = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
-  const liveUsers = liveItems.filter((it) => it.role === 'user')
-  assert.deepEqual(liveUsers.map((u) => [u.text, u.queued === true]), [
-    ['First turn', false],
-    ['Steered mid-turn', true],
-  ])
-
   const steerFile = join(fx.agyDir, 'brain', SESSION, '.persona-steered-inputs')
   assert.equal(existsSync(steerFile), true, 'steered input must persist even before agy creates brain/<rawId>')
 
   // Export persisted steps without step.steered or client_msg_id to exercise .persona-steered-inputs on settle and cold restart.
   const at = '2026-12-05T14:00:00Z'
   mkdirSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs'), { recursive: true })
-  writeFileSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl'), [
+  const steps = [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'First turn' },
     { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Before steer.' },
     { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Steered mid-turn' },
-    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After steer.' },
-  ].map((s) => JSON.stringify(s)).join('\n') + '\n')
+  ]
+  const transcript = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  writeFileSync(transcript, steps.map((s) => JSON.stringify(s)).join('\n') + '\n')
+  const liveUsers = await until('the confirmed steer appears in the live transcript', async () => {
+    const { items } = await fx.n.peer.call('session.items', { session_id: fx.pid })
+    const users = items.filter((it) => it.role === 'user')
+    return users.length === 2 && users
+  }, SLOW)
+  assert.deepEqual(liveUsers.map((u) => [u.text, u.queued === true]), [
+    ['First turn', false],
+    ['Steered mid-turn', true],
+  ])
+  appendJsonLine(transcript, { ...steps[1], step_index: 3, content: 'After steer.' })
   const db = new DatabaseSync(join(fx.agyDir, 'conversation_summaries.db'))
   t.after(() => db.close())
   db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
@@ -953,6 +1113,14 @@ test('session.queue.send_now steers head queued item without cancelling active t
     return Array.isArray(q) && q.length === 1 && q[0] === 'Queued second'
   }, SLOW)
 
+  const at = '2026-12-05T14:10:00Z'
+  const transcript = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Turn 1' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Working...' },
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued first' },
+  ]
+  writeFileSync(transcript, steps.map((step) => JSON.stringify(step)).join('\n') + '\n')
   await until('steered head item marked queued in live session.items', async () => {
     const items = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
     return items.some((it) => it.client_msg_id === 'cmsg-q1' && it.queued === true)
@@ -961,11 +1129,8 @@ test('session.queue.send_now steers head queued item without cancelling active t
   fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'After q1' } })
   fx.pushUpdate({ end: true })
   await until('remaining queued second auto-starts turn 2', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 3, SLOW)
-  const at = '2026-12-05T14:10:00Z'
-  writeFileSync(join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl'), [
-    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Turn 1' },
-    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'Working...' },
-    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued first' },
+  writeFileSync(transcript, [
+    ...steps,
     { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After q1' },
     { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: at, content: 'Queued second' },
     { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: at, content: 'After q2' },
@@ -1557,6 +1722,138 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
     fx.pushUpdate({ sessionId: SESSION, sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done 2' } })
     fx.pushUpdate({ sessionId: SESSION, end: true })
     await until('checkCredentials send_now settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+})
+
+test('mid-turn session.modes keeps active turn steer options in sync', async (t) => {
+  await t.test('mid-turn session.modes permission_mode updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1 default', assistant: true })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, permission_mode: 'plan', assistant: true })
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Matches updated plan mode', mode: 'plan', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+
+    await until('plan-mode prompt steered without cancelling', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Matches updated plan mode')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0, 'send_now matching updated plan mode must steer without session/cancel')
+
+    // A queued prompt requesting the old default mode must NOT steer into the plan-mode turn.
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old default mode', mode: 'default', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale default-mode prompt triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('default-mode turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old default mode')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn session.modes effort updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1 medium', effort: 'medium', assistant: true })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, effort: 'high', assistant: true })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer with updated high effort',
+      effort: 'high',
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'steer matching updated high effort must not queue')
+    await until('high-effort steer reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer with updated high effort')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    // A queued prompt requesting old medium effort must cancel instead of steering into high effort.
+    assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old medium effort', effort: 'medium', assistant: true })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale medium-effort prompt triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('medium-effort turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old medium effort')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn permission_mode change preserves activeEffort after a stale config_option_update', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', {
+      cwd: fx.dir,
+      prompt: 'Turn 1 explicit high effort',
+      effort: 'high',
+      permission_mode: 'default',
+      assistant: true,
+    })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    // Stale ACP config_option_update reverts stored thought_level to medium while the turn stays on high.
+    fx.pushUpdate({ sessionUpdate: 'config_option_update', configOptions: [{ id: 'thought_level', currentValue: 'medium' }] })
+    fx.pushUpdate({ sessionUpdate: 'session_info_update', title: 'stale-effort-echo' })
+    await until('stale update processed', () => fx.row()?.title === 'stale-effort-echo', SLOW)
+
+    await fx.n.peer.call('session.modes', { session_id: fx.pid, permission_mode: 'plan', assistant: true })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer with updated plan mode and original high effort',
+      mode: 'plan',
+      effort: 'high',
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'permission_mode update must sync activeMode without overwriting activeEffort with stale stored value')
+    await until('steered prompt reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer with updated plan mode and original high effort')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
+  })
+
+  await t.test('mid-turn session.modes orchestrator updates steer matching in both directions', async (st) => {
+    const fx = await startFixture(st)
+    await fx.n.peer.call('session.start', {
+      cwd: fx.dir,
+      prompt: 'Turn 1 orchestrator',
+      orchestrator: { planner: 'test-model', executor: 'test-model' },
+      assistant: true,
+    })
+    await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
+
+    await fx.n.peer.call('session.modes', {
+      session_id: fx.pid,
+      orchestrator: { planner: 'other-model' },
+      assistant: true,
+    })
+    const steerRes = await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Steer matching updated orchestrator',
+      orchestrator: { planner: 'other-model', executor: 'test-model' },
+      steer: true,
+      assistant: true,
+    })
+    assert.equal(steerRes.queued, undefined, 'steer matching merged orchestrator update must not queue')
+    await until('updated orchestrator steer reached ACP', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer matching updated orchestrator')), SLOW)
+    assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    assert.equal((await fx.n.peer.call('session.send', {
+      session_id: fx.pid,
+      text: 'Needs old orchestrator planner',
+      orchestrator: { planner: 'test-model', executor: 'test-model' },
+      assistant: true,
+    })).queued, true)
+    await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+    await until('stale orchestrator triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
+    await until('old orchestrator turn starts after cancel', () =>
+      fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Needs old orchestrator planner')), SLOW)
+    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    fx.pushUpdate({ end: true })
+    await until('turn settles', () => fx.row()?.status !== 'working', SLOW)
   })
 })
 

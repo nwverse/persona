@@ -25,7 +25,7 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 	data := compactRecoveryData{
 		State:     []prompts.RecoveryEntry{entry("todo/task1", "Implement the feature; session=box/worker1")},
 		Rules:     []prompts.RecoveryEntry{entry("direction/lead/notes", "Use the existing configuration interface.")},
-		Decisions: []prompts.RecoveryEntry{entry("todo/task1/decision/d1 message=m1", "Keep this exact: 先做好平台功能 & <tools>.")},
+		Decisions: []prompts.RecoveryEntry{entry("todo/task1/decision/d1 message=m1", "Keep this exact: 示例决定先完成任务A & <tools>.")},
 		Pins:      []prompts.RecoveryEntry{entry("session/box/main/item/u1", "Do it directly.")},
 	}
 	for _, budget := range []int{0, 100, 3072, 6144} {
@@ -56,6 +56,31 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 	}
 	if !strings.Contains(got, "project/p/STATE.md") {
 		t.Fatal("project state was crowded out")
+	}
+}
+
+func TestCompactRecoveryStateTruncationPreservesHTMLEntities(t *testing.T) {
+	raw := strings.Repeat(`<tag> & "q" 'a' `, 400)
+	for pad := range 8 { // each source length cuts the escaped text at a different byte
+		src := "project/p/STATE.md" + strings.Repeat("x", pad)
+		got := assembleCompactRecovery("English", "cp-1", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: src, Text: raw}}}, 3072, false)
+		_, after, entry := strings.Cut(got, "[state | "+src+"]\n")
+		body, _, closed := strings.Cut(after, "\n</persona-context>")
+		prefix, cut := strings.CutSuffix(body, " …")
+		if len(got) > 3072 || !utf8.ValidString(got) || !entry || !closed || !cut || html.EscapeString(html.UnescapeString(prefix)) != prefix {
+			t.Fatalf("pad=%d: want a valid block of at most 3072 bytes whose state entry ends in \" …\" after whole HTML entities; got %d bytes: %q", pad, len(got), got)
+		}
+	}
+}
+
+func TestCompactRecoveryMultiStateEnforcesEntryLimit(t *testing.T) {
+	// At budget 3072 the state budget is about 650 and an entry's limit (cap/2) about 325: the first source alone is over
+	// that limit but inside the state budget, and must not pass the limit and starve the second entry.
+	long := strings.Repeat("s", 600)
+	got := assembleCompactRecovery("English", "cp-2", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/" + long, Text: "short"},
+		{Source: "project/p/STATE.md", Text: "important project state"}}}, 3072, false)
+	if len(got) > 3072 || strings.Contains(got, long) || !strings.Contains(got, "important project state") {
+		t.Fatalf("want at most 3072 bytes, the oversized entry left out and the second one kept; got %d bytes:\n%s", len(got), got)
 	}
 }
 
@@ -200,7 +225,7 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	now := time.Now().UTC()
 	for _, r := range []db.TodoDecisionRow{
-		{ID: "user-decision", TodoID: todo.ID, Choice: "Keep the original words: 先做好平台功能。", Source: db.DecisionThread, SourceMessage: "message-original", CreatedAt: now},
+		{ID: "user-decision", TodoID: todo.ID, Choice: "Keep the original words: 示例决定先完成任务A。", Source: db.DecisionThread, SourceMessage: "message-original", CreatedAt: now},
 		{ID: "agent-decision", TodoID: todo.ID, Choice: "AGENT_ONLY", Source: db.DecisionAgent, CreatedAt: now},
 		{ID: "old-decision", TodoID: todo.ID, Choice: "OLD_ONLY", Source: db.DecisionManual, CreatedAt: now.AddDate(0, 0, -8)},
 	} {
@@ -235,7 +260,7 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 		t.Fatalf("context routing: %v", err)
 	}
 	got := out.(ContextResult)
-	for _, want := range []string{"break-1", "STATE_FROM_PROJECT", "先做好平台功能。", "message-original", "RECENT_ORIGINAL"} {
+	for _, want := range []string{"break-1", "STATE_FROM_PROJECT", "示例决定先完成任务A。", "message-original", "RECENT_ORIGINAL"} {
 		if !strings.Contains(got.Recovery, want) {
 			t.Errorf("recovery lacks %q: %s", want, got.Recovery)
 		}

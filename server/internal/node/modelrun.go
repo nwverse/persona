@@ -98,10 +98,12 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	rt := n.runtimeOf(p.Launcher)
 	builtinAgyBacked := false
 	// Permit runtime-backed execution only for the verified built-in Antigravity companion (which wraps the local `agy`
-	// CLI directly). Refuse all other non-managed runtimes (external agy runtimes, Paseo, DSH, etc.) so model.run
-	// never silently executes on a different local account or unsupported runtime backend.
+	// CLI directly) and an external one verified to be the node's own local agy sign-in (localAgyAccount, #28936):
+	// either way the run is the node's own agy. Refuse all other non-managed runtimes (external agy runtimes on
+	// another account, Paseo, DSH, etc.) so model.run never silently executes on a different local account or
+	// unsupported runtime backend.
 	if rt != nil && !managed {
-		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) {
+		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.localAgyRuntime() {
 			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.label())
 		}
 		builtinAgyBacked = true
@@ -150,6 +152,17 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeConn) bool {
 		}
 	}
 	return true
+}
+
+// localAgyRuntime: h is a ready external agy companion verified to be the node's own local agy sign-in when it said
+// hello (RuntimeHost.localAgyAccount).
+func (h *runtimeConn) localAgyRuntime() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.localAgy
 }
 
 func (n *Node) builtinAgyExecutable() string {
@@ -289,6 +302,23 @@ func codexModelRunArgs(p proto.ModelRunParams, dir string) ([]string, error) {
 	return append(args, "-"), nil // Read the prompt from stdin.
 }
 
+// modelRunCodexCommand uses native execution when possible and preserves shell launchers otherwise.
+func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, error) {
+	if cmd, handled, err := n.nativeModelRunCodexCommand(ctx, launcher, args, dir, input); handled {
+		return cmd, err
+	}
+	command := codexShellWith(n.launcherForScript(launcher)+localShellArgs(args), "")
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = loginShell(ctx, command)
+		cmd.Dir, cmd.Stdin = dir, input
+	} else {
+		cmd = loginShell(ctx, "cd "+scriptPath(dir)+" && "+command+" < "+scriptPath(input.Name()))
+	}
+	cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+	return cmd, nil
+}
+
 // modelRunCodex executes a single isolated turn via `codex exec`.
 func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir string, timedOut error) (proto.ModelRunAnswer, error) {
 	args, err := codexModelRunArgs(p, dir)
@@ -296,25 +326,19 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 		return proto.ModelRunAnswer{}, err
 	}
 	args = append(args[:len(args)-1], "-c", "include_apply_patch_tool=false", "-")
-	for i, arg := range args {
-		args[i] = localShellQuote(arg)
-	}
-
 	in, err := writeTempFile(dir, "prompt.md", p.Prompt)
 	if err != nil {
 		return proto.ModelRunAnswer{}, err
 	}
-	cmd := loginShell(ctx, "cd "+scriptPath(dir)+" && "+codexShellWith(n.launcherForScript(p.Launcher)+" "+strings.Join(args, " "), "")+" < "+scriptPath(in))
-	if runtime.GOOS == "windows" {
-		input, openErr := os.Open(in)
-		if openErr != nil {
-			return proto.ModelRunAnswer{}, openErr
-		}
-		defer input.Close()
-		cmd = loginShell(ctx, codexShellWith(n.launcherForScript(p.Launcher)+" "+strings.Join(args, " "), ""))
-		cmd.Dir, cmd.Stdin = dir, input
+	input, err := os.Open(in)
+	if err != nil {
+		return proto.ModelRunAnswer{}, err
 	}
-	cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+	defer input.Close()
+	cmd, err := n.modelRunCodexCommand(ctx, p.Launcher, args, dir, input)
+	if err != nil {
+		return proto.ModelRunAnswer{}, err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	killGroupOnCancel(cmd)
@@ -442,11 +466,14 @@ func parseCodexExecOutput(out string) codexExecOut {
 	return res
 }
 
+// codexStderrText is what codex printed to stderr besides JSON lines. A launcher shell's startup notices (the
+// job-control warnings of a shell with no controlling terminal, isShellStartupNoise) come on every run, failed or
+// not; they go, so the summary names the real failure, and when nothing else is left the exit status does.
 func codexStderrText(out string) string {
 	var lines []string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
 		line = strings.TrimSpace(line)
-		if line != "" && !json.Valid([]byte(line)) {
+		if line != "" && !json.Valid([]byte(line)) && !isShellStartupNoise(line) {
 			lines = append(lines, line)
 		}
 	}

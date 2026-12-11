@@ -21,8 +21,8 @@ import (
 // When herdr's server restarts it restores its panes and, once a client attaches, resumes the agents in them with its
 // built-in command: a bare `claude --resume <id>` (session.resume_agents_on_restore, on by default). For a Claude
 // Persona started that drops everything Persona started it with — the launcher (a gateway's credentials: the
-// session silently moved to the user's own subscription), --settings, --mcp-config, Persona's hooks — and a session
-// without a transcript stopped at Claude's login screen (2026-11-04, #1879).
+// session silently moved to another account), --settings, --mcp-config, Persona's hooks — and a session without a
+// transcript stopped at Claude's login screen (#1879).
 //
 // herdr v0.9.5 has no per-pane switch to turn its resume off, but it takes a per-pane resume command: when herdr
 // detects the agent process in the pane (or a reporter claims an unrecognized one), pane.report_agent_session may
@@ -107,7 +107,7 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	}
 	// This builder also produces the herdr resume_argv and launcher-switch command, which can be constructed
 	// without a fresh startOnce. Refresh the shared mcp.json from the same snapshot the --allowedTools list below
-	// reads, so a resumed Agent registers exactly the namespace set it is permitted (ST3a lifecycle closure). The
+	// reads, so a resumed Agent registers exactly the namespace set it is permitted. The
 	// write is best effort here; the start boundary and node startup write the same file authoritatively.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		n.logf("write agent mcp config for claude command: %v", err)
@@ -298,8 +298,8 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 
 // agentResumeArgv is the resume_argv for an agent Persona started (Claude, Codex, a compatible CLI, pi, the Cursor
 // CLI, the Antigravity CLI). A Codex, and a work agent herdr detects, gets HERDR_AGENT like Claude. A work agent's
-// command keeps its model and effort overrides. Pi names its session, omp requires its session file, and agy adds a
-// verified conversation ID when available.
+// command keeps its model and effort overrides. Pi names its session, omp requires its session file, agy adds a
+// verified conversation ID when available, and Cursor adds `--resume <uuid>` once linked to a native conversation.
 func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok bool) {
 	kind := spec.Agent
 	if kind == "" || kind == "claude" {
@@ -329,7 +329,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 			if kind == agyAgent {
 				launcher = n.agyPaneLauncherQ(launcher, q)
 				resumeID = spec.AgyConversation
-				model = agyEffortModel(model, effort)
+				model, _ = n.agyRuntimeModelEffort(spec.Launcher, model, effort)
 				if proto.IsOrchestratorModelID(model) {
 					effort = ""
 				}
@@ -476,6 +476,24 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	}()
 }
 
+// reportCursorResumeMove updates herdr's resume command and Persona tab marker after a Persona-started Cursor pane
+// links to its native conversation (`cursor-cli-<uuid>`) or moves to another conversation (`/new`, `/resume`).
+func (n *Node) reportCursorResumeMove(pane, prevID, id string, spec agentLaunch) {
+	if pane == "" || !isCursorSessionID(id) {
+		return
+	}
+	h, isHerdr := n.hosts.Get(host.Herdr).(*herdrHost)
+	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
+		return
+	}
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+		n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, id)
+	}()
+}
+
 // backfillResume gives herdr the resume command of Persona-started agents found running in herdr that have none from
 // this node yet: ones started by an older node, or before this node restarted (n.launches is memory only). Once
 // per pane and session, and once more each time the pane's herdr server is a new one (herdr.Client.ServerID): on a
@@ -541,6 +559,13 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if a.Agent == agyAgent {
 			id = otherSession(a)
 			agy = agyByPane[a.PaneID]
+		} else if a.Agent == cursorAgent {
+			if id == "" {
+				id = otherSession(a)
+			}
+			if !isCursorSessionID(id) && id != otherSession(a) {
+				continue
+			}
 		} else if !validID(id) {
 			continue
 		}
@@ -666,7 +691,7 @@ func agyBackfillMode(kind, mode string) string {
 }
 
 // backfillMode is the permission mode a Persona-started agent found in herdr resumes in, from its persisted state: an
-// agy's AppMode (agyBackfillMode), a Claude's only when it was recorded as an explicit choice (AppModeExplicit: a
+// agy's or Cursor's AppMode, a Claude's only when it was recorded as an explicit choice (AppModeExplicit: a
 // start in that mode, a pick from Persona, or the mode such a start was seen in since, #18250). A Claude record with no
 // mode, or a legacy or default value, stays empty: it resumes in its profile's default, never escalated.
 func backfillMode(kind string, st sessionState) string {
@@ -674,6 +699,9 @@ func backfillMode(kind string, st sessionState) string {
 		if !st.AppModeExplicit || validModes(st.AppMode, "") != nil {
 			return ""
 		}
+		return st.AppMode
+	}
+	if kind == cursorAgent {
 		return st.AppMode
 	}
 	return agyBackfillMode(kind, st.AppMode)

@@ -132,9 +132,8 @@ SERVER = {
     "office": {},
     "phone-extra": {},
     "engines-extra": {},
-    # The weekly review's list and settings answer on the test hub (an empty list, the defaults); POST would start a
-    # review, which the gate leaves alone.
-    "weekly-review": {"routes": ["/api/v1/weekly-reviews", "/api/v1/weekly-review/settings"]},
+    # The review history stays readable. The settings route follows the live module.
+    "weekly-review": {"routes": ["/api/v1/weekly-review/settings"], "history_routes": ["/api/v1/weekly-reviews"]},
 }
 
 # What the web app shows of a module (web/e2e/module-gate.mjs). An entry:
@@ -299,9 +298,7 @@ WEB = {
 # answer 409: the assistant's memory (kept on the assistant's computer) and GET /api/v1/skills (the Skills inventory
 # asks the assistant's machine; serveSkills answers 409 hub-skills.no_assistant_machine, pinned by skills_test.go).
 # The web renders both refusals as an in-page state (the memory panel and SkillsGroup's failed row with Retry), so the
-# browser's "Failed to load resource" line is the only noise. The desktop Settings long page (SettingsOverview,
-# #21206) mounts the Assistant profile's Skills section while the gate visits Settings, so the skills 409 is logged
-# on the voice flow's /settings?tab=extensions even though the voice module itself is fine. The mock hub answers 404
+# browser's "Failed to load resource" line is the only noise. The mock hub answers 404
 # for what it does not script. Chrome cancels loads in flight with ERR_NETWORK_CHANGED when the machine's interfaces
 # change (another Docker container starting or stopping); the page checks around it still have to pass.
 NETWORK_CHANGED = r"net::ERR_NETWORK_CHANGED"
@@ -508,6 +505,9 @@ def server_checks(rep, phase, hub, ids, on, loaded):
             method, path, body = route if isinstance(route, list) else ("GET", route, None)
             status, _ = hub.request(method, path, body)
             rep.add(phase, id, f"{method} {path} {'answers' if want else 'is 404'}", (status != 404) == want, f"status {status}")
+        for path in row.get("history_routes", []):
+            status, _ = hub.request("GET", path)
+            rep.add(phase, id, f"GET {path} keeps history available", status == 200, f"status {status}")
 
 
 def kept_checks(rep, phase, hub, ids, on, kept, home):

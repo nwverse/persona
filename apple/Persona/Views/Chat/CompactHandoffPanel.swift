@@ -20,6 +20,9 @@ struct CompactHandoffPanel<Footer: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text("Handoff summary")
+                .font(Theme.Font.labelMedium)
+                .foregroundStyle(.secondary)
             LabeledContent {
                 Text(verbatim: endpoint(tier: record?.metadata.sourceTier ?? reference.fromTier, engine: handoff.from))
             } label: {
@@ -28,7 +31,7 @@ struct CompactHandoffPanel<Footer: View>: View {
             LabeledContent {
                 Text(verbatim: endpoint(tier: record?.metadata.targetTier ?? reference.toTier, engine: handoff.to))
             } label: {
-                Text("To [Compact Handoff]")
+                Text("To [Handoff]")
             }
 
             let summary = record?.summary.nonEmpty ?? fallback
@@ -51,11 +54,16 @@ struct CompactHandoffPanel<Footer: View>: View {
                     budgetView(budget)
                 }
                 if !record.sourceRanges.isEmpty {
-                    DisclosureGroup("Source transcript") {
+                    // Headers that name their sections: the shared fold's header and chevron, in the conversation's
+                    // quiet gray (3.10.1, #23900).
+                    DisclosureSection {
                         ForEach(record.sourceRanges, id: \.self) { range in
                             CompactHandoffSourceView(range: range, client: client)
                         }
+                    } label: {
+                        Text("Source transcript")
                     }
+                    .inConversation()
                 }
             }
             executionDetails(source: record?.metadata.sourceModel, target: record?.metadata.targetModel ?? handoff.model)
@@ -104,7 +112,7 @@ struct CompactHandoffPanel<Footer: View>: View {
 
     @ViewBuilder private func executionDetails(source: String?, target: String?) -> some View {
         if source?.nonEmpty != nil || target?.nonEmpty != nil {
-            DisclosureGroup("Models and engines") {
+            DisclosureSection {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     LabeledContent {
                         Text(verbatim: engineAndModel(handoff.from, source))
@@ -114,11 +122,14 @@ struct CompactHandoffPanel<Footer: View>: View {
                     LabeledContent {
                         Text(verbatim: engineAndModel(handoff.to, target))
                     } label: {
-                        Text("To [Compact Handoff]")
+                        Text("To [Handoff]")
                     }
                 }
                 .foregroundStyle(.secondary)
+            } label: {
+                Text("Models and engines")
             }
+            .inConversation()
         }
     }
 
@@ -177,7 +188,7 @@ private struct CompactHandoffSourceView: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $open) {
+        DisclosureSection(isExpanded: $open) {
             if open {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     if let error {
@@ -218,6 +229,7 @@ private struct CompactHandoffSourceView: View {
                 }
             }
         }
+        .inConversation()
     }
 
     private func load(_ from: Int) async {
@@ -276,8 +288,9 @@ private struct CompactHandoffActions: View {
         if mode == .engine { return engines.map { Choice(id: $0.name, title: $0.title) } }
         guard allowsRoles else { return [] }
         let roles = model.modelRoles.catalog?.roles ?? [:]
-        return roles.keys.sorted().map { id in
-            let name = roles[id]?.displayName.nonEmpty
+        return roles.sorted { $0.key < $1.key }.compactMap { id, role in
+            guard !role.isSystem(id: id) else { return nil }
+            let name = role.displayName.nonEmpty
             let title = name.map { "@\(id) · \($0)" } ?? "@\(id)"
             return Choice(id: id, title: title)
         }

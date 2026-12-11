@@ -5,6 +5,7 @@ import type { PromptCache } from "./prompt-cache-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
+import type { VoiceLintReport } from "./voice-lint-wire";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
 
 /** Frozen Session.state and the host-state filters on older paging endpoints. */
@@ -1069,6 +1070,10 @@ export interface MessageSource {
   schedule_run_id?: string;
   /** On a dedicated task result wake in its originating conversation (proto.MessageSource.TaskResultTurnID). */
   task_result_turn_id?: string;
+  /** The owner asked to hear from this source; read-only, and absent reads as false. */
+  owner_subscribed?: boolean;
+  /** A relay carries the owner's verified words; read-only, and absent reads as false. */
+  owner_quoted?: boolean;
 }
 
 /** What a message Persona wrote for the model is (docs/protocol/protocol.md "Messages injected by Persona"). */
@@ -1114,7 +1119,10 @@ export interface Question {
   recommend?: string;
   multi_select?: boolean;
   /** Missing or null for a question asked in free text (Codex request_user_input; a Go nil slice, #1573). */
-  options?: { label: string; description?: string; action?: "defer" | (string & {}) }[] | null;
+  options?: { label: string; description?: string; action?: "defer" | (string & {});
+    /** What the option would look like, as the asker drew it (Claude Code's AskUserQuestion `preview`): plain text
+     *  shown whole in monospace under the option. Absent from an older hub and when the asker gave none. */
+    preview?: string }[] | null;
 }
 
 export interface DialogOption {
@@ -1262,6 +1270,8 @@ export interface Interaction {
   plan_then?: string;
   tool_input?: Record<string, unknown>;
   gated_command?: GatedCommandSummary;
+  /** The manager proved this shell card's command only reads (`docs/protocol/protocol.md`, "Read-only commands"). */
+  read_only_command?: boolean;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
   /** The decision class from a trusted server-produced card. Older servers can omit it. */
@@ -1271,6 +1281,10 @@ export interface Interaction {
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
   sender_options?: SenderOption[];
   default_sender?: string;
+  /** Server-computed deterministic outbound voice and fact lint report, when non-empty. */
+  lint_report?: VoiceLintReport;
+  /** Canonical LF-normalized SHA-256 hex digest of the frozen outgoing draft at card creation. */
+  draft_sha256?: string;
   /** Script asks opt into Markdown for their summary or question; absent and unknown values stay plain (#10857). */
   format?: "markdown" | (string & {});
   summary?: string;
@@ -1311,6 +1325,8 @@ export interface Interaction {
   tool_name_title?: string;
   /** Why another agent asks for the permission, in its own words (a Codex and compatible variants approval read off the terminal). */
   reason?: string;
+  /** The assistant's own explanation immediately before the call, supplied by the node hook as card background. */
+  context_text?: string;
   /** An MCP form or link (kind elicitation, docs/protocol/protocol.md "MCP elicitation"): the server, where it is configured, and
    *  the subagent that asks, when the hook says. */
   mcp_server_name?: string;
@@ -1442,7 +1458,27 @@ export interface ConversationGroup {
 /** The colors a group takes, named as the --hue-* tokens (the hub's assistantwire.ConversationGroupColors). */
 export type ConversationGroupColor = "gray" | "blue" | "green" | "amber" | "orange" | "pink" | "purple" | "teal";
 
+export interface AutoFreshSegmentSettings {
+  enabled: boolean;
+  idle_minutes: number;
+  min_compactions: number;
+  idle_minutes_default: number;
+  idle_minutes_min: number;
+  idle_minutes_max: number;
+  min_compactions_default: number;
+  min_compactions_max: number;
+  // Older managers omit the item and token settings.
+  max_items?: number;
+  max_items_default?: number;
+  max_items_max?: number;
+  max_tokens?: number;
+  max_tokens_default?: number;
+  max_tokens_max?: number;
+}
+
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Omitted by older hubs; zero is an authoritative empty list. */
+  sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
@@ -1459,6 +1495,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main?: string;
   /** The previous main chat, when automatically archived by this manager. */
   main_rotated_from?: { machine_id: string; session_id: string };
+  /** Starting sections within the same chat. Older managers omit the setting. */
+  auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
   notes?: string;
   notes_effective?: string;
@@ -1512,7 +1550,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   collaboration_roles?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
-  /** Settings preview Labs toggle (#23352). On by default and absent from older hubs. */
+  /** Legacy Settings preview value that older hubs can still include in their profiles. */
   settings_v2?: boolean;
   /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
   visual_answers_density?: "auto" | "compact" | "text_only";

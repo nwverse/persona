@@ -136,6 +136,10 @@ type devTokens struct {
 	extFailures authLimiter
 	// Proxy totals are separate too: unverified extensions must not consume devices' budget.
 	proxyFailures, proxyExtFailures authLimiter
+	// A member's ingress (peer_http.go refuseBlockedSource): the credentials its center accepted lately, and the few
+	// others a blocked source may still have the center check.
+	vouched       vouchedTokens
+	blockedChecks authLimiter
 }
 
 type cachedToken struct {
@@ -405,6 +409,7 @@ func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
 }
 
 func (h *Hub) tokenRoutes(api *http.ServeMux) {
+	api.HandleFunc("POST /api/v1/auth/url-sign", h.handleURLSign)
 	// Trade the caller's credential for a device token. kind "watch" gets an answer-only one; kind "link" a
 	// persona-link credential for the link machine named in "machine" (link.go). A browser signing in again names its
 	// earlier credential in "replaces", and that one is revoked once the new one is made, when it is a web one: a
@@ -498,7 +503,7 @@ func (h *Hub) tokenRoutes(api *http.ServeMux) {
 				// A failed trade is a failed credential, refused and counted as the auth middleware does (http.go
 				// authFailure): a blocked source gets 429. A member that forwarded the request already counts the 401
 				// against the source (peer_http.go memberForward).
-				failures, refused := h.authFailure(w, r, false)
+				failures, refused := h.authFailure(w, r, false, true)
 				if refused {
 					return
 				}
@@ -716,6 +721,7 @@ func (h *Hub) revoked(id string) {
 	}
 	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
 	t.mu.Unlock()
+	h.invalidateSignedDevice(id)
 	h.forgetPeerAuthDevice(id)
 	h.previewDeviceRevoked(id)
 	go func() {

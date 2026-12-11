@@ -1,25 +1,27 @@
-import { Suspense, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { collaborationAgentName } from "../../lib/agent-kind";
 import { ApiError, credentialOwner, errorText, getToken, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
-import { providerName, type ModelProvider } from "../../lib/model-config";
+import type { ModelProvider } from "../../lib/model-config";
 import { resolvedModelDisplay, resolvedProviderDisplay } from "../../lib/model-config-execution";
-import { deleteModelRole, MAX_MODEL_TIERS, modelRoles, saveModelRole, type ModelRole, type ModelRoles, type ModelRoleSaveInput } from "../../lib/model-profiles";
+import { deleteModelRole, MAX_MODEL_TIERS, modelRoleKind, modelRoles, saveModelRole, type ModelProfileTierCandidate, type ModelRole, type ModelRoles, type ModelRoleSaveInput } from "../../lib/model-profiles";
+import { groupRoleSources, modelProviderAgent, roleLauncherSources, roleSourceLabels } from "../../lib/model-provider-labels";
 import { effortTitle } from "../../lib/session-actions";
-import { Button, Dialog, Loading, toast } from "../../ui/atoms";
+import { Button, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
 const RoleEditor = lazyPage(() => import("./CollaborationRoleEditor").then((module) => module.CollaborationRoleEditor));
 
-type EditorSession = { id: string; role?: ModelRole; revision: number; handles: string[] };
-type Props = { manager: string; providers: ModelProvider[]; refresh: number; onChanged: () => void };
+type EditorSession = { id: string; role?: ModelRole; revision: number; handles: string[]; configuredDefault?: boolean };
+type Props = { manager: string; providers: ModelProvider[]; refresh: number; onChanged: () => void; onDispatchSupport: (supported: boolean) => void };
 
 export function CollaborationRoles(props: Props) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   return <RolesForOwner key={owner} owner={owner} {...props} />;
 }
 
-function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props & { owner: string }) {
+function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispatchSupport }: Props & { owner: string }) {
   const [catalog, setCatalog] = useState<ModelRoles | null>();
   const [editor, setEditor] = useState<EditorSession>();
   const [readError, setReadError] = useState("");
@@ -32,6 +34,9 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
   const alive = useRef(false);
   const token = useRef(getToken()).current;
   const current = () => alive.current && credentialOwner() === owner;
+  const providerById = useMemo(() => new Map(providers.map((provider) => [provider.id, provider])), [providers]);
+  const sourceGroups = useMemo(() => groupRoleSources(roleLauncherSources(providers, "")), [providers]);
+  const sourceLabels = useMemo(() => new Map([...sourceGroups].map(([agent, sources]) => [agent, roleSourceLabels(sources)])), [sourceGroups]);
 
   useLayoutEffect(() => {
     alive.current = true;
@@ -48,16 +53,20 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
       .then((result) => {
         if (!isCurrent()) return;
         setCatalog(result);
+        onDispatchSupport(result?.effective_default_role !== undefined);
         setReadError("");
       })
       .catch((error: unknown) => { if (isCurrent()) setReadError(errorText(error)); });
     return () => controller.abort();
-  }, [manager, refresh, retry]);
+  }, [manager, refresh, retry, onDispatchSupport]);
 
   const open = (id: string, role?: ModelRole) => {
     if (!catalog || writing.current) return;
     setWriteError("");
-    setEditor({ id, role, revision: catalog.revision, handles: Object.keys(catalog.roles) });
+    setEditor({
+      id, role, revision: catalog.revision, handles: Object.keys(catalog.roles),
+      configuredDefault: catalog.effective_default_role !== undefined ? catalog.default_role === id : undefined,
+    });
   };
   const close = () => { if (!writing.current) setEditor(undefined); };
   const write = async (change: (context: { token: string; tokenOwner: string; isAuthContextCurrent: () => boolean }) => Promise<ModelRoles>) => {
@@ -70,6 +79,7 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
       if (!current()) return;
       read.current?.abort();
       setCatalog((previous) => (previous && previous.revision > result.revision ? previous : result));
+      onDispatchSupport(result.effective_default_role !== undefined);
       setReadError("");
       setEditor(undefined);
       toast(t("settings-collaborationroles.saved"), "ok");
@@ -89,15 +99,29 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
   };
 
   if (catalog === null || (!catalog && !readError)) return null;
-  const roles = Object.entries(catalog?.roles ?? {}).sort(([a, roleA], [b, roleB]) =>
-    Number(Boolean(roleB.built_in)) - Number(Boolean(roleA.built_in)) || a.localeCompare(b));
-  const customRoleLimitReached = roles.filter(([, role]) => !role.built_in).length >= MAX_MODEL_TIERS;
+  const roles = Object.entries(catalog?.roles ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const workers = roles.filter(([id, role]) => modelRoleKind(id, role) === "worker");
+  const systemRoles = roles.filter(([id, role]) => modelRoleKind(id, role) === "system");
+  const customRoleLimitReached = workers.length >= MAX_MODEL_TIERS;
+
+  function bindingLabel(candidate: ModelProfileTierCandidate, resolved?: ModelRole["effective_resolved"]) {
+    const providerId = resolved?.provider || (candidate.launcher ? `launcher.${candidate.launcher}` : "");
+    const providerTitle = resolvedProviderDisplay(resolved, providers);
+    const known = providerById.get(providerId);
+    const [provider] = roleLauncherSources(known ? [known] : [], providerId, providerTitle || undefined);
+    const agent = provider ? modelProviderAgent(provider) : candidate.runtime;
+    const visibleLabel = agent && sourceLabels.get(agent)?.get(providerId);
+    const source = provider
+      ? visibleLabel || roleSourceLabels([...(sourceGroups.get(agent ?? "") ?? []), provider]).get(provider.id)
+      : providerTitle || candidate.channel;
+    const model = resolved?.model_name?.trim() || resolvedModelDisplay(resolved) || candidate.model || provider?.model;
+    return [agent && collaborationAgentName(agent), source, model].filter(Boolean).join(" · ");
+  }
 
   return (
     <section data-testid="collaboration-roles-card" aria-label={t("settings-collaborationroles.title")} className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-label font-semibold text-ink">{t("settings-collaborationroles.title")}</h3>
-        {catalog && <Button icon="plus" tone="quiet" size="sm" testId="add-collaboration-role" className="pointer-coarse:min-h-11" disabled={customRoleLimitReached} onClick={() => open("")}>{t("settings-collaborationroles.add")}</Button>}
       </div>
       {readError && (
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -105,51 +129,66 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged }: Props 
           <Button tone="quiet" onClick={() => setRetry((value) => value + 1)}>{t("settings-modelconfiguration.retry")}</Button>
         </div>
       )}
-      <div className="@container/roles divide-y divide-line">
-        {roles.map(([id, role]) => {
-          const resolved = role.effective_resolved;
-          const launcher = resolvedProviderDisplay(resolved, providers) || (role.launcher && (providerName(`launcher.${role.launcher}`, providers) ?? role.launcher));
-          const model = resolvedModelDisplay(resolved) || role.model;
-          const displayModel = resolved?.model_name?.trim() || model;
-          const speed = role.speed && role.speed !== "standard" ? t(`settings-modelprofiles.tier_speed_${role.speed}`) : "";
-          const setup = [launcher, displayModel].filter(Boolean).join(" · ");
-          const pace = [effortTitle(resolved?.effort || role.effort || ""), speed].filter(Boolean).join(" · ");
-          const name = `@${role.display_name || id}`;
-          const distinct = role.display_name && role.display_name !== id;
-          const nameId = `${rowId}-${id}-name`;
-          const descriptionId = `${rowId}-${id}-description`;
-          const detailId = `${rowId}-${id}-detail`;
-          return <div key={id} className="py-0.5 first:pt-0 last:pb-0">
-            <button type="button" data-testid={`collaboration-role-${id}`} onClick={() => open(id, role)}
-              aria-labelledby={nameId} aria-describedby={role.description ? `${descriptionId} ${detailId}` : detailId}
-              className="flex min-h-11 w-full min-w-0 items-center gap-3 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-hover focus-visible:outline-accent">
-              <span className="grid min-w-0 flex-1 items-center gap-x-4 gap-y-1 @md/roles:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-                <span className="min-w-0">
-                  <span id={nameId} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                    <span className="max-w-full truncate text-card-title font-semibold text-accent-ink" title={name}>{name}</span>
-                    {distinct && <span className="max-w-full truncate text-label text-ink-3">@{id}</span>}
-                    {role.built_in && <span className="max-w-full rounded-control bg-inset px-1.5 text-submeta text-ink-2">{t("settings-collaborationroles.built_in")}</span>}
+      {catalog && ([{ kind: "worker", entries: workers }, { kind: "system", entries: systemRoles }] as const).map(({ kind, entries }) => (
+        <section key={kind} aria-labelledby={`${rowId}-${kind}`} className="border-t border-line py-2.5 last:pb-0">
+          <div className="flex items-start justify-between gap-2 px-2">
+            <div className="min-w-0">
+              <h4 id={`${rowId}-${kind}`} className="text-meta font-semibold text-ink">{t(`settings-collaborationroles.${kind}_heading`)}</h4>
+              <p className="text-label text-ink-2">{t(`settings-collaborationroles.${kind}_description`)}</p>
+            </div>
+            {kind === "worker" && <Button icon="plus" tone="quiet" size="sm" testId="add-collaboration-role" className="pointer-coarse:min-h-11" disabled={customRoleLimitReached} onClick={() => open("")}>{t("settings-collaborationroles.add")}</Button>}
+          </div>
+          <div className="@container/roles mt-2 divide-y divide-line">
+            {entries.map(([id, role]) => {
+              const resolved = role.effective_resolved;
+              const primary = role.candidates?.[0] ?? role;
+              const setup = role.inherited ? t("settings-collaborationroles.inherited_setup") : bindingLabel(primary, resolved);
+              const rawModel = resolved?.model_name && resolvedModelDisplay(resolved);
+              const speed = primary.speed && primary.speed !== "standard" ? t(`settings-modelprofiles.tier_speed_${primary.speed}`) : "";
+              const pace = role.inherited ? "" : [effortTitle(resolved?.effort || primary.effort || ""), speed].filter(Boolean).join(" · ");
+              const backups = role.candidates?.slice(1).map((candidate) => bindingLabel(candidate)).filter(Boolean);
+              const fallback = !role.inherited && backups?.length ? t("settings-collaborationroles.fallback_summary", { chain: backups.join(" → ") }) : "";
+              const name = `@${role.display_name || id}`;
+              const distinct = role.display_name && role.display_name !== id;
+              const nameId = `${rowId}-${id}-name`;
+              const descriptionId = `${rowId}-${id}-description`;
+              const detailId = `${rowId}-${id}-detail`;
+              return <div key={id} className="py-0.5 first:pt-0 last:pb-0">
+                <button type="button" data-testid={`collaboration-role-${id}`} onClick={() => open(id, role)}
+                  aria-labelledby={nameId} aria-describedby={role.description ? `${descriptionId} ${detailId}` : detailId}
+                  className="flex min-h-11 w-full min-w-0 items-center gap-3 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-hover focus-visible:outline-accent">
+                  <span className="grid min-w-0 flex-1 items-center gap-x-4 gap-y-1 @md/roles:grid-cols-2">
+                    <span className="min-w-0">
+                      <span id={nameId} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                        <span className="max-w-full truncate text-card-title font-semibold text-accent-ink" title={name}>{name}</span>
+                        {distinct && <span className="max-w-full truncate text-label text-ink-3">@{id}</span>}
+                        {kind === "system" && <Pill size="sm" wrap>{t("settings-collaborationroles.system_badge")}</Pill>}
+                        {kind === "worker" && catalog.effective_default_role === id && <Pill size="sm">{t("settings-collaborationroles.default_badge")}</Pill>}
+                      </span>
+                      {role.description && <span id={descriptionId} className="line-clamp-2 break-words text-meta leading-snug text-ink-2 @md/roles:line-clamp-1" title={role.description}>{role.description}</span>}
+                    </span>
+                    <span id={detailId} className="min-w-0 text-label leading-snug text-ink-2 @md/roles:text-right">
+                      {setup && <span className="block break-words" title={rawModel && !role.inherited ? `${setup} (${rawModel})` : setup}>{setup}</span>}
+                      {pace && <span className="block truncate text-ink-3" title={pace}>{pace}</span>}
+                      {fallback && <span className="block break-words text-ink-3" title={fallback}>{fallback}</span>}
+                      {!setup && !pace && <span className="text-ink-3">{t("settings-modelconfiguration.not_configured")}</span>}
+                    </span>
                   </span>
-                  {role.description && <span id={descriptionId} className="line-clamp-2 break-words text-meta leading-snug text-ink-2 @md/roles:line-clamp-1" title={role.description}>{role.description}</span>}
-                </span>
-                <span id={detailId} className="min-w-0 text-label leading-snug text-ink-2 @md/roles:text-right">
-                  {setup && <span className="block truncate" title={[launcher, model].filter(Boolean).join(" · ")}>{setup}</span>}
-                  {pace && <span className="block truncate text-ink-3" title={pace}>{pace}</span>}
-                  {!setup && !pace && <span className="text-ink-3">{t("settings-modelconfiguration.not_configured")}</span>}
-                </span>
-              </span>
-              <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
-            </button>
-          </div>;
-        })}
-      </div>
+                  <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
+                </button>
+              </div>;
+            })}
+          </div>
+        </section>
+      ))}
       {editor && (
         <Suspense fallback={<Dialog open onClose={close} title={t(editor.id ? "settings-collaborationroles.edit" : "settings-collaborationroles.add")}><Loading /></Dialog>}>
           <RoleEditor
             manager={manager} id={editor.id} role={editor.role} handles={editor.handles} providers={providers} busy={busy} error={writeError}
+            configuredDefault={editor.configuredDefault}
             onClose={close}
             onSave={(id: string, fields: Omit<ModelRoleSaveInput, "revision">) => void write((context) => saveModelRole(id, { ...fields, revision: editor.revision }, manager, context))}
-            onDelete={editor.id && !editor.role?.built_in ? () => void write((context) => deleteModelRole(editor.id, editor.revision, manager, context)) : undefined}
+            onDelete={editor.id && modelRoleKind(editor.id, editor.role) === "worker" && !editor.role?.built_in ? () => void write((context) => deleteModelRole(editor.id, editor.revision, manager, context)) : undefined}
           />
         </Suspense>
       )}

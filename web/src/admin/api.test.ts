@@ -118,8 +118,8 @@ describe("the center and connectors", () => {
   it("shows the hub's own words for a failed pairing and a member's refusal", async () => {
     stub(502, { error: "连不上那台电脑的连接器：192.0.2.30:18663：connection refused", code: "pair_failed" });
     expect(errorText(await addServiceMachine({ id: "d", name: "d", icon: "server", pair_link: "x" }).catch((e) => e))).toBe("连不上那台电脑的连接器：192.0.2.30:18663：connection refused");
-    stub(409, { error: "这台 hub 是组里的成员，设备由中心 hub「书房」管理：到它的管理界面去", code: "member_hub" });
-    expect(errorText(await adminApi("/devices").catch((e) => e))).toContain("中心 hub「书房」");
+    stub(409, { error: "这台 Persona 服务器是组里的成员，设备由中心服务器「书房」管理：到它的管理界面去", code: "member_hub" });
+    expect(errorText(await adminApi("/devices").catch((e) => e))).toContain("中心服务器「书房」");
     stub(400, { error: "no ssh", code: "ssh_unsupported" });
     expect(errorText(await addLinkMachine({ id: "a", name: "a", icon: "laptop" }).catch((e) => e))).toContain("电脑主动连接");
   });
@@ -268,21 +268,21 @@ describe("trusted sharing ownership (docs/server/agent-sharing.md「Trusted owne
       unsupported: "这类会话不支持分享",
       outdated: "这台电脑上的 Persona 需要更新",
       offline: "电脑当前不可用",
-      mesh: "通过其他 hub 连接的电脑暂不支持分享",
+      mesh: "通过其他 Persona 服务器连接的电脑暂不支持分享",
     },
     {
       lang: "en",
       unsupported: "This kind of conversation can't be shared",
       outdated: "Persona on this computer needs an update",
       offline: "This computer is currently unavailable",
-      mesh: "connected through another hub",
+      mesh: "connected through another Persona server",
     },
     {
       lang: "ja",
       unsupported: "この種類の会話は共有できません",
       outdated: "このコンピューターの Persona の更新が必要です",
       offline: "コンピューターは現在利用できません",
-      mesh: "別のハブ経由で接続されたコンピューター",
+      mesh: "別の Persona サーバー経由で接続されたコンピューター",
     },
   ])("maps sharing error codes to plain language in $lang", async ({ lang, unsupported, outdated, offline, mesh }) => {
     await initI18n(lang, adminCatalog);

@@ -2,7 +2,11 @@
   "bad_labs_seen_id": "Use 1–64 lowercase letters, digits, hyphens or underscores for each experiment ID. Start with a letter or digit.",
   "too_many_labs_seen": "The seen list holds up to 64 Labs experiments.",
   "integrations_v2_graduated": "Integrations & Extensions is now a standard feature and stays on.",
+  "settings_v2_graduated": "Settings v2 is now always enabled.",
+  "todos_v2_graduated": "The new To-dos layout is now standard and stays on.",
+  "tasks_kernel_graduated": "Tasks are now a standard feature and stay on.",
   "bad_readonly_mode": "Read-only task protection must be sandbox or prompt.",
+  "bad_extension_instructions_mode": "Extension instructions mode must be inline or indexed.",
   "launcher_agent": "{launcher} runs {agent}. The assistant can only use a launcher that starts Claude Code, Codex, or a runtime that can act as the assistant.",
   "manager_required": "Choose an assistant before changing its settings.",
   "other_manager": "This request names a different assistant. Reload its settings and try again.",
@@ -11,6 +15,8 @@
   "module_switch_request": "Choose a module and set whether it should be enabled.",
   "module_switch_unknown": "This assistant does not recognize the module {id}.",
   "module_switch_unavailable": "This assistant cannot save module settings right now.",
+  "module_switch_live_conflict": "Applying this change requires restarting the assistant because it affects another module.",
+  "module_switch_live_unavailable": "This assistant could not activate module {id}.",
   "agent_names_unavailable": "Couldn't read the saved Agent names. Your name hasn't been changed. Try again.",
   "bad_agent_naming_max": "Choose a whole number of name changes from 1 to 1000.",
   "bad_agent_naming_interval": "Choose a whole number of hours from 1 to 8760, or turn periodic updates off.",
@@ -33,5 +39,6 @@
   "autonomous_owner_settings_only": "Autonomous mode cannot be enabled by AI or MCP tools; enable it directly in App or Web Settings with explicit confirmation.",
   "bad_max_rework_rounds": "max_rework_rounds must be a whole number from 1 to {max}.",
   "bad_autopull_idle_directions": "autopull_idle_directions must be true or false.",
-  "bad_autopull_replenish_idle_directions": "autopull_replenish_idle_directions must be true or false."
+  "bad_autopull_replenish_idle_directions": "autopull_replenish_idle_directions must be true or false.",
+  "bad_prioritize_owner_requests": "prioritize_owner_requests must be true or false."
 }

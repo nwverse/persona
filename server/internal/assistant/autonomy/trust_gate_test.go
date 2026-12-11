@@ -529,6 +529,9 @@ func TestEvaluateTaskPlanParkWatchAndRoutineCheck(t *testing.T) {
 	if dec := EvaluateTaskPlan(trustedLeader, false, "outward", false); !dec.Allowed() || dec.Target() != "task_plan:outward" {
 		t.Fatalf("outward owner_step task_plan must be allowed under PR-3 autonomous: %+v", dec)
 	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, "irreversible", false); dec.Allowed() {
+		t.Fatal("an irreversible plan needs the owner's Start even in autonomous mode")
+	}
 	if dec := EvaluateTaskPlan(trustedLeader, true, "outward", false); dec.Allowed() {
 		t.Fatal("privacy-space confirmsOutbound must still block outward owner_step task_plan")
 	}
@@ -986,6 +989,30 @@ func TestDelegatedPhoneCardAsksPrivacyOnce(t *testing.T) {
 		asked := 0
 		if dec := gate(func() bool { asked++; return false }); !dec.Allowed() || asked != 1 {
 			t.Errorf("%s: allowed %v (%s), the question asked %d times, want once", name, dec.Allowed(), dec.Reason(), asked)
+		}
+	}
+}
+
+func TestAutonomyGatesDegradeVoiceLintHardBlocksToOwnerApproval(t *testing.T) {
+	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	ix := proto.Interaction{
+		Kind:         proto.IxPermission,
+		ToolName:     "message_send",
+		EditableText: "I'll go ahead and update your config.",
+		LintReport: &proto.VoiceLintReport{
+			Lang: proto.VoiceLintLangEn,
+			HardBlocks: []proto.VoiceLintHardBlock{
+				{Code: proto.VoiceLintHardBlockCodeUNPROMPTEDCOMMITMENT, Msg: "Unprompted commitment"},
+			},
+		},
+	}
+	for name, dec := range map[string]GateDecision{
+		"prepared": EvaluatePreparedCard(trustedMain, ix, unasked(t), nil),
+		"hub":      EvaluateHubCard(trustedMain, ix, false, unasked(t)),
+		"agent":    EvaluateAgentCard(trustedMain, ix, false, unasked(t)),
+	} {
+		if dec.Allowed() || dec.Reason() != "voice_lint_hard_blocks" {
+			t.Errorf("%s: got allowed=%v reason=%q, want allowed=false reason=voice_lint_hard_blocks", name, dec.Allowed(), dec.Reason())
 		}
 	}
 }

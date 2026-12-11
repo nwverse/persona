@@ -58,6 +58,7 @@ export function ScopeMenu({ className }: { className?: string }) {
         aria-label={label}
         title={label}
         data-inbox-scope-menu
+        data-ui-placement="core/inbox.source-scopes"
         data-on={pick ? "" : undefined}
         className={cx(
           "touch-hit inline-flex h-7 max-w-[220px] min-w-0 shrink items-center gap-1 rounded-control px-2 text-label transition-colors duration-150 hover:bg-hover hover:text-ink",

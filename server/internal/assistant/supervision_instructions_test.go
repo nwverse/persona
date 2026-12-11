@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,20 +25,13 @@ func TestGoldenSupervisionInstructions(t *testing.T) {
 	golden(t, "supervision_instructions", prompts.RenderSupervisionInstructions())
 }
 
-func TestSupervisionPolicyGatesUserCheckOnTasksKernel(t *testing.T) {
-	const legacyRule = "Pass deployed work yourself; use `user_check` for visual checks or active-work close confirmation."
-	const kernelRule = "Close independently verified, merged engineering PRs (including Web/UI) directly with `task_review(verdict=\"accepted\")`. " +
-		"Use `user_check: true` only for deliverables the owner must directly consume or confirm (for example, research or analysis reports, design evaluations, and explicit owner-requested review) or for active-work close confirmation."
+func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
+	const kernelRule = "Use bare `task_review(verdict=\"accepted\")` after absorbing `audience: autonomous` research or review findings, or independently verifying merged engineering PRs (including Web/UI). " +
+		"Use `needs_user` for owner decisions. Use `user_check: true` only for results the owner must read or confirm (`audience: human` reports, design evaluations, requested personal review) or active-work close confirmation."
 	role := supervisionrole.RoleMain()
-	disabled := Settings{TasksKernel: labsPreference{state: labsOff}}
-	legacy := disabled.supervisionPolicyFor(role)
-	if !strings.Contains(legacy, legacyRule) || strings.Contains(legacy, kernelRule) {
-		t.Fatal("an explicit opt-out must keep the legacy user_check rule")
-	}
-	// Task Kernel is on by default (#25291): the default policy is the enabled one.
-	enabled := Settings{TasksKernel: labsPreference{state: labsOn}}
-	if got, want := enabled.supervisionPolicyFor(role), strings.Replace(legacy, legacyRule, kernelRule, 1); got != want || supervisionPolicy(role) != got {
-		t.Error("Task Kernel, on by default, must replace only the legacy user_check rule with the tightened rule")
+	legacyProfile := Settings{TasksKernel: labsPreference{state: labsOff}}
+	if got := legacyProfile.supervisionPolicyFor(role); !strings.Contains(got, kernelRule) || supervisionPolicy(role) != got {
+		t.Error("the Task Kernel user_check rule must apply to a saved opt-out")
 	}
 }
 
@@ -552,5 +546,213 @@ func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
 	}
 	if !strings.Contains(supervisionPolicy(supervisionrole.RoleLeader()), "- `leader_stuck`:") {
 		t.Fatalf("leader_stuck goes to %q (a leader), whose policy has no leader_stuck rule", to)
+	}
+}
+
+// A tone card rides style_instructions only into conversations whose words the owner reads or that write as the owner;
+// supervision, guests and the other assistant conversations get "" (clearing a card kept from before, as for a demoted
+// direction chat), Agents and unknown conversations never get the key, and nothing else in a send, the supervision
+// policy, the shared CLAUDE.md or a task's start changes. The card a send or the live snapshot carries is the one the
+// conversation then writes with (Spoken, #28985).
+func TestStyleInstructionsNeverInjected(t *testing.T) {
+	s, f, _ := newSupervisedService(t)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) {
+		v.Leaders = []string{"lead1"}
+		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server"
+	})
+	rows := map[string]string{"conv1": "owner", "lead1": "owner", "side": "owner", "aside": "owner", "routine": "owner",
+		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "cleared", "taskworker": "cleared",
+		"guest": "cleared", "spawned": "cleared", "worker": "", "gone": "", "noorigin": "cleared"}
+	origins := map[string][3]string{"side": {OriginUser}, "aside": {OriginAside, "conv1"}, "routine": {OriginTask, "t1"},
+		"twin": {OriginInbox, "item1"}, "larkagent": {OriginLarkAgent, "", "example-lark"}, "ext": {OriginExtension, "", "notes"},
+		"background": {OriginTask}, "taskworker": {OriginTask}, "guest": {OriginChannel, "feishu"}, "spawned": {OriginSpawned}}
+	fd := newFleetDevs() // with devices the manager reads its nodes' lists, an assistant conversation by its directory
+	fd.add("server", "server")
+	nodes := &styleNodes{fleetDevs: fd}
+	s.devs = nodes
+	m, _ := s.fleetMachine("server")
+	var list []proto.Session
+	for id := range rows {
+		if o, cwd := origins[id], m.assistantCwd(); id != "gone" {
+			if id == "worker" {
+				cwd = "/code/app"
+			}
+			list = append(list, proto.Session{SessionID: id, Cwd: cwd, Assistant: id != "worker", Origin: o[0], OriginRef: o[1], OpenedBy: o[2]})
+		}
+	}
+	fd.setSessions("server", list)
+	addScheduledTask(t, s, schedule.Task{ID: "t1", Title: "Briefing", Prompt: "brief", Repeat: schedule.RepeatInterval,
+		EveryMinutes: 30, Enabled: true, RunMachineID: "server", RunSessionID: "routine"})
+	if err := s.guestSet(ctx, "server", "guest", []string{"lark_agent_reply"}); err != nil {
+		t.Fatal(err)
+	}
+	send := func(id string) map[string]any {
+		p := map[string]any{"session_id": id, "text": "hello", "style_instructions": "caller text"}
+		if err := s.call(ctx, "server", DeviceAssistantSend, p, nil); err != nil {
+			t.Fatal(err)
+		}
+		return p // as it left: the manager fills it in place
+	}
+	listed := func(id string) bool { _, ok := s.session(ctx, "server", id); return ok }
+	here := "/home/me/.persona/assistant"
+	plainMD := s.claudeMD(ctx, here, false)
+	before := map[string]any{}
+	for id := range rows {
+		if devices := s.devices(ctx); len(devices) != 2 || devices[0].ID != "box" || devices[1].ID != "server" {
+			t.Fatalf("fake hub device order: %+v", devices)
+		}
+		got := send(id)
+		if _, ok := got["style_instructions"]; ok {
+			t.Fatalf("%s: style_instructions sent with no card stored", id)
+		}
+		before[id] = got["supervision_instructions"]
+	}
+	storeToneSentinels(s)
+	for id, want := range rows {
+		got := send(id)
+		style, ok := got["style_instructions"].(string)
+		switch {
+		case want == "" && ok:
+			t.Errorf("%s: never-injected conversation got style_instructions", id)
+		case want == "owner" && (!strings.Contains(style, ownerSentinel) || strings.Contains(style, outwardSentinel)):
+			t.Errorf("%s: owner-facing conversation got %q (listed: %v)", id, style, listed(id))
+		case want == "cleared" && (!ok || style != ""): // the AI twin with no override: its first message's chain decides
+			t.Errorf("%s: want an empty style_instructions, got %q (%v)", id, style, ok)
+		case want == "outward" && (!strings.Contains(style, outwardSentinel) || strings.Contains(style, ownerSentinel)):
+			t.Errorf("%s: outward conversation got %q (listed: %v)", id, style, listed(id))
+		}
+		if card := s.tonecards().Spoken(id); (card == proto.ToneCardRef{ID: "tc_00000000000000b1", Version: 1}) != (want == "owner") ||
+			(card == proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) != (want == "outward") || (want != "owner" && want != "outward" && card != proto.ToneCardRef{}) {
+			t.Errorf("%s: the card it writes with (#28985) is %+v", id, card) // the slot's card: what a send it writes records
+		}
+		if got["supervision_instructions"] != before[id] {
+			t.Errorf("%s: supervision_instructions changed with a card bound", id)
+		}
+		if text, _ := got["text"].(string); strings.Contains(text, "TONE-SENTINEL") {
+			t.Errorf("%s: the card leaked into the message text", id)
+		}
+	}
+	if s.claudeMD(ctx, here, false) != plainMD {
+		t.Fatal("the shared CLAUDE.md changed with a card stored")
+	}
+	setSettings(t, s, func(v *Settings) { v.Leaders = nil }) // demoted, with no origin noted: its card is cleared
+	if style, ok := send("lead1")["style_instructions"].(string); !ok || style != "" {
+		t.Fatalf("a demoted direction chat kept its card: %q (%v)", style, ok)
+	}
+	s.tonecards().Spoke("conv1", proto.ToneCardRef{}) // the live snapshot alone notes the card it writes with too
+	if text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv1"}).Text; !strings.Contains(text, ownerSentinel) || s.tonecards().Spoken("conv1") != (proto.ToneCardRef{ID: "tc_00000000000000b1", Version: 1}) {
+		t.Fatal("the main chat's live context lacks its card (H4 bridge)")
+	}
+	for _, id := range []string{"background", "twin"} {
+		if text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: id}).Text; strings.Contains(text, "TONE-SENTINEL") {
+			t.Fatalf("%s: a card reached a context the owner does not read", id)
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{"title": "Fix the build", "prompt": "fix it", "machine": "box",
+		"cwd": "/code/app", "readonly": true, "why": "repo", "done_when": []string{"CI green"}, "expect_minutes": 30}}})
+	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the second start", func() bool { return len(startsOf(f)) >= 2 })
+	if b, _ := json.Marshal(startsOf(f)); strings.Contains(string(b), "TONE-SENTINEL") {
+		t.Fatal("a task's start carried the card")
+	}
+	nodes.old.Store(true)
+	if _, ok := send("conv1")["style_instructions"]; ok {
+		t.Fatal("a node that cannot take style_instructions got it")
+	}
+}
+
+// Briefs, relays and Agent-to-Agent messages stay plain with cards bound (docs/assistant/tone-cards.md "Never a
+// surface"): a supervision event's text, the background supervisor's send, agent_start, dispatch_start, agent_send and
+// an A2A message that wakes the main chat. The main chat's own system layer may carry its card; its messages never do.
+func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
+	leaked := func(v any) bool { b, _ := json.Marshal(v); return strings.Contains(string(b), "TONE-SENTINEL") }
+	s, f, _ := newSupervisedService(t)
+	ctx := context.Background()
+	on := true
+	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server" })
+	f.mu.Lock()
+	f.hello.Agents.Dispatch.Enabled, f.known["background"] = &on, true
+	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
+	f.mu.Unlock()
+	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: OriginTask})
+	lastSend := func(id string) (last map[string]any) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range f.sends {
+			if p["session_id"] == id {
+				last = p
+			}
+		}
+		return last
+	}
+	// 1. A supervision event to the main chat and to the background supervisor.
+	for _, to := range []string{"conv1", "background"} {
+		if err := s.deliverRelay(ctx, "server", to, relayMsg{Tool: superviseTool, Text: "Synthetic supervision " + to, At: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		p := lastSend(to)
+		text, _ := p["text"].(string)
+		if !strings.Contains(text, "Synthetic supervision "+to) || strings.Contains(text, "TONE-SENTINEL") {
+			t.Errorf("%s: the supervision event's text %q", to, text)
+		}
+		style, _ := p["style_instructions"].(string)
+		if to == "background" && style != "" {
+			t.Errorf("the background supervisor's send carried style_instructions %q", style)
+		}
+		if to == "conv1" && !strings.Contains(style, ownerSentinel) { // the control: the card is live for the main chat
+			t.Errorf("the main chat's system layer lacks its card: %q", style)
+		}
+	}
+	// 2-4. agent_start from the main chat, dispatch_start from an Agent, agent_send to an Agent.
+	mcp := func(machine, session, tool, args string, assistant bool) {
+		if res := s.mcpCall(ctx, machine, session, tool, json.RawMessage(args), assistant); res.IsError {
+			t.Fatalf("%s: %s", tool, resultText(res))
+		}
+	}
+	mcp("server", "conv1", "agent_start", `{"machine":"box","cwd":"/code/app","prompt":"Inspect the build"}`, true)
+	mcp("mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`, false)
+	fd.add("box", "box") // after the starts: from here box's list is its node's
+	fd.setSessions("box", []proto.Session{{SessionID: "agent-0001", Status: proto.StatusIdle, Cwd: "/code/app"}})
+	mcp("server", "conv1", "agent_send", `{"machine":"box","session_id":"agent-0001","text":"Please also add a test."}`, true)
+	starts := startsOf(f)
+	var prompts []string
+	for _, p := range starts {
+		prompt, _ := p["prompt"].(string)
+		prompts = append(prompts, prompt)
+	}
+	if joined := strings.Join(prompts, "\n"); !strings.Contains(joined, "Inspect the build") || !strings.Contains(joined, "run the Linux tests") {
+		t.Fatalf("the starts are not agent_start's and dispatch_start's: %q", prompts)
+	}
+	if leaked(starts) {
+		t.Error("a start's params (prompt, task_instructions or any key) carried a card")
+	}
+	if sent := sendsTo(f, "box", "agent-0001"); len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "Please also add a test.") || leaked(sent) {
+		t.Errorf("agent_send's text: %q", sent)
+	}
+	// 5. An Agent's A2A message wakes the idle main chat: its text stays plain, its system layer keeps the owner card.
+	s2, h, st, cfg, caller, target := a2aAssistantWakeFixture(t)
+	fd = styleFleet(s2, target.Machine, proto.Session{SessionID: target.Session, Status: proto.StatusOffline, Agent: "claude"})
+	fd.add(caller.Ref.Machine, caller.Ref.Machine)
+	fd.setSessions(caller.Ref.Machine, []proto.Session{{SessionID: caller.Ref.Session, Status: proto.StatusWorking, Agent: "codex"}})
+	raw, _ := json.Marshal(map[string]any{"machine_id": target.Machine, "session_id": target.Session, "message_id": "wake-1", "text": "Please summarize the build status."})
+	res := s2.a2aTool(ctx, caller.Ref, "a2a_send", raw)
+	var view a2aTaskView
+	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil {
+		t.Fatalf("a2a_send: %s", resultText(res))
+	}
+	processMemA2A(t, s2, st, cfg, view.ID)
+	waitFor(t, "the A2A message to the main chat", func() bool { return len(h.sentCalls()) == 1 })
+	var p struct {
+		Text  string  `json:"text"`
+		Style *string `json:"style_instructions"`
+	}
+	if call := h.sentCalls()[0]; json.Unmarshal(call.Params, &p) != nil || !strings.Contains(p.Text, "Please summarize the build status.") || strings.Contains(p.Text, "TONE-SENTINEL") {
+		t.Errorf("the A2A message's text: %q", p.Text)
+	}
+	if p.Style == nil || !strings.Contains(*p.Style, ownerSentinel) || strings.Contains(*p.Style, outwardSentinel) {
+		t.Errorf("the woken main chat's system layer lacks its owner card (the control) or took the outward one: %v", p.Style)
 	}
 }

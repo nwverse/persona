@@ -25,7 +25,8 @@ import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
 import { OverlayBoundary } from "../LazyOverlay";
-import { CollaborationHeader } from "./CollaborationHeader";
+import { CollaborationHeader, roleActivityBinding } from "./CollaborationHeader";
+import { summarizeBackgroundRound } from "./background-round-summary";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -83,11 +84,12 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
 function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
   switch (line.kind) {
     case "supervision":
-      return <SupervisionLine line={line} mid={mid} sid={sid} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
+      return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
     case "segment":
       return (
         <SegmentView
           seg={line.seg}
+          launcher={launcher}
           lineId={line.id}
           trace={trace}
           renderTraceInput={renderTraceInput}
@@ -133,12 +135,24 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
   }
 }
 
-/** One gray line for a whole triage round; expansion uses the actual transcript renderer, not a lossy summary. */
+/** One readable outcome for a background round. Opening it shows the full transcript. */
 function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLine, { kind: "supervision" }> }) {
-  const { scope } = useChatContext();
+  const { scope, collaborationRoles } = useChatContext();
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}supervision:${line.id}`);
   const ids = useMemo(() => lineItemIds(line), [line]);
+  const summary = useMemo(() => summarizeBackgroundRound(line), [line]);
+  const source = line.source ?? { kind: line.foldCategory ?? "supervision" };
+  const role = source.kind === "supervision";
+  const hasProgress = line.live && line.lines.some((child) => child.kind === "segment" && child.seg.answer?.text?.trim());
+  const status = summary?.kind === "review" ? t(`chat-lines.bg_review_${summary.verdict}`, { title: summary.title })
+    : summary?.text ?? (hasProgress ? t("chat-lines.background_progress")
+      : role ? t(line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done") : undefined);
+  const activity = role && collaborationRoles === true && !props.trace;
+  const name = activity ? t("chat-messages.source_supervision") : sourceLabel(source);
+  const last = activity ? line.lines.findLast((child) => child.kind === "segment")?.seg : undefined;
+  const failed = activity && !line.live && (last?.cut === true || line.lines.at(-1)?.kind === "apiError");
+  const binding = activity ? roleActivityBinding(last?.engineSwitch?.to ?? props.launcher, last?.replyModel?.answered) : undefined;
   useReveal(scope, ids, () => {
     if (open) return;
     setOpen(true);
@@ -146,8 +160,8 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   });
   return (
     <section className="flex min-w-0 flex-col gap-3" data-supervision={line.live ? "running" : "done"} data-background-round={line.source?.kind}>
-      <CollaborationHeader name={line.source ? sourceLabel(line.source) : t("chat-messages.source_supervision")} running={line.live}
-        status={line.source ? undefined : t(line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}
+      <CollaborationHeader name={name === status ? sourceLabel({ kind: source.kind }) : name} kind={role ? "role" : "source"} quiet running={line.live} status={failed ? undefined : status}
+        roleActivity={activity} failed={failed} binding={binding}
         open={open} controls={open ? detail : undefined} onToggle={() => setOpen((o) => !o)} />
       {open && <div id={detail}><Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense></div>}
     </section>
@@ -362,7 +376,7 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
       fix={f}
       turnErrorCode={turnErrorCode}
       exhausted={shownExhausted}
-      onRetry={!compactKind && onRetry && (f ? f.action === "retry" : shownExhausted || retryable(line.info)) ? onRetry : undefined}
+      onRetry={!compactKind && onRetry && (f ? f.action === "retry" || f.retry : shownExhausted || retryable(line.info)) ? onRetry : undefined}
       onEditLastMessage={!assistant && line.info.code === "safeguards" ? onEditLastMessage : undefined}
       onCompactAndResend={compactKind ? onCompactAndResend : undefined}
       compactingToResend={compactingToResend}
@@ -424,7 +438,7 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
           )}
           {fix && fix.action !== "retry" && (
             <Button tone="primary" size="sm" className="touch-hit" onClick={() => runAction(fix.action, { launcher: fix.launcher, onHelp: () => {}, onPickModel: fix.onPickModel })}>
-              {t("chat-lines.fix_it")}
+              {fix.label || t("chat-lines.fix_it")}
             </Button>
           )}
           {fix?.back && (

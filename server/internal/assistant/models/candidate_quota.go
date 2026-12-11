@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -175,6 +176,9 @@ func (p TierPick) AllCapacityCooldown(now time.Time) bool {
 	}
 	found := false
 	for _, c := range p.Checks {
+		if !p.matchesExecution(c.Index) {
+			continue
+		}
 		if c.Available {
 			return false
 		}
@@ -340,8 +344,23 @@ func (a *launcherAvailability) taskQuotaCheck(ctx context.Context, launcher, mod
 	return a.candidateCheck(ctx, TierCandidate{Launcher: launcher, Model: model}, a.CheckQuota(ctx, launcher, model), CandidatePolicyPace)
 }
 
-// TaskQuotaBlock checks an explicit or relocated start after its effective model is
-// resolved. A bypass has no tier routing record and can still explain a blocked start.
+// CheckResolvedTaskQuota checks execution overrides against the actual launcher and keeps role metadata for dispatch.
+func (s *Component) CheckResolvedTaskQuota(ctx context.Context, resolved assistantwire.ResolvedLaunchWire, pick *TierPick) *TierPick {
+	launcher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	if launcher == "" || (pick != nil && !pick.Bypass) {
+		return pick
+	}
+	block := s.TaskQuotaBlock(ctx, string(resolved.Machine), launcher, resolved.EffectiveModel())
+	if pick == nil {
+		return block
+	}
+	if block != nil {
+		pick.QuotaBlocked, pick.QuotaNote, pick.Checks = block.QuotaBlocked, block.QuotaNote, block.Checks
+	}
+	return pick
+}
+
+// TaskQuotaBlock checks an explicit or relocated start after its effective model is resolved.
 func (s *Component) TaskQuotaBlock(ctx context.Context, machine, launcher, model string) *TierPick {
 	a := s.dispatchAvailability(ctx, machine, true)
 	if len(a.accounts()) == 0 {

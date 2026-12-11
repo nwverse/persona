@@ -141,8 +141,9 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 }
 
 // inboxReadOnlyRedirAllowed accepts only inert stderr/stdout duplication (2>&1, 1>&2) and discarding output to
-// /dev/null (>/dev/null, 1>/dev/null, 2>/dev/null). All file writes, appends, clobbers, heredocs, input redirects,
-// and inherited file descriptors (N != 1, 2) are rejected.
+// /dev/null (>/dev/null, >>/dev/null, >|/dev/null, 1>/dev/null, 1>>/dev/null, 1>|/dev/null, 2>/dev/null,
+// 2>>/dev/null, 2>|/dev/null, &>/dev/null, &>>/dev/null). All writes/appends/clobbers to any other path, heredocs,
+// input redirects, and inherited file descriptors (N != 1, 2) are rejected.
 func inboxReadOnlyRedirAllowed(r *syntax.Redirect) bool {
 	if r == nil || r.Hdoc != nil || r.Word == nil {
 		return false
@@ -157,11 +158,13 @@ func inboxReadOnlyRedirAllowed(r *syntax.Redirect) bool {
 			return target == "2"
 		}
 		return (r.N.Value == "2" && target == "1") || (r.N.Value == "1" && target == "2")
-	case syntax.RdrOut:
+	case syntax.RdrOut, syntax.AppOut, syntax.ClbOut:
 		if r.N != nil && r.N.Value != "1" && r.N.Value != "2" {
 			return false
 		}
 		return target == "/dev/null"
+	case syntax.RdrAll, syntax.AppAll:
+		return r.N == nil && target == "/dev/null"
 	default:
 		return false
 	}
@@ -345,11 +348,11 @@ var inboxHelpAllowedCommands = map[string]bool{
 	// Category B single-layer audited read-only utilities (exact 2-word form only).
 	"pwd": true, "uname": true, "whoami": true, "uptime": true, "nproc": true,
 	"hostname": true, "free": true, "id": true, "which": true, "type": true,
-	"basename": true, "dirname": true, "date": true,
+	"basename": true, "dirname": true, "date": true, "echo": true, "true": true, "false": true,
 	"cat": true, "head": true, "tail": true, "wc": true, "nl": true,
-	"cut": true, "tr": true, "column": true, "fold": true, "fmt": true,
+	"cut": true, "tr": true, "column": true, "fold": true, "fmt": true, "expand": true, "unexpand": true,
 	"rev": true, "tac": true, "strings": true, "file": true, "stat": true,
-	"realpath": true, "readlink": true, "sha256sum": true, "shasum": true, "md5sum": true,
+	"realpath": true, "readlink": true, "sha1sum": true, "sha256sum": true, "sha512sum": true, "shasum": true, "md5sum": true,
 	"diff": true, "cmp": true, "comm": true, "paste": true,
 	"ls": true, "tree": true, "du": true, "df": true,
 	"sort": true, "uniq": true, "sed": true, "jq": true,
@@ -424,6 +427,11 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 		return n.inboxCheckPathNameUtil(cmd, args, baseCwd)
 	case "date":
 		return n.inboxCheckDate(args, baseCwd)
+	case "echo":
+		// Layer 1 already guarantees every argument is a static literal (no expansions, substitutions, globs, or file writes).
+		return true
+	case "true", "false":
+		return len(args) == 0
 	case "cat":
 		return n.inboxCheckFileReader(args, baseCwd, "nbseEtTvAu", "", map[string]bool{
 			"--number": false, "--number-nonblank": false, "--squeeze-blank": false,
@@ -467,6 +475,14 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 		}, false, false)
 	case "fmt":
 		return n.inboxCheckFmt(args, baseCwd)
+	case "expand":
+		return n.inboxCheckFileReader(args, baseCwd, "i", "t", map[string]bool{
+			"--initial": false, "--tabs": true,
+		}, false, false)
+	case "unexpand":
+		return n.inboxCheckFileReader(args, baseCwd, "a", "t", map[string]bool{
+			"--all": false, "--first-only": false, "--tabs": true,
+		}, false, false)
 	case "rev":
 		return n.inboxCheckFileReader(args, baseCwd, "", "", nil, false, false)
 	case "tac":
@@ -488,7 +504,7 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 		}, false, false)
 	case "realpath", "readlink":
 		return n.inboxCheckRealpathReadlink(cmd, args, baseCwd)
-	case "sha256sum", "shasum", "md5sum":
+	case "sha1sum", "sha256sum", "sha512sum", "shasum", "md5sum":
 		return n.inboxCheckChecksum(cmd, args, baseCwd)
 	case "diff":
 		return n.inboxCheckDiff(args, baseCwd)
@@ -1241,14 +1257,15 @@ func (n *Node) inboxCheckRealpathReadlink(cmd string, args []string, baseCwd str
 
 func (n *Node) inboxCheckChecksum(cmd string, args []string, baseCwd string) bool {
 	shortVal := ""
+	longFlags := map[string]bool{
+		"--binary": false, "--text": false, "--tag": false, "--zero": false,
+	}
 	if cmd == "shasum" {
 		shortVal = "a"
+		longFlags["--algorithm"] = true
 	}
 	// Deliberately excludes -c / --check because a checksum manifest file can name arbitrary secret paths.
-	return n.inboxCheckFileReader(args, baseCwd, "btz", shortVal, map[string]bool{
-		"--binary": false, "--text": false, "--tag": false, "--zero": false,
-		"--algorithm": cmd == "shasum",
-	}, false, false)
+	return n.inboxCheckFileReader(args, baseCwd, "btz", shortVal, longFlags, false, false)
 }
 
 func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
@@ -1798,7 +1815,7 @@ func (n *Node) inboxCheckSed(args []string, baseCwd string) bool {
 			}
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
-			case "--quiet", "--silent", "--regexp-extended":
+			case "--quiet", "--silent", "--regexp-extended", "--unbuffered":
 				if inline {
 					return false
 				}
@@ -1824,7 +1841,7 @@ func (n *Node) inboxCheckSed(args []string, baseCwd string) bool {
 			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'n', 'E', 'r':
+				case 'n', 'E', 'r', 'u':
 				case 'e':
 					var val string
 					if j+1 < len(arg) {
@@ -2419,10 +2436,13 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 				"--invert-match", "--word-regexp", "--line-regexp", "--count", "--count-matches",
 				"--files-with-matches", "--files-without-match", "--only-matching", "--quiet",
 				"--no-messages", "--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-dot",
+				"--no-ignore-global", "--no-ignore-parent", "--no-require-git",
 				"--multiline", "--multiline-dotall", "--pcre2", "--heading", "--no-heading",
 				"--column", "--vimgrep", "--json", "--stats", "--null", "--null-data", "--trim",
 				"--text", "--binary", "--no-config", "--one-file-system", "--passthrough",
-				"--glob-case-insensitive", "--include-zero", "--byte-offset":
+				"--glob-case-insensitive", "--include-zero", "--byte-offset",
+				"--pretty", "--max-columns-preview", "--no-context-separator",
+				"--line-buffered", "--block-buffered":
 				if inline {
 					return false
 				}
@@ -2452,7 +2472,8 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 				"--max-depth", "--maxdepth", "--max-filesize", "--max-columns",
 				"--type", "--type-not", "--type-add", "--type-clear", "--glob", "--iglob",
 				"--threads", "--color", "--colors", "--encoding", "--engine", "--sort", "--sortr",
-				"--replace", "--field-context-separator", "--field-match-separator", "--context-separator":
+				"--replace", "--field-context-separator", "--field-match-separator", "--context-separator",
+				"--path-separator":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -2470,7 +2491,7 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 			}
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'n', 'N', 'H', 'I', 'i', 's', 'S', 'F', 'v', 'w', 'x', 'c', 'l', 'o', 'q', 'U', 'P', 'u', 'a', '0', 'b', 'p':
+				case 'n', 'N', 'H', 'I', 'i', 's', 'S', 'F', 'v', 'w', 'x', 'c', 'l', 'o', 'q', 'U', 'P', 'u', 'a', '0', 'b', 'p', '.':
 				case 'e':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -2691,8 +2712,8 @@ func (n *Node) inboxCheckFind(args []string, baseCwd string) bool {
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		// Reject -L / -H symlink-following flags; allow only -P (no-follow) and -O[0-3].
-		if a == "-P" || inboxFindOptLevelRe.MatchString(a) {
+		// Reject -L / -H symlink-following flags; allow only -P (no-follow), -E (BSD extended regex), and -O[0-3].
+		if a == "-P" || a == "-E" || inboxFindOptLevelRe.MatchString(a) {
 			i++
 			continue
 		}
@@ -2724,7 +2745,7 @@ func (n *Node) inboxCheckFind(args []string, baseCwd string) bool {
 		tok := args[i]
 		switch tok {
 		case "(", ")", "!", "-not", "-a", "-and", "-o", "-or", ",",
-			"-print", "-print0", "-ls", "-prune", "-depth", "-mount", "-xdev",
+			"-print", "-print0", "-ls", "-prune", "-quit", "-depth", "-mount", "-xdev",
 			"-empty", "-readable", "-writable", "-executable", "-true", "-false",
 			"-daystart", "-noleaf", "-nowarn", "-warn",
 			"-ignore_readdir_race", "-noignore_readdir_race":
@@ -2808,7 +2829,7 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return n.inboxCheckGitLogShowDiff(sub, subArgs, gitCwd)
 	case "show":
 		return n.inboxCheckGitLogShowDiff(sub, subArgs, gitCwd)
-	case "diff":
+	case "diff", "diff-tree", "diff-index", "diff-files":
 		return n.inboxCheckGitLogShowDiff(sub, subArgs, gitCwd)
 	case "branch":
 		return inboxCheckGitBranch(subArgs)
@@ -2816,6 +2837,12 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return inboxCheckGitTag(subArgs)
 	case "symbolic-ref":
 		return inboxCheckGitSymbolicRef(subArgs)
+	case "stash":
+		return n.inboxCheckGitStash(subArgs, gitCwd)
+	case "worktree":
+		return inboxCheckGitWorktree(subArgs)
+	case "reflog":
+		return n.inboxCheckGitReflog(subArgs, gitCwd)
 	case "grep":
 		return n.inboxCheckGitGrep(subArgs, gitCwd)
 	case "blame", "annotate":
@@ -2826,7 +2853,7 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return n.inboxCheckGitLsTree(subArgs, gitCwd)
 	case "ls-files":
 		return n.inboxCheckGitLsFiles(subArgs, gitCwd)
-	case "rev-parse", "rev-list", "describe", "merge-base", "name-rev", "for-each-ref", "show-ref":
+	case "rev-parse", "rev-list", "describe", "merge-base", "name-rev", "for-each-ref", "show-ref", "cherry":
 		return n.inboxCheckGitReadOnlyPlumbing(sub, subArgs, gitCwd)
 	default:
 		return false
@@ -3083,6 +3110,28 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 				"--all-match", "--no-walk", "--patch-with-stat", "--compact-summary", "--histogram", "--patience",
 				"--unified", "--abbrev", "--pretty", "--submodule", "--color-moved":
 				// Optional-value flags accept inline "=value" only so they cannot swallow a following pathspec.
+			case "--include-untracked", "--only-untracked":
+				if sub != "stash-show" || inline {
+					return false
+				}
+			case "--no-prefix", "--function-context":
+				if sub == "shortlog" || inline {
+					return false
+				}
+			case "--no-commit-id", "--root":
+				if sub != "diff-tree" || inline {
+					return false
+				}
+			case "--word-diff-regex":
+				if sub == "shortlog" {
+					return false
+				}
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
 			case "--relative":
 				if inline && val != "" {
 					if !n.inboxGitPathspecAllowed(val, gitCwd, false) {
@@ -3121,6 +3170,14 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'p', 'u', 's', 'w', 'b', 'q', 'm', 'c', 'i', 'E', 'F', 'e', 'g':
+				case 'W':
+					if sub == "shortlog" {
+						return false
+					}
+				case 'r':
+					if sub != "diff-tree" {
+						return false
+					}
 				case 'n':
 					var num string
 					if j+1 == len(arg) {
@@ -3219,9 +3276,15 @@ func inboxCheckGitBranch(args []string) bool {
 				hasList = true
 			case "--all", "--remotes", "--verbose", "--show-current",
 				"--color", "--no-color", "--abbrev", "--no-abbrev",
-				"--column", "--no-column", "--ignore-case", "--omit-empty",
-				"--merged", "--no-merged":
-			case "--contains", "--no-contains", "--points-at", "--sort", "--format":
+				"--column", "--no-column", "--ignore-case", "--omit-empty":
+			case "--merged", "--no-merged":
+				hasList = true
+			case "--contains", "--no-contains", "--points-at":
+				hasList = true
+				if !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+			case "--sort", "--format":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -3258,12 +3321,15 @@ func inboxCheckGitTag(args []string) bool {
 		return true
 	}
 	hasList := false
+	posCount := 0
+	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
-			break
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
 		}
-		if strings.HasPrefix(arg, "--") {
+		if !afterEnd && strings.HasPrefix(arg, "--") {
 			key, _, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--list":
@@ -3271,8 +3337,15 @@ func inboxCheckGitTag(args []string) bool {
 					return false
 				}
 				hasList = true
-			case "--color", "--no-color", "--column", "--no-column", "--ignore-case", "--merged", "--no-merged":
-			case "--sort", "--format", "--contains", "--no-contains", "--points-at":
+			case "--color", "--no-color", "--column", "--no-column", "--ignore-case":
+			case "--merged", "--no-merged":
+				hasList = true
+			case "--contains", "--no-contains", "--points-at":
+				hasList = true
+				if !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+			case "--sort", "--format":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -3285,13 +3358,19 @@ func inboxCheckGitTag(args []string) bool {
 			}
 			continue
 		}
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'l':
 					hasList = true
 				case 'i':
 				case 'n':
+					for k := j + 1; k < len(arg); k++ {
+						if arg[k] < '0' || arg[k] > '9' {
+							return false
+						}
+					}
+					hasList = true
 					j = len(arg) // optional line count -n1
 				default:
 					return false
@@ -3299,8 +3378,54 @@ func inboxCheckGitTag(args []string) bool {
 			}
 			continue
 		}
+		posCount++
 	}
-	return hasList
+	return posCount == 0 || hasList
+}
+
+func (n *Node) inboxCheckGitStash(args []string, gitCwd string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "list":
+		return n.inboxCheckGitLogShowDiff("log", args[1:], gitCwd)
+	case "show":
+		return n.inboxCheckGitLogShowDiff("stash-show", args[1:], gitCwd)
+	default:
+		return false
+	}
+}
+
+func inboxCheckGitWorktree(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for _, arg := range args[1:] {
+		switch arg {
+		case "-v", "--verbose", "--porcelain", "-z":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (n *Node) inboxCheckGitReflog(args []string, gitCwd string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "list":
+		return len(args) == 1
+	case "exists":
+		return len(args) == 2 && !strings.HasPrefix(args[1], "-") && n.inboxGitOperandAllowed(args[1], gitCwd, false)
+	case "expire", "delete", "drop", "write":
+		return false
+	case "show":
+		args = args[1:]
+	}
+	return n.inboxCheckGitLogShowDiff("log", args, gitCwd)
 }
 
 func inboxCheckGitSymbolicRef(args []string) bool {
@@ -3734,6 +3859,11 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 			"--hash": true, "--verify": false, "--abbrev": true, "--quiet": false, "--exists": false,
 		}
 		shortBool = "hdsq"
+	case "cherry":
+		longBool = map[string]bool{
+			"--abbrev": true, "--no-abbrev": false, "--verbose": false,
+		}
+		shortBool = "v"
 	default:
 		return false
 	}

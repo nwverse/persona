@@ -44,8 +44,14 @@ const (
 	latestMax  = 200
 	exampleMax = 300
 	modelMax   = 200 // owner_utterances' triage_model
-	// maxTokens is the room for one batch's answer (asked again with twice the room once when it is cut off).
+	// maxTokens is the room for one batch's answer (asked again with twice the room and thinking off once when it is
+	// cut off).
 	maxTokens = 4096
+	// inputMax is the most bytes of input one call is sent (#28875): the lines a batch would show over it are sorted
+	// in halves. A Persona conversation's lines bring the turns around them, and on a day of long replies 20 of them
+	// with the 80 tasks came to 250 KB; a provider may cut a long message without an error (the Antigravity CLI keeps
+	// about its first 192 KB), and the model then never sees the tasks after the cut.
+	inputMax = 160 << 10
 	// The ids a batch gives its lines, lanes and tasks: "m" and the line's id, "s" and a number, "t" and a number. A
 	// task's own id is 20 characters of hex the model miscopied (#24292); a short one it writes back as given.
 	lineIDPrefix = "m"
@@ -61,8 +67,11 @@ const (
 
 // ground is what a batch reads and writes: the manager's database (liveGround), or the dry run's copy of it.
 type ground interface {
-	// openTasks are the tasks open while lines written from from to to were (db.TriageTasks).
-	openTasks(ctx context.Context, from, to time.Time) ([]db.TriageTask, error)
+	// openTasks are the tasks open while lines written from from to to were (db.TriageTasks): the taskOffer most
+	// recently updated, or with direction set, that direction's directionOffer (#29256).
+	openTasks(ctx context.Context, from, to time.Time, direction string) ([]db.TriageTask, error)
+	// directions are which direction each filed session is under, and the directions' names (#29256).
+	directions(ctx context.Context) (directionBook, error)
 	latest(ctx context.Context, tasks []string) ([]db.TaskWordsLine, error)
 	hints(ctx context.Context, since time.Time) ([]db.SessionTaskWords, error)
 	corrections(ctx context.Context) ([]db.OwnerUtteranceRow, error)
@@ -101,9 +110,14 @@ type spending struct {
 }
 
 // sortBatch sorts lines with one call to j's model and writes what each became through g. A failed call (no answer)
-// leaves every line pending and is the error; an answer that does not hold for a line makes it not sure.
-func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (modapi.OwnerUtteranceTriageReport, error) {
-	var report modapi.OwnerUtteranceTriageReport
+// leaves every line pending and is the error, with report.Left the lines it left so; an answer that does not hold for
+// a line makes it not sure. Lines whose input would be over inputMax are sorted in halves instead (splitBatch).
+func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (report modapi.OwnerUtteranceTriageReport, err error) {
+	defer func() {
+		if err != nil && report.Left == 0 {
+			report.Left = len(lines)
+		}
+	}()
 	b, err := newBatch(ctx, g, lines)
 	if err != nil {
 		return report, err
@@ -114,6 +128,9 @@ func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtterance
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(b.in); err != nil {
 		return report, err
+	}
+	if user.Len() > inputMax && len(lines) > 1 {
+		return splitBatch(ctx, g, j, lines)
 	}
 	answer, model, err := ask(ctx, j, system, strings.TrimSuffix(user.String(), "\n"), answerSchema(b.in))
 	if err != nil {
@@ -135,6 +152,28 @@ func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtterance
 	return report, nil
 }
 
+// splitBatch sorts lines whose input is over inputMax in two halves, the earlier lines first, each by sortBatch (so
+// each half is split again while it is over): every line keeps its whole context and every task stays in view. A half
+// whose call fails ends it, the lines of that half and of the half after it left pending (report.Left).
+func splitBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtteranceRow) (modapi.OwnerUtteranceTriageReport, error) {
+	var report modapi.OwnerUtteranceTriageReport
+	ordered := slices.Clone(lines)
+	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
+	half := len(ordered) / 2
+	for i, part := range [][]db.OwnerUtteranceRow{ordered[:half], ordered[half:]} {
+		got, err := sortBatch(ctx, g, j, part)
+		add(&report, got)
+		if err != nil {
+			report.Left = got.Left
+			if i == 0 {
+				report.Left += len(ordered) - half
+			}
+			return report, err
+		}
+	}
+	return report, nil
+}
+
 // batch is one batch: what the model is shown, what it may name, and the lines and lanes by the ids it is shown.
 type batch struct {
 	in     prompts.OwnerWordsTriageInput
@@ -147,8 +186,9 @@ type batch struct {
 }
 
 // newBatch reads what the model is shown about lines: the lines oldest first with their place, the turns around a
-// Persona conversation's line, their lane and their session's hint; the open tasks with their latest lines and
-// sessions; the projects; and the owner's latest corrections.
+// Persona conversation's line, their lane, their session's hint and the direction it is filed under; the open tasks
+// with their latest lines, sessions and direction, and each line's direction's own besides (#29256); the projects;
+// and the owner's latest corrections.
 func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*batch, error) {
 	b := &batch{offer: &sortingadapt.Batch{}, lines: map[string]db.OwnerUtteranceRow{}, lanes: map[string][2]string{},
 		laneOf: map[string]string{}, tasks: map[string]string{}, taskOf: map[string]string{}}
@@ -160,9 +200,37 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 		from, to = minTime(from, l.At), maxTime(to, l.At)
 	}
 	b.in.SortedAt = clock().UTC().Format(time.RFC3339)
-	tasks, err := g.openTasks(ctx, from, to)
+	ordered := slices.Clone(lines)
+	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
+	book, err := g.directions(ctx)
+	if err != nil { // only a hint: the batch is sorted without it
+		g.logf("assistant: owner words triage: the directions: %v", err)
+	}
+	var directions []string // the lines' directions, in the order of the lines
+	for _, r := range ordered {
+		if d := book.of(r.MachineID, r.SessionID); d != "" && !slices.Contains(directions, d) {
+			directions = append(directions, d)
+		}
+	}
+	tasks, err := g.openTasks(ctx, from, to, "")
 	if err != nil {
 		return nil, err
+	}
+	offered := map[string]bool{}
+	for _, t := range tasks {
+		offered[t.ID] = true
+	}
+	for _, d := range directions {
+		more, err := g.openTasks(ctx, from, to, d)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range more {
+			if !offered[t.ID] {
+				offered[t.ID] = true
+				tasks = append(tasks, t)
+			}
+		}
 	}
 	ids := make([]string, len(tasks))
 	titles := map[string]string{}
@@ -177,7 +245,8 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 		short := taskIDPrefix + strconv.Itoa(i+1)
 		b.tasks[short], b.taskOf[t.ID] = t.ID, short
 		task := prompts.OwnerWordsTriageTask{ID: short, Title: textfmt.OneLine(t.Title),
-			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Created: day(t.CreatedAt), Done: day(t.Finished)}
+			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Direction: book.names[t.DirectionID],
+			Created: day(t.CreatedAt), Done: day(t.Finished)}
 		for _, l := range latest {
 			if l.TaskID == t.ID {
 				task.Latest = append(task.Latest, textfmt.Clip(textfmt.OneLine(l.Text), latestMax))
@@ -216,10 +285,9 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 	if err != nil {
 		return nil, err
 	}
-	ordered := slices.Clone(lines)
-	slices.SortFunc(ordered, func(a, c db.OwnerUtteranceRow) int { return cmp.Or(a.At.Compare(c.At), cmp.Compare(a.ID, c.ID)) })
 	for _, r := range ordered {
 		line := b.line(ctx, g, r, hints, titles)
+		line.Direction = book.names[book.of(r.MachineID, r.SessionID)]
 		b.in.Lines = append(b.in.Lines, line)
 		b.offer.Line(line.ID)
 	}
@@ -243,6 +311,10 @@ func (b *batch) line(ctx context.Context, g ground, r db.OwnerUtteranceRow, hint
 	line := prompts.OwnerWordsTriageLine{ID: id, At: r.At.UTC().Format(time.RFC3339), Channel: r.Channel,
 		Tab: r.TabTitle, Directory: r.Directory, Conversation: r.ConversationTitle, Text: textfmt.Clip(r.Text, textMax)}
 	rule := evidenceRule(r.Evidence)
+	if r.Channel == db.UtteranceChannelTerminal && strings.TrimSpace(r.Reply) != "" {
+		// What the Agent said right before a terminal line, its end: what a short answer such as "ok" answers (#29254).
+		line.Before = []prompts.OwnerWordsTriageTurn{{Role: "assistant", Text: textfmt.TailClip(textfmt.OneLine(r.Reply), replyMax)}}
+	}
 	if rule == ruleChatSearch {
 		before, after, err := g.around(ctx, r.MachineID, r.SessionID, r.ItemID)
 		if err != nil {
@@ -375,6 +447,12 @@ func count(r *modapi.OwnerUtteranceTriageReport, rec sortingadapt.Record) {
 // ask asks j's model once (twice when the answer is cut off), its answer held to schema where the model's protocol
 // enforces one (ai.Request.Schema), and is the JSON object it answered ("" for none) and the model's name. Only a
 // failed call is an error: an answer that holds no object is an answer that does not hold.
+//
+// The first ask keeps the connection's effort, as a long-reasoning use does (docs/lessons/assistant.md, #17207). The
+// one ask after an answer cut off has twice the room and thinking off (ai.Request.DisableThinking): a thinking model
+// behind a gateway spent all of 4096 and then 8192 tokens on thinking and wrote no answer in 42 calls out of 42, and
+// with thinking off answered a batch of 20 lines in seconds (#28731). More room alone does not stop a model that
+// thinks until the room runs out.
 func ask(ctx context.Context, j judge, system, user string, schema *ai.Schema) (string, string, error) {
 	req := ai.Request{System: system, Messages: []ai.Message{{Role: ai.RoleUser, Content: user}}, MaxTokens: maxTokens,
 		Schema: schema}
@@ -407,6 +485,7 @@ func ask(ctx context.Context, j judge, system, user string, schema *ai.Schema) (
 			return "", r.Model, nil
 		}
 		req.MaxTokens *= 2
+		req.DisableThinking = true
 		attempt++
 	}
 }
@@ -588,19 +667,35 @@ func languageName(l i18n.Lang) string {
 	return l.Name()
 }
 
-// liveGround is the manager's database and the Task Kernel's create path, as a round reads and writes them.
+// liveGround is the manager's database and the Task Kernel's create path, as a round reads and writes them. attached,
+// when set, collects the links it writes (a round's, for the supervisors it wakes: wake.go).
 type liveGround struct {
-	st   Store
-	host Host
+	st       Store
+	host     Host
+	attached *[]db.TaskWordsLink
 }
 
 // openTasks are a round's: the tasks open now or done since the batch's earliest line.
-func (g liveGround) openTasks(ctx context.Context, from, _ time.Time) ([]db.TriageTask, error) {
-	return g.tasksOf(ctx, db.TriageTaskSpan{From: from, To: clock()})
+func (g liveGround) openTasks(ctx context.Context, from, _ time.Time, direction string) ([]db.TriageTask, error) {
+	return g.tasksOf(ctx, db.TriageTaskSpan{From: from, To: clock(), Direction: direction})
 }
 
 func (g liveGround) tasksOf(ctx context.Context, span db.TriageTaskSpan) ([]db.TriageTask, error) {
-	return withTimeout(ctx, func(ctx context.Context) ([]db.TriageTask, error) { return g.st.TriageTasks(ctx, span, taskOffer) })
+	return withTimeout(ctx, func(ctx context.Context) ([]db.TriageTask, error) {
+		return g.st.TriageTasks(ctx, span, offerOf(span.Direction))
+	})
+}
+
+// offerOf is how many tasks a batch is offered: the most recently updated, or one direction's (direction set).
+func offerOf(direction string) int {
+	if direction != "" {
+		return directionOffer
+	}
+	return taskOffer
+}
+
+func (g liveGround) directions(ctx context.Context) (directionBook, error) {
+	return withTimeout(ctx, func(ctx context.Context) (directionBook, error) { return readDirections(ctx, g.st) })
 }
 
 // taskMadeAfter is how long after a line the task it made then and there may have been made (a to-do the reply
@@ -683,6 +778,9 @@ func (g liveGround) around(ctx context.Context, machine, session, item string) (
 
 func (g liveGround) sorted(ctx context.Context, s db.OwnerUtteranceSorting) error {
 	_, err := withTimeout(ctx, func(ctx context.Context) (struct{}, error) { return struct{}{}, g.st.SortOwnerUtteranceInto(ctx, s) })
+	if err == nil && s.Link != nil && g.attached != nil {
+		*g.attached = append(*g.attached, *s.Link)
+	}
 	return err
 }
 

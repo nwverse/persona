@@ -431,11 +431,13 @@ nonisolated struct APIClient: Sendable {
     }
 
     func request(_ method: String, _ path: String, query: [String: String] = [:], repeated: [URLQueryItem] = [], body: (any Encodable)? = nil,
-                 timeout: TimeInterval = 30, opID: UUID? = nil, extraHeaders: [String: String] = [:]) async throws -> Data {
+                 timeout: TimeInterval = 30, opID: UUID? = nil, extraHeaders: [String: String] = [:],
+                 followRedirects: Bool = true) async throws -> Data {
         // Keep the non-Sendable Encodable body in this request's task instead of sending it to a concurrent local function.
         nonisolated(nonsending) func send() async throws -> Data {
             let routed = try await preparedForRequest()
-            return try await routed.sendRequest(method, path, query: query, repeated: repeated, body: body, timeout: timeout, opID: opID, extraHeaders: extraHeaders)
+            return try await routed.sendRequest(method, path, query: query, repeated: repeated, body: body, timeout: timeout,
+                                                opID: opID, extraHeaders: extraHeaders, followRedirects: followRedirects)
         }
         do {
             return try await send()
@@ -448,7 +450,7 @@ nonisolated struct APIClient: Sendable {
     }
 
     private func sendRequest(_ method: String, _ path: String, query: [String: String], repeated: [URLQueryItem], body: (any Encodable)?,
-                             timeout: TimeInterval, opID: UUID?, extraHeaders: [String: String]) async throws -> Data {
+                             timeout: TimeInterval, opID: UUID?, extraHeaders: [String: String], followRedirects: Bool) async throws -> Data {
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
         let headers = clientMetadata.headers.merging(opID.map(HubNaming.operationHeaders) ?? [:]) { _, operation in operation }
@@ -480,7 +482,8 @@ nonisolated struct APIClient: Sendable {
             req.httpBody = try JSON.encoder.encode(AnyEncodable(body))
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
+        let delegate: URLSessionTaskDelegate = followRedirects ? redirects : HubNoRedirects.instance
+        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: delegate)
         let ok = try checked(data, resp, requestID: requestID, path: path)
         if opID != nil { try Self.checkReceipt(ok, status: (resp as? HTTPURLResponse)?.statusCode ?? 0) }
         return ok
@@ -843,8 +846,21 @@ nonisolated struct APIClient: Sendable {
         var launcher: String
         var model: String?
         var effort: String?
+        var runtime: String? = nil
+        var channel: String? = nil
         var machineID: String
-        enum CodingKeys: String, CodingKey { case launcher, model, effort, machineID = "machine_id" }
+        init(launcher: String, model: String?, effort: String?, machineID: String,
+             runtime: String? = nil, channel: String? = nil) {
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.runtime = runtime
+            self.channel = channel
+            self.machineID = machineID
+        }
+        enum CodingKeys: String, CodingKey {
+            case launcher, model, effort, runtime, channel, machineID = "machine_id"
+        }
     }
 
     /// The optimistic-concurrency token for an explicit logical-conversation switch.
@@ -865,12 +881,28 @@ nonisolated struct APIClient: Sendable {
         var expectedEpoch: Int
         var sourceMachineID: String
         var machineID: String
+        var runtime: String? = nil
+        var channel: String? = nil
         var launcher: String
         var model: String?
         var effort: String?
         var permissionMode: String?
+        init(operationID: String, expectedEpoch: Int, sourceMachineID: String, machineID: String,
+             launcher: String, model: String?, effort: String?, permissionMode: String?,
+             runtime: String? = nil, channel: String? = nil) {
+            self.operationID = operationID
+            self.expectedEpoch = expectedEpoch
+            self.sourceMachineID = sourceMachineID
+            self.machineID = machineID
+            self.runtime = runtime
+            self.channel = channel
+            self.launcher = launcher
+            self.model = model
+            self.effort = effort
+            self.permissionMode = permissionMode
+        }
         enum CodingKeys: String, CodingKey {
-            case launcher, model, effort
+            case runtime, channel, launcher, model, effort
             case operationID = "operation_id"
             case expectedEpoch = "expected_epoch"
             case sourceMachineID = "source_machine_id"
@@ -1113,6 +1145,20 @@ nonisolated struct APIClient: Sendable {
         let client = purpose == "assistant" ? currentAssistantSettings() : self
         return try await client.get("/api/v1/machines/\(machine)/launchers",
                                     query: purpose.map { ["purpose": $0] } ?? [:], as: LaunchersResponse.self)
+    }
+
+    /// Reads the hub's four-dimension execution catalog (`GET /api/v1/execution/catalog`).
+    /// Returns nil when an older hub responds 404.
+    func executionCatalog(machine: String? = nil, purpose: String? = nil) async throws -> ExecutionCatalog? {
+        var query: [String: String] = [:]
+        if let machine, !machine.isEmpty { query["machine"] = machine }
+        if let purpose, !purpose.isEmpty { query["purpose"] = purpose }
+        let client = purpose == "assistant" ? currentAssistantSettings() : self
+        do {
+            return try await client.get("/api/v1/execution/catalog", query: query, as: ExecutionCatalog.self)
+        } catch let error as APIError where error.status == 404 {
+            return nil
+        }
     }
     /// Built-in catalog prices for the ids a turn used (`POST /api/v1/launchers/catalog`, #5426). An id the catalog
     /// leaves out is absent; a known id with no price is present and nil. Empty in, empty out.
@@ -2065,6 +2111,8 @@ nonisolated struct APIClient: Sendable {
         var taskWorkspacePreference: String?
         /// Every Agent Persona starts gets a quiet, supervised task (#3617). Off by default.
         var agentTasks: Bool?
+        /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
+        var waitUntil: Bool?
         /// Close an Agent's terminal tab when its session ends (#10355). Off by default.
         var closeEndedTerminals: Bool?
         var herdrTerminalReclaim: Bool?
@@ -2106,7 +2154,7 @@ nonisolated struct APIClient: Sendable {
         var worktreeBuildCache: Bool?
         /// Collaboration roles are off by default. An older hub omits the field.
         var collaborationRoles: Bool?
-        /// Settings preview Labs switch (#24134); off by default, nil from an older hub.
+        /// Settings layout compatibility field. GA managers send true and older managers may omit it or send false.
         var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately; nil from an older hub.
         var interjectBackground: Bool?
@@ -2132,6 +2180,7 @@ nonisolated struct APIClient: Sendable {
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
+            case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
             case herdrTerminalReclaim = "herdr_terminal_reclaim"
             case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
@@ -2311,6 +2360,8 @@ nonisolated struct APIClient: Sendable {
         var startRequestedTasks: Bool?
         var taskWorkspacePreference: String?
         var agentTasks: Bool?
+        /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
+        var waitUntil: Bool?
         var closeEndedTerminals: Bool?
         var herdrTerminalReclaim: Bool?
         var herdrTerminalGraceMinutes: Int?
@@ -2339,7 +2390,6 @@ nonisolated struct APIClient: Sendable {
         var expectedWorktreeBuildCache: Bool?
         var collaborationRoles: Bool?
         var expectedCollaborationRoles: Bool?
-        var settingsV2: Bool?
         /// Follow-up messages sent while the assistant is replying (#3278, #23266): false = queue (default), true = send immediately.
         var interjectBackground: Bool?
         /// Visual card presentation density (`"auto"`, `"compact"`, or `"text_only"`).
@@ -2361,6 +2411,7 @@ nonisolated struct APIClient: Sendable {
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
+            case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
             case herdrTerminalReclaim = "herdr_terminal_reclaim"
             case herdrTerminalGraceMinutes = "herdr_terminal_grace_minutes"
@@ -2376,7 +2427,6 @@ nonisolated struct APIClient: Sendable {
             case expectedWorktreeBuildCache = "expected_worktree_build_cache"
             case collaborationRoles = "collaboration_roles"
             case expectedCollaborationRoles = "expected_collaboration_roles"
-            case settingsV2 = "settings_v2"
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
@@ -3425,6 +3475,15 @@ nonisolated extension APIClient {
 extension Date {
     /// nil for Go's zero time and other placeholder dates the hub sends for "never".
     nonisolated var realDate: Date? { timeIntervalSince1970 > 946_684_800 ? self : nil }
+}
+
+private nonisolated final class HubNoRedirects: HubRedirects, @unchecked Sendable {
+    static let instance = HubNoRedirects()
+
+    override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                             newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }
 
 private nonisolated final class DownloadProgress: HubOriginRedirects, URLSessionDownloadDelegate, @unchecked Sendable {

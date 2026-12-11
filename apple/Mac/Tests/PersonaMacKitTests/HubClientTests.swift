@@ -1,4 +1,5 @@
 import XCTest
+import PersonaWire
 @testable import PersonaMacKit
 
 final class MockTransport: HubTransporting {
@@ -18,6 +19,68 @@ final class MockTransport: HubTransporting {
 }
 
 final class HubClientTests: XCTestCase {
+    func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
+        let transport = MockTransport([(503, #"{"code":"assistant_offline"}"#)])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        do {
+            _ = try await client.get(UIPlacementHello.path)
+            XCTFail("offline layout owner succeeded")
+        } catch let error as HubError {
+            XCTAssertEqual(error.code, "assistant_offline")
+        }
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.path, "/api/v1/navigation/placements")
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-Persona-Manager"))
+        XCTAssertTrue(MacClientFeatures.socket.contains(UIPlacementHello.feature))
+    }
+
+    func testPlacementPatchSendsTheNamedEnvelopeToThePublicOwner() async throws {
+        let transport = MockTransport([(409, #"{"code":"revision_conflict","reread":true}"#)])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let owner = UIPlacementOwnerRef(kind: .hubPublic, hubScope: "example", managerId: UIPlacementManagerID("layout"))
+        let target = UIPlacementTarget(scope: UIPlacementScope("macos:regular"), regionId: UIPlacementRegionID("core/conversation.header"),
+                                       id: UIPlacementID("core/conversation.terminal"))
+        let patch = UIPlacementPatch(owner: owner, revision: UIPlacementRevision("rev"),
+                                     operations: [.setVisibility(.init(target: target, visibility: .more))])
+        do {
+            _ = try await client.placements(patch)
+            XCTFail("a rejected placement patch returned a receipt")
+        } catch {
+            XCTAssertTrue(error is UIPlacementReader.HTTPFailure)
+        }
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.httpMethod, "PATCH")
+        XCTAssertEqual(request.url?.path, UIPlacementHello.path)
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-Persona-Manager"))
+        let data = try XCTUnwrap(request.httpBody)
+        XCTAssertEqual(try JSON.decoder.decode(UIPlacementPatch.self, from: data), patch)
+    }
+
+    func testPrivatePlacementsAndPromptLibraryUseIndependentAssistantRoutes() async throws {
+        let transport = MockTransport([(200, "{}"), (200, "{}"), (200, #"{"prompts":[{"id":"p1","name":"Plan","text":"Fill the draft"}]}"#)])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let assistant = UIPlacementManagerID("assistant-b")
+        let owner = UIPlacementOwnerRef(kind: .assistantPrivate, hubScope: "example", managerId: assistant)
+        let entry = SavedPromptPlacement.entry("p1")
+        let target = UIPlacementTarget(scope: UIPlacementScope("macos:regular"), regionId: SavedPromptPlacement.region.id, id: entry)
+        let patch = UIPlacementPatch(owner: owner, revision: UIPlacementRevision("rev"),
+                                     operations: [.setVisibility(.init(target: target, visibility: .pinned))])
+        _ = try await client.placements(privateManager: assistant)
+        _ = try await client.placements(patch, privateManager: assistant)
+        let library = try await client.savedPrompts(for: assistant)
+        XCTAssertEqual(library.map(\.id), ["p1"])
+        XCTAssertEqual(transport.requests.map { $0.url?.path }, [
+            "/api/v1/managers/assistant-b/navigation/placements",
+            "/api/v1/managers/assistant-b/navigation/placements",
+            "/api/v1/assistant/saved-prompts",
+        ])
+        XCTAssertEqual(transport.requests.map(\.httpMethod), ["GET", "PATCH", "GET"])
+        XCTAssertNil(transport.requests[0].value(forHTTPHeaderField: "X-Persona-Manager"))
+        XCTAssertEqual(transport.requests[2].value(forHTTPHeaderField: "X-Persona-Manager"), assistant.rawValue)
+        XCTAssertEqual(try JSON.decoder.decode(UIPlacementPatch.self, from: XCTUnwrap(transport.requests[1].httpBody)), patch)
+    }
+
     func testOnlyAPIPathsAreAllowed() {
         XCTAssertTrue(HubClient.isAllowed("/api/v1/sessions"))
         XCTAssertTrue(HubClient.isAllowed("/api/v1/sessions/m/s/screen?lines=60"))
@@ -71,10 +134,28 @@ final class HubClientTests: XCTestCase {
         do { _ = try await client.get("/etc/passwd"); XCTFail() } catch { XCTAssertEqual((error as? HubError)?.code, "bad_path") }
     }
 
-    func testSocketURL() {
+    func testSocketURLCarriesNoToken() {
         let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1", transport: MockTransport([]))
         XCTAssertEqual(client.socketURL(features: ["counts_view", "managers"])?.absoluteString,
-                       "wss://hub.example.com:18663/api/v1/ws?token=jd_1&features=counts_view,managers")
+                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view,managers")
+        XCTAssertEqual(client.socketURL(features: [])?.absoluteString, "wss://hub.example.com:18663/api/v1/ws")
+        let plain = HubClient(base: URL(string: "http://192.0.2.10:18662/persona/")!, token: "jd_1", transport: MockTransport([]))
+        XCTAssertEqual(plain.socketURL(features: ["managers"])?.absoluteString, "ws://192.0.2.10:18662/persona/api/v1/ws?features=managers")
+    }
+
+    func testSocketRequestSendsTheTokenInAHeader() throws {
+        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1+/=", transport: MockTransport([]), language: "ja")
+        let request = try XCTUnwrap(client.socketRequest(features: ["counts_view"]))
+        XCTAssertEqual(request.url?.absoluteString, "wss://hub.example.com:18663/api/v1/ws?features=counts_view")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jd_1+/=")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "ja")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "the header alone authenticates, on hubs old and new")
+        XCTAssertFalse(request.url?.absoluteString.contains("jd_1") ?? true, "the token stays out of the address")
+
+        client.replaceToken("jd_2")
+        let next = try XCTUnwrap(client.socketRequest(features: []))
+        XCTAssertEqual(next.value(forHTTPHeaderField: "Authorization"), "Bearer jd_2", "a reconnect uses the current credential")
+        XCTAssertNil(next.url?.query)
     }
 
     func testWebURLKeepsTheQuery() {

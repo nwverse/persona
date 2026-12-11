@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// What a hub call came to when it did not succeed, in the terms the screens show.
 public enum HubError: Error, Equatable, Sendable {
@@ -120,7 +121,11 @@ public final class HubClient {
 
     /// The answer's JSON, or an empty object for a 204.
     public func call(_ method: HubMethod, _ path: String, body: Data? = nil) async throws -> Data {
-        let (data, http) = try await transport.send(try request(method, path, body: body))
+        try await call(try request(method, path, body: body))
+    }
+
+    private func call(_ request: URLRequest) async throws -> Data {
+        let (data, http) = try await transport.send(request)
         switch http.statusCode {
         case 200..<300:
             return data.isEmpty ? Data("{}".utf8) : data
@@ -134,18 +139,49 @@ public final class HubClient {
 
     public func get(_ path: String) async throws -> Data { try await call(.get, path) }
 
+    public func placements(_ patch: UIPlacementPatch? = nil, privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+        do {
+            let body = try patch.map { try JSON.encoder.encode($0) }
+            let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
+            return try await call(patch == nil ? .get : .patch, path, body: body)
+        } catch let HubError.http(status, code, _) {
+            throw UIPlacementReader.HTTPFailure(status: status, code: code)
+        }
+    }
+
+    public func savedPrompts(for manager: UIPlacementManagerID) async throws -> [SavedPrompt] {
+        var request = try request(.get, SavedPromptPlacement.libraryPath)
+        request.setValue(manager.rawValue, forHTTPHeaderField: "X-Persona-Manager")
+        let data = try await call(request)
+        return try JSON.decoder.decode(SavedPromptPlacement.Library.self, from: data).prompts
+    }
+
     public func post(_ path: String, json: [String: Any]) async throws -> Data {
         try await call(.post, path, body: try JSONSerialization.data(withJSONObject: json))
     }
 
-    /// The event socket's address: `ws(s)://…/api/v1/ws?token=…&features=…`, as the web client opens it.
-    public func socketURL(features: [String]) -> URL? {
+    /// The event socket's address: `ws(s)://…/api/v1/ws?features=…`. It carries no credential: the device token is a
+    /// long-lived secret, and an address ends up in logs that a header does not. Internal, so the authorized
+    /// `socketRequest` is the only way to open the socket.
+    func socketURL(features: [String]) -> URL? {
         guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
         comps.scheme = comps.scheme == "https" ? "wss" : "ws"
         var path = comps.path
         while path.hasSuffix("/") { path.removeLast() }
         comps.path = path + "/api/v1/ws"
-        comps.queryItems = [URLQueryItem(name: "token", value: token)] + (features.isEmpty ? [] : [URLQueryItem(name: "features", value: features.joined(separator: ","))])
+        comps.queryItems = features.isEmpty ? nil : [URLQueryItem(name: "features", value: features.joined(separator: ","))]
         return comps.url
+    }
+
+    /// The event socket's opening request: `socketURL` with the token in `Authorization`, as the iOS app opens the same
+    /// socket and as every REST call here sends it (docs/protocol/protocol.md "Authentication"). The web's
+    /// `persona-auth.` subprotocol exists because a browser cannot set that header on a WebSocket; every hub reads the
+    /// header, while one older than the subprotocol would refuse a socket that only offered it.
+    public func socketRequest(features: [String]) -> URLRequest? {
+        guard let url = socketURL(features: features) else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue(language, forHTTPHeaderField: "Accept-Language")
+        return req
     }
 }

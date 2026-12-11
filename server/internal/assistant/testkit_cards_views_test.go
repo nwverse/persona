@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -52,6 +51,16 @@ func hasRelayFrom(s *Service, to, from, needle string) bool {
 		}
 	}
 	return false
+}
+
+// relayRouteDelivered reports whether an interaction's ask route has actually delivered its current rung to `to`.
+// That flag stays set after the relay queue head is retired, so it catches a fast delivery that has already left
+// the queue/Later/interaction scans hasRelayFrom reads (#27846).
+func relayRouteDelivered(s *Service, id, to string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	return p != nil && p.route != nil && p.route.at() == to && p.route.delivered
 }
 
 func withTurn(t *testing.T, e *routeEnv, input proto.Item) {
@@ -235,13 +244,11 @@ type memViewError struct {
 
 type memInlineViewStore struct {
 	*memStore
-	vmu                  sync.Mutex
-	blocks               map[string]map[string]db.AssistantViewBlockRow
-	viewErrs             map[[3]string]*memViewError
-	passMarks            map[[2]string]time.Time
-	failRegisterKey      string
-	registrationAttempts []string
-	errorWrites          int
+	vmu         sync.Mutex
+	blocks      map[string]map[string]db.AssistantViewBlockRow
+	viewErrs    map[[3]string]*memViewError
+	passMarks   map[[2]string]time.Time
+	errorWrites int
 }
 
 var (
@@ -252,11 +259,6 @@ var (
 func (m *memInlineViewStore) RegisterAssistantViewBlock(_ context.Context, row db.AssistantViewBlockRow) (bool, error) {
 	m.vmu.Lock()
 	defer m.vmu.Unlock()
-	m.registrationAttempts = append(m.registrationAttempts, row.Key)
-	if m.failRegisterKey != "" && row.Key == m.failRegisterKey {
-		m.failRegisterKey = ""
-		return false, errors.New("transient block store failure")
-	}
 	conv := m.blocks[row.Conversation]
 	if conv == nil {
 		conv = map[string]db.AssistantViewBlockRow{}

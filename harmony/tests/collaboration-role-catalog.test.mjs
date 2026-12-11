@@ -6,13 +6,23 @@ import {
   canDeleteCollaborationRole,
   collaborationRoleDraft,
   collaborationRoleProblem,
+  collaborationRoleDispatchSupported,
   deleteCollaborationRole,
+  isDispatchRole,
   modelRoleSummary,
   parseCollaborationRoleCatalog,
   readCollaborationRoles,
   roleHandle,
   saveCollaborationRole
 } from '../entry/src/main/ets/core/CollaborationRoles.ts';
+import {
+  groupRoleSources,
+  launcherId,
+  modelProviderInfos,
+  modelProviderOptionLabels,
+  roleLauncherSources,
+  roleSourceLabels
+} from '../entry/src/main/ets/core/ModelProviderLabels.ts';
 
 function rawCatalog(customCount = 1) {
   const roles = {
@@ -101,7 +111,7 @@ test('role API uses the selected assistant and revision for create, rename, inhe
     ['/api/v1/model-roles/review-new', 'PUT', {
       launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan', revision: 42,
       display_name: 'Review', description: 'Review drafts', prompt: 'Check each claim.',
-      candidates: [
+      candidate_policy: 'ordered', candidates: [
         { launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan' },
         { launcher: 'backup', speed: 'fast', runtime: 'local', channel: 'general' }
       ]
@@ -109,7 +119,7 @@ test('role API uses the selected assistant and revision for create, rename, inhe
     ['/api/v1/model-roles/review-next', 'PUT', {
       launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan', revision: 42,
       display_name: 'Review', description: 'Review drafts', prompt: 'Check each claim.', previous_id: 'review-new',
-      candidates: [
+      candidate_policy: 'ordered', candidates: [
         { launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan' },
         { launcher: 'backup', speed: 'fast', runtime: 'local', channel: 'general' }
       ]
@@ -120,6 +130,82 @@ test('role API uses the selected assistant and revision for create, rename, inhe
     }, manager],
     ['/api/v1/model-roles/review-next?revision=42', 'DELETE', undefined, manager]
   ]);
+});
+
+test('Labs use the hub default capability without inferring a role for older catalogs', () => {
+  const legacy = parseCollaborationRoleCatalog(rawCatalog());
+  const empty = parseCollaborationRoleCatalog({ ...rawCatalog(0), effective_default_role: '' });
+  const raw = rawCatalog(2);
+  raw.roles['review-1'].effective_resolved = {
+    provider: 'launcher.backup', provider_name: 'Remote connection', model: 'fixture-model', model_name: 'Readable model'
+  };
+  const modern = parseCollaborationRoleCatalog({ ...raw, default_role: 'review-0', effective_default_role: 'review-1' });
+  assert.equal(collaborationRoleDispatchSupported(true, null), false);
+  assert.equal(collaborationRoleDispatchSupported(true, legacy), false);
+  assert.equal(collaborationRoleDispatchSupported(false, modern), false);
+  assert.equal(collaborationRoleDispatchSupported(true, empty), true);
+  assert.equal(collaborationRoleDispatchSupported(true, modern), true);
+  assert.equal(modern.defaultRole, 'review-0');
+  assert.equal(modern.effectiveDefaultRole, 'review-1');
+  assert.equal(modern.roles[2].resolvedProviderId, 'launcher.backup');
+  assert.equal(modern.roles[2].resolvedModel, 'Readable model');
+  assert.equal(collaborationRoleDispatchSupported(true, parseCollaborationRoleCatalog({
+    ...raw, effective_default_role: null
+  })), false);
+});
+
+test('setting and clearing the default are revisioned role edits and leave the launcher ID intact', async () => {
+  const requests = [];
+  const transport = async (path, method, body, owner) => {
+    requests.push({ path, method, body, owner });
+    return { ...rawCatalog(), default_role: body.default ? 'review-0' : undefined, effective_default_role: 'review-0' };
+  };
+  const input = {
+    revision: 42, previousId: 'review-0', displayName: '', description: '', prompt: '', inherit: false,
+    candidates: [{ launcher: 'team-codex' }]
+  };
+  const set = await saveCollaborationRole(transport, 'assistant', 'review-0', { ...input, makeDefault: true });
+  const cleared = await saveCollaborationRole(transport, 'assistant', 'review-0', { ...input, revision: 43, makeDefault: false });
+  await saveCollaborationRole(transport, 'assistant', 'supervise', {
+    ...input, previousId: 'supervise', inherit: true, makeDefault: true
+  });
+  assert.equal(set.defaultRole, 'review-0');
+  assert.equal(cleared.defaultRole, undefined);
+  assert.equal(cleared.effectiveDefaultRole, 'review-0');
+  assert.deepEqual(requests.slice(0, 2).map(({ body }) => [body.revision, body.launcher, body.default]), [
+    [42, 'team-codex', true], [43, 'team-codex', false]
+  ]);
+  assert.equal(Object.hasOwn(requests[2].body, 'default'), false);
+});
+
+test('sources distinguish built-ins, same-Agent duplicates and different Agents without changing launcher IDs', () => {
+  const provider = (id, name, agent, source, hidden = false) => ({ id, name, agent, source, hidden, kind: 'launcher' });
+  const providers = modelProviderInfos([
+    provider('launcher.codex', 'Codex', 'codex', 'builtin'),
+    provider('launcher.team-a', 'Office', 'Codex CLI', 'persona'),
+    provider('launcher.team-b', 'Office', 'codex', 'persona'),
+    provider('launcher.team-claude', 'Office', 'Claude Code', 'persona'),
+    provider('launcher.archived', 'Archived', 'codex', 'persona', true),
+    provider('launcher.support', 'Support', 'codex', 'persona', true),
+    { id: 'api.office', name: 'Office', kind: 'api' }
+  ]);
+  const sources = groupRoleSources(roleLauncherSources(providers, 'launcher.archived'));
+  assert.deepEqual([...sources.keys()], ['codex', 'claude']);
+  const labels = roleSourceLabels(sources.get('codex'), 'Built-in');
+  assert.deepEqual([...labels.entries()], [
+    ['launcher.codex', 'Built-in'],
+    ['launcher.team-a', 'Office (team-a)'],
+    ['launcher.team-b', 'Office (team-b)'],
+    ['launcher.archived', 'Archived']
+  ]);
+  assert.equal(launcherId('launcher.team-a'), 'team-a');
+  assert.equal(roleLauncherSources(providers, 'launcher.old', 'Previously saved').at(-1).name, 'Previously saved');
+  const flat = modelProviderOptionLabels(providers, '{name} (hidden)');
+  assert.equal(flat.get('launcher.team-a'), 'Office · Codex (team-a)');
+  assert.equal(flat.get('launcher.team-b'), 'Office · Codex (team-b)');
+  assert.equal(flat.get('launcher.team-claude'), 'Office · Claude Code');
+  assert.equal(flat.get('launcher.archived'), 'Archived (hidden)');
+  assert.equal(flat.get('api.office'), 'Office');
 });
 
 test('the enabled card stays within the Models destination between daily models and profiles', () => {
@@ -141,4 +227,31 @@ test('the enabled card stays within the Models destination between daily models 
     assert.deepEqual(locale.map(entry => entry.name), keys);
     assert.ok(locale.every(entry => entry.value.trim()));
   }
+});
+
+test('additive role kinds group settings without losing older Hub catalogs or exposing system roles for dispatch', () => {
+  const legacy = parseCollaborationRoleCatalog({ revision: 1, roles: {
+    supervise: {}, dev: { launcher: 'codex' }, automatic: { built_in: true }
+  } });
+  assert.deepEqual(legacy.roles.filter(isDispatchRole).map(role => role.id), ['dev']);
+  assert.equal(legacy.roles.find(role => role.id === 'supervise').kind, 'system');
+  assert.equal(legacy.roles.find(role => role.id === 'automatic').kind, 'system');
+
+  const current = parseCollaborationRoleCatalog({ revision: 2, effective_default_role: 'dev', roles: {
+    supervise: { role_kind: 'system', inherited: true },
+    dev: { role_kind: 'worker', launcher: 'codex', candidates: [
+      { launcher: 'codex' }, { launcher: 'other' }, { launcher: 'third' }
+    ] },
+    system: { role_kind: 'system', launcher: 'codex' },
+    future: { role_kind: 'future', launcher: 'codex' }
+  } });
+  assert.deepEqual(current.roles.filter(isDispatchRole).map(role => role.id), ['dev']);
+  const automatic = current.roles.find(role => role.id === 'system');
+  assert.equal(automatic.kind, 'system');
+  assert.equal(canDeleteCollaborationRole(automatic), false);
+  assert.equal(collaborationRoleProblem({ ...collaborationRoleDraft(automatic), handle: 'renamed' },
+    current, 'system'), 'collaboration_role_handle_taken');
+  assert.equal(current.roles.find(role => role.id === 'future').kind, 'unknown');
+  assert.deepEqual(collaborationRoleDraft(current.roles.find(role => role.id === 'dev')).candidates
+    .map(candidate => candidate.launcher), ['codex', 'other', 'third']);
 });

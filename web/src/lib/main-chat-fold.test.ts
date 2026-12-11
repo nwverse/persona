@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { chatLines } from "./turns";
 import { splitBackgroundActivity } from "./quiet-activity";
@@ -5,6 +6,16 @@ import { backgroundFoldCategory, foldsMainChatBackground } from "./main-chat-fol
 import { hasOwnerRequestContext } from "./message-source";
 import type { FeedItem } from "./feed";
 import type { Item, MessageSource } from "./types";
+
+// The hub's own ask-later texts, read at test time as views/chat/supervision-prompt.test.ts reads its goldens: an
+// import would make the image's web stage need the server's test data (scripts/test/test_docker_context.py).
+const hubGolden = (name: string) =>
+  readFileSync(new URL(`../../../server/internal/assistant/testdata/prompts/${name}.golden`, import.meta.url), "utf8");
+const cardAnswer = hubGolden("ask_later.answered");
+const partialCardAnswer = hubGolden("ask_later.answered_in_part");
+const closedCard = hubGolden("ask_later.closed");
+const expiredCard = hubGolden("ask_later.expired");
+const expiredAfterUserSpoke = hubGolden("ask_later.expired_after_user_wrote");
 
 // Full-caliber background folding in the main conversation (lib/main-chat-fold.ts, #7711). Every fixture is fictional:
 // synthetic provenance, synthetic words, no real machine or person's name.
@@ -85,6 +96,52 @@ const roundOf = (items: Item[], source?: MessageSource) => {
   return backgroundFoldCategory({ items, source, results });
 };
 
+const cardNotice = { kind: "notice", title: "Persona" };
+const cardInput = (text: string, extra: Partial<Item> = {}) => item(1, "user", "text", { text, source: cardNotice, ...extra });
+
+describe("owner card answer rounds", () => {
+  const retryPreludes = [
+    "The previous turn left this card unhandled. Take action in this turn. Check whether the user's choice was already carried out before proceeding, and tell the user the result.",
+    "上一个回合没有处理这张卡片。请在本回合处理。先核对用户选定的操作是否已执行，再继续处理并告诉用户结果。", // i18n-ignore: transcript marker
+    "前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。", // i18n-ignore: transcript marker
+  ];
+
+  it("recovers the server's historical card receipt with and without stored source context", () => {
+    const metadata = `<persona-context kind="message-source">\n${JSON.stringify(cardNotice)}\n</persona-context>\n\n`;
+    for (const text of [cardAnswer, partialCardAnswer, metadata + cardAnswer, ...retryPreludes.map((line) => `${line}\n\n${cardAnswer}`)]) {
+      expect(roundOf([cardInput(text), answer(2)], cardNotice)).toBeUndefined();
+    }
+    expect(roundOf([cardInput(cardAnswer, { client_msg_id: `segment-once:relay-${"a".repeat(24)}-retry` }), answer(2)], cardNotice)).toBeUndefined();
+  });
+
+  it("requires the real receipt and rejects user text and system-only endings", () => {
+    for (const text of [closedCard, expiredCard, expiredAfterUserSpoke, `> ${cardAnswer}`, `Quoted words\n\n${cardAnswer}`,
+      `${cardAnswer}\nThis was pasted afterwards.`, cardAnswer.replace(" → ", ": "),
+      `<persona-context kind="message-source">{"author":"user"}</persona-context>\n${cardAnswer}`]) {
+      expect(roundOf([cardInput(text), answer(2)], cardNotice)).toBe("notice");
+    }
+    expect(roundOf([cardInput(cardAnswer, { client_msg_id: "user-message" })], cardNotice)).toBe("notice");
+    const relayId = `relay-${"a".repeat(24)}`;
+    const receipt = `<persona-context kind="message-source">{"kind":"notice","relay_id":"${relayId}"}</persona-context>\n${cardAnswer}`;
+    expect(roundOf([cardInput(receipt, { client_msg_id: `segment-once:${relayId}` })], cardNotice)).toBeUndefined();
+    expect(roundOf([cardInput(receipt, { client_msg_id: `segment-once:${relayId}-retry` })], cardNotice)).toBe("notice");
+    expect(roundOf([cardInput(cardAnswer, { from: "side-chat" })], cardNotice)).toBe("notice");
+    expect(roundOf([cardInput(cardAnswer)], { kind: "notice", title: "Other task" })).toBe("notice");
+    expect(kinds(chatLines([mine(1, cardAnswer), answer(2)], on))).toEqual(["segment"]);
+  });
+
+  it.each([on, off])("shows the card and ongoing reply inline with push grading $pushGrading", (opts) => {
+    for (const input of [cardInput(cardAnswer), cardInput("Owner replied", { source: { ...cardNotice, owner_subscribed: true } })]) {
+      const working = chatLines([input, answer(2, "I have started.")], { ...opts, live: true });
+      expect(working).toMatchObject([{ kind: "segment", live: true, seg: { answer: { text: "I have started." } } }]);
+      const finish = call(2, "supervision_finish", { visibility: "silent" });
+      const lines = chatLines([input, finish, result(3, finish, '{"visibility":"silent"}'), answer(4), supervision(5), answer(6)], opts);
+      expect(lines[0]).toMatchObject({ kind: "segment", seg: { user: { source: cardNotice }, answer: { text: "The fictional checks are complete." } } });
+      if (opts.pushGrading) expect(lines[1]).toMatchObject({ kind: "supervision", foldCategory: "supervision" });
+    }
+  });
+});
+
 describe("foldsMainChatBackground", () => {
   it("needs the main conversation and both switches on", () => {
     expect(foldsMainChatBackground({ isMain: true, foldBackground: true, pushGrading: true })).toBe(true);
@@ -114,6 +171,32 @@ describe("hasOwnerRequestContext", () => {
 });
 
 describe("backgroundFoldCategory", () => {
+  it.each(["patrol", "followup"] as const)("keeps an owner-subscribed %s round visible", (kind) => {
+    expect(roundOf([scheduled(1, kind, "asked"), answer(2)], { kind, push: "asked" })).toBe("patrol");
+    expect(roundOf([scheduled(1, kind, "asked"), answer(2)], { kind, push: "asked", owner_subscribed: true })).toBeUndefined();
+    // Explicit subscription also outranks a quiet-run receipt.
+    const [use, receipt] = quietReceipt(2);
+    expect(roundOf([scheduled(1, kind), use, receipt, answer(4)], { kind, owner_subscribed: true })).toBeUndefined();
+  });
+
+  it("keeps an owner-quoted relay visible without relying on the legacy text marker", () => {
+    expect(roundOf([relayed(1), answer(2)], { kind: "conversation" })).toBe("conversation");
+    expect(roundOf([relayed(1), answer(2)], { kind: "conversation", owner_quoted: true })).toBeUndefined();
+  });
+
+  it("preserves legacy heuristics when both owner booleans are false or absent", () => {
+    for (const flags of [{}, { owner_subscribed: false, owner_quoted: false }]) {
+      expect(roundOf([relayed(1), answer(2)], { kind: "conversation", ...flags })).toBe("conversation");
+      // Historical records still use the canonical text fallback when the field is missing or false.
+      expect(roundOf([relayed(1, "Check the release.", true), answer(2)], { kind: "conversation", ...flags })).toBeUndefined();
+      expect(roundOf([scheduled(1, "patrol", "asked"), answer(2)], { kind: "patrol", push: "asked", ...flags })).toBe("patrol");
+      expect(roundOf([scheduled(1, "patrol"), answer(2)], { kind: "patrol", ...flags })).toBeUndefined();
+      expect(roundOf([scheduled(1, "scheduled_task"), answer(2)], { kind: "scheduled_task", ...flags })).toBe("scheduled_task");
+      const [use, receipt] = quietReceipt(2);
+      expect(roundOf([scheduled(1, "patrol"), use, receipt, answer(4)], { kind: "patrol", ...flags })).toBe("patrol");
+    }
+  });
+
   it("folds an unpromoted supervision round, running or done", () => {
     expect(roundOf([supervision(1), answer(2)], { kind: "supervision" })).toBe("supervision");
     const lines = chatLines([supervision(1), answer(2)], on);
@@ -136,13 +219,45 @@ describe("backgroundFoldCategory", () => {
     expect(roundOf([scheduled(1, "patrol"), use, receipt, answer(4)], { kind: "patrol", title: "Morning brief" })).toBe("patrol");
   });
 
+  it("uses the inner tool and arguments for full background folding", () => {
+    const patrol = scheduled(1, "patrol");
+    const quiet = call(2, "persona_tool_call", { name: "schedule_run_quiet", arguments: { summary: "Nothing new." } });
+    expect(category(chatLines([patrol, quiet, result(3, quiet, '{"quiet":true}'), answer(4)], on))).toBe("patrol");
+    expect(roundOf([patrol, quiet, result(3, quiet, '{"quiet":true}', true)], patrol.source)).toBeUndefined();
+
+    const relay = relayed(1);
+    const notify = call(2, "persona_call", { name: "notify_user", arguments: { push_level: "P1" } });
+    expect(category(chatLines([relay, notify, result(3, notify)], on))).toBe("conversation");
+    const quoted = { ...notify, tool_input: { name: "notify_user", arguments: { push_level: "P1", owner_quote: "Check this." } } };
+    expect(kinds(chatLines([relay, quoted, result(3, quoted)], on))).toEqual(["segment"]);
+  });
+
+  it.each(["notice", "conversation", "patrol", "followup", "extension"])(
+    "compacts a promoted %s input unless the owner asked to see that source",
+    (kind) => {
+      const source = { kind, title: "Release desk" };
+      const input = item(1, "user", "text", { text: "Fictional model-facing details.", source });
+      const review = call(2, "task_review", { verdict: "accepted" });
+      const reply = answer(4);
+      const [promoted] = chatLines([input, review, result(3, review), reply], on);
+      expect(promoted).toMatchObject({ kind: "segment", seg: { user: { promotedRelay: true }, answer: reply } });
+
+      const [ownerVisible] = chatLines([{ ...input, source: { ...source, owner_subscribed: true } }, review, result(3, review), reply], on);
+      expect(ownerVisible.kind === "segment" && ownerVisible.seg.user?.promotedRelay).toBeUndefined();
+    },
+  );
+
   it("folds an external scheduled task, the extension's info events, and done task notices", () => {
     expect(roundOf([scheduled(1, "scheduled_task"), answer(2)], { kind: "scheduled_task", title: "codex heartbeat" })).toBe("scheduled_task");
     expect(roundOf([extensionEvent(1, "info"), answer(2)])).toBe("extension");
     expect(roundOf([extensionEvent(1, "warning"), answer(2)])).toBeUndefined();
     expect(roundOf([extensionEvent(1, "critical"), answer(2)])).toBeUndefined();
     expect(roundOf([taskNotice(1, "done"), answer(2)])).toBe("notice");
-    for (const state of ["needs", "failed", "interrupted"] as const) expect(roundOf([taskNotice(1, state), answer(2)])).toBeUndefined();
+    for (const state of ["needs", "failed", "interrupted"] as const) {
+      const input = { ...taskNotice(1, state), source: cardNotice };
+      expect(roundOf([input, answer(2)], cardNotice)).toBeUndefined();
+      expect(kinds(chatLines([input], on))).toEqual(["segment"]);
+    }
   });
 
   it("keeps any round with an owner signal visible (fail-visible)", () => {
@@ -214,6 +329,18 @@ describe("chatLines full-caliber folding", () => {
       expect(split.activity, name).toHaveLength(1);
       expect(split.activity[0].feed, name).toEqual(feed);
       expect(split.timeline.map((l) => l.kind), name).toEqual(["segment"]);
+    }
+  });
+
+  it("keeps true owner flags visible through chatLines with pushGrading on or off", () => {
+    const rounds: (() => Item)[] = [
+      () => ({ ...scheduled(1, "patrol", "asked"), source: { kind: "patrol", title: "Morning brief", push: "asked", owner_subscribed: true } }),
+      () => ({ ...scheduled(1, "followup", "asked"), source: { kind: "followup", title: "Morning brief", push: "asked", owner_subscribed: true } }),
+      () => ({ ...relayed(1), source: { kind: "conversation", conversation_id: "side-1", owner_quoted: true } }),
+    ];
+    for (const opts of [on, off]) for (const build of rounds) {
+      const lines = chatLines([build(), answer(2), next(9)], opts);
+      expect(kinds(lines)).toEqual(["segment", "segment"]);
     }
   });
 

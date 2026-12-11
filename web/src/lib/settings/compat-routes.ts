@@ -4,24 +4,20 @@ import type { AgentTab, CoreTab } from "../settings-href";
 import { decodeURIComponentSafe } from "../uri";
 
 export const SETTINGS_CATEGORY_GROUPS = {
-  preferences: ["general", "appearance", "notifications", "shortcuts"],
+  preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
   intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
   capabilities: ["models", "agents", "repositories", "skills", "integrations"],
-  system: ["modules", "devices", "hub", "labs"],
+  system: ["devices", "hub", "labs"],
 } as const;
 
 export type SettingsCategoryId = (typeof SETTINGS_CATEGORY_GROUPS)[keyof typeof SETTINGS_CATEGORY_GROUPS][number];
-export const SETTINGS_MODULE_SUBPAGES = ["voice-meetings", "weekly-review", "task-workspace"] as const;
-export type SettingsModuleSubpage = (typeof SETTINGS_MODULE_SUBPAGES)[number];
-
-export type SettingsV2Route = Readonly<{ anchor?: string } & (
-  | { category: Exclude<SettingsCategoryId, "modules"> }
-  | { category: "modules"; subpage?: SettingsModuleSubpage }
-)>;
+export type SettingsV2Route = Readonly<{ category: SettingsCategoryId; anchor?: string; integrationSub?: string }>;
 
 const CATEGORIES = Object.values(SETTINGS_CATEGORY_GROUPS).flat();
-const VOICE = { category: "modules", subpage: "voice-meetings" } as const;
-const TASK_WORKSPACE = { category: "modules", subpage: "task-workspace" } as const;
+const moduleRoute = (id: string): SettingsV2Route => ({ category: "integrations", integrationSub: `builtin_module:${id}` });
+const VOICE = moduleRoute("voice");
+const RECORDING = moduleRoute("recording");
+const TASK_WORKSPACE = moduleRoute("task-workspace");
 const RECOVERY = { category: "hub", anchor: "hub-recovery" } as const;
 const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
   system: { category: "hub" },
@@ -46,37 +42,42 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
   sources: { category: "integrations" },
   sent: { category: "integrations" },
   voice: VOICE,
-  meetings: VOICE,
-  recordings: VOICE,
+  meetings: RECORDING,
+  recordings: RECORDING,
+  "weekly-review": moduleRoute("weekly-review"),
+  "task-workspace": TASK_WORKSPACE,
 } satisfies Record<Exclude<CoreTab, SettingsCategoryId> | AgentTab, SettingsV2Route> & Record<string, SettingsV2Route>));
 
 // Fragments that identify a page on their own, including sections moved out of General, Advanced or Persona.
 // Other fragments keep their original spelling and use the destination of their tab.
 const ANCHORED_CATEGORIES = {
-  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display"],
+  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "about-persona"],
   appearance: [
     "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
   ],
-  notifications: ["messages-entry", "messages-sources", "messages-agents", "system", "notify-system", "notify-quiet", "done"],
+  "interface-layout": ["interface-layout"],
+  notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "extension-alerts"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
   memory: ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"],
-  knowledge: ["knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs"],
+  knowledge: ["knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides"],
   automation: [
     "proactive", "routines", "watches", "park-watch-auto-approve", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
-    "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate",
-    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "agents", "inbox-todo-forward",
-    "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage", "delivery-gate",
+    "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
+    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
+    "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+    "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
+    "delivery-gate",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
     "orchestration-policy", "claude-interactive", "model-led-bundle", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
-    "standing-authorizations",
+    "standing-authorizations", "assistant-write-boundary",
   ],
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
@@ -85,11 +86,10 @@ const ANCHORED_CATEGORIES = {
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
-  skills: ["skills", "cli-skills", "saved-prompts"],
+  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],
-  modules: ["optional-features"],
   devices: ["devices", "this-browser", "hub-address", "computers", "install-app", "disconnect"],
-  hub: ["hub-recovery", "hub-version", "hub-update", "hubs", "about-persona"],
+  hub: ["hub-recovery", "hub-version", "hub-update", "hubs"],
   labs: ["labs"],
 } satisfies Record<SettingsCategoryId, readonly string[]>;
 
@@ -97,10 +97,10 @@ const ANCHORS = new Map<string, SettingsV2Route>([
   ...CATEGORIES.flatMap((category) => ANCHORED_CATEGORIES[category].map(
     (anchor): [string, SettingsV2Route] => [anchor, { category }],
   )),
-  ["meetings", VOICE],
-  ["meeting-reminders", VOICE],
+  ["meetings", RECORDING],
+  ["meeting-reminders", RECORDING],
   ["voice-dictation", VOICE],
-  ["recordings", VOICE],
+  ["recordings", RECORDING],
   ["task-workspace-settings", TASK_WORKSPACE],
 ]);
 const LEGACY_SECTION_TABS = new Set(["general", "advanced", "persona", "assistant"]);
@@ -108,8 +108,6 @@ const LEGACY_SECTION_TABS = new Set(["general", "advanced", "persona", "assistan
 function tabRoute(tab: string | null): SettingsV2Route | undefined {
   const category = CATEGORIES.find((id) => id === tab);
   if (category) return { category };
-  const subpage = SETTINGS_MODULE_SUBPAGES.find((id) => id === tab);
-  if (subpage) return { category: "modules", subpage };
   return tab ? LEGACY_TABS.get(tab) : undefined;
 }
 
@@ -120,7 +118,7 @@ export function resolveSettingsV2Route(
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
   const query = new URLSearchParams(search);
-  const [, , pathTab, pathSubpage] = pathname.split("/");
+  const [, , pathTab] = pathname.split("/");
   const tab = (parseSettingsPath(pathname)?.tab ?? decodeURIComponentSafe(pathTab ?? "")) || query.get("tab");
   const fragment = hash.startsWith("#") ? hash.slice(1) : "";
   const anchor = /^[A-Za-z0-9_-]+$/.test(fragment) ? fragment : undefined;
@@ -131,24 +129,16 @@ export function resolveSettingsV2Route(
   }
 
   const route = tabRoute(tab);
-  const child = tab === "modules" ? tabRoute(decodeURIComponentSafe(pathSubpage ?? "") || query.get("subpage")) : undefined;
-  const selected = child?.category === "modules" ? child : route ?? { category: "general" };
+  const selected = route ?? { category: "general" };
   if (!anchor) return selected;
-  if (
-    selected.category === "modules" &&
-    selected.subpage === "task-workspace" &&
-    (anchor === "workspace-naming" || anchor === "workspace-preference")
-  ) {
-    return { category: "automation", anchor };
+  if (tab === "task-workspace") {
+    if (anchor === "repositories") return { category: "repositories", anchor };
+    if (anchor === "workspace-naming" || anchor === "workspace-preference") return { category: "automation", anchor };
   }
-  if (selected.category === "modules" && selected.subpage) return { ...selected, anchor };
   if (selected.category === "integrations" && anchor === "lark") return { ...selected, anchor: "lark-display" };
   // An explicit detail page owns its fragments, including when it reuses a Settings section's name.
-  const anchored: SettingsV2Route | undefined = anchor === "direction-notes" && taskWorkspace
-    ? TASK_WORKSPACE
-    : anchor.startsWith("configuration-features-")
-      ? { category: "modules" }
-      : ANCHORS.get(anchor);
-  const canMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") || (tab === "modules" && anchored?.category === "modules");
+  const anchored = anchor === "direction-notes" && taskWorkspace ? TASK_WORKSPACE : ANCHORS.get(anchor);
+  const canMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") ||
+    (selected.category === "hub" && anchor === "about-persona");
   return { ...((canMove && anchored) || selected), anchor };
 }

@@ -11,19 +11,29 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: { children: (id: string) => unknown }) => children("assistant") }));
-const { flags } = vi.hoisted(() => ({ flags: { features: [] as string[], assistant: null as { manager: string; collaboration_roles?: boolean } | null } }));
+const { flags } = vi.hoisted(() => ({ flags: {
+  features: [] as string[], assistant: null as { manager: string; collaboration_roles?: boolean } | null,
+  machines: [] as { id: string; manager?: string; online: boolean }[],
+} }));
 vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged, rolesSupported }: { onChanged: () => void; rolesSupported: boolean }) =>
   <button data-testid="profiles" data-roles-enabled={rolesSupported} onClick={onChanged} /> }));
-vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags & { machines: [] }) => unknown) => select({ machines: [], ...flags }) }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags) => unknown) => select(flags) }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
-import type { ModelRole } from "../../lib/model-profiles";
+import type { ModelRole, ModelRoles } from "../../lib/model-profiles";
 import { ModelConfiguration } from "./ModelConfiguration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const providers: ModelProvider[] = [{ id: "launcher.default", name: "Default launcher", kind: "launcher" }];
+const providers: ModelProvider[] = [
+  { id: "launcher.default", name: "Default launcher", kind: "launcher" },
+  { id: "launcher.claude", name: "Claude Code", kind: "launcher", source: "builtin", agent: "claude" },
+  { id: "launcher.gateway-claude", name: "Team Gateway", kind: "launcher", source: "persona", agent: "claude" },
+  { id: "launcher.gateway-claude-2", name: "Team Gateway", kind: "launcher", source: "persona", agent: "claude", machines: ["primary-computer"] },
+  { id: "launcher.codex", name: "Codex", kind: "launcher", source: "zshrc", agent: "codex" },
+  { id: "launcher.gateway-codex", name: "Team Gateway", kind: "launcher", source: "persona", agent: "codex" },
+];
 const base = { group: "Default models", kind: "launcher" as const, revision: 1, override: {}, effective: { provider: "launcher.default", model: "default-model" }, fields: ["provider", "model", "effort"] };
 const main: ModelPurpose = { ...base, id: "assistant", category_id: "assistant", name: "Main chat", launch: "headless" };
 const agents: ModelPurpose = { ...base, id: "agent.new", category_id: "agent.new", name: "Agents", launch: "engine" };
@@ -36,6 +46,8 @@ let rolesRevision: number;
 let roleModel: string;
 let roleWrites: Record<string, unknown>[];
 let additionalRoles: Record<string, ModelRole>;
+let roleDefaults: Pick<ModelRoles, "default_role" | "effective_default_role">;
+let roleCatalogAvailable: boolean;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const DESCRIPTIONS: Record<string, string> = {
   assistant: "Talks with you, splits work into tasks and hands them out.",
@@ -59,14 +71,20 @@ const hub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respon
   }
   // a hub since #5806 lists the row last among its own purposes, each with its description since #5086
   if (path.endsWith("/model-config")) return json({ purposes: mode === "listed" ? [main, agents, supervise] : mode === "used" ? [{ ...main, usage }, { ...agents, usage: cleanUsage }, supervise] : mode === "described" ? [described(main), described(agents), described(supervise)] : [main, agents], providers });
+  if (path.endsWith("/purposes/agent.new")) return json({ purpose: agents, providers });
   if (path.endsWith("/purposes/assistant.supervise")) return mode === "none" ? json({ error: "not found" }, 404) : mode === "failing" ? json({ error: "hub busy" }, 503) : json({ purpose: supervise, providers });
-  if (path.endsWith("/model-roles") || path.endsWith("/model-roles/supervise")) {
+  const roleId = path.match(/\/model-roles\/([^/]+)$/)?.[1];
+  if (path.endsWith("/model-roles") || roleId) {
+    if (!roleCatalogAvailable) return json({ error: "not found" }, 404);
     if (init?.method === "PUT") {
-      roleWrites.push(JSON.parse(String(init.body)));
-      roleModel = "restored-default";
+      const payload = JSON.parse(String(init.body));
+      roleWrites.push(payload);
+      if (roleId === "supervise") roleModel = "restored-default";
+      if (payload.default === true) roleDefaults = { default_role: roleId, effective_default_role: roleId };
+      if (payload.default === false) roleDefaults = { effective_default_role: "review" };
       rolesRevision++;
     }
-    return json({ revision: rolesRevision, roles: {
+    return json({ revision: rolesRevision, ...roleDefaults, roles: {
       supervise: { launcher: "default", model: roleModel, built_in: true, display_name: "Supervise" },
       review: { launcher: "default", model: "review-model", display_name: "Deep review", description: "Review critical tasks", speed: "fast",
         effective_resolved: { provider: "launcher.default", model: "review-model", model_name: "Review model", effort: "high" } },
@@ -99,9 +117,12 @@ beforeEach(async () => {
   mode = "detail";
   flags.features = [];
   flags.assistant = null;
+  flags.machines = [];
   patches = [];
   roleWrites = [];
   additionalRoles = {};
+  roleDefaults = {};
+  roleCatalogAvailable = true;
   rolesRevision = 5;
   roleModel = "role-initial-model";
   vi.stubGlobal("fetch", vi.fn(hub));
@@ -128,6 +149,7 @@ describe("the background supervisor's model purpose (#5082)", () => {
     flags.features = [...features];
     await render();
     expect(host.querySelector('[data-testid="collaboration-roles-card"]')).toBeNull();
+    expect(host.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="profiles"]')?.getAttribute("data-roles-enabled")).toBe("false");
     expect(requested().some((path) => path.endsWith("/model-roles"))).toBe(false);
   });
@@ -154,14 +176,17 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(card.previousElementSibling?.getAttribute("data-testid")).toBe("model-effective-overview");
     expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
     expect(card.nextElementSibling?.getAttribute("data-roles-enabled")).toBe("true");
-    expect(card.textContent).toContain("Linked to background supervision");
+    expect(host.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull(); // older role API
+    expect(card.textContent).toContain("Dispatch roles");
+    expect(card.textContent).toContain("System roles");
+    expect(card.textContent).toContain("System-triggered");
     expect(card.textContent).toContain("role-initial-model");
     const review = card.querySelector('[data-testid="collaboration-role-review"]')!;
     const name = document.getElementById(review.getAttribute("aria-labelledby")!)!;
     const [description, execution] = review.getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)!);
     expect(name.textContent).toBe("@Deep review@review");
     expect(description.textContent).toBe("Review critical tasks");
-    expect(execution.textContent).toContain("Default launcher · Review model");
+    expect(execution.textContent).toContain("Claude Code · Default launcher · Review model");
     expect(execution.textContent).toContain("High · Fast");
     expect(execution.querySelector("[title]")?.getAttribute("title")).toContain("review-model");
 
@@ -182,12 +207,145 @@ describe("the background supervisor's model purpose (#5082)", () => {
     });
     const editor = document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
     expect(editor.querySelector("input")?.disabled).toBe(true);
+    expect(editor.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(editor.textContent).toContain("Persona starts this role automatically");
     expect(editor.closest('[role="dialog"]')?.textContent).not.toContain("Delete role");
-    await act(async () => editor.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    const inherit = editor.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(inherit.getAttribute("aria-label")).toBe("Inherit main chat settings");
+    await act(async () => inherit.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
     expect(roleWrites).toEqual([{ revision: 6, launcher: "", inherit: true, display_name: "Supervise" }]);
     expect(card.textContent).toContain("restored-default");
+  });
+
+  it("shows ordered fallback bindings and offers a fallback when an online computer lacks the primary source", async () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    flags.machines = [
+      { id: "primary-computer", manager: "assistant", online: true },
+      { id: "secondary-computer", manager: "assistant", online: true },
+    ];
+    mode = "listed";
+    roleDefaults = { effective_default_role: "dev" };
+    additionalRoles = {
+      dev: { launcher: "gateway-claude-2", role_kind: "worker", display_name: "Development" },
+      review: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "codex", model: "fallback-model" }] },
+    };
+    await render();
+    const worker = host.querySelector<HTMLButtonElement>('[data-testid="collaboration-role-dev"]')!;
+    expect(worker.closest("section")?.textContent).toContain("Dispatch roles");
+    expect(worker.textContent).toContain("Default");
+    expect(host.querySelector('[data-testid="collaboration-role-review"]')?.textContent).toContain("Fallback: Codex · Built-in · fallback-model");
+    await act(async () => { worker.click(); await vi.dynamicImportSettled(); });
+    const editor = document.querySelector('[data-testid="collaboration-role-editor"]')!;
+    expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("Add a fallback");
+    expect(editor.textContent).not.toContain("Primary setup");
+    const add = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes("Add fallback"))!;
+    await act(async () => add.click());
+    expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("in order");
+    expect(editor.textContent).toContain("Primary setup");
+    expect(editor.textContent).toContain("Fallback 1");
+  });
+
+  it("uses the server default, keeps the manual Agent settings, and saves two-axis choices for each binding", async () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    roleDefaults = { effective_default_role: "review" };
+    additionalRoles = {
+      dev: {
+        launcher: "gateway-claude-2",
+        candidates: [
+          { launcher: "gateway-claude-2", model: "precise-model", effort: "high", speed: "fast" },
+          { launcher: "codex", model: "codex-model", effort: "high", speed: "fast" },
+        ],
+      },
+      write: { launcher: "codex", model: "codex-model" },
+    };
+    await render();
+    const role = (id: string) => host.querySelector<HTMLButtonElement>(`[data-testid="collaboration-role-${id}"]`)!;
+    expect(host.querySelector('[data-testid="overview-slot-coding"]')).toBeNull();
+    expect(host.querySelector('[data-model-purpose="agent.new"]')?.textContent).toContain("Assistant dispatch uses Collaboration roles.");
+    expect(role("review").textContent).toContain("@Deep review@reviewDefault");
+    expect(role("write").textContent).toContain("Codex · Built-in · codex-model");
+    expect(role("dev").textContent).toContain("Claude Code · Team Gateway (gateway-claude-2)");
+
+    await act(async () => {
+      role("dev").click();
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+    const editor = document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
+    const fallback = [...editor.querySelectorAll("button")].find((node) => node.textContent?.includes("Fallback choices"))!;
+    await act(async () => fallback.click());
+    await flush();
+    const selects = (label: string) => [...editor.querySelectorAll("select")].filter((field) => field.labels?.[0].textContent?.includes(label));
+    const optionLabels = (field: HTMLSelectElement) => [...field.options].map((option) => option.text);
+    const [primaryAgent, fallbackAgent] = selects("Agent");
+    const [primarySource, fallbackSource] = selects("Source");
+    expect(primaryAgent.value).toBe("claude");
+    expect(fallbackAgent.value).toBe("codex");
+    expect(primarySource.value).toBe("launcher.gateway-claude-2");
+    expect(optionLabels(primarySource)).toEqual(["Default launcher", "Built-in", "Team Gateway (gateway-claude)", "Team Gateway (gateway-claude-2)"]);
+    expect(optionLabels(fallbackSource)).toEqual(["Built-in", "Team Gateway"]);
+    await act(async () => {
+      primaryAgent.value = "codex";
+      primaryAgent.dispatchEvent(new Event("change", { bubbles: true }));
+      fallbackSource.value = "launcher.gateway-codex";
+      fallbackSource.dispatchEvent(new Event("change", { bubbles: true }));
+      editor.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    expect(primarySource.value).toBe("launcher.codex");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites).toEqual([{
+      revision: 5, default: true, launcher: "codex", candidate_policy: "ordered",
+      candidates: [{ launcher: "codex" }, { launcher: "gateway-codex" }],
+    }]);
+    expect(role("dev").textContent).toContain("@devDefault");
+  });
+
+  it("disambiguates providers in the purpose editor with the Labs switch off", async () => {
+    await render();
+    await act(async () => rows().find((row) => row.dataset.modelPurpose === "agent.new")!.querySelector("button")!.click());
+    await flush();
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const options = [...dialog.querySelectorAll<HTMLOptionElement>('option[value^="launcher.gateway-"]')];
+    expect(options.map((option) => option.text)).toEqual([
+      "Team Gateway · Claude Code (gateway-claude)",
+      "Team Gateway · Claude Code (gateway-claude-2)",
+      "Team Gateway · Codex",
+    ]);
+    expect(host.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
+  });
+
+  it("keeps the legacy dispatch row when the role catalog route is missing", async () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    roleCatalogAvailable = false;
+    await render();
+    expect(requested().filter((path) => path.endsWith("/model-roles"))).toHaveLength(1);
+    expect(host.querySelector('[data-testid="collaboration-roles-card"]')).toBeNull();
+    expect(host.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
+  });
+
+  it("lets a user clear the configured default and follows the server's resulting default", async () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    roleDefaults = { default_role: "write", effective_default_role: "write" };
+    additionalRoles = { write: { launcher: "codex" } };
+    await render();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="collaboration-role-write"]')!.click();
+      await vi.dynamicImportSettled();
+    });
+    const checkbox = document.querySelector<HTMLInputElement>('[data-testid="collaboration-role-editor"] input[type="checkbox"]')!;
+    expect(checkbox.checked).toBe(true);
+    await act(async () => checkbox.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites).toEqual([{ revision: 5, default: false, launcher: "codex" }]);
+    expect(host.querySelector('[data-testid="collaboration-role-review"]')?.textContent).toContain("@reviewDefault");
   });
 
   it("is the row after Main chat, in its group, following it, with what it is for", async () => {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/modules/voice"
@@ -20,6 +19,7 @@ func init() {
 		func(ctx context.Context, _ string) error { return voice.Run(ctx) })
 	builtinext.ProvideVoice(voice.Module{}.Info().ID, builtinext.Voice{
 		TranscriptionContribution: voice.TranscriptionContribution,
+		PackageVersion:            voice.OfficialPackageVersion(),
 		GatewayProvider: func(config json.RawMessage, name, key string) (json.RawMessage, bool) {
 			prov, ok := voice.GatewayProviderFromConfig(config, name, key)
 			if !ok {
@@ -42,16 +42,6 @@ func init() {
 				return "", nil, err
 			}
 			return cfg.Setup, cfg.Warnings, nil
-		},
-		FormURL: func(config json.RawMessage) string {
-			var f voice.Form
-			_ = json.Unmarshal(config, &f)
-			return strings.TrimSpace(f.URL)
-		},
-		FormTTSURL: func(config json.RawMessage) string {
-			var f voice.Form
-			_ = json.Unmarshal(config, &f)
-			return strings.TrimSpace(f.TTSURL)
 		},
 		Handler: func(config json.RawMessage, hubURL, hubToken string, logger *log.Logger) (http.Handler, error) {
 			cfg, err := voice.Merge(voice.Sources{HubJSON: config})

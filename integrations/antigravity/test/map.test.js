@@ -159,6 +159,8 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(mapToolName('mcp_persona_other_notify_user'), 'mcp__persona__other_notify_user')
     assert.equal(mapToolName('mcp(persona/lark_messages)'), 'mcp__persona__lark_messages')
     assert.equal(mapToolName('Run mcp(persona/todo_get)'), 'mcp__persona__todo_get')
+    assert.equal(mapToolName('mcp(persona_19d68ad7/lark_messages)'), 'mcp__persona__lark_messages')
+    assert.equal(mapToolName('Run mcp(persona_0123456789abcdef/todo_get)'), 'mcp__persona__todo_get')
     assert.deepEqual(
       mapToolCall('mcp(persona/persona_call)', {
         name: 'inbox_suggest',
@@ -169,8 +171,22 @@ describe('antigravity transcript and tool mapping', () => {
         toolInput: { kind: 'reply', text: 'Looks good' },
       },
     )
+    assert.deepEqual(
+      mapToolCall('mcp(persona_19d68ad7/persona_call)', {
+        name: 'inbox_suggest',
+        arguments: { kind: 'reply', text: 'Aliased' },
+      }),
+      {
+        toolName: 'mcp__persona__inbox_suggest',
+        toolInput: { kind: 'reply', text: 'Aliased' },
+      },
+    )
     assert.equal(mapToolName('mcp(persona-evil/exec)'), 'mcp(persona-evil/exec)')
     assert.equal(mapToolName('mcp(persona2/read)'), 'mcp(persona2/read)')
+    assert.equal(mapToolName('mcp(persona_1234567/read)'), 'mcp(persona_1234567/read)')
+    assert.equal(mapToolName('mcp(persona_0123456789abcdef0/read)'), 'mcp(persona_0123456789abcdef0/read)')
+    assert.equal(mapToolName('mcp(persona_zzzzzzzz/read)'), 'mcp(persona_zzzzzzzz/read)')
+    assert.equal(mapToolName('mcp(persona_a2a/read)'), 'mcp(persona_a2a/read)')
     assert.equal(mapToolName('mcp(external_im/send)'), 'mcp(external_im/send)')
     assert.equal(mapToolName('mcp(evil/persona)'), 'mcp(evil/persona)')
 
@@ -1171,6 +1187,23 @@ describe('antigravity transcript and tool mapping', () => {
       mapToolCall('call_mcp_tool', { ServerName: 'persona', ToolName: 'kb_list' }),
       { toolName: 'mcp__persona__kb_list', toolInput: {} },
     )
+    // Shared ACP hex-suffixed server alias (8-16 hex chars) also unwraps.
+    assert.deepEqual(
+      mapToolCall('call_mcp_tool', {
+        ServerName: 'persona_19d68ad7',
+        ToolName: 'kb_get',
+        Arguments: { id: 'doc-alias' },
+      }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-alias' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:call_mcp_tool', {
+        ServerName: 'persona_0123456789abcdef',
+        ToolName: 'persona_call',
+        Arguments: { name: 'todo_get', arguments: { id: 't-alias' } },
+      }),
+      { toolName: 'mcp__persona__todo_get', toolInput: { id: 't-alias' } },
+    )
 
     // 2. Two-layer folded persona_call and persona_tool_call (single unwrap, never recursive).
     assert.deepEqual(
@@ -1229,8 +1262,23 @@ describe('antigravity transcript and tool mapping', () => {
       },
     )
 
-    // 4. Third-party, lookalike, padded, and non-string ServerName must NEVER unwrap.
-    for (const badServer of ['github', 'jarvis', 'persona_a2a', 'persona-evil', 'persona2', ' persona ', 123, null, ['persona']]) {
+    // 4. Third-party, lookalike, invalid-suffix, padded, and non-string ServerName must NEVER unwrap.
+    for (const badServer of [
+      'github',
+      'jarvis',
+      'persona_a2a',
+      'persona_a2a_19d68ad7',
+      'persona_1234567',
+      'persona_0123456789abcdef0',
+      'persona_zzzzzzzz',
+      'persona-evil',
+      'persona2',
+      ' persona ',
+      ' persona_19d68ad7 ',
+      123,
+      null,
+      ['persona'],
+    ]) {
       const args = { ServerName: badServer, ToolName: 'kb_get', Arguments: { id: '1' } }
       assert.deepEqual(
         mapToolCall('call_mcp_tool', args),
@@ -1392,5 +1440,79 @@ describe('antigravity transcript and tool mapping', () => {
         ['call_mcp_tool', { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'bug' } }],
       ],
     )
+  })
+
+  it('pairs out-of-order parallel GENERIC results by step_index across full and targeted paths', () => {
+    const at = '2026-12-10T10:00:00Z'
+    const planner = {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: at,
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: 'sleep 10' } },
+        { name: 'run_command', args: { CommandLine: 'false' } },
+      ],
+    }
+    const fastErr = {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'ERROR',
+      created_at: at,
+      error: 'fast sibling failed',
+    }
+    const slowOk = {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: at,
+      content: 'slow sibling done',
+    }
+
+    // 1. Only the second parallel tool (step 3) has completed while step 2 is still absent.
+    const partial = stepsToItems([planner, fastErr], { full: true })
+    const partialUses = partial.items.filter((it) => it.kind === 'tool_use')
+    const partialResults = partial.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(partialUses.length, 2)
+    assert.equal(partialResults.length, 1)
+    assert.equal(partialResults[0].tool_use_id, partialUses[1].tool_use_id)
+    assert.equal(partialResults[0].is_error, true)
+
+    // 2. Both parallel results present out of order ([step 3, step 2]): each pairs with its own call.
+    const outOfOrder = stepsToItems([planner, fastErr, slowOk], { full: true })
+    const uses = outOfOrder.items.filter((it) => it.kind === 'tool_use')
+    const results = outOfOrder.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(results.length, 2)
+    assert.equal(results[0].tool_use_id, uses[1].tool_use_id)
+    assert.equal(results[0].text, 'fast sibling failed')
+    assert.equal(results[1].tool_use_id, uses[0].tool_use_id)
+    assert.equal(results[1].text, 'slow sibling done')
+
+    // 3. Targeted lookup skipping step 3 to reach step 2 must keep step 2 paired with uses[0].
+    const target = stepsToItems([planner, fastErr, slowOk], { full: true, targetItemId: results[1].id })
+    assert.equal(target.items.length, 1)
+    assert.equal(target.items[0].tool_use_id, uses[0].tool_use_id)
+    assert.equal(target.items[0].text, 'slow sibling done')
+
+    // 4. Shifted native_step_index uses native indices for parallel pairing.
+    const shiftedPlanner = { ...planner, step_index: 5, native_step_index: 4 }
+    const shiftedFast = { ...fastErr, step_index: 7, native_step_index: 6 }
+    const shifted = stepsToItems([shiftedPlanner, shiftedFast], { full: true })
+    const shiftedUses = shifted.items.filter((it) => it.kind === 'tool_use')
+    const shiftedResults = shifted.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(shiftedResults[0].tool_use_id, shiftedUses[1].tool_use_id)
+
+    // 5. Unindexed synthetic steps still fall back to FIFO pairing.
+    const noIdxPlanner = { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, tool_calls: planner.tool_calls }
+    const noIdxRes0 = { source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'first' }
+    const noIdxRes1 = { source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'second' }
+    const fifo = stepsToItems([noIdxPlanner, noIdxRes0, noIdxRes1], { full: true })
+    const fifoUses = fifo.items.filter((it) => it.kind === 'tool_use')
+    const fifoResults = fifo.items.filter((it) => it.kind === 'tool_result')
+    assert.equal(fifoResults[0].tool_use_id, fifoUses[0].tool_use_id)
+    assert.equal(fifoResults[1].tool_use_id, fifoUses[1].tool_use_id)
   })
 })

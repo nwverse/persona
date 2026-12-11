@@ -5,13 +5,14 @@ import { t } from "../../i18n";
 import { agentName, providerAgent, sessionAgent } from "../../lib/agent-kind";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { queryAGYQuota } from "../../lib/manual-quota";
-import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
+import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, isExternalAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
 import { assistantPanel, assistantPickOf } from "../../lib/assistant-panel";
 import { routeSupervisionPolicy } from "../../lib/launcher-supervision";
 import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier, pickStartMachine } from "../../lib/assistant-chat";
 import { conversationModelBody, conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
 import { chosenManager, useChosenManager } from "../../lib/manager-choice";
 import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
+import { resolveAgyEffortVariant } from "../../lib/model-variant-groups";
 import { usePanelQuotas } from "../../lib/panel-quotas";
 import { TYPED_MODELS_FEATURE } from "../../lib/model-id";
 import { providerTitle } from "../../lib/provider-names";
@@ -165,6 +166,12 @@ export interface AssistantModelPanelProps {
   onConfigure?: () => void;
   /** Controlled execution catalog (`null`: none, the launcher panel only) skips GET /execution/catalog. */
   execution?: ExecutionCatalog | null;
+  /** Disables the target-computer picker for spaces bound to one machine. */
+  fixedMachine?: boolean;
+  /** Anchors catalog reads to the default manager rather than the chosen manager. */
+  useDefaultManager?: boolean;
+  /** Filters external adapters from offered launchers (Health space disallows external adapters). */
+  excludeExternal?: boolean;
 }
 
 interface ResolvedCapabilitiesProps extends Omit<AssistantModelPanelProps, "canSwitch" | "typed" | "startServiceTier" | "machines"> {
@@ -214,7 +221,7 @@ function DefaultStartServiceTierPanel({
   ...props
 }: Omit<ResolvedCapabilitiesProps, "startServiceTier"> & { hubStartServiceTier: boolean }) {
   const chosen = useChosenManager();
-  return <AssistantModelCatalog {...props} startServiceTier={hubStartServiceTier && !chosen} />;
+  return <AssistantModelCatalog {...props} startServiceTier={hubStartServiceTier && (Boolean(props.useDefaultManager) || !chosen)} />;
 }
 
 function AssistantModelCatalog(props: ResolvedCapabilitiesProps) {
@@ -233,12 +240,19 @@ function engineDisplayName(raw: string, label?: string): string {
 function DefaultModelCatalogPanel(props: ResolvedCapabilitiesProps) {
   const catalogVersion = useModelLists();
   const session = props.chat.session;
+  const defaultManagerOnly = Boolean(props.useDefaultManager);
   const defaultListOf = useCallback((name: string) => {
     if (!name || isExecutionProviderId(name)) return {};
     const host = assistantModelHost(session, name);
+    if (defaultManagerOnly) return modelList(props.mid, name, "assistant", host, true);
     return host ? modelList(props.mid, name, "assistant", host) : modelList(props.mid, name, "assistant");
-  }, [props.mid, session]);
-  const info = props.launchersInfo !== undefined ? (props.launchersInfo ?? undefined) : assistantLaunchers(props.mid).info;
+  }, [props.mid, session, defaultManagerOnly]);
+  const rawInfo = props.launchersInfo !== undefined
+    ? (props.launchersInfo ?? undefined)
+    : (defaultManagerOnly ? assistantLaunchers(props.mid, true).info : assistantLaunchers(props.mid).info);
+  const info = rawInfo && props.excludeExternal
+    ? { ...rawInfo, launchers: rawInfo.launchers.filter((l) => !isExternalAssistantLauncher(l.name, l.source)) }
+    : rawInfo;
   const listOf = props.getModelList ?? defaultListOf;
   return <AssistantModelPanelView {...props} info={info} listOf={listOf} catalogVersion={catalogVersion} />;
 }
@@ -286,6 +300,8 @@ function AssistantModelPanelView({
   machines,
   defaultMachineId,
   onPickMachine,
+  fixedMachine = false,
+  useDefaultManager = false,
 }: ResolvedCatalogProps) {
   // the four dimensions' catalog: read with the panel unless the caller controls the launcher catalog (or gives one)
   const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution, "assistant");
@@ -335,7 +351,7 @@ function AssistantModelPanelView({
     return filtered.length > 0 ? filtered : machines;
   }, [machines, runningMachineId, chat.session?.machine_id]);
   const canChooseMachine = Boolean(switchingMode && chat.session && !chat.session.guest && eligibleMachines.length > 1);
-  const canChooseStartMachine = Boolean(!chat.session && !chat.isMain && eligibleMachines.length > 1);
+  const canChooseStartMachine = Boolean(!chat.session && !chat.isMain && !fixedMachine && eligibleMachines.length > 1);
   const handlePickStartMachine = (nextId: string) => {
     const fallbackDefault = defaultMachineId || mid;
     const chosen = nextId === fallbackDefault ? undefined : nextId;
@@ -504,7 +520,15 @@ function AssistantModelPanelView({
       }
     }
     if (patch.effort === undefined || effortApplied) return true;
-    const pick = pickForConfig({ ...now, effort: patch.effort }, null);
+    const nowProvider = providers.find((p) => p.id === now.provider);
+    const resolvedVariant =
+      nowProvider?.engine === "agy" ? resolveAgyEffortVariant(now.model, patch.effort) : undefined;
+    const listedVariant = resolvedVariant && nowList?.models.some((m) => m.id.toLowerCase() === resolvedVariant.toLowerCase());
+    const nextConfig: PanelConfig =
+      listedVariant || (resolvedVariant && !nowList?.models.length)
+        ? { ...now, model: resolvedVariant, effort: undefined }
+        : { ...now, effort: patch.effort };
+    const pick = pickForConfig(nextConfig, null);
     return pick ? apply(pick, now.provider) : false;
   };
   const back = () => {
@@ -531,6 +555,7 @@ function AssistantModelPanelView({
       purpose: "assistant",
       refresh: true,
       first: canonicalLauncher(provider) === canonicalLauncher(setup.provider),
+      ...(useDefaultManager ? { defaultManagerOnly: true } : {}),
       ...(host ? { host } : {}),
     });
   });
@@ -597,14 +622,18 @@ function AssistantModelPanelView({
   const startMachineSwitch = (nextMachineId: string) => {
     const s = latest();
     if (!s || !nextMachineId || nextMachineId === executionMachineId(s)) return;
+    const rawModel = s.model_pick?.model || (state.current?.model && state.current.model !== "default" ? state.current.model : undefined);
+    const rawEffort = s.model_pick?.effort || state.current?.effort;
+    const isAgyTarget = s.agent === "agy" || s.model_pick?.runtime === "agy" || s.model_pick?.launcher === "agy" || launcher?.agent === "agy";
+    const resolvedModel = isAgyTarget ? resolveAgyEffortVariant(rawModel, rawEffort) : undefined;
+    const switchModel = resolvedModel ?? rawModel;
+    const switchEffort = resolvedModel ? undefined : rawEffort;
     const pick: ModelPick = {
       launcher: s.model_pick?.launcher || launcher?.name || s.launcher || setup.provider || "claude",
       ...(s.model_pick?.runtime ? { runtime: s.model_pick.runtime } : {}),
       ...(s.model_pick?.channel ? { channel: s.model_pick.channel } : {}),
-      ...(s.model_pick?.model || (state.current?.model && state.current.model !== "default")
-        ? { model: s.model_pick?.model || state.current?.model }
-        : {}),
-      ...(s.model_pick?.effort || state.current?.effort ? { effort: s.model_pick?.effort || state.current?.effort } : {}),
+      ...(switchModel ? { model: switchModel } : {}),
+      ...(switchEffort ? { effort: switchEffort } : {}),
     };
     setTargetMachineId(nextMachineId);
     setSwitchPick(pick);

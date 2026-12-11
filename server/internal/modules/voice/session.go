@@ -40,11 +40,12 @@ const (
 )
 
 type conversation struct {
-	pl     *Plugin
-	app    *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	out    chan outFrame // to the app, in order (one writer)
+	pl       *Plugin
+	app      *websocket.Conn
+	ctx      context.Context
+	cancel   context.CancelFunc
+	out      chan outFrame // to the app, in order (one writer)
+	outSpace chan struct{} // signaled non-blockingly by writeApp when a slot frees up in out
 	// role is the caller's (X-Persona-Role: full, extension; "" from a hub that does not say, taken as full) and lang
 	// the language the hub answers it in ("" when not said: the hub's own).
 	role string
@@ -63,6 +64,10 @@ type conversation struct {
 	resume  []resumeRun
 	resumed bool // the app picked the call up again: its first session is told what was said
 	wake    chan struct{}
+	// toneConv is the conversation a protocol 2 call is bound to, as its tone card is read (tone.go; "" for protocol
+	// 1), and toneLast what its last session read (under mu).
+	toneConv string
+	toneLast toneStyle
 	// meeting: a meeting call (meeting.go), set by negotiate before anything else runs; nil for any other. Its fields
 	// are under mu. dictation is an unbound, text-only session (dictation.go): it keeps protocol 1's internal shape so
 	// no target, run, observation, suspension or hold path can run, while ready still negotiates protocol 2's features.
@@ -78,6 +83,7 @@ type conversation struct {
 
 	mu         sync.Mutex
 	closed     bool
+	closedCh   chan struct{} // closed once under mu when shutdown marks closed=true
 	p          *Provider
 	w          wire
 	model      string // the provider's model id
@@ -156,6 +162,10 @@ type conversation struct {
 	stopAt time.Time
 
 	barge barge // the user's voice over the model's speech (gate.go, protocol 2)
+	// With TTS (gate.go "Barging in"): bargeFrom is when barge's stretch began; bargeHeld is when voice last came in a
+	// stretch held back from cutting the speech in its first ttsEchoSettle (zero: none); ttsRunAt is when the app began
+	// to play TTS speech with nothing of it left to play before.
+	bargeFrom, bargeHeld, ttsRunAt time.Time
 	// own is the user's own voice, clear of the model's speech, for the user-speech gate (gate.go).
 	own ownVoice
 	// cutAt: the energy rule cut the model off then (dropAudio); its reply to the user comes once they are quiet.
@@ -168,9 +178,10 @@ type conversation struct {
 	// reply is the model's reply under way (evReply's id) and replyVoiced whether audio of it came; silent are its last
 	// replies that were over without any: replies that only called a tool, whose user caption the measured service
 	// holds until that call's result (#5790).
-	reply       string
-	replyVoiced bool
-	silent      []string
+	reply        string
+	replyVoiced  bool
+	silencedTurn bool // current turn chose remain_silent: drop any late audio/text until next turn
+	silent       []string
 	// replying: a reply is under way (evReply until evTurnEnd). A response.create sent then is refused
 	// (conversation_already_has_active_response, realtime dialect): sendUp holds it back as createOwed and sends it once
 	// the reply is over. replyOpen tracks whether a protocol 2 reply{start} has been sent without its matching end;
@@ -209,7 +220,8 @@ type outFrame struct {
 
 func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string, lang i18n.Lang, device string) {
 	ctx, cancel := context.WithCancel(ctx)
-	c := &conversation{pl: pl, app: app, ctx: ctx, cancel: cancel, out: make(chan outFrame, 2048), role: role, lang: lang, device: device,
+	c := &conversation{pl: pl, app: app, ctx: ctx, cancel: cancel, out: make(chan outFrame, 2048), outSpace: make(chan struct{}, 1),
+		closedCh: make(chan struct{}), role: role, lang: lang, device: device,
 		delegations: map[string]int{}, pending: map[string]*time.Timer{}, unacked: map[string]*sentWords{}, version: 1,
 		wake: make(chan struct{}, 1)}
 	c.log.id, c.log.opened = pl.calls.Add(1), time.Now()
@@ -261,7 +273,7 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 		}
 		return
 	}
-	if c.meeting != nil {
+	if c.meeting != nil && !c.meeting.continuous {
 		go c.feedSilence(silenceTick) // between Talk spans the upstream hears silence (meeting.go)
 	}
 	go c.reportLive() // the calls going on now (live_call.go): until ctx ends
@@ -276,6 +288,12 @@ func (c *conversation) writeApp(done chan<- struct{}) {
 		case <-c.ctx.Done():
 			return
 		case f := <-c.out:
+			if c.outSpace != nil {
+				select {
+				case c.outSpace <- struct{}{}:
+				default:
+				}
+			}
 			var err error
 			switch {
 			case f.done:
@@ -430,11 +448,12 @@ func (c *conversation) negotiate(s *startFrame) error {
 	}
 	c.version = 2
 	machine, session, recent := s.Target.MachineID, s.Target.SessionID, appRecent(c.language(), s.Recent)
+	c.toneConv = session
 	recording := ""
 	if meeting {
 		// The snapshot is the room's own turns, read from it: the app's recent may hold lines the room must not know
 		// (the meeting page shows Just me beside the room).
-		c.meeting, recording, recent = &meetingCall{recording: s.RecordingID}, s.RecordingID, nil
+		c.meeting, recording, recent = &meetingCall{recording: s.RecordingID, continuous: s.Continuous}, s.RecordingID, nil
 	}
 	c.prep = make(chan prepared, 1)
 	go func() { c.prep <- c.prepare(c.ctx, machine, session, recent, recording) }()
@@ -552,6 +571,17 @@ func (c *conversation) heard() time.Time {
 	return latest(c.pace.playEnd, c.pace.voice, c.gate.user, c.userAt)
 }
 
+// closedSignalLocked returns a channel closed once when shutdown marks the conversation closed (mu held).
+func (c *conversation) closedSignalLocked() <-chan struct{} {
+	if c.closedCh == nil {
+		c.closedCh = make(chan struct{})
+		if c.closed {
+			close(c.closedCh)
+		}
+	}
+	return c.closedCh
+}
+
 func (c *conversation) shutdown() {
 	c.mu.Lock()
 	if c.closed {
@@ -559,6 +589,9 @@ func (c *conversation) shutdown() {
 		return
 	}
 	c.closed = true
+	if c.closedCh != nil {
+		close(c.closedCh)
+	}
 	tts := c.tts
 	if tts != nil {
 		c.cancelTTSLocked(false)

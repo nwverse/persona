@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,7 +48,7 @@ func (s *Service) Sessions(ctx context.Context, machine string) ([]proto.Session
 func (s *Service) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
 	return s.device(ctx, id)
 }
-func (s *Service) Devices(ctx context.Context) []assistantwire.Device     { return s.devices(ctx) }
+func (s *Service) DeviceList(ctx context.Context) []assistantwire.Device  { return s.devices(ctx) }
 func (s *Service) Publish(ctx context.Context)                            { s.publish(ctx) }
 func (s *Service) Event(ctx context.Context, ev map[string]any)           { s.event(ctx, ev) }
 func (s *Service) Push(ctx context.Context, n assistantwire.Notification) { s.push(ctx, n) }
@@ -86,15 +87,15 @@ func (v *Settings) copyPreferences() settings.CopyPreferences {
 		assistantwire.CopyIdleAutoCompact:            settings.BindCopyPreference(&v.IdleAutoCompact, idleAutoCompactOf(*v)),
 	}
 }
-func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, bool, error) {
+func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, error) {
 	v, ok := h.s.savedSettings(ctx)
 	if !ok {
-		return nil, false, errAssistantSettingsUnread
+		return nil, errAssistantSettingsUnread
 	}
-	return v.copyPreferences(), v.settingsV2On(), nil
+	return v.copyPreferences(), nil
 }
-func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences, bool) error) error {
-	_, err := h.s.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences(), v.settingsV2On()) })
+func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences) error) error {
+	_, err := h.s.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences()) })
 	return err
 }
 func (h settingsHost) CopySettingsChanged(ctx context.Context) {
@@ -107,7 +108,16 @@ func (h settingsHost) RelayCopyTarget(ctx context.Context, req assistantwire.Set
 	return out, err
 }
 
-func (h settingsHost) SettingsV2Enabled(ctx context.Context) bool { return h.s.SettingsV2Enabled(ctx) }
+func (h settingsHost) FleetAutonomyDevicePref(ctx context.Context, call assistantwire.ToolCall, card proto.Interaction, key, action string, before, after devicewire.DevicePrefValue, target devicewire.DevicePrefTargetID, save func(context.Context) error) (bool, error) {
+	if !h.s.internalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID) {
+		return false, nil
+	}
+	restore := reversibleSettingJSON(map[string]any{
+		"action": "set", "scope": "device", "key": key, "target": target, "value": before,
+	})
+	return true, h.s.auditFleetAutonomy(ctx, call.MachineID, call.SessionID, settings.ToolName, settings.ToolName+"."+action, key, card.Summary,
+		reversibleSettingJSON(before), reversibleSettingJSON(after), settings.ToolName, restore, card.DecisionClass, save)
+}
 
 func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwire.Setting] {
 	return func(yield func(assistantwire.Setting) bool) {
@@ -127,8 +137,6 @@ func (h settingsHost) ListExtensionSettings(ctx context.Context, filter assistan
 	}
 	return assistantwire.SettingsCatalog{}, nil
 }
-
-func (h settingsHost) SkipLegacySetting(key string) bool { return moduleSettingKeys[key] }
 
 func (h settingsHost) RunHubSetting(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
 	return h.s.appTool(ctx, AppSettings, call, call.Arguments)

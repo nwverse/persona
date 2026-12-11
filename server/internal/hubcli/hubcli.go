@@ -54,7 +54,11 @@ const Usage = `  personad hub [run]        run the hub (config ~/.persona/hub.js
                            show it, or set it in hub.json (taken at the hub's next start: personad hub switch)
   personad hub manager-code a one-time code that binds the built-in manager's own service to this hub
                            (service mode; persona-manager join --builtin, docs/assistant/managers.md)
-  personad hub assistant-token  print a new bus token for an assistant run elsewhere (hub.json assistant.external)`
+  personad hub assistant-token  print a new bus token for an assistant run elsewhere (hub.json assistant.external)
+  personad hub component-token <id> [name]
+                           issue or rotate a component bus token and print it
+  personad hub carrier-token [id] [name]
+                           issue or rotate a carrier bus token and print it (default ID: carrier)`
 
 // Word is how the hub's commands are typed after the program's name in what they print: "hub " for personad
 // (`personad hub run`), "" for persona-hub (`persona-hub run`), which sets it.
@@ -64,6 +68,10 @@ var Word = "hub "
 // own, written with its name (so what it says about personad stays personad). Empty: the hub's commands as
 // `personad hub …`, with the program's name in (helpText).
 var Help string
+
+func init() {
+	hub.RegisterLiveNodeModuleFeature("module.engines-extra")
+}
 
 func helpText() string {
 	if Help != "" {
@@ -190,6 +198,8 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 			return noArguments("assistant-token")
 		}
 		return hub.AssistantToken(ctx, os.Stdout)
+	case "component-token", "carrier-token":
+		return peerToken(ctx, sub, rest, os.Stdout, hub.PeerToken)
 	}
 	return clitext.UsageError(fmt.Sprintf("unknown %scommand %q\n%s", Word, sub, helpText()))
 }

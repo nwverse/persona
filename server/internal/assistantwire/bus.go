@@ -2,6 +2,7 @@ package assistantwire
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
@@ -175,10 +176,76 @@ type BusLanesHello struct {
 	BusLanes bool `json:"bus_lanes,omitempty"`
 }
 
+// ManagerStatusHello advertises support for live module and capability lists in manager.status.
+type ManagerStatusHello struct {
+	LiveManagerStatus bool `json:"live_manager_status,omitempty"`
+}
+
 // ManagerStatus is EventManagerStatus's params: live runtime status a connected manager reports to the hub's roster.
 type ManagerStatus struct {
+	// PendingRestart is true while a replaced program binary is waiting for an idle restart.
 	PendingRestart bool `json:"pending_restart"`
+	// Each supplied list replaces the last one. A nil slice leaves it alone, and an empty list clears it.
+	ModuleFeatures []string `json:"module_features,omitzero"`
+	Capabilities   []string `json:"capabilities,omitzero"`
+	// Switch is the manager's switch object (manager-handover.md §11), nil from an older manager.
+	Switch *SwitchStatus `json:"switch,omitempty"`
 }
+
+// SwitchState is one of the switch states below, as the status layers carry it (update_layers.go). The states stay
+// untyped constants, so SwitchStatus.State, a plain string, takes them as well.
+type SwitchState string
+
+// The switch states: the closed set of manager-handover.md §11 ("State"). A new state is added there first.
+const (
+	SwitchNotNeeded  = "not_needed"
+	SwitchPending    = "pending"
+	SwitchPreparing  = "preparing"
+	SwitchWaiting    = "waiting"
+	SwitchDraining   = "draining"
+	SwitchSwitching  = "switching"
+	SwitchConfirming = "confirming"
+	SwitchSwitched   = "switched"
+	SwitchRolledBack = "rolled_back"
+	SwitchFailed     = "failed"
+	SwitchBlocked    = "blocked"
+)
+
+// SwitchStatus is a manager's switch object: where its replacement stands. Blockers carry the codes and counts of
+// its idle report; Refs (with titles) travel to the hub and leave it only through the authorized detail.
+type SwitchStatus struct {
+	State    string        `json:"state"`
+	Epoch    string        `json:"epoch,omitempty"`
+	Since    time.Time     `json:"since"`
+	Deadline *time.Time    `json:"deadline,omitempty"`
+	Target   SwitchVersion `json:"target"`
+	Blockers []SwitchBlock `json:"blockers,omitempty"`
+	Degraded []string      `json:"degraded,omitempty"`
+}
+
+// SwitchVersion is a version and build a switch moves to.
+type SwitchVersion struct {
+	Version string `json:"version,omitempty"`
+	Build   int64  `json:"build,omitempty"`
+}
+
+// SwitchBlock is one blocker code with its count and example refs (at most 5).
+type SwitchBlock struct {
+	Code  string      `json:"code"`
+	Count int         `json:"count"`
+	Refs  []SwitchRef `json:"refs,omitempty"`
+}
+
+// SwitchRef points at one thing that holds a manager back.
+type SwitchRef struct {
+	Kind  string      `json:"kind"`
+	ID    SwitchRefID `json:"id"`
+	Title string      `json:"title,omitempty"`
+}
+
+// SwitchRefID is the id of what a SwitchRef points at; its Kind says what the id names (a conversation's session id,
+// for "conversation").
+type SwitchRefID string
 
 // TodoAnswerDelivery is EventTodoAnswerDelivery's params (#25289): how the way to its Agent ended for an owner's answer
 // the manager recorded and answered with delivered "pending", said as the answer to the write would have said it.
@@ -202,7 +269,7 @@ type BodyStream struct {
 }
 
 // The methods and events, by direction. The assistant's handshake is manager.hello {id, host, machine_uid?, os, arch,
-// deploy, version, pending_restart?, capabilities}; its answer is Hello (with the hub's name, role and managers besides).
+// deploy, version, pending_restart?, capabilities, features?}; its answer is Hello (with the hub's name, role and managers besides).
 const (
 	// The assistant calls the hub (Hub).
 	MethodHello  = "manager.hello"
@@ -213,7 +280,7 @@ const (
 	MethodNotify       = "notify.request"
 	MethodSnapshot     = "manager.snapshot"
 	EventBroadcast     = "ws.broadcast"   // one way
-	EventManagerStatus = "manager.status" // one way: ManagerStatus (live roster status, e.g. pending_restart)
+	EventManagerStatus = "manager.status" // one way: ManagerStatus
 	// EventTodoAnswerDelivery is one way: TodoAnswerDelivery, a recorded answer's delivery settled.
 	EventTodoAnswerDelivery = "todo.answer_delivery"
 
@@ -600,7 +667,7 @@ var Routes = []string{
 	"GET /api/v1/kb/projects/{id}/lessons",
 	"PUT /api/v1/kb/projects/{id}/lessons/{lesson}",
 	"DELETE /api/v1/kb/projects/{id}/lessons/{lesson}",
-	// The assistant's chat search (search_routes.go there, docs/protocol/protocol.md "Assistant chat search", #6282).
+	// The assistant's chat search (searchindex there, docs/protocol/protocol.md "Assistant chat search", #6282).
 	"GET /api/v1/assistant/search",
 	"GET /api/v1/assistant/history",
 	"PUT /api/v1/assistant/history",
@@ -609,7 +676,7 @@ var Routes = []string{
 	"GET /api/v1/assistant/conversations/{id}/segments",
 	"POST /api/v1/assistant/conversations/{id}/switch",
 	"GET /api/v1/assistant/conversations/{id}/switch/{operation}",
-	// A batch of those switches (conversations_switch.go there, docs/assistant/assistant.md, #14222).
+	// A batch of those switches (internal/assistant/convswitch, docs/assistant/assistant.md, #14222).
 	"POST /api/v1/assistant/conversation-switches",
 	"GET /api/v1/assistant/conversation-switches/{batch}",
 	// The selection: what the knowledge base brings in and keeps (kb_selection.go there).

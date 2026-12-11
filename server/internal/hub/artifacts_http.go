@@ -75,24 +75,59 @@ func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	caller, err := s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, hashToken(rawTok))
+	tokenHash := hashToken(rawTok)
+	caller, err := s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
+	if errors.Is(err, db.ErrArtifactOwnerEnrollmentRequired) {
+		if enrollErr := h.enrollArtifactOwnerDevice(ctx, s, tokenHash); enrollErr != nil {
+			return db.ArtifactHumanCaller{}, nil, enrollErr // unavailable, not "needs approval"
+		}
+		// Admit again whether or not this request bound the device: a concurrent first request from the same device
+		// may have bound it first (enrollment then does nothing here), and the credential may have changed meanwhile.
+		caller, err = s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
+	}
 	if err != nil {
 		return db.ArtifactHumanCaller{}, nil, err
 	}
 	return caller, s, nil
 }
 
+// enrollArtifactOwnerDevice binds an interactive owner device that no owner has enrolled yet to the sole owner of a
+// single-owner hub on its first owner artifact request (#27892), as its first share would (sharing_site.go,
+// enrollOnFirstShare): AutoEnrollArtifactOwnerDevice runs the same transaction, checks and audit, and never creates
+// an owner. Hubs with two or more owners still need an administrator to approve each new device.
+func (h *Hub) enrollArtifactOwnerDevice(ctx context.Context, s *db.DB, tokenHash string) error {
+	res, err := s.AutoEnrollArtifactOwnerDevice(ctx, h.hubID(), tokenHash)
+	if err != nil {
+		h.logf("artifacts: owner device enrollment: %v", err)
+		return err
+	}
+	if res != nil {
+		h.logf("artifacts: device %s joined the hub's owner on its first published pages request (audited)", res.Binding.CredentialID)
+	}
+	return nil
+}
+
 func (h *Hub) admitArtifactHumanOrWriteErr(w http.ResponseWriter, r *http.Request) (db.ArtifactHumanCaller, *db.DB, bool) {
 	caller, s, err := h.admitArtifactHumanOwner(r)
 	if err != nil {
-		if errors.Is(err, db.ErrOwnerAdmission) {
-			h.artifactErr(w, r, http.StatusForbidden, "human_owner_required", "artifacts.human_owner_required")
-			return db.ArtifactHumanCaller{}, nil, false
-		}
-		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+		h.writeArtifactAdmissionErr(w, r, err)
 		return db.ArtifactHumanCaller{}, nil, false
 	}
 	return caller, s, true
+}
+
+// writeArtifactAdmissionErr answers a refused owner artifact request: an interactive device that still needs an
+// owner's enrollment (on a hub with two or more owners, an administrator approves it) is told so in plain words;
+// any other credential is not an owner device.
+func (h *Hub) writeArtifactAdmissionErr(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, db.ErrArtifactOwnerEnrollmentRequired):
+		h.artifactErr(w, r, http.StatusForbidden, "owner_enrollment_required", "artifacts.owner_enrollment_required")
+	case errors.Is(err, db.ErrOwnerAdmission):
+		h.artifactErr(w, r, http.StatusForbidden, "human_owner_required", "artifacts.human_owner_required")
+	default:
+		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+	}
 }
 
 func parseArtifactExpiryDays(days int, now time.Time) (*time.Time, bool) {
@@ -216,10 +251,12 @@ type artifactDTO struct {
 	Files                  []assistantwire.ArtifactFileEntry `json:"files,omitempty"`
 	CreatedAt              time.Time                         `json:"created_at"`
 	UpdatedAt              time.Time                         `json:"updated_at"`
-	// The page's stored data (#26565): totals across both scopes, and whether the owner made it read-only.
+	// The page's stored data (#26565): totals across every scope, and whether the owner made it read-only.
 	StateBytes       int64 `json:"state_bytes"`
 	StateKeyCount    int   `json:"state_key_count"`
 	OwnerStateLocked bool  `json:"owner_state_locked"`
+	// Whether visitors may add entries to the page's guest-append scope (#27556).
+	GuestAppendEnabled bool `json:"guest_append_enabled"`
 }
 
 func (h *Hub) toArtifactDTO(a db.PublishedArtifact, includeFiles bool, now time.Time) artifactDTO {
@@ -276,6 +313,7 @@ func (h *Hub) toArtifactDTO(a db.PublishedArtifact, includeFiles bool, now time.
 		CreatedAt:              a.CreatedAt,
 		UpdatedAt:              a.UpdatedAt,
 		OwnerStateLocked:       a.OwnerStateLocked,
+		GuestAppendEnabled:     a.GuestAppendEnabled,
 	}
 	if a.Status == "active" && !expired {
 		if rawTok, err := h.openArtifactLinkToken(a.TokenSealed); err == nil {
@@ -498,7 +536,7 @@ func (h *Hub) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	for _, a := range rows {
 		dto := h.toArtifactDTO(a, false, now)
 		if u, ok := usages[a.ArtifactID]; ok {
-			dto.StateBytes, dto.StateKeyCount = u.Bytes(), u.Keys()
+			dto.StateBytes, dto.StateKeyCount = u.TotalBytes(), u.TotalKeys()
 		}
 		out = append(out, dto)
 	}
@@ -635,6 +673,7 @@ func (h *Hub) updateArtifact(w http.ResponseWriter, r *http.Request) {
 		AllowDownloads      *bool   `json:"allow_downloads,omitempty"`
 		ExpiryReminderMuted *bool   `json:"expiry_reminder_muted,omitempty"`
 		OwnerStateLocked    *bool   `json:"owner_state_locked,omitempty"`
+		GuestAppendEnabled  *bool   `json:"guest_append_enabled,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in); err != nil || in.ExpectedRevision <= 0 {
 		h.artifactErr(w, r, http.StatusBadRequest, "invalid_request", "artifacts.invalid_request")
@@ -647,6 +686,7 @@ func (h *Hub) updateArtifact(w http.ResponseWriter, r *http.Request) {
 		AllowDownloads:      in.AllowDownloads,
 		ExpiryReminderMuted: in.ExpiryReminderMuted,
 		OwnerStateLocked:    in.OwnerStateLocked,
+		GuestAppendEnabled:  in.GuestAppendEnabled,
 		ByCredentialID:      caller.CredentialID,
 		Now:                 now,
 	}
@@ -1391,7 +1431,11 @@ func (h *Hub) artifactInteractionGate(w http.ResponseWriter, r *http.Request, in
 	}
 
 	caller, _, admitErr := h.admitArtifactHumanOwner(r)
-	if admitErr != nil || caller.OwnerSubject != draft.OwnerSubject {
+	if admitErr != nil {
+		h.writeArtifactAdmissionErr(w, r, admitErr)
+		return true
+	}
+	if caller.OwnerSubject != draft.OwnerSubject {
 		h.artifactErr(w, r, http.StatusForbidden, "human_owner_required", "artifacts.human_owner_required")
 		return true
 	}

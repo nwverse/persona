@@ -23,6 +23,9 @@ const (
 	ScopeKBImportStatus          = extwire.ScopeKBImportStatus
 	ScopeKBRead                  = extwire.ScopeKBRead
 	ScopeKBWrite                 = extwire.ScopeKBWrite
+	ScopeKBPutSpeakerTurns       = extwire.ScopeKBPutSpeakerTurns
+	ScopeKBReadRecordingAudio    = extwire.ScopeKBReadRecordingAudio
+	ScopeKBRegenerateRecap       = extwire.ScopeKBRegenerateRecap
 	ScopeSentRead                = extwire.ScopeSentRead
 	ScopeMachinesRead            = extwire.ScopeMachinesRead
 	ScopeMachinesPair            = extwire.ScopeMachinesPair
@@ -53,12 +56,14 @@ const (
 	ScopeHealthArchiveRead       = extwire.ScopeHealthArchiveRead
 	ScopeAgentsAttention         = extwire.ScopeAgentsAttention
 	ScopeConversationsQuietWrite = extwire.ScopeConversationsQuietWrite
+	ScopeStyleRead               = extwire.ScopeStyleRead
+	ScopeStyleWrite              = extwire.ScopeStyleWrite
 )
 
 // HubScopes are the scopes, in the order the install screen lists them.
-var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
+var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBPutSpeakerTurns, ScopeKBReadRecordingAudio, ScopeKBRegenerateRecap, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
 	ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopeMachinesRead, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeNotify, ScopePushGrading, ScopeAssistantAsk, ScopeSpaces, ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead, ScopeAssistantEntriesWrite,
-	ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
+	ScopeStyleRead, ScopeStyleWrite, ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
 	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeConversationsQuietWrite, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
 
 // InEveryScope says whether a token of every scope (an extension granted the hub's full token the old way, hub_api,
@@ -77,14 +82,19 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSe
 // bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner), and
 // health.archive.read (which reads the owner's Apple Health records), and
 // assistant.entries.write (which writes managed rulebook rules the owner's conversations follow), and
-// conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations).
+// kb.put_speaker_turns / kb.read_recording_audio / kb.regenerate_recap (the recording enhancement RPCs), and
+// conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations), and
+// style.write (which proposes changes to the owner's tone cards for the owner to allow).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret. agents.attention stays too: it is
-// event-only (opens no route) and tells less than agents.read, which every scope has.
+// event-only (opens no route) and tells less than agents.read, which every scope has. style.read stays as well: through
+// it a token of every scope reads only the tone card a place resolves to (style.resolve), less than assistant.read,
+// which every scope has (the built-in voice program reads its card that way); style.current, which reads every card and
+// binding, needs style.read granted by name.
 func InEveryScope(s string) bool {
 	if strings.HasPrefix(s, ScopeDeviceRelayPrefix) {
 		return false
 	}
-	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite
+	return s != ScopeKBImportStatus && s != ScopeKBPutSpeakerTurns && s != ScopeKBReadRecordingAudio && s != ScopeKBRegenerateRecap && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite && s != ScopeStyleWrite
 }
 
 // EveryScope is the scopes of a token of every scope (InEveryScope), in HubScopes' order.
@@ -96,6 +106,9 @@ var scopeTitles = map[string]string{
 	ScopeKBRead:                  "scope_kb_read",
 	ScopeKBImportStatus:          "scope_kb_import_status",
 	ScopeKBWrite:                 "scope_kb_write",
+	ScopeKBPutSpeakerTurns:       "scope_kb_put_speaker_turns",
+	ScopeKBReadRecordingAudio:    "scope_kb_read_recording_audio",
+	ScopeKBRegenerateRecap:       "scope_kb_regenerate_recap",
 	ScopeSentRead:                "scope_sent_read",
 	ScopeInboxRead:               "scope_inbox_read",
 	ScopeInboxWrite:              "scope_inbox_write",
@@ -134,6 +147,8 @@ var scopeTitles = map[string]string{
 	ScopeConversationsQuietWrite: "scope_conversations_quiet_write",
 	ScopeLarkMessagesRead:        "scope_lark_messages_read",
 	ScopeHealthArchiveRead:       "scope_health_archive_read",
+	ScopeStyleRead:               "scope_style_read",
+	ScopeStyleWrite:              "scope_style_write",
 }
 
 // ScopeTitle is how the install screen says scope s; ok false for what is not a scope.

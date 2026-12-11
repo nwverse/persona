@@ -176,7 +176,7 @@ type Registry struct {
 	PlanCandidates func(context.Context, *Manifest, string) []*Manifest
 	PlanGuard      func(context.Context, []*Preview) (func(), error)
 	// BoundSecrets names the secrets of p that hold only for its configuration old, so changing it to next deletes
-	// them (the built-in voice extension's key goes with its service's address, docs/extensions/extensions.md "Built-in voice extension").
+	// them (a direct usage source's key goes with its HTTPS address, docs/extensions/extensions.md "Usage extensions").
 	// Both are the configurations with the schema's defaults. SetConfig deletes them before it saves next, in the same
 	// operation SetSecret runs in, so a secret never pairs with a configuration it was not set for. Nil: none.
 	BoundSecrets func(p *Extension, old, next json.RawMessage) []string
@@ -220,7 +220,7 @@ type Registry struct {
 	keptOff map[string]*keptOff
 	// moduleHolds: the ids of modules an installed extension may supply (HoldModule), each with whether the modules
 	// setting switched it off. dormant: the rows of those ids Load set aside (dormant.go).
-	moduleHolds map[string]bool
+	moduleHolds map[string]moduleHold
 	dormant     map[string]Record
 }
 
@@ -236,7 +236,7 @@ func NewRegistry(dir string, store Store, seal Sealer, build int64) *Registry {
 	return &Registry{dir: dir, store: store, seal: seal, build: build, platform: runtime.GOOS + "-" + runtime.GOARCH,
 		extensions: map[string]*Extension{}, reserved: map[string]map[string]string{}, previews: map[string]*Preview{}, now: time.Now,
 		handoffs: map[string]bool{}, yields: map[string]bool{}, yielded: map[string]*Extension{},
-		moduleHolds: map[string]bool{}, dormant: map[string]Record{}}
+		moduleHolds: map[string]moduleHold{}, dormant: map[string]Record{}}
 }
 
 // Yields marks the built-in plugin id as one an installed plugin of the same id takes the place of, while it moves out
@@ -370,14 +370,7 @@ func (r *Registry) Load(ctx context.Context) error {
 		switch {
 		case row.Source == SourceBuiltin && cur != nil && cur.Record.Source == SourceBuiltin:
 			mutation := r.settingsWriteLocked(row.ID)
-			cur.Record.Enabled, cur.Record.Config = row.Enabled, row.Config
-			if k := r.keptOff[row.ID]; k != nil {
-				k.row, cur.Record.Enabled = row.Enabled, false
-			}
-			cur.Record.PackOff = row.PackOff
-			cur.Record.DisabledContributions = row.DisabledContributions
-			cur.Manifest = cur.Full.Without(row.DisabledContributions)
-			cur.Record.InstalledAt, cur.Record.UpdatedAt = row.InstalledAt, row.UpdatedAt
+			r.loadBuiltinRow(cur, row)
 			mutation.finishLocked()
 		case row.Source == SourceInstalled && cur != nil && cur.Record.Source == SourceBuiltin && r.handoffs[row.ID]:
 			// A pre-existing, unrelated install keeps its own slot. It has no
@@ -402,6 +395,18 @@ func (r *Registry) Load(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// loadBuiltinRow restores the saved preferences onto the compiled manifest with r.mu held.
+func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
+	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	if held := r.keptOff[row.ID]; held != nil {
+		held.row, p.Record.Enabled = row.Enabled, false
+	}
+	p.Record.PackOff = row.PackOff
+	p.Record.DisabledContributions = row.DisabledContributions
+	p.Manifest = p.Full.Without(row.DisabledContributions)
+	p.Record.InstalledAt, p.Record.UpdatedAt = row.InstalledAt, row.UpdatedAt
 }
 
 func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension {
@@ -477,6 +482,23 @@ func (r *Registry) List() []*Extension {
 func (r *Registry) Snapshots() []*Extension {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.snapshotsLocked()
+}
+
+// CatalogSnapshots includes the installed packages whose module switch currently holds their settings dormant.
+func (r *Registry) CatalogSnapshots() ([]*Extension, []Record) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var dormant []Record
+	for _, row := range r.dormant {
+		if row.Source == SourceInstalled && r.extensions[row.ID] == nil {
+			dormant = append(dormant, snapshotExtension(&Extension{Record: row}).Record)
+		}
+	}
+	return r.snapshotsLocked(), dormant
+}
+
+func (r *Registry) snapshotsLocked() []*Extension {
 	out := make([]*Extension, 0, len(r.extensions))
 	for _, p := range r.extensions {
 		out = append(out, snapshotExtension(p))

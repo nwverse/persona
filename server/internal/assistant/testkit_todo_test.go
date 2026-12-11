@@ -1259,7 +1259,7 @@ func (h *outboxHub) drop() {
 func (h *outboxHub) waitFor(t *testing.T, want []string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Equal(h.taken(), want) {
+	for !slices.Equal(slices.DeleteFunc(h.taken(), func(s string) bool { return s == "broadcast directions" }), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the hub took %q, want %q", h.taken(), want)
 		}
@@ -1616,6 +1616,7 @@ func planArgsWithStep(t *testing.T, step string) json.RawMessage {
 	return raw
 }
 
+// setTodosV2Enabled writes the stored Labs preference used by rollback binaries.
 func setTodosV2Enabled(t *testing.T, s *Service, on bool) {
 	t.Helper()
 	setSettings(t, s, func(v *Settings) {
@@ -3527,18 +3528,6 @@ func (m *memBlockerStore) IncrementTodoBlockerAttempts(_ context.Context, id str
 	return &cp, nil
 }
 
-func setBlockersTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
-	t.Helper()
-	body, err := json.Marshal(map[string]any{"todos_v2": want, "expected_todos_v2": expected})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", string(body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT todos_v2=%v: code=%d body=%s", want, w.Code, w.Body.String())
-	}
-}
-
 func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {
 	t.Helper()
 	ctx := context.Background()
@@ -4312,4 +4301,15 @@ func deadlinePushes(f *fakeHub, id string) int {
 		}
 	}
 	return n
+}
+
+// ryokanDecision is a complete needs_user review, the fixtures' "Which ryokan?", which can be undone.
+func ryokanDecision() map[string]any {
+	return map[string]any{"verdict": "needs_user", "why_owner": "priority", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
+		"options": []map[string]string{
+			{"label": "Ryokan Hanami", "leads_to": "Four minutes from Gion, with a late check-in"},
+			{"label": "Kaede", "leads_to": "The cheapest, twenty minutes out"},
+			{"label": "Tsuki", "leads_to": "The quietest, at the top of the budget"},
+		},
+		"cost_of_waiting": "Rooms for that weekend sell out"}
 }

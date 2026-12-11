@@ -25,7 +25,8 @@ import { homeKey } from "./folded-rows";
 import { supervisorHeld } from "./supervisor-held";
 import { inFolderFilter } from "./inbox-folders";
 import type { ChainEntry, InboxHandling, InboxRelated, InboxStatus, InboxSuggestion, InboxSuggestionAttempt, SuggestionAction } from "./inbox-events";
-import { actedText, actOnSuggestion, statusOf } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
+import { actedText, actOnSuggestion, statusOf, type AgentConfirmOptions } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
+import { plainMarkdown } from "./plain-markdown";
 import type { MailAccount } from "./agent-settings";
 import type { ExternalRef } from "../features/external-sources/api";
 import type { CoreTaskPhase, TaskID, TaskTitle } from "./task-core-wire";
@@ -345,6 +346,33 @@ export function isDone(it: InboxItem): boolean {
   return Boolean(it.done_at);
 }
 
+/** How old an open Needs you item's last activity must be for "Mark {days}d+ as done" (explicit, scoped exception to
+ *  group-clear.ts's "no batch action on Needs you" rule, asked for by the user: a batch there usually misses something,
+ *  but one bounded to items nobody has touched in a week carries that risk only for items that were already stale,
+ *  not for anything live. Changing this changes both this check and the button / dialog copy that names it. */
+export const STALE_ACTION_DAYS = 7;
+
+/** An open item whose last activity (`updated_at`) is at least STALE_ACTION_DAYS old. Deliberately `updated_at`, not
+ *  `started_at`: a thread keeps getting new `updated_at` stamps for as long as it stays active, however long ago it
+ *  started, so this never catches something that just came in, only one nobody (and no reply) has touched in a while. */
+export function isStaleAction(it: InboxItem, now: number): boolean {
+  const at = it.updated_at ? Date.parse(it.updated_at) : NaN;
+  return Number.isFinite(at) && now - at >= STALE_ACTION_DAYS * 24 * 60 * 60 * 1000;
+}
+
+/** Re-resolves `items` against the live list and keeps only the ones still open and still stale (codex review,
+ *  #1105 bulk-action contract): the confirm dialog can sit open for a while, and an item it named can turn fresh (a
+ *  new message lands) or already leave (done elsewhere) before the user confirms. `setAllDone` itself re-resolves
+ *  each target through the live list too, so without this a newly-active item would go through on its *current*
+ *  version rather than be skipped: it was never stale when sent, so the server has no way to tell. Call this with a
+ *  fresh `now` right before building the confirmation and right before sending, not once at the button's click. */
+export function liveStaleActionItems(items: InboxItem[], now: number): InboxItem[] {
+  return items.flatMap((it) => {
+    const current = listed(it) ?? it;
+    return !isDone(current) && isStaleAction(current, now) ? [current] : [];
+  });
+}
+
 export function isLark(it: InboxItem): boolean {
   return it.source === "lark";
 }
@@ -569,6 +597,18 @@ export function interactionAsk(ix: Interaction): string {
     default:
       return ix.summary || "";
   }
+}
+
+/** Cards whose ask is not Markdown: a tool approval asks with its command (or the agent's plain description of it), a
+ *  terminal prompt with the screen's own text. */
+const LITERAL_ASKS = new Set<Interaction["kind"]>(["permission", "screen"]);
+
+/** What it asks as one line of plain text, for a row, a notification or an answered card's receipt: a question's or a
+ *  form's words without their Markdown; a tool approval's and a terminal prompt's exactly as the card shows them, whitespace
+ *  folded (a command's glob keeps its stars, `__init__.py` its underscores). */
+export function interactionAskLine(ix: Interaction): string {
+  const ask = interactionAsk(ix);
+  return (LITERAL_ASKS.has(ix.kind) ? ask : plainMarkdown(ask)).replace(/\s+/g, " ").trim();
 }
 
 export function waitingAgents(interactions: Interaction[], sessions: Record<string, Session[]>, mutes: AgentMutes, f: InboxFilter): Interaction[] {
@@ -1314,14 +1354,17 @@ export async function muteItem(item: InboxItem, o: InboxMuteOption): Promise<voi
 export type PolicyTier = "" | "action" | "fyi" | "noise";
 /** What a policy does with the AI twin: "first" hands it over first (even when not Needs you), "never" keeps it away; "" as configured. */
 export type PolicyTwin = "" | "first" | "never";
+/** What a policy does with auto-starting suggested Agents: "auto" always auto-starts, "manual" keeps proposals manual; "" follows global. */
+export type PolicyAutoAgent = "" | "auto" | "manual";
 
-/** A policy the user set (GET /api/v1/inbox/policies): items of `source` with `value` under `tag` get its tier and twin. */
+/** A policy the user set (GET /api/v1/inbox/policies): items of `source` with `value` under `tag` get its tier, twin, and auto-agent rule. */
 export interface InboxPolicy extends InboxMuteOption {
   id: string;
   source: string;
   source_name?: string;
   tier?: PolicyTier;
   twin?: PolicyTwin;
+  auto_agent?: PolicyAutoAgent;
   created_at?: string;
   updated_at?: string;
   /** Whose rule it is (several managers: each one keeps its own; listInboxPolicies stamps it); none: the default's. */
@@ -1337,10 +1380,15 @@ function policyReaches(source: string, o: InboxMuteOption, it: InboxItem, manage
 /**
  * Set the policy of what an item has under an option's tag (POST /api/v1/inbox/policies), or change it (PATCH, with
  * `id`): the open items it covers take its tier at once ("Your rule: <name>"); the hub does the same and the next
- * push confirms it; a failure puts them back. Setting neither part removes the policy. Resolves to the policy, or null
- * when the hub refused. `stamped`: name `manager` even when it is the default (a rule a list read from each manager).
+ * push confirms it; a failure puts them back. Setting none of tier/twin/auto_agent removes the policy. Resolves to the
+ * policy, or null when the hub refused. `stamped`: name `manager` even when it is the default (a rule a list read from each manager).
  */
-export async function saveInboxPolicy(target: { item?: InboxItem; option: InboxMuteOption; source: string; id?: string; manager?: string; stamped?: boolean }, tier: PolicyTier, twin: PolicyTwin): Promise<InboxPolicy | null> {
+export async function saveInboxPolicy(
+  target: { item?: InboxItem; option: InboxMuteOption; source: string; id?: string; manager?: string; stamped?: boolean },
+  tier: PolicyTier,
+  twin: PolicyTwin,
+  autoAgent: PolicyAutoAgent = "",
+): Promise<InboxPolicy | null> {
   const { option: o, source } = target;
   // the rule is the manager's whose item (or rule) it is: it reaches that manager's items only
   const owner = { manager: target.manager ?? target.item?.manager };
@@ -1351,9 +1399,9 @@ export async function saveInboxPolicy(target: { item?: InboxItem; option: InboxM
   const headers = target.stamped ? stampedHeaders(owner.manager) : itemHeaders(owner.manager);
   try {
     const r = target.id
-      ? await api<{ policy: InboxPolicy }>(`/inbox/policies/${enc(target.id)}`, { method: "PATCH", json: { tier, twin }, headers })
-      : await api<{ policy: InboxPolicy }>("/inbox/policies", { method: "POST", json: { item_id: target.item?.id, tag: o.tag, tier, twin }, headers });
-    toast(tier || twin ? t("lib-inbox.policy_saved", { name: o.name }) : t("lib-inbox.policy_removed", { name: o.name }), "ok");
+      ? await api<{ policy: InboxPolicy }>(`/inbox/policies/${enc(target.id)}`, { method: "PATCH", json: { tier, twin, auto_agent: autoAgent }, headers })
+      : await api<{ policy: InboxPolicy }>("/inbox/policies", { method: "POST", json: { item_id: target.item?.id, tag: o.tag, tier, twin, auto_agent: autoAgent }, headers });
+    toast(tier || twin || autoAgent ? t("lib-inbox.policy_saved", { name: o.name }) : t("lib-inbox.policy_removed", { name: o.name }), "ok");
     return r.policy && owner.manager ? { ...r.policy, manager: owner.manager } : r.policy;
   } catch (e) {
     set({ items: state.items.map((it) => before.get(itemKey(it)) ?? it) });
@@ -1578,7 +1626,7 @@ async function readSuggestionItem(item: InboxItem): Promise<void> {
 }
 
 /** Run only the displayed suggestion version; reconcile its outcome with updates received while it was in flight. */
-export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
+export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void, agentOptions?: AgentConfirmOptions): Promise<boolean> {
   const current = suggestionSnapshot(item);
   const s = current.suggestion;
   const key = itemKey(current);
@@ -1593,10 +1641,10 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   set({ sending: [...state.sending, key] });
   try {
     // A Retry confirms the frozen server payload; it never submits the current editor's draft as a new send.
-    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined);
+    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined, action === "confirm" && s.kind === "agent" && !s.handback ? agentOptions : undefined);
     if (r.ok) {
       if (r.item?.id === current.id) reconcileSuggestionItem(current, r.item);
-      toast(actedText(s, action), "ok");
+      toast(actedText(s, action, agentOptions), "ok");
       return true;
     }
     if (r.stale) {

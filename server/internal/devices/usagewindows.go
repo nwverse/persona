@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -278,7 +280,7 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 		for n, sample := range a.accounts { // legacy nodes answer in a fixed order, sorted by where they read the data
 			acct := sample.UsageAccount
 			// what a node says of where it came from is not taken: it is this machine, by the name it has now
-			acct.Local, acct.Machines, acct.MachineIDs, acct.Sources, acct.Problem, acct.Ref = true, []string{name}, []wireids.MachineID{wireids.MachineID(id)}, nil, "", ""
+			acct.Local, acct.Machines, acct.MachineIDs, acct.MachineLaunchers, acct.Sources, acct.Problem, acct.Ref = true, []string{name}, []wireids.MachineID{wireids.MachineID(id)}, nil, nil, "", ""
 			acct.Origin = id + "/" + strconv.Itoa(n)
 			acct.CodexAccountKey, acct.Details = sample.AccountKey, sample.Details
 			if acct.Provider == "codex" && sample.SourceKey != "" {
@@ -287,6 +289,9 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 			reading := acct
 			if sample.SourceKey != "" {
 				reading.Origin = id + "/source/" + sample.SourceKey
+			}
+			if launchers := normalizeUsageNodeLaunchers(sample.Launchers); len(launchers) > 0 {
+				reading.MachineLaunchers = map[string][]string{id: launchers}
 			}
 			deadline := acct.SampledAt.Add(usageHubStaleAfter)
 			if reading.StaleAt == nil || reading.StaleAt.After(deadline) {
@@ -621,7 +626,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		if len(newest.Windows) == 0 && !isBalanceSample(newest) {
 			continue
 		}
-		acct := proto.UsageAccount{Provider: newest.Provider, Name: newest.Name, Plan: newest.Plan, SampledAt: newest.SampledAt,
+		acct := proto.UsageAccount{Provider: newest.Provider, Name: newest.Name, Plan: newest.Plan, AccountLabel: newest.AccountLabel, SampledAt: newest.SampledAt,
 			Problem: newest.Problem, CodexAccountKey: newest.CodexAccountKey, Balance: newest.Balance, ReadingSource: newest.ReadingSource}
 		// A gateway's name is one somebody gave the account; the machines only know "Codex Pro".
 		provider := canonicalUsageProvider(newest.Provider)
@@ -663,6 +668,9 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		var sources, machines []string
 		var machineIDs []wireids.MachineID
 		for i, m := range members {
+			if !claudeDetails && acct.AccountLabel == "" {
+				acct.AccountLabel = m.AccountLabel
+			}
 			if acct.CodexAccountKey == "" && m.CodexAccountKey != "" {
 				acct.CodexAccountKey = m.CodexAccountKey
 			}
@@ -677,6 +685,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			}
 			if naming < 0 && antigravityAccountIdentity(acct) == "" && antigravityAccountIdentity(m) != "" {
 				acct.Name = m.Name
+				acct.AccountLabel = m.AccountLabel
 			}
 			acct.LocalReadings = append(acct.LocalReadings, m.LocalReadings...)
 			acct.Local = acct.Local || m.Local
@@ -1558,9 +1567,18 @@ func usageAccountDetails(accounts []proto.UsageAccount) []proto.UsageAccount {
 	out := slices.Clone(accounts)
 	for i := range out {
 		if d := out[i].Details; d != nil {
-			out[i].Name = cmp.Or(d.Email, out[i].Name)
+			out[i].AccountLabel = cmp.Or(d.Email, out[i].AccountLabel)
 			if canonicalUsageProvider(out[i].Provider) == "claude" && len(out[i].Sources) == 0 {
 				out[i].Plan = d.Plan
+				words := strings.Fields(d.Plan)
+				if len(words) > 0 && strings.EqualFold(words[0], "claude") {
+					words = words[1:]
+				}
+				for j, word := range words {
+					r, size := utf8.DecodeRuneInString(word)
+					words[j] = string(unicode.ToUpper(r)) + word[size:]
+				}
+				out[i].Name = strings.TrimSpace("Claude " + strings.Join(words, " "))
 			} else {
 				out[i].Plan = cmp.Or(d.Plan, out[i].Plan)
 			}
@@ -1577,6 +1595,73 @@ func usageDetailsEmail(a proto.UsageAccount) string {
 	return strings.ToLower(a.Details.Email)
 }
 
+func normalizeUsageNodeLaunchers(raw []string) []string {
+	var out []string
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// usageMachineLaunchers extracts verified (machineID -> sorted launcher names) bindings from a merged account's
+// local readings so clients can match per-launcher Antigravity quota when multiple local accounts exist on one machine.
+func usageMachineLaunchers(readings []proto.UsageAccount) map[string][]string {
+	var byMachine map[string][]string
+	add := func(machineID, launcher string) {
+		machineID = strings.TrimSpace(machineID)
+		launcher = strings.TrimSpace(launcher)
+		if machineID == "" || launcher == "" {
+			return
+		}
+		if byMachine == nil {
+			byMachine = map[string][]string{}
+		}
+		if !slices.Contains(byMachine[machineID], launcher) {
+			byMachine[machineID] = append(byMachine[machineID], launcher)
+		}
+	}
+	for _, r := range readings {
+		if len(r.MachineLaunchers) > 0 {
+			for machineID, launchers := range r.MachineLaunchers {
+				for _, launcher := range launchers {
+					add(machineID, launcher)
+				}
+			}
+			continue
+		}
+		// Fallback for older nodes that do not populate UsageNodeAccount.Launchers yet.
+		machineID, key, ok := strings.Cut(r.Origin, "/source/")
+		if !ok || machineID == "" || key == "" {
+			continue
+		}
+		if strings.HasPrefix(key, "runtime:") && r.CodexAccountKey != "" {
+			key = strings.TrimSuffix(key, ":"+r.CodexAccountKey)
+		}
+		if key == "runtime:agy" {
+			add(machineID, "agy")
+		}
+	}
+	for machineID := range byMachine {
+		slices.Sort(byMachine[machineID])
+	}
+	return byMachine
+}
+
+func attachUsageMachineLaunchers(accounts []proto.UsageAccount) []proto.UsageAccount {
+	if len(accounts) == 0 {
+		return accounts
+	}
+	out := slices.Clone(accounts)
+	for i := range out {
+		out[i].MachineLaunchers = usageMachineLaunchers(out[i].LocalReadings)
+	}
+	return out
+}
+
 // usageWindowsAnswer is the body of GET /api/v1/usage/windows. hidden_providers (#13179) names the providers the owner
 // left out of the bars, so a client does not list them some other way (the web's "not connected" rows); it is left
 // out when nothing is hidden, so the answer is what it was before.
@@ -1585,7 +1670,7 @@ func usageWindowsAnswer(accounts []proto.UsageAccount, hidden []string, now time
 		accounts = []proto.UsageAccount{}
 	}
 	// can_refresh announces Refresh now (POST /api/v1/usage/windows/refresh): a manager from before it says nothing.
-	out := map[string]any{"accounts": reconcileAntigravityUsage(accounts, now), "checked_at": now.UTC(), "can_refresh": true}
+	out := map[string]any{"accounts": attachUsageMachineLaunchers(reconcileAntigravityUsage(accounts, now)), "checked_at": now.UTC(), "can_refresh": true}
 	if len(hidden) > 0 {
 		out["hidden_providers"] = hidden
 	}

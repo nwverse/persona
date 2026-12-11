@@ -318,7 +318,7 @@ export function createGrokRuntime(options = {}) {
       if (stamp === s.stamp) return false
       const data = await readFile(file, 'utf8')
       // Records without their own timestamp inherit the session summary's time or the transcript file's stable
-      // mtime, never the moment this replay runs (B5 timestamp fidelity).
+      // mtime, never the moment this replay runs.
       const fallbackMs = parseTsMs(s.updated) || info.mtimeMs
       const parsed = parseTranscript(data, fallbackMs)
       // A newly-created chat can be listed before Grok flushes its first response.
@@ -345,7 +345,7 @@ export function createGrokRuntime(options = {}) {
   // A conversation a terminal holds stays listed however long ago it was last updated.
   async function listSessions() { await scan(); return rt.recent([...sessions.values()].filter((s) => !s.closed).map(row), { pinned: (r) => r.status === 'working' || terminalHeld.has(sessions.get(r.session_id)?.raw) }) }
 
-  // listHistory (#24036 wave 2) is the uncapped, windowed counterpart of listSessions: it enumerates the full
+  // listHistory (#24036) is the uncapped, windowed counterpart of listSessions: it enumerates the full
   // on-disk Grok catalog instead of rt.recent's 7-day / 80-row live window. It keeps scan()'s ownership gates so
   // sessions another ACP program opened (Orca, Paseo) stay that program's, and keeps the headless/subagent
   // exclusion, but it does not apply the TERMINAL_RECENT_MS age cut. Rows carry the summary's real updated_at as
@@ -367,17 +367,28 @@ export function createGrokRuntime(options = {}) {
     for (const s of sessions.values()) {
       if (s.closed) continue
       const liveRow = row(s)
+      const liveMs = parseTsMs(liveRow.active_at || liveRow.updated_at)
       const disk = byId.get(liveRow.session_id)
       // The live row is fresher for session state, but it carries no history-only fields; keep the disk summary's
-      // real active/start times and archive mark so windowing and the wire history fields stay faithful.
+      // start time and archive mark, and pick the fresher of live and disk activity timestamps so recent live turns
+      // are never shadowed by an unflushed summary.json.
       if (disk) {
-        if (!liveRow.active_at && disk.active_at) liveRow.active_at = disk.active_at
+        const diskMs = parseTsMs(disk.active_at || disk.updated_at)
+        if (Number.isFinite(liveMs) && (!Number.isFinite(diskMs) || liveMs >= diskMs)) {
+          liveRow.active_at = new Date(liveMs).toISOString()
+        } else if (Number.isFinite(diskMs)) {
+          const diskIso = new Date(diskMs).toISOString()
+          liveRow.active_at = diskIso
+          liveRow.updated_at = diskIso
+        }
         if (!liveRow.started_at && disk.started_at) liveRow.started_at = disk.started_at
         if (!liveRow.archived && disk.archived) liveRow.archived = disk.archived
         // The live list row carries the runtime identity too; keep the disk row's agent as a
         // fallback so a merge source can never yield a history row without its agent.
         if (!liveRow.agent && disk.agent) liveRow.agent = disk.agent
         if (!liveRow.agent_label && disk.agent_label) liveRow.agent_label = disk.agent_label
+      } else if (!liveRow.active_at && Number.isFinite(liveMs)) {
+        liveRow.active_at = new Date(liveMs).toISOString()
       }
       byId.set(liveRow.session_id, liveRow)
     }

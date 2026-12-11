@@ -3,12 +3,7 @@
   "module_mail_hint": "Read and send email from your connected accounts.",
   "module_office": "Office previews",
   "module_office_hint": "Preview documents, spreadsheets and presentations.",
-  "area_features": "Features",
   "features_group": "Features in this browser",
-  "features_hint": "Turning a feature off hides it and stops loading it in this browser. Server background work and your data stay intact.",
-  "features_not_offered": "Your hub doesn't offer this feature.",
-  "features_activation": "Right away, in every tab of this browser.",
-  "features_rollback": "Turn it back on anytime—nothing is deleted.",
   "module_voice": "Voice chat",
   "module_voice_hint": "Voice chat with Persona or an Agent from the composer, with live captions.",
   "module_weekly_review": "Weekly review",
@@ -17,5 +12,10 @@
   "module_execution_pools_hint": "Bundle computers and shared gateways into named pools and computer groups.",
   "module_execution_pools_page": "Pools",
   "module_execution_pools_page_hint": "The pools you can name when starting work.",
-  "module_execution_pools_zones": "Computer groups"
+  "module_execution_pools_zones": "Computer groups",
+  "manager_modules_title": "Assistant modules",
+  "manager_modules_search_hint": "built-in modules restart pending manager",
+  "manager_modules_unsupported": "Update this assistant to manage its built-in modules here.",
+  "manager_modules_reload": "Reload",
+  "manager_modules_conflict_refreshed": "Module settings changed elsewhere. Refreshed to show the latest state from this assistant."
 }

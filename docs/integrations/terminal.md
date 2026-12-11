@@ -788,7 +788,7 @@ with node methods `panes.close` / `panes.split` / `panes.agent` / `panes.git` / 
   Web and iOS list Claude Code launchers, and Codex launchers that carry `run_here: true` (#5504; web `launchableHere` in `web/src/lib/node-actions.ts`, iOS `NodeMenu.launchableHere`).
   The node starts such a Codex in the pane with no first message and answers its waiting row (`docs/integrations/codex.md`, "Starting without a first message"), which the clients open. A start that fails never closes the pane or queues it for cleanup (`startCodex`, `node/codex_start.go`); a Codex whose box never comes is `codex_no_box_here`.
   An older node's Codex launchers lack `run_here`: there a failed start would close its pane, here the user's own shell, so they stay out and Codex starts from New Agent in a tab of its own (#5275). iOS's footer says so only on a computer with such a launcher (`NodeMenu.runHereFooter`).
-  Tests: `node/run_here_codex_test.go` (the start in a shell pane with history above Codex, its waiting row and first message; a failed start leaving the pane), `assistant/models_launchers_runhere_test.go`, the clients' unit tests. Checked live on a Mac (Codex 0.153.4, herdr 0.9.3, 2026-11-12): Codex came up in a scratch shell pane under its history, the pane listed as its waiting row, and `/quit` left the shell.
+  Tests: `node/run_here_codex_test.go` (the start in a shell pane with history above Codex, its waiting row and first message; a failed start leaving the pane), `assistant/models/models_launchers_runhere_test.go`, the clients' unit tests. Checked live on a Mac (Codex 0.153.4, herdr 0.9.3, 2026-11-12): Codex came up in a scratch shell pane under its history, the pane listed as its waiting row, and `/quit` left the shell.
 - **Git**: run in pane directory (workspace uses its own), reject non-repositories (`not_a_repository`).
   Results and refusals are codes (#1888): success carries an `outcome` (`fetched`, `up_to_date`, `pulled`, `nothing_to_push`, `pushed`) that web and iOS say in their own strings, with an English `message` for older clients; each refusal is a coded 409 the hub words in the client's language (`rpc-errors`: `no_directory`, `detached_head`, `no_upstream`, `uncommitted_changes`, `not_fast_forward`, `push_rejected`; `pull_failed` / `push_failed` / `fetch_failed` carry git's words), the node's words as `detail`. **Pull** uses existing `gitPull`: fast-forward only, reject uncommitted changes; **Fetch** `git fetch --no-recurse-submodules`.
   **Push** asks first in every client (#1883, like the Git panel's Push; Pull and Fetch don't change the remote and run at once). It requires branch/upstream and pending commits (otherwise the `nothing_to_push` outcome), explicit `refs/heads/<branch>:<upstream branch>` without `+`, preventing force push even if `remote.<name>.push = +…` is configured. A remote that rejects a branch behind it is `push_rejected` (pull first; git's words in `detail`).
@@ -1198,19 +1198,19 @@ Searched control frames (`terminal.frame`: seq/full/width/height/encoding/bytes 
 `pane get` / `pane process-info` / `pane layout`, `herdr api schema` / `snapshot`, `pane read --raw` (empty), `terminal attach` (needs tty; without, prints `?…l` resets then exits). No mouse mode.
 Binary contains internal `mouse_tracking_enabled`, not exposed; web can't automatically switch local selection/program input.
 
-### Selection versus program (program by default, Shift local)
+### Selection versus program (local by default, Shift program)
 
-Like Moshi (full herdr client sends mouse to herdr first, which decides whether program accepts):
+Because herdr does not yet expose `mouse_tracking_enabled`, plain shells (bash/zsh) drop forwarded mouse events silently. The web therefore defaults to local selection so direct drag-to-copy and right-click work out of the box (#27676):
 
 | Setting (Terminal Settings › Mouse, `persona.terminal.mouse`) | Without Shift | With Shift |
 | --- | --- | --- |
-| Send to program (default, no key stored) | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
-| Select locally | Previous behavior: drag selects, right-click menu, non-drag click still `terminal_input.click` | Send to program (Shift routes, no longer sent as modifier) |
+| Select locally (default, no key stored) | xterm local drag selection, right-click Persona menu, non-drag click still `terminal_input.click` | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers to program (Shift routes, no longer sent as modifier) |
+| Send to program | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
 
 - ⌘ (meta) and touch always stay local: ⌘-click links opens as before; touch scrolls/long-press selects, tap `click`.
-- Send only while driving, nothing in View Only; after Shift selection, the next program mouse-down clears selection first.
-- Caveat: **default direct shell dragging doesn't select text** (program mouse mode off); hold Shift or choose Select locally. Trade-off without mode information;
-  if herdr exposes it later, only forward when program mouse mode is enabled.
+- Send only while driving, nothing in View Only; after a local selection, the next program mouse-down clears selection first.
+- Trade-off without mode information: in a TUI that wants mouse input (such as vim or tmux), hold Shift or switch Terminal Settings › Mouse to **Send to program**;
+  if herdr exposes `mouse_tracking_enabled` later, forward automatically when program mouse mode is enabled.
 - Drag: one `drag` per new cell (`CellThrottle`), tracked outside terminal and clamped to nearest edge; always send `up`, including on window blur.
 - Hover (`move`) **not implemented**: without knowing `?1003`, every mouse move would waste link messages; add once mode is known if needed.
 - Double/triple clicks: no special handling; live `down`/`up` retains timing and program counts it.
@@ -1668,8 +1668,10 @@ terminal counts as given back.
 
 ## 33. Same-machine terminal output (Phase 2A, Step 1)
 
-This Core protocol serves terminal viewers running on the computer that hosts the pane. It is disabled by default.
-Start the Hub with `PERSONA_TERMINAL_LOCAL_OUTPUT=1` to enable `terminal_local_output` and `terminal_replay`.
+This Core protocol serves terminal viewers running on the computer that hosts the pane. The Hub enables
+`terminal_local_output` and `terminal_replay` by default. For emergency rollback, start the Hub with
+`PERSONA_TERMINAL_LOCAL_OUTPUT=0` or `PERSONA_TERMINAL_LOCAL_OUTPUT=false` (case-insensitive) to disable both.
+The Desktop/Web **Settings → Labs → Faster local terminal output** toggle remains off by default.
 The Node and Hub keep the existing WebSocket path for viewers. A Manager has to advertise support and a Node must
 acknowledge the optional `output_watch_id` on `terminal.watch` with `local_output: true`. Mixed-version connections
 keep the normal stream when either announcement is missing. A fitted terminal has no local frame stream.
