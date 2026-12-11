@@ -120,7 +120,7 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{ID: "core/web-and-document-preview.open-tab", Visibility: more},
 	}
 
-	// Keep the existing Interface Layout registry IDs and their relative order.
+	// Keep existing placement IDs and their relative order.
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader, Limit: new(4),
@@ -199,6 +199,15 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				hostedPlacement("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/message.process-blocks",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/message.thinking-block", pinned),
+				web("core/message.work-steps", pinned),
+				web("core/message.turn-sources", pinned),
+				web("core/message.turn-changes", pinned),
 			},
 		},
 		{

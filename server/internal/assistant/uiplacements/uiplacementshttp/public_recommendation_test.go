@@ -59,6 +59,9 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
 			core/message.edit=pinned core/message.select-text=more core/message.scroll-to-top=pinned core/message.use-as-context=more
 			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`},
+		{"core/message.process-blocks", `
+			core/message.thinking-block=pinned core/message.work-steps=pinned
+			core/message.turn-sources=pinned core/message.turn-changes=pinned`},
 		{"core/message.selection-toolbar", `
 			core/message.selection-copy=pinned core/message.selection-share=pinned core/message.selection-translate=pinned
 			core/message.selection-ask-on-side=pinned core/message.selection-add-image=pinned`},
@@ -125,6 +128,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		"core/navigation.sidebar-conversations", "core/navigation.sidebar-hover-card",
 		"core/navigation.sidebar-agents", "core/navigation.sidebar-footer",
 		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
+		"core/message.process-blocks",
 	}
 	webItems := []assistantwire.UIPlacementID{
 		"core/conversation.move-direction", "core/conversation.background-activity", "core/composer.permission-mode",
