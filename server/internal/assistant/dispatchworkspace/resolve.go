@@ -25,15 +25,15 @@ func NewSpace(slug Slug, root Directory) Space { return Space{slug: slug, root: 
 // Cwd is the caller's raw working-directory hint plus the privacy classification the adapter obtained from identity.
 // The zero Cwd is an omitted cwd with no special classification.
 type Cwd struct {
-	path   Path
-	foreign Slug
-	main   Protection
+	path       Path
+	slug       Slug
+	protection Protection
 }
 
 // NewCwd is a cwd hint. foreign is the other Space identity when identity already recognized the path, zero when it
 // did not; main says whether the path is a main-assistant control directory.
 func NewCwd(path Path, foreign Slug, main Protection) Cwd {
-	return Cwd{path: path, foreign: foreign, main: main}
+	return Cwd{path: path, slug: foreign, protection: main}
 }
 
 // Selection is the requested workspace mode. The zero Selection is an omitted workspace, which means automatic.
@@ -57,9 +57,9 @@ func ParseSelection(raw string) (out outcome.Of[Selection, Fail]) {
 // Resolution is the one decision shared by task_plan, task start admission and agent_start. Its mode is project,
 // space or scratch; only a space Resolution carries a slug and a delivery subpath.
 type Resolution struct {
-	mode   Mode
-	space  Slug
-	target Subpath
+	mode    Mode
+	slug    Slug
+	subpath Subpath
 }
 
 // ResolutionVisitor is told the resolved mode and, for a Space, its slug and target subpath.
@@ -78,7 +78,7 @@ func (r Resolution) Accept(v ResolutionVisitor) {
 	case 2, 1: // both auto and project can only have been resolved to project
 		v.VisitProject()
 	case 3:
-		v.VisitSpace(r.space, r.target)
+		v.VisitSpace(r.slug, r.subpath)
 	case 4:
 		v.VisitScratch()
 	}
@@ -91,13 +91,13 @@ func (r Resolution) Accept(v ResolutionVisitor) {
 // caller keeps the existing requirement and project behavior. Scratch never combines with cwd, and an empty scratch
 // request remains a scratch resolution. External project directories stay project resolutions.
 func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcome.Of[Resolution, Fail]) {
-	if cwd.main.IsMain() {
+	if cwd.protection.IsMain() {
 		return out.Err(reject("dispatchworkspace.cwd.main_assistant", "cwd"))
 	}
 	space, inSpace := Space{}, false
 	caller.Match(func(s Space) { space, inSpace = s, true }, func() {})
-	if cwd.foreign != (Slug{}) {
-		if !inSpace || cwd.foreign != space.slug {
+	if cwd.slug != (Slug{}) {
+		if !inSpace || cwd.slug != space.slug {
 			return out.Err(reject("dispatchworkspace.cwd.cross_space", "cwd"))
 		}
 	}
@@ -127,7 +127,7 @@ func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcom
 	if inside {
 		return spaceResolution(space, rel)
 	}
-	if cwd.foreign != (Slug{}) {
+	if cwd.slug != (Slug{}) {
 		return out.Err(reject("dispatchworkspace.cwd.cross_space", "cwd"))
 	}
 	return out.Ok(Resolution{mode: ModeProject()})
@@ -141,7 +141,7 @@ func spaceResolution(space Space, rel string) (out outcome.Of[Resolution, Fail])
 	if f != nil {
 		return out.Err(f)
 	}
-	return out.Ok(Resolution{mode: ModeSpace(), space: space.slug, target: target})
+	return out.Ok(Resolution{mode: ModeSpace(), slug: space.slug, subpath: target})
 }
 
 func reject(code, part string) Fail {

@@ -1165,7 +1165,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
 		a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
-		if assistantWorkspace(am, a.Cwd) {
+		if !dispatch.spaceWorkspace() && !dispatch.scratchWorkspace() && assistantWorkspace(am, a.Cwd) {
 			return "", i18n.Err("rpc-errors.agent_assistant_workspace")
 		}
 		if dispatch.spaceWorkspace() || dispatch.scratchWorkspace() {

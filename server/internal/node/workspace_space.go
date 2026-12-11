@@ -258,20 +258,7 @@ func spacePathWithin(root, target string) bool {
 }
 
 func checkManagedSpaceContainer(path, label string) error {
-	if err := managedworkspace.NoLinks(path); err != nil {
-		return refusal("space_path_unsafe", fmt.Sprintf("%s contains a symbolic link or invalid path", label), nil)
-	}
-	st, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("inspect %s: %w", label, err)
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-		return refusal("space_path_unsafe", fmt.Sprintf("%s is not a real directory", label), nil)
-	}
-	return nil
+	return checkManagedContainer(path, label, "space_path_unsafe")
 }
 
 func writeSpaceReceipt(path string, req nodeproto.SpaceWorkspaceRequest, target, spaceDir, fileID string) error {

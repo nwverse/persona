@@ -50,7 +50,7 @@ func ParseDirectory(raw string) (out outcome.Of[Directory, Fail]) {
 }
 
 func directoryRule(parts []fail.Invalid, raw string) []fail.Invalid {
-	return wrong(parts, strings.TrimSpace(raw) != "", "dispatchworkspace.directory.empty", "space_dir")
+	return wrong(parts, strings.TrimSpace(raw) != "", "dispatchworkspace.directory.empty", "space.directory")
 }
 
 // Wire is the directory as the wire carries it. Adapters only.
@@ -67,16 +67,16 @@ func ParseSubpath(raw string) (out outcome.Of[Subpath, Fail]) {
 	}
 	var parts []fail.Invalid
 	clean := strings.ReplaceAll(raw, `\`, "/")
-	parts = wrong(parts, !strings.HasPrefix(clean, "/"), "dispatchworkspace.subpath.absolute", "target_subpath")
-	parts = wrong(parts, path.Clean(clean) == clean && clean != ".", "dispatchworkspace.subpath.unclean", "target_subpath")
+	parts = wrong(parts, !strings.HasPrefix(clean, "/"), "dispatchworkspace.subpath.absolute", "target.subpath")
+	parts = wrong(parts, path.Clean(clean) == clean && clean != ".", "dispatchworkspace.subpath.unclean", "target.subpath")
 	for _, segment := range strings.Split(clean, "/") {
 		switch segment {
 		case "..":
-			parts = wrong(parts, false, "dispatchworkspace.subpath.parent", "target_subpath")
+			parts = wrong(parts, false, "dispatchworkspace.subpath.parent", "target.subpath")
 		case ".space", ".claude":
-			parts = wrong(parts, false, "dispatchworkspace.subpath.control", "target_subpath")
+			parts = wrong(parts, false, "dispatchworkspace.subpath.control", "target.subpath")
 		case "CLAUDE.md", "AGENTS.md":
-			parts = wrong(parts, false, "dispatchworkspace.subpath.instructions", "target_subpath")
+			parts = wrong(parts, false, "dispatchworkspace.subpath.instructions", "target.subpath")
 		}
 	}
 	if len(parts) > 0 {

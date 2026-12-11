@@ -2167,7 +2167,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write settled facts to the KB. Projects: fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2190,15 +2190,47 @@
         },
         "id": {
           "type": "string",
-          "description": "id or project name (creates if new)"
+          "description": "ID or project name"
+        },
+        "create": {
+          "type": "boolean",
+          "description": "people/topics by canonical ID"
+        },
+        "stable_identity": {
+          "type": "array",
+          "description": "required to initialize people",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "email",
+                  "phone",
+                  "github",
+                  "telegram",
+                  "lark"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "op_id": {
+          "type": "string",
+          "description": "same payload; omit for merges"
         },
         "merge_into": {
-          "type": "string",
-          "description": "projects: fold into slug or name"
+          "type": "string"
         },
         "unmerge": {
-          "type": "boolean",
-          "description": "projects: undo merge"
+          "type": "boolean"
         },
         "parent": {
           "type": "string"
@@ -2244,15 +2276,14 @@
           "enum": [
             "full",
             "reference-only"
-          ],
-          "description": "user-directed"
+          ]
         },
         "source_urls": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "user-directed; replace; [] clears"
+          "description": "replace; [] clears"
         },
         "status": {
           "type": "string",
@@ -2273,7 +2304,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people: owner tone; \"\" clears"
+          "description": "chats/people; \"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2295,11 +2326,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "replaces summary.md"
+          "description": "replace summary.md"
         },
         "log": {
           "type": "string",
-          "description": "one line appended to project timeline"
+          "description": "append a project timeline entry"
         },
         "aliases": {
           "type": "array",
@@ -2312,7 +2343,7 @@
           "items": {
             "type": "string"
           },
-          "description": "projects: drop wrong or generic aliases"
+          "description": "projects only"
         },
         "chats": {
           "type": "array",
@@ -3279,7 +3310,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nIn a Space conversation, cwd may be omitted, name the Space root, or name one of its user subfolders: Persona keeps the task on the Space host in a sibling managed workspace and uses that subfolder for delivery (outputs by default). Do not select .space, .claude, CLAUDE.md or AGENTS.md; another Space and the main assistant directory are refused.\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nIn a Space conversation, omit cwd or name the Space root / a user subfolder: the task stays on the Space host in a sibling managed workspace. Never select .space, .claude, CLAUDE.md or AGENTS.md.\n\nwait_seconds (one immediate task only) watches ≤50s: completed(reply), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed and known IDs. Never answers, accepts, resends or cancels. task_review applies; older nodes time out safely.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3391,7 +3422,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "absolute or ~/ dir; optional in a Space (omit, use its root, or a user subfolder)"
+                "description": "absolute or ~/ dir; optional in a Space"
               },
               "workspace": {
                 "type": [

@@ -2167,7 +2167,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write settled facts to the KB. Projects: fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2190,15 +2190,47 @@
         },
         "id": {
           "type": "string",
-          "description": "id or project name (creates if new)"
+          "description": "ID or project name"
+        },
+        "create": {
+          "type": "boolean",
+          "description": "people/topics by canonical ID"
+        },
+        "stable_identity": {
+          "type": "array",
+          "description": "required to initialize people",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "email",
+                  "phone",
+                  "github",
+                  "telegram",
+                  "lark"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "op_id": {
+          "type": "string",
+          "description": "same payload; omit for merges"
         },
         "merge_into": {
-          "type": "string",
-          "description": "projects: fold into slug or name"
+          "type": "string"
         },
         "unmerge": {
-          "type": "boolean",
-          "description": "projects: undo merge"
+          "type": "boolean"
         },
         "parent": {
           "type": "string"
@@ -2244,15 +2276,14 @@
           "enum": [
             "full",
             "reference-only"
-          ],
-          "description": "user-directed"
+          ]
         },
         "source_urls": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "user-directed; replace; [] clears"
+          "description": "replace; [] clears"
         },
         "status": {
           "type": "string",
@@ -2273,7 +2304,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people: owner tone; \"\" clears"
+          "description": "chats/people; \"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2295,11 +2326,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "replaces summary.md"
+          "description": "replace summary.md"
         },
         "log": {
           "type": "string",
-          "description": "one line appended to project timeline"
+          "description": "append a project timeline entry"
         },
         "aliases": {
           "type": "array",
@@ -2312,7 +2343,7 @@
           "items": {
             "type": "string"
           },
-          "description": "projects: drop wrong or generic aliases"
+          "description": "projects only"
         },
         "chats": {
           "type": "array",
@@ -3279,7 +3310,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nSpace の会話では cwd を省略でき、Space ルートまたはユーザー用サブフォルダーを指定できます。Persona は Space ホスト上の sibling 管理ワークスペースでタスクを実行し、指定サブフォルダー（既定は outputs）へ成果を置きます。.space、.claude、CLAUDE.md、AGENTS.md は指定しないでください。別 Space とメイン助手ディレクトリは拒否されます。\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nSpace の会話では cwd を省略するか、Space ルート / ユーザー用サブフォルダーを指定します。タスクは Space ホストの sibling 管理ワークスペースで実行されます。.space、.claude、CLAUDE.md、AGENTS.md は指定しないでください。\n\nwait_seconds (one immediate task only) watches ≤50s: completed(reply), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed and known IDs. Never answers, accepts, resends or cancels. task_review applies; older nodes time out safely.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3391,7 +3422,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "絶対パスまたは ~/ ディレクトリ。Space では省略可能（省略、ルート、ユーザー用サブフォルダー）"
+                "description": "絶対パスまたは ~/。Space では省略可"
               },
               "workspace": {
                 "type": [

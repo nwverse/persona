@@ -90,6 +90,8 @@ func isUnknownScratchMethodErr(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unknown method "+nodeproto.MethodWorkspaceScratchPrepare) ||
+		strings.Contains(msg, "unknown method "+nodeproto.MethodWorkspaceSpacePrepare) ||
+		strings.Contains(msg, "unknown method: "+nodeproto.MethodWorkspaceSpacePrepare) ||
 		strings.Contains(msg, "method not found")
 }
 
