@@ -56,14 +56,23 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     @MainActor private func shot(_ name: String, _ app: XCUIApplication) {
-        let image = app.screenshot()
-        let attachment = XCTAttachment(screenshot: image)
+        let image = Self.upright(app.screenshot().image)
+        let attachment = XCTAttachment(image: image)
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
-        guard let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"] else { return }
+        guard let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"], let png = image.pngData() else { return }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        try? image.pngRepresentation.write(to: URL(fileURLWithPath: dir + "/\(name).png"))
+        try? png.write(to: URL(fileURLWithPath: dir + "/\(name).png"))
+    }
+
+    /// A screenshot drawn the way the screen is turned: turned to landscape, its pixels come in the device's own
+    /// orientation, and the app's frames would not find what they name in them.
+    @MainActor private static func upright(_ image: UIImage) -> UIImage {
+        guard image.imageOrientation != .up else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }
     }
 
     private func element(_ app: XCUIApplication, _ id: String) -> XCUIElement {
@@ -106,7 +115,7 @@ final class CallAvatarVideoTests: XCTestCase {
             topFrame = element(app, "call-minimise").frame
             screenWidth = app.frame.width
         }
-        let image = XCUIScreen.main.screenshot().image
+        let image = Self.upright(XCUIScreen.main.screenshot().image)
         guard let cg = image.cgImage, topFrame.width > 0, screenWidth > 0 else { return nil }
         let scale = CGFloat(cg.width) / screenWidth
         let area = box(topFrame, screenWidth)
