@@ -42,6 +42,7 @@ type agentWaitState struct {
 }
 
 const (
+	defaultAgentWait          = time.Hour
 	agentWaitOutcomeHit       = "hit"
 	agentWaitOutcomeTimeout   = "timeout"
 	agentWaitOutcomeFailed    = "failed"
@@ -276,7 +277,7 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 		e.URL, e.PREvent, e.Deploy = "", "", nil
 	}
 	if a.Until == "" {
-		a.Until = "1h"
+		a.Until = defaultAgentWait.String()
 	}
 	return readPark(a.Reason, a.Until, parkExternalEvent, e, now)
 }

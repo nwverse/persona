@@ -1760,6 +1760,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	backfilled := 0
 	for _, t := range tasks {
+		if undispatchedExternalWait(t) || t.Supervision.parking() != nil && t.Supervision.parking().By == todoWaitReviewBy {
+			t = s.reconcileUndispatchedWait(ctx, t, now)
+		}
 		if t.Supervision == nil && t.DoneAt == nil {
 			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
 			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
