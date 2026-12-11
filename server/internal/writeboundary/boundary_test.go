@@ -511,3 +511,126 @@ func TestCheckCommandGitRefListFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCommandSedSortGitReadOnlyForms(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed 's/foo/bar/gi' a.txt",
+		"sed 's/foo/bar/i' a.txt",
+		"sed 's/foo/bar/im' a.txt",
+		"sed 's/foo/bar/gM' a.txt",
+		"sed -i '' 's/foo/bar/gi' " + f.assistant + "/notes.md",
+		"sort --key=2,2 a.txt",
+		"sort --key 2,2n a.txt",
+		"sort --field-separator=: --key=2,2n a.txt",
+		"sort --field-separator : --key 1,1 a.txt",
+		"sort --field-separator=' ' --unique a.txt",
+		"git -C" + f.repo + " status",
+		"git -C" + f.repo + " -P log -n 5 --oneline",
+		"git -C. diff --stat",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"sed 's/foo/bar/ie' a.txt",
+		"sed 's/foo/bar/iw out.txt' a.txt",
+		"sed -i '' 's/foo/bar/gi' " + f.repo + "/a.txt",
+		"sort --key",
+		"sort --key=",
+		"sort --field-separator",
+		"sort --field-separator=",
+		"sort --key=2,2 -o out.txt a.txt",
+		"sort --key=2,2 --output=out.txt a.txt",
+		"sort --field-separator=: --compress-program=sh a.txt",
+		"git -C" + f.repo + " commit -m test",
+		"git -C" + f.repo + " -c core.pager=sh log",
+		"git -C" + f.repo + " diff --output=out.patch",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandFileOptionsGitBranchFdAndPureStdout(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"mkdir -m 0755 " + f.assistant + "/sub",
+		"mkdir -pm 0700 " + f.assistant + "/a/b",
+		"mkdir -m0755 " + f.assistant + "/attached",
+		"mkdir --mode=0755 --parents " + f.assistant + "/c/d",
+		"mkdir --mode 0755 " + f.assistant + "/spaced",
+		"touch -t 202612110800 " + f.assistant + "/stamp",
+		"touch -d 2026-12-11 " + f.assistant + "/dated",
+		"touch --date=2026-12-11 " + f.assistant + "/dated2",
+		"touch -ct 202612110800 " + f.assistant + "/stamp2",
+		"git branch -av",
+		"git branch -avv",
+		"git branch -rv",
+		"git branch -rvv",
+		"git branch -va",
+		"git branch -la 'feature/*'",
+		"fd -e go server/",
+		"fd -HI -t f --max-depth 2 --exclude vendor main",
+		"fd --type=f --extension=ts --search-path web/src",
+		"fdfind -tf -ego .",
+		`comm -12 "$a" "$b"`,
+		`strings "$bin"`,
+		`column -t "$file"`,
+		`rev "$file"`,
+		`tac "$file"`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"mkdir -m 0755 " + f.repo + "/outside",
+		"mkdir --mode=0755 " + f.repo + "/outside",
+		"mkdir --mode 0755 " + f.repo + "/outside",
+		"mkdir --mode=",
+		"mkdir -m",
+		"touch -t 202612110800 " + f.repo + "/outside",
+		"touch --date=2026-12-11 " + f.repo + "/outside",
+		"touch -r " + f.repo + "/a.txt " + f.assistant + "/x",
+		"touch --date=",
+		"git branch -avD oldbranch",
+		"git branch -ad oldbranch",
+		"git branch -am newname",
+		"git tag -a v1.0",
+		"git tag -av v1.0",
+		"fd -x rm {} server/",
+		"fd -X rm server/",
+		"fd -Hx rm {} server/",
+		"fd --exec rm {} server/",
+		"fd --exec=rm server/",
+		"fd --exec-batch rm server/",
+		"fd --exec-batch=rm server/",
+		"fdfind -x sh -c 'touch x'",
+		`fd "$flag" server/`,
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}

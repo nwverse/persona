@@ -85,7 +85,13 @@ one, is more specific).
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
   are left. The Assistant tray's In progress row says "3/5 done · current · <what it is doing>"
   (`views/assistant/TaskRows.tsx`): `done` counts finished items, never the item under way, so it is not worded
-  "Step 3/5", which a progress report's `step` keeps. iOS and Android follow separately.
+  "Step 3/5", which a progress report's `step` keeps. iOS and Android follow separately. In the chat, the task tools'
+  list is drawn like a `TodoWrite`'s plan card and pill (#5156, #29276): `lib/task-plan.ts` folds the chat's
+  `TaskCreate` / `TaskUpdate` / `TaskList` results, and the task snapshots of the hub's folds, in order with the rules
+  above (also: `Task #N not found` changes nothing, and a task `TaskList` already knew keeps its subject). An exchange's
+  card sits at its latest task call that changed the list, and a list draws a card or the pill only with two or more
+  items, as a `TodoWrite`'s does. The newest task call decides the pill: a list it left with fewer than two items is no
+  plan, and an older one does not come back. The iOS chat still draws only a `TodoWrite`'s list (#29276).
 - Not persisted: it is read from the transcript on each scan, and after a node restart by the first full scan.
 
 ## A goal set at the start

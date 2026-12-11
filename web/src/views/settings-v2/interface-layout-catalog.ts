@@ -1,6 +1,7 @@
 // Official Web Interface Layout workbench catalog (#28869 Phase 2-a2).
 // Every editable region and entry ID is typed against WEB_UI_PLACEMENT_REGISTRY so the workbench
 // stays reconciled with the Web composition root and never invents unregistered IDs or pseudo switches.
+import type { SectionId } from "../../lib/overview-cards";
 import type { SettingsV2Route } from "../../lib/settings/compat-routes";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import {
@@ -13,9 +14,9 @@ import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import type { IconName } from "../../ui/icons";
 
 export type WorkbenchDomainId = "navigation" | "chat" | "workspace";
-export type WorkbenchScene = "chat" | "files" | "inbox";
+export type WorkbenchScene = "chat" | "files" | "inbox" | "overview";
 export type WorkbenchPlatform = "web" | "ios" | "android" | "harmony" | "macos";
-export type WorkbenchContainerKind = "grouped_nav" | "ordered_with_more" | "ordered_pinned" | "content_surface";
+export type WorkbenchContainerKind = "grouped_nav" | "overview_cards" | "ordered_with_more" | "ordered_pinned" | "content_surface";
 
 export interface WorkbenchManagementLink {
   labelKey: string;
@@ -145,6 +146,21 @@ export const SIDEBAR_PAGE_MANAGEMENT: Readonly<Record<string, WorkbenchManagemen
   },
 };
 
+/** Bi-directional mapping between built-in Overview SectionIds (`overview-cards.ts`) and registered placement IDs. */
+export const OVERVIEW_PLACEMENT_ID_BY_SECTION: Readonly<Record<SectionId, WebUIPlacementEntryID>> = {
+  computers: "core/overview.computers",
+  tokens: "core/overview.tokens",
+  knowledge: "core/overview.knowledge",
+  persona: "core/overview.persona",
+};
+
+export const OVERVIEW_SECTION_BY_PLACEMENT_ID: Readonly<Record<string, SectionId>> = {
+  "core/overview.computers": "computers",
+  "core/overview.tokens": "tokens",
+  "core/overview.knowledge": "knowledge",
+  "core/overview.persona": "persona",
+};
+
 export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   // ── Navigation & Shell ─────────────────────────────────
   {
@@ -263,6 +279,37 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "compose",
         defaultVisibility: "pinned",
       },
+    ],
+  },
+  {
+    id: "core/navigation.sidebar-conversation-menu",
+    domain: "navigation",
+    scene: "chat",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_sidebar_conv_menu",
+    descKey: "settings-ui-layout.slot_sidebar_conv_menu_desc",
+    icon: "more",
+    clients: ["web"],
+    variants: [
+      {
+        id: "default",
+        titleKey: "settings-ui-layout.variant_conv_menu_default",
+        descKey: "settings-ui-layout.variant_conv_menu_default_desc",
+        thumb: "standard",
+      },
+    ],
+    items: [
+      { id: "core/navigation.conversation-group", titleKey: "settings-ui-layout.item_conv_menu_group", descKey: "settings-ui-layout.item_conv_menu_group_desc", icon: "tag", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-mark-read", titleKey: "settings-ui-layout.item_conv_menu_mark_read", descKey: "settings-ui-layout.item_conv_menu_mark_read_desc", icon: "check", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-compact", titleKey: "settings-ui-layout.item_conv_menu_compact", descKey: "settings-ui-layout.item_conv_menu_compact_desc", icon: "layers", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-clear", titleKey: "settings-ui-layout.item_conv_menu_clear", descKey: "settings-ui-layout.item_conv_menu_clear_desc", icon: "retry", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-new-main", titleKey: "settings-ui-layout.item_conv_menu_new_main", descKey: "settings-ui-layout.item_conv_menu_new_main_desc", icon: "compose", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-move-direction", titleKey: "settings-ui-layout.item_conv_menu_move_direction", descKey: "settings-ui-layout.item_conv_menu_move_direction_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-rename", titleKey: "settings-ui-layout.item_conv_menu_rename", descKey: "settings-ui-layout.item_conv_menu_rename_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-archive", titleKey: "settings-ui-layout.item_conv_menu_archive", descKey: "settings-ui-layout.item_conv_menu_archive_desc", icon: "archive", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-copy-id", titleKey: "settings-ui-layout.item_conv_menu_copy_id", descKey: "settings-ui-layout.item_conv_menu_copy_id_desc", icon: "copy", defaultVisibility: "more" },
+      { id: "core/navigation.conversation-delete", titleKey: "settings-ui-layout.item_conv_menu_delete", descKey: "settings-ui-layout.item_conv_menu_delete_desc", icon: "trash", defaultVisibility: "more" },
     ],
   },
   {
@@ -685,6 +732,58 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   },
 
   // ── Files & Workspace ──────────────────────────────────
+  {
+    id: "core/overview.cards-and-sections",
+    domain: "workspace",
+    scene: "overview",
+    containerKind: "overview_cards",
+    owner: "navigation",
+    titleKey: "settings-ui-layout.slot_overview_cards",
+    descKey: "settings-ui-layout.slot_overview_cards_desc",
+    icon: "grid",
+    clients: ["web", "ios", "android", "harmony"],
+    variants: [
+      {
+        id: "default",
+        titleKey: "settings-ui-layout.variant_overview_default",
+        descKey: "settings-ui-layout.variant_overview_default_desc",
+        thumb: "standard",
+      },
+    ],
+    items: [
+      {
+        id: "core/overview.computers",
+        titleKey: "settings-ui-layout.item_overview_computers",
+        descKey: "settings-ui-layout.item_overview_computers_desc",
+        icon: "machine",
+        defaultVisibility: "pinned",
+        management: { labelKey: "settings-ui-layout.link_devices", route: { category: "devices" } },
+      },
+      {
+        id: "core/overview.tokens",
+        titleKey: "settings-ui-layout.item_overview_tokens",
+        descKey: "settings-ui-layout.item_overview_tokens_desc",
+        icon: "gauge",
+        defaultVisibility: "pinned",
+      },
+      {
+        id: "core/overview.knowledge",
+        titleKey: "settings-ui-layout.item_overview_knowledge",
+        descKey: "settings-ui-layout.item_overview_knowledge_desc",
+        icon: "book",
+        defaultVisibility: "pinned",
+        management: { labelKey: "settings-ui-layout.link_knowledge", route: { category: "knowledge" } },
+      },
+      {
+        id: "core/overview.persona",
+        titleKey: "settings-ui-layout.item_overview_persona",
+        descKey: "settings-ui-layout.item_overview_persona_desc",
+        icon: "spark",
+        defaultVisibility: "pinned",
+        management: { labelKey: "settings-ui-layout.link_automation", route: { category: "automation" } },
+      },
+    ],
+  },
   {
     id: "core/files.preview-toolbar",
     domain: "workspace",

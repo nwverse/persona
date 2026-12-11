@@ -25,7 +25,7 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
-	{"assistant", "assistant/chatsearch", []string{"search_text"}, nil},
+	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
@@ -245,6 +245,35 @@ var movedClusters = []struct {
 	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
 	// calls) and todo_board_contract.go stay in the root and match no prefix.
 	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
+	// The execution gates' rules that read no to-do (#7891; step 3 of the move plan on #19908): the shared blockers, a
+	// PR reference's normal form, the blocked_by_pr list, the order of resolutions and the delivery gate over a task's
+	// target repositories. gates_wire.go (projectRepoGate, the gate states' root names and the forwarders the files of
+	// #19908's lane call) and the rest of the gates (todo_blockers_reconcile.go, todo_blocker_pr_watch.go,
+	// todo_blockers_routes.go, todo_readiness.go) stay in the root and match neither prefix; the root's integration
+	// tests keep their files' names.
+	{"assistant", "assistant/task/gates", []string{"todo_blockers_engine", "todo_repo_gate"}, nil},
+	// The supervised task's restart recovery (#7891, #16099; step 4 of the move plan on #19908): the checkpoint of a
+	// working supervised Agent, its reset, and the sweep that resumes or reports a task a restart interrupted.
+	// taskrecovery_wire.go (the Host, what it reads of the to-do book, the boot epoch, and the forwarders that the
+	// supervision sweep, the task starts, the reviews and the to-do tools call) is the root's side and matches no
+	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
+	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
+	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
+	// The notify decision gate (#7891): which notify_user and phone_notify calls may ring the phone, under push
+	// grading too, the internal schedule callers, phone_notify's gate arguments and its held answer. notifygate_wire.go
+	// (the Host, the owner quotes' bookkeeping on the notifications book, and the forwarders fleet_tools.go and
+	// tools.go call) matches no prefix; the root's integration tests keep their file's name.
+	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
+	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
+	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
+	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
+	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
+	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
+	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
+	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
+	// file's name.
+	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

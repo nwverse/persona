@@ -752,6 +752,7 @@ export const Composer = memo(function Composer({
   const overflowMeter = useSyncExternalStore(
     subscribeContextMeterOverflow,
     () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
+    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
   );
   const hasPlusTrigger = composerPlacements.showOpenAttachments || composerPlacements.pinnedMenuActions.some((id) =>
     id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill",
@@ -1311,6 +1312,7 @@ export const Composer = memo(function Composer({
                   );
                 } else if (id === "core/composer.context-meter" && overflowMeter) {
                   items.push(
+                    // ui-placement-ok: projected context meter in the attachment menu
                     <button
                       key={id}
                       type="button"
@@ -1571,6 +1573,7 @@ export const Composer = memo(function Composer({
           className={cx("min-h-[calc(1lh+var(--spacing)*1.5)] w-full resize-none overflow-y-auto bg-transparent px-2 pt-1.5 text-[14px] leading-[21px] text-ink outline-none [@media(pointer:coarse)]:text-[16px] [@media(pointer:coarse)]:leading-[24px] [overflow-wrap:anywhere] placeholder:text-ink-3 disabled:opacity-50 aria-disabled:opacity-50", showExpand && "pr-8")}
         />
         {showExpand && (
+          // ui-placement-ok: expands the current draft editor
           <button
             type="button"
             data-testid="composer-expand"
@@ -1596,6 +1599,7 @@ export const Composer = memo(function Composer({
             <span role="status">{t("composer.history_list")}{recall.count > 0 && ` · ${recall.position}/${recall.count}`}</span>
           )}
           {recall && (
+            // ui-placement-ok: clears the current recalled draft
             <button type="button" aria-label={t("composer.recall_clear")} onClick={history.clear} onKeyDown={history.dismissOnEscape} className={TOOL}>
               <Icon name="x" size={14} />
             </button>
@@ -1616,6 +1620,7 @@ export const Composer = memo(function Composer({
             className="flex min-w-0 items-center gap-1 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {pinnedSavedPrompts.map((item) => (
+              // ui-placement-ok: renders a projected assistant-private saved prompt
               <button
                 key={item.placementId}
                 type="button"
@@ -1651,6 +1656,7 @@ export const Composer = memo(function Composer({
           />
           {/* cindy's +: bare until hover, as the model pill; it opens the + / @ panel (files, Plan mode, sessions…) */}
           {composerPlacements.showOpenAttachments && (
+            // ui-placement-ok: projected attachment menu trigger
             <button
               type="button"
               data-composer-plus
@@ -1674,6 +1680,7 @@ export const Composer = memo(function Composer({
           <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
           {(() => {
             const actionNode = action && !roundAction ? (
+              // ui-placement-ok: renders the composer's module action slot
               <button
                 key="composer-module-action"
                 type="button"
@@ -1767,6 +1774,7 @@ export const Composer = memo(function Composer({
           })()}
           {showStop && <StopButton stopping={stopping} onStop={onStop!} />}
           {editor || (showStop && !typed) ? null : roundAction ? (
+            // ui-placement-ok: module action occupying the delivery slot
             <button
               type="button"
               data-testid="composer-action"
@@ -1780,6 +1788,7 @@ export const Composer = memo(function Composer({
               <Icon name={action!.icon} size={15} stroke={2.2} />
             </button>
           ) : blocked ? (
+            // ui-placement-ok: opens the explanation for blocked delivery
             <button
               key={nudge}
               type="button"
@@ -1793,6 +1802,7 @@ export const Composer = memo(function Composer({
               <Icon name="chevronRight" size={11} stroke={2.4} className="shrink-0" />
             </button>
           ) : (
+            // ui-placement-ok: sends or queues the current draft
             <button
               type="button"
               data-testid="composer-send"
@@ -1851,6 +1861,7 @@ const ROUND = "button-press touch-hit flex size-7 shrink-0 items-center justify-
 function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => void }) {
   const label = stopping ? t("chat-composer.stopping") : t("chat-composer.interrupt");
   return (
+    // ui-placement-ok: stops the active turn
     <button
       type="button"
       data-testid="composer-stop"
@@ -1870,6 +1881,7 @@ function OverflowDictationButton({ onStart }: { onStart: () => void }) {
   useDictationConfig();
   if (!dictationAvailable()) return null;
   return (
+    // ui-placement-ok: projected dictation action in the attachment menu
     <button
       type="button"
       data-ui-placement="module/voice/dictation"

@@ -14,8 +14,15 @@ data class NotificationEntry(
 ) {
     val combinedText: String
         get() = listOf(title, text, subText).filter { it.isNotBlank() }.joinToString(" ")
+
+    /** Never prints the text: it may hold a verification code. */
+    override fun toString(): String = "NotificationEntry(id=$id, packageName=$packageName, postedAtMs=$postedAtMs)"
 }
 
+/**
+ * A verification code found in a buffered notification. [senderOrTitle] is the notification title with the code
+ * redacted (or the package name when nothing else is left), so it is safe to show wherever [code] must not appear.
+ */
 data class ExtractedOtp(
     val otpId: String,
     val code: String,
@@ -32,6 +39,9 @@ data class ExtractedOtp(
         postedAtMs = postedAtMs,
         redactedPreview = redactedPreview,
     )
+
+    /** Never prints the code. */
+    override fun toString(): String = "ExtractedOtp(otpId=$otpId, packageName=$packageName, postedAtMs=$postedAtMs)"
 }
 
 /**
@@ -66,7 +76,7 @@ object OtpExtractor {
             otpId = entry.id,
             code = candidate,
             packageName = entry.packageName,
-            senderOrTitle = entry.title.ifBlank { entry.packageName },
+            senderOrTitle = redactedSender(entry, candidate),
             postedAtMs = entry.postedAtMs,
             redactedPreview = redactCode(full, candidate),
         )
@@ -74,8 +84,21 @@ object OtpExtractor {
 
     fun redactCode(text: String, code: String): String {
         if (code.isBlank() || text.isBlank()) return text
-        return text.replace(code, "[otp-redacted]")
+        return text.replace(code, REDACTED)
     }
+
+    /**
+     * The title as a sender label, never carrying the code: some apps put the code (or the whole message) in the
+     * title. A title that is only the code falls back to the package name.
+     */
+    private fun redactedSender(entry: NotificationEntry, code: String): String {
+        val title = entry.title.trim()
+        if (title.isEmpty()) return entry.packageName
+        val redacted = redactCode(title, code)
+        return if (redacted.replace(REDACTED, "").isBlank()) entry.packageName else redacted
+    }
+
+    private const val REDACTED = "[otp-redacted]"
 
     private fun findBestStandaloneCode(text: String): String? {
         val moneySpans = MONEY_NEAR_REGEX.findAll(text).map { it.range }.toList()
@@ -103,8 +126,17 @@ class NotificationBuffer(
     private val entries = ArrayDeque<NotificationEntry>()
     private val consumedIds = LinkedHashSet<String>()
 
+    /**
+     * Buffers [entry], replacing an earlier one with the same id. Apps reuse notification ids, so a changed entry under
+     * an id whose code was already consumed is a new code and becomes readable again; re-recording the identical entry
+     * (a duplicate callback) keeps it consumed.
+     */
     fun record(entry: NotificationEntry) {
         synchronized(lock) {
+            val previous = entries.firstOrNull { it.id == entry.id }
+            if (previous != entry) {
+                val _ = consumedIds.remove(entry.id)
+            }
             val _ = entries.removeAll { it.id == entry.id }
             entries.addLast(entry)
             while (entries.size > maxEntries) {
@@ -132,16 +164,40 @@ class NotificationBuffer(
         val found = selectUnconsumedLocked(windowMs = windowMs, sinceMs = sinceMs, appHint = appHint, otpId = otpId)
             ?: return@synchronized null
         if (consume) {
-            val _ = consumedIds.add(found.otpId)
-            while (consumedIds.size > maxConsumedIds) {
-                val oldest = consumedIds.first()
-                val _ = consumedIds.remove(oldest)
-            }
+            markConsumedLocked(found.otpId)
         }
         found
     }
 
+    /**
+     * Marks [otpId] consumed, for a caller that peeked with `consume = false` and used the code successfully (for
+     * example after filling it into a field). Returns false when it was already consumed.
+     */
+    fun markConsumed(otpId: String): Boolean = synchronized(lock) {
+        markConsumedLocked(otpId)
+    }
+
+    private fun markConsumedLocked(otpId: String): Boolean {
+        val added = consumedIds.add(otpId)
+        while (consumedIds.size > maxConsumedIds) {
+            val oldest = consumedIds.first()
+            val _ = consumedIds.remove(oldest)
+        }
+        return added
+    }
+
     fun size(): Int = synchronized(lock) { entries.size }
+
+    /**
+     * The codes already handed out (read, filled or consumed) that are still buffered, so the executor can mask them
+     * where they reappear on screen, for example in the field they were typed into.
+     */
+    fun consumedCodes(): Set<String> = synchronized(lock) {
+        entries.asSequence()
+            .filter { it.id in consumedIds }
+            .mapNotNull { OtpExtractor.extract(it)?.code }
+            .toSet()
+    }
 
     fun clear() {
         synchronized(lock) {

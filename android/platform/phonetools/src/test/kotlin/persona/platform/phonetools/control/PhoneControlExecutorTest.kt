@@ -1,7 +1,10 @@
 package persona.platform.phonetools.control
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -27,12 +30,17 @@ class PhoneControlExecutorTest {
         var filledCodes = mutableListOf<String>()
         var launchedApps = mutableListOf<String>()
         var cachesCleared = 0
+        var captureCount = 0
+        var fieldAcceptsText = true
 
         override suspend fun captureSnapshot(
             includeScreenshot: Boolean,
             screenshotMaxEdge: Int,
             screenshotQuality: Int,
-        ): ScreenSnapshot = snapshot
+        ): ScreenSnapshot {
+            captureCount++
+            return snapshot
+        }
 
         override suspend fun tapRef(ref: String, snapshotId: String): ActionOutcome {
             tapRefCount++
@@ -84,11 +92,11 @@ class PhoneControlExecutorTest {
             appHint: String?,
             sinceMs: Long,
             clearFirst: Boolean,
-        ): ActionOutcome {
-            val otp = notifications.consumeOtp(appHint = appHint, sinceMs = sinceMs, otpId = otpId, consume = true)
-                ?: return ActionOutcome.Failed("No verification code found")
-            val _ = filledCodes.add(otp.code)
-            return ActionOutcome.Ok("Filled verification code (${otp.redactedPreview})")
+        ): ActionOutcome = fillOtpThenConsume(notifications, otpId = otpId, appHint = appHint, sinceMs = sinceMs) { code ->
+            if (fieldAcceptsText) {
+                val _ = filledCodes.add(code)
+            }
+            fieldAcceptsText
         }
 
         override suspend fun waitMs(ms: Long) = Unit
@@ -191,6 +199,183 @@ class PhoneControlExecutorTest {
         assertTrue(data["gated"]!!.jsonPrimitive.boolean)
         assertEquals("payment_confirmation", data["waiting_for"]!!.jsonPrimitive.content)
         assertEquals(0, fake.tapXYCount)
+    }
+
+    private fun paymentSnapshot() = ScreenSnapshot(
+        snapshotId = "snap-pay",
+        displayId = 0,
+        width = 1080,
+        height = 2400,
+        topPackage = "com.example.shop",
+        elements = listOf(
+            UiElement(
+                ref = "@e1",
+                role = "button",
+                name = "立即支付", // i18n-ignore: test third-party payment button
+                centerX = 540,
+                centerY = 2100,
+                bounds = listOf(100, 2000, 980, 2200),
+                clickable = true,
+            ),
+        ),
+        visibleTexts = listOf("收银台", "立即支付"), // i18n-ignore: test third-party payment screen
+        hasPasswordField = false,
+        uiHash = 42L,
+    )
+
+    private fun tapXyCall(callId: String, taskId: String? = null) = testCall(
+        callId = callId,
+        op = "action",
+        args = buildJsonObject {
+            taskId?.let { put("task_id", it) }
+            put("action", "tap_xy")
+            putJsonObject("params") {
+                put("x", 540)
+                put("y", 2100)
+            }
+        },
+    )
+
+    @Test
+    fun tapXyWithoutAnObserveStillMeetsThePaymentGate() = runTest {
+        val fake = FakeScreenPort(snapshot = paymentSnapshot())
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig(blockRealPayment = true) },
+            deviceStateProvider = sampleDeviceState(),
+        )
+
+        // The very first call of a task is a blind tap_xy: the executor reads the screen before the gate.
+        val blind = executor.execute(tapXyCall("blind-1", taskId = "task-1")).result!!
+        assertTrue(blind["gated"]!!.jsonPrimitive.boolean)
+        assertEquals("payment_confirmation", blind["waiting_for"]!!.jsonPrimitive.content)
+        assertEquals(1, fake.captureCount)
+        assertEquals(0, fake.tapXYCount)
+
+        // A terminal session call drops the held screen; the next blind tap_xy reads it again.
+        val _ = executor.execute(
+            testCall("end-1", "session", buildJsonObject {
+                put("task_id", "task-1")
+                put("status", "done")
+            }),
+        )
+        val afterEnd = executor.execute(tapXyCall("blind-2")).result!!
+        assertTrue(afterEnd["gated"]!!.jsonPrimitive.boolean)
+        assertEquals(2, fake.captureCount)
+        assertEquals(0, fake.tapXYCount)
+
+        // On an ordinary screen the read lets the tap through.
+        executor.resetSession()
+        fake.snapshot = sampleSnapshot()
+        val ordinary = executor.execute(tapXyCall("blind-3")).result!!
+        assertTrue(ordinary["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(3, fake.captureCount)
+        assertEquals(1, fake.tapXYCount)
+
+        // With a screen held, tap_xy reuses it and does not read the screen again.
+        val _ = executor.execute(tapXyCall("held-1")).result!!
+        assertEquals(3, fake.captureCount)
+        assertEquals(2, fake.tapXYCount)
+    }
+
+    @Test
+    fun nonPrimitiveArgumentsAnswerInvalidParams() = runTest {
+        val fake = FakeScreenPort()
+        fake.notifications.record(
+            NotificationEntry("sms-1", "com.android.mms", "ShopApp", "Your verification code is 552901", postedAtMs = System.currentTimeMillis()),
+        )
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig() },
+            deviceStateProvider = sampleDeviceState(),
+        )
+
+        val observe = executor.execute(testCall("o1", "observe", buildJsonObject { putJsonObject("include_screenshot") {} }))
+        assertFalse(observe.ok)
+        assertEquals("invalid_params", observe.error?.code)
+        assertTrue(observe.error!!.message.contains("include_screenshot"))
+
+        val tap = executor.execute(
+            testCall("a1", "action", buildJsonObject {
+                put("action", "tap_xy")
+                putJsonObject("params") {
+                    put("x", JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(2))))
+                    put("y", 10)
+                }
+            }),
+        )
+        assertFalse(tap.ok)
+        assertEquals("invalid_params", tap.error?.code)
+        assertEquals(0, fake.tapXYCount)
+
+        val session = executor.execute(testCall("s1", "session", buildJsonObject { putJsonObject("task_id") {} }))
+        assertEquals("invalid_params", session.error?.code)
+
+        val otp = executor.execute(testCall("c1", "otp_consume", buildJsonObject { put("otp_id", JsonArray(emptyList())) }))
+        assertEquals("invalid_params", otp.error?.code)
+        assertNotNull("a refused call spends nothing", fake.notifications.findLatestOtp())
+
+        // A failed call is not cached: the corrected retry under the same call id goes through.
+        val retried = executor.execute(testCall("c1", "otp_consume", buildJsonObject { put("otp_id", "sms-1") }))
+        assertTrue(retried.ok)
+        assertEquals("552901", retried.result!!["code"]!!.jsonPrimitive.content)
+
+        // JSON null still reads as absent.
+        val nullArg = executor.execute(testCall("o2", "observe", buildJsonObject { put("include_screenshot", JsonNull) }))
+        assertTrue(nullArg.ok)
+    }
+
+    @Test
+    fun observeNeverLeaksACodeCarriedInTheNotificationTitle() = runTest {
+        val fake = FakeScreenPort()
+        fake.notifications.record(
+            NotificationEntry("sms-7", "com.example.sms", "640273", "is your verification code", postedAtMs = System.currentTimeMillis()),
+        )
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig(allowNotificationOtpAutoLogin = true) },
+            deviceStateProvider = sampleDeviceState(),
+        )
+        val obs = executor.execute(testCall("obs-title", "observe"))
+        assertTrue(obs.ok)
+        assertFalse("observe must never leak the code", obs.result!!.toString().contains("640273"))
+        val meta = obs.result!!["otp_meta"]!!.jsonObject
+        assertTrue(meta["available"]!!.jsonPrimitive.boolean)
+        assertEquals("com.example.sms", meta["sender"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun aRejectedFillLeavesTheCodeForTheRetry() = runTest {
+        val fake = FakeScreenPort()
+        fake.notifications.record(
+            NotificationEntry("sms-8", "com.android.mms", "ShopApp", "Your login code is 718263", postedAtMs = System.currentTimeMillis()),
+        )
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig(allowNotificationOtpAutoLogin = true) },
+            deviceStateProvider = sampleDeviceState(),
+        )
+        fun fill(callId: String) = testCall(callId, "action", buildJsonObject {
+            put("action", "fill_verification_code")
+            putJsonObject("params") { put("otp_id", "sms-8") }
+        })
+
+        fake.fieldAcceptsText = false
+        val rejected = executor.execute(fill("fill-1")).result!!
+        assertFalse(rejected["ok"]!!.jsonPrimitive.boolean)
+        assertTrue(fake.filledCodes.isEmpty())
+
+        fake.fieldAcceptsText = true
+        val retried = executor.execute(fill("fill-2")).result!!
+        assertTrue(retried["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(listOf("718263"), fake.filledCodes)
+
+        val again = executor.execute(fill("fill-3")).result!!
+        assertFalse("the filled code is spent", again["ok"]!!.jsonPrimitive.boolean)
     }
 
     @Test
@@ -364,6 +549,144 @@ class PhoneControlExecutorTest {
     }
 
     @Test
+    fun observeMasksACodeAlreadyHandedOutWhereItReappearsOnScreen() = runTest {
+        val fake = FakeScreenPort()
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig() },
+            deviceStateProvider = sampleDeviceState(),
+            handedOutCodes = fake.notifications::consumedCodes,
+        )
+        fake.notifications.record(
+            NotificationEntry("sms-7", "com.android.mms", "ShopApp", "Your login code is 640512", postedAtMs = System.currentTimeMillis()),
+        )
+        val fill = executor.execute(
+            testCall(
+                callId = "fill-7",
+                op = "action",
+                args = buildJsonObject {
+                    put("action", "fill_verification_code")
+                    putJsonObject("params") { put("otp_id", "sms-7") }
+                },
+            ),
+        )
+        assertTrue(fill.result!!["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(listOf("640512"), fake.filledCodes)
+
+        // The field now shows the code; the next observe must not send it back.
+        fake.snapshot = sampleSnapshot().copy(
+            elements = sampleSnapshot().elements + UiElement(
+                ref = "@e2",
+                role = "edit",
+                name = "640512",
+                centerX = 500,
+                centerY = 900,
+                bounds = listOf(100, 850, 900, 950),
+                editable = true,
+                placeholder = "Code 640512",
+            ),
+            visibleTexts = listOf("Cart", "640512", "Enter code"),
+        )
+        val obs = executor.execute(testCall("obs-7", "observe"))
+        assertTrue(obs.ok)
+        val body = obs.result!!.toString()
+        assertFalse("observe must not echo a code it already handed out", body.contains("640512"))
+        assertTrue(body.contains("[otp-redacted]"))
+        assertTrue("other text is kept", body.contains("Enter code"))
+    }
+
+    /** A fake cover that records what it was asked to hide and returns a recognisable image. */
+    private class RecordingRedactor(private val result: ScreenshotPayload? = coveredShot) : ScreenshotRedactor {
+        val calls = mutableListOf<List<PixelRect>>()
+
+        override fun cover(shot: ScreenshotPayload, rects: List<PixelRect>, quality: Int): ScreenshotPayload? {
+            val _ = calls.add(rects)
+            return result
+        }
+    }
+
+    /** Fills the code from a notification, then shows [screen] (with a screenshot) to the next observe. */
+    private suspend fun observeAfterFilling(screen: ScreenSnapshot, redactor: ScreenshotRedactor): JsonObject {
+        val fake = FakeScreenPort()
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig() },
+            deviceStateProvider = sampleDeviceState(),
+            handedOutCodes = fake.notifications::consumedCodes,
+            screenshotRedactor = redactor,
+        )
+        fake.notifications.record(
+            NotificationEntry("sms-8", "com.android.mms", "ShopApp", "Your login code is 640512", postedAtMs = System.currentTimeMillis()),
+        )
+        val fill = executor.execute(
+            testCall(
+                callId = "fill-8",
+                op = "action",
+                args = buildJsonObject {
+                    put("action", "fill_verification_code")
+                    putJsonObject("params") { put("otp_id", "sms-8") }
+                },
+            ),
+        )
+        assertTrue(fill.result!!["ok"]!!.jsonPrimitive.boolean)
+        fake.snapshot = screen
+        val obs = executor.execute(testCall("obs-8", "observe", buildJsonObject { put("include_screenshot", true) }))
+        assertTrue(obs.ok)
+        return obs.result!!
+    }
+
+    private fun withCodeField(texts: List<String> = listOf("Cart", "640512")) = sampleSnapshot().copy(
+        elements = sampleSnapshot().elements + UiElement(
+            ref = "@e2",
+            role = "edit",
+            name = "640512",
+            centerX = 500,
+            centerY = 900,
+            bounds = listOf(100, 850, 900, 950),
+            editable = true,
+        ),
+        visibleTexts = texts,
+        screenshot = capturedShot,
+    )
+
+    @Test
+    fun observeCoversAHandedOutCodeInTheScreenshot() = runTest {
+        val redactor = RecordingRedactor()
+        val res = observeAfterFilling(withCodeField(), redactor)
+        assertEquals(1, redactor.calls.size)
+        assertEquals(listOf(PixelRect(32, 416, 464, 480)), redactor.calls.single())
+        assertEquals(coveredShot.dataBase64, res["screenshot"]!!.jsonObject["data_base64"]!!.jsonPrimitive.content)
+        assertTrue(res["screenshot_redacted"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, res["screenshot_omitted_reason"])
+    }
+
+    @Test
+    fun observeOmitsTheScreenshotWhenTheCodeCannotBeLocatedOrCovered() = runTest {
+        // Shown in text that no element with bounds carries.
+        val unplaced = observeAfterFilling(withCodeField(listOf("Cart", "640512", "Code 640512 sent")), RecordingRedactor())
+        assertEquals(JsonNull, unplaced["screenshot"])
+        assertEquals(OtpScreenshotGuard.OMIT_REASON, unplaced["screenshot_omitted_reason"]!!.jsonPrimitive.content)
+        assertFalse(unplaced["screenshot_redacted"]!!.jsonPrimitive.boolean)
+
+        // Located, but the image could not be covered: never sent uncovered.
+        val failed = observeAfterFilling(withCodeField(), RecordingRedactor(result = null))
+        assertEquals(JsonNull, failed["screenshot"])
+        assertEquals(OtpScreenshotGuard.OMIT_REASON, failed["screenshot_omitted_reason"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun observeReturnsTheScreenshotAsCapturedWhenNoHandedOutCodeIsOnScreen() = runTest {
+        val redactor = RecordingRedactor()
+        val res = observeAfterFilling(sampleSnapshot().copy(screenshot = capturedShot), redactor)
+        assertTrue("nothing to cover", redactor.calls.isEmpty())
+        assertEquals(capturedShot.dataBase64, res["screenshot"]!!.jsonObject["data_base64"]!!.jsonPrimitive.content)
+        assertFalse(res["screenshot_redacted"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, res["screenshot_omitted_reason"])
+    }
+
+    @Test
     fun idempotencyDeduplicatesActionRetries() = runTest {
         val fake = FakeScreenPort()
         val executor = PhoneControlExecutor(
@@ -499,6 +822,10 @@ class PhoneControlExecutorTest {
             deadlineMs = deadlineMs,
             args = args,
         )
+        /** A 1080x2400 screen sent at half size. */
+        val capturedShot = ScreenshotPayload("image/jpeg", 540, 1200, 2.0, 2.0, 4, "Y2FwdHVyZWQ=")
+        val coveredShot = ScreenshotPayload("image/jpeg", 540, 1200, 2.0, 2.0, 4, "Y292ZXJlZA==")
+
         fun sampleSnapshot() = ScreenSnapshot(
             snapshotId = "snap-1",
             displayId = 0,
