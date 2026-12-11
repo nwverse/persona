@@ -4,6 +4,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AgentMutes } from "../lib/agent-groups";
 import type { Session } from "../lib/types";
 import { personaChatOrder } from "./sidebar-persona-order";
 import { useHeldPersonaChats, type HeldPersonaChats } from "./use-held-persona-chats";
@@ -18,16 +19,17 @@ const chat = (id: string, minute: number, over: Partial<Session> = {}): Session 
   updated_at: `2026-12-11T10:${String(minute).padStart(2, "0")}:00Z`, ...over,
 } as Session);
 const assistant = { machine_id: "hub", main: "main", conversations: [] } as never;
+const mutes: AgentMutes = { spaces: [], sessions: [] };
 
 function Held({ chats, frozen, open, running, out }: { chats: Session[]; frozen: boolean; open?: string; running?: ReadonlySet<string>; out: { current: HeldPersonaChats } }) {
-  out.current = useHeldPersonaChats(chats, frozen, {}, open, running);
+  out.current = useHeldPersonaChats(chats, frozen, mutes, open, running);
   return null;
 }
 
 function order(chats: Session[], frozen: boolean, open?: string, o: { running?: ReadonlySet<string>; recentCount?: number } = {}) {
   const out = { current: { conversations: [] } as HeldPersonaChats };
   act(() => root.render(createElement(Held, { chats, frozen, open, running: o.running, out })));
-  const plan = personaChatOrder({ assistant, conversations: out.current.conversations, pendingTags: new Map(), recentCount: o.recentCount ?? 5, mutes: {}, treeRunningIds: o.running, timeOf: out.current.timeOf, kindOf: out.current.kindOf }).plan;
+  const plan = personaChatOrder({ assistant, conversations: out.current.conversations, pendingTags: new Map(), recentCount: o.recentCount ?? 5, mutes, treeRunningIds: o.running, timeOf: out.current.timeOf, kindOf: out.current.kindOf }).plan;
   return { waiting: plan.waiting, recent: plan.recent, ids: [...plan.waiting, ...plan.recent].map((c) => c.session_id) };
 }
 
