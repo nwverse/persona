@@ -238,20 +238,19 @@ func ModelGroupCardBinding(l i18n.Lang, b assistantwire.ModelBinding) string {
 	return text
 }
 
-// ModelGroupCardText formats the approval/audit summary for changing a background model group provider.
-func ModelGroupCardText(l i18n.Lang, purposeID string, beforeB, afterB assistantwire.ModelBinding, inheritedBefore bool, apiWarning string) string {
-	before := ModelGroupCardBinding(l, beforeB)
-	after := ModelGroupCardBinding(l, afterB)
-	if inheritedBefore {
-		before += " (" + i18n.T(l, "assistant-settings_tool.model_group_inherited") + ")"
-	} else {
-		before += " (" + i18n.T(l, "assistant-settings_tool.model_group_explicit") + ")"
+// ModelGroupCardText formats the approval summary for changing or clearing a model group override.
+func ModelGroupCardText(l i18n.Lang, purposeID string, beforeB, afterB assistantwire.ModelBinding, inheritedBefore, inheritedAfter bool, apiWarning string) string {
+	describe := func(b assistantwire.ModelBinding, inherited bool) string {
+		source := "assistant-settings_tool.model_group_explicit"
+		if inherited {
+			source = "assistant-settings_tool.model_group_inherited"
+		}
+		return ModelGroupCardBinding(l, b) + " (" + i18n.T(l, source) + ")"
 	}
-	after += " (" + i18n.T(l, "assistant-settings_tool.model_group_explicit") + ")"
 	text := i18n.T(l, "assistant-settings_tool.change_model_group_provider", i18n.Args{
 		"purpose": PurposeName(l, purposeID) + " (" + ModelKey(purposeID) + ")",
-		"before":  before,
-		"after":   after,
+		"before":  describe(beforeB, inheritedBefore),
+		"after":   describe(afterB, inheritedAfter),
 	})
 	if apiWarning != "" {
 		text += "\n\n" + i18n.T(l, "assistant-models.claude_api_warning")

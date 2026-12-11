@@ -479,17 +479,15 @@ func (c *Component) ModelConfigRoutes() {
 				return
 			}
 		}
-		base, _, err := c.ModelBaseline(ctx, p)
+		effective, err := c.ResolveModelEdit(ctx, p, b)
 		if err != nil {
-			apierr.Write(w, 500, err)
-			return
-		}
-		effective := EffectiveModel(p, base, b)
-		if body, err := c.TriageInUse(ctx, id, effective); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		} else if body != nil { // plugins that need it are on
-			apierr.WriteBody(w, http.StatusUnprocessableEntity, body)
+			if !c.writeTriageError(ctx, w, err) {
+				status := http.StatusInternalServerError
+				if ExternalProvider(effective.Provider) {
+					status = http.StatusBadRequest
+				}
+				apierr.Write(w, status, err)
+			}
 			return
 		}
 		if in.Effort != nil && string(in.Effort) != "null" && p.Kind == "api" {
