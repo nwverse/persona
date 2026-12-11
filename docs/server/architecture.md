@@ -2236,6 +2236,19 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the database ones included, are its own, on a fixture with the parts of the root's database kit they use; the root's
   `owndb_test.go` keeps that kit, which its other tests share, and the second database's name test, which reads
   `ownDatabaseName` through `hooks.go` because the legacy name it checks is registered for that path only.
+- **The calls going on now** are `assistant/livecalls` (#7891, #21320): which of the owner's devices is on a call, the
+  conversation it talks in and since when (`docs/assistant/voice.md` "Calls going on now"), with the registry's routes
+  (the list, the voice extension's reports and ends, another device's end), the review meeting's call the urgent calls
+  register, and the sweep that tells the apps of a call no longer reported. `live_calls.go` moved with the codemod
+  (`server/scripts/assistant_extract/livecalls.map` has the replay command and the hand edits). Its one state is the
+  registry: the `Service`'s `calls` keeps its name, its type being the root's alias of the component's `Calls`, which
+  `New` is handed, so the `Service` gains no field and `service.go` is not edited. The root makes it at each use through
+  `s.liveCallsOf()` (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the
+  `Host` asks only for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`,
+  where the hub's `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`.
+  `service.go` and `urgentcall_wire.go` compile unchanged through one-line forwarders in the wire file. The root's
+  `TestLiveReviewCall` answers a review call through the urgent calls' state route on a whole `Service` and reads the
+  registry through `hooks.go`; the registry and the routes are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
