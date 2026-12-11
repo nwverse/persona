@@ -88,6 +88,10 @@ tap or type while a task runs. It is off by default and needs the app's accessib
 - Each relay call runs with the hub's deadline (`timeout` past it) and a relay cancel ends it (`cancelled`). Ops are
   `device_state`, `observe`, `action`, `session` and `otp_consume`; `control/PhoneControlExecutor` runs them on the
   default display only (foreground mode).
+- `tap` with a ref clicks a native element through accessibility (`ACTION_CLICK` on it or its nearest clickable
+  ancestor). An element of a web page (under an `android.webkit.WebView` node: Chrome, app WebViews) gets a tap gesture
+  at the center of its visible part instead: Chrome reports `ACTION_CLICK` on page content as done without the page
+  seeing any event (`tapRoute` in `control/AndroidScreenController`).
 - A running task holds a keep-alive lease: the app keeps the hub connection's foreground service while it runs. When the
   hub goes away the task is paused at once, and ended on the phone if the hub stays away for 40 s.
 - While a task runs, `control/TaskStatusOverlay` shows a small capsule at the right edge (a window of the accessibility
