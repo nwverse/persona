@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // kiroAccounts is a gateway with Kiro credit accounts, a disabled one with only its compact summary, a quarantined
@@ -116,6 +117,53 @@ func TestReasonOf(t *testing.T) {
 		if got := reasonOf(in); got != want {
 			t.Errorf("%q → %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestInventoryAccountModelAvailability(t *testing.T) {
+	var raw relayAccount
+	err := json.Unmarshal([]byte(`{
+		"id":"a1","provider":"claude","status":"active","schedulable":true,
+		"model_availability":[
+			{"model":" target-model ","selectable":false,"state":"cooldown","capability":"supported",
+			 "reason":"five_hour: upstream free text must not pass","cooldown_until":"2026-12-11T13:00:00Z",
+			 "available_at":"2026-12-11T13:05:00Z","checked_at":"2026-12-11T12:00:00Z","stale":true,
+			 "public_models":["target-model-high","target-model-high"]},
+			{"model":"other-model","selectable":"yes","state":"available"}
+		]}`), &raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := inventoryAccount(raw, relayEntry{}, false)
+	if len(got.ModelAvailability) != 2 {
+		t.Fatalf("model availability = %+v, want two entries", got.ModelAvailability)
+	}
+	first := got.ModelAvailability[0]
+	if first.Model != "target-model" || first.Selectable != "no" || first.State != "cooldown" || first.Capability != "supported" ||
+		first.Reason != "five_hour" || !first.Stale || len(first.PublicModels) != 1 || first.PublicModels[0] != "target-model-high" {
+		t.Errorf("first model answer = %+v", first)
+	}
+	at := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	if !first.CooldownUntil.Equal(at) || !first.AvailableAt.Equal(at.Add(5*time.Minute)) || !first.CheckedAt.Equal(at.Add(-time.Hour)) {
+		t.Errorf("model times = %v / %v / %v", first.CooldownUntil, first.AvailableAt, first.CheckedAt)
+	}
+	if got.ModelAvailability[1].Selectable != "yes" || got.ModelAvailability[1].State != "available" {
+		t.Errorf("second model answer = %+v", got.ModelAvailability[1])
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "upstream free text") {
+		t.Errorf("model reason free text leaked: %s", encoded)
+	}
+
+	var legacy relayAccount
+	if err := json.Unmarshal([]byte(`{"id":"a2","provider":"claude","status":"active"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if got := inventoryAccount(legacy, relayEntry{}, false); got.ModelAvailability != nil {
+		t.Errorf("legacy account model availability = %+v, want nil", got.ModelAvailability)
 	}
 }
 

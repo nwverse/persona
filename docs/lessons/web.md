@@ -2127,6 +2127,17 @@ branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run
 with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
 written.
 
+## A signed URL on screen may only move forward; one failed face load is not final (#29512)
+
+`useSignedURL` used to return the shared cache's URL while it was fresh and otherwise the first URL the hook had signed.
+A picture that stays on screen for minutes (the assistant's face in the sidebar and on the main conversation's row)
+showed the newer URL another copy of the same file had just signed, and on a later render went back to its own first
+one, expired by then. Signed answers are `private, no-store`, so the browser fetched it again, the hub answered 401,
+and the face fell back to the dumpling until the page reloaded. A hook that hands out signed URLs keeps the newest one
+it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
+and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
+short lives in a shot run); without it, the web takes the blob path and never meets this.
+
 ## A verdict on the session row reaches only the latest turn (#27007)
 
 The hub classifies a failed turn on the session row (`turn_error_kind`, `turn_error_resets_at`), and the chat draws that

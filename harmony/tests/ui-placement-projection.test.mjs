@@ -13,8 +13,9 @@ registerHooks({
   }
 });
 
-const { projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
-const { conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows } =
+const { nativeActionOrder, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
+  conversationPlacementPatch, conversationPlacementReset, conversationPlacementRows } =
   await import('../entry/src/main/ets/core/ConversationPlacements.ts');
 const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/ui-placements/upgrades.json', import.meta.url), 'utf8'));
 const tasks = 'core/conversation.tasks';
@@ -209,4 +210,99 @@ test('layout settings retain acknowledged values during saves and downgrade', ()
   assert.equal(conflict.visibility, 'hidden');
   assert.ok(conflict.canEdit && conflict.canRestore);
   assert.equal(conversationHeaderRows(read, 'regular', 'ready').length, 5);
+});
+
+const footerID = 'core/message.footer', composerID = 'core/composer.actions';
+const copy = 'core/message.copy', useContext = 'core/message.use-as-context';
+const translate = 'core/message.translate', usage = 'core/message.turn-usage';
+const attach = 'core/composer.open-attachments', model = 'core/composer.model', local = 'core/composer.attach-local';
+const bound = (id, visibility) => ({ id, visibility, binding: { hosts: ['web', 'harmony'] } });
+const nativeRecommendation = {
+  digest: 'phase-4',
+  baseline: [
+    { scope: 'global', region_id: footerID, entries: [
+      bound(copy, 'pinned'), bound(translate, 'pinned'), bound(usage, 'pinned'), bound(useContext, 'more'),
+      { id: 'core/message.delete', visibility: 'more', binding: { hosts: ['web'] } },
+    ] },
+    { scope: 'harmony:compact', region_id: footerID, entries: [{ id: copy, visibility: 'more' }] },
+    { scope: 'harmony:regular', region_id: footerID, entries: [{ id: copy, visibility: 'more' }] },
+    { scope: 'global', region_id: composerID, entries: [
+      bound(attach, 'pinned'), bound(model, 'pinned'), bound(local, 'more'),
+      { id: 'core/composer.send', visibility: 'hidden', binding: { hosts: ['harmony'] } },
+    ] },
+  ],
+};
+const nativeRead = (baseline = nativeRecommendation.baseline, overrides = []) =>
+  ({ layout: { ...headerRead().layout, baseline, overrides }, recommendation: nativeRecommendation });
+const placement = (scope, region_id, entries, order) => ({ scope, region_id, entries, order });
+
+test('fresh, upgraded and old Hubs retain native menu positions and existing tools', () => {
+  for (const factor of ['compact', 'regular']) {
+    for (const read of [undefined, nativeRead([]), nativeRead()]) {
+      const messages = conversationActionLayout(read, factor, 'messages');
+      assert.equal(messages.visibility.get(copy), 'more');
+      assert.deepEqual([...messages.visibility].filter(([, position]) => position === 'pinned').map(([id]) => id),
+        [translate, usage]);
+      assert.ok(!messages.visibility.has('core/message.delete'));
+
+      const composer = conversationActionLayout(read, factor, 'composer');
+      assert.equal(composer.visibility.get(attach), 'pinned');
+      assert.equal(composer.visibility.get(local), 'more');
+      assert.ok(!composer.visibility.has('core/composer.send'));
+    }
+  }
+});
+
+test('a binding adopted on top of an older Web pin keeps the shortcut in the native menu until explicitly pinned', () => {
+  const read = nativeRead(nativeRecommendation.baseline.filter(bucket => bucket.scope === 'global'));
+  assert.equal(conversationActionLayout(read, 'compact', 'messages').visibility.get(copy), 'more');
+  read.layout.overrides.push(placement('harmony:regular', footerID, [{ id: copy, visibility: 'pinned' }]));
+  assert.equal(conversationActionLayout(read, 'regular', 'messages').visibility.get(copy), 'pinned');
+  assert.equal(conversationActionLayout(read, 'compact', 'messages').visibility.get(copy), 'more');
+  assert.equal(conversationPlacementRows(read, 'regular', 'ready', 'messages').find(row => row.id === copy).visibility, 'pinned');
+  assert.equal(conversationPlacementRows(read, 'regular', 'ready', 'composer').find(row => row.id === attach).visibility, 'pinned');
+});
+
+test('the native order applies scoped order leaves without moving host-owned slots', () => {
+  const read = nativeRead(undefined, [
+    placement('harmony:compact', footerID, [{ id: copy, visibility: 'pinned' }], [useContext, copy]),
+    placement('harmony:regular', composerID, [{ id: attach, visibility: 'hidden' }], [model, attach]),
+    placement('ios:regular', footerID, [{ id: copy, visibility: 'hidden' }], [useContext, copy]),
+  ]);
+  const messageSlots = [copy, 'read-aloud', useContext];
+  assert.deepEqual(nativeActionOrder(messageSlots, conversationActionLayout(read, 'compact', 'messages')),
+    [useContext, 'read-aloud', copy]);
+  assert.deepEqual(nativeActionOrder(messageSlots, conversationActionLayout(read, 'regular', 'messages')), messageSlots);
+  const composerSlots = [attach, 'send', model];
+  assert.deepEqual(nativeActionOrder(composerSlots, conversationActionLayout(read, 'regular', 'composer')),
+    [model, 'send', attach]);
+  assert.deepEqual(nativeActionOrder(composerSlots, conversationActionLayout(read, 'compact', 'composer')), composerSlots);
+  assert.equal(conversationActionLayout(read, 'regular', 'composer').visibility.get(attach), 'hidden');
+});
+
+test('the first edit and section reset use only the registered region and current window scope', () => {
+  for (const [form, section, region, id, position] of [
+    ['compact', 'messages', footerID, copy, 'hidden'],
+    ['regular', 'composer', composerID, local, 'pinned'],
+  ]) {
+    const read = nativeRead([]);
+    const target = { scope: 'harmony:' + form, region_id: region, id };
+    const edit = conversationPlacementPatch(read, form, section, id, position);
+    assert.deepEqual(edit.operations, [
+      { op: 'adopt_recommendation', revision: read.layout.revision, recommendation_digest: nativeRecommendation.digest,
+        confirmed: [{ target, leaf: 'binding' }] },
+      { op: 'set_visibility', target, visibility: position },
+    ]);
+    assert.equal(conversationPlacementReset(read, form, section), undefined);
+    read.layout.overrides.push(placement(target.scope, region, [{ id, visibility: position }], [id, 'core/future']));
+    assert.deepEqual(conversationPlacementReset(read, form, section).operations, [
+      { op: 'clear_override', target, leaf: 'visibility' },
+      { op: 'clear_override', target, leaf: 'order' },
+    ]);
+    assert.equal(conversationPlacementReset(read, form === 'compact' ? 'regular' : 'compact', section), undefined);
+    for (const status of ['legacy', 'unavailable']) {
+      assert.ok(conversationPlacementRows(read, form, status, section).every(row => !row.canEdit && !row.canRestore));
+    }
+  }
+  assert.equal(conversationPlacementPatch(nativeRead(), 'compact', 'composer', 'core/composer.send', 'hidden'), undefined);
 });

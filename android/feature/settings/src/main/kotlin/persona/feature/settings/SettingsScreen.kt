@@ -734,10 +734,17 @@ private fun SettingsPageContent(
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             services.uiPlacements?.let { editor ->
-                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor) }
+                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor, collapsible = true) }
+                item("message-footer-placement") { MessagePlacementSettings(editor) }
+                item("composer-tools-placement") { ComposerPlacementSettings(editor) }
             }
             item("saved-prompt-placement") {
-                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current))
+                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current), collapsible = true)
+            }
+            services.uiPlacements?.let { editor ->
+                secondaryPlacementGroups.forEach { group ->
+                    item(key = group.title) { SecondaryPagePlacementSettings(editor, group) }
+                }
             }
             item { deviceFeedback() }
         }

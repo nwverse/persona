@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,7 +76,7 @@ type updateRecord struct {
 	Commit      string                    `json:"commit,omitempty"`
 	Backup      *update.DevelopmentBackup `json:"backup,omitempty"`
 	// Layers is the status layers' result at the end of this update (one entry per hub, manager and computer).
-	Layers []updatelayers.Summary `json:"layers,omitempty"`
+	Layers []assistantwire.UpdateLayerSummary `json:"layers,omitempty"`
 }
 
 // updateSettings are kept in Postgres (settings hub_update).
@@ -155,7 +156,7 @@ type updater struct {
 	layerSince  updatelayers.Since
 	layerEpoch  string
 	layerRev    int
-	lastLayers  updatelayers.Layers
+	lastLayers  assistantwire.UpdateLayers
 	blocked     error  // why release cannot be installed here (unreplaced), as of when it was read; nil when it can
 	newestImage string // a Docker hub: the newest release tag of its image
 	lastCheck   time.Time
@@ -959,7 +960,7 @@ type updateView struct {
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
 	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
 	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
-	Layers *updatelayers.RedactedLayers `json:"layers,omitempty"`
+	Layers *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
 
 	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
 	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
@@ -1011,7 +1012,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.DevelopmentProgress = &progress
 	}
 	v.Source = "release"
-	rl := u.layersLocked(time.Now(), managers, nodes).Redacted()
+	rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
 	v.Layers = &rl
 	v.Backup = u.settings.DevelopmentBackup
 	dv := &developmentView{Configured: u.developmentAvailable(), Branch: "main", CurrentCommit: u.h.build.Commit,

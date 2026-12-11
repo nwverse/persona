@@ -3,9 +3,9 @@ import XCTest
 /// The composer's model button is drawn in a view graph of its own (`ComposerModesMenu` in a `MenuIsland`, #29052), which
 /// holds the traits the page hands down, and with them the page's environment as it was when the island appeared: what
 /// the page changes on the composer later reaches it only as the island's root carries it. Disabled while the
-/// conversation cannot take a message (a view-only session, its manager offline), enabled again once it can, also in a
-/// chat opened while it could not and left a moment meanwhile, and in the style's font design (Clay's rounded words; the
-/// button's width and the screenshot say it).
+/// conversation cannot take a message (a view-only session or its manager offline) and enabled again once it can.
+/// A chat opened view-only recovers after a trip to the Home Screen, and a chat opened offline recovers in place.
+/// The button also draws the style's font design (Clay's rounded words, checked by its width and screenshot).
 /// Against scripts/mock/mock_hub.py with the default managers (`m-3fa21c` has the MacBook; `/mock/session_send`,
 /// `/mock/manager_online`):
 ///   PORT=<port> MOCK_AGENTS=1 python3 scripts/mock/mock_hub.py &
@@ -117,9 +117,7 @@ final class ComposerModelButtonTests: XCTestCase {
         return modes
     }
 
-    /// Out of the app and back, as the user leaves it a moment: on the way the island takes its traits again, and the
-    /// page's environment with them, while the chat still cannot take messages; back in front the app connects again and
-    /// reads the manager list.
+    /// Backgrounding a view-only chat makes the island take its traits and the page's disabled environment again.
     @MainActor private func leaveAndComeBack() {
         XCUIDevice.shared.press(.home)
         sleep(3)
@@ -189,23 +187,29 @@ final class ComposerModelButtonTests: XCTestCase {
         clearDraft()
     }
 
-    // Opened while its manager is offline, the model button is disabled, and enabled once the manager is back. The chat
-    // learns that from the manager list, which the app reads again when it connects: here as it comes back to the front
-    // after the user left it a moment (against the mock, the `managers` event alone did not have it read the list again).
+    // A chat opened while its manager is offline recovers in place when the managers push refreshes the roster.
     @MainActor func testAChatOpenedWhileItsManagerIsOfflineEnablesTheModelButtonLater() {
         leaveDraft()
         mock("manager_online?id=\(Self.work)&online=0")
         let modes = reopenWithDraft()
+        let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
+        let offlineNote = app.descendants(matching: .any)["manager-offline-note"].firstMatch
         let disabled = becomes(modes, enabled: false, within: 15)
         keep("opened-manager-offline")
         XCTAssertTrue(disabled, "the model button of a chat opened while its manager is offline is disabled")
+        XCTAssertTrue(offlineNote.waitForExistence(timeout: 15), "the chat shows its manager's offline note")
+
         mock("manager_online?id=\(Self.work)&online=1")
-        leaveAndComeBack()
-        let enabled = becomes(modes, enabled: true, within: 20)
+        let enabled = NSPredicate(format: "exists == true AND isEnabled == true")
+        let recovered = XCTWaiter().wait(for: [
+            XCTNSPredicateExpectation(predicate: enabled, object: modes),
+            XCTNSPredicateExpectation(predicate: enabled, object: field),
+            XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: offlineNote)
+        ], timeout: 20)
         keep("opened-manager-offline-then-back")
-        let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
         print("TRUTH composer model button, opened with the manager offline, then back: \(modes.isEnabled ? "enabled" : "disabled") (the field: \(field.isEnabled ? "enabled" : "disabled"))")
-        XCTAssertTrue(enabled, "enabled once the manager is back")
+        XCTAssertEqual(recovered, .completed,
+                       "the model button and field are enabled and the offline note is gone:\n\(app.debugDescription)")
         clearDraft()
     }
 

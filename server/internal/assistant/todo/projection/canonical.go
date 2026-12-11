@@ -70,6 +70,28 @@ func (r *reading) unsettledStop() (stop *run, unread, ok bool) {
 	return stop, unread, true
 }
 
+// awaitsUserCheck reads an open to-do held for review (needs_review) whose supervisor accepted it and left it to the
+// owner to verify (user_check), with none of its own runs or its bound external run live now. The state table puts it
+// in pending_review, which the list otherwise reads as Persona working; nothing works on it, so it reads as finished
+// work the way a stopped or finished external run does, calm and out of Needs you (#15680, #29491). at is when it was
+// accepted. Later work on it that is live again (a run that works, starts, runs in the background or asks) keeps the
+// working reading. Canonical runs carry no kind, so each is read off its session here, as unsettledStop does.
+func (r *reading) awaitsUserCheck() (at time.Time, ok bool) {
+	f, state := r.f, r.f.Canonical
+	review := latestReview(f.Supervision)
+	if state.Lifecycle != "open" || state.Section != "pending_review" || reviewState(f) != reviewUserCheck ||
+		review == nil || review.Verdict != reviewAccepted || externalRunActive(f) {
+		return time.Time{}, false
+	}
+	for _, rn := range r.runs {
+		switch runReading(rn, r.now) {
+		case runRunning, runPersona, runStarting, runBackground, runAsks:
+			return time.Time{}, false
+		}
+	}
+	return cmp.Or(review.At, f.Supervision.UpdatedAt), true
+}
+
 func (r *reading) canonicalPlace() placement {
 	f, state := r.f, r.f.Canonical
 	section := string(state.Section)
@@ -82,6 +104,8 @@ func (r *reading) canonicalPlace() placement {
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	stop, stopUnread, stopped := r.unsettledStop()
 	stopSeen := stop != nil && r.seenSince(stop.since())
+	checkAt, userCheck := r.awaitsUserCheck()
+	checkSeen := userCheck && r.seenSince(checkAt)
 	switch {
 	case state.Lifecycle == "open" && r.blockedAsk() != nil: // its answer refused: the owner's again, whatever state says (#25490)
 		section = "needs_you"
@@ -94,6 +118,11 @@ func (r *reading) canonicalPlace() placement {
 		section = "working"
 	case externalDone:
 		if !externalSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
+			section = "pending_review"
+		}
+	case userCheck: // accepted, left to the owner to verify: finished work, never Persona working (#29491)
+		section = "todo"
+		if !checkSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
 			section = "pending_review"
 		}
 	case stopped: // read as its runs, the way a finished external run is (#27083)
@@ -112,8 +141,37 @@ func (r *reading) canonicalPlace() placement {
 			section, ledger = "waiting", f.ledgerWait()
 		}
 	}
+	var stepCount *assistantwire.TodoStepCount
+	if len(f.Steps) > 0 {
+		stepCount = &assistantwire.TodoStepCount{Total: len(f.Steps)}
+		for i := range f.Steps {
+			if f.Steps[i].closed() {
+				stepCount.Done++
+			}
+		}
+	}
+	// Personal verification is finished work to inspect calmly, not Persona still working. The generic
+	// pending_review translation is for supervisor review; preserve live later work and the ordinary
+	// pending-review path, but let user_check use the same finished placement as the legacy projection.
+	if section == "pending_review" && reviewState(f) == reviewUserCheck && !r.canonicalLocalRunActive() && !externalRunActive(f) {
+		if p, ok := r.finishedRecent(); ok {
+			p.boardSection = section
+			p.Steps = stepCount
+			if p.Reason == assistantwire.TodoReasonFinishedRecent {
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+			r.canonicalStepRollup(&p, false) // a working or waiting step still leads a parent row
+			return p
+		}
+		if p, ok := r.finishedSeen(); ok {
+			p.boardSection = "todo"
+			p.Steps = stepCount
+			r.canonicalStepRollup(&p, true)
+			return p
+		}
+	}
 	display := canonicalListSections[section]
-	if (externalDone || stopped) && section == "pending_review" {
+	if (externalDone || stopped || userCheck) && section == "pending_review" {
 		display.phase, display.section, display.reason = assistantwire.TodoPhaseReady,
 			assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen
 	}
@@ -124,14 +182,7 @@ func (r *reading) canonicalPlace() placement {
 		p.CanWait = true
 		p.boardSection = "needs_you"
 	}
-	if len(f.Steps) > 0 {
-		p.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
-		for i := range f.Steps {
-			if f.Steps[i].closed() {
-				p.Steps.Done++
-			}
-		}
-	}
+	p.Steps = stepCount
 	if state.ExecutionState == "start_failed" && (f.Superseded || f.cancelledStart()) && section != "cancelled" {
 		at := r.completionTime()
 		p.Phase = assistantwire.TodoPhaseDone
@@ -193,6 +244,13 @@ func (r *reading) canonicalPlace() placement {
 				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
 			}
 			r.canonicalStepRollup(&p, false) // a step that works or waits still leads it
+		case userCheck:
+			p.Line, p.Since, p.Seen = line(assistantwire.TodoLineKeyAccepted), utc(checkAt), checkSeen
+			if checkSeen {
+				p.Reason = assistantwire.TodoReasonFinishedRecent
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+			r.canonicalStepRollup(&p, false)
 		default:
 			p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(f))
 		}
@@ -234,6 +292,9 @@ func (r *reading) canonicalPlace() placement {
 			r.externalRunEndLine(&p)
 		case stop != nil:
 			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(stop.since()), true
+			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
+		case userCheck:
+			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(checkAt), true
 			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
 		}
 	}

@@ -996,7 +996,7 @@ func (s *Service) replaceQueuedSupervise(to string, msg relayMsg) bool {
 	}
 	for i := range q {
 		if q[i].Tool == superviseTool && (i > 0 || !b.draining[to]) {
-			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_presence.go)
+			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
 			if signals, structured := decodeDigestSignals(msg.Signals); structured {
 				ackSupervisePendingLocked(b.st.SupervisePending, signals)
 				if len(b.st.SupervisePending) == 0 {

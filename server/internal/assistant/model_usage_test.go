@@ -146,7 +146,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	s.models().PurposeHealthState().Mu.Lock()
 	delete(s.models().PurposeHealthState().Entries, key)
 	s.models().PurposeHealthState().Mu.Unlock()
-	normalCtx, cancel := context.WithTimeout(ctx, infoTagTurnTimeout)
+	normalCtx, cancel := context.WithTimeout(ctx, *infoTagTurnTimeout)
 	_, err = s.models().PurposeModel(models.PurposeInfoTag).Complete(normalCtx, "", "normal", 16)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {

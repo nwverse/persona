@@ -65,6 +65,8 @@
 
     <application>
         <receiver android:name=".PhoneConfirmationReceiver" android:exported="false" />
+        <!-- Take over / Stop on the remote screen control notification (PhoneControlNotifications). -->
+        <receiver android:name=".control.PhoneControlNotificationReceiver" android:exported="false" />
 
         <!-- Remote screen control (phone_control): off until the person enables it in Android's accessibility settings,
              and idle while the Remote screen control switch is off. -->

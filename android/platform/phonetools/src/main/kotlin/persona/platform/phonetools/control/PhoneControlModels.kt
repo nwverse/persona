@@ -158,6 +158,18 @@ data class SafetyGateConfig(
     fun toJson(): JsonObject = toContract().toWire()
 }
 
+/**
+ * Where a handover stands (`handover_phase` in `overlay_control`): the task asked for the person
+ * ([PENDING_ATTENTION]), the person handles it in place with the status capsule ([INLINE]), or on the full screen with
+ * Persona's assistant overlay out of the way ([FULLSCREEN]). Names match the persona-phone extension.
+ */
+enum class HandoverPhase(val wire: String) {
+    NONE(""),
+    PENDING_ATTENTION("pending_attention"),
+    INLINE("inline"),
+    FULLSCREEN("fullscreen"),
+}
+
 /** What the person on the phone asked for during a task (`overlay_control` in results). */
 data class OverlayControlState(
     val taskId: String? = null,
@@ -166,6 +178,7 @@ data class OverlayControlState(
     val stopRequested: Boolean = false,
     val resumedFromPhone: Boolean = false,
     val userCancelled: Boolean = false,
+    val handoverPhase: HandoverPhase = HandoverPhase.NONE,
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("paused", paused)
@@ -174,6 +187,9 @@ data class OverlayControlState(
         put("resumed_from_phone", resumedFromPhone)
         if (userCancelled) {
             put("user_cancelled", true)
+        }
+        if (handoverPhase != HandoverPhase.NONE) {
+            put("handover_phase", handoverPhase.wire)
         }
     }
 }

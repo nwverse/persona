@@ -36,6 +36,7 @@ export function CollapseButton({ collapsed, chord, size = "md", onToggle }: { co
     if (el && !el.closest("[inert]") && takeFocusHandoff()) el.focus({ preventScroll: true });
   });
   return (
+    // ui-placement-ok: keeps sidebar collapse and reopen reachable
     <button
       ref={self}
       type="button"
@@ -122,6 +123,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
       <div className="mt-1 flex flex-col items-center gap-0.5">
         <AssistantSwitcher compact phase={phase} online={online} total={total} route={route} settingsInSidebar={list.top.some((p) => p.k === "settings")} />
         {!hideCollapse && headerPlacement.showSearch && (
+          // ui-placement-ok: projected search on the collapsed sidebar
           <button type="button" data-ui-placement={NAV_SEARCH_CHATS} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} (${jumpHint(bindings)})`} className={cx(RAIL_ITEM, "mt-1 text-ink-3 hover:bg-hover hover:text-ink")}>
             <Icon name="search" size={15} stroke={1.8} />
           </button>
@@ -154,6 +156,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
         )),
         ])}
         {more.length > 0 && (
+          // ui-placement-ok: keeps tucked pages reachable on the collapsed sidebar
           <button
             type="button"
             onClick={(e) => setMoreMenu(moreMenu ? null : e.currentTarget)}
@@ -167,11 +170,14 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
             {more.some((p) => p.badge !== undefined) && <span aria-hidden className={cx("absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-canvas", DOT_CLASS[more.find((p) => p.badge !== undefined)!.badgeTone ?? "accent"])} />}
           </button>
         )}
-        {moreMenu && <Menu anchor={moreMenu} onClose={() => setMoreMenu(null)} width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey)} />}
+        {moreMenu &&
+          // ui-placement-ok: lists the tucked pages on the collapsed sidebar
+          <Menu anchor={moreMenu} onClose={() => setMoreMenu(null)} width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey)} />}
       </nav>
       {/* what a module keeps live away from its page (a voice call, #20622) */}
       <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
+      {/* ui-placement-ok: starts an Agent from the rail footer */}
       <button type="button" onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
         <Icon name="plus" size={15} stroke={1.8} />
       </button>

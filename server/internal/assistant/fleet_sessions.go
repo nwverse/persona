@@ -189,7 +189,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.reconnectedTurnEnd(machine, sess, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
-	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
+	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}

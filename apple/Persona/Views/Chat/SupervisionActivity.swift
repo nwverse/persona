@@ -130,7 +130,7 @@ nonisolated final class SupervisionActivity: Sendable {
     private static let header = try! NSRegularExpression(pattern: #"^📋 督办：你派出去的任务有 (\d+) 个要你处理$"#) // i18n-ignore
     private static let intro = "（这是 Persona 的督办消息，不是用户发的。" // i18n-ignore
     private static let marker = try! NSRegularExpression(pattern: #"^<persona-supervision level="(?:info|triage|user)"\s*/>$"#)
-    private static let entry = try! NSRegularExpression(pattern: #"^(?<index>\d+)\. (?:任务)?「(?<title>.+?)」（(?:(?<id>[\w:-]+)，)?signal=(?<signal>[a-z][a-z0-9_]*)(?:\+report)?(?:，链接 (?<url>[^\s，]+?))?(?:，来源对话：(?:「(?<originTitle>.*?)」（(?<namedOrigin>[\w.:-]+)）|(?<origin>[\w.:-]+))(?:，链接 (?<originURL>[^\s，]+?))?)?）：(?<reason>.*)$"#) // i18n-ignore
+    private static let entry = try! NSRegularExpression(pattern: #"^(?<index>\d+)\. (?:任务)?「(?<title>.+?)」（(?:(?<id>[\w:-]+)，)?signal=(?<signal>[a-z][a-z0-9_]*)(?:\+report)?(?:，audience=[a-z_]+)?(?:，链接 (?<url>[^\s，]+?))?(?:，来源对话：(?:「(?<originTitle>.*?)」（(?<namedOrigin>[\w.:-]+)）|(?<origin>[\w.:-]+))(?:，链接 (?<originURL>[^\s，]+?))?)?）：(?<reason>.*)$"#) // i18n-ignore
     private static let agent = try! NSRegularExpression(pattern: #"(?:；在 (?<machine>[^；\n]+?))?(?: session_id=(?<session>[\w.:-]+))?(?:；已返工 \d+ 轮)?$"#) // i18n-ignore
     private static let estimate = try! NSRegularExpression(pattern: #"预估 (\d+) 分钟|\bexpected (\d+) minutes?\b|見積もりは (\d+) 分"#) // i18n-ignore
     private static let promptMarkers = try! NSRegularExpression(pattern: #"(?m)^<persona-supervision(?:-round)?(?: [^>\n]+)?\s*/>$"#)

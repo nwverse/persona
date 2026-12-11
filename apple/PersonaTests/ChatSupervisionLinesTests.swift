@@ -92,6 +92,30 @@ import Testing
         #expect(SupervisionActivity.parse(incomplete) == nil)
     }
 
+    /// #29360 puts the task's audience between the signal and the links. It is routing metadata for the model, not shown.
+    @Test func readsTaskLinesThatCarryAnAudience() throws {
+        // As server/internal/assistant/testdata/prompts/estimate_due.en.golden renders it.
+        let estimate = """
+        📋 督办：你派出去的任务有 1 个要你处理
+        （这是 Persona 的督办消息，不是用户发的。）
+        <persona-supervision level="triage" />
+
+        1. 任务「Example task」（todo_example，signal=estimate_due，audience=autonomous）：（The automatic estimate reached its review point: expected 30 minutes; 30 minutes have elapsed since dispatch or the last estimate change. This is a review cue, not an overdue judgment.
+        ）
+           验收标准用 todo_get 取原文
+           最初的要求（2026-11-03 用户原话）：please fix the login crash before Friday
+        """ // i18n-ignore: synthetic hub envelope
+        let task = try #require(SupervisionActivity.parse(estimate)?.first)
+        #expect(task.id == "todo_example" && task.title == "Example task" && task.signal == "estimate_due")
+        #expect(task.estimatedMinutes == 30)
+        #expect(task.sections.isEmpty)
+
+        let withAudience = review.replacingOccurrences(of: "signal=review+report，", with: "signal=review+report，audience=human，")
+        #expect(withAudience != review)
+        let plain = try #require(SupervisionActivity.parse(review))
+        #expect(SupervisionActivity.parse(withAudience) == plain)
+    }
+
     @Test func quietRoundIsOneLineAndExpansionRestoresOriginalInputAndAnswer() {
         var call = item(2, kind: .toolUse)
         call.toolName = "supervision_finish"

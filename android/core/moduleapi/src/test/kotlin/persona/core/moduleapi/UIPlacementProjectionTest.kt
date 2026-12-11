@@ -17,6 +17,7 @@ import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementLayout
 import persona.core.contracts.generated.UIPlacementLeaf
+import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementScope
@@ -134,4 +135,39 @@ class UIPlacementProjectionTest {
         assertEquals(UIPlacementScope("android:compact"), visibility.target.scope)
         assertEquals(UIPlacementLeaf.Binding, adoption.confirmed.single().leaf)
     }
+    @Test fun aFirstMoveAdoptsOnlyItsTwoAndroidBindingsAndKeepsNativeUnrankedPositions() {
+        val input = snapshot(androidCase, "before")
+        val empty = input.copy(layout = input.layout.copy(baseline = emptyList(), overrides = emptyList()))
+        val operations = requireNotNull(empty.moveBefore(region, UIPlacementFormFactor.Compact, links, find))
+            .patch(empty).operations
+        val adoption = operations.first() as UIPlacementAdoptRecommendation
+        val move = operations.last() as UIPlacementMoveBefore
+        assertEquals(input.layout.revision, adoption.revision)
+        assertEquals(input.recommendation.digest, adoption.recommendationDigest)
+        assertEquals(listOf(links, find), adoption.confirmed.map { it.target.id })
+        assertTrue(adoption.confirmed.all { it.leaf == UIPlacementLeaf.Binding && it.target.scope.raw == "android:compact" })
+        assertEquals(links, move.target.id)
+        assertEquals(find, move.beforeId)
+
+        val compact = UIPlacementFormFactor.Compact
+        val ordered = input.copy(layout = input.layout.copy(overrides = input.layout.overrides.filter { it.scope != compact.clientScope } +
+            UIPlacementBucket(compact.clientScope, region.id, order = listOf(links, find))))
+        val notRegistered = UIPlacementID("core/conversation.back")
+        assertEquals(listOf(links, notRegistered, find),
+            ordered.project(region, compact).order(listOf(find, notRegistered, links)) { it })
+    }
+
+    @Test fun resettingARegionClearsOnlyItsOwnedPlacementLeaves() {
+        val input = snapshot(androidCase, "before")
+        val form = UIPlacementFormFactor.Compact
+        val original = input.layout.overrides.first { it.scope == form.clientScope }
+        val other = original.copy(regionId = UIPlacementRegionID("core/message.footer"))
+        val custom = original.copy(order = listOf(links, find))
+        val preview = input.copy(layout = input.layout.copy(overrides = input.layout.overrides - original + custom + other))
+        val clears = requireNotNull(preview.restoreRegion(region, form)).patch(preview).operations.map { it as UIPlacementClearOverride }
+        assertTrue(clears.all { it.target.scope == form.clientScope && it.target.regionId == region.id })
+        assertEquals(setOf(links, find), clears.filter { it.leaf == UIPlacementLeaf.Order }.mapNotNull { it.target.id }.toSet())
+        assertEquals(setOf(find), clears.filter { it.leaf == UIPlacementLeaf.Visibility }.mapNotNull { it.target.id }.toSet())
+    }
+
 }

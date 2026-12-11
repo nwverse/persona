@@ -90,7 +90,7 @@ func (s *Service) inTurnBlock(ctx context.Context, session string, includeConv b
 			once := relayMsgID(session, m)
 			// Claim by stable id; dropQueued yields to a drain already in progress so end-of-turn delivery wins.
 			if s.dropQueued(session, func(q relayMsg) bool {
-				return q.Tool == "conversation_send" && relayMsgID(session, q) == once
+				return q.Tool == "conversation_send" && q.TriedAt.IsZero() && relayMsgID(session, q) == once
 			}) > 0 {
 				s.relayDelivered(ctx, session, m)
 				s.publish(ctx)

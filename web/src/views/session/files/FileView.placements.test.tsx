@@ -56,10 +56,20 @@ import { setToken } from "../../../lib/api";
 import type { FileContent } from "../../../lib/files";
 import { FILE_WRITE_FEATURE } from "../../../lib/file-ops";
 import { resetReviewsUnreadForTest } from "../../../sharing/review-unread";
+import { PreviewPanel } from "../PreviewPanel";
+import { ArchiveView } from "./ArchiveView";
 import { FileView } from "./FileView";
 import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_DOWNLOAD,
+  FILE_BROWSER_TOOLBAR_REGION,
+} from "./file-browser-toolbar-placements";
+import {
+  FILE_ARCHIVE_ENTRY_DOWNLOAD,
+  FILE_ARCHIVE_FILTER,
   FILE_EDIT,
   FILE_PREVIEW_HISTORY,
+  FILE_PREVIEW_PORT,
   FILE_PREVIEW_RELOAD,
   FILE_PREVIEW_TOOLBAR_REGION,
   FILE_PUBLISH_REVIEW,
@@ -105,7 +115,7 @@ function makeSnapshot(overrides: UIPlacementBucket[] = [], baseline: UIPlacement
     },
     recommendation: {
       digest: "digest-1",
-      baseline: [defaultRecommendationBucket],
+      baseline,
     },
   };
 }
@@ -169,6 +179,55 @@ describe("projectFilePreviewToolbar", () => {
     expect(compact.pinned).toEqual([FILE_VIEW_MODE, FILE_REVIEW_COMMENTS, FILE_PREVIEW_HISTORY]);
     expect(compact.more).toEqual([FILE_PUBLISH_REVIEW, FILE_PREVIEW_RELOAD]);
     expect(compact.hidden.has(FILE_EDIT)).toBe(true);
+  });
+
+  it("keeps preview-port and archive tail entries pinned on unadopted 6-entry baselines and honors per-scope overrides", () => {
+    const unadopted = projectFilePreviewToolbar(makeSnapshot(), "regular");
+    expect(unadopted.previewPort).toBe("pinned");
+    expect(unadopted.archiveEntryDownload).toBe("pinned");
+    expect(unadopted.archiveFilter).toBe("pinned");
+
+    const fullBaseline: UIPlacementBucket = {
+      ...defaultRecommendationBucket,
+      entries: [
+        ...(defaultRecommendationBucket.entries ?? []),
+        webEntry(FILE_PREVIEW_PORT, "pinned"),
+        webEntry(FILE_ARCHIVE_ENTRY_DOWNLOAD, "pinned"),
+        webEntry(FILE_ARCHIVE_FILTER, "pinned"),
+      ],
+    };
+    const overridden = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [
+            { id: uIPlacementID(FILE_PREVIEW_PORT), visibility: "more" },
+            { id: uIPlacementID(FILE_ARCHIVE_ENTRY_DOWNLOAD), visibility: "hidden" },
+            { id: uIPlacementID(FILE_ARCHIVE_FILTER), visibility: "more" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:compact"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [
+            { id: uIPlacementID(FILE_PREVIEW_PORT), visibility: "hidden" },
+            { id: uIPlacementID(FILE_ARCHIVE_FILTER), visibility: "hidden" },
+          ],
+        },
+      ],
+      [fullBaseline],
+    );
+
+    const reg = projectFilePreviewToolbar(overridden, "regular");
+    expect(reg.previewPort).toBe("more");
+    expect(reg.archiveEntryDownload).toBe("hidden");
+    expect(reg.archiveFilter).toBe("more");
+
+    const comp = projectFilePreviewToolbar(overridden, "compact");
+    expect(comp.previewPort).toBe("hidden");
+    expect(comp.archiveEntryDownload).toBe("pinned");
+    expect(comp.archiveFilter).toBe("hidden");
   });
 });
 
@@ -315,5 +374,222 @@ describe("FileView runtime placement wiring", () => {
 
     const compactIds = [...host.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
     expect(compactIds).toEqual([FILE_EDIT, FILE_PREVIEW_HISTORY]);
+  });
+
+  it("governs copy-path and download in FileView via core/files.browser-toolbar", async () => {
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_BROWSER_TOOLBAR_REGION),
+          entries: [
+            { id: uIPlacementID(FILE_BROWSER_COPY_PATH), visibility: "hidden" },
+            { id: uIPlacementID(FILE_BROWSER_DOWNLOAD), visibility: "hidden" },
+          ],
+        },
+      ],
+      [
+        defaultRecommendationBucket,
+        {
+          scope: uIPlacementScope("global"),
+          region_id: uIPlacementRegionID(FILE_BROWSER_TOOLBAR_REGION),
+          entries: [
+            webEntry(FILE_BROWSER_COPY_PATH, "pinned"),
+            webEntry(FILE_BROWSER_DOWNLOAD, "more"),
+          ],
+        },
+      ],
+    );
+
+    await act(async () => {
+      root.render(
+        <FileView mid="m1" sid="s1" path={mdPath} cwd="/work" onClose={() => {}} onOpenPath={() => {}} />,
+      );
+    });
+    await flush();
+
+    expect(host.querySelector(`button[aria-label="${t("session-files-fileview.download")}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${FILE_BROWSER_COPY_PATH}"]`)).toBeNull();
+  });
+});
+
+describe("PreviewPanel and ArchiveView tail placement wiring", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  const fullPreviewBaseline: UIPlacementBucket = {
+    ...defaultRecommendationBucket,
+    entries: [
+      ...(defaultRecommendationBucket.entries ?? []),
+      webEntry(FILE_PREVIEW_PORT, "pinned"),
+      webEntry(FILE_ARCHIVE_ENTRY_DOWNLOAD, "pinned"),
+      webEntry(FILE_ARCHIVE_FILTER, "pinned"),
+    ],
+  };
+
+  beforeEach(async () => {
+    await initI18n("en");
+    setToken("synthetic-token");
+    placementsState.value = undefined;
+    placementsState.narrow = false;
+    placementsState.features = [];
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const u = new URL(String(input), "https://hub.invalid");
+        if (u.pathname === "/api/v1/machines/m1/preview/servers") {
+          return new Response(JSON.stringify({ servers: [{ name: "Dev", port: 3000, path: "/", listening: true }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u.pathname === "/api/v1/machines/m1/file/archive") {
+          return new Response(
+            JSON.stringify({
+              path: "/work/bundle.zip",
+              revision: "r1",
+              format: "zip",
+              max_entry_bytes: 1024 * 1024,
+              entries: Array.from({ length: 18 }, (_, i) => ({
+                path: `file-${i + 1}.md`,
+                size: 120,
+                is_dir: false,
+                mtime: "2026-01-01T00:00:00Z",
+              })),
+              total_size: 2160,
+              truncated: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    act(() => root.unmount());
+    host.remove();
+    document.body.innerHTML = "";
+    setToken("");
+    placementsState.value = undefined;
+    placementsState.narrow = false;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    await initI18n("zh-Hans");
+  });
+
+  it("wires core/files.preview-port in PreviewPanel for pinned, more, and hidden states", async () => {
+    placementsState.value = makeSnapshot([], [fullPreviewBaseline]);
+    await act(async () => {
+      root.render(<PreviewPanel mid="m1" sid="s1" cwd="/work" onClose={() => {}} />);
+    });
+    await flush();
+    expect(host.querySelector(`[data-ui-placement="${FILE_PREVIEW_PORT}"]`)).not.toBeNull();
+
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [{ id: uIPlacementID(FILE_PREVIEW_PORT), visibility: "more" }],
+        },
+      ],
+      [fullPreviewBaseline],
+    );
+    await act(async () => {
+      root.render(<PreviewPanel mid="m1" sid="s1" cwd="/work" onClose={() => {}} />);
+    });
+    await flush();
+    const moreHost = host.querySelector<HTMLElement>(`[data-ui-placement="${FILE_PREVIEW_PORT}"]`);
+    expect(moreHost).not.toBeNull();
+    const moreBtn = moreHost!.querySelector<HTMLButtonElement>(`button[aria-label="${t("preview.servers")}"]`);
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn!.textContent).toBe("");
+
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [{ id: uIPlacementID(FILE_PREVIEW_PORT), visibility: "hidden" }],
+        },
+      ],
+      [fullPreviewBaseline],
+    );
+    await act(async () => {
+      root.render(<PreviewPanel mid="m1" sid="s1" cwd="/work" onClose={() => {}} />);
+    });
+    await flush();
+    expect(host.querySelector(`[data-ui-placement="${FILE_PREVIEW_PORT}"]`)).toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("preview.servers")}"]`)).toBeNull();
+  });
+
+  it("wires core/files.archive-filter and core/files.archive-entry-download in ArchiveView", async () => {
+    const zipFile: FileContent = {
+      path: "/work/bundle.zip",
+      name: "bundle.zip",
+      size: 120,
+      mime: "application/zip",
+      text: "",
+      next: 0,
+      revision: "r1",
+      truncated: false,
+      is_dir: false,
+    };
+
+    placementsState.value = makeSnapshot([], [fullPreviewBaseline]);
+    await act(async () => {
+      root.render(<ArchiveView mid="m1" cwd="/work" file={zipFile} onDownload={() => {}} fallback={null} />);
+    });
+    await flush();
+    expect(host.querySelector(`input[data-ui-placement="${FILE_ARCHIVE_FILTER}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${FILE_ARCHIVE_ENTRY_DOWNLOAD}"]`)).not.toBeNull();
+
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [
+            { id: uIPlacementID(FILE_ARCHIVE_FILTER), visibility: "more" },
+            { id: uIPlacementID(FILE_ARCHIVE_ENTRY_DOWNLOAD), visibility: "hidden" },
+          ],
+        },
+      ],
+      [fullPreviewBaseline],
+    );
+    await act(async () => {
+      root.render(<ArchiveView mid="m1" cwd="/work" file={zipFile} onDownload={() => {}} fallback={null} />);
+    });
+    await flush();
+    expect(host.querySelector(`input[data-ui-placement="${FILE_ARCHIVE_FILTER}"]`)).toBeNull();
+    const filterToggle = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${FILE_ARCHIVE_FILTER}"] button`);
+    expect(filterToggle).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${FILE_ARCHIVE_ENTRY_DOWNLOAD}"]`)).toBeNull();
+
+    await act(async () => filterToggle!.click());
+    await flush();
+    expect(host.querySelector(`input[data-ui-placement="${FILE_ARCHIVE_FILTER}"]`)).not.toBeNull();
+
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(FILE_PREVIEW_TOOLBAR_REGION),
+          entries: [{ id: uIPlacementID(FILE_ARCHIVE_FILTER), visibility: "hidden" }],
+        },
+      ],
+      [fullPreviewBaseline],
+    );
+    await act(async () => {
+      root.render(<ArchiveView mid="m1" cwd="/work" file={zipFile} onDownload={() => {}} fallback={null} />);
+    });
+    await flush();
+    expect(host.querySelector(`[data-ui-placement="${FILE_ARCHIVE_FILTER}"]`)).toBeNull();
   });
 });

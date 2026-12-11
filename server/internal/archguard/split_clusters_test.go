@@ -25,7 +25,7 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
-	{"assistant", "assistant/chatsearch", []string{"search_text"}, nil},
+	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
@@ -259,6 +259,30 @@ var movedClusters = []struct {
 	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
 	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
 	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
+	// The notify decision gate (#7891): which notify_user and phone_notify calls may ring the phone, under push
+	// grading too, the internal schedule callers, phone_notify's gate arguments and its held answer. notifygate_wire.go
+	// (the Host, the owner quotes' bookkeeping on the notifications book, and the forwarders fleet_tools.go and
+	// tools.go call) matches no prefix; the root's integration tests keep their file's name.
+	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
+	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
+	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
+	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
+	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
+	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
+	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
+	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
+	// file's name.
+	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
+	// The supervision's routine digest policy (#7891, #24025; the first part of step 5 of the move plan on #19908): the
+	// settings that make the policy, the small model's fail-open urgency verdict, a to-do's P0 priority and when the
+	// pending notices are due. supervision_wire.go (the Host, the policy's record, a supervision signal as the policy
+	// reads it, the pending priority refresh under the supervise book's lock, and the forwarders the digest, its gate,
+	// the signals, the dedup and the settings call) is the root's side and matches no prefix; the root's integration
+	// tests keep their files' names.
+	// The rest of step 5 (the gate, the batch, the signals, the dedup, the duplicates, the queue and the review
+	// delivery) stays in the root.
+	{"assistant", "assistant/task/supervision", []string{"supervise_digest_policy"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

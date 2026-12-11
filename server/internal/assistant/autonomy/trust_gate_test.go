@@ -797,6 +797,81 @@ func TestExternalDataTurnTaintingAndDetectors(t *testing.T) {
 	}
 }
 
+func TestExternalDataTurnMultiMachineIsolationAndWildcards(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("distinct machines sharing a session ID keep independent taint marks", func(t *testing.T) {
+		eng := NewEngine().WithClock(func() time.Time { return now })
+		eng.MarkExternalDataTurn("mac-a", "main", "inbox_forward_event", now)
+		eng.MarkExternalDataTurn("mac-b", "main", "extension_event", now.Add(time.Second))
+
+		if !eng.HasExternalDataTurn("mac-a", "main", now.Add(2*time.Second)) {
+			t.Fatal("mac-a taint mark was overwritten by mac-b sharing session ID")
+		}
+		if !eng.HasExternalDataTurn("mac-b", "main", now.Add(2*time.Second)) {
+			t.Fatal("mac-b taint mark missing")
+		}
+		if eng.HasExternalDataTurn("mac-c", "main", now.Add(2*time.Second)) {
+			t.Fatal("unrelated mac-c must not appear tainted")
+		}
+		if !eng.HasExternalDataTurn("", "main", now.Add(2*time.Second)) {
+			t.Fatal("wildcard machine query should match active per-machine taint")
+		}
+
+		// Clearing mac-a must leave mac-b tainted.
+		eng.ClearExternalDataTurn("mac-a", "main")
+		if eng.HasExternalDataTurn("mac-a", "main", now.Add(3*time.Second)) {
+			t.Fatal("mac-a taint should be cleared")
+		}
+		if !eng.HasExternalDataTurn("mac-b", "main", now.Add(3*time.Second)) {
+			t.Fatal("clearing mac-a must not clear mac-b taint")
+		}
+
+		// Wildcard clear removes all remaining marks for that session.
+		eng.ClearExternalDataTurn("", "main")
+		if eng.HasExternalDataTurn("mac-b", "main", now.Add(4*time.Second)) {
+			t.Fatal("wildcard clear should clear mac-b taint")
+		}
+	})
+
+	t.Run("machine-specific mark does not overwrite wildcard mark and bounded cap holds", func(t *testing.T) {
+		eng := NewEngine().WithClock(func() time.Time { return now })
+		eng.MarkExternalDataTurn("", "main", "inbox_notice", now)
+		eng.MarkExternalDataTurn("mac-b", "main", "extension_event", now.Add(time.Second))
+
+		if !eng.HasExternalDataTurn("mac-a", "main", now.Add(2*time.Second)) {
+			t.Fatal("wildcard mark must remain active for mac-a after mac-b mark")
+		}
+		if !eng.HasExternalDataTurn("mac-b", "main", now.Add(2*time.Second)) {
+			t.Fatal("mac-b mark should be active")
+		}
+
+		// Clearing mac-a clears the wildcard mark without clearing mac-b's explicit mark.
+		eng.ClearExternalDataTurn("mac-a", "main")
+		if eng.HasExternalDataTurn("mac-a", "main", now.Add(3*time.Second)) {
+			t.Fatal("mac-a clear should clear wildcard mark")
+		}
+		if !eng.HasExternalDataTurn("mac-b", "main", now.Add(3*time.Second)) {
+			t.Fatal("clearing mac-a must not clear mac-b's explicit mark")
+		}
+
+		// Fill up to capacity across distinct (machine, session) pairs and verify eviction stays bounded.
+		eng2 := NewEngine().WithClock(func() time.Time { return now })
+		for i := range maxExternalDataMarks + 5 {
+			eng2.MarkExternalDataTurn(fmt.Sprintf("mac-%04d", i), "main", "inbox_notice", now.Add(time.Duration(i)*time.Second))
+		}
+		if len(eng2.extDataTurns) > maxExternalDataMarks {
+			t.Fatalf("extDataTurns grew to %d, exceeding cap %d", len(eng2.extDataTurns), maxExternalDataMarks)
+		}
+		if eng2.HasExternalDataTurn("mac-0000", "main", now.Add(time.Hour)) {
+			t.Fatal("oldest (mac-0000, main) mark should have been evicted")
+		}
+		if !eng2.HasExternalDataTurn(fmt.Sprintf("mac-%04d", maxExternalDataMarks+4), "main", now.Add(time.Hour)) {
+			t.Fatal("newest (machine, main) mark should survive eviction")
+		}
+	})
+}
+
 func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }

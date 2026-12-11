@@ -21,6 +21,8 @@
   "proxy_connect_failed": "送信プロキシが Persona サーバーへの接続を確立しませんでした",
   "proxy_rejected": "送信プロキシが Persona サーバーへの接続を拒否しました（HTTP {status}）",
   "proxy_only_none": "常にプロキシを使用する設定ですが、Persona サーバーのアドレスに使える送信プロキシがありません",
+  "proxy_first_needs_url": "persona-link proxy <URL> --first で優先するプロキシの URL を保存してください",
+  "proxy_first_ssh_always": "プロキシ優先と SSH 専用は同時に使えません。persona-link proxy --no-first または persona-link ssh --no-always で一方を解除してください。",
   "proxy_always_needs_url": "先にプロキシ URL を保存してください（persona-link proxy <url> --always）。サービスには HTTPS_PROXY や ALL_PROXY がほとんど設定されていません",
   "proxy_always_ssh_always": "SSH のみに設定済みです。先に persona-link ssh --no-always で解除してください",
   "ssh_always_proxy_always": "プロキシのみに設定済みです。先に persona-link proxy --no-always で解除してください",

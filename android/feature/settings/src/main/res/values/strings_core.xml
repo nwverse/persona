@@ -507,4 +507,10 @@
     <string name="settings_ready_step_first_message_ok">It has answered once</string>
     <string name="settings_ready_state_not_tried">Not tried yet</string>
     <string name="settings_ready_phone_header">This phone</string>
+    <string name="settings_layout_message_actions">Message actions</string>
+    <string name="settings_layout_composer_tools">Composer tools</string>
+    <string name="settings_layout_toolbar">Show in toolbar</string>
+    <string name="settings_layout_restore_section">Restore defaults for this section</string>
+    <string name="settings_layout_move_up">Move up</string>
+    <string name="settings_layout_move_down">Move down</string>
 </resources>

@@ -25,7 +25,9 @@ export const conversationLive = (s: Session) => s.status !== "offline";
  * unpinning sends the chat back to 最近 and returns its open tasks to the main chat's supervision, nothing deleted. */
 export function leaderItem(s: Session, leader: boolean, deps: ConversationMenuDeps = conversationMenuDeps): MenuItem {
   const title = sessionTitle(s);
-  return {
+  return (
+    // ui-placement-ok: host-owned direction leader toggle outside sidebar-conversation-menu placements
+    {
     key: "leader",
     label: leader ? t("conversation-menu.end_leader") : t("conversation-menu.make_leader"),
     icon: "pin",
@@ -45,16 +47,21 @@ export function leaderItem(s: Session, leader: boolean, deps: ConversationMenuDe
       }
       reread(deps);
     },
-  };
+  });
 }
 
 /** `leader`: the conversation is a direction leader now. `builtIn`: it is the background supervisor, which the hub keeps
  *  listed and running: no leader toggle, Rename, Archive, main actions, or End. */
 export function conversationMenuItems(s: Session, o: ConversationMenuOptions, deps: ConversationMenuDeps = conversationMenuDeps): MenuItem[] {
-  const copyBase: MenuItem = { key: "copy", label: t("conversation-menu.copy_id"), icon: "copy", accel: "c", onSelect: () => void deps.copy(s.session_id) };
+  const copyBase: MenuItem =
+    // ui-placement-ok: projected through core/navigation.conversation-copy-id
+    { key: "copy", label: t("conversation-menu.copy_id"), icon: "copy", accel: "c", onSelect: () => void deps.copy(s.session_id) };
   // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's header
   const read: MenuItem[] = manualRead() && activityOf(s) === "unread"
-    ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check", onSelect: () => (deps.markRead ?? ((x: Session) => markRead(x.machine_id, x.session_id)))(s) }]
+    ? [
+        // ui-placement-ok: projected through core/navigation.conversation-mark-read
+        { key: "mark-read", label: t("mark-read.action"), icon: "check", onSelect: () => (deps.markRead ?? ((x: Session) => markRead(x.machine_id, x.session_id)))(s) },
+      ]
     : [];
   if (o.builtIn) return [...read, copyBase];
   const own: MenuItem[] = o.main
@@ -62,7 +69,9 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
     : [
         leaderItem(s, !!o.leader, deps),
         ...(!o.leader && o.onMoveToDirection
-          ? [{
+          ? [
+              // ui-placement-ok: projected through core/navigation.conversation-move-direction
+              {
               key: "move-to-direction",
               label: t("conversation-menu.move_to_direction"),
               icon: "folder" as const,
@@ -70,6 +79,7 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
               onSelect: o.onMoveToDirection,
             }]
           : []),
+        // ui-placement-ok: projected through core/navigation.conversation-rename
         {
           key: "rename",
           label: t("conversation-menu.rename"),
@@ -93,9 +103,15 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
     ...read,
     ...own,
     copy,
-    ...(!o.main && o.canDelete && o.onDelete ? [{ key: "delete", label: t("conversation-menu.delete"), icon: "trash" as const, danger: true, divider: true, keepOpen: true, onSelect: o.onDelete }] : []),
+    ...(!o.main && o.canDelete && o.onDelete
+      ? [
+          // ui-placement-ok: projected through core/navigation.conversation-delete
+          { key: "delete", label: t("conversation-menu.delete"), icon: "trash" as const, danger: true, divider: true, keepOpen: true, onSelect: o.onDelete },
+        ]
+      : []),
     ...(conversationLive(s)
       ? [
+          // ui-placement-ok: host-owned stop control for live conversations
           {
             key: "end",
             label: t("conversation-menu.end"),

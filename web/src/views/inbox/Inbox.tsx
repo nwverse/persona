@@ -181,8 +181,11 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
     <InboxViewMemoryContext.Provider value={view}>
     <div className="@container flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+        {/* ui-placement-ok: keeps the sidebar reachable on narrow Inbox screens */}
         <IconButton icon="sidebar" label={t("inbox-inbox.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        {id && <IconButton icon="chevronLeft" label={t("inbox-inbox.back_to_inbox")} onClick={backToInboxList} className="@3xl:hidden" />}
+        {id &&
+          // ui-placement-ok: returns from Inbox detail to the list
+          <IconButton icon="chevronLeft" label={t("inbox-inbox.back_to_inbox")} onClick={backToInboxList} className="@3xl:hidden" />}
         {/* the title, then what the list shows when an extension offers scopes (the list's: not over an opened item that
             has the list's place) */}
         {/* the page's name for assistive technology and the tab bar; on screen, the Inbox | History switch says it (not
@@ -193,18 +196,25 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
           {!history && toolbarPlacement.showSourceScopes && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
         </div>
         {history ? (
+          // ui-placement-ok: reloads the open History tab
           <IconButton icon="retry" label={t("inbox-inbox.refresh_history")} onClick={() => setHistoryReload((n) => n + 1)} />
         ) : (
           <>
             {loading && loaded && <Spinner />}
             {/* the list's: not over an opened item that has the list's place */}
+            {/* ui-placement-ok: enters or exits the Inbox selection workflow */}
             <Button ref={selectButton} tone="quiet" onClick={() => setPicked(picking ? null : new Set())} className={cx(!picking && id && "@max-3xl:hidden")}>
               {picking ? t("inbox-inbox.select_done") : t("inbox-inbox.select")}
             </Button>
             {!picking && (
               <>
-                {main && <IconButton icon="list" label={t("chat-chatview.background_activity")} onClick={() => setActivityOpen(true)} />}
-                {mailbox && <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
+                {main &&
+                  // ui-placement-ok: opens the active conversation's background activity
+                  <IconButton icon="list" label={t("chat-chatview.background_activity")} onClick={() => setActivityOpen(true)} />}
+                {mailbox &&
+                  // ui-placement-ok: starts the mailbox compose workflow
+                  <IconButton icon="compose" label={accounts.length ? t("inbox-inbox.compose") : t("inbox-inbox.compose_no_account")} onClick={() => setComposing(true)} disabled={!accounts.length} />}
+                {/* ui-placement-ok: refreshes Inbox and the currently selected scope */}
                 <IconButton icon="retry" label={t("inbox-inbox.refresh")} onClick={() => {
                   void refreshInbox();
                   void reloadScoped(); // the scope picked, if any: its rows too

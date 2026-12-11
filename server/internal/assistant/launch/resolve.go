@@ -991,11 +991,11 @@ func resolveRuntimeChannel(
 			// readonly_unsupported instead of the stale default channel's incompatibility error.
 			if finalCap == CapabilityReadonly() {
 				if foundRT, ok := facts.findRuntime(rtName); ok {
-					if _, _, _, runnableWritable := selectBestPair(machine, pairRequest{
+					if runnableWritable := pickBestPair(machine, pairRequest{
 						runtime:    opt.Some(rtName),
 						model:      merged.model.val,
 						capability: CapabilityFull(),
-					}, facts); runnableWritable {
+					}, facts); !runnableWritable.IsNone() {
 						return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, readonlyLauncherFailure(machine, foundRT, facts)
 					}
 				}
@@ -1247,12 +1247,33 @@ func comparePairCandidate(a, b pairCandidate) int {
 	)
 }
 
+// bestPair is the runtime and channel pickBestPair chose for a request, with the notice that says which better pair it
+// passed over (a read-only or an unhealthy one), when it did.
+type bestPair struct {
+	runtime RuntimeDecl
+	channel ChannelDecl
+	notice  opt.Option[ResolutionNotice]
+}
+
+// selectBestPair is pickBestPair's pair as its parts, and whether there was one (when there was not: zero decls and no
+// notice).
 func selectBestPair(
 	machine MachineFact,
 	req pairRequest,
 	facts LaunchFacts,
 ) (RuntimeDecl, ChannelDecl, opt.Option[ResolutionNotice], bool) {
-	noNotice := opt.None[ResolutionNotice]()
+	var best bestPair
+	found := false
+	pickBestPair(machine, req, facts).Match(func(b bestPair) { best, found = b, true }, func() {})
+	return best.runtime, best.channel, best.notice, found
+}
+
+// pickBestPair is the best runnable runtime and channel for req on machine, or none when no pair can run.
+func pickBestPair(
+	machine MachineFact,
+	req pairRequest,
+	facts LaunchFacts,
+) opt.Option[bestPair] {
 	var candidates []pairCandidate
 	var skippedReadonly []pairCandidate
 	var skippedUnhealthy []pairCandidate
@@ -1311,14 +1332,14 @@ func selectBestPair(
 		}
 	}
 	if len(candidates) == 0 {
-		return RuntimeDecl{}, ChannelDecl{}, noNotice, false
+		return opt.None[bestPair]()
 	}
 	slices.SortStableFunc(candidates, comparePairCandidate)
 	best := candidates[0]
 	rtDecl, okRT := facts.findRuntime(best.runtime)
 	chDecl, okCH := facts.findChannel(best.channel)
 	if !okRT || !okCH {
-		return RuntimeDecl{}, ChannelDecl{}, noNotice, false
+		return opt.None[bestPair]()
 	}
 	var notice opt.Option[ResolutionNotice]
 	if len(skippedReadonly) > 0 {
@@ -1341,7 +1362,7 @@ func selectBestPair(
 			})
 		}
 	}
-	return rtDecl, chDecl, notice, true
+	return opt.Some(bestPair{runtime: rtDecl, channel: chDecl, notice: notice})
 }
 
 func runnableAlternatives(

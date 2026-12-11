@@ -83,7 +83,13 @@ one, is more specific).
   a task whose agent reported to the supervisor after the plan last changed shows only the report.
 - **Web**: the task card has a line "3/5 · current" under the step (`data-plan-line`, `lib/plan.ts`) unless a newer
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
-  are left. iOS and Android follow separately.
+  are left. iOS and Android follow separately. In the chat, the task tools' list is drawn like a `TodoWrite`'s plan card
+  and pill (#5156, #29276): `lib/task-plan.ts` folds the chat's `TaskCreate` / `TaskUpdate` / `TaskList` results, and
+  the task snapshots of the hub's folds, in order with the rules above (also: `Task #N not found` changes nothing, and a
+  task `TaskList` already knew keeps its subject). An exchange's card sits at its latest task call that changed the
+  list, and a list draws a card or the pill only with two or more items, as a `TodoWrite`'s does. The newest task call
+  decides the pill: a list it left with fewer than two items is no plan, and an older one does not come back. The
+  iOS chat still draws only a `TodoWrite`'s list (#29276).
 - Not persisted: it is read from the transcript on each scan, and after a node restart by the first full scan.
 
 ## A goal set at the start

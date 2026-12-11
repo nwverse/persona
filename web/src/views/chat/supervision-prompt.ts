@@ -36,7 +36,7 @@ export function supervisionTriggerLabel(task: SupervisionTask): string {
 const HEADER = /^📋 督办：你派出去的任务有 (\d+) 个要你处理$/u; // i18n-ignore
 const INTRO = "（这是 Persona 的督办消息，不是用户发的。"; // i18n-ignore
 const MARKER = /^<persona-supervision level="(?:info|triage|user)"\s*\/>$/;
-const ENTRY = /^(?<index>\d+)\. (?:任务)?「(?<title>.+?)」（(?:(?<id>[\w:-]+)，)?signal=(?<signal>[a-z][a-z0-9_]*)(?:\+report)?(?:，链接 (?<url>[^\s，]+?))?(?:，来源对话：(?:「(?<originTitle>.*?)」（(?<namedOrigin>[\w.:-]+)）|(?<origin>[\w.:-]+))(?:，链接 (?<originURL>[^\s，]+?))?)?）：(?<reason>.*)$/u; // i18n-ignore
+const ENTRY = /^(?<index>\d+)\. (?:任务)?「(?<title>.+?)」（(?:(?<id>[\w:-]+)，)?signal=(?<signal>[a-z][a-z0-9_]*)(?:\+report)?(?:，audience=[a-z_]+)?(?:，链接 (?<url>[^\s，]+?))?(?:，来源对话：(?:「(?<originTitle>.*?)」（(?<namedOrigin>[\w.:-]+)）|(?<origin>[\w.:-]+))(?:，链接 (?<originURL>[^\s，]+?))?)?）：(?<reason>.*)$/u; // i18n-ignore
 const AGENT_TAIL = /(?:；在 (?<machine>[^；\n]+?))?(?: session_id=(?<session>[\w.:-]+))?(?:；已返工 \d+ 轮)?$/u; // i18n-ignore
 const ESTIMATE = /预估 (\d+) 分钟|\bexpected (\d+) minutes?\b|見積もりは (\d+) 分/u; // i18n-ignore: estimate_due.md
 // Omitted sections still mark boundaries for the sections shown in the report.

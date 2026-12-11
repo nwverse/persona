@@ -376,6 +376,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"is unchanged",
 			Value: "true or false",
 		},
+		"assistant.sidebar_derived_nav": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_sidebar_derived_nav"),
+			About: "off (the default): uses the standard unified sidebar and navigation. on: splits the sidebar into Chats, Dispatched, " +
+				"and Local tabs with origin filters, inline derived work popovers, and session lineage links across connected clients. " +
+				"Display only: no conversations, to-dos, or sessions are altered",
+			Value: "true or false",
+		},
 		"assistant.meeting_attendance_default": {
 			Title: "Persona in recorded meetings",
 			About: "the role a meeting recording on the phone pre-selects (the user can still change it when it starts): off (the " +
@@ -1033,6 +1040,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.main_compact_window":                 "title_main_compact_window",
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",
+	"assistant.sidebar_derived_nav":                 "title_sidebar_derived_nav",
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",

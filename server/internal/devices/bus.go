@@ -375,6 +375,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.usageProjectRoutes(mux)
 	d.usageWindowRoutes(mux)
 	d.adminUsageRoutes(mux)
+	d.contentSearchRoutes(mux)
 	d.shareRoutes(mux)
 	d.personaSessionFilterRoutes(mux, route)
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)

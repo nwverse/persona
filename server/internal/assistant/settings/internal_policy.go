@@ -77,6 +77,7 @@ func InternalFleetAutoApproved(key string) bool {
 		"assistant.leaders",
 		"assistant.agent_tasks",
 		"assistant.task_lessons",
+		"assistant.sidebar_derived_nav",
 		"assistant.kb_topics",
 		"assistant.memory_dreaming",
 		"assistant.memory_extension_standing_bytes",

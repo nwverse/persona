@@ -718,11 +718,23 @@ Four things the hub already sends, drawn on Android (the hub's rules: `docs/assi
 
 ## Session controls, session origin and capabilities
 
-**Search in a conversation** opens from **More actions** by default. An accepted Android placement can pin or hide the same
-action. The conversation uses its own Hub's public layout, read in the background when the authenticated socket announces
-`ui_placements_v1`. A matching invalidation or reconnection triggers another read. The app can reuse a snapshot during the
-current pairing when the Hub confirms the same scope and owner. With no matching snapshot, the native menu is ready immediately.
-The app reads the layout without offering placement editing. See [Optional UI placements](../protocol/protocol.md#optional-ui-placements).
+**Appearance** serves people who want different shortcuts on a phone or tablet. Open the conversation
+toolbar, message actions, composer tools or Saved Prompt group to see each action's current place. The message and composer
+groups also move actions up or down among peers in the same place. Restore defaults for a section clears its overrides for
+the current Android window size. Saved Prompt shortcuts belong to the selected assistant and have their own group.
+
+The chat opens with Android's native layout. Copy, Quote, Fork and Edit keep their usual quick buttons where the message
+offers them, and the composer keeps its usual add button, combined mention entry, model pill, expand button and microphone.
+The message toolbar and composer use the accepted `core/message.footer` and `core/composer.actions` data when their Hub
+supports layout edits. More uses the existing message or composer menu. A hidden add button leaves a More button when
+there are still tools to open. The message's delivery status keeps its retry and undoable removal actions. Typing, Send,
+Stop, paste, approvals and navigation belong to the host. Saved Prompts still fill only the draft.
+
+The authenticated socket announces `ui_placements_v1` and the public layout owner for that pairing. Edits address
+`android:compact` or `android:regular`. The first edit confirms missing bindings and writes the choice in the same PATCH.
+A conflict reads the current layout once so the user can review it before trying again. A Hub without the route, a
+Hub returning 503 or a read-only connection uses the native message and composer layout and disables edits.
+See [Optional UI placements](../protocol/protocol.md#optional-ui-placements).
 
 Ported 2026-11-02 from the old App on the main line (inventory items C5–C7, C9, D2–D5). The rules match iOS; the logic is in `core:domain`: `sort/SessionSource.kt` (capabilities, origin wording, resume commands), `sort/AgentClose.kt` (close confirmation), `answer/RequestPresentation.kt` ("Always allow").
 
@@ -1843,6 +1855,18 @@ Aligned with iOS `ThemeColor` / `ColorSchemeChoice`. These are new options; at d
 - Theme colors (`ThemeColors.kt` in `core/designsystem`): presets and avatar packages provide an accent and optional outgoing-bubble colors. **Match avatar** appears when the pack has `accent` or `bubble` in `colors`; a bubble-only pack retains the style's accent. The selection is applied through `LocalThemeAccent` / `PersonaTheme`, after extension role themes. In Glass a preset is used as it is and a package's accent is held to iOS's floors (white words on it 3.5:1, a link 3:1; `ThemeColors.iosMeeting`), as on iOS; in Brief and Board an accent used as text is moved toward black (light) or white (dark) until it reaches 4.5:1. `ThemeColorsTest` covers every preset × style × light/dark. Since #6184, cards and message bubbles draw neutral surfaces rather than themed fills; the stored bubble colors remain compatible, but no longer recolor `UserBubbleFrame` or its words. Brief buttons stay ink-colored. Selecting a preset clears the extension theme; extension themes have their own section.
 - Light / dark and theme color apply to every App window: `AppStyleStore` writes the scheme to `AppAppearance.scheme`; `PersonaApp` writes the theme-color-derived accent to `AppAppearance.accent`; `PersonaTheme` reads both by default (`appDarkTheme()`), so windows not going through `MainActivity`—share page, floating capsule, "Approve first" dialog, health permissions page—follow too (`AppAppearanceTest`). Android 12+ also sets the App's night mode with `UiModeManager.setApplicationNightMode`, so WebView pages and system dialogs change too; on Android 11 they still follow the system. `MainActivity` additionally uses `AppearanceOverride` to change Compose's Configuration; screenshot debug argument `debug.theme` still takes precedence.
 - Screenshots: `SettingsParityShotsTest` in `feature/settings` (`build/parity-shots/`).
+
+### Page layouts
+
+In **Settings › Appearance**, the Inbox, Tasks, Agents, Terminal, Files and Git, and Web and document previews groups list
+the optional actions already available on Android. Open a region to show its actions, move them to More, hide them, or
+change their order among actions on the same surface. Native row and file menus keep visible actions in their existing
+menu. Restore a region or the page group from the same settings screen.
+
+The Hub supplies the action catalog and accepted choices. Compact and regular Android windows save independently. A first
+edit can accept the newly available recommendation and save the change together. A conflict refreshes the preview for
+review. An older or temporarily unavailable Hub leaves the controls read-only and uses the shipped page layout.
+Back, refresh gestures, error recovery, input, approvals, and confirmation dialogs belong to their pages.
 
 ## APK update discovery
 

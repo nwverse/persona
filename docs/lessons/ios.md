@@ -3461,9 +3461,10 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   takes away. The root sets `.environment(\.isEnabled, …)` (`ComposerModelButtonTests`, `ComposerModesMenuTests`), and the
   style's `.fontDesign` (RootView's; `EnvironmentValues` has no way to read it), so a change of style reaches it too.
   Anything else the page sets around an island goes there too.
-- Against the mock, a chat opened while its manager was offline stayed unable to send after the manager came back until
-  the app connected again: the hub's `managers` event did not have the app read the manager list again (no
-  `GET /api/v1/managers` followed it; #29387), so `ComposerModelButtonTests` leaves the app and comes back.
+- The iOS app declares `managers` in its WebSocket URL. The hub and mock accept this opt-in from the URL or
+  `client_hello`, so the app gets the `managers` event and reads `GET /api/v1/managers` while the chat stays open.
+  `ComposerModelButtonTests` checks that the model button and field become enabled and the offline note disappears
+  after a manager comes back online (#29387).
 - The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
   (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
   a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the

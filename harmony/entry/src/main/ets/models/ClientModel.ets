@@ -121,9 +121,9 @@ import {
 import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
 import type { ConversationTray } from './ConversationTrayWire';
 import { HubRepository, segment } from './HubRepository';
-import { conversationHeaderPatch } from '../core/ConversationPlacements';
-import type { ConversationHeaderAction } from '../core/ConversationPlacements';
-import { savedPromptPlacementPatch } from '../core/SavedPromptPlacements';
+import { conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset } from '../core/ConversationPlacements';
+import type { ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
+import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
 import { savedPromptsConcernsManager } from '../core/SavedPrompts';
 import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
@@ -3443,6 +3443,21 @@ export class ClientModel {
     if (patch) await this.placementReads.patch(patch);
   }
 
+  async editConversationActions(formFactor: UIPlacementFormFactor, section: 'messages' | 'composer',
+    id: string, choice: UIPlacementChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = conversationPlacementPatch(read, formFactor, section, id, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
+  async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = conversationPlacementReset(read, formFactor, section);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
   async retryPublicPlacements(): Promise<void> {
     await this.placementReads.retry();
   }
@@ -3490,6 +3505,16 @@ export class ClientModel {
     if (!read) return;
     const patch = savedPromptPlacementPatch(read, formFactor, id, choice);
     if (patch) await this.privatePlacementReads.patch(patch);
+  }
+
+  async resetSavedPromptPlacements(formFactor: UIPlacementFormFactor, ids: readonly string[]): Promise<void> {
+    const generation = this.connectionGeneration(), scope = this.scope();
+    let read = this.activePrivatePlacements();
+    while (read && this.owns(generation, scope)) {
+      const patch = savedPromptPlacementReset(read, formFactor, ids);
+      if (!patch || !await this.privatePlacementReads.patch(patch)) return;
+      read = this.activePrivatePlacements();
+    }
   }
 
   async retryPrivatePlacements(): Promise<void> {

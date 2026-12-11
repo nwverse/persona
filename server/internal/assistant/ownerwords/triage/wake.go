@@ -15,9 +15,17 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// Waker is the supervision path wake.go asks for: Supervisor names the conversation a task's supervision messages
+// go to ("" while nobody supervises it), and WakeSupervisor sends one detail under a dedup key. It is a separate
+// collaborator from Host because only this wake path uses it; New receives it explicitly.
+type Waker interface {
+	Supervisor(ctx context.Context, task string) string
+	WakeSupervisor(task, key, detail string)
+}
+
 // Waking a task's supervisor (#29394, docs/assistant/owner-utterances.md "Triage"): when a round attaches a line to an
 // open task that waits on the owner (waiting_kind owner_decision or owner_action), the task's supervisor is told what
-// the owner said, when and where (Host.WakeSupervisor, a supervision message). It changes nothing on the task: the
+// the owner said, when and where (Waker.WakeSupervisor, a supervision message). It changes nothing on the task: the
 // supervisor decides whether the words answer what it waits for.
 //
 //   - Only a round's attaches: a window run and a dry run tell nobody.
@@ -59,7 +67,7 @@ func (w *waking) seen(on bool, now time.Time) {
 // wake tells the supervisors of the tasks a round that began at start attached new lines to (read: the round's lines by
 // id), or holds the lines while a task's supervisor was told less than wakeEvery ago.
 func (t *Triage) wake(ctx context.Context, st Store, start time.Time, read map[int64]db.OwnerUtteranceRow, attached []db.TaskWordsLink) {
-	if len(attached) == 0 {
+	if t.waker == nil || len(attached) == 0 {
 		return
 	}
 	fresh := start.Add(-max(2*t.every(ctx), wakeFresh))
@@ -92,6 +100,9 @@ func (t *Triage) wake(ctx context.Context, st Store, start time.Time, read map[i
 
 // flush tells the lines held for each task whose supervisor was told wakeEvery ago or more.
 func (t *Triage) flush(ctx context.Context) {
+	if t.waker == nil {
+		return
+	}
 	t.waking.mu.Lock()
 	defer t.waking.mu.Unlock()
 	if len(t.waking.held) == 0 {
@@ -116,7 +127,7 @@ func (t *Triage) tell(ctx context.Context, st Store, task string, lines []db.Own
 	if waiting == "" {
 		return
 	}
-	supervisor := t.host.Supervisor(ctx, task)
+	supervisor := t.waker.Supervisor(ctx, task)
 	lines = slices.DeleteFunc(slices.Clone(lines), func(r db.OwnerUtteranceRow) bool { return r.SessionID == supervisor })
 	if supervisor == "" || len(lines) == 0 {
 		return
@@ -133,7 +144,7 @@ func (t *Triage) tell(ctx context.Context, st Store, task string, lines []db.Own
 		t.waking.told, t.waking.held = map[string]time.Time{}, map[string][]db.OwnerUtteranceRow{}
 	}
 	t.waking.told[task] = t.now()
-	t.host.WakeSupervisor(task, "line:"+strconv.FormatInt(lines[len(lines)-1].ID, 10), prompts.RenderOwnerWordsWake(w))
+	t.waker.WakeSupervisor(task, "line:"+strconv.FormatInt(lines[len(lines)-1].ID, 10), prompts.RenderOwnerWordsWake(w))
 }
 
 // waitsOnOwner is what open task waits on of the owner (db.WaitingKindOwnerDecision or db.WaitingKindOwnerAction), ""

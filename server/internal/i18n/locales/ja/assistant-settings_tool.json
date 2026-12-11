@@ -233,6 +233,8 @@
   "main_compact_window_tokens": "{tokens} トークン",
   "title_recent_task_chats": "最近の一覧に定期タスクのチャットを表示",
   "change_recent_task_chats": "「最近の一覧に定期タスクのチャットを表示」：{before} → {after}",
+  "title_sidebar_derived_nav": "サイドバーで会話と作業を分ける",
+  "change_sidebar_derived_nav": "「サイドバーで会話と作業を分ける」：{before} → {after}",
   "title_standing_authorizations": "継続的な承認",
   "title_meeting_transcription_default": "会議の文字起こし",
   "change_meeting_transcription_default": "会議の文字起こし：{before} → {after}。これから開始する会議に適用されます。Persona サーバーで文字起こしする場合、会議の音声は Persona サーバーの文字起こしサービスに送信され、議事録の作成後に Persona サーバーから削除されます。",

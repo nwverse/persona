@@ -1,6 +1,17 @@
 // Pure projection and atomic-edit helpers for InterfaceLayoutPage (#28869 Phase 2-a2).
 // Connects directly to ui-placements-projection.ts, ui-placements-edits.ts, and ui-placements-client.ts
 // with Option A per-client default scopes (web:regular / web:compact) and zero fake local writes.
+import {
+  arrangeOverview,
+  entryKey,
+  isSection,
+  SECTIONS,
+  sectionKey,
+  type ArrangedSection,
+  type OverviewEntry,
+  type SectionId,
+} from "../../lib/overview-cards";
+import { changeEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
 import { copyUIPlacementRegion, type UIPlacementEdit } from "../../lib/ui-placements-edits";
@@ -28,7 +39,11 @@ import {
   savedPromptIDFromPlacementID,
 } from "../chat/composer-saved-prompt-placements";
 import { CONVERSATION_TASKS } from "../chat/conversation-header-placements";
-import type { WorkbenchItemDef, WorkbenchRegionDef } from "./interface-layout-catalog";
+import {
+  OVERVIEW_PLACEMENT_ID_BY_SECTION,
+  type WorkbenchItemDef,
+  type WorkbenchRegionDef,
+} from "./interface-layout-catalog";
 
 /** Option A scope selector mode: default writes to this client's bucket (`web:regular` / `web:compact`). */
 export type TargetScopeMode = "client" | "regular" | "compact" | "global";
@@ -566,4 +581,87 @@ export function resolvePrivateSavedPromptsRegion(
     modified,
     hasRecommendedEntries: recommendedOrder.length > 0,
   };
+}
+
+// ── Overview Cards Single-Writer Helpers (`/navigation.overview`, zero `ui_placements` writes) ──
+
+/** Project the 4 built-in Overview cards directly from `overview-cards.ts` prefs without touching `ui_placements`. */
+export function resolveOverviewWorkbenchRegion(
+  region: WorkbenchRegionDef,
+  prefs: readonly OverviewEntry[],
+): ResolvedWorkbenchRegion {
+  const arranged = arrangeOverview([], prefs).filter((item): item is ArrangedSection => !("card" in item));
+  const catalogById = new Map<string, WorkbenchItemDef>(region.items.map((item) => [item.id as string, item]));
+  const items: ResolvedWorkbenchItem[] = [];
+  for (const entry of arranged) {
+    const id = OVERVIEW_PLACEMENT_ID_BY_SECTION[entry.section];
+    const catalogItem = catalogById.get(id);
+    if (!catalogItem) continue;
+    items.push({
+      item: catalogItem,
+      visibility: entry.hidden ? "hidden" : "pinned",
+      source: "live",
+      overridden: entry.hidden,
+    });
+  }
+  const modified = arranged.some((entry, idx) => entry.section !== SECTIONS[idx] || entry.hidden);
+  return {
+    region,
+    items,
+    limit: undefined,
+    variant: region.variants[0]?.id ?? "default",
+    offeredVariants: [],
+    hubBacked: false,
+    modified,
+    liveEntryIds: [],
+  };
+}
+
+/** Toggle visibility of one built-in Overview card while preserving all unedited extension cards and unknown sections. */
+export function buildOverviewVisibilityPrefs(
+  prefs: readonly OverviewEntry[],
+  section: SectionId,
+  hidden: boolean,
+): OverviewEntry[] {
+  const arranged = arrangeOverview([], prefs);
+  const nextList = changeEntry(entriesOf(arranged), sectionKey(section), { hidden });
+  return written(arranged, nextList, prefs);
+}
+
+/** Step one built-in Overview card earlier (-1) or later (+1) while preserving unedited entries. */
+export function buildOverviewStepPrefs(
+  prefs: readonly OverviewEntry[],
+  section: SectionId,
+  delta: -1 | 1,
+): OverviewEntry[] {
+  const arranged = arrangeOverview([], prefs);
+  const nextList = moveEntry(entriesOf(arranged), sectionKey(section), delta);
+  return written(arranged, nextList, prefs);
+}
+
+/** Move one built-in Overview card before or after another while preserving unedited entries. */
+export function buildOverviewMovePrefs(
+  prefs: readonly OverviewEntry[],
+  from: SectionId,
+  to: SectionId,
+  position: "before" | "after",
+): OverviewEntry[] {
+  if (from === to) return [...prefs];
+  const arranged = arrangeOverview([], prefs);
+  const current = entriesOf(arranged);
+  const fromKey = sectionKey(from);
+  const toKey = sectionKey(to);
+  const fromIdx = current.findIndex((entry) => entryKey(entry) === fromKey);
+  const toIdx = current.findIndex((entry) => entryKey(entry) === toKey);
+  if (fromIdx < 0 || toIdx < 0) return [...prefs];
+  const moved = current[fromIdx]!;
+  const rest = current.filter((_, idx) => idx !== fromIdx);
+  const insertAt = rest.findIndex((entry) => entryKey(entry) === toKey) + (position === "after" ? 1 : 0);
+  rest.splice(insertAt, 0, moved);
+  return written(arranged, rest, prefs);
+}
+
+/** Reset the 4 built-in Overview cards to default order and visibility while preserving any unedited extension cards or unknown sections. */
+export function buildOverviewResetPrefs(prefs: readonly OverviewEntry[]): OverviewEntry[] {
+  return prefs.filter((entry) => !isSection(entry) || !(SECTIONS as readonly string[]).includes(entry.section));
 }

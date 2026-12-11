@@ -900,7 +900,7 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
 
 ## Next-message suggestions (#4644)
 
-The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggest_next.go`).
+The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggestnext/suggest_next.go`).
 
 - **An Agent's explicit offer** (#11874). A completed final work report can supply one optional `next` reply. It is available even if the owner opens the chat after the turn ends. The turn stays done and the owner decides whether to answer. A new message or turn spends the offer. Blocked or unfinished reports, pending decisions, quoted examples and free-form questions do not produce this suggestion.
 
@@ -2167,7 +2167,7 @@ explicit user-facing actions still follow the usual visibility rules.
 ## Messages from the system wait for the owner (#4925)
 
 The owner comes first in every assistant conversation, the main chat and leader conversations alike
-(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_presence.go`).
+(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_drain.go`).
 What the system puts into a conversation (supervision messages, task notices, late `ask_user` answers, messages from
 other conversations) goes through one per-conversation queue (`assistant.relay`, "Managing its own conversations"):
 
@@ -2411,6 +2411,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
+  A node's `queued: true` receipt keeps the message in the relay queue until its transcript confirms delivery.
+  If the send reply was lost, the sender sees that delivery is awaiting confirmation. A requested interjection
+  gets an interjection receipt only when the node accepts it for immediate delivery. Queue reminders show the
+  wait and the queue position when Persona can determine it. The receiving runtime may report queuing without a position.
 
   What a failed relay send means is decided once, by `relayFailureOf` (`server/internal/assistant/relay_refusal.go`,
   #11393), for every path that relays into an assistant conversation: `conversation_send`, the queue's drain,
@@ -2441,6 +2445,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
 
   Each refusal for good is logged once; no work event records it yet (#11399), which is why Persona's own notices
   end with a push. A queued hand-over dropped because its receiver is gone becomes `not_delivered` with `gone`.
+
+- **Stuck supervision.** The watch escalates an unresolved incident to the main conversation once, 30 minutes after
+  issuing the original reminder. The escalation reports whether the supervisor received it, it remains queued, or
+  delivery is unconfirmed. It includes the wait for delivery and the blocker when known. The supervisor or owner
+  can inspect or resume a blocked conversation. Escalation sends a reminder and leaves process control with the owner.
 
 ### Messages to an Agent whose computer is away (#10661)
 

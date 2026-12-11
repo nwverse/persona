@@ -69,10 +69,15 @@ describe("supervision prompt", () => {
     const base = golden("estimate_due.zh-Hans").split("1. 任务")[0];
     const raw = base + "1. 任务「Example」（todo_demo，signal=idle+report，链接 https://example.com/todos/todo_demo，来源对话：「Release planning」（dir-42），链接 https://me:secret@example.com/persona/dir-42）：；在 Demo box session_id=beefbeef";
     const parse = (s: string) => parseSupervisionPrompt(s)?.[0];
-    expect(parse(raw)).toMatchObject({
+    const fields = {
       id: "todo_demo", url: "https://example.com/todos/todo_demo", signal: "idle", session: "beefbeef", machine: "Demo box",
       origin: { id: "dir-42", title: "Release planning", url: undefined },
-    });
+    };
+    expect(parse(raw)).toMatchObject(fields);
+    // The task's audience (#29360) sits between the signal and the links. It is routing metadata for the model, not shown.
+    const withAudience = parse(raw.replace("signal=idle+report，", "signal=idle+report，audience=human，"));
+    expect(withAudience).toMatchObject(fields);
+    expect(JSON.stringify(withAudience)).not.toContain("audience");
     expect(parse(raw.replace("https://example.com/todos/todo_demo", "javascript:alert(1)"))?.url).toBeUndefined();
     expect(parse(raw.replace("https://example.com/todos/todo_demo", "//example.com/todos/todo_demo"))?.url).toBeUndefined();
   });

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { useStore } from "./store";
 
 // Settings › Labs' terminal renderer as this browser keeps it (#9877, docs/web/web.md "Labs"). The Labs page shows it
 // through the generic configuration form (lib/labs-terminal.ts turns it into a Document). Both terminal views read it
@@ -334,6 +335,9 @@ export function subscribeSidebarDerivedNav(l: () => void): () => void {
   };
 }
 
+/** Whether the 3-tab Assistant sidebar & derived work navigation lab is enabled (#25221): follows the assistant when supported, or this browser otherwise. */
 export function useSidebarDerivedNav(): boolean {
-  return useSyncExternalStore(subscribeSidebarDerivedNav, sidebarDerivedNav, () => false);
+  const server = useStore((s) => s.assistant?.sidebar_derived_nav);
+  const local = useSyncExternalStore(subscribeSidebarDerivedNav, sidebarDerivedNav, () => false);
+  return typeof server === "boolean" ? server : local;
 }

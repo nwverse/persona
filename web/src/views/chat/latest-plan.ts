@@ -2,18 +2,27 @@
 // its card is in view, and Close Plan. Read on every render of the chat, so it stays on the first screen; the card and
 // the pill themselves (PlanCard.tsx) load on demand.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useState, type RefObject } from "react";
+import { NO_TASK_PLANS, type TaskPlans } from "../../lib/task-plan";
 import type { Segment } from "../../lib/turns";
-import { isPlanList, planTodos, type Todo } from "../../lib/work-groups";
+import { isPlanList, isTaskStep, planTodos, type Todo } from "../../lib/work-groups";
 
 /** The chat's newest plan: the latest plan list (work-groups.ts `isPlanList`, the same rule as the card) in its newest
  *  exchange that has one, also when the hub folded it away with the work around it (the fold keeps the list, #5602). `superseded`: a message of the user's
- *  came after the exchange it was made in (cindy's `isPlanUserBoundary`), so it is an earlier turn's plan. */
-export function latestPlan(segs: Segment[]): { id: string; todos: Todo[]; superseded: boolean } | undefined {
+ *  came after the exchange it was made in (cindy's `isPlanUserBoundary`), so it is an earlier turn's plan.
+ *  `tasks`: the chat's folded task lists (lib/task-plan.ts taskPlans, #29276). The newest task call, or fold that took
+ *  task calls away, decides for them: a list it left with fewer than two items is no plan, and an older list does not
+ *  come back, as it is an earlier state of the same list. */
+export function latestPlan(segs: Segment[], tasks: TaskPlans = NO_TASK_PLANS): { id: string; todos: Todo[]; superseded: boolean } | undefined {
   let later = false;
   for (let i = segs.length - 1; i >= 0; i--) {
     for (let k = segs[i].steps.length - 1; k >= 0; k--) {
       const st = segs[i].steps[k];
       if (isPlanList(st)) return { id: st.id, todos: planTodos(st), superseded: later };
+      const taskList = isTaskStep(st) || st.kind === "fold" ? tasks.get(st.id) : undefined;
+      // a fold's own last plan snapshot says whether it changed the task list or a TodoWrite's last
+      if (taskList && (st.kind !== "fold" || st.item.fold?.tasks?.at(-1)?.replace !== "todo")) {
+        return taskList.length >= 2 ? { id: st.id, todos: taskList, superseded: later } : undefined;
+      }
       if (st.kind === "fold") {
         const snap = st.item.fold?.tasks?.findLast((t) => t.replace === "todo" && t.entries.length >= 2);
         if (snap) return { id: snap.source_item_id, todos: snap.entries.map((e) => ({ content: e.subject ?? "", status: todoStatus(e.status) })).filter((t) => t.content), superseded: later };
