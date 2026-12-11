@@ -113,7 +113,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
-		in.AgentKnowledgePreferences.Touched() ||
+		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
 		in.TodosV2 != nil || in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -325,7 +325,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_minutes"))
 		return
 	}
-	if err := in.AgentKnowledgePreferences.Validate(); err != nil {
+	if err := settings.ValidateAgentNotesDispatchBytes(in.AgentNotesDispatchBytes); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -725,7 +725,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MainCompactWindow != nil {
 			v.MainCompactWindow = in.MainCompactWindow
 		}
-		v.AgentKnowledgePreferences.Apply(in.AgentKnowledgePreferences)
+		settings.ApplyOptionalBools(
+			settings.BoolPtrPair{Dst: &v.AgentNotesDispatch, Src: in.AgentNotesDispatch},
+			settings.BoolPtrPair{Dst: &v.AgentBackgroundSearch, Src: in.AgentBackgroundSearch},
+		)
+		if in.AgentNotesDispatchBytes != nil {
+			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
+		}
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen
 		}

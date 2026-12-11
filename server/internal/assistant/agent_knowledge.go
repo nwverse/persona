@@ -5,10 +5,19 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 var agentKnowledgeToolNames = []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead}
+
+// NotesEnabled reports whether dispatched Agents get the owner's working rules; unset is off.
+func (v Settings) NotesEnabled() bool { return settings.BoolOn(v.AgentNotesDispatch) }
+
+// NotesBudget is the full-text budget for those rules; unset or out of range is 8 KiB.
+func (v Settings) NotesBudget() int {
+	return settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes)
+}
 
 func isPrivateKnowledgeTool(name string) bool {
 	return knowledge.IsFolderTool(name) || slices.Contains(agentKnowledgeToolNames, name)
