@@ -602,7 +602,9 @@ func (c *Component) ModelProfileRoutes() {
 	}))
 	c.host.Handle("POST /api/v1/model-profiles/{id}/apply", full(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := c.ApplyModelProfile(r.Context(), r.PathValue("id"), RequestActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
+			if !c.writeTriageError(r.Context(), w, err) {
+				apierr.Write(w, modelProfileStatus(err), err)
+			}
 			return
 		}
 		view(w, r)
@@ -614,7 +616,9 @@ func (c *Component) ModelProfileRoutes() {
 			return
 		}
 		if _, err := c.rollbackModelProfileTo(r.Context(), strings.TrimSpace(in.ID), RequestActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
+			if !c.writeTriageError(r.Context(), w, err) {
+				apierr.Write(w, modelProfileStatus(err), err)
+			}
 			return
 		}
 		view(w, r)
