@@ -384,6 +384,22 @@ func TestAvatarUpstreamRepliesRoutedOnce(t *testing.T) {
 			t.Fatalf("got %v, want the reply's end", f)
 		}
 	})
+	t.Run("the avatar goes away before the reply's audio", func(t *testing.T) {
+		uc := newUpAvatarCall(t, true, true)
+		s := uc.live(t)
+		uc.send(replyLifecycleEvent("r1", "response.created")) // the avatar's: no reply frame yet
+		s.ev.gone("left")
+		uc.a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarOff })
+		uc.audio(3200)
+		if f := uc.a.within(5*time.Second, "reply"); f == nil || f["state"] != replyStart {
+			t.Fatalf("got %v, want a reply start before the PCM", f)
+		}
+		uc.pcm(t, 3200)
+		uc.send(replyLifecycleEvent("r1", "response.completed"))
+		if f := uc.a.within(5*time.Second, "reply"); f == nil || f["state"] != replyEnd {
+			t.Fatalf("got %v, want the reply's end", f)
+		}
+	})
 	t.Run("a quiet gap without reply marks", func(t *testing.T) {
 		setVar(t, &avatarUpGap, 100*time.Millisecond)
 		setVar(t, &avatarAnswerMost, 200*time.Millisecond)
