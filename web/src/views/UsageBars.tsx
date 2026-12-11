@@ -212,7 +212,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
   }
 
   return (
-    <div className="relative shrink-0 px-2.5 pb-2 pt-1" data-usage-bars>
+    <div className="relative shrink-0 px-2.5 pb-2 pt-1" data-usage-bars data-ui-placement="core/navigation.sidebar-usage">
       <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} fitAnchor onClose={() => setOpen(false)} />
       <button
         ref={triggerRef}

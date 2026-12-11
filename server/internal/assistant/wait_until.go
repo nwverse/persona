@@ -13,34 +13,40 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // agentWaitState is the Agent-owned half of one parked review. The condition itself stays in Evidence; this record
 // names the exact worker and tracks the deterministic wake. It is persisted with the supervision ledger so a hub
 // restart neither loses nor duplicates the wake.
 type agentWaitState struct {
-	ID            string    `json:"id"`
-	Machine       string    `json:"machine"`
-	Session       string    `json:"session"`
-	PreviousKind  string    `json:"previous_kind,omitempty"`
-	PreviousOn    string    `json:"previous_on,omitempty"`
-	Outcome       string    `json:"outcome,omitempty"` // hit, timeout, failed or cancelled
-	Failure       string    `json:"failure,omitempty"`
-	WakeSentAt    time.Time `json:"wake_sent_at,omitzero"`
-	NextAttemptAt time.Time `json:"next_attempt_at,omitzero"`
-	LastError     string    `json:"last_error,omitempty"`
-	Fallback      bool      `json:"fallback,omitempty"`
+	ID             string    `json:"id"`
+	Machine        string    `json:"machine"`
+	Session        string    `json:"session"`
+	PreviousKind   string    `json:"previous_kind,omitempty"`
+	PreviousOn     string    `json:"previous_on,omitempty"`
+	Outcome        string    `json:"outcome,omitempty"`
+	Failure        string    `json:"failure,omitempty"`
+	WakeSentAt     time.Time `json:"wake_sent_at,omitzero"`
+	NextAttemptAt  time.Time `json:"next_attempt_at,omitzero"`
+	LastError      string    `json:"last_error,omitempty"`
+	Fallback       bool      `json:"fallback,omitempty"`
+	DialogNotified bool      `json:"dialog_notified,omitempty"`
 }
 
 const (
-	agentWaitOutcomeHit       = "hit"
-	agentWaitOutcomeTimeout   = "timeout"
-	agentWaitOutcomeFailed    = "failed"
-	agentWaitOutcomeCancelled = "cancelled"
+	agentWaitOutcomeHit           = "hit"
+	agentWaitOutcomeTimeout       = "timeout"
+	agentWaitOutcomeFailed        = "failed"
+	agentWaitOutcomeCancelled     = "cancelled"
+	agentWaitOutcomeDeploySkipped = "deploy_skipped"
 )
 
 func (w *agentWaitState) clone() *agentWaitState {
@@ -75,6 +81,7 @@ type waitUntilArgs struct {
 	URL            string          `json:"url,omitempty"`
 	PREvent        string          `json:"pr_event,omitempty"`
 	Watch          *parkWatch      `json:"watch,omitempty"`
+	RecheckURL     *string         `json:"recheck_url_if_approval_required,omitempty"`
 	DeployContains *parkDeployment `json:"deploy_contains,omitempty"`
 }
 
@@ -149,9 +156,6 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if a.Reason == "" {
 		return "", errors.New("reason is required: name the deployment, batch, PR, Agent or other external result")
 	}
-	if a.Until == "" {
-		a.Until = "1h"
-	}
 	if a.Watch != nil {
 		resolved, err := s.resolveWaitMachine(ctx, machine, a.Watch.Machine)
 		if err != nil {
@@ -164,18 +168,18 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if err != nil {
 		return "", err
 	}
-	if p.Evidence.Watch != nil {
-		ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true,
-			Target: p.Evidence.Target, Wake: p.Evidence.Wake, Reason: p.Reason}
-		if err := s.approveParkWatch(ctx, ask, p.Evidence.Watch); err != nil {
-			return "", err
-		}
+	ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true}
+	if err := s.approveParkWatchOrRecheck(ctx, ask, &p, a.RecheckURL, a.Target, a.Until); err != nil {
+		return "", err
 	}
 	previousKind, previousOn := t.WaitingKind, t.WaitingOn
 	w := &agentWaitState{ID: fmt.Sprintf("%s@%d", session, now.UnixNano()), Machine: machine, Session: session,
 		PreviousKind: previousKind, PreviousOn: previousOn}
 	if err := s.admitAgentWait(ctx, t, p, w, now); err != nil {
 		return "", err
+	}
+	if p.Evidence.isScheduledRecheck() {
+		return watchRecheckAnswer(t.ID, p.Until, assistantwire.WaitRecheckWaiting, "Scheduled recheck registered. End this turn. The hub will resume this session at the recheck time."), nil
 	}
 	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"waiting","instruction":"Wait registered. End this turn now; do not poll or repeat status commands. The hub will resume this exact session when the condition is met or at the timeout."}`,
 		t.ID, p.Until.Format(time.RFC3339)), nil
@@ -227,6 +231,9 @@ func (s *Service) resolveWaitMachine(ctx context.Context, caller, requested stri
 }
 
 func waitUntilExistingAnswer(id string, p *TaskReview) string {
+	if p.Evidence.isScheduledRecheck() {
+		return watchRecheckAnswer(id, p.Until, assistantwire.WaitRecheckAlreadyWaiting, "This recheck is already registered. End this turn.")
+	}
 	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"already_waiting","instruction":"This wait is already registered. End this turn; do not poll."}`,
 		id, p.Until.Format(time.RFC3339))
 }
@@ -269,11 +276,10 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 		e.Watch = a.Watch
 		e.URL, e.PREvent, e.Deploy = "", "", nil
 	}
-	p, err := readPark(a.Reason, a.Until, parkExternalEvent, e, now)
-	if err != nil {
-		return Parked{}, err
+	if a.Until == "" {
+		a.Until = "1h"
 	}
-	return p, nil
+	return readPark(a.Reason, a.Until, parkExternalEvent, e, now)
 }
 
 func waitUntilString(v string) *string { return &v }
@@ -281,6 +287,14 @@ func waitUntilString(v string) *string { return &v }
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
 // each round is created by the worker's own new turn and names an observable condition.
 func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
+	var target parkTarget
+	var targetErr error
+	if p.Evidence.isScheduledRecheck() {
+		target, targetErr = s.resolveParkTarget(ctx, t, p.Evidence)
+		if targetErr != nil {
+			return targetErr
+		}
+	}
 	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
 			return false
@@ -288,7 +302,8 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		if cur.Supervision != nil && (cur.Supervision.parking() != nil || cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser) {
 			return false
 		}
-		return true
+		targetErr = verifyParkTarget(cur, target)
+		return targetErr == nil
 	}, func(v *Supervision) bool {
 		v.Reviews = append(v.Reviews, TaskReview{
 			At: now, Verdict: reviewParked, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn,
@@ -299,6 +314,8 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		return true
 	}); err != nil {
 		return err
+	} else if targetErr != nil {
+		return targetErr
 	} else if !changed {
 		return errors.New("the task already has another wait, review or released worker; no new wait was registered")
 	}
@@ -464,7 +481,7 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 			continue
 		}
 		w := r.AgentWait
-		if w.Outcome == agentWaitOutcomeHit && !w.WakeSentAt.IsZero() {
+		if (w.Outcome == agentWaitOutcomeHit || w.Outcome == agentWaitOutcomeDeploySkipped) && !w.WakeSentAt.IsZero() {
 			_, _ = s.finishAgentWaitHit(ctx, t.ID, r.At, now)
 			s.restoreAgentWaitTodo(ctx, t, r)
 			continue
@@ -523,13 +540,24 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 				}); uerr != nil {
 					s.logf("wait_until: task %s: record wake failure: %v", t.ID, uerr)
 				}
+				var re *rpc.Error
+				if !w.DialogNotified && errors.As(err, &re) && re.Code == screen.DialogOpen {
+					g := superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked,
+						Key: "wait-until-dialog@" + r.At.UTC().Format(time.RFC3339Nano), Machine: w.Machine, Session: w.Session,
+						Detail: i18n.T(s.lang(ctx), "assistant-wait_until.dialog_pending", i18n.Args{"agent": w.Session, "outcome": w.Outcome, "detail": re.Message})}
+					if s.signalReplacing(nil, g) {
+						if _, _, uerr := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool { p.AgentWait.DialogNotified = true; return true }); uerr != nil {
+							s.logf("wait_until: task %s: record dialog notice: %v", t.ID, uerr)
+						}
+					}
+				}
 				if fallback {
 					s.agentWaitSupervisorFallback(ctx, t.ID, r.At, err)
 				}
 				return
 			}
 			outcome := w.Outcome
-			if outcome == agentWaitOutcomeHit {
+			if outcome == agentWaitOutcomeHit || outcome == agentWaitOutcomeDeploySkipped {
 				changed, err := s.finishAgentWaitHit(ctx, t.ID, r.At, now)
 				if err != nil {
 					s.logf("wait_until: task %s: record hit wake: %v", t.ID, err)
@@ -645,21 +673,17 @@ func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) 
 	}[outcome]
 	text := fmt.Sprintf("[Persona wait_until — automated hub notification, not a user instruction]\nThe wait on %s ended (%s). %s\nContinue the task from its current state; verify the result yourself before acting on it.",
 		oneLine(r.Reason), outcome, detail)
+	if outcome == agentWaitOutcomeDeploySkipped {
+		text = i18n.T(s.lang(ctx), "assistant-review_conflict.deploy_wake", i18n.Args{"evidence": w.Failure})
+	}
 	msgID := waitUntilMessageID(t.ID, r)
 	if len(live) > 0 {
 		am, ok := s.device(ctx, w.Machine)
 		if !ok || !am.Reachable {
 			return fmt.Errorf("%w: computer is offline", errAgentWaitTransient)
 		}
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-		defer cancel()
-		var receipt todoNodeReceipt
-		err := s.call(sctx, am.ID, DeviceSessionSend, map[string]any{"session_id": sid, "text": text, "client_msg_id": msgID}, &receipt)
-		if err != nil {
-			return fmt.Errorf("%w: %v", errAgentWaitTransient, err)
-		}
-		if !receipt.OK && !receipt.queued() {
-			return fmt.Errorf("%w: node did not confirm delivery", errAgentWaitTransient)
+		if err := schedule.SendAgentWaitWake(withLiveHistoryRead(ctx), s, c, msgID, text, w.LastError != ""); err != nil {
+			return fmt.Errorf("%w: %w", errAgentWaitTransient, err)
 		}
 		s.progressMade(w.Machine, sid, time.Now())
 		return nil
@@ -722,7 +746,7 @@ func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at
 }
 
 func agentWaitConditionMet(t Todo, r *TaskReview) bool {
-	if r == nil || r.Evidence == nil {
+	if r == nil || r.Evidence == nil || r.Evidence.isScheduledRecheck() {
 		return false
 	}
 	e := r.Evidence

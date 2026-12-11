@@ -39,9 +39,12 @@ async function mountNode(node: React.ReactNode): Promise<HTMLDivElement> {
   await act(async () => {
     root.render(node);
   });
-  await act(async () => {
-    await vi.dynamicImportSettled();
-  });
+  // SegmentView loads SourceMessage lazily, and SourceMessage loads this card lazily too (#29142): wait for both.
+  for (let i = 0; i < 2; i++) {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+  }
   return host;
 }
 

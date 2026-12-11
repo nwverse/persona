@@ -210,6 +210,7 @@ after the existing restart barrier. A relay gives an unresponsive resident a bou
 On Unix, the resident retains a healthy listener while standby and hub connections take turns accepting from it.
 Checks compare the path with the entry recorded at bind time. A missing path can be rebound. The node probes a
 replacement socket and, after a refused connection, rechecks the directory entry under the lock before removing it.
+`node-attach.sock` is checked on the same periodic watchdog and repaired before `exec` if its path vanished or was replaced by an unanswered socket.
 At startup the resident can also acquire a standalone hook socket that accepts connections and stops answering the node ping.
 
 - **Unix (in-place exec).** The three-field `PERSONA_NODE_HANDOVER` attach and run-lock ticket keeps its original
@@ -254,7 +255,7 @@ An older Hub without this relay fails closed. Upgrade that Hub through its origi
 
 Audience: maintainers implementing headless process hosting. This foundation does not change Assistant or Agents
 interfaces. Production conversation spawn paths use `noderunner.Prepare`/`Launch`; the earlier opt-in `Start`
-helper and its `runnerproto.Config.RunnerHost` switch were removed with the E1 cleanup because session-host
+helper and its `runnerproto.Config.RunnerHost` switch were removed with the session-host cleanup because session-host
 hosting is unconditional.
 
 The pure `internal/noderunner/runnerproto` contract is listed in the architecture guard inventory; the host declares
@@ -427,7 +428,7 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   more (only when it named such sessions: a digest or generation mismatch would fail the same way), and, should that
   fail too, every session of the generation is released and the generation closed. When the exit handover gate is
   closed, a starting node closes any pending generation and reclaims its sessions.
-- **K9 rollback drill injection.** For controlled rollback exercises, a node started with the explicit drill variable
+- **Rollback drill injection.** For controlled rollback exercises, a node started with the explicit drill variable
   `PERSONA_HANDOVER_INJECT_VERIFY_FAIL=1` makes the taking-over image's `Resume` Verify stage return a synthetic
   mismatch wrapping `handover.ErrVerify`, which drives the same automatic chain as a real verification failure: the
   Resume reports `rolled_back` at Verify and keeps `node.update.confirm` refused, the update watchdog restores the

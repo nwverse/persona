@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -119,10 +120,11 @@ type taskReviewArgs struct {
 	// conclusion card or push, its decision card closed as superseded (never recorded as the owner's choice).
 	WithdrawNeedsUser bool `json:"withdraw_needs_user"`
 	// parked (parked.go): until when it waits (a duration or a time; reason says for what), and on what kind of thing.
-	Until     string         `json:"until"`
-	WaitingOn string         `json:"waiting_on"`
-	Evidence  *ParkEvidence  `json:"evidence"`
-	Findings  *findingReview `json:"findings_review"`
+	Until      string         `json:"until"`
+	WaitingOn  string         `json:"waiting_on"`
+	Evidence   *ParkEvidence  `json:"evidence"`
+	RecheckURL *string        `json:"recheck_url_if_approval_required,omitempty"`
+	Findings   *findingReview `json:"findings_review"`
 }
 
 // taskReviewCall is a task_review call that passed every check which needs no data: the arguments read, the owner's
@@ -231,6 +233,8 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 			return taskReviewCall{}, err
 		}
 		park = p
+	} else if a.RecheckURL != nil {
+		return taskReviewCall{}, errors.New("recheck_url_if_approval_required applies to parked only")
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
@@ -397,11 +401,14 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
 	checkSource := scheduledCheckOf(ctx)
-	parkDelayConsent := parkRequested && internalParkDelay(park)
+	autonomousDelay := parkRequested && internalParkDelay(park) && s.autonomousParkDelay(ctx, self, t, &park)
+	parkDelayConsent := parkRequested && internalParkDelay(park) && !autonomousDelay
 	if parkDelayConsent {
 		// An internal date delay is not admitted silently. Turn this same call into a needs_user consent decision;
 		// the original park is kept on the review and appended only after the owner explicitly agrees.
-		decision = parkDelayDecisionForLang(s.botLang(ctx), park, s.location(ctx))
+		loc := s.location(ctx)
+		plan, _ := s.loadPlan(ctx, t.PlanID)
+		decision = parkDelayDecisionForLang(s.botLang(ctx), park, committedDue(t, plan, loc), loc)
 		decided = true
 		verdict = reviewNeedsUser
 		checkSource = parkDelayCheck
@@ -527,11 +534,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
-		if park.Evidence != nil && park.Evidence.Watch != nil {
-			ask := parkWatchAsk{Todo: t, Session: self, Target: park.Evidence.Target, Wake: park.Evidence.Wake, Reason: park.Reason}
-			if err := s.approveParkWatch(ctx, ask, park.Evidence.Watch); err != nil {
-				return "", err
-			}
+		ask := parkWatchAsk{Todo: t, Session: self}
+		if err := s.approveParkWatchOrRecheck(ctx, ask, &park, a.RecheckURL, park.Evidence.Target, a.Until); err != nil {
+			return "", err
 		}
 		if park.Evidence != nil && park.Evidence.WakeOn != nil {
 			var sentAt time.Time
@@ -578,6 +583,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	held, notHeld := false, ""
 	if a.CanWait && mayRaiseDecision {
 		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
+	}
+	var preparedVisual map[int]preparedVisualShot
+	visualPreflightNotice := ""
+	if mayRaiseDecision && priorReply == nil && decision.VisualEvidence != nil {
+		var preflightErr error
+		preparedVisual, visualPreflightNotice, preflightErr = s.preflightTaskVisualEvidence(ctx, t, decision)
+		if preflightErr != nil {
+			return "", preflightErr
+		}
+		if visualPreflightNotice != "" {
+			s.logf("task %s: %s", t.ID, visualPreflightNotice)
+		}
 	}
 	if priorReply != nil {
 		cur, ok := s.todoNow(t.ID)
@@ -670,7 +687,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if cur.DoneAt != nil {
 					return true
 				}
-				if verdict == reviewAccepted && !a.UserCheck && (cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || !ownerDelivery.current(s, cur)) {
+				if verdict == reviewAccepted && !a.UserCheck &&
+					(cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || cur.Audience != t.Audience || !ownerDelivery.current(s, cur)) {
 					ownerResultChanged = true
 					return false
 				}
@@ -816,6 +834,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.State = reviewPending
 			}
 			v.Reviews = append(v.Reviews, r)
+			if verdict == reviewNeedsUser && len(preparedVisual) > 0 {
+				v.decisionAskKey = r.At.UTC().Format(time.RFC3339Nano)
+				for i, p := range preparedVisual {
+					v.decisionImages = append(v.decisionImages, db.DecisionImageInput{Position: i, Mime: p.mime, Name: p.name, Data: p.data})
+				}
+			}
 			if len(v.Reviews) > 20 {
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
@@ -1052,6 +1076,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		conclusion.Outcome, conclusion.Headline, conclusion.Reason, conclusion.EvidenceDetail, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend, decision
 		conclusion.VisualEvidence = decision.VisualEvidence.Clone()
+		for i, p := range preparedVisual {
+			if i < len(conclusion.VisualEvidence.Screenshots) {
+				conclusion.VisualEvidence.Screenshots[i].preflightName, conclusion.VisualEvidence.Screenshots[i].preflightData = p.name, p.data
+			}
+		}
 		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = checkSource // recurring check, or the internal-delay consent answer path
 		deadline = decisionDeadline
@@ -1177,7 +1206,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		} else if p != nil && p.Evidence != nil && p.Evidence.WakeOn != nil {
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
-		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed)
+		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
 		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
@@ -1188,6 +1217,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if !background {
 			ans += s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewParked)
+		}
+		if park.Evidence.isScheduledRecheck() {
+			return watchRecheckAnswer(t.ID, park.Until, assistantwire.WaitRecheckParked, ans), nil
 		}
 		return ans, nil
 	}

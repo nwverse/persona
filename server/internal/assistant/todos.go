@@ -211,9 +211,10 @@ type Todo struct {
 	Images []TodoImage `json:"images,omitempty"`
 	// ExternalRun is the opt-in generic workflow-run binding (#16160); nil unless one is linked. It is additive to
 	// older clients, and no row without one changes shape.
-	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
-	imageData   map[string][]byte
-	mergeTrain  map[string]mergeTrainTiming
+	ExternalRun                 *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
+	assistantwire.TodoLifecycle                                // shared overviewdigest.LifecycleRows projection; promotes lifecycle_state/review_at/expires_at/last_reviewed_at
+	imageData                   map[string][]byte
+	mergeTrain                  map[string]mergeTrainTiming
 }
 
 // todoStore is what the todos keep in the database (internal/db). A Store without it (the unit tests' memStore) keeps
@@ -1245,6 +1246,24 @@ func (s *Service) todoRoutes() {
 	s.taskDecisionLaterRoutes()
 	s.todoDecisionRoutes()
 	s.outsideDecisionRoutes()
+	s.handle(assistantwire.RouteSourceTodo, lifecycle.SourceTodoHandler(func() lifecycle.SettingsReader { return s.store() }, func(ctx context.Context, row db.TodoRow) error {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return err
+		}
+		s.todos.writing.Lock()
+		defer s.todos.writing.Unlock()
+		current, err := s.todoDB().GetTodo(ctx, row.ID)
+		if err != nil {
+			return err
+		}
+		s.todos.mu.Lock()
+		if s.todos.todos[row.ID] == nil {
+			s.addTodoRowLocked(*current)
+		}
+		s.todos.mu.Unlock()
+		s.todosChanged(ctx)
+		return nil
+	}))
 	s.todoThreadRoutes()
 	s.todoSeenRoutes()
 	s.todoMarkRoutes()

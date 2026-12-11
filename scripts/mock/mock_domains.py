@@ -52,6 +52,8 @@ from urllib.parse import parse_qs, urlparse
 
 # The domains, loaded in this order: an earlier domain's route wins, and features and help lines follow it.
 DOMAINS = [
+    "url_sign_mock",  # short-lived signed file URLs (url_sign, #29512), MOCK_URL_SIGN; first, so an expired ?sig= is refused on every GET
+    "voice_extension_mock",  # voice settings, keys and needs_url refusal (#29133), MOCK_VOICE_EXTENSION
     "health_tell_mock",  # Tell Health acceptance and duplicate receipts (#14715)
     "health_intake_mock",  # Health intake records, pages and water migration (#13176, #13636)
     "desktops_mock",  # desktop client registration (hub/desktops.go), GET /mock/desktops, MOCK_DESKTOPS
@@ -120,6 +122,7 @@ DOMAINS = [
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
+    "inbox_task_progress_mock",  # a linked task's progress on an Inbox item (#25267), MOCK_INBOX_TASK_PROGRESS
     "model_groups_mock",  # a gateway's own model IDs for the user's model groups (#21262), MOCK_MODEL_GROUP_RULES (with MOCK_MODEL_PICK)
     "watches_mock",  # Watching for You: list, pause, resume and delete (/api/v1/assistant/watches…, #21594), MOCK_WATCHES
     "usage_models_mock",  # Resources › usage from a hub before By model (#23284), MOCK_USAGE_MODELS=none
@@ -153,6 +156,9 @@ DOMAINS = [
     "requested_model_mock",  # an Agent started on a model of its own, before its first reply (#27911), MOCK_REQUESTED_MODEL
     "extension_model_fields_mock",  # an extension form with linked model/effort pickers and an object list (#27904), MOCK_EXTENSION_MODEL_FIELDS
     "compact_handoff_mock",  # a to-do's compact handoff: the divider's saved record and its source ranges, MOCK_COMPACT_HANDOFF
+    "supervision_stored_mock",  # supervision digests the hub stored and a grouped one (#29529), MOCK_SUPERVISION_STORED
+    "task_plans_mock",  # an agent keeping its plan with Claude Code's task tools, with or without plan_snapshot (#29553), MOCK_TASK_PLANS
+    "machine_resources_mock",  # each computer's load and placement suggestions (/api/v1/assistant/machine-resources, #29570), MOCK_RESOURCES
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

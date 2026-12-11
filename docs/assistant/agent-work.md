@@ -251,6 +251,7 @@ Apply in order; on a match, do not call the model:
    - A subscription's usage limit (`usage_limit`) → an `external` wait for its reset, or a card when the reset is not known ("Usage limits" below); never `transient`;
    - Transient (408, 429, 500, 502, 503, 504, 529, `overloaded`, `Connection error`, `Connection lost mid-response`, `timed out`, `socket hang up`, `ECONNRESET`, `ECONNREFUSED`, `fetch failed`, `no eligible upstream`, `upstream`) → `transient`, subject to the automatic continuation policy below;
    - Other errors (`Failed to authenticate`, `OAuth token has expired`, `Invalid API key`, `Not logged in · Please run /login`—Claude Code's synthetic reply when not logged in—400 / 401 / 403 / 413, `invalid_request_error`, a prompt or context too long, selected model unavailable, `Request was aborted` after a user interrupt) → `blocked · user`, with a card "The model service needs your attention: <original text>" and options "Fixed, continue" / "Leave it for now". These words win when an error also has transient ones (`transientError`).
+   - The model service's bare generic 400 its runtime vouches for (`upstream_invalid_argument`) → `blocked · user` in every tier, with its own card ("Upstream invalid argument" below); never `transient`.
 
    **Codex error types** (`transcript/codex_error.go`; `server_overloaded` in rollout and `serverOverloaded` in app-server mean the same thing):
 
@@ -426,6 +427,7 @@ later without sending.
   authorization still applies.
 - For every session, explicit upstream account-pool exhaustion has a separate opt-in budget. Coding Agents, task-leader Agents and every Assistant conversation use the same policy: main chat, leader conversations, background supervision, side conversations, scheduled-task and health conversations, and meeting-room conversations including guests. Only main-chat, leader-conversation and background-supervision protected continuations re-resolve the configured launcher and model. Matching recognizes only these case-insensitive substrings: `no other eligible account`, `no eligible upstream`, `no other eligible upstream`, `upstream attempt budget is exhausted`, and `upstream attempt budget exhausted`. Unrecognized messages remain ordinary transient errors.
 - `agents.triage.account_exhaustion_max_retries` in the advanced manager configuration defaults to `0`, which sends no automatic continuation for this class. A positive value permits account-exhaustion continuations while the existing consecutive transient retry count (continuations already sent) is below that bound. Earlier ordinary transient sends therefore count if a later failure in the same sequence is account exhaustion, although ordinary transient failures themselves remain unbounded by this setting. Any turn that does not end in a transient error resets the count; a turn that does work and then ends in a transient error does not, and neither does a manual Continue. Resetting the setting to `0` restores the default and cancels a pending continuation at its due recheck. The current error and budget are checked both when scheduling and immediately before sending.
+- Host-side reachability failures—definitive DNS resolution errors (`no such host`, `ENOTFOUND`, `EAI_NONAME`, `EAI_NODATA`, `EAI_FAIL`, `nodename nor servname`, `name or service not known`, `could not resolve host`, `failed to lookup address information`, `dns error`, `nxdomain`, localized gateway DNS errors), unreachable networks/routes/sockets (`network is unreachable`, `network is down`, `no route to host`, `host is down`, `FailedToOpenSocket`), refused connections (`ECONNREFUSED`, `connection refused`), and local proxy connection failures (`proxyconnect`)—stop automatic continuation immediately (`modelretry.LocalNetworkFailure`), both at triage and at due-wake recheck, without switching an Assistant conversation to a backup launcher on an offline host. Explicit upstream HTTP 5xx/429 responses (such as HTTP 502 reporting an upstream connection refused), mid-stream disconnects, timeouts and temporary `EAI_AGAIN` blips remain auto-continuable.
 - When this policy stops a session, the session retains `blocked/transient`, the original model error and no wake or retry countdown. For a coding Agent, the Agents list leaves its wire `state` unread or idle, a linked to-do reads as interrupted and waiting for the user to continue it, and dispatch supervision writes its interrupted receipt with the original error and Continue rather than waiting for another retry (its notification still goes out). Manual Retry and explicit Continue are unchanged and are not blocked by the budget. Stopping uses the existing `transient_retry`-off state; it does not create a decision card when `decide` is on. Primary screens have no new setting.
 - **Persistent upstream 5xx / account-pool stall visibility** (#13372): a single non-pool-exhaustion `5xx` turn error keeps `turn_error_code` empty so ordinary transient retries run without noise. When a turn explicitly reports upstream account-pool exhaustion (`modelretry.AccountExhausted`) or a session accumulates `>= 2` consecutive upstream `5xx` failed turns with no substantive assistant work (reply or tool execution) in between, `turn_error_code` becomes `upstream_unavailable` while `turn_error_kind` stays transient and wire `state` stays `unread` / `idle`. Nodes compute the consecutive streak from Claude Code and Codex transcripts (including incremental `bgScan` across large request blobs and terminal rewind replay in `Tail.Settle`, surviving hub restarts), and the hub maintains a bounded 48-hour fallback over observed stopped rows for rolling upgrades and non-transcript sessions; any substantive assistant work or non-upstream outcome resets the streak immediately. Stalled rows surface in `Needs you` in the Assistant live snapshot (with distinct retrying vs stopped wording and the consecutive turn count when `>= 2`) and in `agents_list` (`active` and `needs_you`, labeled `上游不可用` with `· upstream_unavailable` and `attempts=N`), including external `herdr` `/loop` sessions.
 - Exponential backoff uses a 15-second base (`retry_base_seconds`), doubled per failed continuation. Throttling starts at four times the base. Equal jitter selects between half of the exponential ceiling and that ceiling, capped at 30 minutes. A normal turn resets the count.
@@ -455,7 +457,7 @@ later without sending.
   another kind do not use up the one continue.
 - Two agy processes running one conversation give two more variants: `expected pending tool step at index N, got status
   CORTEX_STEP_STATUS_DONE` (the other executor already ran the step) and `expected tool step at index N, got
-  CORTEX_STEP_TYPE_PLANNER_RESPONSE` (a planner response took its place). The companion and `desyncError` match every
+  CORTEX_STEP_TYPE_PLANNER_RESPONSE` (a planner response took its place). The companion and `turnrecovery.DesyncWords` match every
   `expected (pending )?tool step at index N, got status CORTEX_STEP_STATUS_* | got CORTEX_STEP_TYPE_*` under the same conditions,
   but only the cancelled variant names tools as not run: a step marked cancelled by one executor may have run in the other. For
   the other variants the continuation says some steps may have run twice or out of order and asks the Agent to check the actual
@@ -463,6 +465,29 @@ later without sending.
 - Starting a fresh `agy acp` is what revives a running conversation (agy 1.5.19 resumes conversations it reads as interrupted by a
   server restart). Besides deferring `agy models` refreshes while a turn runs, the companion never cold-starts a worker just to
   read quota while any conversation is natively running or a turn is busy; it reads quota from a live worker or waits.
+
+### Upstream invalid argument
+
+- The model service can answer a turn that planned tool calls with its bare generic HTTP 400: `INVALID_ARGUMENT (code 400):
+  Request contains an invalid argument.`, a provider error of `{"code": 400, "message": "Request contains an invalid
+  argument.", "status": "INVALID_ARGUMENT"}` with no `details` (no `ErrorInfo` reason, no `BadRequest` field violation). None
+  of the planned calls ran, and the same conversation usually goes on when asked again. The companion published every 4xx
+  as `turn_error_kind: "user"` (#11742) and the word `400` is permanent for `modelretry.Permanent`, so the card read as a
+  setup problem to fix and readiness could blame the model's setup.
+- The Antigravity companion (`integrations/antigravity/src/errors.ts`) marks only that bare shape `turn_error_kind:
+  "transient"` with `turn_error_code: "upstream_invalid_argument"`, on HTTP 400 alone: no reason, no field violation, a
+  provider message that is the generic one, and no other words. A reason or field violation (such as `INVALID_MEDIA`), a
+  provider message that says more, other words (a context or token limit, a picture, a sign-in, a cancel), another status,
+  a quota refusal and Verification Required all keep their classification. When it vouches for the turn as it does for a
+  desync, it appends the tool steps cancelled after the refusal: `(not run: name, name)`.
+- The hub (`upstreamInvalidArgument`, words in `assistant/turnrecovery`) keeps the structured code ahead of the text classes
+  and `modelretry.Permanent`; the same words without the code stay as before. Readiness ignores it, and it never selects a
+  backup launcher (`assistant.limit_fallbacks`): a handoff carries only a summary, so a call that already ran could run again.
+- No tier continues it by itself: `turnErrorTransient` is false for it, the triage stops on a `blocked · user` card
+  (`upstream_invalid_argument_stopped`, `upstream_invalid_argument_ask`) in guided and autonomous alike, and a
+  node outage does not wake it. Persona chats on the web show the code as its own card with "Switch model" (the chat's own
+  model panel) beside Retry, never model_route's "Fix it". An older client does not know the code and shows its generic
+  model-error card.
 
 ### Placeholder-only turns of a supervised task (#18675)
 

@@ -282,6 +282,9 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if acceptAskStale(a, cur) || cur.DoneAt != nil && cur.DoneBy != db.DoneByAuto && cur.DoneBy != db.DoneByReview {
 		return acceptResult{}, "", db.ErrTodoCompleted
 	}
+	if index := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return answer == option.Label }); answer != "" && index >= 0 {
+		row = ownerDecisionProvenance(ctx, cur, *a, a.Options[index], row)
+	}
 	askID := decisionReceiptKey(a.AskedAt)
 	at := decisionNow()
 	if row.ID == "" {
@@ -474,17 +477,6 @@ func (s *Service) endDecisionAnswerSend(key string) {
 
 func decisionAnswerSendKey(id string, askedAt time.Time) string {
 	return id + "@" + askedAt.UTC().Format(time.RFC3339Nano)
-}
-
-// runDecisionAnswerDelivery joins an in-flight retry instead of starting a second send for the same round.
-func (s *Service) runDecisionAnswerDelivery(ctx context.Context, id string, askedAt time.Time) (bool, error) {
-	key := decisionAnswerSendKey(id, askedAt)
-	if !s.beginDecisionAnswerSend(key) {
-		return false, nil
-	}
-	defer s.endDecisionAnswerSend(key)
-	_, err := s.deliverDecisionAnswerOnce(ctx, id, askedAt)
-	return true, err
 }
 
 // deliverRecordedDecision retries the exact committed answer through the same route as the first attempt. In

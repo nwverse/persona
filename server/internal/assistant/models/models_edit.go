@@ -251,7 +251,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 					compatible = slices.Contains(v.modelRunMachines, p.MachineID)
 				}
 			} else {
-				compatible = modelRunSourceSupported(v.Source, v.Agent, v.builtinCompanion) &&
+				compatible = modelRunSourceSupported(v.Source, v.Agent, v.builtinCompanion || v.modelRun) &&
 					(p.MachineID == "" || len(v.Machines) == 0 || slices.Contains(v.Machines, p.MachineID))
 			}
 		}
@@ -314,7 +314,7 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
-	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion}
+	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun}
 	for _, managed := range stored {
 		if managed.Name == l.Name {
 			v.Kind, v.API = managed.Kind, managed.API
@@ -387,7 +387,8 @@ func effortLevelsForPurpose(kind string, provider *ModelProvider, agent string) 
 // permissionModesForAgent returns the permission modes supported by an agent launcher.
 // Claude Code always has Persona's five modes; proto.Launcher.PermissionModes describes other agents.
 // For them an explicitly declared list governs. Otherwise Codex and Antigravity (agy) support all standard
-// modes, while no-mode/legacy work agents (omp, traex, pi, cursor) take no permission mode.
+// modes, Cursor ACP supports default / acceptEdits / plan / bypassPermissions, while no-mode/legacy work
+// agents (omp, traex, pi) take no permission mode.
 func permissionModesForAgent(agent string, listed proto.PermissionModeSet) []string {
 	if agent == "" || agent == "claude" {
 		return proto.PermissionModes
@@ -398,7 +399,9 @@ func permissionModesForAgent(agent string, listed proto.PermissionModeSet) []str
 	switch agent {
 	case "codex", "agy":
 		return proto.PermissionModes
-	case "omp", "traex", "pi", "cursor":
+	case "cursor":
+		return []string{proto.ModeDefault, "acceptEdits", proto.ModePlan, proto.ModeBypass}
+	case "omp", "traex", "pi":
 		return nil
 	default:
 		return proto.PermissionModes
