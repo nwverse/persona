@@ -18,11 +18,11 @@ import (
 )
 
 const (
-	Method    = "plugins.larkx_dm_workspace"
-	MaxCalls  = 6
-	MaxResult = 8 << 10
-	MaxTotal  = 24 << 10
-	Duration  = time.Minute
+	Method           = "plugins.larkx_dm_workspace"
+	MaxCalls         = 6
+	MaxResult        = 8 << 10
+	MaxTotal         = 24 << 10
+	ResearchDuration = 2 * time.Minute
 )
 
 const (

@@ -331,9 +331,12 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		MemoryFiles: cfg.Memory, MainSummaries: cfg.MainSummaries, OwnerNote: cfg.OwnerNote, Review: cfg.Review,
 		OnReviewError: cfg.ReviewError, MaxAnswer: cfg.AnswerMax, IdleHours: cfg.IdleHours, ExpiresAt: time.Now().Add(30 * time.Minute)}
 	if len(workspaceTools) > 0 {
+		if turn.Mode != larkxDMModeShadow {
+			turn.Mode = larkxDMModeConfirm
+		}
 		turn.WorkspaceRevision = workspaceRevision
 		turn.WorkspaceTools = workspaceTools
-		turn.ExpiresAt = now.Add(guestworkspace.Duration)
+		turn.ExpiresAt = now.Add(guestworkspace.ResearchDuration + 20*time.Second)
 	}
 	h.audit(context.Background(), larkxDMChannel, "larkx_dm_triggered", "", map[string]any{
 		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.Mode,

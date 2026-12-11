@@ -154,6 +154,34 @@ func (h *Manager) larkxWorkspaceCall(ctx context.Context, req guestworkspace.Req
 	switch req.Action {
 	case "check":
 		return out, nil
+	case "research":
+		if strings.TrimSpace(req.Text) == "" || len(req.Text) > 8000 || guestworkspace.Restricted(req.Text) {
+			return out, errLarkxWorkspaceUnavailable
+		}
+		args, err := json.Marshal(struct {
+			Profile  string   `json:"profile"`
+			Tool     string   `json:"tool"`
+			Question string   `json:"question"`
+			Tools    []string `json:"tools"`
+		}{grant.Profile, "research", req.Text, grant.tools()})
+		if err != nil {
+			return out, errLarkxWorkspaceUnavailable
+		}
+		cctx, cancel := context.WithTimeout(ctx, guestworkspace.ResearchDuration)
+		defer cancel()
+		result, err := guestworkspace.ProviderResult(h.callMCPTool(cctx, asker{}, provider, args, false))
+		_, _, _, stillAuthorized := h.larkxWorkspaceAuthorized(ctx, req)
+		if err != nil || !stillAuthorized || cctx.Err() != nil {
+			h.audit(context.Background(), larkxDMChannel, "workspace_research", "", map[string]any{
+				"request_id": req.RequestID, "status": "refused",
+			})
+			return out, errLarkxWorkspaceUnavailable
+		}
+		h.audit(context.Background(), larkxDMChannel, "workspace_research", "", map[string]any{
+			"request_id": req.RequestID, "status": "ok", "bytes": len(result),
+		})
+		out.Text = result
+		return out, nil
 	case "send":
 		if cfg.Mode != larkxDMModeAuto && cfg.Mode != larkxDMModeConfirm {
 			return out, errLarkxWorkspaceUnavailable

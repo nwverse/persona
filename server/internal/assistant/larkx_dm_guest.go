@@ -250,9 +250,16 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	rec.Started = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
 	rec.WorkspaceRevision = turn.WorkspaceRevision
+	if rec.WorkspaceRevision != "" {
+		rec.Started = true
+		if rec.Mode != "shadow" {
+			rec.Mode = "all_confirm"
+		}
+	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
 	session := rec.SessionID
+	binding := rec.workspaceBinding()
 	rec.MachineID = machine
 	if err := b.save(ctx, s); err != nil {
 		b.mu.Unlock()
@@ -261,6 +268,11 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	b.mu.Unlock()
 	if supersededRequest != "" {
 		s.supersedeLarkxDMDecision(ctx, supersededDecision, supersededRequest, turn, session)
+	}
+	if binding.Revision != "" {
+		go s.runLarkxWorkspaceResearch(context.WithoutCancel(ctx), turn, binding, key, session)
+		s.larkxDMAudit(ctx, "triggered", "workspace", turn, session)
+		return nil
 	}
 
 	ref, err := s.loadLarkxDMReference(ctx, turn)
@@ -299,6 +311,26 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	b.mu.Unlock()
 	s.larkxDMAudit(ctx, "triggered", "", turn, session)
 	return nil
+}
+
+func (s *Service) runLarkxWorkspaceResearch(ctx context.Context, turn assistantwire.LarkxDMGuestTurn, binding guestworkspace.Binding, key, session string) {
+	ctx, cancel := context.WithDeadline(ctx, turn.ExpiresAt)
+	defer cancel()
+	var result guestworkspace.Response
+	req := guestworkspace.Request{Binding: binding, Action: "research", Text: turn.Question}
+	if err := s.appCall(ctx, AppPlugins, guestworkspace.Method, req, &result); err != nil || ctx.Err() != nil {
+		s.larkxDMAudit(context.WithoutCancel(ctx), "workspace_failed", "research_unavailable", turn, session)
+		b := s.larkxDMBook()
+		b.mu.Lock()
+		if current := b.records[key]; current != nil && current.RequestID == binding.RequestID && current.State == larkxDMStateAsked {
+			current.State, current.Reason, current.Question = larkxDMStateDeclined, "research_unavailable", ""
+			_ = b.save(ctx, s)
+		}
+		b.mu.Unlock()
+		return
+	}
+	args, _ := json.Marshal(map[string]string{"request_id": binding.RequestID, "text": result.Text})
+	_ = s.larkxDMReplyCall(ctx, key, session, larkxDMReplyTool, args)
 }
 
 // supersedeLarkxDMDecision withdraws the owner card of a draft a newer question replaced. Best effort: a card the

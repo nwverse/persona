@@ -180,6 +180,64 @@ func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
 	}
 }
 
+func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	if err := s.ensureTodosLoaded(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	delete(b.records, rec.Key)
+	b.mu.Unlock()
+
+	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+		return larkxDMReview{Action: "allow"}, nil
+	}
+	const answer = "The approved file defines an HTTP 401 response."
+	const question = "What happens without a login?"
+	sends := make(chan string, 2)
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req guestworkspace.Request
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if req.RequestID != "om_research" || req.Revision != "synthetic-revision" {
+			return nil, errors.New("unexpected research binding")
+		}
+		switch req.Action {
+		case "research":
+			if req.Text != question {
+				return nil, errors.New("unexpected research question")
+			}
+			return guestworkspace.Response{Text: answer}, nil
+		case "send":
+			sends <- req.Text
+		}
+		return guestworkspace.Response{}, nil
+	})
+	turn := assistantwire.LarkxDMGuestTurn{
+		RequestID: "om_research", SenderID: "u_guest", ChatID: "oc_dm", Question: question,
+		Mode: "auto", WorkspaceRevision: "synthetic-revision", WorkspaceTools: []string{guestworkspace.CodeRead},
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if err := s.StartLarkxDMGuest(t.Context(), turn); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the owner's decision", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		got := b.records[rec.Key]
+		return got != nil && got.State == larkxDMStateReview && got.DecisionID != "" && got.Draft == answer
+	})
+	if len(sends) != 0 {
+		t.Fatal("research sent to the guest before owner approval")
+	}
+	s.larkxDMDecisionDecided(t.Context(), "larkx_dm:om_research", "send")
+	if len(sends) != 1 || <-sends != answer {
+		t.Fatal("owner approval did not send exactly the held draft to the test transport")
+	}
+}
+
 func TestLarkxDMAutoSafeAnswerSentWithDestination(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "auto")
 	var got map[string]any
