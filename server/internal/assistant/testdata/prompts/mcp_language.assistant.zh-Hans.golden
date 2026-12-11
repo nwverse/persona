@@ -4010,10 +4010,6 @@
           "type": "string",
           "description": "Job URL for timed recheck if watch needs approval. Give until."
         },
-        "recheck_url_if_approval_required": {
-          "type": "string",
-          "description": "Job URL for timed recheck if watch needs approval. Give until."
-        },
         "link": {
           "type": "string"
         },
