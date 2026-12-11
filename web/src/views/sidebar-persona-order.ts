@@ -80,6 +80,9 @@ export function personaChatOrder(o: {
   codeProjects?: boolean;
   treeRunningIds?: ReadonlySet<string>;
   sections?: PersonaChatSectionVisibility;
+  /** While the sidebar holds the block still (use-held-persona-chats.ts): each chat's time and kind as of the hold. */
+  timeOf?: (c: Session) => string | undefined;
+  kindOf?: (c: Session) => AlwaysKind | undefined;
 }): PersonaChatOrder {
   const a = o.assistant;
   const showTagGroups = o.sections?.showTagGroups ?? true;
@@ -92,20 +95,12 @@ export function personaChatOrder(o: {
     conversations: o.conversations,
     externalOf: directionExternal,
   });
-  const own = recentConversations(o.conversations, a?.main, leaders, a?.background_supervisor, a?.recent_task_chats === true, a?.conversation_order);
+  const own = recentConversations(o.conversations, a?.main, leaders, a?.background_supervisor, a?.recent_task_chats === true, a?.conversation_order, o.timeOf);
   const chats = withPendingTags(own, o.pendingTags);
   const groupList = conversationGroups(a);
   const { groups: tagGroups, ungrouped } = showTagGroups ? groupConversations(chats, groupList) : { groups: [], ungrouped: [...chats] };
-  const plan = o.codeProjects
-    ? NO_PLAN
-    : planRecent(
-        ungrouped,
-        o.recentCount,
-        ALWAYS_SHOWN_CAP,
-        (c) => alwaysKind(c, o.mutes, o.treeRunningIds?.has(c.session_id)),
-        o.alwaysOpen ?? false,
-        showWaiting,
-      );
+  const kindOf = o.kindOf ?? ((c: Session) => alwaysKind(c, o.mutes, o.treeRunningIds?.has(c.session_id)));
+  const plan = o.codeProjects ? NO_PLAN : planRecent(ungrouped, o.recentCount, ALWAYS_SHOWN_CAP, kindOf, o.alwaysOpen ?? false, showWaiting);
   const shown = new Set([...plan.waiting, ...plan.recent]);
   return {
     directions,

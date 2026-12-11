@@ -308,6 +308,9 @@ Android has a device setting, Settings › Appearance › Layout density (#5564)
 | `appIcon(side)` | side x 0.2237 | home-screen squircle | mark 8/12 | n/a |
 
 Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/Theme.swift:852`), sidebar rows 6-10, watch card 16, chart 4. Styles differ in color and surface, not in corners (only preview tiles vary). Android varies shapes per style (DS-13). The docs list five radii; the code has seven plus `appIcon` (DS-03). On the web the sidebar's two corners are tokens of their own, for the sidebar only: `rounded-row` (`--radius-row`, 7 px) for a row and its highlight, and `rounded-row-group` (`--radius-row-group`, 11 px) for the fill a group of rows sits on (the row's 7 px plus the fill's 4 px padding).
+A media stage has a radius proportional to its width, so its corners keep their look as it resizes: `rounded-stage`
+(`--radius-stage`, 8% of the side: about 24 px on the voice call's 304 px avatar tile, 9 px on its 112 px compact size,
+the scale's `bubble` to `panel` range at full size; #29853).
 
 ### 2.5 Sizes
 
@@ -1459,6 +1462,10 @@ that ended minutes ago sank under sessions seen days ago. Why after the work sti
 above, what still runs comes before what is done. The web and Android (#9786; there the dot is Unread's, as Awaiting
 reply's) have it; Apple and HarmonyOS follow in their own issues and show these rows as Seen until then.
 
+#### Lists held still under the pointer (web)
+
+A sidebar list that orders itself by activity (the Agents list by latest update, priority or smart, and By status, #13727; Persona chats' Recent and Waiting for you, the user's 2026-12-11 ask) does not move while the pointer is over the sidebar, keyboard focus is in it, or a keyboard walk through its rows is under way: states, counts, times and titles update in place, a row that comes to need the user stays where it is (its dot says so; one held in a folded section goes up at once, so it is never hidden), and a new chat waits (the one the user just opened excepted). Once the pointer and focus have left, the list takes the latest order and the rows that moved glide there (`MOVE_MS`, none under reduced motion). The user's own edits (dragging, groups, pins, Show more) apply at once. Why: a click landed on another row when an update re-sorted the list under the pointer. Touch has no hover and is not held (`docs/web/web.md` "Opt-in activity order").
+
 #### Rows read during a visit
 
 Reading a queue of finished Agents is open, read, back, the next one (#12514; web #12585; Android #12584). On iPhone, iPad, Android and the web every row the Agents
@@ -2303,7 +2310,7 @@ One fold on every web page. It serves everyone reading a card, a notice, a list 
 - **The original is always the second layer** (#23233): **Details** opens onto plain facts first ("label · value" lines, a structured table), never straight onto raw English, codes or ids; the raw text sits under its own **Original** fold inside, closed by default, with Copy. An error notice's details and the refusal fallback card's follow the same order. A notice whose details are only an original (a terminal's last lines) names its one fold **Original**.
   One exception, web and iPhone alike: in a record's details panel (the Inbox History details; the owner approved them on 2026-12-06, #23025) the **Original** under the plain fields shows open, because the panel is opened to read that one record and its plain fields are already the first layer. The web draws it open with no fold (`web/src/views/inbox/HistoryDetails.tsx`); the iPhone's **Original** fold starts open.
 - A fold that would open past about 12 lines, or one in the bottom decision area, opens a panel instead (the desktop's side panel, the phone's sheet), still named **Details**.
-- **Nothing scrolls inside a waiting card** (web, #24195; the owner's 2026-12-06 decision on the card audit's D4): a tool approval, a terminal's command ask or question, a command's input prompt, a secret run, an Agent's plan and a session review show a long text folded to two to six whole lines, the last fading (a command's output: its last lines), and **Details** opens the whole of it in the chat's side panel, beside the card, so the card and its answers stay where they are; on a phone, or a page without the side panel, a sheet. The panel goes with the card. Raw material, a tool's parameters, a settings change's exact before and after or an unknown tool's input, is the **Original** inside it, closed, with Copy. Messages keep their own scrolling fold (a long bubble, the recap, an Inbox event's body): this is the cards' rule. Web: `views/chat/CardDetails.tsx`. iPhone (#24269): the same rule under #6605's fold. A tool approval whose text is Markdown folds as a plan's does, with **Show Full Text** opening a sheet (`CardMarkdown`), and a terminal screen no dialog was read off shows its last lines with **Show All N Lines** (`CardTerminal`); both were drawn whole or scrolled inside.
+- **Nothing scrolls inside a waiting card** (web, #24195; the owner's 2026-12-06 decision on the card audit's D4): a tool approval, a terminal's command ask or question, a command's input prompt, a secret run, an Agent's plan and a session review show a long text folded to two to six whole lines, the last fading (a command's output: its last lines), and **Details** opens the whole of it in the chat's side panel, beside the card, so the card and its answers stay where they are; on a phone, or a page without the side panel, a sheet. The panel goes with the card. Raw material, a tool's parameters, a settings change's exact before and after or an unknown tool's input, is the **Original** inside it, closed, with Copy. Messages keep their own scrolling fold (a long bubble, the recap, an Inbox event's body): this is the cards' rule. Web: `views/chat/CardDetails.tsx`. iPhone (#24269): the same rule under #6605's fold. A tool approval whose text is Markdown folds as a plan's does, with **Show Full Text** opening a sheet (`CardMarkdown`), and a terminal screen no dialog was read off shows its last lines with **Show All N Lines** (`CardTerminal`); both were drawn whole or scrolled inside. A settings approval's structured change (#29904) folds to eight caption lines, with **Details** opening the whole change in a sheet (`CardSettingsDiff`); it was drawn whole and cut off at the bottom of the card's scroll area.
 - **One exception to the Details word: an Agent's plan whose mode rows do not fit** (web, #23693; the owner's option B, 2026-12-06). When the three approval modes, one 44 px row each, would end below the card's answer row in the room the chat gives the card, the card draws one primary action, **Choose how to approve**, where the rows were, and it opens the same panel or sheet with the whole plan and the rows. It is named for what it does, not **Details**, because it is the card's answer, not a fold of a long text; the rows are never cut off or made smaller than 44 px. Web: `PlanCard` in `views/chat/Interactions.tsx`, `useFitsAboveRow` in `views/chat/card-cut.ts`.
 - **Reviewing an Agent's plan** (web, #27127) serves people who want to point to a specific change before the Agent starts. The card keeps its text preview. **Details** opens the full plan in the same panel or sheet, with a note button per heading section or, without headings, per content block. A section reveals its button on pointer hover or keyboard focus and shows it on touch screens. Saving or removing a note updates the card's count and preview immediately. **Request changes** shows the saved notes and an optional general note, and **Send back** sends them together. Until the notes are removed, the card offers revision in place of the approval choices. **Compare with previous** appears only when the source conversation's immediately preceding plan has different text. It opens the same panel or sheet with wrapped `+` and `-` lines on the semantic diff fills and one line of nearby context. **Back to plan** returns to the written plan and its notes. Web uses `PlanReview` in `views/chat/PlanReview.tsx`.
 - **A header that names its section** keeps its own words instead of the four (#23296): a group of form fields the form calls by name ("Advanced options" where a form has several folds), a section named after what it holds, or a list headed by a row of its own (an icon, a title, a count). It is `DisclosureSection` (`web/src/ui/DisclosureSection.tsx`; `DisclosureHeader` and `DisclosureBody` when the caller holds the open state): a full-width button with the same chevron, `aria-expanded` and `Collapse` motion, its body mounted when it opens. Facts in a card or notice and raw text still use the four kinds.
@@ -6375,29 +6382,43 @@ advertises the `avatar` feature and the browser supports WebCodecs H.264 and Opu
 unsupported browsers stay visually identical.
 
 - **Collapsible square stage above chat** (`web/src/modules/voice/chat/VoiceAvatarStage.tsx` rendered via
-  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large rounded 1:1 square (`rounded-card`,
-  `bg-inset`, `border-line`, `shadow-raised`, `aspect-square` sized by `min(304px, 36dvh, 72vw)`) above the chat
-  transcript so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar` controls. A soft
-  top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges. A collapse
-  control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar and closes
-  the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open waiting card
-  needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks to a compact
-  square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the transcript
-  scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
-- **Zero-layout-jump fallback**: a centered stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled
-  proportionally inside an ambient `--ai` radial backdrop) and the live `<canvas role="img">` occupy the exact same
-  square box and cross-fade by opacity (`duration-200`, disabled under `prefers-reduced-motion`). The stage stays
-  mounted while the call negotiated `avatar`, **Show avatar** is on, and `prefers-reduced-motion` is off, so before the
-  first frame, after more than 1 s without frames, during PCM fallback, on `clear` timeout, or when the avatar state
-  goes `off` (`lost`, `no_video`, or `paused` on hold/wake), the transcript never jumps without user action.
-- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`, `web/src/modules/voice/outside.ts`): opens at
+  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large 1:1 tile (`rounded-stage`, no outline,
+  `aspect-square` sized by `min(304px, 36dvh, 72vw)`) on the page itself above the chat transcript: no band, rule or
+  surface behind it (#29853), so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar`
+  controls. A tile showing a picture (video or poster) has no lift and dissolves into the page over its lower 40% on an
+  eased curve (`.avatar-tile-fade` in `web/src/styles.css`, a mask, so it meets the page colour in either theme whatever
+  the portrait ends in; the picture itself is never recoloured), and its backdrop is the picture's own edge colour, read
+  from the poster once and from the video every 2 s, which also fills any letterbox so a non-square picture shows no
+  bars (unknown: the poster's colour, else the tile's background; never see-through over the poster). A soft top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges.
+  A collapse control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar
+  and closes the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open
+  waiting card needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks
+  to a compact square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the
+  transcript scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
+- **Poster, then zero-layout-jump fallback** (`docs/assistant/voice.md` 5.13 "Poster", `web/src/modules/voice/avatar-poster.ts`,
+  `chat/AvatarPoster.tsx`): with a poster the avatar's portrait (`<img>`, `object-contain`, fading in once when first
+  painted; a new portrait mid-call replaces it in place, no fade)
+  sits under the live `<canvas role="img">` in the same square; without one (or when it does not load) a centered
+  stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled proportionally inside an ambient `--ai`
+  radial backdrop, the orb's tile keeping `shadow-raised`) does, as before. The canvas fades over them by opacity
+  (`duration-200`, disabled under `prefers-reduced-motion`) and fades back out before it is cleared (240 ms), so
+  video and poster change in place with no dip. While a poster's version is known but its picture is still loading
+  the tile shows its plain backdrop, never the orb. The stage stays mounted while the call negotiated `avatar` and
+  **Show avatar** is on, so before the first frame, after more than 1 s without frames, during PCM fallback, on
+  `clear` timeout, or when the avatar state goes `off` (`lost`, `no_video`, or `paused` on hold/wake), the transcript
+  never jumps without user action.
+- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`, `web/src/modules/voice/outside.ts`): its avatar
+  square is the same tile (`rounded-stage`, the poster under the canvas, the lower edge dissolving); opens at
   296×356 with avatar or 340×96 without, asks Document PiP to resize when avatar mode changes after opening, and adapts
   cleanly to the window's actual height (`stacked` square over controls, horizontal `avatar-strip` in a short window,
   centered `tall-audio` card in a tall window when avatar is off, or compact `strip` without avatar).
 - **User control & Reduce Motion**: a persisted **Show avatar** toggle (`persona.voice.avatar`, default on) lives in
   `VoiceBar` (distinct `video` / `videoOff` glyphs) and its `⋯` menu, hidden when the call did not negotiate `avatar`.
-  Turning it off or enabling `prefers-reduced-motion: reduce` removes the stage immediately, sends
-  `avatar_view{on: false}`, closes the video socket, and leaves `VoiceBar`'s orb as the sole interrupt control. All new
+  Turning it off removes the stage immediately, sends `avatar_view{on: false}`, closes the video socket, and leaves
+  `VoiceBar`'s orb as the sole interrupt control. `prefers-reduced-motion: reduce` does the same to the video, but a
+  call with a poster keeps the stage with the still poster (the web cannot see Low Power Mode; a browser that pauses
+  the page closes the video the same way). All new
   strings (`avatar_toggle`, `avatar_label`, `avatar_collapse`, `avatar_expand`) ship in `en`, `zh-Hans`, and `ja`
-  inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` stays within headroom. Reuses existing tokens and icons
-  (`video`, `videoOff`, `chevron`); no new design tokens are added.
+  inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` stays within headroom; the poster reuses
+  `avatar_label` and adds no string. Reuses existing icons (`video`, `videoOff`, `chevron`); the tile's one new token is
+  `--radius-stage` (2.4).

@@ -807,6 +807,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {...destination}
       {...splitDragProps}
       data-arrange-row={arrangeId}
+      // the row's outermost element carries its key (ui/motion.ts useReorderGlide): this link when nothing wraps it
+      data-row-key={unified || onMenu ? undefined : k}
       // right click (at the pointer), the menu key and Shift+F10 (beside the row): the row's menu, the same as its ⋯
       {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
       {...sidebarRowHover(() => ({
@@ -1044,6 +1046,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
     return (
       <div
         ref={regRow}
+        data-row-key={k}
         data-sidebar-trailing={keepTrailing ? (onMenu ? "menu" : "plain") : undefined}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -1065,7 +1068,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   }
   if (!onMenu) return link;
   return (
-    <div className={cx("group/row relative rounded-row", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
+    <div data-row-key={k} className={cx("group/row relative rounded-row", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
       {link}
       {menuButton(false)}
     </div>
