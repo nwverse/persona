@@ -2411,6 +2411,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
+  A node's `queued: true` receipt keeps the message in the relay queue until its transcript confirms delivery.
+  If the send reply was lost, the sender sees that delivery is awaiting confirmation. A requested interjection
+  gets an interjection receipt only when the node accepts it for immediate delivery. Queue reminders show the
+  wait and the queue position when Persona can determine it. The receiving runtime may report queuing without a position.
 
   What a failed relay send means is decided once, by `relayFailureOf` (`server/internal/assistant/relay_refusal.go`,
   #11393), for every path that relays into an assistant conversation: `conversation_send`, the queue's drain,
@@ -2441,6 +2445,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
 
   Each refusal for good is logged once; no work event records it yet (#11399), which is why Persona's own notices
   end with a push. A queued hand-over dropped because its receiver is gone becomes `not_delivered` with `gone`.
+
+- **Stuck supervision.** The watch escalates an unresolved incident to the main conversation once, 30 minutes after
+  issuing the original reminder. The escalation reports whether the supervisor received it, it remains queued, or
+  delivery is unconfirmed. It includes the wait for delivery and the blocker when known. The supervisor or owner
+  can inspect or resume a blocked conversation. Escalation sends a reminder and leaves process control with the owner.
 
 ### Messages to an Agent whose computer is away (#10661)
 

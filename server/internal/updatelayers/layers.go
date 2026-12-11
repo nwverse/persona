@@ -177,7 +177,7 @@ func managerItem(in ManagerInput) assistantwire.UpdateLayer {
 		s := in.sw
 		it.State = switchState(s.State)
 		it.Since = s.Since
-		it.Deadline = deadline(s.Deadline)
+		it.Deadline = s.Deadline
 		it.To = s.Target
 		it.Degraded = knownDegradations(s.Degraded)
 		for _, b := range s.Blockers {
@@ -208,19 +208,11 @@ func nodeItem(in NodeInput) assistantwire.UpdateLayer {
 }
 
 // switchState maps a manager's reported state; one outside the closed set is blocked, not guessed at.
-func switchState(s string) assistantwire.SwitchState {
-	if st := assistantwire.SwitchState(s); overallRank[st] > 0 || st == StateNotNeeded {
-		return st
+func switchState(s assistantwire.SwitchState) assistantwire.SwitchState {
+	if overallRank[s] > 0 || s == StateNotNeeded {
+		return s
 	}
 	return StateBlocked
-}
-
-// deadline is a switch object's deadline as the layers carry it: none (nil) is the zero time, which the wire leaves out.
-func deadline(d *time.Time) time.Time {
-	if d == nil {
-		return time.Time{}
-	}
-	return *d
 }
 
 func blockerCode(c string) string {
@@ -248,7 +240,7 @@ func capRefs(refs []assistantwire.SwitchRef) []assistantwire.SwitchRef {
 }
 
 func overall(items []assistantwire.UpdateLayer) assistantwire.SwitchState {
-	out := assistantwire.SwitchState(StateNotNeeded)
+	out := StateNotNeeded
 	for _, it := range items {
 		if overallRank[it.State] > overallRank[out] {
 			out = it.State
@@ -333,7 +325,7 @@ func (s *Since) Stamp(items []assistantwire.UpdateLayer, now time.Time) {
 // RedactSwitch projects a manager's switch object onto the wire: its state, its degradations and its blockers' codes
 // and counts. Titles and refs never leave through it.
 func RedactSwitch(s assistantwire.SwitchStatus) assistantwire.RedactedSwitchStatus {
-	out := assistantwire.RedactedSwitchStatus{State: switchState(s.State), Since: s.Since, Deadline: deadline(s.Deadline),
+	out := assistantwire.RedactedSwitchStatus{State: switchState(s.State), Since: s.Since, Deadline: s.Deadline,
 		Target: s.Target, Degraded: knownDegradations(s.Degraded)}
 	for _, b := range s.Blockers {
 		out.Blockers = append(out.Blockers, assistantwire.RedactedSwitchBlock{Code: blockerCode(b.Code), Count: b.Count})
