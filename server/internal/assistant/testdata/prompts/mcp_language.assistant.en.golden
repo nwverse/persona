@@ -3965,7 +3965,6 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "visual proof",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -4002,6 +4001,10 @@
         "until": {
           "type": "string",
           "description": "duration/RFC3339"
+        },
+        "recheck_url_if_approval_required": {
+          "type": "string",
+          "description": "Job URL for timed recheck if watch needs approval. Give until."
         },
         "link": {
           "type": "string"
@@ -4079,8 +4082,7 @@
           "maxLength": 80
         },
         "question_quote": {
-          "type": "string",
-          "description": "Agent question"
+          "type": "string"
         },
         "can_wait": {
           "type": "boolean",
@@ -4170,8 +4172,7 @@
                 "merged",
                 "terminal",
                 "terminal_or_review"
-              ],
-              "description": "PR wake"
+              ]
             },
             "watch": {
               "type": "object",
@@ -4223,7 +4224,6 @@
             },
             "deploy_contains": {
               "type": "object",
-              "description": "wake on deploy",
               "required": [
                 "environment",
                 "repository",
@@ -4373,7 +4373,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "Parked: poll watch, wake_on replies"
+          "description": "watch, wake_on"
         }
       }
     },
