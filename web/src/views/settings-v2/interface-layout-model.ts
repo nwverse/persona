@@ -105,12 +105,70 @@ function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementForm
   return item.defaultVisibility;
 }
 
+/**
+ * Entries that Web runtime keeps hidden until explicitly adopted into `layout.baseline`,
+ * even when the server recommendation offers a visible default (`file-preview-toolbar-placements.ts`).
+ */
+const RUNTIME_HIDDEN_UNTIL_ADOPTED = new Set<string>([
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+/**
+ * Regions whose Web runtime falls back to bundled defaults only when the region has no projected
+ * bucket at all, and hides omitted entries once the region bucket exists in `layout.baseline` /
+ * `layout.overrides`.
+ */
+const BUCKET_SCOPED_FALLBACK_REGIONS = new Set<string>([
+  "core/navigation.sidebar-header",
+  "core/navigation.sidebar-conversations",
+  "core/navigation.mobile-tab-bar",
+  "core/schedules.automation-toolbar",
+  "core/devices.actions",
+  "core/projects.spaces-actions",
+  "core/messages.workspace-toolbar",
+  "core/web-and-document-preview.toolbar",
+]);
+
+/**
+ * File preview header entries that `file-preview-toolbar-placements.ts` hides once the region
+ * bucket exists without them; tail entries (`preview-port`, `archive-entry-download`,
+ * `archive-filter`) still fall back to `pinned` for pre-Phase-5 baselines.
+ */
+const FILE_PREVIEW_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/files.view-mode",
+  "core/files.edit",
+  "core/files.review-comments",
+  "core/files.publish-review",
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+function adoptableVisibilityOf(
+  regionId: string,
+  item: WorkbenchItemDef,
+  recVisibility: UIPlacementVisibility | undefined,
+  hasProjectedBucket: boolean,
+  formFactor: UIPlacementFormFactor,
+): UIPlacementVisibility {
+  if (recVisibility === "hidden" || RUNTIME_HIDDEN_UNTIL_ADOPTED.has(item.id)) {
+    return "hidden";
+  }
+  if (hasProjectedBucket) {
+    if (BUCKET_SCOPED_FALLBACK_REGIONS.has(regionId)) return "hidden";
+    if (regionId === "core/files.preview-toolbar" && FILE_PREVIEW_BUCKET_GATED_ENTRIES.has(item.id)) {
+      return "hidden";
+    }
+  }
+  return recVisibility ?? bundledVisibilityOf(item, formFactor);
+}
+
 function recommendedEntriesAt(
   snapshot: PublicPlacements | undefined,
   regionId: UIPlacementRegionID,
   scope: UIPlacementScope,
-): Map<string, { visibility: UIPlacementVisibility; hosts: string[] }> {
-  const out = new Map<string, { visibility: UIPlacementVisibility; hosts: string[] }>();
+): Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }> {
+  const out = new Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }>();
   if (!snapshot) return out;
   const layers = scopeLayers(scope);
   for (const layer of layers) {
@@ -119,7 +177,7 @@ function recommendedEntriesAt(
       for (const entry of bucket.entries ?? []) {
         const prev = out.get(entry.id);
         out.set(entry.id, {
-          visibility: entry.visibility ?? prev?.visibility ?? "hidden",
+          visibility: entry.visibility ?? prev?.visibility,
           hosts: entry.binding?.hosts ?? prev?.hosts ?? [],
         });
       }
@@ -243,7 +301,13 @@ export function resolveWorkbenchRegion(
     if (rec && rec.hosts.includes("web")) {
       return {
         item,
-        visibility: "hidden",
+        visibility: adoptableVisibilityOf(
+          region.id,
+          item,
+          rec.visibility,
+          projectedBucket !== undefined,
+          formFactor,
+        ),
         source: "adoptable",
         overridden: false,
       };
@@ -495,7 +559,7 @@ export function resolvePrivateSavedPromptsRegion(
     if (!rec.hosts.includes("web")) continue;
     const promptId = savedPromptIDFromPlacementID(rawId);
     if (!promptId) continue;
-    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility });
+    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility ?? "more" });
   }
 
   const liveById = new Map<string, UIPlacementVisibility>();

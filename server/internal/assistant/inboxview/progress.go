@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"strings"
+	"time"
 
+	todoproj "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -37,13 +40,16 @@ func NewDirectionRef(id, name string, machineID wireids.MachineID, sessionID wir
 	}
 }
 
-// TaskOwnerHints carries the Core Task ownership pointers used to resolve the owning leader or lane.
+// TaskOwnerHints carries the Core Task ownership pointers used to resolve the owning leader or lane
+// and the latest Core Task progress timestamp used to detect stale workspace progress snapshots.
 type TaskOwnerHints struct {
-	directionID    string
-	supervisorID   string
-	originID       string
-	agentMachineID wireids.MachineID
-	agentSessionID wireids.SessionID
+	directionID       string
+	supervisorID      string
+	originID          string
+	agentMachineID    wireids.MachineID
+	agentSessionID    wireids.SessionID
+	coreProgressAt    time.Time
+	coreProgressKnown bool
 }
 
 // NewTaskOwnerHints constructs TaskOwnerHints from a Core Task's ownership fields and primary active agent.
@@ -55,6 +61,244 @@ func NewTaskOwnerHints(directionID, supervisorID, originID string, agentMachineI
 		agentMachineID: agentMachineID,
 		agentSessionID: agentSessionID,
 	}
+}
+
+// WithCoreProgressAt attaches the latest Core Task progress timestamp used to suppress stale workspace snapshots.
+func (h TaskOwnerHints) WithCoreProgressAt(at time.Time) TaskOwnerHints {
+	if !at.IsZero() {
+		h.coreProgressAt = at.UTC()
+	} else {
+		h.coreProgressAt = time.Time{}
+	}
+	return h
+}
+
+// TaskHintsFromFacts builds TaskOwnerHints from a Core Task's projected facts, own view, own wait,
+// summary, direction ID, and primary active agent.
+func TaskHintsFromFacts(
+	directionID string,
+	agentMachineID wireids.MachineID,
+	agentSessionID wireids.SessionID,
+	facts *todoproj.Facts,
+	view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait,
+	task assistantwire.TaskSummary,
+) TaskOwnerHints {
+	var sup, origin string
+	if facts != nil {
+		origin = facts.Origin
+		if facts.Supervision != nil {
+			sup = facts.Supervision.Supervisor
+		}
+	}
+	hints := NewTaskOwnerHints(directionID, sup, origin, agentMachineID, agentSessionID).
+		WithCoreProgressAt(CoreTaskProgressAt(facts, view, wait, task))
+	hints.coreProgressKnown = true
+	return hints
+}
+
+// CoreTaskProgressAt computes the latest durable Core Task progress or status-update timestamp from
+// in-memory projection facts, own view, own wait, and task summary. It excludes generic metadata
+// edits (facts.UpdatedAt except for the narrow external ledgerWait fallback), volatile in-memory
+// session StateSince timestamps (Hub restarts and user read-receipt transitions), silent parked
+// background polls, and polling/read timestamps (PRStatus.CheckedAt, OtherPRs[].CheckedAt, SeenAt).
+func CoreTaskProgressAt(
+	facts *todoproj.Facts,
+	view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait,
+	task assistantwire.TaskSummary,
+) time.Time {
+	var best time.Time
+	advance := func(at time.Time) {
+		if !at.IsZero() && at.After(best) {
+			best = at
+		}
+	}
+	advancePtr := func(at *time.Time) {
+		if at != nil {
+			advance(*at)
+		}
+	}
+	advanceIfDurable := func(at time.Time) {
+		if !isVolatileSessionStateSince(facts, at) {
+			advance(at)
+		}
+	}
+
+	advanceIfDurable(view.Since)
+	hasDurableWaitSince := false
+	if wait != nil && !wait.Since.IsZero() && !isVolatileSessionStateSince(facts, wait.Since) {
+		advance(wait.Since)
+		hasDurableWaitSince = true
+	}
+	advanceIfDurable(taskIdleSince(task))
+	if facts == nil {
+		if best.IsZero() {
+			return time.Time{}
+		}
+		return best.UTC()
+	}
+
+	advance(facts.RuntimeAt)
+	if facts.StartWait != nil {
+		advance(facts.StartWait.Since)
+	}
+	advance(facts.StartQueuedAt)
+	advance(facts.OrphanSince)
+	if facts.Ask != nil {
+		advance(facts.Ask.AskedAt)
+	}
+	advancePtr(facts.ReopenedAt)
+	advancePtr(facts.RestoredAt)
+	if facts.Delivery != nil {
+		advance(facts.Delivery.At)
+	}
+	if facts.ExternalRun != nil {
+		advance(facts.ExternalRun.UpdatedAt)
+	}
+	if sv := facts.Supervision; sv != nil {
+		hasParkedReviewAt := false
+		for _, rv := range sv.Reviews {
+			advance(rv.At)
+			if rv.Verdict == "parked" && !rv.At.IsZero() {
+				hasParkedReviewAt = true
+			}
+		}
+		// Silent parked background polls refresh sv.UpdatedAt without real task progress, while
+		// entering or re-entering parked appends a "parked" review (and wakes leave "parked").
+		if !(sv.State == "parked" && sv.Parked != nil && (hasParkedReviewAt || hasDurableWaitSince)) {
+			advance(sv.UpdatedAt)
+		}
+		advancePtr(sv.PendingSince)
+		advancePtr(sv.FollowedUpAt)
+		if sv.Progress != nil {
+			advance(sv.Progress.At)
+		}
+	}
+	for _, a := range facts.Agents {
+		if a.StartError == "" {
+			advancePtr(a.LinkedAt)
+		}
+		advancePtr(a.ReleasedAt)
+		advancePtr(a.DismissedAt)
+		if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
+			continue
+		}
+		for i := range facts.Sessions {
+			s := &facts.Sessions[i]
+			if s.MachineID == a.MachineID && s.SessionID == a.SessionID {
+				if !s.Archived && !s.IsDeleted() {
+					advance(sessionDurableProgressAt(s))
+				}
+				break
+			}
+		}
+	}
+	// ledgerWait in todo/projection/wait.go does not store a separate waiting_since timestamp
+	// and instead records an external wait by updating todos.updated_at.
+	if task.Phase == assistantwire.CoreTaskPhaseWaiting &&
+		facts.WaitingKind == string(assistantwire.TodoJourneyWaitingExternal) &&
+		(wait == nil || (wait.Since.IsZero() && wait.Kind == assistantwire.TodoWaitKindExternalEvent &&
+			wait.WaitingOn == "" && wait.URL == "" && wait.HandoffTodoID == "")) {
+		advance(facts.UpdatedAt)
+	}
+	if best.IsZero() {
+		return time.Time{}
+	}
+	return best.UTC()
+}
+
+func sessionDurableProgressAt(s *proto.Session) time.Time {
+	var best time.Time
+	advance := func(at time.Time) {
+		if !at.IsZero() && at.After(best) {
+			best = at
+		}
+	}
+	advance(s.UpdatedAt)
+	if s.ActivityAt != nil {
+		advance(*s.ActivityAt)
+	}
+	if s.Work != nil {
+		advance(s.Work.TurnAt)
+	}
+	return best
+}
+
+// isVolatileSessionStateSince reports whether at matches a session's in-memory StateSince while
+// strictly exceeding that session's durable progress timestamps (UpdatedAt, ActivityAt, Work.TurnAt).
+func isVolatileSessionStateSince(facts *todoproj.Facts, at time.Time) bool {
+	if facts == nil || at.IsZero() {
+		return false
+	}
+	for i := range facts.Sessions {
+		s := &facts.Sessions[i]
+		if !s.StateSince.IsZero() && s.StateSince.Equal(at) {
+			durable := sessionDurableProgressAt(s)
+			if durable.IsZero() || at.After(durable) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// EffectiveWorkspaceProgress returns ws with its rolling progress snapshot cleared when the Core
+// Task is terminal or has recorded newer progress than ws.ProgressAt. Lane routing pointers
+// (LaneMachineID, LaneSessionID) are always preserved.
+func EffectiveWorkspaceProgress(
+	task assistantwire.TaskSummary,
+	ws db.TaskWorkspaceProgressRow,
+	coreProgressAt time.Time,
+) db.TaskWorkspaceProgressRow {
+	return effectiveWorkspaceProgressAt(task, ws, latestTime(coreProgressAt, taskIdleSince(task)))
+}
+
+func effectiveWorkspaceProgressForHints(
+	task assistantwire.TaskSummary,
+	ws db.TaskWorkspaceProgressRow,
+	hints TaskOwnerHints,
+) db.TaskWorkspaceProgressRow {
+	if hints.coreProgressKnown {
+		return effectiveWorkspaceProgressAt(task, ws, hints.coreProgressAt)
+	}
+	return EffectiveWorkspaceProgress(task, ws, hints.coreProgressAt)
+}
+
+func effectiveWorkspaceProgressAt(
+	task assistantwire.TaskSummary,
+	ws db.TaskWorkspaceProgressRow,
+	coreAt time.Time,
+) db.TaskWorkspaceProgressRow {
+	if isTerminalTaskPhase(task.Phase) {
+		clearWorkspaceProgress(&ws)
+		return ws
+	}
+	if !ws.ProgressAt.IsZero() && !coreAt.IsZero() && coreAt.After(ws.ProgressAt) {
+		clearWorkspaceProgress(&ws)
+	}
+	return ws
+}
+
+func clearWorkspaceProgress(ws *db.TaskWorkspaceProgressRow) {
+	ws.ProgressState = ""
+	ws.ProgressSummary = ""
+	ws.ProgressOn = ""
+	ws.ProgressAt = time.Time{}
+}
+
+func latestTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func taskIdleSince(task assistantwire.TaskSummary) time.Time {
+	if task.Idle == nil {
+		return time.Time{}
+	}
+	return task.Idle.Since
 }
 
 // OwnerDirectory resolves a task's owning leader name and target session in memory without extra I/O.

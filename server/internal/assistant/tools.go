@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -207,6 +208,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	// whose policy says so writes nothing to the knowledge base, nor changes or starts what is imported into it
 	// (kb_history_status only reads).
 	if name == "kb_update" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
+		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
+			return "", err
+		}
 		if space, _ := s.selfSpace(ctx, self); s.trackPolicy(ctx, space).NoKBWrite {
 			if space == SpaceHealth {
 				return "", errors.New("the health space doesn't write the knowledge base: health information stays in its conversations and memory")
@@ -225,6 +229,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
 		return s.rulebooks().ToolRead(ctx, machine, self, args, time.Now()) // rulebooks/rulebook_tool.go
+	case spacereview.ToolName: // an isolated space's conversations only, opt-in (spacereview)
+		return spacereview.New(secondOpinionHost{s: s}).Call(ctx, machine, self, args)
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -1052,6 +1058,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
+			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
@@ -1338,6 +1345,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			a.Cwd = wt.Path
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
+		}
+		if s.settings(sctx).NotesEnabled() && self != "" {
+			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.AgentNotes, params["prompt"].(string))
+			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {

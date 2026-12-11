@@ -133,11 +133,13 @@ func TestInboxAgentAutoStartPromptLanguages(t *testing.T) {
 		wantOff   string
 		wantZero  string
 		wantDelay string
+		want30Sec string
+		want90Sec string
 		wantNote  string
 	}{
-		{"", "点「开始」才开", "立即自动启动", "5 分钟后自动启动", "自动启动设置自动开启"},
-		{"English", "starts only when Example owner presses Start.", "starts automatically right away", "starts automatically after 5 minutes", "started automatically per Example owner's auto-start setting"},
-		{"日本語", "「開始」を押すまで起動しません", "すぐに自動起動されます", "5 分後に自動起動されます", "自動起動設定により Agent が起動しました"},
+		{"", "点「开始」才开", "立即自动启动", "5 分钟后自动启动", "30 秒后自动启动", "90 秒后自动启动", "自动启动设置自动开启"},
+		{"English", "starts only when Example owner presses Start.", "starts automatically right away", "starts automatically after 5 minutes", "starts automatically after 30 seconds", "starts automatically after 90 seconds", "started automatically per Example owner's auto-start setting"},
+		{"日本語", "「開始」を押すまで起動しません", "すぐに自動起動されます", "5 分後に自動起動されます", "30 秒後に自動起動されます", "90 秒後に自動起動されます", "自動起動設定により Agent が起動しました"},
 	} {
 		t.Run("lang="+tc.lang, func(t *testing.T) {
 			base := InboxAgent{
@@ -162,6 +164,18 @@ func TestInboxAgentAutoStartPromptLanguages(t *testing.T) {
 			delayed.AutoStartDelayMinutes = 5
 			if got := RenderInboxAgent(delayed); !strings.Contains(got, tc.wantDelay) {
 				t.Fatalf("delayed prompt missing %q:\n%s", tc.wantDelay, got)
+			}
+			sec30 := base
+			sec30.AutoStartAgent = true
+			sec30.AutoStartDelaySeconds = 30
+			if got := RenderInboxAgent(sec30); !strings.Contains(got, tc.want30Sec) {
+				t.Fatalf("30s prompt missing %q:\n%s", tc.want30Sec, got)
+			}
+			sec90 := base
+			sec90.AutoStartAgent = true
+			sec90.AutoStartDelaySeconds = 90
+			if got := RenderInboxAgent(sec90); !strings.Contains(got, tc.want90Sec) {
+				t.Fatalf("90s prompt missing %q:\n%s", tc.want90Sec, got)
 			}
 			note := RenderInboxHandlingNote(NoteAgentStarted, InboxHandlingNote{
 				Language:    tc.lang,
@@ -231,6 +245,100 @@ func TestInboxHandlingNotesContinueAndInstructedInAllLanguages(t *testing.T) {
 			fresh := RenderInboxHandlingNote(NoteAgentStarted, InboxHandlingNote{Language: tc.lang, Owner: "Owner", Machine: "box", Session: "ag-2", Text: "Inspect", Continued: false})
 			if !strings.Contains(fresh, tc.wantFreshStart) || !strings.Contains(fresh, "ag-2") {
 				t.Errorf("fresh agent_started note (%q) mismatch:\n%s", tc.lang, fresh)
+			}
+		})
+	}
+}
+
+func TestInboxTieringAndReusePromptContractsInAllLanguages(t *testing.T) {
+	for _, tc := range []struct {
+		lang       string
+		triageWant []string
+		groupWant  []string
+		l1Want     []string
+		l2Want     []string
+		reuseWant  []string
+	}{
+		{
+			lang:       "",
+			triageWant: []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			groupWant:  []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			l1Want:     []string{"轻量分身直答（L1）", `禁止提交 kind="agent"`},
+			l2Want:     []string{"允许深查任务（L2）", `kind="agent"`},
+			reuseWant:  []string{"复用本会话刚才已查证", "Quota question", "同一聊天近期刚结案的事项", "Confirmed quota details"},
+		},
+		{
+			lang:       "English",
+			triageWant: []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			groupWant:  []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			l1Want:     []string{"Lightweight direct reply (L1)", `Do NOT submit kind="agent"`},
+			l2Want:     []string{"Deep work eligible (L2)", `submit kind="agent" only when`},
+			reuseWant:  []string{"switching to a NEW independent Inbox matter", "Quota question", "Recently closed matters in this same chat", "Confirmed quota details"},
+		},
+		{
+			lang:       "日本語",
+			triageWant: []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			groupWant:  []string{"response_tier", "notify_only", "direct_reply", "agent_eligible"},
+			l1Want:     []string{"軽量ダイレクト返信（L1）", `kind="agent"`},
+			l2Want:     []string{"詳細作業可（L2）", `kind="agent"`},
+			reuseWant:  []string{"独立した新しい受信箱案件", "Quota question", "同じチャットで直近に処理済みとなった案件", "Confirmed quota details"},
+		},
+	} {
+		t.Run("lang="+tc.lang, func(t *testing.T) {
+			triage := RenderInboxTriage(InboxTriage{Owner: "Alice", Language: tc.lang})
+			for _, w := range tc.triageWant {
+				if !strings.Contains(triage, w) {
+					t.Errorf("triage prompt (%q) missing %q", tc.lang, w)
+				}
+			}
+			group := RenderInboxGroup(InboxGroup{Owner: "Alice", Language: tc.lang, MaxCalls: 3, NewMax: 3, OpenMax: 5, DoneMax: 5, DoneDays: 7})
+			for _, w := range tc.groupWant {
+				if !strings.Contains(group, w) {
+					t.Errorf("group prompt (%q) missing %q", tc.lang, w)
+				}
+			}
+			l1 := RenderInboxAgent(InboxAgent{
+				Language:     tc.lang,
+				Owner:        "Alice",
+				EventID:      "ev1",
+				Title:        "Policy question",
+				ResponseTier: "direct_reply",
+				Item:         InboxItem{Language: tc.lang, Kind: "dm", Context: "What is the policy?"},
+			})
+			for _, w := range tc.l1Want {
+				if !strings.Contains(l1, w) {
+					t.Errorf("agent L1 prompt (%q) missing %q", tc.lang, w)
+				}
+			}
+			l2 := RenderInboxAgent(InboxAgent{
+				Language:     tc.lang,
+				Owner:        "Alice",
+				EventID:      "ev2",
+				Title:        "Debug regression",
+				ResponseTier: "agent_eligible",
+				Item:         InboxItem{Language: tc.lang, Kind: "dm", Context: "Please inspect logs and code."},
+			})
+			for _, w := range tc.l2Want {
+				if !strings.Contains(l2, w) {
+					t.Errorf("agent L2 prompt (%q) missing %q", tc.lang, w)
+				}
+			}
+			reused := RenderInboxAgent(InboxAgent{
+				Language:       tc.lang,
+				Owner:          "Alice",
+				EventID:        "ev3",
+				Title:          "Follow-up question",
+				ReusedFromChat: true,
+				PreviousTitle:  "Quota question",
+				RecentChatMatters: []InboxRecentChatMatter{
+					{Title: "Quota question", Summary: "Asked quota", Recap: "Confirmed quota details", Outcome: "replied", Closed: "11:55"},
+				},
+				Item: InboxItem{Language: tc.lang, Kind: "dm", Context: "And next quarter?"},
+			})
+			for _, w := range tc.reuseWant {
+				if !strings.Contains(reused, w) {
+					t.Errorf("agent reuse prompt (%q) missing %q in:\n%s", tc.lang, w, reused)
+				}
 			}
 		})
 	}

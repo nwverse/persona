@@ -232,6 +232,16 @@ type InboxAgent struct {
 	// leaves the legacy prompt byte-identical.
 	AutoStartAgent        bool
 	AutoStartDelayMinutes int
+	AutoStartDelaySeconds int
+	// ResponseTier carries the optional L1/L2 response tier ("direct_reply" or "agent_eligible") for this matter.
+	ResponseTier string
+	// ReusedFromChat is true when an existing healthy AI twin session from a recently closed matter in the same
+	// chat is reused for this new independent event (PreviousTitle names the closed predecessor when available).
+	ReusedFromChat bool
+	PreviousTitle  string
+	// RecentChatMatters lists bounded summaries of recently closed matters in the same chat (within the short
+	// reuse window) so a fresh twin session avoids redoing recent KB/chat lookups without cross-event bleed.
+	RecentChatMatters []InboxRecentChatMatter
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
@@ -278,6 +288,28 @@ type InboxAgent struct {
 	RichContext *InboxAgentRichContext
 }
 
+// EffectiveAutoStartDelaySeconds returns AutoStartDelaySeconds when set, falling back to AutoStartDelayMinutes*60.
+func (a InboxAgent) EffectiveAutoStartDelaySeconds() int {
+	if a.AutoStartDelaySeconds > 0 {
+		return a.AutoStartDelaySeconds
+	}
+	if a.AutoStartDelayMinutes > 0 {
+		return a.AutoStartDelayMinutes * 60
+	}
+	return 0
+}
+
+// AutoStartDelayIsWholeMinutes reports whether the effective auto-start delay is a positive exact multiple of 60 seconds.
+func (a InboxAgent) AutoStartDelayIsWholeMinutes() bool {
+	s := a.EffectiveAutoStartDelaySeconds()
+	return s > 0 && s%60 == 0
+}
+
+// AutoStartDelayDisplayMinutes returns the effective auto-start delay in whole minutes.
+func (a InboxAgent) AutoStartDelayDisplayMinutes() int {
+	return a.EffectiveAutoStartDelaySeconds() / 60
+}
+
 // InboxAgentRichContext holds bounded, privacy-filtered local context for the automatic Inbox AI twin
 // (inbox/agent_rich_context). All fields are optional; nil omits the entire block.
 type InboxAgentRichContext struct {
@@ -318,6 +350,15 @@ type InboxLinkedAgent struct {
 	Machine string
 	Session string
 	Title   string
+}
+
+// InboxRecentChatMatter summarizes one recently closed matter from the same chat for short-window continuity.
+type InboxRecentChatMatter struct {
+	Title   string
+	Summary string
+	Recap   string
+	Outcome string
+	Closed  string // human-readable time in the owner's timezone
 }
 
 // InboxAgentLark is the item's Feishu chat; Account is the gateway account it is in when that is not lark.account.

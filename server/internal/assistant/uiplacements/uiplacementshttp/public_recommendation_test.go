@@ -59,7 +59,15 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/composer.reference-session=more core/composer.reference-skill=more`},
 		{"core/navigation.sidebar-header", `
 			core/navigation.search-chats=pinned core/navigation.open-split=pinned core/navigation.theme=pinned core/navigation.fullscreen=hidden`},
-		{"core/navigation.sidebar-conversations", "core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned"},
+		{"core/navigation.sidebar-conversations", `
+			core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned
+			core/navigation.conversation-status-counts=pinned core/navigation.conversation-hover-card=pinned
+			core/navigation.conversation-view-all=pinned`},
+		{"core/navigation.sidebar-agents", `
+			core/navigation.sidebar-agents-section=pinned core/navigation.sidebar-agents-counts=pinned
+			core/navigation.sidebar-agents-pinned-chip=pinned core/navigation.sidebar-agents-display=pinned
+			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=pinned core/navigation.sidebar-terminal=pinned`},
+		{"core/navigation.sidebar-footer", "core/navigation.sidebar-spaces=pinned core/navigation.sidebar-usage=pinned"},
 		{"core/navigation.sidebar-conversation-menu", `
 			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more
 			core/navigation.conversation-clear=more core/navigation.conversation-new-main=more core/navigation.conversation-move-direction=more
@@ -83,6 +91,16 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 				t.Fatalf("compact Web placements = %v, want %v", got, want)
 			}
 		})
+	}
+	for _, bucket := range state.Recommendation.Baseline {
+		switch bucket.RegionID {
+		case "core/navigation.sidebar-conversations", "core/navigation.sidebar-agents", "core/navigation.sidebar-footer":
+			for _, entry := range bucket.Entries {
+				if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web"}) {
+					t.Errorf("%s binding = %+v, want Web only", entry.ID, entry.Binding)
+				}
+			}
+		}
 	}
 	row, _ := store.Raw(settingKey(state.Layout.Owner))
 	t.Logf("initialized public layout is %d bytes", len(row))

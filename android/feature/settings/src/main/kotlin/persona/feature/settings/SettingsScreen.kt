@@ -741,6 +741,11 @@ private fun SettingsPageContent(
             item("saved-prompt-placement") {
                 SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current), collapsible = true)
             }
+            services.uiPlacements?.let { editor ->
+                secondaryPlacementGroups.forEach { group ->
+                    item(key = group.title) { SecondaryPagePlacementSettings(editor, group) }
+                }
+            }
             item { deviceFeedback() }
         }
         "sidebar-pages" -> SidebarPagesSettingsPage(services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back)

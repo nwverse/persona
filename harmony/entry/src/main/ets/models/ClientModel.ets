@@ -129,6 +129,8 @@ import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlaceme
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
+import { secondaryPlacementPatch, secondaryPlacementReset } from '../core/SecondaryPlacements';
+import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
 import type { UIPlacementAccess, UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
 import type { UIPlacementOwnerRef, UIPlacementPatch } from './UIPlacementsWire';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
@@ -3460,6 +3462,21 @@ export class ClientModel {
 
   async retryPublicPlacements(): Promise<void> {
     await this.placementReads.retry();
+  }
+
+  async editSecondaryPlacement(formFactor: UIPlacementFormFactor, section: SecondaryPlacementSection,
+    id: string, choice: UIPlacementChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = secondaryPlacementPatch(read, formFactor, section, id, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
+  async resetSecondaryPlacements(formFactor: UIPlacementFormFactor, group: SecondaryPlacementGroup): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = secondaryPlacementReset(read, formFactor, group);
+    if (patch) await this.placementReads.patch(patch);
   }
 
   private privatePlacementOwner(): UIPlacementOwnerRef {

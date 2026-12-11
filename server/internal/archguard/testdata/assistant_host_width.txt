@@ -36,6 +36,7 @@ platform.Base         16   # the shared base every component's Host embeds (inte
 secondopinionadapt    14   # embeds nothing
 platform.Store        14   # the assistant's durable state, the store interface the root once declared itself
 task/recovery         13   # embeds platform.Base
+task/workspace        13   # embeds platform.Base, platform.Routes
 agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
 notifygate            11   # embeds platform.Base
 readiness             11   # embeds platform.Base, platform.Routes
@@ -59,8 +60,11 @@ inboxvisibility       4    # embeds platform.Base
 launcherlist          4    # embeds nothing
 ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
+todo/categories       4    # embeds platform.Base, platform.Routes
+workouts              4    # embeds platform.Base, platform.Routes
 closedtasks           3    # embeds platform.Base
 convattention         3    # embeds platform.Base, platform.SessionLookup
+exttranscribe         3    # embeds platform.Base
 ownerwords            2    # embeds nothing
 task/supervision      2    # embeds platform.Base
 platform.SessionLookup 2   # one session as its machine lists it, raw or decorated (internal/assistant/platform)

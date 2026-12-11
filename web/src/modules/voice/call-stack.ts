@@ -10,9 +10,10 @@ import { getSession } from "../../lib/store";
 import { openSignedSocket } from "../../lib/url-sign";
 import { BrowserVoiceAudio } from "./audio";
 import type { VoiceContexts } from "./audio-contexts";
+import { probeAvatarCodecs } from "./avatar-probe";
 import type { VoiceDeps } from "./conversation";
 import { chosenVoice, resolveModel } from "./support";
-import { voiceSocketURL } from "./frames";
+import { avatarVideoSocketURL, voiceSocketURL } from "./frames";
 
 export { endedByUser, VoiceConversation } from "./conversation";
 
@@ -49,5 +50,12 @@ export function browserDeps(mid: string, sid: string, extensionID: string, conte
     now: () => Date.now(),
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+    probeAvatar: () => probeAvatarCodecs(),
+    avatarSocketURL: (callToken) => {
+      const token = getToken();
+      return token ? avatarVideoSocketURL(location, BASE, extRoot(), extensionID, callToken, manager) : null;
+    },
+    openAvatarSocket: (url) => openSignedSocket(url) as unknown as ReturnType<NonNullable<VoiceDeps["openAvatarSocket"]>>,
+    avatarNow: () => performance.now(),
   };
 }

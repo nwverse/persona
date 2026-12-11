@@ -120,7 +120,7 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{ID: "core/web-and-document-preview.open-tab", Visibility: more},
 	}
 
-	// Web entries reuse the Interface Layout registry IDs and preserve the order of existing entries.
+	// Keep the existing Interface Layout registry IDs and their relative order.
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader, Limit: new(4),
@@ -226,6 +226,9 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/navigation.conversation-display", pinned),
 				web("core/navigation.conversation-create", pinned),
+				web("core/navigation.conversation-status-counts", pinned),
+				web("core/navigation.conversation-hover-card", pinned),
+				web("core/navigation.conversation-view-all", pinned),
 			},
 		},
 		{
@@ -241,6 +244,25 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/navigation.conversation-archive", more),
 				web("core/navigation.conversation-copy-id", more),
 				web("core/navigation.conversation-delete", more),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-agents",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.sidebar-agents-section", pinned),
+				web("core/navigation.sidebar-agents-counts", pinned),
+				web("core/navigation.sidebar-agents-pinned-chip", pinned),
+				web("core/navigation.sidebar-agents-display", pinned),
+				web("core/navigation.sidebar-agents-add", pinned),
+				web("core/navigation.sidebar-history", pinned),
+				web("core/navigation.sidebar-terminal", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-footer",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.sidebar-spaces", pinned),
+				web("core/navigation.sidebar-usage", pinned),
 			},
 		},
 		{
