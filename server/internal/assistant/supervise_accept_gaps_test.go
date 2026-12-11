@@ -99,7 +99,7 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 	if len(longEvidence) <= 300 {
 		t.Fatal("test evidence must exceed the error's clipped preview")
 	}
-	for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+	for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 		for _, scenario := range []string{"long evidence by criterion", "unmet by criterion", "closeout by title", "closeout by notes"} {
 			t.Run(policy+"/"+scenario, func(t *testing.T) {
 				reply := "The available work is complete."
@@ -138,7 +138,7 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 }
 
 func TestAcceptanceGapsDeferredScopeAliasRejectsWrongHandoff(t *testing.T) {
-	for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+	for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 		for _, route := range []string{"unlinked", "closed", "semantically unrelated"} {
 			t.Run(policy+"/"+route, func(t *testing.T) {
 				s, _, todo := acceptanceGapTask(t, gapReport("Missing", "Production sign-off and validation"))
@@ -176,7 +176,7 @@ func TestAcceptanceGapsDeferredScopeAliasRejectsWrongHandoff(t *testing.T) {
 }
 
 func TestAcceptanceGapsCriterionAliasDoesNotCoverAnotherCheck(t *testing.T) {
-	for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+	for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 		t.Run(policy, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
 			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
