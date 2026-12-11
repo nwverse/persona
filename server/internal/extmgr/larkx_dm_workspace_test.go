@@ -10,14 +10,18 @@ import (
 func TestLarkxDMWorkspaceGrantIsDefaultOffAndRequiresExactPair(t *testing.T) {
 	cfg := larkxDMGuestConfig{
 		Enabled: true, Mode: larkxDMModeShadow, Senders: map[string]bool{"u1": true, "u2": true},
-		WorkspaceGrants: []larkxWorkspaceGrant{{Sender: "u1", Chat: "dm1", Profile: "example", Tools: []string{guestworkspace.CodeRead}}},
+		WorkspaceGrants: []larkxWorkspaceGrant{{Sender: "u1", Chat: "dm1", Profile: "example", CodeRead: true}},
 	}
 	if _, ok := cfg.workspaceGrant("u1", "dm1"); ok {
 		t.Fatal("default settings activated a workspace grant")
 	}
 	cfg.WorkspaceEnabled = true
-	if _, ok := cfg.workspaceGrant("u1", "dm1"); !ok {
+	grant, ok := cfg.workspaceGrant("u1", "dm1")
+	if !ok {
 		t.Fatal("exact sender and chat were refused")
+	}
+	if names := grant.tools(); len(names) != 1 || names[0] != guestworkspace.CodeRead {
+		t.Fatalf("grant exposed unexpected tools: %v", names)
 	}
 	if _, ok := cfg.workspaceGrant("u1", "dm2"); ok {
 		t.Fatal("same visitor in a different chat inherited permission")
@@ -25,9 +29,9 @@ func TestLarkxDMWorkspaceGrantIsDefaultOffAndRequiresExactPair(t *testing.T) {
 	if _, ok := cfg.workspaceGrant("u2", "dm1"); ok {
 		t.Fatal("another visitor inherited permission")
 	}
-	cfg.WorkspaceGrants[0].Tools = []string{"workspace_write"}
+	cfg.WorkspaceGrants[0].CodeRead = false
 	if _, ok := cfg.workspaceGrant("u1", "dm1"); ok {
-		t.Fatal("unknown tool entered the scope")
+		t.Fatal("grant without an enabled tool was accepted")
 	}
 }
 

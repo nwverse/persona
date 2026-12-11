@@ -309,7 +309,7 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		applyLarkxWorkspaceConfig(&cfg, provider)
 		if grant, ok := cfg.workspaceGrant(m.Guest.SenderID, m.ChatID); ok {
 			workspaceRevision = larkxWorkspaceRevision(cfg, provider)
-			workspaceTools = grant.Tools
+			workspaceTools = grant.tools()
 			cfg.Hourly, cfg.Daily = min(cfg.Hourly, 6), min(cfg.Daily, 20)
 		}
 	}

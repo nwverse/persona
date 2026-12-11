@@ -15,10 +15,35 @@ import (
 )
 
 type larkxWorkspaceGrant struct {
-	Sender  string   `json:"sender_id"`
-	Chat    string   `json:"chat_id"`
-	Profile string   `json:"profile"`
-	Tools   []string `json:"tools"`
+	Sender     string `json:"sender_id"`
+	Chat       string `json:"chat_id"`
+	Profile    string `json:"profile"`
+	CodeSearch bool   `json:"code_search"`
+	CodeRead   bool   `json:"code_read"`
+	LogRead    bool   `json:"log_read"`
+	RDSRead    bool   `json:"rds_read"`
+	HiveRead   bool   `json:"hive_read"`
+	DoradoRead bool   `json:"dorado_read"`
+}
+
+func (g larkxWorkspaceGrant) tools() []string {
+	var names []string
+	for _, tool := range []struct {
+		name    string
+		enabled bool
+	}{
+		{guestworkspace.CodeSearch, g.CodeSearch},
+		{guestworkspace.CodeRead, g.CodeRead},
+		{guestworkspace.LogRead, g.LogRead},
+		{guestworkspace.RDSRead, g.RDSRead},
+		{guestworkspace.HiveRead, g.HiveRead},
+		{guestworkspace.DoradoRead, g.DoradoRead},
+	} {
+		if tool.enabled {
+			names = append(names, tool.name)
+		}
+	}
+	return names
 }
 
 const larkxWorkspaceProviderID = "guest-workspace"
@@ -71,14 +96,8 @@ func (cfg larkxDMGuestConfig) workspaceGrant(sender, chat string) (larkxWorkspac
 		if grant.Sender != sender || grant.Chat != chat {
 			continue
 		}
-		if found.Profile != "" || !guestworkspace.Alias(grant.Profile) ||
-			len(grant.Tools) == 0 || len(grant.Tools) > len(guestworkspace.Names()) {
+		if found.Profile != "" || !guestworkspace.Alias(grant.Profile) || len(grant.tools()) == 0 {
 			return larkxWorkspaceGrant{}, false
-		}
-		for _, name := range grant.Tools {
-			if !slices.Contains(guestworkspace.Names(), name) {
-				return larkxWorkspaceGrant{}, false
-			}
 		}
 		found = grant
 	}
@@ -150,7 +169,7 @@ func (h *Manager) larkxWorkspaceCall(ctx context.Context, req guestworkspace.Req
 		}, proto.ToneCardRef{})
 		return out, err
 	case "read":
-		if !slices.Contains(grant.Tools, req.Tool) {
+		if !slices.Contains(grant.tools(), req.Tool) {
 			return out, errLarkxWorkspaceUnavailable
 		}
 		q, err := guestworkspace.Parse(req.Tool, req.Args)
