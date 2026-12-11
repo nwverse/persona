@@ -1,4 +1,4 @@
-package assistant
+package supervision
 
 import (
 	"context"
@@ -6,8 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -16,21 +18,24 @@ const (
 	defaultSupervisionDedupWindowMinutes  = 30
 	maxSupervisionDigestMinutes           = 1440
 
-	digestUrgencyRoutine   = "routine"
-	digestUrgencyImmediate = "immediate"
+	// UrgencyRoutine and UrgencyImmediate are the urgency verdicts the policy records on a notice: it may wait for its
+	// merge window, or it wakes its recipient now.
+	UrgencyRoutine   = "routine"
+	UrgencyImmediate = "immediate"
 )
 
-func validDigestMinutes(v *int) bool {
+// ValidMinutes reports whether v is a valid saved value of the policy's minute settings: unset, or 0 to 1440.
+func ValidMinutes(v *int) bool {
 	return v == nil || *v >= 0 && *v <= maxSupervisionDigestMinutes
 }
 
-// digestPolicyOf is the routine-wake policy in effect (the root's supervisionDigestPolicy): on is the unified policy,
+// PolicyOf is the routine-wake policy in effect (the root's supervisionDigestPolicy): on is the unified policy,
 // not merely the legacy batch interval, and batchWait, todoWait and dedupWait are the merge window, the same-to-do
 // interval and the deduplication window. It resolves optional values without changing the unset/default path. Invalid
 // saved values fall back to the same behavior as an absent value, as the old batch setting did. legacyBatchMinutes is
 // the legacy batch setting's valid value (zero for none); enabled is the master switch and the three minutes the saved
 // values, nil when unset.
-func digestPolicyOf(legacyBatchMinutes int, enabled *bool, batch, todoInterval, dedupWindow *int) (on bool,
+func PolicyOf(legacyBatchMinutes int, enabled *bool, batch, todoInterval, dedupWindow *int) (on bool,
 	batchWait, todoWait, dedupWait time.Duration) {
 	batchMinutes := legacyBatchMinutes
 	if enabled == nil {
@@ -45,26 +50,26 @@ func digestPolicyOf(legacyBatchMinutes int, enabled *bool, batch, todoInterval, 
 		batchMinutes = defaultSupervisionDigestBatchMinutes
 	}
 	todoMinutes := defaultSupervisionTodoIntervalMinutes
-	if todoInterval != nil && validDigestMinutes(todoInterval) {
+	if todoInterval != nil && ValidMinutes(todoInterval) {
 		todoMinutes = *todoInterval
 	}
 	dedupMinutes := defaultSupervisionDedupWindowMinutes
-	if dedupWindow != nil && validDigestMinutes(dedupWindow) {
+	if dedupWindow != nil && ValidMinutes(dedupWindow) {
 		dedupMinutes = *dedupWindow
 	}
 	return true, time.Duration(batchMinutes) * time.Minute, time.Duration(todoMinutes) * time.Minute,
 		time.Duration(dedupMinutes) * time.Minute
 }
 
-// digestSwitchOn reports the new unified policy, not the legacy manager-pinned batch. An unset master keeps that older
+// SwitchOn reports the new unified policy, not the legacy manager-pinned batch. An unset master keeps that older
 // batch behavior without making the new switch appear on; turning the new policy on is always explicit.
-func digestSwitchOn(enabled *bool) bool {
+func SwitchOn(enabled *bool) bool {
 	return enabled != nil && *enabled
 }
 
-// digestBatchViewMinutes exposes the effective merge value (batchWait) while the unified policy is on, so a nil saved
+// BatchViewMinutes exposes the effective merge value (batchWait) while the unified policy is on, so a nil saved
 // value reads as its 10-minute default. Off/legacy keep the saved number, including zero (legacyBatchMinutes).
-func digestBatchViewMinutes(on bool, batchWait time.Duration, legacyBatchMinutes int) int {
+func BatchViewMinutes(on bool, batchWait time.Duration, legacyBatchMinutes int) int {
 	if on {
 		return int(batchWait / time.Minute)
 	}
@@ -73,7 +78,7 @@ func digestBatchViewMinutes(on bool, batchWait time.Duration, legacyBatchMinutes
 
 // digestUrgencyWith returns one canWait value per input. Every failure mode is false (wake now): a model cannot decide,
 // an item is missing, a number repeats or is out of range, the JSON is unusable, or a verdict has no explanation.
-func digestUrgencyWith(ctx context.Context, m jsonModel, lang i18n.Lang, items []supervisionTriageItem) []bool {
+func digestUrgencyWith(ctx context.Context, m Model, lang i18n.Lang, items []supervisionTriageItem) []bool {
 	canWait := make([]bool, len(items))
 	if len(items) == 0 {
 		return canWait
@@ -82,7 +87,7 @@ func digestUrgencyWith(ctx context.Context, m jsonModel, lang i18n.Lang, items [
 		Verdicts []supervisionTriageVerdict `json:"verdicts"`
 	}
 	input, _ := json.Marshal(items)
-	if err := m.JSON(ctx, prompts.RenderSupervisionDigestUrgency(answerLanguage(string(lang))), string(input), &reply); err != nil {
+	if err := m.JSON(ctx, prompts.RenderSupervisionDigestUrgency(answerlang.Of(string(lang))), string(input), &reply); err != nil {
 		return canWait
 	}
 	seen := make([]bool, len(items))
@@ -109,30 +114,30 @@ func digestUrgencyWith(ctx context.Context, m jsonModel, lang i18n.Lang, items [
 	return canWait
 }
 
-// digestTodoIntervalMinutes is the same-to-do interval's saved value v, or its default when v is unset or invalid.
-func digestTodoIntervalMinutes(v *int) int {
-	if v != nil && validDigestMinutes(v) {
+// TodoIntervalMinutes is the same-to-do interval's saved value v, or its default when v is unset or invalid.
+func TodoIntervalMinutes(v *int) int {
+	if v != nil && ValidMinutes(v) {
 		return *v
 	}
 	return defaultSupervisionTodoIntervalMinutes
 }
 
-// markDigestNotices marks structured high-priority work before the legacy shared-spacing calculation. Without this,
+// MarkPriority marks structured high-priority work before the legacy shared-spacing calculation. Without this,
 // an urgent to-do could still wait behind a previous routine message even though the gate would release it later.
-func (s *Service) markDigestNotices(list []digestNotice) {
+func (c *Component) MarkPriority(list []Notice) {
 	for _, g := range list {
-		if g.Todo() == "" || g.Immediate() || g.Urgency() == digestUrgencyImmediate {
+		if g.Todo() == "" || g.Immediate() || g.Urgency() == UrgencyImmediate {
 			continue
 		}
-		if _, priority, ok := s.digestTodoNow(g.Todo()); ok && digestHighPriority(priority) {
-			g.SetUrgency(digestUrgencyImmediate)
+		if _, priority, ok := c.host.TodoNow(g.Todo()); ok && digestHighPriority(priority) {
+			g.SetUrgency(UrgencyImmediate)
 		}
 	}
 }
 
-// waitForDigestPolicy applies only the gather, explicit NotBefore and each signal's own merge deadline. The legacy
+// WaitForPolicy applies only the gather, explicit NotBefore and each signal's own merge deadline. The legacy
 // recipient-wide last-message spacing and cooldown are replaced by the configured merge and same-to-do intervals.
-func waitForDigestPolicy(now time.Time, pending []digestNotice, gather time.Duration) (time.Duration, bool) {
+func WaitForPolicy(now time.Time, pending []Notice, gather time.Duration) (time.Duration, bool) {
 	var due time.Time
 	for _, g := range pending {
 		at := g.GatherAt(gather)
@@ -152,9 +157,9 @@ func waitForDigestPolicy(now time.Time, pending []digestNotice, gather time.Dura
 	return max(0, due.Sub(now)), true
 }
 
-// digestDedupWindowMinutes is the deduplication window's saved value v, or its default when v is unset or invalid.
-func digestDedupWindowMinutes(v *int) int {
-	if v != nil && validDigestMinutes(v) {
+// DedupWindowMinutes is the deduplication window's saved value v, or its default when v is unset or invalid.
+func DedupWindowMinutes(v *int) int {
+	if v != nil && ValidMinutes(v) {
 		return *v
 	}
 	return defaultSupervisionDedupWindowMinutes
@@ -170,9 +175,9 @@ func digestHighPriority(priority string) bool {
 	return false
 }
 
-// digestNotice is one supervision signal as the digest policy reads it; the root's superviseSignal answers it
+// Notice is one supervision signal as the digest policy reads it; the root's superviseSignal answers it
 // (supervision_wire.go). SetUrgency records the policy's verdict on the signal itself.
-type digestNotice interface {
+type Notice interface {
 	// Todo is the id of the to-do the signal is about, "" for none.
 	Todo() string
 	// Kind is the signal's kind and Report its report's kind ("" for none); the model reads them as kind:report.
@@ -188,7 +193,7 @@ type digestNotice interface {
 	AtOnce() bool
 	// KnownRoutine reports whether the signal is on the deterministic routine allowlist, which needs no model.
 	KnownRoutine() bool
-	// Urgency is this policy's verdict on the signal: "", digestUrgencyRoutine or digestUrgencyImmediate.
+	// Urgency is this policy's verdict on the signal: "", UrgencyRoutine or UrgencyImmediate.
 	Urgency() string
 	SetUrgency(urgency string)
 	// GatherAt is when the signal is gathered with gather as the shared gather; NotBefore when it may go out at the
@@ -198,29 +203,29 @@ type digestNotice interface {
 	BatchUntil() time.Time
 }
 
-// digestMustWake applies the deterministic P0 rule and, for notices whose urgency is still unknown, the
+// MustWake applies the deterministic P0 rule and, for notices whose urgency is still unknown, the
 // small-model rule. Unknown, invalid, timed-out or failed model judgments return true: uncertainty always wakes.
 // Return and Decision signals are never sent to the model; they already bypass every routine window.
-// The deterministic routine allowlist (digestNotice.KnownRoutine) needs no model: only notices outside it need the
+// The deterministic routine allowlist (Notice.KnownRoutine) needs no model: only notices outside it need the
 // small model; in particular a common no-progress sweep must not become immediate merely because no model is
 // configured. It records each verdict on next's signals.
-func (s *Service) digestMustWake(ctx context.Context, next []digestNotice) bool {
+func (c *Component) MustWake(ctx context.Context, next []Notice) bool {
 	unknown := 0
 	for _, g := range next {
 		if g.Immediate() {
 			return true
 		}
 		if g.Todo() != "" {
-			if _, priority, ok := s.digestTodoNow(g.Todo()); ok && digestHighPriority(priority) {
+			if _, priority, ok := c.host.TodoNow(g.Todo()); ok && digestHighPriority(priority) {
 				return true
 			}
 		}
 		if g.Urgency() == "" && g.KnownRoutine() {
-			g.SetUrgency(digestUrgencyRoutine)
+			g.SetUrgency(UrgencyRoutine)
 		}
 		if g.Urgency() == "" {
 			unknown++
-		} else if g.Urgency() == digestUrgencyImmediate {
+		} else if g.Urgency() == UrgencyImmediate {
 			return true
 		}
 	}
@@ -233,10 +238,10 @@ func (s *Service) digestMustWake(ctx context.Context, next []digestNotice) bool 
 		if g.Immediate() || g.Urgency() != "" {
 			continue
 		}
-		title, _, _ := s.digestTodoNow(g.Todo())
-		detail := clip(oneLine(g.Detail()), 240)
+		title, _, _ := c.host.TodoNow(g.Todo())
+		detail := textfmt.Clip(textfmt.OneLine(g.Detail()), 240)
 		if detail == "" {
-			detail = clip(oneLine(g.Ask()), 240)
+			detail = textfmt.Clip(textfmt.OneLine(g.Ask()), 240)
 		}
 		kind := g.Kind()
 		if g.Report() != "" {
@@ -244,25 +249,25 @@ func (s *Service) digestMustWake(ctx context.Context, next []digestNotice) bool 
 		}
 		index = append(index, i)
 		items = append(items, supervisionTriageItem{Number: len(items) + 1, Signal: kind,
-			Title: clip(oneLine(title), 120), Detail: detail, Minutes: g.Minutes()})
+			Title: textfmt.Clip(textfmt.OneLine(title), 120), Detail: detail, Minutes: g.Minutes()})
 	}
 	modelCtx, cancel := context.WithTimeout(ctx, supervisionTriageTimeout)
 	defer cancel()
-	lang := i18n.Resolve(s.hello(ctx).Locale)
-	model := s.digestModel()
+	lang := i18n.Resolve(c.host.Hello(ctx).Locale)
+	model := c.host.UrgencyModel()
 	verdicts := digestUrgencyWith(modelCtx, model, lang, items)
 	for n, canWait := range verdicts {
 		if n >= len(index) {
 			break
 		}
 		if canWait {
-			next[index[n]].SetUrgency(digestUrgencyRoutine)
+			next[index[n]].SetUrgency(UrgencyRoutine)
 		} else {
-			next[index[n]].SetUrgency(digestUrgencyImmediate)
+			next[index[n]].SetUrgency(UrgencyImmediate)
 		}
 	}
 	for _, g := range next {
-		if g.Immediate() || g.Urgency() != digestUrgencyRoutine {
+		if g.Immediate() || g.Urgency() != UrgencyRoutine {
 			return true
 		}
 	}

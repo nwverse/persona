@@ -3,11 +3,21 @@ package assistant
 import (
 	"context"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
 )
 
-// The supervision digest policy's side of the root package: the names the rest of the root calls it by, the settings
-// it resolves, the to-do and the model it reads, a superviseSignal as the policy reads it (digestSignal), and the parts
-// that stay with the supervise book and the signal's own vocabulary.
+// The supervision digest policy's side of the root package (internal/assistant/task/supervision): the component and
+// its Host, the names the rest of the root calls the policy by, the settings it resolves, a superviseSignal as the
+// policy reads it (digestSignal), and the parts that stay with the supervise book and the signal's own vocabulary.
+
+// taskSupervisionOf is the Service's digest policy (internal/assistant/task/supervision). It holds no state, so each
+// use makes it on the Service, a Service a test builds as a literal too, and the move adds no field; it is no Service
+// method, so the move adds none either.
+func taskSupervisionOf(s *Service) *supervision.Component {
+	return supervision.New(supervisionHost{s, s})
+}
 
 // supervisionDigestPolicy is the routine-wake policy in effect. Enabled is the explicit new master switch. LegacyBatch
 // keeps the pre-#24025 manager-configured batch interval working when the master has never been written; an explicit
@@ -21,16 +31,16 @@ type supervisionDigestPolicy struct {
 
 // The urgency verdicts the enabled digest records on a signal (superviseSignal.digestUrgency).
 const (
-	supervisionUrgencyRoutine   = digestUrgencyRoutine
-	supervisionUrgencyImmediate = digestUrgencyImmediate
+	supervisionUrgencyRoutine   = supervision.UrgencyRoutine
+	supervisionUrgencyImmediate = supervision.UrgencyImmediate
 )
 
-func validSupervisionDigestMinutes(v *int) bool { return validDigestMinutes(v) }
+func validSupervisionDigestMinutes(v *int) bool { return supervision.ValidMinutes(v) }
 
 // supervisionDigestPolicyOf is v's routine-wake policy.
 func supervisionDigestPolicyOf(v Settings) supervisionDigestPolicy {
 	var p supervisionDigestPolicy
-	p.Enabled, p.Batch, p.TodoInterval, p.DedupWindow = digestPolicyOf(supervisionBatchMinutesOf(v),
+	p.Enabled, p.Batch, p.TodoInterval, p.DedupWindow = supervision.PolicyOf(supervisionBatchMinutesOf(v),
 		v.SupervisionDigestEnabled, v.SupervisionBatchMinutes, v.SupervisionTodoIntervalMinutes,
 		v.SupervisionDedupWindowMinutes)
 	return p
@@ -40,18 +50,20 @@ func (s *Service) supervisionDigestPolicy(ctx context.Context) supervisionDigest
 	return supervisionDigestPolicyOf(s.settings(ctx))
 }
 
-func supervisionDigestSwitchOn(v Settings) bool { return digestSwitchOn(v.SupervisionDigestEnabled) }
+func supervisionDigestSwitchOn(v Settings) bool {
+	return supervision.SwitchOn(v.SupervisionDigestEnabled)
+}
 
 func supervisionBatchViewMinutes(v Settings, policy supervisionDigestPolicy) int {
-	return digestBatchViewMinutes(policy.Enabled, policy.Batch, supervisionBatchMinutesOf(v))
+	return supervision.BatchViewMinutes(policy.Enabled, policy.Batch, supervisionBatchMinutesOf(v))
 }
 
 func supervisionTodoIntervalMinutesOf(v Settings) int {
-	return digestTodoIntervalMinutes(v.SupervisionTodoIntervalMinutes)
+	return supervision.TodoIntervalMinutes(v.SupervisionTodoIntervalMinutes)
 }
 
 func supervisionDedupWindowMinutesOf(v Settings) int {
-	return digestDedupWindowMinutes(v.SupervisionDedupWindowMinutes)
+	return supervision.DedupWindowMinutes(v.SupervisionDedupWindowMinutes)
 }
 
 // refreshPendingDigestPriority rechecks structured priority before the scheduler filters on a previous batch deadline.
@@ -65,7 +77,7 @@ func (s *Service) refreshPendingDigestPriority() {
 		list = append(list, g)
 	}
 	b.mu.Unlock()
-	s.markDigestNotices(digestNotices(list))
+	taskSupervisionOf(s).MarkPriority(digestNotices(list))
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {
@@ -79,17 +91,18 @@ func (s *Service) refreshPendingDigestPriority() {
 	}
 }
 
-// digestWaitForPolicy is how long until the pending signals are due under the enabled digest (waitForDigestPolicy).
+// digestWaitForPolicy is how long until the pending signals are due under the enabled digest
+// (supervision.WaitForPolicy).
 func digestWaitForPolicy(now time.Time, pending []superviseSignal, p superviseTimings) (time.Duration, bool) {
-	return waitForDigestPolicy(now, digestNotices(pending), p.gather)
+	return supervision.WaitForPolicy(now, digestNotices(pending), p.gather)
 }
 
-// supervisionDigestMustWake reports whether list must wake its recipient now (digestMustWake), and list with the
+// supervisionDigestMustWake reports whether list must wake its recipient now (supervision's MustWake), and list with the
 // urgency verdicts the policy recorded; list itself is left as it is.
 func (s *Service) supervisionDigestMustWake(ctx context.Context, list []superviseSignal) (bool, []superviseSignal) {
 	next := make([]superviseSignal, len(list))
 	copy(next, list)
-	return s.digestMustWake(ctx, digestNotices(next)), next
+	return taskSupervisionOf(s).MustWake(ctx, digestNotices(next)), next
 }
 
 // supervisionDigestKnownRoutine is the deterministic routine allowlist. Only notices outside it need the small model;
@@ -108,12 +121,12 @@ func supervisionDigestKnownRoutine(g superviseSignal) bool {
 	return false
 }
 
-// digestSignal is a superviseSignal as the digest policy reads it (digestNotice); SetUrgency writes the signal.
+// digestSignal is a superviseSignal as the digest policy reads it (supervision.Notice); SetUrgency writes the signal.
 type digestSignal struct{ g *superviseSignal }
 
 // digestNotices is list as the digest policy reads it, each entry the signal in list.
-func digestNotices(list []superviseSignal) []digestNotice {
-	out := make([]digestNotice, len(list))
+func digestNotices(list []superviseSignal) []supervision.Notice {
+	out := make([]supervision.Notice, len(list))
 	for i := range list {
 		out[i] = digestSignal{&list[i]}
 	}
@@ -137,22 +150,27 @@ func (n digestSignal) GatherAt(gather time.Duration) time.Time {
 func (n digestSignal) NotBefore() time.Time  { return n.g.NotBefore }
 func (n digestSignal) BatchUntil() time.Time { return n.g.batchUntil }
 
-// digestTodoNow is to-do id's title and saved priority as the to-do book has them now (todoNow); ok is false when there
-// is no such to-do.
-func (s *Service) digestTodoNow(id string) (title, priority string, ok bool) {
-	t, ok := s.todoNow(id)
+// supervisionHost is the digest policy's Host: the Service it forwards to, held in a field (platform_host.go says
+// why).
+type supervisionHost struct {
+	platform.Base
+	s *Service
+}
+
+var _ supervision.Host = supervisionHost{}
+
+func (h supervisionHost) TodoNow(id string) (title, priority string, ok bool) {
+	t, ok := h.s.todoNow(id)
 	if !ok {
 		return "", "", false
 	}
 	return t.Title, t.Priority, true
 }
 
-// digestModel is the small model that judges a notice's urgency: the Service's own when a test set one, else the
-// inbox triage purpose's.
-func (s *Service) digestModel() jsonModel {
-	model := s.digestUrgencyModel
+func (h supervisionHost) UrgencyModel() supervision.Model {
+	model := h.s.digestUrgencyModel
 	if model == nil {
-		model = s.models().PurposeModelFor("inbox.triage", "supervision_triage")
+		model = h.s.models().PurposeModelFor("inbox.triage", "supervision_triage")
 	}
 	return model
 }
