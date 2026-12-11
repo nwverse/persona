@@ -1966,7 +1966,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		return "", i18n.Err("assistant-schedule.bad_launcher", i18n.Args{"launcher": strconv.Quote(*a.Launcher)})
 	}
 	isPurePause := a.ID != "" && a.Enabled != nil && !*a.Enabled &&
-		a.Title == "" && a.Prompt == "" && a.Time == "" && a.Weekdays == nil && a.Cron == "" &&
+		a.Title == "" && a.Tags == nil && a.Prompt == "" && a.Time == "" && a.Weekdays == nil && a.Cron == "" &&
 		a.Report == nil && a.Push == nil && a.Inbox == nil && !a.taskInboxDestination.present() && len(a.Until) == 0 && len(a.RunIf) == 0 &&
 		a.FreshEachRun == nil && a.Launcher == nil && a.Model == nil && a.Effort == nil &&
 		a.Tier == nil && a.TodoID == nil && a.PageID == nil && !hasDelivery

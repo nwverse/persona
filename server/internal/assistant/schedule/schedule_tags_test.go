@@ -10,10 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestTaskTagsNormalization(t *testing.T) {
@@ -182,5 +184,61 @@ func TestTaskTagsDefinition(t *testing.T) {
 	}
 	if sameTaskDefinition(old, Task{Title: "Daily", Tags: []string{"work"}}) {
 		t.Fatal("tag-only edit ignored by no-op or stale-edit checks")
+	}
+}
+
+type tagsPauseHost struct {
+	*tagsTestHost
+	cards int
+}
+
+func (h *tagsPauseHost) ValidateScheduleTodo(context.Context, string, *string) error { return nil }
+func (h *tagsPauseHost) SelfSpace(context.Context, string) (string, bool)            { return "", true }
+func (h *tagsPauseHost) PageRoutineTask(context.Context, string) (Task, bool)        { return Task{}, false }
+func (h *tagsPauseHost) SettingCardWait() time.Duration                              { return time.Minute }
+func (h *tagsPauseHost) WaitPreparedCard(context.Context, proto.Interaction, approval.Operation) (approval.Outcome, error) {
+	h.cards++
+	return approval.Outcome{Text: "needs approval"}, nil
+}
+
+func TestRoutinePauseWithTagsRequiresConsent(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra string
+		cards       int
+	}{
+		{"pure pause", "", 0},
+		{"replace tags", `,"tags":["new"]`, 1},
+		{"clear tags", `,"tags":[]`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &scheduleWriteStore{Store: &platformtest.MemStore{}}
+			old := Task{ID: "daily", Title: "Daily", Prompt: "Summarize", Repeat: RepeatDaily, Time: "09:00", Enabled: true, Tags: []string{"old"}}
+			if err := st.PutSetting(t.Context(), TasksKey, []Task{old}); err != nil {
+				t.Fatal(err)
+			}
+			c := newServiceOnL4(t, newFakeHubL4(), st)
+			c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: c.host.(*hostL4).FakeBase}})
+			h := &tagsPauseHost{tagsTestHost: &tagsTestHost{c.host.(*hostL4)}}
+			c.host = h
+			// Stop the pure-pause commit at storage, before unrelated model and broadcast work.
+			st.failWrites(TasksKey)
+			out, err := c.ToolScheduleRoutine(t.Context(), "server", "chat", json.RawMessage(`{"id":"daily","enabled":false`+tc.extra+`}`))
+			if h.cards != tc.cards {
+				t.Fatalf("cards=%d, want %d; result=%q err=%v", h.cards, tc.cards, out, err)
+			}
+			if tc.cards > 0 && (err != nil || out != "needs approval") {
+				t.Fatalf("consent: %q, %v", out, err)
+			}
+			if tc.cards == 0 && err == nil {
+				t.Fatal("pure pause never attempted its storage write")
+			}
+			var stored []Task
+			if _, err := st.Setting(t.Context(), TasksKey, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 1 || !stored[0].Enabled || !reflect.DeepEqual(stored[0].Tags, old.Tags) {
+				t.Fatalf("changed without consent: %+v", stored)
+			}
+		})
 	}
 }
