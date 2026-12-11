@@ -128,10 +128,15 @@ function makePrivatePinnedPromptSnapshot(promptId: string): PrivatePlacements {
 let host: HTMLDivElement;
 let root: Root;
 let phoneMode = false;
+let touchTabletMode = false;
 const mediaListeners = new Set<() => void>();
 
 const setPhoneMode = (next: boolean) => {
   phoneMode = next;
+  mediaListeners.forEach((fn) => fn());
+};
+const setTouchTabletMode = (next: boolean) => {
+  touchTabletMode = next;
   mediaListeners.forEach((fn) => fn());
 };
 
@@ -205,19 +210,29 @@ const sampleSession: Session = {
 beforeEach(async () => {
   await initI18n("en");
   phoneMode = false;
+  touchTabletMode = false;
   mediaListeners.clear();
   localStorage.clear();
   resetManagerChoice();
   resetStore();
   resetSavedPrompts();
   vi.stubGlobal("WebSocket", FakeSocket);
-  // Enable browser SpeechRecognition so ComposerDictation renders when permitted by placement.
+  // Enable browser SpeechRecognition so ComposerDictation renders and starts cleanly when permitted by placement.
   vi.stubGlobal("isSecureContext", true);
-  vi.stubGlobal("SpeechRecognition", function MockSpeechRecognition() {});
+  class MockSpeechRecognition {
+    onstart?: () => void;
+    onend?: () => void;
+    start() { this.onstart?.(); }
+    stop() { this.onend?.(); }
+    abort() {}
+  }
+  vi.stubGlobal("SpeechRecognition", MockSpeechRecognition);
   vi.stubGlobal("matchMedia", (q: string) => ({
     get matches() {
+      if (q === "(max-width: 639px)") return phoneMode;
+      if (q.includes("(hover: none) and (max-width: 1023px)")) return phoneMode || touchTabletMode;
       if (q.includes("max-width: 639px")) return phoneMode;
-      return q.includes("fine") && !phoneMode;
+      return q.includes("fine") && !phoneMode && !touchTabletMode;
     },
     media: q,
     addEventListener(_ev: string, fn: () => void) { mediaListeners.add(fn); },
@@ -286,6 +301,74 @@ describe("resolveComposerActionsPlacements (pure projection)", () => {
     expect(compact.showOpenAttachments).toBe(true);
     expect(compact.showContextMeter).toBe(true);
     expect(compact.toolbarOrder).toEqual(["core/composer.model", "module/voice/dictation"]);
+  });
+
+  it("keeps + reachable when open-attachments is more and routes toolbar entries set to more into overflowToolbarOrder", () => {
+    const openMore = resolveComposerActionsPlacements(
+      makePublicSnapshot({
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            entries: [{ id: uIPlacementID("core/composer.open-attachments"), visibility: "more" }],
+          },
+        ],
+      }),
+      "regular",
+    );
+    expect(openMore.showOpenAttachments).toBe(true);
+
+    const openMoreEmpty = resolveComposerActionsPlacements(
+      makePublicSnapshot({
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            entries: [
+              { id: uIPlacementID("core/composer.open-attachments"), visibility: "more" },
+              { id: uIPlacementID("core/composer.attach-local"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.attach-plan"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.reference-file"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.reference-session"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.reference-skill"), visibility: "hidden" },
+            ],
+          },
+        ],
+      }),
+      "regular",
+    );
+    expect(openMoreEmpty.showOpenAttachments).toBe(false);
+
+    const toolbarInMore = resolveComposerActionsPlacements(
+      makePublicSnapshot({
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            order: [
+              uIPlacementID("core/composer.context-meter"),
+              uIPlacementID("module/voice/dictation"),
+              uIPlacementID("core/composer.model"),
+            ],
+            entries: [
+              { id: uIPlacementID("core/composer.open-attachments"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.model"), visibility: "more" },
+              { id: uIPlacementID("module/voice/dictation"), visibility: "more" },
+              { id: uIPlacementID("core/composer.context-meter"), visibility: "more" },
+            ],
+          },
+        ],
+      }),
+      "regular",
+    );
+    expect(toolbarInMore.showOpenAttachments).toBe(true);
+    expect(toolbarInMore.showContextMeter).toBe(false);
+    expect(toolbarInMore.toolbarOrder).toEqual([]);
+    expect(toolbarInMore.overflowToolbarOrder).toEqual([
+      "core/composer.context-meter",
+      "module/voice/dictation",
+      "core/composer.model",
+    ]);
   });
 });
 
@@ -477,5 +560,154 @@ describe("Composer + ComposerPanel + ContextMeter live `core/composer.actions` i
     await act(async () => sendBtn.click());
     expect(sent).toHaveLength(1);
     expect(sent[0]?.text).toBe("Summarize today's changes.");
+  });
+
+  it("uses the shared 640px PHONE breakpoint across Composer, ComposerPanel, and ContextMeter on 640-1023px touch tablets", async () => {
+    setTouchTabletMode(true);
+    installMockHub({
+      getPublic: () => makePublicSnapshot({
+        revision: "rev-tablet-scope",
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            entries: [
+              { id: uIPlacementID("core/composer.attach-plan"), visibility: "pinned" },
+              { id: uIPlacementID("core/composer.model"), visibility: "pinned" },
+              { id: uIPlacementID("core/composer.context-meter"), visibility: "pinned" },
+            ],
+          },
+          {
+            scope: uIPlacementScope("web:compact"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            entries: [
+              { id: uIPlacementID("core/composer.attach-plan"), visibility: "more" },
+              { id: uIPlacementID("core/composer.model"), visibility: "hidden" },
+              { id: uIPlacementID("core/composer.context-meter"), visibility: "hidden" },
+            ],
+          },
+        ],
+      }),
+    });
+    await connectHub(true);
+
+    await act(async () => {
+      root.render(
+        <>
+          <Composer
+            draftKey="m1/s1"
+            placeholder="Message…"
+            machineId="m1"
+            trailing={<span data-testid="model-pill">Sonnet</span>}
+            planMode={{ on: false, toggle: vi.fn() }}
+            mention={{ self: "m1/s1", cwd: "/repo", files: () => ["/repo/a.ts"] }}
+            onSend={async () => true}
+          />
+          <ContextMeter session={sampleSession} />
+        </>,
+      );
+    });
+    await flush();
+
+    // 640-1023px touch tablet matches COMPACT_COMPOSER, NOT PHONE (<= 639px): all three stay on web:regular.
+    expect(host.querySelector('[data-ui-placement="core/composer.attach-plan"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="model-pill"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/composer.context-meter"]')).not.toBeNull();
+
+    // Crossing below 640px switches Composer and ContextMeter together to web:compact.
+    act(() => setPhoneMode(true));
+    await flush();
+    expect(host.querySelector('[data-ui-placement="core/composer.attach-plan"]')).toBeNull();
+    expect(host.querySelector('[data-testid="model-pill"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/composer.context-meter"]')).toBeNull();
+  });
+
+  it("keeps open-attachments, model, dictation, and context-meter reachable inside + overflow when set to more", async () => {
+    installMockHub({
+      getPublic: () => makePublicSnapshot({
+        revision: "rev-more-overflow",
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: COMPOSER_ACTIONS_REGION,
+            order: [
+              uIPlacementID("core/composer.context-meter"),
+              uIPlacementID("module/voice/dictation"),
+              uIPlacementID("core/composer.model"),
+            ],
+            entries: [
+              { id: uIPlacementID("core/composer.open-attachments"), visibility: "more" },
+              { id: uIPlacementID("core/composer.model"), visibility: "more" },
+              { id: uIPlacementID("module/voice/dictation"), visibility: "more" },
+              { id: uIPlacementID("core/composer.context-meter"), visibility: "more" },
+            ],
+          },
+        ],
+      }),
+    });
+    await connectHub(true);
+
+    await act(async () => {
+      root.render(
+        <>
+          <Composer
+            draftKey="m1/s1"
+            placeholder="Message…"
+            machineId="m1"
+            trailing={<button type="button" data-testid="model-pill">Sonnet</button>}
+            planMode={{ on: false, toggle: vi.fn() }}
+            mention={{ self: "m1/s1", cwd: "/repo", files: () => ["/repo/a.ts"] }}
+            onSend={async () => true}
+          />
+          <ContextMeter
+            session={sampleSession}
+            renderPopover={({ onClose }) => (
+              <div role="dialog" data-testid="context-insights-popover">
+                <button type="button" onClick={onClose}>Close</button>
+              </div>
+            )}
+          />
+        </>,
+      );
+    });
+    await flush();
+
+    // None of the three moved controls render inline on the bar/status line, while + remains reachable.
+    const plusBtn = host.querySelector<HTMLButtonElement>("[data-composer-plus]")!;
+    expect(plusBtn).not.toBeNull();
+    expect(host.querySelector('[data-testid="model-pill"]')).toBeNull();
+    expect(host.querySelector("[data-dictation-control]")).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/composer.context-meter"]')).toBeNull();
+
+    // Opening + surfaces all three in projected order alongside regular + entries.
+    act(() => plusBtn.click());
+    await flush();
+    expect(host.querySelector('[data-panel-action="attach"]')).not.toBeNull();
+    expect(host.querySelector('[data-panel-action="plan"]')).not.toBeNull();
+    const overflow = host.querySelector<HTMLElement>("[data-composer-overflow]")!;
+    expect(overflow).not.toBeNull();
+    const overflowIds = [...overflow.querySelectorAll<HTMLElement>("[data-ui-placement]")].map(
+      (el) => el.dataset.uiPlacement,
+    );
+    expect(overflowIds).toEqual([
+      "core/composer.context-meter",
+      "module/voice/dictation",
+      "core/composer.model",
+    ]);
+    expect(overflow.querySelector('[data-testid="model-pill"]')).not.toBeNull();
+
+    // Clicking the overflow context-meter opens ContextMeter's insights popover.
+    act(() => overflow.querySelector<HTMLButtonElement>('[data-ui-placement="core/composer.context-meter"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="context-insights-popover"]')).not.toBeNull();
+
+    // Reopen + and click overflow dictation -> closes + and starts live dictation control in Composer.
+    act(() => plusBtn.click());
+    await flush();
+    const overflowAgain = host.querySelector<HTMLElement>("[data-composer-overflow]")!;
+    act(() => overflowAgain.querySelector<HTMLButtonElement>('[data-ui-placement="module/voice/dictation"]')!.click());
+    await flush();
+    expect(host.querySelector("[data-composer-panel]")).toBeNull();
+    expect(host.querySelector("[data-dictation-control]")).not.toBeNull();
   });
 });
