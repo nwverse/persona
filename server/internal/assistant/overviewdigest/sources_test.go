@@ -85,12 +85,12 @@ func TestApplyLifecycleRows(t *testing.T) {
 		"todo_missing": missing,
 	})
 	if stamped.LifecycleState != db.ItemLifecycleNeedsRecheck ||
-		stamped.ReviewAt == nil || !stamped.ReviewAt.Equal(review) ||
-		stamped.ExpiresAt == nil || !stamped.ExpiresAt.Equal(expiry) ||
-		stamped.LastReviewedAt == nil || !stamped.LastReviewedAt.Equal(last) {
+		stamped.ReviewAt.IsZero() || !stamped.ReviewAt.Equal(review) ||
+		stamped.ExpiresAt.IsZero() || !stamped.ExpiresAt.Equal(expiry) ||
+		stamped.LastReviewedAt.IsZero() || !stamped.LastReviewedAt.Equal(last) {
 		t.Fatalf("sink not stamped from LifecycleRows: %+v", stamped)
 	}
-	if missing.LifecycleState != "" || missing.ReviewAt != nil || missing.ExpiresAt != nil || missing.LastReviewedAt != nil {
+	if missing.LifecycleState != "" || !missing.ReviewAt.IsZero() || !missing.ExpiresAt.IsZero() || !missing.LastReviewedAt.IsZero() {
 		t.Fatalf("sink without a row must stay zero: %+v", missing)
 	}
 }
