@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import PersonaKit
+import PersonaModuleAPI
 import PersonaWire
 
 /// The chat as a flat list of lines (`ChatLine`), from the store's blocks: every message of a turn opens its own
@@ -99,6 +100,7 @@ struct ChatLines {
     var includeTurnChanges = false
     /// Session working directory used to normalize relative edit paths and relativize displayed file paths.
     var turnChangesCwd: String? = nil
+    var processLayout: MessageProcessLayout?
 
     /// The two read-only views of the main conversation. A completed silent round is removed before `unfold`, so an
     /// open work/supervision flag cannot put its tool rows back into the default timeline.
@@ -160,7 +162,7 @@ struct ChatLines {
         // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
         // the receipt index used to find it. Do not scan another whole transcript for every other chat.
         guard main else {
-            return Projection(timeline: showTimeline ? unfold(placed) : [], activity: [], intervals: [])
+            return Projection(timeline: showTimeline ? unfold(placed, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
         let results = all.reduce(into: [String: Item]()) { out, item in
@@ -187,7 +189,7 @@ struct ChatLines {
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        return Projection(timeline: showTimeline ? unfold(timeline) : [],
+        return Projection(timeline: showTimeline ? unfold(timeline, streaming: streaming) : [],
                           activity: showActivity ? unfold(activity) : [], intervals: intervals)
     }
 
@@ -519,6 +521,7 @@ struct ChatLines {
                                                  trailing: k == segments.count - 1 ? t.trailing : [],
                                                  following: blocks.dropFirst(blockIndex + 1).first ?? following))
                     }
+                    let processStart = out.count
                     let anchor = seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id
                     let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
                         && blockIndex == blocks.count - 1 && following == nil
@@ -586,7 +589,7 @@ struct ChatLines {
                             out[out.count - 1].questionRead = receipt
                         }
                         #endif
-                        if includeTurnChanges, !live, idleCompaction,
+                        if includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
                            seg.user != nil || seg.rows.first?.userInput != nil,
                            !(k == segments.count - 1 && !t.trailing.isEmpty),
                            case .assistant(let answer) = seg.rows[tail],
@@ -597,6 +600,9 @@ struct ChatLines {
                         }
                     }
                     if let workBelowReply { out.append(workBelowReply) }
+                    if processLayout != nil {
+                        for index in processStart..<out.count { out[index].processExchange = anchor }
+                    }
                     // Match the web: the model's final words precede the messages actually sent to Lark.
                     out += replies.filter { !BotmuxDisplay.hidesSentinel($0.text, role: $0.role, mode: botmuxMode) }
                         .map { .row(.assistant($0)) }
@@ -722,14 +728,22 @@ struct ChatLines {
     }
 
     /// Open work lines get their steps as lines of their own and a Collapse line after the last.
-    func unfold(_ lines: [ChatLine]) -> [ChatLine] {
+    func unfold(_ lines: [ChatLine], streaming: Bool = false) -> [ChatLine] {
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count)
-        for line in lines {
-            // A role-only exchange can still anchor a child session. If no child was placed, it has no work row.
-            if collaborationRoles, case .work(_, let items, false, _, _) = line.content, items.isEmpty { continue }
-            out.append(line)
+        var index = lines.startIndex
+        while index < lines.endIndex {
+            let line = lines[index]
+            index += 1
+            if let processLayout, let exchange = line.processExchange {
+                let start = index - 1
+                while index < lines.endIndex, lines[index].processExchange == exchange { index += 1 }
+                out += processRows(lines[start..<index], layout: processLayout, streaming: streaming)
+                continue
+            }
+            if case .row(.thinking) = line.content, processLayout?.shows(.thinking) == false { continue }
             if case .supervision(let id, let trace, _, let source) = line.content {
+                out.append(line)
                 if openSupervision.contains(id) != openAllSupervision {
                     // A supervision round shows its raw input; a background round its source block (`hidesPrompt`).
                     let raw = trace.compactMap { child -> ChatLine? in
@@ -739,29 +753,36 @@ struct ChatLines {
                         }
                         return child
                     }
-                    out += unfold(raw).map { child in
+                    out += unfold(raw, streaming: streaming).map { child in
                         var child = child
                         child.inFoldedRound = true
                         return child
                     }
                 }
-                continue
-            }
-            if case .work(let id, let items, let live, _, _) = line.content, isOpen(id, live: live), !items.isEmpty {
-                // The BeautifulUI style folds runs of tool calls into a line of chips; the others list every step.
-                let plan = ChatPlan.card(in: items)
-                let items = items.filter { !$0.isPlanResult }
-                guard !items.isEmpty else { continue }
-                out += Self.gridAgents(chipRuns ? runLines(group: id, items: items, plan: plan)
-                    : items.enumerated().map { index, item in
-                        .workStep(group: id, item: item, first: index == 0, plan: plan?.callID == item.id ? plan : nil)
-                    })
-                out.append(.workEnd(group: id, count: items.reduce(0) { n, item in
-                    if case .step(.folded(let f)) = item { n + (f.fold.map { $0.tools + $0.thoughts } ?? 1) } else { n + 1 }
-                }, files: chipRuns ? Self.changedFiles(items) : [])) // the BeautifulUI style shows them
+            } else {
+                appendUnfolded(line, to: &out)
             }
         }
         return out
+    }
+
+    func appendUnfolded(_ line: ChatLine, to out: inout [ChatLine]) {
+        // A role-only exchange can still anchor a child session. If no child was placed, it has no work row.
+        if collaborationRoles, case .work(_, let items, false, _, _) = line.content, items.isEmpty { return }
+        out.append(line)
+        if case .work(let id, let items, let live, _, _) = line.content, isOpen(id, live: live), !items.isEmpty {
+            // The BeautifulUI style folds runs of tool calls into a line of chips; the others list every step.
+            let plan = ChatPlan.card(in: items)
+            let items = items.filter { !$0.isPlanResult }
+            guard !items.isEmpty else { return }
+            out += Self.gridAgents(chipRuns ? runLines(group: id, items: items, plan: plan)
+                : items.enumerated().map { index, item in
+                    .workStep(group: id, item: item, first: index == 0, plan: plan?.callID == item.id ? plan : nil)
+                })
+            out.append(.workEnd(group: id, count: items.reduce(0) { n, item in
+                if case .step(.folded(let f)) = item { n + (f.fold.map { $0.tools + $0.thoughts } ?? 1) } else { n + 1 }
+            }, files: chipRuns ? Self.changedFiles(items) : [])) // the BeautifulUI style shows them
+        }
     }
 
     /// Running and completed work lines both stay folded until the user opens them.
@@ -1332,9 +1353,11 @@ extension ChatLines {
         lines: [ChatLine],
         placed: (before: [String: [PendingMessage]], rest: [PendingMessage]),
         kept: [UndeliveredMessage],
-        leading: [ChatStackRow] = []
+        leading: [ChatStackRow] = [],
+        liveBefore: String? = nil
     ) -> [ChatStackRow] {
-        var out = leading
+        let inlineLive = liveBefore != nil && leading.first?.id == "live"
+        var out = inlineLive ? Array(leading.dropFirst()) : leading
         out.reserveCapacity(leading.count + placed.rest.count + kept.count + lines.count)
         for msg in placed.rest.reversed() {
             out.append(.pending(msg))
@@ -1349,6 +1372,7 @@ extension ChatLines {
                     out.append(.pending(msg))
                 }
             }
+            if inlineLive, line.id == liveBefore { out.append(.live) }
         }
         return out
     }
