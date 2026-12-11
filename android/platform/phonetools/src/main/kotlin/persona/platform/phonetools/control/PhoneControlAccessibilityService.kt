@@ -123,7 +123,12 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         val _ = builder.setDisplayId(displayId)
         strokes.forEach { stroke -> val _ = builder.addStroke(stroke) }
         val gesture = builder.build()
-        return suspendCancellableCoroutine { cont ->
+        // A gesture on the task status overlay's spot must reach the app underneath.
+        return TaskStatusOverlay.passingTouchesThroughActive { dispatchGestureAndAwait(gesture) }
+    }
+
+    private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean =
+        suspendCancellableCoroutine { cont ->
             val callback = object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (cont.isActive) cont.resume(true)
@@ -137,7 +142,6 @@ class PhoneControlAccessibilityService : AccessibilityService() {
                 cont.resume(false)
             }
         }
-    }
 
     /**
      * A screenshot of [displayId], scaled and capped by [ScreenshotEncoder]. Android allows one screenshot
@@ -151,8 +155,9 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         if (!PhoneControlGateState.isMasterEnabled()) {
             return ScreenshotCaptureResult(omittedReason = "control_disabled")
         }
+        // The task status overlay is hidden for each attempt only, not during the throttle backoff between them.
         return captureScreenshotWithRetry {
-            screenshotOnce(displayId, maxEdge, quality)
+            TaskStatusOverlay.hidingActive { screenshotOnce(displayId, maxEdge, quality) }
         }
     }
 
