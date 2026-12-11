@@ -1883,6 +1883,12 @@ so both the immediate recovery and the next request must check all loaded sessio
 A retired prompt can return a session error after another foreground has started on the same ACP worker (#25841).
 Keep that response scoped to its request. Use the written input's ordinal and message ID to reconcile the export.
 
+An automatically backgrounded shell can be silent after the final reply. Its running record can protect the ACP
+worker while the foreground releases on verified export evidence or at the sixteen-minute limit. Start that limit
+from attributable foreground progress. Log growth, transport activity, and a steer write leave it in place. An
+unconfirmed result needs reconciliation before replay. Classifying it as a transient error would send an automatic
+Continue through Assistant recovery (#25841).
+
 ## Active Antigravity turns can exhaust the transcript cache (#21350)
 
 An async prefix check is not a cache lease. If eviction wins while the check waits, return the validated snapshot to its

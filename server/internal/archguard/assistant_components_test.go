@@ -59,6 +59,7 @@ var componentHooks = []struct {
 	// the root's category tests: the model's pick they fake, the idle queue they wait for and a model call of their
 	// own (#7891)
 	{"internal/assistant/todo/categories/hooks.go", 3},
+	{"internal/assistant/exttranscribe/hooks.go", 4}, // the root's transcription tests: a job's times and most audio, the jobs held, and an end to them all (#7891)
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

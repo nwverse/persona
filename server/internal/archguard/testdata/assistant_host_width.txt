@@ -63,6 +63,7 @@ ownerwords/triage     4    # embeds platform.Base
 todo/categories       4    # embeds platform.Base, platform.Routes
 closedtasks           3    # embeds platform.Base
 convattention         3    # embeds platform.Base, platform.SessionLookup
+exttranscribe         3    # embeds platform.Base
 ownerwords            2    # embeds nothing
 task/supervision      2    # embeds platform.Base
 platform.SessionLookup 2   # one session as its machine lists it, raw or decorated (internal/assistant/platform)
