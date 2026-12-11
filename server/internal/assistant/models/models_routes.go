@@ -25,10 +25,16 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	}
 	p.Launch = p.LaunchForm()
 	recordID := ModelRecordID(p)
-	r, err := c.ModelRecord(ctx, recordID)
+	stored, known := c.StoredLaunchersKnown(ctx)
+	if known {
+		ctx = WithManagedSnapshot(ctx, stored)
+	}
+	e := c.modelEvaluator(ctx)
+	resolution, err := e.evaluate(p, nil, nil)
 	if err != nil {
 		return p, err
 	}
+	r := resolution.record
 	p.Override, p.Revision = r.Binding, r.Revision
 	if c.poolPort != nil && poolPurpose(id) {
 		p.Pool = r.Pool
@@ -37,46 +43,26 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	if readOnly {
 		p.Override = assistantwire.ModelBinding{}
 	}
-	p.Effective, err = c.ResolveModel(ctx, id)
-	if err != nil {
-		return p, err
-	}
-	base, from, err := c.ModelBaseline(ctx, p)
-	if err != nil {
-		return p, err
-	}
-	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, base, from, providers)
+	p.Effective = resolution.effective
+	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, resolution, providers)
 	if isExtensionPurpose(p.ID) && !readOnly {
 		p.Candidates = c.purposeCandidates(ctx, p.ID, r.Candidates, p.Effective)
 	}
 	if p.Kind == "api" && p.ID != PurposeReviewPlan {
 		p.MachineID = c.host.Settings(ctx).machineID // where a launcher picked for it runs (models_run.go)
 	}
-	stored := c.StoredLaunchers(ctx)
 	var roomHere []assistantwire.ConfiguredLauncher // the assistant's computer's launchers as last seen: what each runs there
 	if p.ID == kb.PurposeMeetingRoom {
 		roomHere = c.roomLaunchers(ctx, p.MachineID, "", false)
 	}
 	p.Fields = []string{"provider", "model"}
-	p.ProviderIDs = []string{}
+	p.ProviderIDs = c.purposeProviderIDs(p, providers, stored, roomHere)
 	for _, v := range providers {
-		offered := c.ModelProviderCompatible(p, v, stored)
-		if p.ID == kb.PurposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime, as the assistant's computer runs it (models_room.go)
-			here, ok, isolatedRuntime := onRoomMachine(v, stored, roomHere)
-			if isolatedRuntime {
-				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
-				here.Agent = ""
-			}
-			offered = ok && c.ModelProviderCompatible(p, here, stored)
-		}
-		if offered {
-			p.ProviderIDs = append(p.ProviderIDs, v.ID)
-		}
 		if v.ID == p.Effective.Provider {
 			if p.Effective.Model == "" {
 				p.Effective.Model = v.Model
 			}
-			if p.Kind == "api" && (v.API == "responses" || v.API == "messages" || v.API == "chat" || v.API == "") {
+			if p.Kind == "api" && providerOffersAPIEffort(v) {
 				p.Fields = append(p.Fields, "effort")
 			}
 		}
@@ -202,13 +188,34 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 			}
 		}
 	}
-	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, base, from, providers)
-	permBase, err := c.permissionBaseline(ctx, p, base)
-	if err != nil {
-		return p, err
-	}
-	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, permBase, providers, stored)
+	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, providers, stored)
+	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, resolution.permissionBase, providers, stored)
 	return p, nil
+}
+
+func providerOffersAPIEffort(p ModelProvider) bool {
+	return MessagesAPI(p.API) || p.API == "responses" || p.API == "chat"
+}
+
+func (c *Component) purposeProviderIDs(p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, roomHere []assistantwire.ConfiguredLauncher) []string {
+	ids := []string{}
+	for _, v := range providers {
+		if p.ID == kb.PurposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime on the assistant's computer.
+			here, ok, isolatedRuntime := onRoomMachine(v, stored, roomHere)
+			if !ok {
+				continue
+			}
+			if isolatedRuntime {
+				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+				here.Agent = ""
+			}
+			v = here
+		}
+		if c.ModelProviderCompatible(p, v, stored) {
+			ids = append(ids, v.ID)
+		}
+	}
+	return ids
 }
 
 // purposeEffectiveCompatibility classifies an unoffered effective provider on p into:
@@ -472,17 +479,15 @@ func (c *Component) ModelConfigRoutes() {
 				return
 			}
 		}
-		base, _, err := c.ModelBaseline(ctx, p)
+		effective, err := c.ResolveModelEdit(ctx, p, b)
 		if err != nil {
-			apierr.Write(w, 500, err)
-			return
-		}
-		effective := EffectiveModel(p, base, b)
-		if body, err := c.TriageInUse(ctx, id, effective); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		} else if body != nil { // plugins that need it are on
-			apierr.WriteBody(w, http.StatusUnprocessableEntity, body)
+			if !c.writeTriageError(ctx, w, err) {
+				status := http.StatusInternalServerError
+				if ExternalProvider(effective.Provider) {
+					status = http.StatusBadRequest
+				}
+				apierr.Write(w, status, err)
+			}
 			return
 		}
 		if in.Effort != nil && string(in.Effort) != "null" && p.Kind == "api" {

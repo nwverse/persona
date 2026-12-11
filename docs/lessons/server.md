@@ -1,5 +1,37 @@
 # Lessons: hub / node and networking
 
+## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
+
+An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
+local error sentinel and the peer's first close cause, not a machine-wide flag or an error string. A later reconnect
+request must not overwrite an earlier network failure or exempt the next failed dial. Keep the existing detach and
+restart behavior separate from path-health accounting. Test with the production backoff unit and inspect health
+before the next dial, rather than accepting a reconnect that only succeeds after waiting out the penalty.
+
+## Count a peer's refusal only on its word, and a 101 skips WriteHeader (2026-12-10, #28863)
+
+A mesh member counted every 401 from its center as a failed credential of the client's address. The member updated
+past its center, the center did not read the newer web app's socket sign-in, and it answered a valid token with 401;
+ten of those in a minute blocked the address for 15 minutes. The member checked that block before anything checked a
+token, so the owner's phone on the same address was refused as well.
+
+- A status code is no verdict across versions: a credential in a form an older server cannot read looks exactly like a
+  wrong one. Count only what the other side says it read and refused (`X-Persona-Peer-Auth: refused`), and never let a
+  source's block refuse a request whose credential nobody has checked yet.
+- `httputil.ReverseProxy` writes a 101 straight to the hijacked connection with the writer's headers and never calls
+  `WriteHeader`, so a wrapper that strips or rewrites headers in `WriteHeader` misses every upgrade. Change a 101's
+  headers in the proxy's `ModifyResponse` (`finishUpgrade`).
+- A client may name any header in `Connection`, and `httputil.ReverseProxy` drops what it names: a check made on the
+  request as it came in (a credential is there) can disagree with what reaches the upstream. Decide on the request as
+  it will be sent, or take the headers that matter out of `Connection` first (`keepCredentials`).
+
+## A finished turn can still have a terminal picker (2026-12-10, #28855)
+
+Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
+resting-screen probe and the ordinary screen-card revision guard. Keep model/reminder choices with the user.
+A rejected `wait_until` wake stays pending under its original message ID; report the dialog once, and do not count
+a queued response as delivery. The existing transcript correlator confirms it without a second message.
+
 ## Keep a discovered skill directory separate from its instruction file (2026-12-10, #28749)
 
 CLI discovery resolves `SKILL.md` to bind mentions to the actual instruction file. Inspection uses the discovered skill
@@ -70,7 +102,7 @@ On systems where Go's monotonic clock pauses during sleep, a retry timer can sti
 Compare wall and monotonic elapsed time from the same samples to detect sleep during the wait. Require a positive lead of
 more than five seconds so small clock corrections and backward steps leave the retry schedule in place.
 
-## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
+## A manager without a memory limit takes its extensions down first (#23433)
 
 - In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
   manager had neither: when the manager's heap ran away, the kernel killed every extension (each hit its crash breaker)
@@ -107,7 +139,7 @@ the startup and shutdown concurrently under the race detector.
   HTTP headers via `assistantwire.CanonicalizeHeader`, so routes read `r.Header.Get(assistantwire.DeviceIDHeader)`
   directly without per-route workarounds.
 
-## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
+## A systemd unit stops as a whole on one OOM kill (#18675)
 
 - systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
   shared herdr's transient unit (or the node's unit) were all lost when one Agent's heavy build was killed, and their
@@ -420,6 +452,11 @@ stored the empty registry over what it kept. A node's report of state the hub ke
 connection (`codexHanded`); the hub keeps such a report only from a connection it has done that part for
 (`codexInventoryHanded`: `hookedAt` equal to the manager's `ConnectedAt`), which also covers older nodes. Write a test
 of the sequence, not only of each side's storage.
+
+A live feature push can arrive after the hub produced a handshake snapshot. The manager orders the snapshot request
+and its delivery together against live `node.configure` calls. The node changes the switch and detaches the removed
+hosts' state in `eng.use → eng.mu → n.mu` order, then ends their terminal streams and sends notifications after
+releasing those locks.
 
 ## On macOS a process holds inheritable sockets nobody meant to hand on (2026-11-14, #7489)
 
@@ -1747,6 +1784,8 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## Unified model configuration
 
+- Profile previews and alias migration must resolve a purpose against the full prospective records and launcher settings (#29751). A translation model without a provider belongs to its effective screening connection. An empty translation entry follows that connection's Haiku policy, including a Haiku value the profile will write in the same switch. Exercise both paths through the real save or switch and compare the preview with the next live resolution.
+
 - Provider deletion must check dynamic extension purposes as well as the fixed category and Lark /agent IDs (#1839). Resolve the current extensions' effective bindings and use their display names in the existing localized refusal; an extension-only override is otherwise invisible to the guard. Build purpose IDs with `StorageKey()`, so a renamed extension still protects its saved provider. Regress deletion through HTTP, assert the provider and override remain unchanged on 409, and check deletion succeeds after switching or resetting the binding when no current purpose still uses it.
 
 - A managed-provider read failure is not an empty list (#1365). Read the whole raw setting reliably before changing providers, deciding assignments or resolving deletion dependencies; preserve readable sealed records so users can explicitly replace or remove corrupt credentials. Keep the confirmed snapshot through nested model resolution under the configuration lock, and publish that same committed snapshot to nodes. Decrypt only where import matching or node publication needs credentials. Reconnects and profile/trust notifications must omit a replacement on read or credential errors, and a safe committed edit must log and defer unsafe publication; only a genuinely missing setting permits first creation. Regress with selective failures at individual reads while writes remain available, full sealed-record equality, zero writes or node pushes on rejection, and a healthy retry.
@@ -1830,7 +1869,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - An archive timestamp does not bind a message reference to a line (#2814). Keep a hash of the rendered speaker and body with the ingestion receipt, and require a unique hash-and-minute match before using its reference. Keep the original absolute time so changing the archive's zone does not invalidate receipts, and prune hashes with their IDs. Identical lines or receipts remain ambiguous; legacy text uses only conservative destination/time/text matching. Count every candidate before consuming matches: removing an already matched line must not make a competing record claim another user's identical text.
 - Recording uploads need an accepted read boundary across all three files (#1488). A final metadata error can otherwise leave rejected segments and rendered text searchable under the previous revision. Save a durable undo snapshot before replacing content, keep it authoritative for readers until commit, and restore on writable reopen before exposing the store. Cover both search APIs, detail, segments, reconciliation and summarization, including failed restoration and metadata ownership edits. Exclude the undo journal at the shared search eligibility boundary: searching only natural transcript text misses plaintext UUID/schema keys around its encoded contents, including ghost hits for a rejected first upload. Test every replacement before and after writing, actual subprocess exits, first uploads, legacy files and retry; an in-memory rollback or metadata-only assertion misses the defect. Keep snapshot locks outside the metadata lock and release them before read-capable observer callbacks.
 - Enforce retention at write entry points, not only daily cleanup: initial archive reads "latest 100 messages", which in quiet sessions can reach years back;
-  after cleanup, 47 expired day files reappeared 6 seconds later (production 2026-11-02). All day-file writes (`Archive`, `Ingest`, `WriteHistory`) share
+  expired day files could reappear right after cleanup. All day-file writes (`Archive`, `Ingest`, `WriteHistory`) share
   `Engine.textCutoff()` (midnight of the earliest retained day); cleanup uses `Engine.Prune`, with the same retention days. New write paths use it too. `TestArchiveKeepsToTheTextRetention` checks "cleanup immediately after writing should delete 0 days".
 - For slow search, measure traversal first (#2632): with 37,000 archived files, caching contents improved only 1.6×; most remaining cost was serial `filepath.WalkDir` (~70 ms,
   more than 8-way parallel `stat` on all files at ~30 ms). Directory mtime changes for entry additions/deletions/renames, not content appends; cache directory listings by directory mtime,
@@ -1840,7 +1879,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   newline as they are, and test it as a property (original lines an exact subsequence of the result, count included) plus a fuzz target. The fuzzer found within seconds that a
   sender name with a line break formatted into two physical lines no reader took for one message, so its duplicate was written again; `Line.Format` now folds line breaks in
   the sender. Day files have no message ids: duplicates are "same minute, sender and text", which is exactly the formatted line.
-- History import (#1239): a source's page `limit` is a hint (one real source answers limit+10 around a position, limit+5 paging back), so go on only from the cursor or
+- History import (#1239): a source's page `limit` is a hint (a source may answer more than limit), so go on only from the cursor or
   positions a page answers, and treat "the same cursor again" as stuck, or a chat is read forever. A paced answer is empty with `more` false too: read `pace` first, then
   `unreadable`, and only then take it as the start (`HistoryPage.AtStart`).
 - Never retry a history read that timed out, and never cancel one in flight to stop: the source may have served it (and counted it against a limit that trips a circuit
@@ -2272,6 +2311,9 @@ Voice-extension keys bind to service addresses (delete on host change). The firs
 allowing concurrent "set key" to pair a key with an unintended address; and only this endpoint enforced it, so other `SetConfig` callers (assistant settings edits) bypassed it. Move to registry hooks (`BoundSecrets` / `SecretNeeds`),
 checking/deleting under the same operation lock in `SetConfig` / `SetSecret`. Address changes delete unconditionally (idempotent); `SecretsSet` only decides response wording.
 For future safety-driven delete/reject decisions, don't rely on error-swallowing read APIs or split check-then-write in handlers.
+
+Later (#28946) the voice extension stopped binding its keys; the hooks now hold only a direct usage source's key. Clearing `tts_url` for a while to try the realtime service's own voice deleted `tts_key` silently, and every TTS request after `tts_url` came back answered 401: calls showed text with no sound, and nothing on the settings page said why.
+A rule that deletes an owner's credential as a side effect of another field costs more than it protects when that field is often emptied or switched for a while. Before adding one, ask whether the change itself is already the owner's own act (the settings page, or a settings card they approve that shows the old and new address).
 
 ## One large message on the bus holds up everything behind it (2026-11-13, #6574)
 
@@ -3574,7 +3616,7 @@ is not evidence of isolation.
 
 ## Shared runner mirrors
 
-- Versioned queue output can retain incomplete entries during a rolling upgrade. Preserve empty ticket, tag and commit fields as unknown; do not reject the whole snapshot or deduplicate an empty commit. Track an external lease by its stable run name when present: a legacy waiting ticket may be absent once that same run enters a slot. Keep the original ticket for display. A v1 result with null exit and empty run/finish time means no known result, not exit zero. Cover both transitions with scrubbed fixtures.
+- Versioned queue output can retain incomplete entries during a rolling upgrade. Preserve empty ticket, tag and commit fields as unknown; do not reject the whole snapshot or deduplicate an empty commit. Track an external lease by its stable run name when present: a legacy waiting ticket may be absent once that same run enters a slot. Keep the original ticket for display. A v1 result with null exit and empty run/finish time means no known result, not exit zero. Cover both transitions with synthetic fixtures.
 
 - Register relayed resource routes in the domain’s `assistantwire` file instead of expanding the frozen central literal. New CLI tools that bind to a verified process need both forged-caller rejection and a positive process-session test; pane-only fixtures cannot attest process identity. Keep package-level validation regexes lazy so adding a CLI does not add startup work to every hook.
 
@@ -3790,3 +3832,12 @@ initial Node configuration take their module flags from the default manager.
 - With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
   request independently. For exec, also check runner identity and the applied cursor across both images. A probe
   that accepts a connection during descriptor validation can consume a real client from the inherited backlog.
+  The three-field attach ticket carries no path identity. The receiver dials and closes without writing, and an
+  explicit refusal triggers repair under the inherited run lock. If repair fails, handover keeps the inherited
+  listener and the watchdog retries.
+- Keep `node-attach.sock` in the same periodic watchdog and pre-exec identity check that #28553 and #28672 use for
+  `node.sock` and `runtime.sock` (`server/internal/node/local_services.go`, `server/internal/node/resident_transport_unix.go`):
+  because the resident already holds `node-attach.sock.run`, a replaced or deleted `node-attach.sock` would otherwise
+  block SSH relays indefinitely or hand a detached listener descriptor across `exec`. Log each repair reason once
+  (both in the watchdog and in `PrepareExec`/`Exec`) and deduplicate repeated watchdog error logs per path so an
+  unrepairable foreign entry logs once instead of repeating every 15 seconds.

@@ -102,6 +102,22 @@ func TestDecideFoldingTaskToolsRespectVisibility(t *testing.T) {
 	}
 }
 
+func TestDecideFoldingConversationSendRespectsVisibility(t *testing.T) {
+	for _, scene := range []Scene{SceneMain, SceneLeader, SceneOrdinary, SceneSpace} {
+		t.Run(scene.Name(), func(t *testing.T) {
+			for _, want := range [][]string{{"conversation_send"}, nil} {
+				names := namesWithExtras(want, "conversation_new")
+				plan := Decide(NewInput(scene, names, WithFolding(true),
+					WithSizes(sizesMap(names, SceneBudget(scene)+1))))
+				if !plan.Fold() || !slices.Equal(plan.EagerNames(), want) {
+					t.Errorf("permitted %v: folding = %v, eager = %v, want folding with eager %v",
+						names, plan.Fold(), plan.EagerNames(), want)
+				}
+			}
+		})
+	}
+}
+
 // TestDecideFoldingAgentScenes marks the Agent core direct for both Agent and AgentLeader and folds the rest,
 // including on the non-assistant path where the legacy rule never deferred anything.
 func TestDecideFoldingAgentScenes(t *testing.T) {
@@ -189,9 +205,9 @@ func TestDecideFoldingSettingsAndKernelOverridesApply(t *testing.T) {
 	}
 }
 
-// TestDecideFoldingKeepsS2FoldedButPresentInST1 documents the ST1 boundary: S2 tools are folded like other
-// non-core tools (discoverable via Search in ST2); the DefaultExcluded exclusion is wired only in ST4.
-func TestDecideFoldingKeepsS2FoldedButPresentInST1(t *testing.T) {
+// TestDecideFoldingKeepsHighSensitivityFolded documents the folding boundary: high-sensitivity tools are folded
+// like other non-core tools and remain discoverable through Search; the scene exclusion is a separate policy.
+func TestDecideFoldingKeepsHighSensitivityFolded(t *testing.T) {
 	names := namesWithExtras(Core(SceneMain), "secret_run", "computer_run", "model_probe", "inbox_move")
 	plan := Decide(NewInput(SceneMain, names, WithFolding(true), WithSizes(sizesMap(names, 3000))))
 	if !plan.Fold() {
@@ -200,7 +216,7 @@ func TestDecideFoldingKeepsS2FoldedButPresentInST1(t *testing.T) {
 	for _, s2 := range []string{"secret_run", "computer_run", "model_probe"} {
 		i := slices.Index(names, s2)
 		if !plan.DeferAt(i) {
-			t.Errorf("ST1: S2 %s should be folded (exclusion arrives in ST4)", s2)
+			t.Errorf("high-sensitivity tool %s should stay folded in this scene", s2)
 		}
 	}
 }

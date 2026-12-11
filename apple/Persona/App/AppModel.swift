@@ -102,6 +102,8 @@ final class AppModel {
                 machineStore = newValue
             } else {
                 withMutation(keyPath: \.machines) { machineStore = newValue }
+                let names = ManagerComputerNames.grouped(newValue)
+                if names != managerComputerNamesByGroup { managerComputerNamesByGroup = names }
             }
             machinesNow = machineStore
             linkSwitches.reconcile(machineStore)
@@ -111,6 +113,12 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var machineStore: [Machine] = []
+    private var managerComputerNamesByGroup: [String: ManagerComputerNames] = [:]
+    /// Assistant views use the paired names from their hub and update when a computer is renamed.
+    var managerComputerNames: ManagerComputerNames {
+        guard let group = hub?.group else { return .init() }
+        return managerComputerNamesByGroup[group] ?? .init()
+    }
     /// Moves on each heartbeat: what `lastSeen(_:)` observes instead of `machines`.
     private var machineHeartbeat = 0
 
@@ -2554,6 +2562,9 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
+        #if os(iOS)
+        guard mainBackgroundFolded else { return }
+        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -4702,6 +4713,9 @@ final class AppModel {
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
             link(group)?.received(hello)
+            #if os(iOS)
+            if isHub { refreshSavedPromptPlacements(reconnect: true) }
+            #endif
             countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
             // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
@@ -4861,7 +4875,19 @@ final class AppModel {
             }
         case .savedPrompts(let manager):
             // another device changed the list: only the shown assistant's is read again (#9436)
-            if isHub, SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) { SavedPromptStore.shared.reload() }
+            guard isHub else { break }
+            #if os(iOS)
+            if let active = promptPlacementManager {
+                if active == (manager ?? ManagerRoster.assistant) {
+                    SavedPromptStore.shared.reload()
+                    SavedPromptStore.shared.placements.recommendationChanged()
+                }
+                break
+            }
+            #endif
+            if SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) {
+                SavedPromptStore.shared.reload()
+            }
         case .starredMessages(let manager):
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
@@ -4921,6 +4947,16 @@ final class AppModel {
             if isHub { receiveNavigationEvent(data, group: group) }
             #else
             _ = data
+            #endif
+        case .uiPlacementsChanged(let event):
+            #if os(iOS)
+            // This belongs to the connection's public owner, independently of the shown assistant.
+            link(group)?.uiPlacements.invalidate(event)
+            if isHub, event.owner.managerId.rawValue == promptPlacementManager {
+                SavedPromptStore.shared.placements.invalidate(event)
+            }
+            #else
+            _ = event
             #endif
         case .healthStrength:
             if isHub { healthIntakeRevision += 1 }
@@ -5183,6 +5219,7 @@ final class AppModel {
         case .healthIntake: "health_intake"
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
+        case .uiPlacementsChanged: UIPlacementHello.invalidationType
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -6994,6 +7031,9 @@ final class AppModel {
         TodoStore.shared.forget()
         TodoStore.shared.reload()
         SavedPromptStore.shared.forget()
+        #if os(iOS)
+        refreshSavedPromptPlacements()
+        #endif
         SavedPromptStore.shared.reload()
         ConversationTopicsStore.shared.forget()
         WebPublishingAvailability.shared.reset()
@@ -7066,6 +7106,9 @@ final class AppModel {
             releaseAllSeen(keeping: shownThisVisit)
             // the "/" list offers the new assistant's saved prompts, never the one before's (#9436)
             SavedPromptStore.shared.forget()
+            #if os(iOS)
+            refreshSavedPromptPlacements()
+            #endif
             SavedPromptStore.shared.reload()
             ConversationTopicsStore.shared.forget()
         }

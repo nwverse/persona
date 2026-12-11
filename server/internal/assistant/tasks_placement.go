@@ -299,31 +299,13 @@ type deferredTaskStart struct {
 	permissionMode string
 }
 
-// deferredTaskPrompt folds separate task_instructions and task_attachments into the first prompt sent by deferred
-// Companion activation, matching node.startRuntime's immediate fallback order and keeping <attached_images> last.
-func deferredTaskPrompt(prompt string, params map[string]any) string {
-	instructions, _ := params["task_instructions"].(string)
-	attachments, _ := params["task_attachments"].(string)
-	return appendDeferredPromptSection(appendDeferredPromptSection(prompt, instructions), attachments)
-}
-
-func appendDeferredPromptSection(prompt, section string) string {
-	if strings.TrimSpace(section) == "" {
-		return prompt
-	}
-	if strings.TrimSpace(prompt) == "" {
-		return section
-	}
-	if i := strings.LastIndex(prompt, "\n\n<attached_images>"); i >= 0 && strings.HasSuffix(strings.TrimSpace(prompt), "</attached_images>") {
-		return strings.TrimSpace(prompt[:i]) + "\n\n" + section + prompt[i:]
-	}
-	return strings.TrimSpace(prompt) + "\n\n" + section
-}
-
 // startTaskAgent starts the agent for t on its machine (another when its launcher does not work there: t says which)
 // and answers the machine's id and the session's: the machine it reached is the one the agent is linked to (looking it
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
+	if t.OwnerStep == ownerStepIrreversible && !t.OwnerStarted {
+		return "", "", i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	}
 	shareDel := t.shareDelegation
 	t.shareDelegation = nil
 	if t.startAttempt != nil || t.reconnectReplay {
@@ -711,13 +693,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if promptContinues != "" && !slim {
 		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
+	language := answerLanguage(s.hello(ctx).Locale)
 	if t.Readonly {
-		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(answerLanguage(s.hello(ctx).Locale))
+		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(language)
+	} else if t.OwnerStep == ownerStepIrreversible {
+		prompt += "\n\n" + prompts.RenderIrreversibleTaskConstraint(language)
 	}
 	if t.planFirst && !slim {
 		prompt += "\n\n" + prompts.RenderPlanFirstTaskConstraint()
 	}
-	language := answerLanguage(s.hello(ctx).Locale)
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
 		entryHost, _ := params["host"].(string)
@@ -821,6 +805,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			params["task_instructions"] = framework
 		} else {
 			prompt += "\n\n" + framework // old nodes must receive every required rule
+		}
+	}
+	if s.settings(ctx).NotesEnabled() && !facts.Guest {
+		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
+			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.AgentNotes, prompt)
 		}
 	}
 	prompt, err = s.withStandingAuthorizations(ctx, m.ID, t.Cwd, prompt, repoPaths...)
@@ -959,7 +948,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	s.setPlanThen(ctx, m.ID, params)
 	deferredImages, _ := params["images"].([]proto.Image)
-	deferredText := deferredTaskPrompt(prompt, params)
+	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
 	companionTarget := t.inPane == "" && !t.backendWorkspace() && params["host"] == proto.HostAgy
 	// A role-bearing Companion start must not attach MCP before linkPlanAgent can answer its identity-scoped tools/list.
 	// The real ACP id comes back first; only a Companion that actually answers Starting is activated after the link.

@@ -109,7 +109,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	size := int(n.listRows.Load())
 	out := make([]proto.Session, 0, size+4) // room for a few new sessions; more regrow it once
 	seen := make(map[string]bool, size)
-	livePanes := map[string]bool{} // panes whose screens are read for a dialog
+	cursorLinked := map[string]string{} // cursor-cli-<uuid> -> the pane row running it (cursor_pane.go)
+	livePanes := map[string]bool{}      // panes whose screens are read for a dialog
 	liveBusyAgy := map[string]bool{}
 	now := time.Now()
 	paneDeadline := now.Add(n.codexHomeListBudget())
@@ -303,7 +304,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.setBackground(&s, m)
 				n.setBackgroundWait(&s) // bgwait.go (#6045, #13744)
 				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
-				s.Subagents = n.subagents(id)
+				s.Subagents = n.subagentsInPass(id, pass)
 				if m.agentIntroduced {
 					s.SetAgentIntroduced(true)
 				}
@@ -390,6 +391,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					caps.QueueSendNow = proto.Bool(true)
 				}
 				s.Capabilities = caps
+			}
+			if a.Agent == cursorAgent {
+				n.decorateCursorPane(&s, id, a, seen, cursorLinked) // its linked conversation (cursor_pane.go)
 			}
 			hasRuntimeRow := false
 			var companionPreview agyPreview
@@ -659,6 +663,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// omp's stopped sessions (ompdisk.go)
 	out = append(out, n.ompOfflineRows(seen)...)
+	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
+	// and the ones a Cursor pane runs are seen already.
+	n.cursorPanes.setLinked(cursorLinked)
+	out = append(out, n.cursorOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)

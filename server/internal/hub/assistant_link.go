@@ -66,6 +66,10 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
+			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
 		case assistantwire.RouteCapabilityInspect:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !isFullCredential(principalOf(r.Context())) {
@@ -662,6 +666,7 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	}
 	devices := out.devices
 	res.Devices = &devices
+	res.GradingBasis = out.gradingBasis
 	if out.kept > 0 {
 		res.Kept = out.kept
 	}
@@ -746,7 +751,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 // placedFor is hello's placement for manager id, which acts only on the machines it owns (#5760, ownership.go): the
 // machines it owns, the hub's default machine when it owns that one (else its first own one, a local one first; ""
 // with none), and the launchers of its own machines only. Its manager.json's assistant.machine goes over that only
-// when it names one of them (assistant/ownconfig.go).
+// when it names one of them (assistant/ownconfig).
 func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hello {
 	own := []string{}
 	for _, mid := range hello.Assistant.Machines {

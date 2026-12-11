@@ -79,7 +79,7 @@ type BusOptions struct {
 	// Outbox keeps the pushes and the apps' live updates made while the hub is away, for when it is back
 	// (outbox.go); nil: they are lost then (tests).
 	Outbox OutboxStore
-	// ConfigFile is the manager's manager.json: its sections go over the hub's hello (ownconfig.go); "": the
+	// ConfigFile is the manager's manager.json: its sections go over the hub's hello (ownconfig); "": the
 	// hello as it is (tests).
 	ConfigFile string
 }
@@ -134,7 +134,7 @@ type BusHub struct {
 
 	out      *outbox // nil: none (outbox.go)
 	reported *report // the current connection's report of the manager's state (outbox.go); guarded by mu
-	// speakerTurnsImport is kb.speaker_turns_import read once at manager start (ownconfig.go); never updated by setHello.
+	// speakerTurnsImport is kb.speaker_turns_import read once at manager start (ownconfig); never updated by setHello.
 	speakerTurnsImport bool
 }
 
@@ -242,7 +242,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier, assistantwire.CapabilityAssistantStartOpID,
 		assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 		assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
-		assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes}
+		assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes, devicewire.ContentSearchCapability}
 	capabilities = append(capabilities, taskCapabilities()...)
 	capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityTaskDecisionLater)
 	if reviewEnabled {
@@ -260,6 +260,9 @@ func NewBusHub(o BusOptions) *BusHub {
 			features = svc.moduleFeatures()
 		}
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
+		if svc != nil && svc.uiPlacementsStore() != nil {
+			caps = append(caps, assistantwire.CapabilityUIPlacementsV1)
+		}
 		return views.WithPages(caps, id, pages), features
 	})
 	return b
@@ -394,15 +397,19 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		svc.invalidateDevicesList()
 	}
 	keep := func() { h = b.storeHello(h) }
-	keepHello := func() {
-		if svc == nil {
-			keep()
-		} else {
-			svc.refreshToolVisibility(ctx, func() bool { return true }, keep)
+	if svc == nil {
+		keep()
+	} else {
+		svc.refreshToolVisibility(ctx, func() bool { return true }, keep)
+		// Migrate against the merged config before the first request or background loop can use it.
+		migrationCtx, cancel := context.WithTimeout(ctx, bus.HelloTimeout)
+		err := svc.models().MigrateTriageInheritance(migrationCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("migrate inbox triage model inheritance: %w", err)
 		}
-		b.markHelloed()
 	}
-	keepHello()
+	b.markHelloed()
 	// The outbox waits until what follows has reported the manager's state on this connection (its extensions, its
 	// cards): a card's push needs the card, an extension's live update the extension (outbox.go).
 	reported := b.newReport()
@@ -516,7 +523,7 @@ func (b *BusHub) storeHello(h Hello) Hello {
 			}
 			var lo ownConfig
 			if json.Unmarshal(b.legacy, &lo) == nil {
-				h = lo.over(h) // under manager.json's, which a manager that did not start from them lacks
+				h = lo.Over(h) // under manager.json's, which a manager that did not start from them lacks
 			}
 		} else {
 			b.legacy = nil
@@ -534,7 +541,7 @@ func (b *BusHub) storeHello(h Hello) Hello {
 	if err != nil {
 		b.opts.Logf("assistant: %s: %v (the sections it last read are kept until it is fixed)", b.opts.ConfigFile, err)
 	}
-	h = own.over(h)
+	h = own.Over(h)
 	b.mu.Lock()
 	b.hello = h
 	b.mu.Unlock()

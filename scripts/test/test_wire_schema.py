@@ -268,6 +268,14 @@ def prompt_caches():
         yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
 
 
+def plan_snapshots():
+    """(definition, sample) of every plan plan-snapshot expects a plan call's result to carry (#29553)."""
+    for where, c in domain_cases("plan-snapshot"):
+        for i, plan in enumerate(c["expected"]["plan_snapshots"]):
+            if plan is not None:
+                yield "PlanSnapshot", f"{where}.expected.plan_snapshots[{i}]", plan
+
+
 def weekly_reviews():
     """(definition, sample) of every weekly review shape weekly-review pins (#19125)."""
     for where, c in domain_cases("weekly-review"):
@@ -365,6 +373,16 @@ def voice_lint_values():
         yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
 
 
+def ui_placements():
+    for c in cases("ui-placements/wire.json"):
+        for side, members in (
+            ("input", {"layout": "UIPlacementLayout", "recommendation": "UIPlacementRecommendation", "patch": "UIPlacementPatch"}),
+            ("expected", {"receipt": "UIPlacementReceipt", "invalidation": "UIPlacementInvalidation", "rejection": "UIPlacementRejection"}),
+        ):
+            for key, definition in members.items():
+                yield definition, f"{c['name']}.{side}.{key}", c[side][key]
+
+
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "capabilities-catalog.schema.json": capabilities_catalogs,
            "card-actions.schema.json": card_actions,
@@ -385,9 +403,11 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "task-core.schema.json": functools.partial(task_contracts, "task-core"),
            "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
            "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),
+           "plan-snapshot.schema.json": plan_snapshots,
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
+           "ui-placements.schema.json": ui_placements,
            "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}
 
@@ -599,6 +619,15 @@ class WireSchema(unittest.TestCase):
             self.assertGreater(count, 0, fname)
         for fname, doc in docs.items():
             self.assertEqual(sorted(set(doc["$defs"]) - reached[fname]), [], f"{fname}: definitions no sample reaches")
+
+    def test_ui_placement_scope_ids(self):
+        scope = wire_schemas()["ui-placements.schema.json"]["$defs"]["UIPlacementScope"]
+        self.assertEqual(scope["x-id"], "UIPlacementScope")
+        self.assertNotIn("enum", scope)
+        for case in cases("ui-placements/scope-ids.json"):
+            raw = case["input"]
+            with self.subTest(scope=raw):
+                self.assertEqual(re.fullmatch(scope["pattern"], raw) is not None, case["valid"])
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

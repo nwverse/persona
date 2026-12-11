@@ -4,6 +4,10 @@
    screen about 0.2 KB (#7418). The admin UI and the showcase import this file too, so their sources stay in. */
 @source not "../**/*.test.{ts,tsx}";
 @source not "../e2e";
+/* public/ is copied to the build as it is, never read by Tailwind: a vendored script there (agent-embed's
+   tailwindcss.min.js) names every utility Tailwind knows, and scanning it put about 290 unused rules into every
+   page's blocking CSS. */
+@source not "../public";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -664,12 +668,32 @@ body {
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
 :root { --sidebar-inline-menu-size: --spacing(5); }
 @media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Keep the narrow drawer's text clear of the overflow icon. Its touch-hit extension still covers 44px. */
+@media (pointer: coarse) and (width < 64rem) {
+  [data-sidebar-root] { --sidebar-inline-menu-size: --spacing(7); }
+}
 /* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present.
    Both unpinned/single headers (direct child) and drag-wrapped pinned headers (inside [data-direction-drag-handle])
    share the header edge without matching nested rows inside <Collapse>. */
 .sidebar-direction:has(> [data-sidebar-trailing="plain"], > [data-direction-drag-handle] > [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
 .sidebar-direction:has(> [data-sidebar-trailing="menu"], > [data-direction-drag-handle] > [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
 @utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
+:root { --sidebar-disclosure: 20px; --sidebar-persona-orbit: 22px; }
+.sidebar-conversation-disclosure { inline-size: var(--sidebar-disclosure); }
+.sidebar-conversation-children {
+  position: relative;
+  padding-inline-start: calc(var(--sidebar-disclosure) + var(--sidebar-indent));
+}
+.sidebar-conversation-children::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--spacing) * 1.5 + var(--sidebar-disclosure) / 2);
+  border-inline-start: 1px solid var(--line);
+  opacity: .65;
+  pointer-events: none;
+}
+@media (hover: hover) { .sidebar-conversation-children:hover::before { opacity: 1; } }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -760,6 +784,7 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 :root { --selection-fill: var(--comment-pending); }
 .dark { --selection-fill: var(--accent-tint); }
 ::selection { background-color: var(--selection-fill); color: var(--ink); }
+.role-activity::selection, .role-activity :where(*)::selection { background-color: var(--accent-tint); color: var(--ink); }
 /* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
    tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
    badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`
@@ -1126,6 +1151,14 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--mark-color); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] {
+  --mark-color: var(--orange);
+  --mark-spin-size: var(--sidebar-persona-orbit);
+  position: absolute;
+  inset: calc((18px - var(--sidebar-persona-orbit)) / 2);
+  margin: 0;
+  pointer-events: none;
+}
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */
 .state-tally { display: inline-flex; align-items: center; gap: 6px; }

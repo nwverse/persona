@@ -1,4 +1,4 @@
-// Wave 2 (#24036): driver.listHistory for the opencode companion and the in-process plugin host.
+// #24036: driver.listHistory for the opencode companion and the in-process plugin host.
 // Every database is an in-memory synthetic SQLite catalog; no real opencode data or home directory is read.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -332,7 +332,9 @@ test('opencode companion history keeps live ACP sessions when opencode.db cannot
   const started = await n.peer.call('session.start', { cwd: '/work/live-only' })
   assert.equal(started.session.session_id, 'ses_live_1')
 
-  const res = await n.peer.call('sessions.history', { since: new Date(NOW - DAY).toISOString(), limit: 50 })
+  // The SDK's default until is now, exclusive, which leaves out a session updated in this very millisecond: pass an
+  // until just past now (the node always passes one).
+  const res = await n.peer.call('sessions.history', { since: new Date(NOW - DAY).toISOString(), until: new Date(Date.now() + 1).toISOString(), limit: 50 })
   assert.equal(res.complete, false, 'missing database must report complete:false')
   assert.deepEqual(res.rows.map((r) => r.session_id), ['ses_live_1'], 'live ACP sessions must stay visible when opencode.db is unavailable')
 })
@@ -360,7 +362,9 @@ test('opencode companion history reports complete:false and falls back to cached
 
   // Simulate a subsequent SQLite query error during history enumeration.
   failQueries = true
-  const res = await n.peer.call('sessions.history', { since: new Date(NOW - DAY).toISOString(), limit: 50 })
+  // The SDK's default until is now, exclusive, which leaves out a session updated in this very millisecond: pass an
+  // until just past now (the node always passes one).
+  const res = await n.peer.call('sessions.history', { since: new Date(NOW - DAY).toISOString(), until: new Date(Date.now() + 1).toISOString(), limit: 50 })
   assert.equal(res.complete, false, 'DB query failure must report complete:false')
   const ids = new Set(res.rows.map((r) => r.session_id))
   assert.ok(ids.has('cached_disk_1'), 'DB query failure must degrade to cached disk rows')

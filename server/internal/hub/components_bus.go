@@ -22,11 +22,12 @@ func (h *Hub) componentHello(ctx context.Context, c *busConn, params json.RawMes
 	if err := json.Unmarshal(params, &info); err != nil {
 		return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 	}
-	if info.ID != c.ident.ID {
-		return c.refuse(h, fmt.Errorf("manager.hello says %q but the token is %q's", clip(info.ID, 64), c.ident.ID))
+	id := string(info.ID)
+	if id != c.ident.ID {
+		return c.refuse(h, fmt.Errorf("manager.hello says %q but the token is %q's", clip(id, 64), c.ident.ID))
 	}
-	if info.ID == h.devicesOwner() {
-		return nil, &rpc.Error{Code: bus.CodeWrongIdentity, Message: "devices_owner requires a manager identity"}
+	if field := h.cfg.fixedManagerRole(id); field != "" {
+		return nil, &rpc.Error{Code: bus.CodeWrongIdentity, Message: fmt.Sprintf("%s requires a manager identity", field)}
 	}
 	if len(info.Prefixes) > 0 {
 		extAPIs := h.extReport().APIs

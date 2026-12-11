@@ -197,6 +197,10 @@ type syncBinding struct {
 	OutageSince     time.Time                `json:"outage_since,omitzero"`
 	FullSync        connectorwire.SyncHealth `json:"full_sync,omitzero"`
 	IncrementalSync connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
+	// FullFailed and IncrementalFailed are the steps behind the active failure of FullSync and IncrementalSync that no
+	// run has read to their end since (failedSteps).
+	FullFailed        []string `json:"full_failed,omitempty"`
+	IncrementalFailed []string `json:"incremental_failed,omitempty"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
 	BackfillVersion int `json:"backfill_version,omitempty"`
 	// LinksBackfillVersion records the highest completed one-time dropped-links remediation version (linksBackfillVersion).
@@ -215,6 +219,10 @@ type syncBinding struct {
 	AuthMode        string    `json:"auth_mode,omitempty"`
 	AuthInterval    int       `json:"auth_interval,omitempty"`
 	AuthExpiresAt   time.Time `json:"auth_expires_at,omitzero"`
+	// A meeting's device authorization of the owner (meeting_grant.go, key ownerAskKey): the page the owner opens,
+	// sealed, and whose authorization it is, so a restarted hub polls the same one and a card already sent still works.
+	AuthLinkEnc string `json:"auth_link_enc,omitempty"`
+	AuthOwner   string `json:"auth_owner,omitempty"`
 }
 
 // pending says whether b is an authorization under way rather than a binding.
@@ -368,6 +376,15 @@ type Service struct {
 	auth     larksyncwire.UserAuth
 
 	lastPrune time.Time
+
+	// ownerAsk is the meetings' authorization of the owner this hub polls (meeting_grant.go), nil when none.
+	ownerMu  sync.Mutex
+	ownerAsk *ownerAsk
+	ownerSeq int
+	// ownerPoll replaces the wait between polls of the owner's device authorization (tests); ownerJoined runs when a
+	// meeting has joined the authorization under way and the lock is let go (tests).
+	ownerPoll   time.Duration
+	ownerJoined func()
 }
 
 // NewService constructs a Lark user sync service over host.
@@ -537,6 +554,8 @@ func (st syncState) clone() syncState {
 		out.bindings[i].GrantedScopes = slices.Clone(st.bindings[i].GrantedScopes)
 		out.bindings[i].SkippedScopes = slices.Clone(st.bindings[i].SkippedScopes)
 		out.bindings[i].RemindedDays = slices.Clone(st.bindings[i].RemindedDays)
+		out.bindings[i].FullFailed = slices.Clone(st.bindings[i].FullFailed)
+		out.bindings[i].IncrementalFailed = slices.Clone(st.bindings[i].IncrementalFailed)
 	}
 	out.accounts = slices.Clone(st.accounts)
 	if r := st.prefs.PrimaryRegistration; r != nil {

@@ -1722,7 +1722,7 @@ extension AssistantSidebar {
     /// the open conversation's row is.
     @ViewBuilder private var tabPlaceRows: some View {
         if let shell {
-            let places = ShellTabBar.Item.places(messages: MessagesPreference.shared.shows)
+            let places = ShellTabBar.Item.places(messages: ShellTabBar.showsMessages(on: model))
             ForEach(places.filter { $0 != .more }, id: \.self) { item in
                 placeRow(item, shell: shell)
             }
@@ -1997,12 +1997,12 @@ extension AssistantSidebar {
     // MARK: Conversations
 
     @ViewBuilder private func conversations(_ all: [Session], archived: Int) -> some View {
-        let main = model.assistantMain
         // The leader conversations are the Directions group, in the hub's order, under each direction's name
         // (docs/assistant/unified-entry.md "Leader conversations"); then Recent, the newest few of the other chats,
-        // whoever opened them (#4873, #5195); everything else is one tap away in All Chats (#4331).
-        let directions = AssistantSidebarGroups.directions(
-            all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
+        // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
+        // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen)
+        let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
             let canReorderDirections = directions.count > 1
@@ -2028,11 +2028,10 @@ extension AssistantSidebar {
             }
             .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
-        let sections = AssistantSidebarGroups.sections(all, leaders: model.assistantLeaders, main: main,
-                                                       background: model.assistantConfig?.backgroundSupervisor,
-                                                       tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats,
-                                                       order: model.conversationOrder, open: attentionOpen)
-        waitingSection(sections)
+        let sections = chats.sections
+        // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
+        // and this section put the sidebar and the shell over their stack ceilings (`MainPagesStackTests`).
+        waitingSection(sections).stackSegment()
         if !sections.recent.isEmpty || sections.foldAt == .recent {
             recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil)
         }
@@ -2193,40 +2192,9 @@ extension AssistantSidebar {
             heading(AssistantSidebarGroups.Attention.waitingTitle) { EmptyView() }
             ForEach(sections.waiting) { row($0) }
             if sections.foldAt == .waiting {
-                attentionFoldRow(sections.folded)
+                AttentionFoldRow(folded: sections.folded, open: $attentionOpen)
             }
         }
-    }
-
-    /// The limit's row: how many it folds away and of which kinds; open, Show Less in the same place. It looks like
-    /// View All Chats (`viewAllChatsRow`): the words, then the disclosure chevron, turned around while the rest shows; the
-    /// whole row is the button, at least `Theme.Sidebar.row` (44 pt) tall.
-    private func attentionFoldRow(_ folded: [AssistantSidebarGroups.Attention: Int]) -> some View {
-        Button {
-            withAnimation(Theme.Motion.state) { attentionOpen.toggle() }
-            Haptics.tap()
-        } label: {
-            HStack(spacing: Theme.Space.xxs) {
-                Text(attentionOpen ? String(localized: "Show Less") : AssistantSidebarGroups.Attention.foldedText(folded))
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(Color.secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                ThemedIcon(Theme.Icon.disclosure)
-                    .font(Theme.Font.captionStrong)
-                    .foregroundStyle(Color.secondary)
-                    .rotationEffect(.degrees(attentionOpen ? 180 : 0))
-                    .accessibilityHidden(true)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Sidebar.rowPadding)
-            .scaledFrame(minHeight: Theme.Sidebar.row)
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(attentionOpen ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]"))
-        .accessibilityIdentifier("sidebar-attention-fold")
     }
 
     /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
@@ -2269,7 +2237,7 @@ extension AssistantSidebar {
             ForEach(recent) { row($0, among: shown) }
                 .onMove { model.moveConversation(in: shown, from: $0, to: $1) }
             if let fold {
-                attentionFoldRow(fold)
+                AttentionFoldRow(folded: fold, open: $attentionOpen)
             }
         }
     }
@@ -2729,6 +2697,43 @@ struct ConversationMark: View {
     }
 }
 
+/// The attention limit's row (#28606): how many it folds away and of which kinds; open, Show Less in the same place. It
+/// looks like View All Chats (`viewAllChatsRow`): the words, then the disclosure chevron, turned around while the rest
+/// shows; the whole row is the button, at least `Theme.Sidebar.row` (44 pt) tall. A view of its own (#28975): in the
+/// sidebar's list chain it holds only its two values, where its modifiers made every slot of the chain larger.
+private struct AttentionFoldRow: View {
+    let folded: [AssistantSidebarGroups.Attention: Int]
+    @Binding var open: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(Theme.Motion.state) { open.toggle() }
+            Haptics.tap()
+        } label: {
+            HStack(spacing: Theme.Space.xxs) {
+                Text(open ? String(localized: "Show Less") : AssistantSidebarGroups.Attention.foldedText(folded))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(Color.secondary)
+                    .rotationEffect(.degrees(open ? 180 : 0))
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]"))
+        .accessibilityIdentifier("sidebar-attention-fold")
+    }
+}
+
 /// The sidebar's conversations by day, newest first: Today, Yesterday, Previous 7 Days, Earlier (and those without a time).
 nonisolated extension AssistantSidebarGroups.Attention {
     /// Waiting for You's heading (the running and unread chats have none: they stay in Recent).
@@ -2890,6 +2895,29 @@ nonisolated enum AssistantSidebarGroups {
                 && (withTasks || ($0.sessionID != background && AutoConversations.source(of: $0, tasks: tasks) != .task))
         }
         return ConversationOrder.sorted(newestFirst(rest), by: order)
+    }
+
+    /// The sidebar's Persona chats as it lists them (#28723): Directions, then Waiting for You and Recent (`sections`),
+    /// then the rest of Recent's list (`ordered`, All Chats' only). The sidebar draws Directions, Waiting for You and
+    /// Recent from it, and Forward To lists Persona's chats by it.
+    struct Chats {
+        var directions: [DirectionEntry]
+        var sections: Sections
+        var rest: [Session]
+    }
+
+    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
+    /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
+        let main = model.assistantMain
+        let background = model.assistantConfig?.backgroundSupervisor
+        let drawn = Self.sections(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                                  withTasks: model.recentTaskChats, order: model.conversationOrder, open: open)
+        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
+        let list = ordered(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                           withTasks: model.recentTaskChats, order: model.conversationOrder)
+        return Chats(directions: directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections),
+                     sections: drawn, rest: list.filter { !shown.contains($0.sessionID) })
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).

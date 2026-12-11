@@ -54,6 +54,10 @@ func (v CaptureChatID) String() string { return string(v) }
 // store pagination state, live card message identity, and recover active captures across restarts.
 // Apps do not read it, so its changes raise no live-view revision.
 type MeetingCapture struct {
+	// Participants is who the meeting platform says joined, by name: meeting rooms, the bot and people only called
+	// are left out; empty when it said nothing. The minutes list them as the attendees (#28751).
+	Participants []string `json:"participants,omitempty"`
+
 	Kind          CaptureKind      `json:"kind"`
 	MeetingID     CaptureMeetingID `json:"meeting_id,omitempty"`
 	MeetingNo     string           `json:"meeting_no,omitempty"`
@@ -62,6 +66,9 @@ type MeetingCapture struct {
 	JoinedAt      time.Time        `json:"joined_at,omitzero"`
 	CardMessageID CaptureCardID    `json:"card_message_id,omitempty"`
 	CardChatID    CaptureChatID    `json:"card_chat_id,omitempty"`
+	// OwnerAskedAt is when the owner was sent the card that authorizes hearing this meeting as them (meetingbot
+	// owner_identity.go): one card a meeting, also across a restart.
+	OwnerAskedAt time.Time `json:"owner_asked_at,omitzero"`
 }
 
 // CaptureLiveSnapshot is a read-only snapshot of an online meeting's live notes, shared material,
@@ -133,8 +140,13 @@ type SpeakUnavailable string
 // captions.
 const SpeakRealtimeRefused SpeakUnavailable = "realtime_refused"
 
+// SpeakVoiceOutdated: the hub's voice extension is too old to talk in a meeting (#28665): its call announced no
+// continuous meeting mode (feature meeting_duplex), so the bot hears the meeting and transcribes it but cannot answer
+// aloud until the extension is updated. The live audio keeps coming.
+const SpeakVoiceOutdated SpeakUnavailable = "voice_outdated"
+
 // Valid reports whether u is a reason this build knows.
-func (u SpeakUnavailable) Valid() bool { return u == SpeakRealtimeRefused }
+func (u SpeakUnavailable) Valid() bool { return u == SpeakRealtimeRefused || u == SpeakVoiceOutdated }
 
 // CaptureReady is the payload of the audio feed's "ready" event.
 type CaptureReady struct {
