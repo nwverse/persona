@@ -34,11 +34,11 @@ final class CallAvatarVideoTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    private func launch() throws -> XCUIApplication {
+    private func launch(largest: Bool = false) throws -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + (try hub).addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-AppleLanguages", "(zh-Hans)", "-UIPreferredContentSizeCategoryName",
-                               "UICTContentSizeCategoryL"] + Self.main
+                               largest ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"] + Self.main
         app.launchPinned()
         let board = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         for label in ["允许", "Allow"] where board.buttons[label].waitForExistence(timeout: 2) { // i18n-ignore: the system's own button
@@ -249,6 +249,22 @@ final class CallAvatarVideoTests: XCTestCase {
         again.buttons["call-end"].tap()
         XCTAssertTrue(element(again, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
         again.terminate()
+    }
+
+    /// At the largest text size the avatar's video keeps its place and Show Avatar its round button beside Minimize.
+    @MainActor func testTheAvatarAtTheLargestTextSize() throws {
+        let hub = try hub
+        try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")
+        let app = try launch(largest: true)
+        call(app)
+        let toggle = element(app, "call-avatar-switch")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10) && toggle.isHittable, "no Show Avatar\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(toggle.frame.width, 44)
+        XCTAssertTrue(wait(for: .idle, app), "no idle face at the largest text size")
+        shot("avatar-ax", app)
+        app.buttons["call-end"].tap()
+        XCTAssertTrue(element(app, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
+        app.terminate()
     }
 
     /// An extension without an avatar (an older hub): the start still offers it, nothing new happens: no Show Avatar, the
