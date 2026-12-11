@@ -4187,7 +4187,7 @@ struct Index {
       if (kind === 'persona' && this.look.sidebarConversationTreeEnabled) {
         SidebarDirectionEntry({ model: this.model, tree: this.sidebarDirectionTree, home: 'main', label: this.spaceTitle(kind),
           selected: this.drawerPlaceSelected(kind), onActivate: () => { if (this.drawerAcceptsTap()) this.openSpace(kind); },
-          onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: this.spaceRowLabel(kind) })
+          onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: () => { this.spaceRowLabel(kind); } })
       } else this.spaceRowLabel(kind)
     }.borderRadius(10).backgroundColor(this.drawerPlaceSelected(kind) ? this.wide() ? Colors.control : Colors.phoneDrawerSelection : Color.Transparent)
       .selectable(this.wide()).selected(this.wide() && this.drawerPlaceSelected(kind))
@@ -4690,7 +4690,7 @@ struct Index {
     SidebarDirectionEntry({ model: this.model, tree: this.sidebarDirectionTree, row: binding.value,
       home: prefix === 'spaces.direction.' ? 'pinned' : 'conversation', label: this.drawerRowLabel(binding.value),
       onActivate: () => { if (this.drawerAcceptsTap()) this.openPickedChat(binding.value); },
-      onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: this.drawerChatLabel(binding, prefix) })
+      onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: () => { this.drawerChatLabel(binding, prefix); } })
   }
   @Builder drawerChat(binding: BoundRow<ResourceRow>, prefix: string) {
     if (this.matchesDrawer(binding.value.title)) {
@@ -4734,7 +4734,7 @@ struct Index {
   @Builder private wideSidebarChat(binding: BoundRow<ResourceRow>) {
     SidebarDirectionEntry({ model: this.model, tree: this.sidebarDirectionTree, home: 'conversation', row: binding.value,
       selected: this.isConversationSelected(binding.value), onActivate: () => this.openRow(binding.value),
-      onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: this.wideSidebarChatLabel(binding),
+      onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: () => { this.wideSidebarChatLabel(binding); },
       onHeaderVisibility: (visible: boolean, ratio: number) => { this.rowVisibility.set(this.model.scope() + this.model.target(binding.value), visible ? ratio : 0); if (this.model.target() === this.model.target(binding.value)) this.visibilityEpoch++; } })
   }
   @Builder personaList() {

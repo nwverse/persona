@@ -56,9 +56,9 @@ export struct SidebarDirectionEntry {
   @Event onHeaderVisibility: (visible: boolean, ratio: number) => void = () => {};
   @BuilderParam content: () => void;
 
-  @Computed get id(): string { return this.row ? this.row.session || this.row.id : this.model.mainId; }
-  @Computed get node(): DirectionNode | undefined { return this.tree.node(this.home, this.id); }
-  @Computed get enabled(): boolean {
+  @Computed get homeId(): string { return this.row ? this.row.session || this.row.id : this.model.mainId; }
+  @Computed get node(): DirectionNode | undefined { return this.tree.node(this.home, this.homeId); }
+  @Computed get showsBranch(): boolean {
     return this.home === 'pinned' ? this.node !== undefined : this.tree.sidebarConversationTreesEnabled();
   }
   @Computed get chat(): ResourceRow | undefined { return this.row || this.model.mainActivityRow(); }
@@ -106,20 +106,20 @@ export struct SidebarDirectionEntry {
           .accessibilityText(this.label || this.row?.title || tr('main_chat'))
           .accessibilitySelected(this.selected)
           .onClick(() => this.onActivate())
-        if (this.enabled) {
+        if (this.showsBranch) {
           DirectionBranchStatus({ node: this.node, running: this.running, attentionCount: this.attention })
           DirectionBranchControl({
             node: this.node,
-            expanded: this.tree.isExpanded(this.home, this.id),
-            onToggle: () => this.tree.toggle(this.home, this.id)
+            expanded: this.tree.isExpanded(this.home, this.homeId),
+            onToggle: () => this.tree.toggle(this.home, this.homeId)
           })
         }
       }
       .width('100%')
-      .padding({ right: this.enabled ? Tokens.spaceS : 0 })
+      .padding({ right: this.showsBranch ? Tokens.spaceS : 0 })
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.onHeaderVisibility(visible, ratio))
       .onDisAppear(() => this.onHeaderVisibility(false, 0))
-      if (this.enabled && this.tree.isExpanded(this.home, this.id)) {
+      if (this.showsBranch && this.tree.isExpanded(this.home, this.homeId)) {
         DirectionBranchContents({
           node: this.node,
           singleAgentShortcut: this.home === 'conversation',
