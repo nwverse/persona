@@ -15,6 +15,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
@@ -1925,7 +1926,7 @@ func redacted(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 		}
 		vals := make(map[string]string, len(r.Values))
 		for k, v := range r.Values {
-			if secret[k] || secretName.MatchString(k) {
+			if secret[k] || cardanswer.SecretName(k) {
 				v = redactedValue
 			}
 			vals[k] = v
@@ -1945,7 +1946,7 @@ func redacted(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 		content := make(map[string]any, len(r.Content))
 		for k, v := range r.Content {
 			p := schema.Properties[k]
-			if p.Format == "password" || p.WriteOnly || secretName.MatchString(k) {
+			if p.Format == "password" || p.WriteOnly || cardanswer.SecretName(k) {
 				v = redactedValue
 			}
 			content[k] = v
