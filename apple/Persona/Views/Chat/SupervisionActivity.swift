@@ -317,10 +317,13 @@ nonisolated final class SupervisionActivity: Sendable {
         return parts.count == 1 && url.query == nil ? host + "/" + last : host + "/…/" + last
     }
 
+    private static let linksMemo = TextMemo<String>(limit: 128)
+
     /// Bare web addresses written as Markdown links with short labels; lines of code and written links stay as they are.
+    /// Memoized: a row's `body` asks for it on every redraw.
     static func shortLinks(_ md: String) -> String {
         guard md.contains("://") else { return md }
-        return md.components(separatedBy: "\n").map { line in
+        return linksMemo(md) { md in md.components(separatedBy: "\n").map { line in
             if line.hasPrefix("    ") || line.hasPrefix("\t") || line.contains("`") { return line }
             var out = ""
             var cursor = line.startIndex
@@ -337,7 +340,7 @@ nonisolated final class SupervisionActivity: Sendable {
                 cursor = line.index(range.lowerBound, offsetBy: href.count)
             }
             return out + line[cursor...]
-        }.joined(separator: "\n")
+        }.joined(separator: "\n") }
     }
 
     private struct SectionStart {
