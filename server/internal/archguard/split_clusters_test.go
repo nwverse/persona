@@ -25,7 +25,7 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
-	{"assistant", "assistant/chatsearch", []string{"search_text"}, nil},
+	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
@@ -244,7 +244,14 @@ var movedClusters = []struct {
 	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
 	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
 	// calls) and todo_board_contract.go stay in the root and match no prefix.
-	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
+	// Its read views (the second part of step 2): a to-do's causal trace and journey with the adaptive visual's route,
+	// and the merge train's queue view. taskworkspace_wire.go (the Host, a to-do and the merge train's to-dos as the
+	// views read them, the merge train's observation times and entries, and the forwarders todos.go,
+	// todo_view_routes.go, modules_task_workspace_orchestration.go and conversation_topics_todo_worker.go call) is the
+	// root's side and matches no prefix; the root's integration tests keep their files' names. The rest of step 2's
+	// second part (the topology writes and ops, the write conflicts, the decision batches, the reorganize and the
+	// module's governance and orchestration ports) stays in the root.
+	{"assistant", "assistant/task/workspace", []string{"todo_board_projection", "todo_causal_trace", "todo_mergetrain_wiring"}, nil},
 	// The execution gates' rules that read no to-do (#7891; step 3 of the move plan on #19908): the shared blockers, a
 	// PR reference's normal form, the blocked_by_pr list, the order of resolutions and the delivery gate over a task's
 	// target repositories. gates_wire.go (projectRepoGate, the gate states' root names and the forwarders the files of
@@ -259,6 +266,70 @@ var movedClusters = []struct {
 	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
 	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
 	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
+	// The notify decision gate (#7891): which notify_user and phone_notify calls may ring the phone, under push
+	// grading too, the internal schedule callers, phone_notify's gate arguments and its held answer. notifygate_wire.go
+	// (the Host, the owner quotes' bookkeeping on the notifications book, and the forwarders fleet_tools.go and
+	// tools.go call) matches no prefix; the root's integration tests keep their file's name.
+	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
+	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
+	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
+	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
+	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
+	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
+	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
+	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
+	// file's name.
+	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
+	// The supervision's routine digest policy (#7891, #24025; the first part of step 5 of the move plan on #19908): the
+	// settings that make the policy, the small model's fail-open urgency verdict, a to-do's P0 priority and when the
+	// pending notices are due. supervision_wire.go (the Host, the policy's record, a supervision signal as the policy
+	// reads it, the pending priority refresh under the supervise book's lock, and the forwarders the digest, its gate,
+	// the signals, the dedup and the settings call) is the root's side and matches no prefix; the root's integration
+	// tests keep their files' names.
+	// The rest of step 5 (the gate, the batch, the signals, the dedup, the duplicates, the queue and the review
+	// delivery) stays in the root.
+	{"assistant", "assistant/task/supervision", []string{"supervise_digest_policy"}, nil},
+	// Smart Categories (#7891, #21001; step 8 of the move plan on #19908, its first PR): the to-do categories'
+	// catalog, the rules that file a to-do after each committed change, the opt-in model queue and the owner's
+	// category routes. The component exports Todo, the to-do as its rules read it, and the root keeps its own Todo,
+	// so the row lists the cluster's names. todocategories_wire.go (the Host, the signals a to-do's rules match, the
+	// categories the to-do lists show and the forwarders the files of #19908's lane call) matches neither prefix; the
+	// root's integration tests keep their file's name. The Personal To-dos port and the Reminders import stay in the
+	// root.
+	{"assistant", "assistant/todo/categories", []string{"todo_categories", "todo_category_"}, []string{
+		"todoCategoryBook", "todoCategoryJob", "todoCategoryStore", "todoCategorySettings", "todoCategorySignals",
+		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
+		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
+		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
+	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
+	// read, checked and laid over the hello, with the project review's section. managerjson_wire.go (the root's names
+	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
+	// through BusHub or the Service keep ownconfig_test.go.
+	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
+	// The transcription for extensions (#7891, #8485): an extension's own audio on the chosen contribution's replay,
+	// its jobs, and the job dial the meetings and dictation use too. exttranscribe_wire.go (the Host, the aliases of the
+	// Service's two fields' types, and the forwarders bus.go, dictation_socket.go and recording_host.go call) matches no
+	// prefix; the root's integration tests keep their file's name. The prefixes are the moved files' whole names rather
+	// than "meeting_transcribe", which names no cluster of its own.
+	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
+		"meeting_transcribe_job"}, nil},
+	// The workout uploads (#7891): the phone's report of a finished workout, its checks, the report task in the Health
+	// space with its receipt, and the strength report's prompt assembled when the task runs. healthworkouts_wire.go
+	// (the accessor, the Host and the routes' forwarder service.go calls) matches no prefix, and health_layer.go (the
+	// Health module's adapter) stays in the root; the root's integration tests keep their file's name.
+	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
+	// The secret cards (#7891): the password card, whose commands the target computer's node runs with the password the
+	// user typed, and the 1Password store's one approved write of sealed fields. secrets_wire.go (the Host, the alias of
+	// the approved writes the Service keeps, the password card's wait the root's tests shorten, and the forwarders
+	// tools.go, fleet_tools.go, fleet_ix.go and fleet_routes.go call) matches neither prefix; the root's integration
+	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
+	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
+	// The built-in manager's own database (#7891): where it runs, the provisioning of its database, the one move of its
+	// data with the free-space check, the share a manager on the hub's database holds and drop-shared-tables' drop, a
+	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
+	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
+	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

@@ -34,7 +34,6 @@ import persona.core.contracts.ServerEvent
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
-import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
@@ -91,7 +90,7 @@ class SavedPromptsHostTest {
                         object : UIPlacementEditor {
                             override val state = MutableStateFlow(UIPlacementEditorState())
                             override fun refresh() = Unit
-                            override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit) = error("Unexpected edit")
+                            override suspend fun edit(preview: UIPlacementSnapshot, change: persona.core.contracts.UIPlacementEdit) = error("Unexpected edit")
                         }
                     }) {
                         Column { LocalSavedPrompts.current.forEach { Text(it.name) } }

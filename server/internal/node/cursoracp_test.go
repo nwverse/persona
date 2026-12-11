@@ -800,7 +800,9 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	n, _ := testNode(t)
 	n.home = home
 	n.logger = log.New(io.Discard, "", 0)
-	runtimeSock := filepath.Join(t.TempDir(), "runtime.sock")
+	// shortTempDir: a unix socket path has a length limit (108 bytes on Linux), which a long test name under t.TempDir()
+	// passes.
+	runtimeSock := filepath.Join(shortTempDir(t), "runtime.sock")
 	n.setCursorHistory(false)
 
 	var askedMu sync.Mutex

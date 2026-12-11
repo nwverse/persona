@@ -1,4 +1,8 @@
 import BeautifulUI
+#if os(iOS)
+import PersonaModuleAPI
+#endif
+import PersonaWire
 import SwiftUI
 import UIKit
 
@@ -48,6 +52,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// The iPhone's 「+」 opens the composer's panel (`AttachSheet`, a half-height system sheet), given where the button is
     /// in the window, and touched and held, the menu of `attach` (#3225); nil: a tap opens the menu of `attach`.
     var openAttach: ((CGRect) -> Void)? = nil
+    @Environment(\.composerPlacement) private var placement
     /// Glow While Replying (`ComposerGlow`): the band around the bar while the assistant's reply is being written. Drawn
     /// inside the bar's animations so it follows the surface when the line grows into the card.
     var glows = false
@@ -102,7 +107,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// while the page is up. A focus binding does not reach into a sheet, so the page keeps its own.
     @State private var pageFocusRequest = 0
 
-    private var offersEnlarge: Bool {
+    private var offersEnlarge: Bool { visibility(.expand) == .pinned && canEnlarge }
+
+    private var canEnlarge: Bool {
         ComposerGrowth.showsExpandButton(text: text, focused: focused.wrappedValue, textHeight: textHeight, lineHeight: lineHeight, maximumLines: maximumLines)
     }
 
@@ -180,6 +187,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     private var expanded: Bool { presentation == .card }
 
     private var showsMic: Bool {
+        #if os(iOS)
+        guard visibility(.dictation) == .pinned else { return false }
+        #endif
         if expanded || voice == nil { return true }
         if stop != nil { return false }
         #if os(iOS)
@@ -245,7 +255,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 #endif
             }
             HStack(spacing: Theme.Space.xs) {
-                if expanded, let modesTitle {
+                if expanded, showsModel, let modesTitle {
                     ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, modes: modes)
                 }
                 // While the agent works, voice and stop share the line and dictation waits in the card's row.
@@ -586,11 +596,56 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     }
     #endif
 
+    private var showsModel: Bool {
+        #if os(iOS)
+        visibility(.model) == .pinned
+        #else
+        true
+        #endif
+    }
+
+    #if os(iOS)
+    private func visibility(_ action: ComposerActionPlacement) -> UIPlacementVisibility {
+        placement?.deviceVisibility(of: action.id) ?? action.defaultVisibility
+    }
+
+    @ViewBuilder private var moreTools: some View {
+        if visibility(.openAttachments) == .more, let openAttach {
+            Button { openAttach(plusFrame.rect) } label: {
+                Label("Add photo or file", systemImage: Theme.Icon.add)
+            }
+        }
+        if visibility(.model) == .more, modesTitle != nil {
+            Menu { modes() } label: { Label("Model and thinking effort", systemImage: Theme.Icon.effort) }
+        }
+        if visibility(.dictation) == .more {
+            Button(action: micTapped) { Label("Dictate", systemImage: Theme.Icon.dictate) }
+        }
+        if visibility(.expand) == .more, canEnlarge {
+            Button(action: enlarge) { Label("Expand the message box", systemImage: Theme.Icon.expandMessage) }
+        }
+    }
+    #endif
+
     @ViewBuilder private var plus: some View {
         #if os(iOS)
-        if let openAttach {
+        if visibility(.openAttachments) != .pinned {
+            Menu {
+                moreTools
+                attach()
+            } label: {
+                plusFace(Theme.Icon.more)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel("More Composer Tools")
+            .accessibilityIdentifier("shell-composer-more")
+        } else if let openAttach {
             // A tap opens the panel; touch and hold opens the menu (Safari's tabs button, Mail's compose button).
-            Menu { attach() } label: { plusFace } primaryAction: { openAttach(plusFrame.rect) }
+            Menu {
+                attach()
+                moreTools
+            } label: { plusFace() } primaryAction: { openAttach(plusFrame.rect) }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { [plusFrame] in plusFrame.rect = $0 } // perf-ok: kept unobserved (`WindowFrame`), read on a tap
@@ -605,15 +660,20 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     }
 
     private var plusMenu: some View {
-        Menu { attach() } label: { plusFace }
+        Menu {
+            attach()
+            #if os(iOS)
+            moreTools
+            #endif
+        } label: { plusFace() }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .accessibilityLabel("Add photo or file")
             .accessibilityIdentifier("shell-composer-add")
     }
 
-    private var plusFace: some View {
-        ThemedIcon(Theme.Icon.add)
+    private func plusFace(_ symbol: String = Theme.Icon.add) -> some View {
+        ThemedIcon(symbol)
             .font(Theme.Font.title)
             .fontWeight(.regular)
             .foregroundStyle(ink)
@@ -1183,3 +1243,7 @@ private struct DictationBarOrder: Hashable {
     var barOn: Bool
 }
 #endif
+
+extension EnvironmentValues {
+    @Entry var composerPlacement: UIPlacementProjection? = nil
+}

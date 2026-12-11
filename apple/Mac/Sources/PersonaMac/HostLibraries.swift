@@ -1,3 +1,4 @@
+import PersonaWire
 import AppKit
 import Foundation
 import LoomCore
@@ -99,8 +100,11 @@ final class HostLibraries {
             }
             Task { @MainActor in
                 if generation == controller.savedPrompts.generation {
-                    if choice == "retry" { controller.savedPrompts.retry() }
-                    else { await controller.savedPrompts.edit(id, choice: choice, generation: generation) }
+                    switch choice {
+                    case "retry": controller.savedPrompts.retry()
+                    case "restoreAll": await controller.savedPrompts.placements.restoreDefaults(in: SavedPromptPlacement.region.id)
+                    default: await controller.savedPrompts.edit(id, choice: choice, generation: generation)
+                    }
                 }
                 call.reply(.null)
             }

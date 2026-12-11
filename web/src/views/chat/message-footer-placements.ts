@@ -19,6 +19,13 @@ export const MESSAGE_FOOTER_ENTRY_IDS = [
   "core/message.share-image",
   "core/message.star",
   "core/message.save-as-prompt",
+  "core/message.edit",
+  "core/message.select-text",
+  "core/message.scroll-to-top",
+  "core/message.use-as-context",
+  "core/message.rewind-conversation",
+  "core/message.rewind-code",
+  "core/message.delete",
 ] as const satisfies readonly WebUIPlacementEntryID[];
 
 export type MessageFooterEntryID = (typeof MESSAGE_FOOTER_ENTRY_IDS)[number];
@@ -34,6 +41,13 @@ export const MESSAGE_FOOTER_DEFAULTS: Readonly<Record<MessageFooterEntryID, UIPl
   "core/message.share-image": "more",
   "core/message.star": "more",
   "core/message.save-as-prompt": "more",
+  "core/message.edit": "pinned",
+  "core/message.select-text": "more",
+  "core/message.scroll-to-top": "pinned",
+  "core/message.use-as-context": "more",
+  "core/message.rewind-conversation": "more",
+  "core/message.rewind-code": "more",
+  "core/message.delete": "more",
 };
 
 export const messageFooterPlacementBinding = {
@@ -44,6 +58,8 @@ export const messageFooterPlacementBinding = {
 export interface ResolvedMessageFooterPlacements {
   /** True when `core/message.footer` has live adopted Web placements; false preserves legacy defaults 1:1. */
   live: boolean;
+  /** Entry IDs explicitly adopted in the projected Web bucket (absent entries keep bundled pre-Phase-4 defaults). */
+  adopted: ReadonlySet<MessageFooterEntryID>;
   visibility: Readonly<Record<MessageFooterEntryID, UIPlacementVisibility>>;
   order: readonly MessageFooterEntryID[];
   pinned: readonly MessageFooterEntryID[];
@@ -51,9 +67,11 @@ export interface ResolvedMessageFooterPlacements {
 }
 
 const KNOWN_IDS = new Set<string>(MESSAGE_FOOTER_ENTRY_IDS);
+const EMPTY_ADOPTED: ReadonlySet<MessageFooterEntryID> = new Set();
 
 const BUNDLED_FALLBACK: ResolvedMessageFooterPlacements = {
   live: false,
+  adopted: EMPTY_ADOPTED,
   visibility: MESSAGE_FOOTER_DEFAULTS,
   order: MESSAGE_FOOTER_ENTRY_IDS,
   pinned: MESSAGE_FOOTER_ENTRY_IDS.filter((id) => MESSAGE_FOOTER_DEFAULTS[id] === "pinned"),
@@ -112,16 +130,19 @@ export function resolveMessageFooterPlacements(
   const visibility = { ...MESSAGE_FOOTER_DEFAULTS };
   for (const [id, vis] of liveById) visibility[id] = vis;
 
+  const adopted = new Set<MessageFooterEntryID>(liveOrder);
   const limit = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
   const pinned: MessageFooterEntryID[] = [];
   const overflowedPinned: MessageFooterEntryID[] = [];
   const explicitMore: MessageFooterEntryID[] = [];
+  let adoptedPinnedCount = 0;
 
   for (const id of order) {
     const vis = visibility[id];
     if (vis === "pinned") {
-      if (limit === undefined || pinned.length < limit) {
+      if (!adopted.has(id) || limit === undefined || adoptedPinnedCount < limit) {
         pinned.push(id);
+        if (adopted.has(id)) adoptedPinnedCount += 1;
       } else {
         visibility[id] = "more";
         overflowedPinned.push(id);
@@ -133,6 +154,7 @@ export function resolveMessageFooterPlacements(
 
   return {
     live: true,
+    adopted,
     visibility,
     order,
     pinned,

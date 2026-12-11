@@ -89,7 +89,9 @@ async function show(item: FeedItem, todos: Todo[], sessions: Session[]) {
 
 describe("hand-off cards", () => {
   it("shows matched roles and Agents before sessions arrive and keeps only the Agent labels when Labs is off", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ manager: BUILTIN_MANAGER, conversations: [], collaboration_roles: true })));
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => Response.json(new URL(input, "http://localhost").pathname.endsWith("/model-roles")
+      ? { revision: 1, roles: { dev: { display_name: "Developer", launcher: "claude" }, review: { display_name: "Reviewer", launcher: "codex" } } }
+      : { manager: BUILTIN_MANAGER, conversations: [], collaboration_roles: true })));
     await act(async () => { await refreshAssistant(); });
     const plan: TaskPlan = {
       id: "role-dispatch", conversation, state: "started",
@@ -112,7 +114,7 @@ describe("hand-off cards", () => {
     ]} />));
     await settle();
     const bindings = () => cards().map((card) => card.querySelector("[data-handoff-binding]")?.textContent);
-    expect(bindings()).toEqual(["@Development · Claude Code", "@review · Codex", "Codex", "@writing · Claude Code"]);
+    expect(bindings()).toEqual(["@Development · Claude Code", "@Reviewer · Codex", "Codex", "@writing · Claude Code"]);
     await act(async () => patchAssistant({ collaboration_roles: false }));
     expect(bindings()).toEqual(["Claude Code", "Codex", "Codex", "Claude Code"]);
   });

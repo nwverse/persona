@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/nodeupdate"
+	"github.com/nwverse/persona/server/internal/assistant/owndb"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
@@ -159,8 +160,8 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 	if o.HostDataDir == "" {
 		o.HostDataDir = home
 	}
-	// Its own database, its data moved there once (owndb.go); the hub's while that cannot be yet.
-	if o.DatabaseURL, o.OnHubDatabase, err = builtinDatabase(ctx, home, cfg.DatabaseURL, provisionOwn, logger.Printf); err != nil {
+	// Its own database, its data moved there once (internal/assistant/owndb); the hub's while that cannot be yet.
+	if o.DatabaseURL, o.OnHubDatabase, err = owndb.BuiltinDatabase(ctx, home, cfg.DatabaseURL, owndb.ProvisionOwn, logger.Printf); err != nil {
 		return err
 	}
 	return run(ctx, build, o)
@@ -245,7 +246,7 @@ func moveConfig(hubDir, file string, drop []string, logf func(string, ...any)) (
 	if err != nil {
 		return nil, fmt.Errorf("configuration: %w (%s)", err, notStarting)
 	}
-	if _, err := readOwnConfig(file); err != nil { // the hello's sections (owner, Agents, kb, models: ownconfig.go)
+	if _, err := readOwnConfig(file); err != nil { // the hello's sections (owner, Agents, kb, models: ownconfig)
 		return nil, fmt.Errorf("configuration: %s: %w (%s)", file, err, notStarting)
 	}
 	return cfg, nil
@@ -272,7 +273,8 @@ type runOptions struct {
 	ExtConfig   *extmgr.Config
 	DatabaseURL string
 	// OnHubDatabase: DatabaseURL is the database the built-in manager shares with the hub (its data not moved into
-	// its own yet, owndb.go): it holds the move's lock share there while it runs, so another process's move waits.
+	// its own yet, internal/assistant/owndb): it holds the move's lock share there while it runs, so another
+	// process's move waits.
 	OnHubDatabase bool
 	// RotateSecretKey: the built-in manager's, whose secret.key started as a copy of the hub's, rotates it to a key
 	// of its own once it runs on its own database (keyrotate.go). A manager made in the app made its own.
@@ -328,12 +330,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	defer stop()
 	if o.OnHubDatabase {
 		// Still on the hub's database: the share of the move's lock while it runs, on a connection of its own let go
-		// last (after the database closes), so another process's move waits for it (owndb.go).
+		// last (after the database closes), so another process's move waits for it (internal/assistant/owndb).
 		share, err := db.HoldManagerShare(ctx, o.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("database: %w", err)
 		}
-		if movedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
+		if owndb.MovedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
 			share.Release()
 			return errors.New("database: its data moved into its own database meanwhile (or the hub's database cannot tell): the next start runs there")
 		}
@@ -342,7 +344,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		watched := make(chan struct{})
 		go func() {
 			defer close(watched)
-			holdShare(ctx, share, o.DatabaseURL, cancel, logf)
+			owndb.HoldShare(ctx, share, o.DatabaseURL, cancel, logf)
 		}()
 		defer func() { // after the database closed (deferred later): the watcher stopped, then the share goes
 			cancel()
@@ -591,7 +593,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
-	if filepath.IsAbs(o.HostDataDir) {
+	if filepath.IsAbs(o.HostDataDir) && svc.decisionScratchRoot == "" {
 		svc.decisionScratchRoot = filepath.Join(o.HostDataDir, "assistant", ".scratch")
 	}
 	// A node can reconnect before the scheduler starts. Its restored approval

@@ -3082,6 +3082,12 @@ background model calls immediately.
 
 ### 4.8 Pending requests
 
+Settings approvals use the existing permission card. Each profile and tier has an ordered candidate list with the model,
+launcher, effort, and permission on each row. A replacement shows adjacent removal and addition rows. An unchanged
+candidate appears once in secondary ink, and a move names both positions. Marks and accessible labels accompany the shared
+diff colors. The tier description has its own labeled line, with model identifiers available in a disclosure below.
+Other supported settings use labeled before and after values. The existing approval controls apply to the entire card.
+
 Question evidence uses the same Android visual answer preference in chat and Needs You. Text Only shows the plain-text summary. Compact makes the evidence expandable from its summary. Auto draws it inline. Graph steps and table sort order are local display controls. Evidence does not open links, send actions, change the view model, or push pages.
 
 For people answering Assistant questions, the headline should summarize the decision in one or two sentences.
@@ -3986,6 +3992,12 @@ avoided host or centered sheet needs zero extra system inset. Never hard-code an
 gesture region and keep the last row and primary action above it.
 
 The 4 vp footer is application spacing, not a fixed HarmonyOS safe-area measurement. Native Navigation paints the primary pane's canvas background through the gesture area while leaving scrolling controls in the safe layout region; a short list's remaining height is not extra inset. Question, plan-editor, context-selection and Spaces sheet content uses 16 vp internal edges plus only the outstanding measured system overlap. The intrinsic-height Agent filter sheet uses 16 vp side and bottom edges and an 8 vp top edge, and measures its own outstanding overlap; centered sheets add no system inset. Chat siblings and wrapped GridRow rows use 8 vp gaps, and same-level feed cards use 16 vp content edges. The compact composer reserves fixed action targets and 8 vp gaps, giving its remaining width to the same editor instead of rounding button slots to coarse columns. Do not merge the jump-to-latest button into the composer surface. Appearance labels and Select controls wrap as whole items. At enlarged text sizes Inbox status uses the Agents native Select pattern. Native Back visibility also determines whether a custom title needs its own leading 16 vp inset.
+
+Conversation Layout gives people who customize their workspace five folded groups for Inbox, Tasks, Agents, Terminal
+and Files. Each group uses the existing inline position selector and a single Restore group defaults button. Controls
+start in their usual positions for the active window size. More uses a native menu and appears only while it has actions.
+An action that controls an existing field or section reveals that native control from More. Back, error recovery, and
+the confirmation after a destructive command belong to the host. The generic link reader keeps its native controls.
 
 Conversation detail hides its title only while the matching selected row is fully visible in the expanded master
 and identifies the conversation for the same owner. Compact, collapsed, filtered-out, offscreen or different-owner
@@ -6335,3 +6347,37 @@ Profile › On Its Own and from a row on Scheduled Tasks; each row reuses the Sc
 BeautifulUI task capsule, `Chip`, and a switch for pause and resume, as a task's on/off switch), deletion confirms in a
 confirmation dialog with destructive Delete and Cancel, and the empty, full-access and older-hub states use
 `EmptyStateView`. No new token or component; one icon alias, `Theme.Icon.watching`, names the existing eye.
+
+## Live talking-head avatar in web voice calls (#29573)
+
+Audience: everyday Assistant callers and Agents voice-call users on desktop and mobile web when the voice extension
+advertises the `avatar` feature and the browser supports WebCodecs H.264 and Opus. Primary screens, older hubs, and
+unsupported browsers stay visually identical.
+
+- **Collapsible square stage above chat** (`web/src/modules/voice/chat/VoiceAvatarStage.tsx` rendered via
+  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large rounded 1:1 square (`rounded-card`,
+  `bg-inset`, `border-line`, `shadow-raised`, `aspect-square` sized by `min(304px, 36dvh, 72vw)`) above the chat
+  transcript so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar` controls. A soft
+  top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges. A collapse
+  control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar and closes
+  the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open waiting card
+  needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks to a compact
+  square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the transcript
+  scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
+- **Zero-layout-jump fallback**: a centered stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled
+  proportionally inside an ambient `--ai` radial backdrop) and the live `<canvas role="img">` occupy the exact same
+  square box and cross-fade by opacity (`duration-200`, disabled under `prefers-reduced-motion`). The stage stays
+  mounted while the call negotiated `avatar`, **Show avatar** is on, and `prefers-reduced-motion` is off, so before the
+  first frame, after more than 1 s without frames, during PCM fallback, on `clear` timeout, or when the avatar state
+  goes `off` (`lost`, `no_video`, or `paused` on hold/wake), the transcript never jumps without user action.
+- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`, `web/src/modules/voice/outside.ts`): opens at
+  296×356 with avatar or 340×96 without, asks Document PiP to resize when avatar mode changes after opening, and adapts
+  cleanly to the window's actual height (`stacked` square over controls, horizontal `avatar-strip` in a short window,
+  centered `tall-audio` card in a tall window when avatar is off, or compact `strip` without avatar).
+- **User control & Reduce Motion**: a persisted **Show avatar** toggle (`persona.voice.avatar`, default on) lives in
+  `VoiceBar` (distinct `video` / `videoOff` glyphs) and its `⋯` menu, hidden when the call did not negotiate `avatar`.
+  Turning it off or enabling `prefers-reduced-motion: reduce` removes the stage immediately, sends
+  `avatar_view{on: false}`, closes the video socket, and leaves `VoiceBar`'s orb as the sole interrupt control. All new
+  strings (`avatar_toggle`, `avatar_label`, `avatar_collapse`, `avatar_expand`) ship in `en`, `zh-Hans`, and `ja`
+  inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` stays within headroom. Reuses existing tokens and icons
+  (`video`, `videoOff`, `chevron`); no new design tokens are added.
