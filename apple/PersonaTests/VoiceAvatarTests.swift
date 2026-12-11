@@ -300,8 +300,9 @@ struct VoiceAvatarTests {
         #expect(s.queue.isEmpty && s.cut == 6, "what a clear cut stays cut")
     }
 
-    /// The pictures kept waiting are bounded in time (the voice's longest lead and a little more), not in number: a
-    /// reply whose voice a raised lead holds 3.5 s back still has its first pictures when that voice plays.
+    /// The pictures kept waiting are bounded in time (the voice's longest lead and a little more): a reply whose voice a
+    /// raised lead holds 3.5 s back still has its first pictures when that voice plays. A fast avatar's are bounded in
+    /// number too, so its decoded buffers stay few.
     @Test func picturesWaitAsLongAsTheVoiceCanBeHeldBack() {
         var s = VoiceAvatarSchedule<Int>()
         for i in 0..<100 { s.add(stamp(1, Int64(i) * 40), i) }
@@ -311,6 +312,11 @@ struct VoiceAvatarTests {
         let span = (s.queue.last?.stamp.micros ?? 0) - (s.queue.first?.stamp.micros ?? 0)
         #expect(span <= Int64(VoiceAvatarSchedule<Int>.aheadMost * 1_000_000), "past the bound the oldest go")
         #expect(s.queue.last?.picture == 129)
+        // A 60 fps avatar: no more than `picturesMost` decoded pictures wait, the newest kept.
+        var fast = VoiceAvatarSchedule<Int>()
+        for i in 0..<240 { fast.add(stamp(1, Int64(i) * 1000 / 60), i) }
+        #expect(fast.queue.count == VoiceAvatarSchedule<Int>.picturesMost)
+        #expect(fast.queue.last?.picture == 239)
     }
 
     // MARK: When the video comes
@@ -749,6 +755,123 @@ struct VoiceAvatarTests {
         next.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 0), data: packets[1])))
         #expect(rig.audio.stamped.count == before + 1, "the new connection's reply 1 must be heard; cut is still \(call.avatar?.cut ?? 0)")
         call.end(.user)
+    }
+
+    /// A reconnect with nothing cut before it (#29467 review): the new connection's reply 1 starts a timeline of its
+    /// own, so the old one's reply 1, far into its pts, is no pause before it. Only the decoder's reset at `ready` holds
+    /// this: no clear came to reset it.
+    @Test func aReconnectWithoutAClearStartsTheVoicesTimelineAgain() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let packets = try Synthetic.opus(seconds: 0.06)
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 8_000_000), data: packets[0])))
+        #expect(rig.audio.stamped.last?.pause == 0)
+        // The connection drops mid-reply: no clear, no reply{end}.
+        let sleeping = rig.clock.sleeping
+        socket.drop()
+        await rig.advance(1, sleepers: sleeping + 1)
+        await rig.waitUntil { rig.sockets.contains { $0 !== socket && $0.start != nil } }
+        let second = try #require(rig.sockets.last { $0 !== socket && $0.start != nil })
+        second.deliver(#"{"type":"ready","protocol":2,"features":["target","avatar"],"input_rate":16000,"output_rate":24000,"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"live","token":"fedcba9876543210fedcba9876543210"}}"#)
+        second.deliver(#"{"type":"reply","state":"start"}"#)
+        let heard = rig.audio.stamped.count
+        second.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 20_000_000), data: packets[1])))
+        #expect(rig.audio.stamped.count == heard + 1, "the new connection's reply 1 is heard")
+        #expect(rig.audio.stamped.last?.pause == 0, "the old connection's reply 1 is no pause before it")
+        call.end(.user)
+    }
+
+    /// Interrupt Voice on a new connection before any of its replies (#29467 review): nothing of it is cut yet, and the
+    /// old connection's replies are no watermark for it.
+    @Test func anInterruptBeforeTheNewConnectionsFirstReplyCutsNothing() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let avatar = try #require(call.avatar)
+        let packets = try Synthetic.opus(seconds: 0.06)
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 4, micros: 0), data: packets[0])))
+        #expect(avatar.schedule.newestGeneration == 4)
+        let sleeping = rig.clock.sleeping
+        socket.drop()
+        await rig.advance(1, sleepers: sleeping + 1)
+        await rig.waitUntil { rig.sockets.contains { $0 !== socket && $0.start != nil } }
+        let second = try #require(rig.sockets.last { $0 !== socket && $0.start != nil })
+        second.deliver(#"{"type":"ready","protocol":2,"features":["target","avatar"],"input_rate":16000,"output_rate":24000,"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"live","token":"fedcba9876543210fedcba9876543210"}}"#)
+        call.interruptSpeech()
+        #expect(avatar.cut == 0, "no reply of this connection to cut")
+        second.deliver(#"{"type":"reply","state":"start"}"#)
+        let heard = rig.audio.stamped.count
+        second.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 0), data: packets[1])))
+        #expect(rig.audio.stamped.count == heard + 1, "its reply 1 is heard")
+        call.end(.user)
+    }
+
+    /// The avatar's Opus sends nothing for a pause between words (5.13), so the player runs dry in every pause longer
+    /// than its lead (#29467 review). From `reply{start}` to `reply{end}` the call still speaks, and Interrupt Voice stays
+    /// offered; it stops at the reply's end, at a cut, or after `replyQuietAtMost` of nothing. A call without the avatar
+    /// is as before.
+    @Test func aPauseInsideTheAvatarsReplyStillSpeaks() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        let speaking = VoicePhase.live(.speaking), listening = VoicePhase.live(.listening)
+        // A pause, the words after it, a pause, then its end.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        rig.audio.emit(.playing(true))
+        #expect(call.speaking && call.phase == speaking)
+        rig.audio.emit(.playing(false))
+        #expect(call.speaking && call.phase == speaking, "a pause between its words: it still speaks")
+        rig.audio.emit(.playing(true))
+        rig.audio.emit(.playing(false))
+        #expect(call.speaking)
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        #expect(!call.speaking && call.phase == listening, "the reply ended while quiet: over")
+        // Its end before its voice played out: it speaks until the voice is over.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        rig.audio.emit(.playing(true))
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        #expect(call.speaking)
+        rig.audio.emit(.playing(false))
+        #expect(!call.speaking && call.phase == listening)
+        // Interrupt Voice in a pause.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        rig.audio.emit(.playing(true))
+        rig.audio.emit(.playing(false))
+        call.interruptSpeech()
+        #expect(!call.speaking && call.phase == listening, "cut off in a pause")
+        socket.deliver(#"{"type":"clear","gen":3}"#)
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        // The extension's clear in a pause.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        rig.audio.emit(.playing(true))
+        rig.audio.emit(.playing(false))
+        socket.deliver(#"{"type":"clear","gen":4}"#)
+        #expect(!call.speaking && call.phase == listening, "the extension cut it off in a pause")
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        // A reply whose end never comes reads as quiet after a while.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        rig.audio.emit(.playing(true))
+        let sleeping = rig.clock.sleeping
+        rig.audio.emit(.playing(false))
+        #expect(call.speaking)
+        #expect(VoiceConversation.replyQuietAtMost == .seconds(10))
+        await rig.advance(10.1, sleepers: sleeping + 1)
+        #expect(!call.speaking && call.phase == listening, "quiet too long: no longer speaking")
+        // It speaks again when its voice comes.
+        rig.audio.emit(.playing(true))
+        #expect(call.speaking)
+        call.end(.user)
+
+        // Without the avatar a dry player is quiet, as before.
+        let older = VoiceRig()
+        let (plain, plainSocket) = await liveAvatarCall(older, features: "")
+        plainSocket.deliver(#"{"type":"reply","state":"start"}"#)
+        older.audio.emit(.playing(true))
+        #expect(plain.speaking)
+        older.audio.emit(.playing(false))
+        #expect(!plain.speaking && plain.phase == listening)
+        plain.end(.user)
     }
 
     // MARK: H.264 in VideoToolbox

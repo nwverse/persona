@@ -23,7 +23,7 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if let hub = try? hub { _ = try? get(hub, "/mock/voice2?avatar=off&avatar_video=on&avatar_reply=off&avatar_answer=200") }
+        if let hub = try? hub { _ = try? get(hub, "/mock/voice2?avatar=off&avatar_video=on&avatar_reply=off&avatar_answer=200&avatar_pause=500") }
         if XCUIDevice.shared.orientation != .portrait { XCUIDevice.shared.orientation = .portrait }
     }
 
@@ -171,9 +171,10 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     /// The avatar on a call: negotiated (Show Avatar on the call screen, on), its idle face as it comes, its speaking face
-    /// while the voice speaks, its last idle face at once after Interrupt Voice and nothing of the cut reply (the mock
-    /// sends its pictures on until 300 ms after the avatar's answer to the clear), the assistant's own picture when the pictures stop and again with Show Avatar off, and the video
-    /// asked for only while the call screen shows (minimised: `avatar_view` off).
+    /// while the voice speaks, Interrupt Voice in a pause between its words, its last idle face at once after it and
+    /// nothing of the cut reply (the mock sends its pictures on until 300 ms after the avatar's answer to the clear), the
+    /// assistant's own picture when the pictures stop and again with Show Avatar off, and the video asked for only while
+    /// the call screen shows (minimised: `avatar_view` off).
     @MainActor func testTheAvatarsVideoOnACall() throws {
         let hub = try hub
         try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")
@@ -187,24 +188,31 @@ final class CallAvatarVideoTests: XCTestCase {
         XCTAssertTrue(wait(for: .idle, app), "no idle face")
         shot("avatar-idle", app)
 
-        try get(hub, "/mock/voice2?avatar_reply=on")
+        // The reply pauses 4 s between its words 1 s into its voice (Opus sends nothing then, 5.13).
+        try get(hub, "/mock/voice2?avatar_pause=4000&avatar_reply=on")
         XCTAssertTrue(wait(for: .speaking, app, timeout: 8), "no speaking face")
         shot("avatar-speaking", app)
-        // Interrupt Voice: the avatar is a button while the voice speaks. The avatar answers the clear 1.5 s later, and
-        // its cut reply's pictures come until 300 ms after that (5.13): hidden, while its last idle picture shows.
+        // Interrupt Voice: the avatar is a button while the reply speaks, in a pause between its words too, though the
+        // player ran dry. One tap there cuts it off. The avatar answers the clear 1.5 s later, and its cut reply's
+        // pictures come until 300 ms after that (5.13): hidden, while its last idle picture shows.
         try get(hub, "/mock/voice2?avatar_answer=1500")
-        // It is the button only while the voice plays: in a pause between its words (the mock's 500 ms one, Opus sends
-        // nothing then) the player has nothing and it is not offered. Tapped again until the hub hears it.
-        let interrupts = try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0
-        var cut = Date.now
-        for _ in 0..<6 {
-            element(app, "call-avatar").tap()
-            cut = Date.now
-            Thread.sleep(forTimeInterval: 0.2)
-            if try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0 > interrupts { break }
-            Thread.sleep(forTimeInterval: 0.3)
+        let paused = Date.now
+        while try get(hub, "/mock/voice2")["avatar_pausing"] as? Bool != true {
+            XCTAssertLessThan(Date.now.timeIntervalSince(paused), 8, "the reply never paused")
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        XCTAssertGreaterThan(try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0, interrupts, "Interrupt Voice never reached the hub")
+        // Well past the player's lead: nothing left to play.
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(try get(hub, "/mock/voice2")["avatar_pausing"] as? Bool, true, "the pause ended before the tap")
+        XCTAssertTrue(app.buttons["call-avatar"].exists, "no Interrupt Voice in a pause between the avatar's words\n\(app.debugDescription)")
+        let interrupts = try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0
+        app.buttons["call-avatar"].tap()
+        let cut = Date.now
+        while try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0 == interrupts, Date.now.timeIntervalSince(cut) < 2 {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertEqual(try get(hub, "/mock/voice2")["interrupts"] as? Int ?? 0, interrupts + 1, "one tap in the pause did not interrupt")
+        try get(hub, "/mock/voice2?avatar_pause=500")
         var after: [String] = []
         while Date.now.timeIntervalSince(cut) < 2 {
             let seen = face(app)
@@ -367,10 +375,10 @@ final class CallAvatarVideoTests: XCTestCase {
         let toggle = element(app, "call-avatar-switch")
         XCTAssertTrue(toggle.waitForExistence(timeout: 10) && toggle.isHittable, "no Show Avatar\n\(app.debugDescription)")
         XCTAssertGreaterThanOrEqual(toggle.frame.width, 44)
-        // A short page at this size has no room for any avatar, the round head included: the words say where the call
-        // is (as before the video). Nothing to see there.
+        // A short page (an iPhone SE's) at this size has no room for any avatar, the round head included: the words say
+        // where the call is (as before the video). Nothing to see there; on a taller page a missing avatar fails.
         sleep(3)
-        if element(app, "call-title").frame.minY - element(app, "call-minimise").frame.maxY < 60 {
+        if app.frame.height < 700, element(app, "call-title").frame.minY - element(app, "call-minimise").frame.maxY < 60 {
             app.buttons["call-end"].tap()
             throw XCTSkip("no room for any avatar on this page at the largest text size")
         }

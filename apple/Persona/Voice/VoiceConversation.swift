@@ -456,6 +456,9 @@ private enum VoiceRouteResult {
     static let hearingQuiet: Duration = .seconds(2)
     /// The longest the voice is shown thinking before an answer (`thinking`): past it, it listens again.
     static let thinkingAtMost: Duration = .seconds(8)
+    /// The longest a pause inside the avatar's reply still reads as speaking (`quietInReply`): past it, a reply whose end
+    /// never came reads as quiet.
+    static let replyQuietAtMost: Duration = .seconds(10)
     static let idleCheck: Duration = .seconds(30)
 
     /// The rates the extension said last, per group and extension: the next call records at them before `ready`.
@@ -483,6 +486,13 @@ private enum VoiceRouteResult {
     /// The connection that last reported each run: only that one knows it (see `canResend`).
     @ObservationIgnored private var runSeen: [String: Int] = [:]
     @ObservationIgnored private var playing = false
+    /// One of the avatar's replies is open (#29298): from its `reply{start}` to its `reply{end}` on a call with the
+    /// avatar. Its Opus sends nothing for a pause between words (5.13), so the player runs dry in every pause longer than
+    /// its lead; the reply goes on all the same (`quietInReply`).
+    @ObservationIgnored private var replyOpen = false
+    /// The player ran dry inside an open reply: the voice still counts as playing (speaking, Interrupt Voice offered)
+    /// until the reply ends, is cut off, or stays quiet `replyQuietAtMost`.
+    @ObservationIgnored private var quietInReply = false
     @ObservationIgnored private var hearing = false
     @ObservationIgnored private var hearingTick = 0
     /// The owner's line the voice was last shown thinking about (`thinking`): once for each.
@@ -662,6 +672,8 @@ private enum VoiceRouteResult {
         if connected { connected = false }
         if mustTapToInterrupt { mustTapToInterrupt = false }
         playing = false
+        replyOpen = false
+        quietInReply = false
         hearing = false
         if talking { talking = false }
         tools = []
@@ -767,6 +779,7 @@ private enum VoiceRouteResult {
         guard ready, let socket else { return }
         Self.log.notice("voice: Interrupt tapped while the voice \(self.playing ? "played" : "was quiet", privacy: .public)")
         socket.send(text: VoiceMessage.interrupt)
+        closeReply()
         audio?.clear()
         // The avatar's pictures stop with its voice (#29298), not a round trip later at the extension's clear.
         opus?.reset()
@@ -1158,10 +1171,28 @@ private enum VoiceRouteResult {
     /// What the voice of a connection that went away still had to say is stale: drop it, so the next connection's
     /// first audio reports `.playing(true)` again.
     private func dropSpeech() {
+        closeReply()
         audio?.clear()
         playing = false
         hearing = false
         if speaking { speaking = false }
+    }
+
+    /// The avatar's open reply ended or was cut off: no pause after it is the reply's.
+    private func closeReply() {
+        replyOpen = false
+        endQuietInReply()
+    }
+
+    /// The player is no longer dry inside a reply (it plays again, or the reply is over): a reply that ran dry and
+    /// stays so stops playing now.
+    private func endQuietInReply() {
+        timers["replyQuiet"]?.cancel()
+        timers["replyQuiet"] = nil
+        guard quietInReply else { return }
+        quietInReply = false
+        playing = false
+        refreshPhase()
     }
 
     /// One Opus packet of the avatar's voice (#29298): decoded into the player with its times and the pause its reply
@@ -1185,6 +1216,7 @@ private enum VoiceRouteResult {
             // and whether the user's caption followed says which it was.
             Self.log.notice("voice: the extension cut the voice off while it \(self.playing ? "played" : "was quiet", privacy: .public) (echo cancellation \(self.audio?.cancelsEcho ?? false, privacy: .public))")
             cutAt = deps.clock.now
+            closeReply()
             audio?.clear()
             // The avatar's voice and its pictures go together (#29298): the decoder starts the next reply afresh.
             opus?.reset()
@@ -1213,9 +1245,13 @@ private enum VoiceRouteResult {
             // The extension's word on where the voice's replies begin and end (#14933); without it the jitter buffer
             // tells by the silences, as with an extension from before `reply`.
             switch edge {
-            case .start: audio?.reply(true)
+            case .start:
+                // The avatar's Opus comes only inside a reply (5.13): its pauses are the reply's, not its end.
+                if avatar?.negotiated == true { replyOpen = true }
+                audio?.reply(true)
             case .end:
                 audio?.reply(false)
+                closeReply()
                 avatar?.replyEnded(playing: playing)
             case .other: break
             }
@@ -1388,8 +1424,17 @@ private enum VoiceRouteResult {
         guard isCurrent(epoch) else { return }
         switch event {
         case .playing(let on):
-            playing = on
             avatar?.audioPlaying(on)
+            if !on, replyOpen {
+                // A pause between the avatar's words: the reply still speaks.
+                quietInReply = true
+                after(Self.replyQuietAtMost, "replyQuiet") { me in me.endQuietInReply() }
+                return
+            }
+            quietInReply = false
+            timers["replyQuiet"]?.cancel()
+            timers["replyQuiet"] = nil
+            playing = on
             if on {
                 lastActivity = deps.clock.now
                 think(false)

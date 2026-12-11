@@ -25,6 +25,9 @@ nonisolated struct VoiceAvatarSchedule<Picture> {
     /// pictures are still there when a raised lead plays its voice; past it the oldest go. A bound in time, not in
     /// pictures: it holds whatever the avatar's frame rate, and no more than the voice can need.
     static var aheadMost: TimeInterval { (VoicePlayout<Int>.raisedLeads.last ?? 2) + 0.5 }
+    /// The most pictures kept waiting whatever their span: `aheadMost` at 30 fps. A faster avatar (5.13 allows up to 60)
+    /// keeps less time than that, and its decoded buffers stay bounded.
+    static var picturesMost: Int { 120 }
 
     struct Frame {
         var stamp: VoiceMediaStamp
@@ -77,7 +80,10 @@ nonisolated struct VoiceAvatarSchedule<Picture> {
             queue.append(frame)
         }
         let span = Int64(Self.aheadMost * 1_000_000)
-        while let first = queue.first, let last = queue.last, last.stamp.micros - first.stamp.micros > span { queue.removeFirst() }
+        while let first = queue.first, let last = queue.last,
+              last.stamp.micros - first.stamp.micros > span || queue.count > Self.picturesMost {
+            queue.removeFirst()
+        }
         newest = max(newest ?? stamp.micros, stamp.micros)
         return true
     }

@@ -60,7 +60,9 @@ What it adds, under /api/v1/extensions and the old /api/v1/plugins alike:
                                                gen 0 again); ?avatar_state=lost: the avatar left (off, lost), replies as
                                                PCM, no video; ?avatar_loss=1: a packet lost, nothing until the next
                                                keyframe; ?avatar=failed: ready.avatar off (create_failed), all PCM;
-                                               /mock/voice2 lists avatar_views (the app's on/off, oldest first),
+                                               ?avatar_pause=<ms> (default 500): the pause between words (Opus DTX, no
+                                               packets) 1 s into each reply's voice, avatar_pausing true while one is
+                                               in it; /mock/voice2 lists avatar_views (the app's on/off, oldest first),
                                                avatar_sockets (opened), avatar_sent (pictures by kind) and avatar_clears
 The model configuration's use plugin.voice comes from mock_hub.py's own MOCK_VOICE code.
 
@@ -92,7 +94,7 @@ LOG = {"starts": [], "texts": [], "interrupts": 0, "resends": [], "audio": 0, "a
        "speaks": [], "talks_ignored": 0, "holds": [],
        "avatar_views": [], "avatar_sockets": 0, "avatar_sent": {"idle": 0, "speech": 0, "stale": 0, "voice": 0, "pcm": 0, "late": 0}, "avatar_clears": []}
 # The talking-head avatar (#29298): whether the extension has one (off: as before it), and whether its pictures flow.
-AVATAR = {"mode": "off", "video": "on", "answer": 200}
+AVATAR = {"mode": "off", "video": "on", "answer": 200, "pause": 500}
 AVATAR_MODES = ("off", "on", "failed")
 # voice_meeting_mock.py once install loaded it: the meeting calls (#3862 phase 4).
 MEETING = None
@@ -214,6 +216,12 @@ def install(hub):
                     AVATAR["answer"] = max(0, min(2000, int(answer_how)))
                 except ValueError:
                     pass
+            pause_how = (q.get("avatar_pause") or [None])[0]
+            if pause_how is not None:
+                try:
+                    AVATAR["pause"] = max(0, min(5000, int(pause_how)))
+                except ValueError:
+                    pass
             reply_how = (q.get("avatar_reply") or [None])[0]
             state_how = (q.get("avatar_state") or [None])[0]
             loss = (q.get("avatar_loss") or [None])[0] == "1"
@@ -235,8 +243,12 @@ def install(hub):
                     calls = list(CALLS)
                 for call in calls:
                     call.unprompted()
+            with CALLS_LOCK:
+                media = [c.media for c in CALLS if c.media is not None]
+            pausing = any(m.pausing() for m in media)
             handler.send_json(dict(LOG, pace=PACE, voices_mode=VOICES["mode"] or "ok", speak_mode=SPEAK["mode"],
-                                   speak_seconds=SPEAK["seconds"], avatar_mode=AVATAR["mode"], avatar_video=AVATAR["video"]))
+                                   speak_seconds=SPEAK["seconds"], avatar_mode=AVATAR["mode"], avatar_video=AVATAR["video"],
+                                   avatar_pause=AVATAR["pause"], avatar_pausing=pausing))
             return True
         if p == "/api/v1/extensions":
             handler.send_json({"extensions": [extension()]})
@@ -811,7 +823,7 @@ class Media:
     TICK = 0.02
     LEAD = 15  # ticks of a reply's leading silence: its first voice packet comes 300 ms after its first picture
     LATE = 75  # ticks a reply whose start went waits for the avatar's audio before it goes on as PCM (1.5 s)
-    PAUSE_AT, PAUSE = LEAD + 50, 25  # a pause between words 1 s into the voice: 500 ms of no packets (Opus DTX)
+    PAUSE_AT = LEAD + 50  # a pause between words 1 s into the voice: ?avatar_pause ms of no packets (Opus DTX)
 
     def __init__(self, call):
         self.call = call
@@ -873,6 +885,15 @@ class Media:
                 self.call.say({"type": "reply", "state": edge})
             except OSError:
                 pass
+
+    @classmethod
+    def pause_ticks(cls):
+        return int(AVATAR["pause"] / 1000 / cls.TICK)
+
+    def pausing(self):
+        """Whether the reply being spoken is in its pause between words now: no voice packets."""
+        with self.lock:
+            return self.replying and not self.late and self.PAUSE_AT <= self.speech_at < self.PAUSE_AT + self.pause_ticks()
 
     def lose(self):
         """The avatar left the room: off (lost); the replies after come as PCM, no more video."""
@@ -975,7 +996,7 @@ class Media:
             if replying and not late:
                 key, packet = f["A"][at % len(f["A"])]
                 # a reply's leading 300 ms of silence sends nothing, as the avatar's Opus DTX does, nor a pause
-                if at >= self.LEAD and not self.PAUSE_AT <= at < self.PAUSE_AT + self.PAUSE:
+                if at >= self.LEAD and not self.PAUSE_AT <= at < self.PAUSE_AT + self.pause_ticks():
                     try:
                         self.call.frame(0x2, opus_frame(gen, pts, packet))
                         LOG["avatar_sent"]["voice"] += 1

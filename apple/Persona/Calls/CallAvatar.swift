@@ -536,7 +536,9 @@ struct CallAvatar: View {
 /// shows (`shown`); `large`, a rounded square with the whole picture in it (aspect-fit, the face never cut), otherwise
 /// round as the picture. Mounted for the whole of a call with an avatar, its display link running only while the video
 /// is wanted: when it stops being wanted (Show Avatar off, the avatar off) it shrinks into the round head's place and
-/// fades there with the layout, rather than leaving at its large size over the name.
+/// fades there with the layout, rather than leaving at its large size over the name. One rounded rectangle whose
+/// corners grow into the circle as it shrinks, and the whole picture kept in it until it faded: no jump to a circle or
+/// to a zoomed picture on its way out.
 private struct CallAvatarFilm: View {
     let avatar: VoiceAvatar
     let side: CGFloat
@@ -545,9 +547,9 @@ private struct CallAvatarFilm: View {
 
     var body: some View {
         if avatar.negotiated {
-            CallAvatarVideo(avatar: avatar, runs: avatar.runs, fills: !large)
+            CallAvatarVideo(avatar: avatar, runs: avatar.runs, fills: shown && !large)
                 .frame(width: side, height: side)
-                .clipShape(large ? AnyShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous)) : AnyShape(.circle))
+                .clipShape(.rect(cornerRadius: large ? Theme.Radius.panel : side / 2, style: large ? .continuous : .circular))
                 .opacity(shown ? 1 : 0)
                 .accessibilityHidden(true)
         }

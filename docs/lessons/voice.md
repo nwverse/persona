@@ -757,10 +757,18 @@ box and building the stage taught:
   Every hole over 30 ms inside one reply is such a pause, however long: a reply is one timeline whose times only grow
   (5.13). Taking a hole over 2 s for a new timeline made it a stall, which raised the lead for the rest of the call and,
   through `VoiceLeadMemory`, for the calls after it.
+- **A dry player is not the end of the avatar's reply.** The call reads as speaking (and offers Interrupt Voice) while
+  the voice plays, by the player's `.playing` events. The extension's PCM carries its silences as audio, so the player
+  ran dry only between replies; the avatar's Opus sends nothing in a pause, so every pause longer than the jitter lead
+  ran it dry mid-reply: the call read Listening and Interrupt Voice went away until the next word (a UI test's tap
+  landed in the mock's 500 ms pause and did nothing). On a call with the avatar the span from `reply{start}` to
+  `reply{end}` speaks (`VoiceConversation.replyOpen`); Interrupt Voice, a `clear`, a drop or 10 s of nothing ends it.
 - **A reconnect is a new conversation.** The extension makes a new conversation and avatar stage for every `/ws`
   connection, so reply generations start again at 1. Keeping what a clear cut across a reconnect dropped the new
   connection's first replies as cut: nothing was heard after an interrupt and a network handover. Every `ready` starts
-  the generation-keyed state afresh (`VoiceAvatar.newConversation`); a new avatar session within a connection does not.
+  the generation-keyed state afresh (`VoiceAvatar.newConversation`) and the Opus decoder's timeline (else the new
+  reply 1, far into the old one's times, reads as a pause of seconds); a new avatar session within a connection does
+  not.
 - **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
   the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
   both, read when the player is wired, or the mouth moves before the sound.

@@ -364,7 +364,7 @@ class VoiceMockTests(unittest.TestCase):
             finally:
                 ws.close()
         finally:
-            self.get("/mock/voice2?avatar=off&avatar_video=on")
+            self.get("/mock/voice2?avatar=off&avatar_video=on&avatar_pause=500")
 
     def avatar_call(self, offer):
         ws = Socket(self.port, "/api/v1/extensions/voice/ws")
@@ -491,6 +491,26 @@ class VoiceMockTests(unittest.TestCase):
                     last = pts
             self.assertAlmostEqual(jump, 520_000, delta=40_000)
             self.get("/mock/voice2?avatar_reply=off")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
+            # a longer pause on demand, and the hub says while the reply is in it
+            self.assertEqual(self.get("/mock/voice2?avatar_pause=1500&avatar_reply=on")["avatar_pause"], 1500)
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
+            deadline = time.monotonic() + 5
+            while not self.get("/mock/voice2")["avatar_pausing"]:
+                self.assertLess(time.monotonic(), deadline, "never in its pause")
+                time.sleep(0.05)
+            last, jump, deadline = None, 0, time.monotonic() + 5
+            while jump < 1_000_000:
+                self.assertLess(time.monotonic(), deadline, "no long pause in the reply's voice")
+                kind, data = ws.frame()
+                if kind == 2 and data[0] == 0x02:
+                    pts = struct.unpack(">Q", data[5:13])[0]
+                    if last is not None:
+                        jump = pts - last
+                    last = pts
+            self.assertAlmostEqual(jump, 1_520_000, delta=40_000)
+            self.assertFalse(self.get("/mock/voice2")["avatar_pausing"])
+            self.get("/mock/voice2?avatar_reply=off&avatar_pause=500")
             ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
             # the avatar leaves: off (lost)
             self.get("/mock/voice2?avatar_state=lost")

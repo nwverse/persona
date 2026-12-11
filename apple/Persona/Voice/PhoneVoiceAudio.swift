@@ -376,9 +376,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
             return
         }
         guard let engine else { return }
-        // A clear's stop still running off the main actor finishes before the engine stops under it (#29298).
-        settleFlush()
-        engine.stop()
+        stopForRewire(engine)
         try rewire(engine)
     }
 
@@ -442,9 +440,11 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// Stops `player` off the main actor (#29298): `AVAudioPlayerNode.stop()` waits on the engine's own timer queue
     /// (#28858), which held the main thread for seconds at Interrupt Voice (9 s on a loaded simulator), with the call
     /// screen and the avatar's video frozen on the cut reply. The player is muted at once; what comes meanwhile waits
-    /// (`afterFlush`) and goes to it once it stopped and plays again (`flushed`).
+    /// (`afterFlush`) and goes to it once it stopped and plays again (`flushed`). A clear during a flush (Interrupt Voice,
+    /// then the extension's clear) stops it once more after the first, and leaves the node alone meanwhile: it is muted
+    /// already, and the teardown queue may be inside its `stop()`.
     private func flush(_ player: AVAudioPlayerNode) {
-        player.volume = 0
+        if !flushing { player.volume = 0 }
         flushEpoch += 1
         flushing = true
         let epoch = flushEpoch
@@ -468,6 +468,13 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         stopped.play()
         // A cue was held with a level below 0 (it has none: it is not the voice).
         for piece in held { enqueue(piece.buffer, level: piece.level < 0 ? nil : piece.level, stamp: piece.stamp, on: stopped) }
+    }
+
+    /// Stops the engine to wire it again (new rates, back from an interruption): a clear's stop still running off the
+    /// main actor finishes first, so the engine never stops under it (#29298).
+    private func stopForRewire(_ engine: AVAudioEngine) {
+        settleFlush()
+        engine.stop()
     }
 
     /// Before the graph changes on the main actor (a new route, a new engine, the system taking the session): a flush still
@@ -503,9 +510,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         guard let engine else { return }
         // Running again by itself, and at the rates it runs at: nothing to do.
         guard !engine.isRunning || newRates else { return }
-        // A clear's stop still running off the main actor finishes before the engine stops under it (#29298).
-        settleFlush()
-        engine.stop()
+        stopForRewire(engine)
         do {
             try rewire(engine)
         } catch {

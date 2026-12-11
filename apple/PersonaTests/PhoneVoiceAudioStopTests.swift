@@ -73,6 +73,26 @@ import Testing
         VoiceAudioTeardown.queue.sync {}
     }
 
+    /// New rates (and audio back after an interruption, through the same `stopForRewire`) stop the engine to wire it
+    /// again: a clear's stop still running on the teardown queue finishes first, so the engine never stops under it.
+    @Test func newRatesWaitForAClearsStopBeforeTheEngineStops() async throws {
+        let audio = PhoneVoiceAudio(session: .system)
+        let engine = StopWitness.Engine(running: true)
+        let player = StopWitness.Player(delay: 0.3)
+        engine.player = player
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1))
+        audio.adoptForTesting(engine: engine, player: player, format: format)
+        audio.clear()
+        #expect(player.stopped.value == nil, "the clear's stop still runs")
+        // Rewired with no microphone set up here, it throws after the engine stopped: only the order counts.
+        try? audio.reconfigure(VoiceAudioFormat(inputRate: 16000, outputRate: 48000))
+        let first = try #require(engine.firstStop.value)
+        #expect(first.place == .main)
+        #expect(first.playerDown, "the engine stopped while the clear still stopped its player")
+        audio.stop()
+        VoiceAudioTeardown.queue.sync {}
+    }
+
     private func waitUntil(_ done: () -> Bool) async throws {
         let deadline = Date.now.addingTimeInterval(5)
         while !done(), Date.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -96,8 +116,22 @@ private enum StopWitness {
             super.init()
         }
 
+        /// The player its first stop looked at, and what it found: where it ran, and whether that player was down.
+        weak var player: Player?
+        let firstStop = OSAllocatedUnfairLock<Stop?>(initialState: nil)
+        struct Stop: Sendable {
+            var place: Place
+            var playerDown: Bool
+        }
+
         override var isRunning: Bool { runs }
-        override func stop() { stopped.withLock { $0 = StopWitness.here() } }
+        override func stop() {
+            let down = player?.stopped.value != nil
+            firstStop.withLock { if $0 == nil { $0 = Stop(place: StopWitness.here(), playerDown: down) } }
+            stopped.withLock { $0 = StopWitness.here() }
+        }
+        /// Its nodes were never attached: nothing to take off.
+        override func detach(_ node: AVAudioNode) {}
     }
 
     final class Player: AVAudioPlayerNode, @unchecked Sendable {
