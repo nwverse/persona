@@ -170,7 +170,9 @@ func testOffByDefaultSetting(t *testing.T, field string, saved func(Settings) *b
 	get := func(want bool) {
 		t.Helper()
 		out := tool(`{"action":"get","key":"` + key + `"}`)
-		if out.IsError || len(out.Content) != 1 || out.Content[0].Text != strconv.FormatBool(want) {
+		// prompt_runtime_slim's get also says where its value comes from (autonomy.PromptSlimStatus).
+		if text := out.Content[0].Text; out.IsError || len(out.Content) != 1 || text != strconv.FormatBool(want) &&
+			!(field == "prompt_runtime_slim" && strings.HasPrefix(text, strconv.FormatBool(want)+" (effective: "+strconv.FormatBool(want)+",")) {
 			t.Fatalf("persona_settings get = %+v, want %t", out, want)
 		}
 	}
