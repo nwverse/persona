@@ -905,7 +905,8 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 				method = "assistant.segment.prepare"
 			}
 		}
-		params := map[string]any{"operation_id": logicalNodeOperation(c, op.OperationID), "launcher": p.Launcher, "model": p.Model, "effort": p.Effort, "permission_mode": p.PermissionMode, "is_main": c.SessionID == s.settings(ctx).Main}
+		cfg := s.settings(ctx)
+		params := map[string]any{"operation_id": logicalNodeOperation(c, op.OperationID), "launcher": p.Launcher, "model": p.Model, "effort": p.Effort, "permission_mode": p.PermissionMode, "is_main": c.SessionID == cfg.Main}
 		s.withSwitchExec(ctx, params, p)
 		if err := s.fingerprintSegmentTurn(ctx, params); err != nil {
 			s.logf("[%s] %s: prepared segment's model: %v", c.MachineID, short(c.SessionID), err)
@@ -913,11 +914,10 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		if method == "assistant.segment.prepare" {
 			row, _ := s.session(ctx, c.MachineID, c.SessionID)
 			params["title"] = row.Title
+			// Keep the prepared process on the same policies the first input will carry.
+			putSessionProcessPolicies(cfg, params, s.isLeader(ctx, c.SessionID) || s.isBackground(ctx, c.SessionID))
 			if clear != nil {
-				putMainCompactWindow(s.settings(ctx), params, true)
-				if s.claudeInteractive(ctx) {
-					params["claude_interactive"] = true
-				}
+				putMainCompactWindow(cfg, params, true)
 			}
 			if p.ConfigDir != "" {
 				params["config_dir"] = p.ConfigDir
