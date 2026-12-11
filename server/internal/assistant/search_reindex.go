@@ -3,42 +3,13 @@ package assistant
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
-
-// SearchReindexCommand is `personad assistant search-reindex` (#6340): the built-in manager's chat search index
-// (internal/assistant/searchindex) emptied in the database it runs on, so that it reads its chats again from the start.
-func SearchReindexCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	flags := flag.NewFlagSet("assistant search-reindex", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() != 0 {
-		return errors.New("assistant search-reindex takes no arguments")
-	}
-	url, err := BuiltinDatabaseURL()
-	if err != nil {
-		return err
-	}
-	return SearchReindex(ctx, url, "the built-in manager", stdout)
-}
-
-// BuiltinDatabaseURL is the database the built-in manager runs on, as hub.json and its manager.json say now.
-func BuiltinDatabaseURL() (string, error) {
-	cfg, err := readHubConfig()
-	if err != nil {
-		return "", err
-	}
-	return builtinDatabaseNow(identity.HomeDir(), cfg.DatabaseURL)
-}
 
 // builtinDatabaseNow is the database the built-in manager runs on, as its manager.json and hub.json say, making and
 // moving nothing (owndb.BuiltinDatabase does that at its start): its own once its data moved there, else the hub's.
@@ -57,10 +28,10 @@ func builtinDatabaseNow(home, shared string) (string, error) {
 	return shared, nil // not moved (yet): its tables are in the hub's database
 }
 
-// SearchReindex empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
+// resetChatSearch empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
 // who names the manager. A manager that runs reads its chats again from the start at its next sweep
 // (searchindex's searchLoad), one that is stopped when it starts.
-func SearchReindex(ctx context.Context, url, who string, out io.Writer) error {
+func resetChatSearch(ctx context.Context, url, who string, out io.Writer) error {
 	d, err := db.Attach(ctx, url, db.ManagerSet)
 	if err != nil {
 		return fmt.Errorf("%s's database %s: %w", who, db.DatabaseName(url), err)
