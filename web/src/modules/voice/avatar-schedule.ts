@@ -189,7 +189,7 @@ export class AvatarSchedule<P extends ClosableFrame> {
     } else if (this.newestPtsUs !== null) {
       const latUs = Number.isFinite(outputLatencyS) && outputLatencyS > 0 ? Math.min(2_000_000, Math.round(outputLatencyS * 1_000_000)) : 0;
       const idleLagUs = AVATAR_IDLE_LAG_US + latUs;
-      const catchUpUs = AVATAR_CATCH_UP_US + latUs;
+      const catchUpUs = Math.max(AVATAR_CATCH_UP_US, avatarQueueSpanUs(outputLatencyS));
       const newest = this.newestPtsUs;
       let at = this.idle
         ? this.idle.ptsUs + Math.round((nowMs - this.idle.atMs) * 1000)
