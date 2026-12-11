@@ -273,6 +273,7 @@ the hub forwards App HTTP / WS unchanged through `/api/v1/bus/relay` to the mana
 | `{"type":"talk","on":true}` / `{"type":"talk","on":false}` | New (`meeting`) | A Talk span opens and closes (#3862 phase 4, 4.17). In a meeting call the app sends audio only between the two; outside a span the extension drops the app's audio (logged, once a gap) and feeds the upstream silence itself. A repeated `on` or `off` changes nothing. An ordinary call ignores them (logged once) |
 | `{"type":"hold","on":true}` / `{"type":"hold","on":false}` | New (`hold`) | #9290: the call is on hold (a system call the user put on hold, or one they answered another call over) and back. Sent only when `ready`'s `features` lists `hold`, and again (`on: true`) after a new socket's `ready` while the call is still held. `on`: the extension pauses the upstream at once (`link{paused}`) whatever the conversation is doing, and nothing wakes it while it lasts: results, cards and typed lines are kept, the app's audio is dropped (4.9). `off`: it wakes as any wake does (`link{waking}` → `link{live}`) and says what was kept. A repeated `on` or `off` changes nothing. Protocol 1 and a meeting call ignore it (logged once) |
 | `{"type":"resend","id","clear_draft":"<raw clearable text>"}` | New | Resend the run rejected with 409, same id. `clear_draft` is the raw text the node verifies (`node/sendsafe.go` clears only when it matches the clearable composer line **exactly**), taken from `run.clearable`, like iOS / web outboxes returning hub `clearable`; not `run.draft`: with an IDE selection marker (`[⧉ Selected 3 lines from foo.go] fix it`), `draft` is the whole line, `clearable` only `fix it`. #3502's extension uses its remembered raw hub text whenever `clear_draft` is nonempty (even an App returning `draft` clears correctly). Only runs rejected by hub 409 on this connection qualify, and (#5904, feature `speech_gate`) runs the user-speech gate refused (`unprompted`) that had a task: when the app's `start` said `speech_gate` (true or false) the hub keeps the message it would have sent, and a resend is the user's own confirmation, sent as it is past the gate. Its first send never reached the approval-word check, so its resend has it: a lone approval word while a card waits is refused `on_screen` (a new `run` frame), not typed (decision 5). An `unprompted` refusal with nothing to send, one to an app whose `start` did not say `speech_gate`, unclear (`empty`) or approval-word (`on_screen`) rejections cannot be resent, nor can pre-resume ones. Refused runs count as finished and are excluded from `resume`; the App offers "Resend" / "Clear and send" / "Send Anyway" only for runs reported `refused` on the **current connection** (`VoiceConversation.canResend`; "Send Anyway" for an `unprompted` one only when `ready` lists `speech_gate`, the run has a task and its frame says `resendable`: an older hub ignores its resend, and no hub keeps one without a task or longer than the task the frame quotes); after resume, say it again. A meeting call keeps nothing for Send Anyway (4.17). Resending starts a new run: `started_at`, baseline, and "seen working" restart at resend time (#3502) |
+| `start` field `"avatar":{"video":["h264"],"audio":["opus"]}`; `{"type":"avatar_view","on":true\|false}` | New (`avatar`, #29340) | The app asks for the live avatar (protocol 2, not dictation or meeting calls) and says whether it shows its video. Byte layouts and rules in 5.13 |
 
 The plan card's "Return as feedback" calls `resolve` directly from the App (with feedback), not through the extension.
 
@@ -288,6 +289,7 @@ The plan card's "Return as feedback" calls `resolve` directly from the App (with
 | `{"type":"ask","interaction_id","state":"asking"\|"answered"\|"released","by?":"voice"\|"elsewhere"}` | New | Which card is being asked by voice. #3504: send `asking` when the question actually reaches the fast layer (not while waiting for the interruption gate); voice resolution sends `answered{by: voice}`; screen / other-device resolution (card gone, `resolve` returns 404 / 410 / `already` / 409 `prompt_changed`, or another 409 with card already gone) sends `released{by: elsewhere}`. Two unclear answers handed to screen, `停止：` (stop) ending the round, or `resolve` missing the hub reply with card already gone (unknown resolver) sends `released` without `by`. Never send the latter states for a card without prior `asking`. One card at a time |
 | `{"type":"link","state":"live"\|"paused"\|"waking"\|"reconnecting"}` | New (`suspend`) | Upstream state (protocol 2 only). `reconnecting`: the upstream dropped and is reconnecting (#3502); `paused`: the extension paused the upstream (4.9): the conversation worked and nobody spoke, or the app put the call on hold (`hold`, #9290); `waking`: a wake has begun; `live`: a new upstream session is up (after a reconnect or a wake). While paused and waking the App keeps sending audio (all-zero frames when muted); the extension keeps the last 3 seconds and replays them first once up (not while the call is on hold: then its audio is dropped); `text` frames are kept too and sent once up. #3505: 3 failed wakes in a row are a fatal `upstream_failed`, with no further `link` |
 | `{"type":"reply","state":"start"\|"end"}` | New (`reply`, #14932) | Explicit model reply boundaries on protocol 2 calls (not dictation), emitted when the upstream reports reply lifecycle (`response.created` / `response.completed` / `response.done` / `response.incomplete`), or from the streaming TTS bridge when `tts_url` is configured (`reply{start}` when a TTS turn begins synthesizing its first speakable piece, `reply{end}` when the bridge finishes that turn or cancels it, not at the upstream's earlier `response.completed`, 5.10). Every `start` is paired with one `end` when the reply finishes, is cut off (`clear` is always sent before `reply{end}`), or the upstream drops or pauses. Superseded `incomplete` frames for an already-completed reply emit neither `clear` nor `end`. Clients that do not recognize `reply` ignore it; clients that do can avoid splitting slow/bursty voices on silence timers and can flush short replies immediately on `end` (iOS and the meeting call since #14933, 6.4 "Playback"; web since #17873). |
+| `ready.avatar{state, token}`, `{"type":"avatar","state","reason?"}`, `{"type":"clear","gen":N}`, typed binary frames (`0x01` PCM, `0x02` Opus), video on `GET …/avatar/ws` | New (`avatar`, #29340) | Only on a call whose `ready.features` lists `avatar` (the app asked and the extension has an avatar set up): every extension → app binary frame then starts with a type byte, `clear` carries the cut generation, and the avatar's H.264 video goes on its own socket. Byte layouts and rules in 5.13 |
 | `error` | Changed: optional `code` added | `no_upstream`, `upstream_forbidden`, `upstream_unavailable`, `upstream_failed`, `target_gone`, `target_read_only`, `target_forbidden` (fatal), `machine_offline` (nonfatal), `model_unavailable` (nonfatal: default model used). All present since #3502; `upstream_*` included in both protocols (`code` was already optional). Failure to reach the hub while looking up target is fatal without `code` (chat existence unknown); so is protocol 2 without `target`. #3862 phase 4 (fatal, before `ready`): `not_meeting_room` (a meeting call whose `target` is not its recording's room, or whose room is not `ready`, or that lacks protocol 2, `target` or `recording_id`; the hub's `GET …/live` failing with a 5xx or not answering is fatal without `code`, as the target lookup is) and `meeting_room` (a call without `mode: "meeting"` bound to a room, origin `meeting`). #21320 (fatal, any time after `ready`): `ended_elsewhere`, another of the owner's devices ended the call (4.20). A typed message the voice service could not receive returns nonfatal `text_not_sent` and a message in the call language |
 
 ```
@@ -305,6 +307,7 @@ ext  → run …"sent" → …"working" → {"type":"link","state":"paused"} →
 | New hub + Android / #1931 (protocol 1) | Frame sequence unchanged. Delegation still goes to the main chat, internally tracked by round so the full, correct reply is spoken. Full devices can answer questions by voice too (by role, 3.7; #3504: questions in the waiting delegation's main chat, no `ask` frame). Approvals still say "Tap on your phone" (category-only since #3504, `needs_you.md`'s "Tap in the main chat on your phone"). User-speech gate and tool restrictions also apply (security fix). Both protocols use the announcement gate (4.5 rule 3): delegated results wait at most 4 extra seconds for user speech (previously sent immediately), audible announcements at most 15 seconds. Interruption `clear` and suspension are protocol 2 only. #3503: heartbeat and category-only errors apply to both (only fast-layer instructions, frames unchanged); waiting for triage (model errors awaiting "continue", one external-wait announcement) applies only to calls bound to Agents (the manager triages only Agents); protocol 1 targets the main chat, so not applicable. Observed runs are protocol 2 only (protocol 1 has no fixed target) |
 | New iOS + old hub, or third-party `kind=voice` extension | `/info` 404, no entry |
 | Hold and surface (#9290) | An app from before it never sends `hold` or `surface`: nothing changes. An extension from before it ignores `surface` and the `hold` frame (unknown frames are skipped), and its `ready` does not list `hold`, so the new iPhone sends none and holds the call on its side only (3.1) |
+| Avatar (#29340) | An app from before it never sends `start.avatar`: its frames stay as they were, PCM without a type byte and `clear` without `gen`. An extension from before it ignores the field and does not list `avatar`, so the new app plays PCM and shows its own avatar. An extension without an avatar set up does the same |
 | Hub and built-in extension | The built-in extension is personad itself, same binary, always matching versions |
 
 ### 3.5 Extension calls to hub (hub token, `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN`)
@@ -1284,6 +1287,131 @@ frame the bot sent, so the bot never spoke.
   upstream session before its `ready`): without `meeting_duplex` it makes no call. The call's `ready` has the last word
   (no `meeting_duplex` there either: the call ends before any meeting audio goes to it). Either way it says why
   (`voice_outdated`, [meeting-minutes.md](./meeting-minutes.md), "Phase 5: hub transcription").
+
+### 5.13 Avatar (#29340)
+
+An optional live talking-head avatar after the call's speech: the extension joins a LiveKit room as the call's agent,
+an avatar service joins it too, takes each reply's PCM and publishes lip-synced audio and video on the agent's behalf
+(the LiveKit avatar participant protocol, which LiveKit's own `AvatarRunner` and most hosted avatar services speak).
+The extension relays both to the app over its existing connection to the hub: the app never talks to LiveKit or to the
+avatar service, so every way it reaches the hub keeps working. Without the settings, or for an app that does not ask
+for it, a call is exactly as before. The iPhone side is #29298; this section is the contract both sides build against.
+
+**Settings** (the form's advanced fields and the extension's secrets; `avatar_config.go`):
+
+| Setting | Source | Rules |
+| --- | --- | --- |
+| `avatar_url` | Form | The avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment). Empty: no avatar. |
+| `avatar_dialect` | Form | How the session is started and ended: `generic` (the default, below). Cloud services get their own dialect later; an unknown one warns (`avatar_dialect`) and turns the avatar off. |
+| `avatar_id` | Form | The service's avatar id, sent as is; empty: the service's default. `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, else warns (`avatar_id`) and is not sent. |
+| `avatar_room_url` | Form | The LiveKit server, `ws://` or `wss://`. Its RoomService is called at the same host over `http(s)://`. A remote avatar service must be able to reach it too. |
+| `avatar_video` | Form | `<max side>@<fps>`, default `720@25` (max side 128–1920, fps 1–60); sent to the service as a wish, not enforced. A bad value warns (`avatar_video`) and the default is used. |
+| Secret `avatar_key` | Extension secret | Optional; sent only to `avatar_url` (`generic`: `Authorization: Bearer`). |
+| Secrets `avatar_room_api_key`, `avatar_room_api_secret` | Extension secrets | The LiveKit API key and secret. They only sign tokens on the extension's machine (HS256 JWTs) and never leave it. |
+
+The avatar is on when `avatar_url`, `avatar_room_url` and both room secrets are set and valid. A bad or partial
+setting logs one warning when the extension starts (`config: avatar_…`, never a value) and leaves the avatar off; the
+extension and its calls run as before.
+
+**Negotiation** (protocol 2 calls; not dictation, not meeting calls):
+
+- The app's `start` asks for it: `"avatar": {"video": ["h264"], "audio": ["opus"]}`. The extension takes it when the
+  lists name `h264` and `opus` and the avatar is on; otherwise the field is ignored.
+- Taken, `ready.features` adds `"avatar"` and `ready` carries `"avatar": {"state": "starting", "token": "<32 hex>"}`
+  (`state` as the `avatar` frame below; the token names this call's video socket). Not taken, `ready` is byte for byte
+  as before, and so is everything after it.
+- Everything below applies only to a call whose `ready.features` lists `avatar`, for the whole call, whatever the
+  avatar's state.
+
+**`/ws`, extension → app binary frames.** Every binary frame starts with a type byte:
+
+| Byte 0 | Layout (big-endian) | What |
+| --- | --- | --- |
+| `0x01` | `[0x01]` + PCM16LE mono at `ready.output_rate` | The model's speech as before, when the avatar does not speak it (not live yet, off, or a reply it did not answer in time). |
+| `0x02` | `[0x02][gen: uint32][pts_us: uint64]` + one Opus packet | The avatar's lip-synced speech: a 13-byte header, then one RTP payload as received (RFC 7587: 48 kHz clock, usually 20 ms, mono as the avatar publishes it). |
+
+Other type bytes are reserved; an app skips a frame it does not know. The app → extension binary frames (the
+microphone's PCM) are unchanged: no type byte. The app decodes Opus at any rate Opus supports into the same player as
+PCM, so its jitter buffer, echo cancellation and `clear` work as before. Opus comes only inside a reply (`reply`
+below); within one, a gap in `pts_us` (the avatar's encoder sends nothing for silence, DTX) is silence the app fills.
+
+**`/ws`, JSON frames:**
+
+| Frame | Direction | What |
+| --- | --- | --- |
+| `{"type":"avatar","state":"starting"\|"live"\|"off","reason":"…"}` | ext → app | The avatar's state when it changes after `ready`. `starting`: a session is being set up (at the start and on a wake); `live`: its first video frame came; `off`: the call goes on with voice only. `reason` comes only with `off`, for logs: `create_failed`, `create_timeout`, `join_failed`, `no_video`, `lost`, `paused`. The app shows its own avatar (`CallAvatar`) whenever the state is not `live`. |
+| `{"type":"avatar_view","on":true\|false}` | app → ext | Whether the app shows the video (the call page is visible). After negotiation the extension relays no video until `on: true`, and stops at `on: false`. Audio does not depend on it. Ignored on a call that did not negotiate. |
+| `{"type":"clear","gen":N}` | ext → app | `clear` gains `gen`: N is the highest reply generation begun so far (0 when none). As before, the app drops all audio it has queued (PCM and Opus); from then on it also drops Opus frames, and hides video frames, whose `gen` is not 0 and is ≤ N. A call that did not negotiate gets `{"type":"clear"}` as before. |
+
+**Reply generations (`gen`).** Each reply the extension pushes to the avatar gets the call's next generation, 1, 2, 3
+and so on, never reused and never 0. Opus frames carry their reply's `gen`. Video frames carry the `gen` of the reply
+being played, from the reply's first relayed audio until its end; between replies (the idle picture) they carry 0.
+After a `clear` of generation N, video frames that still come before the avatar has stopped the cut reply (its
+`lk.playback_finished{interrupted: true}`, at most 2 s) carry N, so the app hides that tail; after that, 0 again. The
+extension itself relays no Opus of a generation ≤ N after the clear (its watermark); the app's rule is the second guard.
+
+**Replies.** On an avatar reply `reply{start}` goes when the extension relays the reply's first audio (at the avatar's
+`lk.playback_started`, or at the first audio after the reply's push when the service does not send it) and
+`reply{end}` once its audio is over: about 300 ms after `lk.playback_finished`, which the avatar sends as the last
+audio enters its own queue, before that audio reaches the hub. A cut sends `clear` and then `reply{end}` as before.
+Starts and ends stay paired, and Opus frames go only between them: no idle or comfort-noise audio between replies.
+
+**Video socket**: `GET /api/v1/extensions/<id>/avatar/ws?token=<ready.avatar.token>`, through the hub like `/ws` (same
+headers; the web names its manager with `?manager=`). An unknown or ended token answers 404 `{"code":"avatar_not_found"}`
+before the upgrade.
+
+- One per call: a newer socket closes the older one (close 1000, reason `replaced`). The extension closes it (1000)
+  when the call ends. Frames from the app on it are ignored; closing it only stops the video.
+- Binary frames only, one H.264 access unit each:
+
+  | Bytes | Field |
+  | --- | --- |
+  | 0 | Type `0x11` (H.264 access unit); other values are reserved and skipped |
+  | 1 | Flags: bit 0 (`0x01`) keyframe, an IDR access unit that begins with its SPS and PPS; other bits 0, ignored by the app |
+  | 2–5 | `gen`, uint32 big-endian (above) |
+  | 6–13 | `pts_us`, uint64 big-endian (below) |
+  | 14… | The access unit in Annex-B form: NAL units each after a 4-byte start code `00 00 00 01` |
+
+  Constrained baseline as the avatar publishes it; the size can change only at a keyframe.
+- **Runs.** Video is relayed while the avatar is `live`, the last `avatar_view` said `on` and the socket is open. Each
+  time all three become true (a new socket, `avatar_view{on: true}`, `live` again) a new run starts at a keyframe: the
+  extension asks the avatar's video track for one (PLI), drops delta frames until the next IDR and sends that IDR with
+  the SPS and PPS right before it, in the same access unit. It never sends a remembered IDR followed by live deltas.
+  The app shows its own avatar until its first decodable frame.
+- **No gaps inside a run.** Within a run every access unit is sent, in order. A frame the app hides by `gen` must still
+  go to its decoder (decoded, not displayed): later frames refer to it.
+- **Bounded queue.** About 300 ms of video waits for the socket at most. Past that the queue is emptied and a new run
+  starts (PLI, the next IDR, flags `0x01`). Audio never waits for video: it is on the other socket, in its own queue.
+- **Timeline.** `pts_us` (microseconds) on Opus and video frames is one timeline per avatar session: both tracks are
+  mapped through their RTCP sender reports (LiveKit's synchronizer), so frames with the same `pts_us` were meant to
+  play together. It starts near 0 at the session's first media and only grows. A new session (after `off`, then
+  `starting` and `live` again) starts a new timeline.
+
+**The session** (`avatar_stage.go`, `avatar_link.go`, `avatar_dialects.go`):
+
+- Per call (and again on each wake), in parallel with the upstream's connect: the extension creates a room
+  `persona-call-<random>` with RoomService `CreateRoom`, `empty_timeout` and `departure_timeout` 4 hours (LiveKit
+  closes a room that holds only agents once its empty timeout passes, about 5 minutes by default), signs its own token
+  (`kind` agent) and the avatar's (`kind` agent, attribute `lk.publish_on_behalf` = the extension's identity, may
+  publish and subscribe and send data, valid 4 hours), joins, and starts the avatar with the dialect. The room is
+  deleted when the session ends.
+- `generic` dialect: `POST <avatar_url>` with `Authorization: Bearer <avatar_key>` when set and JSON
+  `{"room_name","url","token","agent_identity","avatar_id","audio":{"sample_rate","channels":1},"video":{"max_side","fps","codec":"h264"}}`;
+  2xx with an optional `{"session_id"}`. It ends with `DELETE <avatar_url>/<session_id>` when a session id came
+  (best effort), then `RemoveParticipant` and `DeleteRoom`, which end any service. LiveKit's example dispatcher
+  (`POST /launch {room_name,url,token}`) takes it as is; extra fields are ignored there.
+- Each reply is one byte stream on topic `lk.audio_stream` to the avatar (attributes `sample_rate` = the call's output
+  rate, `num_channels` = `1`) of PCM16LE, written as it is generated and closed at the reply's end. An interrupt calls
+  the RPC `lk.clear_buffer` on the avatar and waits at most 2 s for `lk.playback_finished{interrupted: true}`.
+- **Falling back to voice.** `create` slower than 10 s or failing, a join that fails, or no video frame 5 s after the
+  join: `avatar{off}`, the session is ended, and the call goes on with PCM. A reply with no audio back 1.5 s after its
+  first push is cleared at the avatar and played as PCM from its start; the next reply tries the avatar again. On a
+  pause or a hold (`link{paused}`) the session ends (`avatar{off, reason: paused}`) and a wake builds a new one.
+- **Accounting.** While the avatar speaks a reply, its PCM goes only to the avatar; what the call counts as played
+  (the insertion gate's `playEnd`, the echo tail, the start of the speech for the barge-in rule's settle window) is
+  counted as the avatar's audio is relayed to the app (`speakOut`, the one place every speech source counts).
+- **Log**: one numbers-only line per avatar reply, never text, addresses or keys:
+  `avatar turn N: pushed Xms in Yms, playback_started +Ams, first audio relayed +Bms, first video +Cms, frames F, dropped D, interrupt→finished Wms`.
 
 ## 6. iOS design
 
