@@ -1177,7 +1177,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 					return "", fmt.Errorf("%w; no agent was started", err)
 				}
 				a.Cwd = res.Path
-				a.Prompt = s.withSpaceTaskPrompt(ctx, a.Prompt, dispatch.Workspace, res)
+				a.Prompt = s.withSpaceTaskPrompt(ctx, a.Prompt, dispatch.Workspace, res, false)
 			} else {
 				res, err := s.prepareScratchWorkspace(ctx, &dispatch, false)
 				if err != nil {
