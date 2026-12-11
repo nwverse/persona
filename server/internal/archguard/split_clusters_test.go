@@ -274,6 +274,15 @@ var movedClusters = []struct {
 	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
 	// file's name.
 	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
+	// The supervision's routine digest policy (#7891, #24025; the first part of step 5 of the move plan on #19908): the
+	// settings that make the policy, the small model's fail-open urgency verdict, a to-do's P0 priority and when the
+	// pending notices are due. supervision_wire.go (the Host, the policy's record, a supervision signal as the policy
+	// reads it, the pending priority refresh under the supervise book's lock, and the forwarders the digest, its gate,
+	// the signals, the dedup and the settings call) is the root's side and matches no prefix; the root's integration
+	// tests keep their files' names.
+	// The rest of step 5 (the gate, the batch, the signals, the dedup, the duplicates, the queue and the review
+	// delivery) stays in the root.
+	{"assistant", "assistant/task/supervision", []string{"supervise_digest_policy"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
