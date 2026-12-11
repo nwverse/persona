@@ -127,7 +127,7 @@ func (b *inboxBook) admitInboxSourceWake(it *InboxItem, now time.Time) {
 	inboxreconcile.ReplayDeferredNotes(a.Pending,
 		func(n *inboxNote) bool { return n.Deferred },
 		func(n *inboxNote) { n.Deferred = false },
-		func(n inboxNote, progressChecked *bool) {
+		func(n inboxNote, _ *bool) {
 			switch n.Name {
 			case prompts.NoteAgentStopped:
 				if inboxCurrentAgentStopNote(it, n) {
@@ -165,10 +165,7 @@ func (b *inboxBook) admitInboxSourceWake(it *InboxItem, now time.Time) {
 				b.wakeInboxConversation(it, now)
 				if it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetTask && it.Follow.TaskID == n.TaskID {
 					if taskapp.IsTaskProgressToken(n.Text) {
-						if !*progressChecked {
-							*progressChecked = true
-							it.Follow.Checks++
-						}
+						stampTaskEventWake(it, n.TaskID, now)
 					} else {
 						it.Follow.CheckAt, it.Follow.Due, a.Back = nil, false, HandlingDone
 					}

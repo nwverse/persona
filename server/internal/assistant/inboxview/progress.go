@@ -3,6 +3,7 @@ package inboxview
 import (
 	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -336,6 +337,54 @@ func NewOwnerDirectory(refs []DirectionRef, mainName string, mainMachineID wirei
 	}
 }
 
+// PopulateOwnerDirectory builds an OwnerDirectory from archived IDs, non-hidden deleted (id, machine) pairs,
+// direction records, and remaining leader names, marking archived and deleted entries inactive.
+func PopulateOwnerDirectory(
+	mainName string,
+	mainMachine, defaultMachine wireids.MachineID,
+	mainSession wireids.SessionID,
+	archivedIDs []string,
+	deletedPairs [][2]string,
+	sameMachine func(a, b string) bool,
+	dirs []DirectionRef,
+	leaderNames map[string]string,
+) OwnerDirectory {
+	archived := make(map[string]bool, len(archivedIDs))
+	for _, id := range archivedIDs {
+		archived[id] = true
+	}
+	gone := make(map[string][]string, len(deletedPairs))
+	for _, pair := range deletedPairs {
+		gone[pair[0]] = append(gone[pair[0]], pair[1])
+	}
+	isDeleted := func(id, host string) bool {
+		return slices.ContainsFunc(gone[id], func(m string) bool {
+			return m == "" || host == "" || (sameMachine != nil && sameMachine(m, host)) || m == host
+		})
+	}
+	refs := make([]DirectionRef, 0, len(dirs)+len(leaderNames))
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		seen[d.id] = true
+		d.ended = d.ended || archived[d.id] || isDeleted(d.id, string(d.machineID))
+		refs = append(refs, d)
+	}
+	for id, name := range leaderNames {
+		if !seen[id] {
+			ended := archived[id] || isDeleted(id, string(defaultMachine))
+			refs = append(refs, NewDirectionRef(id, name, defaultMachine, wireids.SessionID(id), false, ended))
+		}
+	}
+	dir := NewOwnerDirectory(refs, mainName, mainMachine, mainSession).
+		WithDefaultMachine(defaultMachine).WithInactive(archivedIDs...)
+	for id, machines := range gone {
+		for _, m := range machines {
+			dir = dir.WithInactivePair(wireids.MachineID(m), wireids.SessionID(id))
+		}
+	}
+	return dir
+}
+
 // WithDefaultMachine sets the fallback machine ID for non-main leader conversations whose record omits one.
 func (d OwnerDirectory) WithDefaultMachine(machineID wireids.MachineID) OwnerDirectory {
 	d.defaultMachineID = machineID
@@ -478,4 +527,31 @@ func (b TaskBatch) WithProgress(
 	b.hints = hints
 	b.owners = owners
 	return b
+}
+
+// AttachWorkspaceProgress loads optional task workspace progress rows when st is non-nil
+// and attaches them with hints and owners to batch.
+func AttachWorkspaceProgress(
+	ctx context.Context,
+	st TaskWorkspaceProgressStore,
+	batch TaskBatch,
+	listedIDs []string,
+	hints map[string]TaskOwnerHints,
+	owners OwnerDirectory,
+	logf func(string, ...any),
+) TaskBatch {
+	if len(listedIDs) == 0 {
+		return batch
+	}
+	var progress map[string]db.TaskWorkspaceProgressRow
+	if st != nil {
+		if p, err := st.ListTaskWorkspaceProgress(ctx, listedIDs); err != nil {
+			if logf != nil {
+				logf("inbox: read task workspace progress: %v", err)
+			}
+		} else {
+			progress = p
+		}
+	}
+	return batch.WithProgress(progress, hints, owners)
 }
