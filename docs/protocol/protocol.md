@@ -8372,7 +8372,10 @@ the current Manager cannot serve the contract.
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
   The shared form-factor projections also serve clients without a client-specific bucket. The response includes
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
-  The public recommendation covers the editable Web Interface Layout regions and native conversation header actions.
+  The public recommendation includes Web conversation and message actions and the sidebar conversation menu. It also
+  describes native conversation header, message footer, composer and mobile tab controls where clients implement them.
+  Defaults follow each host's existing toolbar, menu or hidden placement. Clients apply their own availability rules
+  for individual conversations, messages and window layouts.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
