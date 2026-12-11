@@ -252,7 +252,7 @@ func newUpAvatarCall(t *testing.T, configured, ask bool) *upCall {
 	}
 	pl := testPlugin(t, cfg, agentHub(t).server(t))
 	fake := newFakeAvatar()
-	pl.avatarDial = fake.dial
+	fake.attach(pl)
 	more := map[string]any{}
 	if ask {
 		more = avatarStartMore
@@ -452,7 +452,7 @@ func TestAvatarWakeDialsAtTheUpstreamRate(t *testing.T) {
 	withAvatar(&cfg)
 	pl := testPlugin(t, cfg, agentHub(t).server(t))
 	fake := newFakeAvatar()
-	pl.avatarDial = fake.dial
+	fake.attach(pl)
 	a := dialApp(t, pl, boundStart("a1", avatarStartMore))
 	if ready := a.until(ofType("ready")); ready["output_rate"] != float64(16000) {
 		t.Fatalf("ready %v", ready)
