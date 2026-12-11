@@ -149,7 +149,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	ctx := context.Background()
 	setTasks(s, schedule.Task{ID: "job", Title: "发布守护", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true},
 		schedule.Task{ID: "other", Title: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true})
-	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cheap", Model: "cheap-default"}}}
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "claude", Source: "builtin"}, {Name: "cheap", Model: "cheap-default"}}}
 	main := ModelBinding{Provider: "launcher.claude", Model: "claude-opus-5-5", Effort: "high"}
 	setModel(t, s, "assistant", main)
 	// What a task had before #1570: still there, and not what the task runs.

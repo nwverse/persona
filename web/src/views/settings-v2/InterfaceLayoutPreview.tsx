@@ -190,10 +190,14 @@ export function InterfaceLayoutPreview({
   const usagePopoverRegion = regionsById.get("core/usage.popover")!;
   const phoneTabsRegion = regionsById.get("core/navigation.mobile-tab-bar")!;
   const chatHeaderRegion = regionsById.get("core/conversation.header")!;
+  const chatChromeRegion = regionsById.get("core/conversation.chrome")!;
+  const chatTaskTrayRegion = regionsById.get("core/conversation.task-tray")!;
+  const messageProcessBlocksRegion = regionsById.get("core/message.process-blocks")!;
   const messageFooterRegion = regionsById.get("core/message.footer")!;
   const selectionRegion = regionsById.get("core/message.selection-toolbar")!;
   const interactionRegion = regionsById.get("core/conversation.interactive-cards")!;
   const composerRegion = regionsById.get("core/composer.actions")!;
+  const composerStatusBarRegion = regionsById.get("core/composer.status-bar")!;
   const overlayRegion = regionsById.get("core/conversation.overlay")!;
   const fileBrowserRegion = regionsById.get("core/files.browser-toolbar")!;
   const workspaceTabsRegion = regionsById.get("core/files.workspace-tabs")!;
@@ -1171,198 +1175,527 @@ export function InterfaceLayoutPreview({
       e.item.id !== "protected/composer.send" &&
       e.item.id !== "core/composer.open-attachments" &&
       e.item.id !== "core/composer.model" &&
+      e.item.id !== "core/composer.permission-mode" &&
+      e.item.id !== "core/composer.context-meter" &&
       (e.visibility === "pinned" || (showHidden && e.visibility === "hidden")),
   );
   const composerModel = composerRegion.items.find((e) => e.item.id === "core/composer.model");
   const composerAttach = composerRegion.items.find((e) => e.item.id === "core/composer.open-attachments");
+  const composerPermission = composerRegion.items.find((e) => e.item.id === "core/composer.permission-mode");
+  const composerContextMeter = composerRegion.items.find((e) => e.item.id === "core/composer.context-meter");
   const composerMenuEntries = composerRegion.items.filter(
     (e) => e.visibility === "more" || (showHidden && e.visibility === "hidden" && e.item.defaultVisibility === "more"),
   );
   const composerPlusItems = makeMenuItems("core/composer.actions", composerMenuEntries, onSelectItem, composerPlusMenu.anchor);
 
+  // ── Phase 8-2 Chat Chrome, Task Tray, Process Blocks & Status Bar Previews ──
+  const chromeNavRail = entryOf(chatChromeRegion, "core/conversation.nav-rail");
+  const chromeRelationBar = entryOf(chatChromeRegion, "core/conversation.relation-bar");
+  const chromeTopicsBar = entryOf(chatChromeRegion, "core/conversation.topics-bar");
+  const chromePinnedAnchor = entryOf(chatChromeRegion, "core/conversation.pinned-anchor-bar");
+  const chromeGoalBar = entryOf(chatChromeRegion, "core/conversation.goal-bar");
+  const chromeRunningBar = entryOf(chatChromeRegion, "core/conversation.running-status-bar");
+  const chromeQueueStrip = entryOf(chatChromeRegion, "core/conversation.queue-strip");
+  const topChromeShown = isEntryShown(chromeRelationBar) || isEntryShown(chromeTopicsBar) || isEntryShown(chromePinnedAnchor);
+  const dockChromeShown = isEntryShown(chromeGoalBar) || isEntryShown(chromeRunningBar) || isEntryShown(chromeQueueStrip);
+
+  const taskTrayBarEntry = entryOf(chatTaskTrayRegion, "core/conversation.task-tray-bar");
+  const taskTrayExpanded = activeRegionId === "core/conversation.task-tray" || showHidden;
+  const PRIMARY_TRAY_IDS = new Set([
+    "core/conversation.task-tray-needs",
+    "core/conversation.task-tray-running",
+    "core/conversation.task-tray-verify",
+    "core/conversation.task-tray-finished",
+  ]);
+  const taskTrayCapsules = isEntryShown(taskTrayBarEntry)
+    ? chatTaskTrayRegion.items.filter(
+        (e) =>
+          e.item.id !== "core/conversation.task-tray-bar" &&
+          isEntryShown(e) &&
+          (taskTrayExpanded || PRIMARY_TRAY_IDS.has(e.item.id) || focusedItemId === e.item.id),
+      )
+    : [];
+  const trayCapsuleMeta = (id: string): { dot: string; count: string } => {
+    switch (id) {
+      case "core/conversation.task-tray-needs":
+        return { dot: "uil-preview-dot-needs", count: "2" };
+      case "core/conversation.task-tray-running":
+        return { dot: "uil-preview-dot-working", count: "3" };
+      case "core/conversation.task-tray-verify":
+        return { dot: "uil-preview-dot-warn", count: "1" };
+      case "core/conversation.task-tray-finished":
+        return { dot: "uil-preview-dot-done", count: "4" };
+      case "core/conversation.task-tray-summary":
+        return { dot: "uil-preview-dot-accent", count: "1" };
+      default:
+        return { dot: "uil-preview-dot-muted", count: "1" };
+    }
+  };
+
+  const visibleProcessBlocks = messageProcessBlocksRegion.items.filter(
+    (e) => e.item.visibilityLocked || e.visibility !== "hidden" || showHidden,
+  );
+
+  const visibleStatusBarEntries = composerStatusBarRegion.items.filter((e) => isEntryShown(e));
+  const showStatusContextMeter = Boolean(
+    composerContextMeter && (composerContextMeter.visibility === "pinned" || (showHidden && composerContextMeter.visibility === "hidden")),
+  );
+  const showStatusBarRow = visibleStatusBarEntries.length > 0 || showStatusContextMeter;
+
   const chatPane = (
     <div className="uil-real-main-col">
       {chatHeader}
-      <div className="uil-real-chat-body">
-        <div className="uil-real-user-row">
-          <div className="uil-real-user-bubble">{t("settings-ui-layout.sample_user_msg")}</div>
-        </div>
-
-        <div className="uil-real-assistant-block">
-          <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
-            <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
-            <ul className="m-0 flex flex-col gap-1 pl-4">
-              <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
-              <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
-            </ul>
+      {topChromeShown && (
+        <PreviewZone
+          regionId="core/conversation.chrome"
+          activeRegionId={activeRegionId}
+          focusedItemId={focusedItemId}
+          onSelectZone={onSelectZone}
+          className="uil-chat-top-chrome"
+        >
+          <div className="uil-chat-chrome-row" data-testid="uil-preview-chat-chrome-top">
+            {isEntryShown(chromeRelationBar) && (
+              <button
+                type="button"
+                className="uil-chat-chrome-chip"
+                data-ui-placement="core/conversation.relation-bar"
+                data-ui-focused={focusedItemId === "core/conversation.relation-bar" ? "true" : undefined}
+                data-ui-ghost={showHidden && chromeRelationBar?.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/conversation.chrome", "core/conversation.relation-bar")}
+              >
+                <Icon name="branch" size={11} className="shrink-0 text-ink-3" />
+                <span className="truncate">{t("settings-ui-layout.sample_relation_bar")}</span>
+              </button>
+            )}
+            {isEntryShown(chromeTopicsBar) && (
+              <button
+                type="button"
+                className="uil-chat-chrome-chip"
+                data-ui-placement="core/conversation.topics-bar"
+                data-ui-focused={focusedItemId === "core/conversation.topics-bar" ? "true" : undefined}
+                data-ui-ghost={showHidden && chromeTopicsBar?.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/conversation.chrome", "core/conversation.topics-bar")}
+              >
+                <Icon name="tag" size={11} className="shrink-0 text-ink-3" />
+                <span className="truncate">{t("settings-ui-layout.sample_topics_bar")}</span>
+              </button>
+            )}
+            {isEntryShown(chromePinnedAnchor) && (
+              <button
+                type="button"
+                className="uil-chat-chrome-chip"
+                data-ui-placement="core/conversation.pinned-anchor-bar"
+                data-ui-focused={focusedItemId === "core/conversation.pinned-anchor-bar" ? "true" : undefined}
+                data-ui-ghost={showHidden && chromePinnedAnchor?.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/conversation.chrome", "core/conversation.pinned-anchor-bar")}
+              >
+                <Icon name="pin" size={11} className="shrink-0 text-ink-3" />
+                <span className="truncate">{t("settings-ui-layout.sample_pinned_anchor")}</span>
+              </button>
+            )}
+          </div>
+        </PreviewZone>
+      )}
+      <div className="uil-real-chat-stage">
+        <div className="uil-real-chat-body">
+          <div className="uil-real-user-row">
+            <div className="uil-real-user-bubble">{t("settings-ui-layout.sample_user_msg")}</div>
           </div>
 
-          {/* Approval & Action Cards (host-protected surface) */}
-          <PreviewZone
-            regionId="core/conversation.interactive-cards"
-            activeRegionId={activeRegionId}
-            focusedItemId={focusedItemId}
-            onSelectZone={onSelectZone}
-            className="flex flex-col gap-2"
-          >
-            <div
-              className={cx(
-                "flex items-center gap-2 rounded-control border border-line bg-inset px-3 text-label text-ink-2",
-                interactionRegion.variant === "compact" ? "py-1.5" : "py-2",
-              )}
-              data-ui-placement="protected/interaction.steps"
-              data-ui-protected="true"
-              data-ui-focused={focusedItemId === "protected/interaction.steps" ? "true" : undefined}
-              onClick={pickItem("core/conversation.interactive-cards", "protected/interaction.steps")}
-            >
-              <Icon name="tool" size={13} className="shrink-0 text-ink-3" />
-              <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_action_step")}</span>
-              <Icon name="chevron" size={12} className="shrink-0 text-ink-3" />
-            </div>
-
-            <div
-              className={cx(
-                "flex flex-col gap-2 rounded-card border border-line bg-surface shadow-card",
-                interactionRegion.variant === "compact" ? "px-3 py-2" : "px-3.5 py-3",
-              )}
-              data-ui-placement="protected/interaction.approve"
-              data-ui-protected="true"
-              data-ui-focused={focusedItemId === "protected/interaction.approve" ? "true" : undefined}
-              onClick={pickItem("core/conversation.interactive-cards", "protected/interaction.approve")}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-label font-medium text-ink">
-                  <Icon name="shield" size={13} className="text-accent-ink" />
-                  <span>{t("settings-ui-layout.sample_approval_title")}</span>
-                </div>
-                <span className="text-submeta text-ink-3">{t("settings-ui-layout.protected_short")}</span>
-              </div>
-              <code className="rounded-control bg-field px-2 py-1 font-mono text-submeta text-ink-2">
-                npm run build
-              </code>
-              <div className="flex items-center gap-2">
-                <span className="rounded-control bg-accent px-2.5 py-1 text-submeta font-medium text-surface">
-                  {t("settings-ui-layout.sample_approve_btn")}
-                </span>
-                <span className="rounded-control border border-line bg-field px-2.5 py-1 text-submeta font-medium text-ink-2">
-                  {t("settings-ui-layout.sample_deny_btn")}
-                </span>
-              </div>
-            </div>
-          </PreviewZone>
-
-          {/* Message Footer Bar */}
-          <PreviewZone
-            regionId="core/message.footer"
-            activeRegionId={activeRegionId}
-            focusedItemId={focusedItemId}
-            onSelectZone={onSelectZone}
-            className="flex flex-wrap items-center gap-1 py-0.5"
-          >
-            {replySplit.exposed.map((entry) => (
-              <button
-                key={entry.item.id}
-                type="button"
-                className="uil-preview-action-btn"
-                data-ui-placement={entry.item.id}
-                data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
-                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
-                aria-label={t(entry.item.titleKey)}
-                onClick={pickItem("core/message.footer", entry.item.id)}
-              >
-                <Icon name={entry.item.icon} size={13} />
-                {replyLabeled && <span>{t(entry.item.titleKey)}</span>}
-              </button>
-            ))}
-            {replyMoreItems.length > 0 && (
-              <>
-                <IconButton
-                  icon="more"
-                  label={t("settings-ui-layout.item_header_more")}
-                  size={24}
-                  iconSize={13}
-                  active={Boolean(replyMoreMenu.anchor)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectZone("core/message.footer", null);
-                    replyMoreMenu.open(e);
-                  }}
-                />
-                {replyMoreMenu.anchor && (
-                  <Menu
-                    anchor={replyMoreMenu.anchor}
-                    onClose={replyMoreMenu.close}
-                    width={196}
-                    items={replyMoreItems}
-                  />
-                )}
-              </>
-            )}
-          </PreviewZone>
-
-          {/* Usage Card Overlay (shown when Usage Card region is active) */}
-          {activeRegionId === "core/conversation.overlay" && (
+          <div className="uil-real-assistant-block">
+            {/* Message Process Blocks (live projected vertical order; answer-body non-hideable) */}
             <PreviewZone
-              regionId="core/conversation.overlay"
+              regionId="core/message.process-blocks"
               activeRegionId={activeRegionId}
               focusedItemId={focusedItemId}
               onSelectZone={onSelectZone}
-              className="uil-real-usage-card"
+              className="uil-process-blocks-zone"
             >
-              {overlayRegion.variant !== "default" && (
-                <div className="mb-2 flex items-center gap-1.5 text-submeta text-accent-ink">
-                  <Icon name="sparkles" size={12} />
-                  <span>
-                    {t(
-                      overlayRegion.variant === "breakdown"
-                        ? "settings-ui-layout.ribbon_usage_breakdown"
-                        : "settings-ui-layout.ribbon_usage_compact",
-                    )}
+              <div
+                className="uil-process-blocks-stack"
+                data-testid="uil-preview-process-blocks"
+                data-process-block-order={visibleProcessBlocks.map((e) => e.item.id).join(",")}
+              >
+                {visibleProcessBlocks.map((entry) => {
+                  const id = entry.item.id;
+                  const ghost = !entry.item.visibilityLocked && showHidden && entry.visibility === "hidden";
+                  const focused = focusedItemId === id;
+                  if (id === "core/message.thinking-block") {
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className="uil-process-strip"
+                        data-ui-placement={id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", id)}
+                      >
+                        <Icon name="light" size={12} className="shrink-0 text-ink-3" />
+                        <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_thinking_block")}</span>
+                        <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
+                      </button>
+                    );
+                  }
+                  if (id === "core/message.work-steps") {
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className="uil-process-strip"
+                        data-ui-placement={id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", id)}
+                      >
+                        <Icon name="tool" size={12} className="shrink-0 text-ink-3" />
+                        <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_work_steps")}</span>
+                        <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
+                      </button>
+                    );
+                  }
+                  if (id === "core/message.answer-body") {
+                    return (
+                      <div
+                        key={id}
+                        className="uil-process-answer"
+                        data-ui-placement={id}
+                        data-ui-protected="true"
+                        data-ui-focused={focused ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", id)}
+                      >
+                        <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
+                          <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
+                          <ul className="m-0 flex flex-col gap-1 pl-4">
+                            <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
+                            <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
+                          </ul>
+                        </div>
+                      </div>
+                    );
+                  }
+                  if (id === "core/message.turn-sources") {
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className="uil-process-meta-pill"
+                        data-ui-placement={id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", id)}
+                      >
+                        <Icon name="web" size={12} className="shrink-0 text-ink-3" />
+                        <span className="truncate">{t("settings-ui-layout.sample_turn_sources")}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "core/message.turn-changes") {
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className="uil-process-meta-pill"
+                        data-ui-placement={id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", id)}
+                      >
+                        <Icon name="file" size={12} className="shrink-0 text-ink-3" />
+                        <span className="truncate">{t("settings-ui-layout.sample_turn_changes")}</span>
+                      </button>
+                    );
+                  }
+                  return null;
+                })}
+              </div>
+            </PreviewZone>
+
+            {/* Approval & Action Cards (host-protected surface) */}
+            <PreviewZone
+              regionId="core/conversation.interactive-cards"
+              activeRegionId={activeRegionId}
+              focusedItemId={focusedItemId}
+              onSelectZone={onSelectZone}
+              className="flex flex-col gap-2"
+            >
+              <div
+                className={cx(
+                  "flex items-center gap-2 rounded-control border border-line bg-inset px-3 text-label text-ink-2",
+                  interactionRegion.variant === "compact" ? "py-1.5" : "py-2",
+                )}
+                data-ui-placement="protected/interaction.steps"
+                data-ui-protected="true"
+                data-ui-focused={focusedItemId === "protected/interaction.steps" ? "true" : undefined}
+                onClick={pickItem("core/conversation.interactive-cards", "protected/interaction.steps")}
+              >
+                <Icon name="tool" size={13} className="shrink-0 text-ink-3" />
+                <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_action_step")}</span>
+                <Icon name="chevron" size={12} className="shrink-0 text-ink-3" />
+              </div>
+
+              <div
+                className={cx(
+                  "flex flex-col gap-2 rounded-card border border-line bg-surface shadow-card",
+                  interactionRegion.variant === "compact" ? "px-3 py-2" : "px-3.5 py-3",
+                )}
+                data-ui-placement="protected/interaction.approve"
+                data-ui-protected="true"
+                data-ui-focused={focusedItemId === "protected/interaction.approve" ? "true" : undefined}
+                onClick={pickItem("core/conversation.interactive-cards", "protected/interaction.approve")}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-label font-medium text-ink">
+                    <Icon name="shield" size={13} className="text-accent-ink" />
+                    <span>{t("settings-ui-layout.sample_approval_title")}</span>
+                  </div>
+                  <span className="text-submeta text-ink-3">{t("settings-ui-layout.protected_short")}</span>
+                </div>
+                <code className="rounded-control bg-field px-2 py-1 font-mono text-submeta text-ink-2">
+                  npm run build
+                </code>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-control bg-accent px-2.5 py-1 text-submeta font-medium text-surface">
+                    {t("settings-ui-layout.sample_approve_btn")}
+                  </span>
+                  <span className="rounded-control border border-line bg-field px-2.5 py-1 text-submeta font-medium text-ink-2">
+                    {t("settings-ui-layout.sample_deny_btn")}
                   </span>
                 </div>
-              )}
-              <TurnUsageDetails
-                usage={SAMPLE_USAGE_SUMMARY}
-                cost={SAMPLE_TURN_COST}
-                ms={2400}
-                ttftMs={320}
-                estimate
-              />
+              </div>
             </PreviewZone>
-          )}
 
-          {/* Selection Floating Bar */}
+            {/* Message Footer Bar */}
+            <PreviewZone
+              regionId="core/message.footer"
+              activeRegionId={activeRegionId}
+              focusedItemId={focusedItemId}
+              onSelectZone={onSelectZone}
+              className="flex flex-wrap items-center gap-1 py-0.5"
+            >
+              {replySplit.exposed.map((entry) => (
+                <button
+                  key={entry.item.id}
+                  type="button"
+                  className="uil-preview-action-btn"
+                  data-ui-placement={entry.item.id}
+                  data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                  data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                  aria-label={t(entry.item.titleKey)}
+                  onClick={pickItem("core/message.footer", entry.item.id)}
+                >
+                  <Icon name={entry.item.icon} size={13} />
+                  {replyLabeled && <span>{t(entry.item.titleKey)}</span>}
+                </button>
+              ))}
+              {replyMoreItems.length > 0 && (
+                <>
+                  <IconButton
+                    icon="more"
+                    label={t("settings-ui-layout.item_header_more")}
+                    size={24}
+                    iconSize={13}
+                    active={Boolean(replyMoreMenu.anchor)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectZone("core/message.footer", null);
+                      replyMoreMenu.open(e);
+                    }}
+                  />
+                  {replyMoreMenu.anchor && (
+                    <Menu
+                      anchor={replyMoreMenu.anchor}
+                      onClose={replyMoreMenu.close}
+                      width={196}
+                      items={replyMoreItems}
+                    />
+                  )}
+                </>
+              )}
+            </PreviewZone>
+
+            {/* Usage Card Overlay (shown when Usage Card region is active) */}
+            {activeRegionId === "core/conversation.overlay" && (
+              <PreviewZone
+                regionId="core/conversation.overlay"
+                activeRegionId={activeRegionId}
+                focusedItemId={focusedItemId}
+                onSelectZone={onSelectZone}
+                className="uil-real-usage-card"
+              >
+                {overlayRegion.variant !== "default" && (
+                  <div className="mb-2 flex items-center gap-1.5 text-submeta text-accent-ink">
+                    <Icon name="sparkles" size={12} />
+                    <span>
+                      {t(
+                        overlayRegion.variant === "breakdown"
+                          ? "settings-ui-layout.ribbon_usage_breakdown"
+                          : "settings-ui-layout.ribbon_usage_compact",
+                      )}
+                    </span>
+                  </div>
+                )}
+                <TurnUsageDetails
+                  usage={SAMPLE_USAGE_SUMMARY}
+                  cost={SAMPLE_TURN_COST}
+                  ms={2400}
+                  ttftMs={320}
+                  estimate
+                />
+              </PreviewZone>
+            )}
+
+            {/* Selection Floating Bar */}
+            <PreviewZone
+              regionId="core/message.selection-toolbar"
+              activeRegionId={activeRegionId}
+              focusedItemId={focusedItemId}
+              onSelectZone={onSelectZone}
+              className={cx(
+                "inline-flex w-fit flex-wrap items-center gap-1 rounded-card border border-line bg-surface shadow-card",
+                selectionRegion.variant === "compact" ? "px-2 py-1" : "px-2.5 py-1.5",
+              )}
+            >
+              {selectionVisible.map((entry) => (
+                <button
+                  key={entry.item.id}
+                  type="button"
+                  className="uil-preview-action-btn"
+                  data-ui-placement={entry.item.id}
+                  data-ui-protected={entry.item.hostProtected ? "true" : undefined}
+                  data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                  data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/message.selection-toolbar", entry.item.id)}
+                >
+                  <Icon name={entry.item.icon} size={13} />
+                  <span>{t(entry.item.titleKey)}</span>
+                </button>
+              ))}
+            </PreviewZone>
+          </div>
+        </div>
+
+        {/* Right-side vertical message navigation rail (ChatNavRail 1:1) */}
+        {isEntryShown(chromeNavRail) && (
           <PreviewZone
-            regionId="core/message.selection-toolbar"
+            regionId="core/conversation.chrome"
             activeRegionId={activeRegionId}
             focusedItemId={focusedItemId}
             onSelectZone={onSelectZone}
-            className={cx(
-              "inline-flex w-fit flex-wrap items-center gap-1 rounded-card border border-line bg-surface shadow-card",
-              selectionRegion.variant === "compact" ? "px-2 py-1" : "px-2.5 py-1.5",
-            )}
+            className="uil-chat-nav-rail-zone"
           >
-            {selectionVisible.map((entry) => (
-              <button
-                key={entry.item.id}
-                type="button"
-                className="uil-preview-action-btn"
-                data-ui-placement={entry.item.id}
-                data-ui-protected={entry.item.hostProtected ? "true" : undefined}
-                data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
-                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
-                onClick={pickItem("core/message.selection-toolbar", entry.item.id)}
-              >
-                <Icon name={entry.item.icon} size={13} />
-                <span>{t(entry.item.titleKey)}</span>
-              </button>
-            ))}
+            <button
+              type="button"
+              className="uil-chat-nav-rail"
+              data-testid="uil-preview-nav-rail"
+              data-ui-placement="core/conversation.nav-rail"
+              data-ui-focused={focusedItemId === "core/conversation.nav-rail" ? "true" : undefined}
+              data-ui-ghost={showHidden && chromeNavRail?.visibility === "hidden" ? "true" : undefined}
+              aria-label={t("settings-ui-layout.item_chrome_nav_rail")}
+              title={t("settings-ui-layout.item_chrome_nav_rail")}
+              onClick={pickItem("core/conversation.chrome", "core/conversation.nav-rail")}
+            >
+              <span className="uil-nav-rail-tick" />
+              <span className="uil-nav-rail-tick uil-nav-rail-tick-short" />
+              <span className="uil-nav-rail-tick uil-nav-rail-tick-active" />
+              <span className="uil-nav-rail-tick uil-nav-rail-tick-short" />
+              <span className="uil-nav-rail-tick" />
+            </button>
           </PreviewZone>
-        </div>
+        )}
       </div>
 
-      {/* Pure Side-Effect-Free Composer Shell */}
+      {/* Pure Side-Effect-Free Composer Dock */}
       <div className="uil-real-composer-dock">
+        {dockChromeShown && (
+          <PreviewZone
+            regionId="core/conversation.chrome"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mb-1.5"
+          >
+            <div className="uil-chat-chrome-dock-row" data-testid="uil-preview-chat-chrome-dock">
+              {isEntryShown(chromeRunningBar) && (
+                <button
+                  type="button"
+                  className="uil-chat-chrome-chip"
+                  data-ui-placement="core/conversation.running-status-bar"
+                  data-ui-focused={focusedItemId === "core/conversation.running-status-bar" ? "true" : undefined}
+                  data-ui-ghost={showHidden && chromeRunningBar?.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/conversation.chrome", "core/conversation.running-status-bar")}
+                >
+                  <Icon name="sparkles" size={11} className="shrink-0 text-accent-ink" />
+                  <span className="truncate">{t("settings-ui-layout.sample_running_status")}</span>
+                </button>
+              )}
+              {isEntryShown(chromeGoalBar) && (
+                <button
+                  type="button"
+                  className="uil-chat-chrome-chip"
+                  data-ui-placement="core/conversation.goal-bar"
+                  data-ui-focused={focusedItemId === "core/conversation.goal-bar" ? "true" : undefined}
+                  data-ui-ghost={showHidden && chromeGoalBar?.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/conversation.chrome", "core/conversation.goal-bar")}
+                >
+                  <Icon name="target" size={11} className="shrink-0 text-ink-3" />
+                  <span className="truncate">{t("settings-ui-layout.sample_goal_bar")}</span>
+                </button>
+              )}
+              {isEntryShown(chromeQueueStrip) && (
+                <button
+                  type="button"
+                  className="uil-chat-chrome-chip"
+                  data-ui-placement="core/conversation.queue-strip"
+                  data-ui-focused={focusedItemId === "core/conversation.queue-strip" ? "true" : undefined}
+                  data-ui-ghost={showHidden && chromeQueueStrip?.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/conversation.chrome", "core/conversation.queue-strip")}
+                >
+                  <Icon name="clock" size={11} className="shrink-0 text-ink-3" />
+                  <span className="truncate">{t("settings-ui-layout.sample_queue_strip")}</span>
+                </button>
+              )}
+            </div>
+          </PreviewZone>
+        )}
+
+        {/* Composer-top Assistant Task Tray (Needs you / In progress / To verify / Finished…) */}
+        {isEntryShown(taskTrayBarEntry) && taskTrayCapsules.length > 0 && (
+          <PreviewZone
+            regionId="core/conversation.task-tray"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mb-1.5"
+          >
+            <div
+              className="uil-preview-task-tray"
+              data-testid="uil-preview-task-tray"
+              data-ui-ghost={showHidden && taskTrayBarEntry?.visibility === "hidden" ? "true" : undefined}
+              data-tray-capsule-order={taskTrayCapsules.map((e) => e.item.id).join(",")}
+            >
+              {taskTrayCapsules.map((entry) => {
+                const meta = trayCapsuleMeta(entry.item.id);
+                return (
+                  <button
+                    key={entry.item.id}
+                    type="button"
+                    className="uil-preview-tray-capsule"
+                    data-ui-placement={entry.item.id}
+                    data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                    data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                    onClick={pickItem("core/conversation.task-tray", entry.item.id)}
+                  >
+                    <span className={cx("uil-preview-dot", meta.dot)} aria-hidden="true" />
+                    <span>{t(entry.item.titleKey)}</span>
+                    <span className="uil-preview-tray-count">{meta.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </PreviewZone>
+        )}
+
         <PreviewZone
           regionId="core/composer.actions"
           activeRegionId={activeRegionId}
@@ -1425,6 +1758,21 @@ export function InterfaceLayoutPreview({
                     />
                   </div>
                 )}
+                {composerPermission && (composerPermission.visibility === "pinned" || (showHidden && composerPermission.visibility === "hidden")) && (
+                  <button
+                    type="button"
+                    className="uil-preview-perm-chip"
+                    data-testid="uil-preview-permission-picker"
+                    data-ui-placement={composerPermission.item.id}
+                    data-ui-focused={focusedItemId === composerPermission.item.id ? "true" : undefined}
+                    data-ui-ghost={showHidden && composerPermission.visibility === "hidden" ? "true" : undefined}
+                    onClick={pickItem("core/composer.actions", composerPermission.item.id)}
+                  >
+                    <Icon name="shield" size={12} stroke={2} className="shrink-0" />
+                    <span className="truncate">{t("settings-ui-layout.sample_permission_default")}</span>
+                    <Icon name="chevron" size={11} stroke={2} className="shrink-0 text-ink-3" />
+                  </button>
+                )}
                 {composerPlusMenu.anchor && composerPlusItems.length > 0 && (
                   <Menu
                     anchor={composerPlusMenu.anchor}
@@ -1484,6 +1832,86 @@ export function InterfaceLayoutPreview({
             </div>
           </div>
         </PreviewZone>
+
+        {/* Bottom AgentStatusLine (source · workspace · context meter · inline quota) */}
+        {showStatusBarRow && (
+          <PreviewZone
+            regionId="core/composer.status-bar"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+            className="mt-1"
+          >
+            <div className="uil-preview-status-bar" data-testid="uil-preview-composer-status-bar">
+              {visibleStatusBarEntries.map((entry) => {
+                const id = entry.item.id;
+                const ghost = showHidden && entry.visibility === "hidden";
+                if (id === "core/composer.status-source") {
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="uil-preview-status-item"
+                      data-ui-placement={id}
+                      data-ui-focused={focusedItemId === id ? "true" : undefined}
+                      data-ui-ghost={ghost ? "true" : undefined}
+                      onClick={pickItem("core/composer.status-bar", id)}
+                    >
+                      <span>{t("settings-ui-layout.sample_status_source")}</span>
+                    </button>
+                  );
+                }
+                if (id === "core/composer.status-workspace") {
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="uil-preview-status-item"
+                      data-ui-placement={id}
+                      data-ui-focused={focusedItemId === id ? "true" : undefined}
+                      data-ui-ghost={ghost ? "true" : undefined}
+                      onClick={pickItem("core/composer.status-bar", id)}
+                    >
+                      <Icon name="git" size={11} className="shrink-0" />
+                      <span className="truncate">persona · main</span>
+                    </button>
+                  );
+                }
+                if (id === "core/composer.status-quota") {
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="uil-preview-status-item tabular-nums"
+                      data-ui-placement={id}
+                      data-ui-focused={focusedItemId === id ? "true" : undefined}
+                      data-ui-ghost={ghost ? "true" : undefined}
+                      onClick={pickItem("core/composer.status-bar", id)}
+                    >
+                      <span>5h 18%</span>
+                    </button>
+                  );
+                }
+                return null;
+              })}
+              {showStatusContextMeter && composerContextMeter && (
+                <button
+                  type="button"
+                  className="uil-preview-status-item tabular-nums"
+                  data-ui-placement={composerContextMeter.item.id}
+                  data-ui-focused={focusedItemId === composerContextMeter.item.id ? "true" : undefined}
+                  data-ui-ghost={showHidden && composerContextMeter.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/composer.actions", composerContextMeter.item.id)}
+                >
+                  <span className="uil-preview-ctx-bar" aria-hidden="true">
+                    <span className="uil-preview-ctx-fill" />
+                  </span>
+                  <span>{t("settings-ui-layout.sample_status_context")}</span>
+                </button>
+              )}
+            </div>
+          </PreviewZone>
+        )}
       </div>
     </div>
   );
