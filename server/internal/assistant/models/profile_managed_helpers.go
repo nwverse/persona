@@ -134,6 +134,12 @@ func ParseManagedLauncher(raw json.RawMessage) (LauncherModels, error) {
 
 // ModelProfileCardChange formats one changed field of a model profile for approval cards and audit summaries.
 func ModelProfileCardChange(l i18n.Lang, id, field string, before, after ModelProfile) string {
+	beforeText, afterText := ModelProfileCardValues(l, field, before, after)
+	return i18n.T(l, "assistant-settings_tool.change_model_binding", i18n.Args{"profile": id, "field": field, "before": beforeText, "after": afterText})
+}
+
+// ModelProfileCardValues represents absent and launcher-default values consistently in both approval layouts.
+func ModelProfileCardValues(l i18n.Lang, field string, before, after ModelProfile) (string, string) {
 	beforeText, afterText := "(unknown)", "(unknown)"
 	switch {
 	case strings.HasPrefix(field, "purposes."):
@@ -157,7 +163,7 @@ func ModelProfileCardChange(l i18n.Lang, id, field string, before, after ModelPr
 	case field == "description":
 		beforeText, afterText = before.Description, after.Description
 	}
-	return i18n.T(l, "assistant-settings_tool.change_model_binding", i18n.Args{"profile": id, "field": field, "before": beforeText, "after": afterText})
+	return beforeText, afterText
 }
 
 func mapTierPtr(t ModelTier, ok bool) *ModelTier {

@@ -9,8 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -20,6 +24,7 @@ const (
 	deliveryBackoffBase  = 5 * time.Second
 	deliveryBackoffMax   = 5 * time.Minute
 	maxSessionRecoveries = 3
+	maxTurnRetries       = 3
 	maxLostSessions      = 8
 )
 
@@ -30,6 +35,8 @@ const (
 	sweepWait uint8 = iota + 1
 	sweepSessionGone
 	sweepNoDraft
+	sweepRetryTurn
+	sweepTurnFailed
 )
 
 // SweepWait keeps the item in Looking without settling or detaching its session.
@@ -41,6 +48,26 @@ func SweepSessionGone() SweepAction { return SweepAction{kind: sweepSessionGone}
 // SweepNoDraft settles the turn as completed without a suggestion (or returns to waiting).
 func SweepNoDraft() SweepAction { return SweepAction{kind: sweepNoDraft} }
 
+// SweepRetryTurn retries a recoverable interrupted turn on the same processing session.
+func SweepRetryTurn() SweepAction { return SweepAction{kind: sweepRetryTurn} }
+
+// SweepTurnFailed settles a non-retryable model or runtime turn failure without retrying.
+func SweepTurnFailed() SweepAction { return SweepAction{kind: sweepTurnFailed} }
+
+// SweepReasonKey returns the i18n failure key for a non-wait, non-gone Looking sweep outcome.
+func SweepReasonKey(action SweepAction) string {
+	switch action.kind {
+	case sweepRetryTurn:
+		return "assistant-inbox_agent.turn_interrupted"
+	case sweepTurnFailed:
+		return "assistant-inbox_agent.turn_failed"
+	case sweepNoDraft:
+		return "assistant-inbox_agent.no_draft"
+	default:
+		return ""
+	}
+}
+
 func (a SweepAction) String() string {
 	switch a.kind {
 	case sweepWait:
@@ -49,6 +76,10 @@ func (a SweepAction) String() string {
 		return "session_gone"
 	case sweepNoDraft:
 		return "no_draft"
+	case sweepRetryTurn:
+		return "retry_turn"
+	case sweepTurnFailed:
+		return "turn_failed"
 	default:
 		return "invalid"
 	}
@@ -327,6 +358,109 @@ func DeliveryReady(now, nextAttemptAt time.Time) bool {
 	return nextAttemptAt.IsZero() || !now.Before(nextAttemptAt)
 }
 
+// TurnRetryDecision bounds automatic same-session retries of interrupted Looking turns.
+// Retry #1 is immediate so transient interruptions recover in the same pass; retries #2..maxTurnRetries
+// apply bounded exponential backoff via DeliveryBackoff; exceeding maxTurnRetries settles the item.
+func TurnRetryDecision(attempts int, now time.Time) (nextAttempts int, retryAt *time.Time, allowed bool) {
+	next := max(attempts, 0) + 1
+	if next > maxTurnRetries {
+		return next, nil, false
+	}
+	if next == 1 {
+		return next, nil, true
+	}
+	at := now.Add(DeliveryBackoff(next - 1))
+	return next, &at, true
+}
+
+// ClassifyLookingTurnError classifies a settled Looking processing session's turn error.
+// Genuine idle turns with no error stay SweepNoDraft; recoverable runtime/transient interruptions
+// return SweepRetryTurn; explicit user stops, permanent/quota/local-network errors, and unknown
+// non-empty errors fail closed as SweepTurnFailed.
+func ClassifyLookingTurnError(sess proto.Session) SweepAction {
+	text := strings.TrimSpace(sess.TurnError)
+	kind := strings.TrimSpace(sess.TurnErrorKind)
+	code := strings.TrimSpace(sess.TurnErrorCode)
+	if text == "" {
+		if last := strings.TrimSpace(sess.LastText); assistantwire.CutOff(last) {
+			text = last
+		}
+	}
+	if text == "" && kind == "" && code == "" {
+		return SweepNoDraft()
+	}
+	if proto.UnrecoverableTurnErrorCode(text) != "" || kind == proto.TurnErrorUnrecoverable ||
+		kind == proto.TurnErrorUser || kind == proto.TurnErrorUsageLimit || assistantwire.UsageLimitText(text) ||
+		sess.TurnErrorResumes || (sess.TurnErrorResetsAt != nil && !sess.TurnErrorResetsAt.IsZero()) ||
+		code == proto.TurnErrorUpstreamInvalidArgument || isPermanentTurnErrorCode(code, text) ||
+		safetyrefusal.Text(text) ||
+		assistantwire.ImageLimitErrorText(text) || assistantwire.ContextTooLongErrorText(text) || assistantwire.ToolSearchRefused(text) {
+		return SweepTurnFailed()
+	}
+	if code == proto.TurnErrorRuntimeStepDesync {
+		if kind == proto.TurnErrorTransient && turnrecovery.DesyncWords(text) {
+			return SweepRetryTurn()
+		}
+		return SweepTurnFailed()
+	}
+	if kind == "" || kind == proto.TurnErrorStopped {
+		if isRecoverableWorkerInterrupt(text) {
+			return SweepRetryTurn()
+		}
+		if kind == proto.TurnErrorStopped {
+			return SweepTurnFailed()
+		}
+	}
+	if kind == proto.TurnErrorNoOutput {
+		return SweepRetryTurn()
+	}
+	if modelretry.Permanent(text) || modelretry.LocalNetworkFailure(text) {
+		return SweepTurnFailed()
+	}
+	if kind == proto.TurnErrorTransient || isTransientTurnErrorCode(code) || modelretry.Temporary(text) {
+		return SweepRetryTurn()
+	}
+	return SweepTurnFailed()
+}
+
+func isPermanentTurnErrorCode(code, text string) bool {
+	switch code {
+	case proto.TurnErrorNotLoggedIn,
+		proto.TurnErrorAuthFailed,
+		proto.TurnErrorModelFallbackUnavailable,
+		proto.TurnErrorImagesTooLarge,
+		proto.TurnErrorContextTooLong,
+		proto.TurnErrorToolSearchUnsupported,
+		proto.TurnErrorCompactionSealed:
+		return true
+	case proto.TurnErrorModelRoute:
+		return !modelretry.GatewayOrUpstreamFailure(text)
+	default:
+		return false
+	}
+}
+
+func isTransientTurnErrorCode(code string) bool {
+	switch code {
+	case proto.TurnErrorRateLimited, proto.TurnErrorCapacityUnavailable, proto.TurnErrorUpstreamUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRecoverableWorkerInterrupt(text string) bool {
+	if strings.EqualFold(text, "the Antigravity CLI signed in again") {
+		return true
+	}
+	switch text {
+	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
+		return true
+	default:
+		return false
+	}
+}
+
 // EvaluateLookingSweep decides how sweepInboxAgents should handle a Looking processing session.
 // Dead, missing, or unsendable sessions on a reachable node always detach and requeue even when
 // wake or pending notes remain, because those notes can never be delivered to a dead session.
@@ -347,7 +481,7 @@ func EvaluateLookingSweep(wake, hasReadyPending bool, sess proto.Session, found,
 		sess.State == proto.StateUnknown || sess.PendingInteractions > 0 || sess.BackgroundWorking || len(sess.Queued) > 0 {
 		return SweepWait()
 	}
-	return SweepNoDraft()
+	return ClassifyLookingTurnError(sess)
 }
 
 // ReopenLookingEligible reports whether a grouped item's non-policy state allows escalateWithPolicy
@@ -538,6 +672,99 @@ func QueueNote[T any](pending []T, note T, isRetry func(T) bool) []T {
 		pending = pending[start:]
 	}
 	return pending
+}
+
+// KeepToldSince drops the notes already carried at count carried, keeping only those queued since.
+func KeepToldSince[T any](pending []T, curTold, carried int) []T {
+	return pending[len(pending)-min(max(curTold-carried, 0), len(pending)):]
+}
+
+// ClearSupersededContinue strips superseded continuation notes from pending without mutating pending's
+// backing array and clears in-memory turn-retry backoff. When forceBackoff is true, transport-failure
+// backoff is cleared too; otherwise only deliveryFails == 0 backoff is cleared.
+func ClearSupersededContinue[T any](pending []T, isContinue func(T) bool, deliveryFails int, deliveryAfter time.Time, forceBackoff bool) ([]T, int, time.Time) {
+	if slices.ContainsFunc(pending, isContinue) {
+		kept := make([]T, 0, len(pending))
+		for _, n := range pending {
+			if !isContinue(n) {
+				kept = append(kept, n)
+			}
+		}
+		pending = kept
+	}
+	if forceBackoff || deliveryFails == 0 {
+		return pending, 0, time.Time{}
+	}
+	return pending, deliveryFails, deliveryAfter
+}
+
+// FindInMap returns the first value in m satisfying pred, or the zero value when none matches.
+func FindInMap[K comparable, V any](m map[K]V, pred func(V) bool) (V, bool) {
+	for _, v := range m {
+		if pred(v) {
+			return v, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+// AnyInMap reports whether any value in m satisfies pred.
+func AnyInMap[K comparable, V any](m map[K]V, pred func(V) bool) bool {
+	_, ok := FindInMap(m, pred)
+	return ok
+}
+
+// IndexSlicePtrs indexes pointers to copies of items by keyOf.
+func IndexSlicePtrs[T any, K comparable](items []T, keyOf func(T) K) map[K]*T {
+	out := make(map[K]*T, len(items))
+	for _, item := range items {
+		c := item
+		out[keyOf(c)] = &c
+	}
+	return out
+}
+
+// CollectMapped applies fn to each element of items and appends results where ok is true.
+func CollectMapped[T, U any](items []T, fn func(T) (U, bool)) []U {
+	var out []U
+	for _, item := range items {
+		if u, ok := fn(item); ok {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// CollectFiltered maps only elements of items satisfying keep.
+func CollectFiltered[T, U any](items []T, keep func(T) bool, fn func(T) U) []U {
+	var out []U
+	for _, item := range items {
+		if keep(item) {
+			out = append(out, fn(item))
+		}
+	}
+	return out
+}
+
+// CollectMapEntries applies fn to each key/value pair in m and appends results where ok is true.
+func CollectMapEntries[K comparable, V, U any](m map[K]V, fn func(K, V) (U, bool)) []U {
+	out := make([]U, 0, len(m))
+	for k, v := range m {
+		if u, ok := fn(k, v); ok {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// SuggestedInboxTask builds a prompts.InboxTask snapshot for a non-cancelled task.
+func SuggestedInboxTask(id, title string, done bool) prompts.InboxTask {
+	state := "open"
+	if done {
+		state = "done"
+	}
+	return prompts.InboxTask{ID: id, Title: title, State: state}
 }
 
 // FilterReadyNotes returns a fresh slice containing only notes that are not deferred.

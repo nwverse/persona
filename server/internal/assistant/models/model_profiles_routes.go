@@ -22,25 +22,8 @@ import (
 
 // ---- comparing with the configuration ----
 
-// profileRecords reads the records of the categories any of ps names, each once: the view compares every profile
-// with them while it holds models.mu.
-func (c *Component) profileRecords(ctx context.Context, ps []ModelProfile) (map[string]ModelRecord, error) {
-	records := map[string]ModelRecord{}
-	for _, id := range ModelCategoryIDs {
-		if !slices.ContainsFunc(ps, func(p ModelProfile) bool { _, ok := p.Purposes[id]; return ok }) {
-			continue
-		}
-		r, err := c.ModelRecord(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		records[id] = r
-	}
-	return records, nil
-}
-
 // modelProfileChanges is what switching to p would change now: the categories whose choice differs from their records
-// (profileRecords) as ids, and the launcher fields (<launcher>.<field>). For the profile in use: where the
+// as ids, and the launcher fields (<launcher>.<field>). For the profile in use: where the
 // configuration has moved away from it.
 func modelProfileChanges(p ModelProfile, records map[string]ModelRecord, stored []StoredLauncher) []string {
 	changes := []string{}
@@ -166,44 +149,42 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 	if err != nil {
 		return nil, err
 	}
-	ctx = WithManagedSnapshot(ctx, stored)
-	records, err := c.profileRecords(ctx, profiles)
-	if err != nil {
-		return nil, err
-	}
-	normalizedRecords := make(map[string]ModelRecord, len(records))
+	ctx = WithManagedSnapshot(WithSettingsMemo(ctx), stored)
+	live := c.modelEvaluator(ctx)
+	normalizedRecords := map[string]ModelRecord{}
 	for _, id := range ModelCategoryIDs {
-		r, ok := records[id]
-		if !ok {
+		if !slices.ContainsFunc(profiles, func(p ModelProfile) bool { _, ok := p.Purposes[id]; return ok }) {
 			continue
 		}
-		if r.Binding.Provider == "" && r.Binding.Model != "" {
-			provider, err := c.resolveLegacyModelProvider(ctx, id, nil, records, stored)
-			if err != nil {
-				return nil, err
-			}
-			if provider != "" {
-				r.Binding.Provider = provider
-			}
+		r, err := live.record(id)
+		if err != nil {
+			return nil, err
+		}
+		r.Binding, err = live.normalizeLegacyBinding(id, r.Binding)
+		if err != nil {
+			return nil, err
 		}
 		normalizedRecords[id] = r
 	}
 	trials, trialsKnown := c.ModelProfileTrialSummaries(ctx, time.Now().UTC())
 	providers := c.ModelProviders(ctx)
 	lang := c.RequestCtxLang(ctx)
-	recordCache := maps.Clone(records)
 	for _, p := range profiles {
-		p.Purposes, err = c.normalizeProfilePurposes(ctx, p.Purposes, records, stored)
+		snapshot := profileLauncherSnapshot(stored, p.Launchers)
+		next := live.prospective(p.Purposes, snapshot)
+		p.Purposes, err = next.normalizeProfilePurposes()
 		if err != nil {
 			return nil, err
 		}
 		active := p.ID == activeID
 		pv := ModelProfileView{ModelProfile: p, Active: active, Changes: modelProfileChanges(p, normalizedRecords, stored)}
 		if len(p.Purposes) > 0 {
+			next.overlay = p.Purposes
+			previewProviders := profileModelProviders(providers, snapshot, p.Launchers)
 			resolved := make(map[string]resolvedBinding, len(p.Purposes))
-			for id, b := range p.Purposes {
-				if rb, ok := c.resolveProfilePurposeBinding(ctx, lang, id, b, p.Purposes, recordCache, providers, stored); ok {
-					resolved[id] = rb
+			for id := range p.Purposes {
+				if rb := next.resolveProfilePurposeBinding(lang, id, previewProviders, snapshot); rb != nil {
+					resolved[id] = *rb
 				}
 			}
 			if len(resolved) > 0 {
@@ -226,6 +207,27 @@ func (c *Component) modelProfileViewsLocked(ctx context.Context, profiles []Mode
 		views = append(views, pv)
 	}
 	return views, nil
+}
+
+// profileModelProviders applies prospective model facts to the read-only provider catalog. Availability and
+// capabilities come from the same inventory for every profile.
+func profileModelProviders(providers []ModelProvider, stored []StoredLauncher, fields map[string]LauncherModels) []ModelProvider {
+	if len(fields) == 0 {
+		return providers
+	}
+	out := slices.Clone(providers)
+	for _, l := range stored {
+		if _, ok := fields[l.Name]; !ok || l.ChannelAlias != "" {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(p ModelProvider) bool { return p.ID == LauncherProvider(l.Name) }); i >= 0 {
+			out[i].Model, out[i].Effort = l.Model, l.Effort
+			if l.Kind == "api" && l.API == "chat" {
+				out[i].ModelAliases = apiTierAliasTargets(l)
+			}
+		}
+	}
+	return out
 }
 
 // ---- the routes ----

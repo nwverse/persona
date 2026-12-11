@@ -81,6 +81,28 @@ func (c *Component) View() (items []assistantwire.NotificationRecord, ok bool) {
 	return nil, false
 }
 
+// ClaimOnce atomically reserves a deterministic external-receipt ID. Existing durable records and claims suppress
+// repeated completion observations; a failed log read fails closed rather than risking a duplicate interruption.
+func (c *Component) ClaimOnce(ctx context.Context, id string) bool {
+	if id == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.LoadLocked(ctx); err != nil {
+		c.host.Logf("assistant: load notifications for receipt claim: %v", err)
+		return false
+	}
+	if slices.ContainsFunc(*c.items, func(rec assistantwire.NotificationRecord) bool { return string(rec.ID) == id }) || c.claims[id] {
+		return false
+	}
+	if c.claims == nil {
+		c.claims = make(map[string]bool)
+	}
+	c.claims[id] = true
+	return true
+}
+
 // Routes serves the log to the apps: the list, and a record's handled state.
 func (c *Component) Routes() {
 	c.host.Handle("GET /api/v1/assistant/notifications", c.listNotifications)
