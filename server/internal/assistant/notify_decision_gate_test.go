@@ -660,3 +660,20 @@ func TestDecisionGateHeldAnswerLocalized(t *testing.T) {
 		}
 	}
 }
+
+// The gate's Host reads a conversation's task off the origin book (notifygate_wire.go): an OriginTask conversation's
+// ref on its own machine or with either machine unknown, and nothing for another machine or another origin.
+func TestNotifyGateHostReadsTheTaskOrigin(t *testing.T) {
+	s, ctx := newTestService(t, newFakeHub().withMachine()), t.Context()
+	s.originSet(ctx, "server", "o-run", OriginTask, "rt_x", "")
+	s.originSet(ctx, "", "o-any", OriginTask, "rt_y", "")
+	s.originSet(ctx, "server", "o-chat", OriginUser, "", "")
+	for _, tc := range []struct{ machine, session, ref string }{
+		{"server", "o-run", "rt_x"}, {"", "o-run", "rt_x"}, {"laptop", "o-run", ""}, {"laptop", "o-any", "rt_y"},
+		{"server", "o-chat", ""}, {"server", "o-none", ""},
+	} {
+		if ref := (notifyGateHost{s, s}).TaskOrigin(tc.machine, tc.session); ref != tc.ref {
+			t.Errorf("TaskOrigin(%q, %q) = %q, want %q", tc.machine, tc.session, ref, tc.ref)
+		}
+	}
+}
