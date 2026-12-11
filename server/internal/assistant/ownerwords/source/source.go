@@ -237,10 +237,17 @@ type ownerCall struct {
 	words                  string // its arguments' strings, whitespace taken out (ownerSquash), at most ownerEvidenceMax
 }
 
-// ownerEvidence is every tool call read, by time.
+// ownerEvidence is the tool calls read that may still prove a line, and each candidate line's latest proof so far.
+// While a read goes on, calls[:sorted] are in ownerCallLess order and the rest arrived since the last refresh; lines[:seen]
+// of the read have been matched against every call they can use, and byTime indexes those with a sender query by
+// their time (scan.go).
 type ownerEvidence struct {
 	calls  []ownerCall
-	proofs map[string]ownerCall
+	proofs map[string]ownerCall // by ownerLineID, words dropped
+	sorted int
+	seen   int
+	byTime []int
+	work   int // line and call pairs compared; tests bound it to show the refresh is not quadratic
 }
 
 // add keeps a tool_use item's arguments.
@@ -260,14 +267,20 @@ func (e *ownerEvidence) add(it proto.Item, machine, session, who string) {
 	e.calls = append(e.calls, ownerCall{at: it.TS, machine: machine, session: session, name: it.ToolName, who: who, words: words})
 }
 
-// sort orders the calls by time, for sender.
+// sort orders all the calls by time, for sender.
 func (e *ownerEvidence) sort() {
 	sort.SliceStable(e.calls, func(i, j int) bool { return ownerCallLess(e.calls[i], e.calls[j]) })
+	e.sorted = len(e.calls)
 }
 
 // sender is the latest tool call of another session that carried words in the lookback before at; false for none.
 func (e *ownerEvidence) sender(words string, at time.Time, machine, session string) (ownerCall, bool) {
 	windows, lookback := ownerWindows(words)
+	return e.senderBy(windows, lookback, at, machine, session)
+}
+
+// senderBy is sender for a line's runs of words, worked out before (ownerWindows). The calls must be sorted.
+func (e *ownerEvidence) senderBy(windows []string, lookback time.Duration, at time.Time, machine, session string) (ownerCall, bool) {
 	if len(windows) == 0 {
 		return ownerCall{}, false
 	}
@@ -275,16 +288,30 @@ func (e *ownerEvidence) sender(words string, at time.Time, machine, session stri
 	hi := sort.Search(len(e.calls), func(i int) bool { return e.calls[i].at.After(at) })
 	for i := hi - 1; i >= 0 && !e.calls[i].at.Before(from); i-- {
 		c := e.calls[i]
+		e.work++
 		if c.machine == machine && c.session == session {
 			continue // a session does not send to itself
 		}
-		for _, w := range windows {
-			if strings.Contains(c.words, w) {
-				return c, true
-			}
+		if ownerCarries(c.words, windows) {
+			return c, true
 		}
 	}
 	return ownerCall{}, false
+}
+
+// ownerCarries says whether a call's words carry one of a line's runs.
+func ownerCarries(words string, windows []string) bool {
+	for _, w := range windows {
+		if strings.Contains(words, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownerQueryLookback is how long before its line a sender query looks.
+func ownerQueryLookback(q proto.SenderQuery) time.Duration {
+	return time.Duration(q.Lookback) * time.Second
 }
 
 // judgeOwnerSender settles a line judgeOwnerLine left to its sender: the owner's app record, another session's tool

@@ -17,7 +17,7 @@ func TestOwnerRetainLimitStopsAndReports(t *testing.T) {
 		return ownerPage{Items: []proto.Item{ownerText(1, from.Add(time.Minute), "A retained owner line.")}, HasMore: true}, nil
 	}
 	sc := ownerScanBounded(context.Background(), []ownerTarget{target}, from, until, read, nil, 20, 1,
-		ownerReadMaxItemBytes, 1)
+		ownerLineWordsMax, 1)
 	if !sc.limited || len(sc.lines) != 0 {
 		t.Fatalf("retain cap did not stop before keeping the line: limited=%v lines=%d", sc.limited, len(sc.lines))
 	}
@@ -48,7 +48,7 @@ func TestOwnerManyCallsDoNotRetainTheirWords(t *testing.T) {
 	}
 	// Far below the total size of all 400 calls: without online pruning this stops at the retain cap.
 	sc := ownerScanBounded(context.Background(), targets, from, until, read, nil, 20, 2,
-		ownerReadMaxItemBytes, 512<<10)
+		ownerLineWordsMax, 512<<10)
 	if sc.limited || len(sc.lines) != 1 {
 		t.Fatalf("online evidence pruning did not release call words: limited=%v lines=%d gaps=%v/%v",
 			sc.limited, len(sc.lines), sc.unread, sc.incomplete)
@@ -68,14 +68,20 @@ func TestOwnerVeryLargeToolCallStillProvesASender(t *testing.T) {
 		"command": "herdr prompt w1:p2 '" + words + "'",
 		"padding": strings.Repeat("x", 2<<20),
 	})
-	var e ownerEvidence
-	e.add(call, "hub", "main", "Hub / main")
-	e.sort()
-	if len(e.calls) != 1 || len(e.calls[0].words) > ownerEvidenceMax {
-		t.Fatalf("the large tool call was dropped or not clipped: calls=%d", len(e.calls))
+	pages := map[string]ownerPage{
+		"mac": {Items: []proto.Item{ownerText(1, at, words)}},
+		"hub": {Items: []proto.Item{call}},
 	}
-	if _, ok := e.sender(words, at, "mac", "lane"); !ok {
-		t.Fatal("a tool input over the item skip limit stopped being evidence")
+	read := func(_ context.Context, m, _ string, _ int) (ownerPage, error) { return pages[m], nil }
+	targets := []ownerTarget{{machine: "mac", machineName: "Mac", session: "lane"}, {machine: "hub", machineName: "Hub", session: "main"}}
+	// maxWords far below the call's size: the limit is for owner lines; a call keeps its clipped arguments.
+	sc := ownerScanBounded(context.Background(), targets, ownerT0, ownerT0.Add(time.Hour), read, nil, 10, 2, 1024, ownerRetainBytes)
+	if sc.limited || len(sc.unread)+len(sc.incomplete) != 0 {
+		t.Fatalf("the large call left a gap: limited=%v %v / %v", sc.limited, sc.unread, sc.incomplete)
+	}
+	rows := ownerRowsOf(sc, nil, nil, time.UTC)
+	if len(rows) != 1 || rows[0].Source != ownerSourceAgent {
+		t.Fatalf("a tool input over the line limit stopped being evidence: %+v", rows)
 	}
 }
 

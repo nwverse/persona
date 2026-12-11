@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -13,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestOwnerEveryPageIsReadWithReturnedPermits(t *testing.T) {
+func TestOwnerEveryPageIsReadWithSeveralReaders(t *testing.T) {
 	from, until := ownerT0, ownerT0.Add(24*time.Hour)
 	pages := &ownerPages{items: map[string][]proto.Item{}}
 	var targets []ownerTarget
@@ -27,7 +28,7 @@ func TestOwnerEveryPageIsReadWithReturnedPermits(t *testing.T) {
 		pages.items[m+"/a"] = items
 		targets = append(targets, ownerTarget{machine: m, machineName: m, session: "a", title: "A"})
 	}
-	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 2, ownerReadMaxItemBytes, ownerRetainBytes)
+	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 2, ownerLineWordsMax, ownerRetainBytes)
 	if sc.limited || len(sc.lines) != 2*messages {
 		t.Fatalf("lines=%d want %d; limited=%v gaps=%v/%v", len(sc.lines), 2*messages, sc.limited, sc.unread, sc.incomplete)
 	}
@@ -36,66 +37,82 @@ func TestOwnerEveryPageIsReadWithReturnedPermits(t *testing.T) {
 	}
 }
 
-func TestOwnerOversizedItemIsSkippedOnlyForItsSession(t *testing.T) {
+func TestOwnerOversizedLineKeepsItsRowAndSender(t *testing.T) {
 	from, until := ownerT0, ownerT0.Add(24*time.Hour)
-	pages := &ownerPages{items: map[string][]proto.Item{
-		"big/a": {
+	ending := "and only the sending Agent's call carries this ending."
+	huge := strings.Repeat("y", 40<<10) + " " + ending
+	pages := map[string]ownerPage{
+		"big": {Items: []proto.Item{
 			ownerText(1, from.Add(time.Minute), "First ordinary message in the big session."),
-			ownerText(2, from.Add(2*time.Minute), strings.Repeat("x", 16<<10)),
+			ownerText(2, from.Add(2*time.Minute), huge),
 			ownerText(3, from.Add(3*time.Minute), "Third ordinary message after the oversized one."),
-		},
-		"quiet/b": {ownerText(1, from.Add(time.Minute), "Quiet computer still read completely.")},
-	}}
+		}},
+		// The sender's call carries only the line's last run of words, which lies past the kept prefix.
+		"sender": {Items: []proto.Item{ownerToolUse(1, from.Add(time.Minute), "Bash", map[string]any{"command": "herdr prompt p1 '" + ending + "'"})}},
+		"quiet":  {Items: []proto.Item{ownerText(1, from.Add(time.Minute), "Quiet computer still read completely.")}},
+	}
+	read := func(_ context.Context, m, _ string, _ int) (ownerPage, error) { return pages[m], nil }
 	targets := []ownerTarget{
 		{machine: "big", machineName: "Big", session: "a", title: "A"},
+		{machine: "sender", machineName: "Sender", session: "s", title: "S"},
 		{machine: "quiet", machineName: "Quiet", session: "b", title: "B"},
 	}
-	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 1,
-		4096, ownerRetainBytes)
-	var big, quiet int
+	sc := ownerScanBounded(context.Background(), targets, from, until, read, nil, 100, 1, 4096, ownerRetainBytes)
+	if len(sc.lines) != 4 || len(sc.unread)+len(sc.incomplete) != 0 || sc.limited {
+		t.Fatalf("lines=%d gaps=%v/%v limited=%v; an oversized line must be kept without a gap",
+			len(sc.lines), sc.unread, sc.incomplete, sc.limited)
+	}
 	for _, l := range sc.lines {
-		if l.line.machine == "big" {
-			big++
-		} else {
-			quiet++
+		if l.line.item.Text != "" {
+			t.Fatal("a judged line kept its raw text")
+		}
+		if v := l.verdictOf(); l.line.item.Seq == 2 && l.line.machine == "big" {
+			if len(v.words) > ownerEvidenceMax || len([]rune(v.text)) > ownerTextMax+1 {
+				t.Fatalf("the oversized line kept %d bytes of words and %d runes of text", len(v.words), len([]rune(v.text)))
+			}
 		}
 	}
-	if big != 2 || quiet != 1 {
-		t.Fatalf("big lines=%d quiet lines=%d; the skip stopped other reads", big, quiet)
-	}
-	var reported, quietGap bool
-	for _, g := range sc.incomplete {
-		if g.machine == "big" && strings.Contains(g.text, "1 item(s) larger than the read limit were skipped") {
-			reported = true
-		}
-		if g.machine == "quiet" {
-			quietGap = true
+	rows := ownerRowsOf(sc, nil, nil, time.UTC)
+	var found bool
+	for _, r := range rows {
+		if r.Machine == "Big" && strings.HasPrefix(r.Text, "yyyy") {
+			found = true
+			if r.Source != ownerSourceAgent || len([]rune(r.Text)) != ownerTextMax+1 {
+				t.Fatalf("oversized row: source %s, %d runes", r.Source, len([]rune(r.Text)))
+			}
 		}
 	}
-	if !reported || quietGap || len(sc.unread) != 0 {
-		t.Fatalf("gaps do not isolate the skipped item: unread=%v incomplete=%v", sc.unread, sc.incomplete)
+	if !found || len(rows) != 4 {
+		t.Fatalf("rows %d, oversized row found %v", len(rows), found)
 	}
 }
 
 func TestOwnerOversizedPageStopsOnlyItsSession(t *testing.T) {
 	from, until := ownerT0, ownerT0.Add(time.Hour)
+	h := (&fakeHost{owners: true, pages: &ownerPages{items: map[string][]proto.Item{
+		"big/a":   {ownerText(1, from.Add(time.Minute), strings.Repeat("x", ownerReadPageBytes+1))},
+		"quiet/b": {ownerText(1, from.Add(time.Minute), "Quiet line.")},
+	}}}).start(t)
+	r := New(h)
+	defer r.Close()
+	// Through the host's call, as a real read decodes it: the refusal still names the response limit.
+	if _, err := r.readPage(context.Background(), "big", "a", 0); !errors.Is(err, errOwnerPageBytes) {
+		t.Fatalf("the host call lost the page-size refusal: %v", err)
+	}
 	targets := []ownerTarget{
 		{machine: "big", machineName: "Big", session: "a", title: "A"},
 		{machine: "quiet", machineName: "Quiet", session: "b", title: "B"},
 	}
-	read := func(_ context.Context, machine, _ string, _ int) (ownerPage, error) {
-		if machine == "big" {
-			return ownerPage{}, errOwnerPageBytes
-		}
-		return ownerPage{Items: []proto.Item{ownerText(1, from.Add(time.Minute), "Quiet line.")}}, nil
-	}
-	sc := ownerScanBounded(context.Background(), targets, from, until, read, nil, 20, 1,
-		ownerReadMaxItemBytes, ownerRetainBytes)
+	sc := ownerScanBounded(context.Background(), targets, from, until, r.readPage, nil, 20, 1,
+		ownerLineWordsMax, ownerRetainBytes)
 	if len(sc.lines) != 1 || sc.lines[0].line.machine != "quiet" {
 		t.Fatalf("other computer did not finish: %+v", sc.lines)
 	}
-	if len(sc.unread) != 1 || !strings.Contains(sc.unread[0].text, "page larger than the read limit") {
+	if len(sc.unread) != 1 || sc.unread[0].text != "Big: not read (a page larger than the read limit was skipped)" {
 		t.Fatalf("oversized page gap: %v", sc.unread)
+	}
+	if len(sc.incomplete) != 0 {
+		t.Fatalf("an oversized page added another gap: %v", sc.incomplete)
 	}
 }
 
@@ -114,6 +131,11 @@ func TestOwnerParallelScanMatchesSerial(t *testing.T) {
 			"first":    {Items: []proto.Item{ownerToolUse(1, at.Add(-time.Minute), "send", map[string]any{"text": words})}},
 			"last":     {Items: []proto.Item{ownerToolUse(1, at.Add(-time.Minute), "send", map[string]any{"text": words})}},
 		}
+		// Unrelated calls the still-unread last session might need: about 3 MiB charged, over the small cap below.
+		for i := range 200 {
+			pages["first"] = ownerPage{Items: append(pages["first"].Items, ownerToolUse(i+2, at.Add(-30*time.Second),
+				"Bash", map[string]any{"command": fmt.Sprintf("pad %d %s", i, strings.Repeat("p", 8<<10))}))}
+		}
 		read := func(_ context.Context, m, _ string, _ int) (ownerPage, error) {
 			if m == "first" {
 				time.Sleep(3 * time.Millisecond) // sleep-ok: advances only the synctest clock, never wall time
@@ -121,8 +143,11 @@ func TestOwnerParallelScanMatchesSerial(t *testing.T) {
 			return pages[m], nil
 		}
 		for _, retain := range []int{ownerRetainBytes, 1 << 20} {
-			serial := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, 1, ownerReadMaxItemBytes, retain)
-			parallel := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, ownerReaders, ownerReadMaxItemBytes, retain)
+			serial := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, 1, ownerLineWordsMax, retain)
+			parallel := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, ownerReaders, ownerLineWordsMax, retain)
+			if serial.limited != (retain < ownerRetainBytes) {
+				t.Fatalf("retain %d: limited=%v; the small cap must really be reached", retain, serial.limited)
+			}
 			if !reflect.DeepEqual(serial, parallel) {
 				t.Fatalf("parallel scan differs from serial: %+v / %+v", serial, parallel)
 			}

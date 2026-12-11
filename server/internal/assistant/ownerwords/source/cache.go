@@ -11,7 +11,6 @@ const (
 	ownerHandoffBytes  = 24 << 20         // a result larger than this is not retained even in the short handoff slot
 	ownerHandoffIdle   = 3 * time.Minute  // a page request usually follows immediately; an idle handoff is short-lived
 	ownerHandoffMaxAge = 10 * time.Minute // absolute from completion; use never extends it
-	ownerHandoffMax    = 1                // oversized scans are large, so only the newest gets the second lease
 )
 
 // scanCached shares in-flight reads but admits only bounded, completed scans to the result cache. An oversized or
@@ -111,19 +110,11 @@ func (r *Reader) finishScan(key ownerScanKey, sc *ownerScan) {
 	r.armExpiryLocked()
 }
 
-// putHandoffLocked keeps only the newest oversized result. Its absolute deadline starts at read completion and is
-// not moved when callers renew the idle lease. Called with r.mu.
+// putHandoffLocked keeps only the newest oversized result: there is one handoff slot, so two large windows paged in
+// turn displace each other and the displaced one is read again on its next call. Its absolute deadline starts at read
+// completion and is not moved when callers renew the idle lease. Called with r.mu.
 func (r *Reader) putHandoffLocked(key ownerScanKey, sc *ownerScan, now time.Time) {
-	for otherKey, old := range r.handoffs {
-		if old != sc {
-			delete(r.handoffs, otherKey)
-		}
-	}
-	if len(r.handoffs) >= ownerHandoffMax {
-		for otherKey := range r.handoffs {
-			delete(r.handoffs, otherKey)
-		}
-	}
+	clear(r.handoffs)
 	sc.handoffIdle = now
 	sc.handoffUntil = now.Add(ownerHandoffMaxAge)
 	r.handoffs[key] = sc

@@ -65,21 +65,18 @@ func (r *Reader) diskSenders(ctx context.Context, sc *ownerScan) {
 	sc.disk = ownerDisk{senders: map[string]*ownerDiskSender{}, searched: map[string]bool{}, reasons: map[string]string{}}
 	byMachine := map[string][]proto.SenderQuery{}
 	machines := map[string]bool{}
-	for _, l := range sc.lines {
+	for i := range sc.lines {
+		l := &sc.lines[i]
 		if l.line.persona {
 			continue
 		}
 		machines[l.line.machine] = true
-		v := judgeOwnerLine(l.line)
-		if v.skip || (v.source != ownerSourceTyped && v.source != ownerSourceRoute) {
-			continue
-		}
-		if _, ok := sc.evidence.proof(v.words, l.line); ok {
-			continue
-		}
-		q, ok := proto.SenderQueryFor(ownerLineID(l.line), l.line.item.TS, l.line.session, l.line.pane, v.words)
+		q, ok := l.senderQuery()
 		if !ok {
-			continue // too short to tell by its words
+			continue // not a line a sender is looked for, or too short to tell by its words
+		}
+		if _, ok := sc.evidence.proof(l.verdictOf().words, l.line); ok {
+			continue
 		}
 		byMachine[l.line.machine] = append(byMachine[l.line.machine], q)
 	}

@@ -6,18 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const (
-	ownerReadPageBytes      = 16 << 20 // one raw session.items response; oversized responses stop only that session's page
-	ownerReadMaxItemBytes   = 1 << 20  // a retained candidate row larger than this is skipped and reported
+	ownerReadPageBytes      = 16 << 20 // one raw session.items response; a larger one stops only that session at that page
+	ownerLineWordsMax       = 1 << 20  // an owner line's words past this keep only its row text, sender runs and a prefix
 	ownerRetainBytes        = 16 << 20 // hard cap on candidate rows, pending calls and proofs during the read
-	ownerEvidencePruneEvery = 32       // prune pending calls after this many new calls when a later line needs them no longer
+	ownerEvidencePruneEvery = 32       // the fewest new calls between two prunes; the interval grows with what stays pending
+	// ownerMaxLookback bounds how long before a line any call that proves it may be (proto.SenderWindows' lookbacks).
+	ownerMaxLookback = max(proto.SenderLookback, proto.SenderShortLookback)
 )
 
 var errOwnerPageBytes = errors.New("owner_messages: a page exceeds the response limit")
@@ -35,16 +41,16 @@ func (p *ownerPage) UnmarshalJSON(raw []byte) error {
 type ownerReadState struct {
 	target        ownerTarget
 	before, pages int
-	oldestTS      time.Time // oldest item seen; a call newer than it cannot prove a future line of this session
+	oldestTS      time.Time // oldest item seen; a later page of this session holds only older items
 	done          bool
 	err           error
 	pageTooLarge  bool // this session stopped at a response that could not be decoded into an older position
-	reading       bool // its current page is still being consumed, so later items can still need evidence
-	largeItems    int  // candidate rows skipped individually for being over ownerReadMaxItemBytes
+	pending       bool // a page of it is scheduled in this round and not consumed yet, even if its computer's budget is spent
+	reading       bool // its current page is being consumed, so items later in that page are newer than oldestTS
 }
 
-// ownerRetain accounts the retained scan incrementally. evidence is the part that online pruning can release and
-// replace with much smaller proofs; used is the hard limit that stops the read with a gap.
+// ownerRetain accounts the retained scan incrementally. evidence is the part that online pruning can release;
+// used is the hard limit that stops the read with a gap.
 type ownerRetain struct {
 	limit, used, evidence int
 }
@@ -68,19 +74,22 @@ func (r *ownerRetain) chargeEvidence(n int) bool {
 	return true
 }
 
-func (r *ownerRetain) setEvidence(n int) {
-	r.used += n - r.evidence
-	r.evidence = n
+// forceEvidence counts n (possibly negative) even past the limit: a proof cannot be refused without changing a row,
+// so the caller checks the limit afterwards and stops the read instead.
+func (r *ownerRetain) forceEvidence(n int) {
+	r.used += n
+	r.evidence += n
 }
 
 func ownerScanTargets(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages int) *ownerScan {
-	return ownerScanBounded(ctx, targets, from, until, read, offline, pages, ownerReaders, ownerReadMaxItemBytes, ownerRetainBytes)
+	return ownerScanBounded(ctx, targets, from, until, read, offline, pages, ownerReaders, ownerLineWordsMax, ownerRetainBytes)
 }
 
-// ownerScanBounded reads deterministic rounds: one page per active session, with a fleet-wide worker limit.
-// Responses are consumed in target order, not completion order, so equal-time evidence agrees with serial reads.
-// retainLimit is the hard retained-bytes cap; reaching it stops the read and is reported as a gap.
-func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages, readers, maxItem, retainLimit int) *ownerScan {
+// ownerScanBounded reads deterministic rounds: one page per active session, at most readers requests of this read in
+// flight. Responses are consumed in target order, not completion order, so equal-time evidence agrees with serial
+// reads. maxWords is the most of an owner line's words kept whole (ownerLineWordsMax); retainLimit is the hard
+// retained-bytes cap, and reaching it even after pruning stops the read and is reported as a gap.
+func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, offline map[string]string, pages, readers, maxWords, retainLimit int) *ownerScan {
 	ctx, cancel := context.WithTimeout(ctx, ownerReadTimeout)
 	defer cancel()
 	sc := &ownerScan{}
@@ -96,9 +105,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 	used := map[string]int{}
 	retain := &ownerRetain{limit: retainLimit}
 	prune := func() {
-		sc.evidence.prune(sc.lines, states, used, pages)
-		n := 2*ownerSize(sc.evidence.calls, retain.limit) + 2*ownerSize(sc.evidence.proofs, retain.limit)
-		retain.setEvidence(n)
+		sc.evidence.prune(sc.lines, states, used, pages, retain)
 		if retain.used > retain.limit {
 			sc.limited = true
 		}
@@ -110,6 +117,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 			if !s.done && s.err == nil && used[s.target.machine] < pages {
 				round = append(round, i)
 				used[s.target.machine]++
+				s.pending = true
 			}
 		}
 		if len(round) == 0 {
@@ -133,6 +141,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 					break
 				}
 				if errs[j] != nil {
+					s.pending = false
 					if errors.Is(errs[j], errOwnerPageBytes) {
 						// The raw page could not be decoded into items, so there is no older position to continue
 						// from. Stop this session only and name the gap; other computers keep reading.
@@ -146,20 +155,20 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 				}
 				s.pages++
 				s.reading = true
-				s.consume(sc, results[j], from, until, maxItem, retain, prune)
-				s.reading = false
+				s.consume(sc, results[j], from, until, maxWords, retain, prune)
+				s.reading, s.pending = false, false
 				results[j] = ownerPage{}
 			}
 		}
 	}
-	sc.readGaps(states)
+	sc.readGaps(states, used, pages)
 	sortGaps(sc.unread)
 	sortGaps(sc.incomplete)
 	sc.evidence.compact(sc.lines)
 	return sc
 }
 
-func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time.Time, maxItem int, retain *ownerRetain, prune func()) {
+func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time.Time, maxWords int, retain *ownerRetain, prune func()) {
 	t := s.target
 	typed := map[int]bool{}
 	for _, pos := range transcript.UserInputPositions(page.Items) {
@@ -189,13 +198,12 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 			if len(call.calls) == 0 {
 				continue
 			}
-			n := 2 * ownerSize(call.calls, retain.limit)
-			if !retain.chargeEvidence(n) {
-				sc.limited = true
+			c := call.calls[0]
+			if !sc.keep(retain, ownerCallBytes(c, retain.limit), true, prune) {
 				return
 			}
-			sc.evidence.calls = append(sc.evidence.calls, call.calls...)
-			if len(sc.evidence.calls) >= ownerEvidencePruneEvery && len(sc.evidence.calls)%ownerEvidencePruneEvery == 0 {
+			sc.evidence.calls = append(sc.evidence.calls, c)
+			if sc.evidence.due() {
 				prune()
 				if sc.limited {
 					return
@@ -207,20 +215,11 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 			continue
 		}
 		line := ownerLine{item: it, machine: t.machine, session: t.session, pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}
-		if judgeOwnerLine(line).skip {
-			continue // tool results and other non-rows are not retained and get no size gap
+		kept, ok := newOwnerScanned(line, &t, maxWords)
+		if !ok {
+			continue // tool results and other non-rows are not retained and get no gap
 		}
-		// Keep only fields read by judgeOwnerLine and the row/cursor, never images, tool results or views.
-		line.item = proto.Item{ID: it.ID, Seq: it.Seq, TS: it.TS, Role: it.Role, Kind: it.Kind, Text: it.Text,
-			ClientMsgID: it.ClientMsgID, From: it.From, Injected: it.Injected, Source: it.Source}
-		kept := ownerScanned{line: line, target: &t}
-		if maxItem > 0 && ownerSize(kept, maxItem+1) > maxItem {
-			s.largeItems++
-			continue
-		}
-		n := 2 * ownerSize(kept, retain.limit)
-		if !retain.charge(n) {
-			sc.limited = true
+		if !sc.keep(retain, 2*ownerSize(kept, retain.limit), false, prune) {
 			return
 		}
 		sc.lines = append(sc.lines, kept)
@@ -229,11 +228,63 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 	s.before = first
 }
 
-func (sc *ownerScan) readGaps(states []ownerReadState) {
+// keep charges n retained bytes (evidence: releasable by pruning). When the cap is reached it prunes once and tries
+// again; false, with the read limited, when even that does not make room.
+func (sc *ownerScan) keep(retain *ownerRetain, n int, evidence bool, prune func()) bool {
+	charge := retain.charge
+	if evidence {
+		charge = retain.chargeEvidence
+	}
+	if charge(n) {
+		return true
+	}
+	prune()
+	if !sc.limited && charge(n) {
+		return true
+	}
+	sc.limited = true
+	return false
+}
+
+// newOwnerScanned judges an owner line once, as it is read: its verdict, the record words and the sender runs are
+// taken from all of its words. Only what the row, cursor, proof and disk lookups use is kept: never the raw text,
+// images, tool results or views. A line whose words exceed maxWords keeps only a prefix of them (for the caller's
+// anchored Agent prefix) and its row text clipped as every row's is; it is neither skipped nor a gap. false: no row.
+func newOwnerScanned(line ownerLine, target *ownerTarget, maxWords int) (ownerScanned, bool) {
+	v := judgeOwnerLine(line)
+	if v.skip {
+		return ownerScanned{}, false
+	}
+	l := ownerScanned{line: line, target: target, judged: true}
+	if v.source == ownerSourceTyped || v.source == ownerSourceRoute {
+		l.record = ownerRecordWords(v.words)
+		l.query, l.queried = proto.SenderQueryFor(ownerLineID(line), line.item.TS, line.session, line.pane, v.words)
+	}
+	large := maxWords > 0 && len(v.words) > maxWords
+	if large {
+		v.words = strings.ToValidUTF8(v.words[:min(len(v.words), ownerEvidenceMax)], "")
+	}
+	// Cloned so that no retained string pins the page's decoded text.
+	v.text, v.words, v.why, v.ownText = strings.Clone(v.text), strings.Clone(v.words), strings.Clone(v.why), strings.Clone(v.ownText)
+	v.spoken = slices.Clone(v.spoken)
+	for i, s := range v.spoken {
+		if large {
+			s = textfmt.Clip(s, ownerTextMax)
+		}
+		v.spoken[i] = strings.Clone(s)
+	}
+	l.verdict = v
+	it := line.item
+	l.line.item = proto.Item{ID: it.ID, Seq: it.Seq, TS: it.TS, Role: it.Role, Kind: it.Kind}
+	return l, true
+}
+
+// readGaps names every session the read did not finish, with the one reason that stopped it, in unread (nothing read)
+// or incomplete (read part of the way). A computer none of whose sessions was read is listed once, with its reasons.
+func (sc *ownerScan) readGaps(states []ownerReadState, used map[string]int, pages int) {
 	type counts struct {
-		total, failed, skipped int
-		largePage              int
-		name                   string
+		total, failed, largePage, budget, retained int
+		name                                       string
 	}
 	machines := map[string]counts{}
 	for _, s := range states {
@@ -242,11 +293,13 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 		c.total++
 		c.name = t.machineName
 		where := t.machineName + " / " + t.title + " (" + t.session + "): "
+		// The retained-result limit is named only for a session it stopped: one whose computer still had pages left,
+		// or whose scheduled page was never consumed. Otherwise the page budget had already ended it.
+		retained := sc.limited && (used[t.machine] < pages || s.pending)
 		why := ""
 		switch {
 		case s.pageTooLarge:
 			if s.pages == 0 {
-				c.skipped++
 				c.largePage++
 				why = "not read (a page larger than the read limit was skipped)"
 			} else {
@@ -257,15 +310,19 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 			if s.pages == 0 {
 				c.failed++
 			}
+		case !s.done && retained:
+			if s.pages == 0 {
+				c.retained++
+				why = "not read (the retained-result limit ran out first)"
+			} else {
+				why = "not read back to the window's start (the retained-result limit ran out)"
+			}
 		case !s.done:
 			if s.pages == 0 {
-				c.skipped++
+				c.budget++
 				why = "not read (the read's time or page budget ran out first)"
 			} else {
 				why = "not read back to the window's start (the read's time or page budget ran out)"
-			}
-			if sc.limited {
-				why += "; the retained-result limit ran out"
 			}
 		}
 		if why != "" {
@@ -276,14 +333,10 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 				sc.incomplete = append(sc.incomplete, gap)
 			}
 		}
-		if s.largeItems > 0 {
-			sc.incomplete = append(sc.incomplete, ownerGap{machine: t.machine, text: where +
-				fmt.Sprintf("%d item(s) larger than the read limit were skipped", s.largeItems)})
-		}
 		machines[t.machine] = c
 	}
 	for m, c := range machines {
-		if c.failed+c.skipped != c.total {
+		if c.failed+c.largePage+c.budget+c.retained != c.total {
 			continue
 		}
 		kept := sc.unread[:0]
@@ -293,17 +346,32 @@ func (sc *ownerScan) readGaps(states []ownerReadState) {
 			}
 		}
 		sc.unread = kept
-		why := "no session could be read"
-		switch {
-		case c.skipped == 0:
+		var why string
+		switch c.total {
+		case c.failed:
 			why = "every read failed"
-		case c.failed == 0 && c.largePage == c.skipped:
+		case c.largePage:
 			why = "not read (a page larger than the read limit was skipped)"
-		case c.failed == 0:
+		case c.budget:
 			why = "not read (the read's time or page budget ran out first)"
-		}
-		if sc.limited && c.skipped > 0 {
-			why += "; the retained-result limit ran out"
+		case c.retained:
+			why = "not read (the retained-result limit ran out first)"
+		default:
+			var parts []string
+			for _, p := range []struct {
+				n    int
+				what string
+			}{
+				{c.failed, "failed"},
+				{c.largePage, "had a page larger than the read limit"},
+				{c.budget, "were not reached before the read's time or page budget ran out"},
+				{c.retained, "were not reached before the retained-result limit ran out"},
+			} {
+				if p.n > 0 {
+					parts = append(parts, fmt.Sprintf("%d %s", p.n, p.what))
+				}
+			}
+			why = "no session could be read (" + strings.Join(parts, "; ") + ")"
 		}
 		sc.unread = append(sc.unread, ownerGap{machine: m, text: c.name + ": " + why})
 	}
@@ -350,65 +418,208 @@ func ownerSize(value any, limit int) int {
 	return size(reflect.ValueOf(value))
 }
 
-// refreshProofs keeps the latest proving call for every candidate line known so far. Older proofs already moved out
-// of e.calls stay in e.proofs; a newly seen call replaces one only when it is later under the sender's total order.
-func (e *ownerEvidence) refreshProofs(lines []ownerScanned) {
-	if e.proofs == nil {
-		e.proofs = map[string]ownerCall{}
+// The online pruning below rests on one property of session.items: a session is read from its newest page back, so
+// every item of a later page is older than every item already read from that session (its oldestTS), while the
+// items of the page being consumed may still be newer. A call can prove only a line at or after its own time, so a
+// pending call no open session can still yield such a line for is dropped once every line read so far has been
+// matched against it.
+
+// ownerCallBytes is what one pending call is charged: its storage, twice for the slice it grows.
+func ownerCallBytes(c ownerCall, limit int) int { return 2 * ownerSize(c, limit) }
+
+// ownerProofBytes is what one kept proof is charged: its entry in the proof map, key included, twice for growth.
+func ownerProofBytes(id string, c ownerCall) int {
+	return 2 * (32 + len(id) + ownerSize(c, ownerRetainBytes))
+}
+
+// due says whether enough calls arrived since the last refresh to prune: at least ownerEvidencePruneEvery, and at
+// least as many as stayed pending, so the work of all prunes stays linear in the calls read.
+func (e *ownerEvidence) due() bool {
+	return len(e.calls)-e.sorted >= max(ownerEvidencePruneEvery, e.sorted)
+}
+
+// mergeFresh sorts the calls read since the last refresh into the pending ones and returns them in order.
+func (e *ownerEvidence) mergeFresh() []ownerCall {
+	fresh := e.calls[e.sorted:]
+	if len(fresh) == 0 {
+		return nil
 	}
-	for _, l := range lines {
-		v := judgeOwnerLine(l.line)
-		if v.source != ownerSourceTyped && v.source != ownerSourceRoute {
-			continue
+	slices.SortStableFunc(fresh, ownerCallCmp)
+	if e.sorted == 0 || !ownerCallLess(fresh[0], e.calls[e.sorted-1]) {
+		e.sorted = len(e.calls)
+		return fresh
+	}
+	out := slices.Clone(fresh)
+	i, j := e.sorted-1, len(out)-1
+	for k := len(e.calls) - 1; j >= 0; k-- {
+		if i >= 0 && ownerCallLess(out[j], e.calls[i]) {
+			e.calls[k] = e.calls[i]
+			i--
+		} else {
+			e.calls[k] = out[j]
+			j--
 		}
-		c, ok := e.sender(v.words, l.line.item.TS, l.line.machine, l.line.session)
+	}
+	e.sorted = len(e.calls)
+	return out
+}
+
+// refresh brings every candidate line's proof up to date with the pending calls, comparing only what is new since the
+// last refresh: the lines read since then against every pending call, and the calls read since then against the
+// earlier lines in their time range. charge, when set, is told the proof map's change in bytes.
+func (e *ownerEvidence) refresh(lines []ownerScanned, charge func(int)) {
+	fresh := e.mergeFresh()
+	older := len(e.byTime)
+	for i := e.seen; i < len(lines); i++ {
+		l := &lines[i]
+		q, ok := l.senderQuery()
 		if !ok {
 			continue
 		}
-		id := ownerLineID(l.line)
-		if old, exists := e.proofs[id]; exists && !ownerCallProofLess(old, c) {
-			continue
+		if c, ok := e.senderBy(q.Windows, ownerQueryLookback(q), l.line.item.TS, l.line.machine, l.line.session); ok {
+			e.offer(q.Key, c, charge)
 		}
-		c.words = ""
-		e.proofs[id] = c
+		e.byTime = append(e.byTime, i)
 	}
-}
-
-// prune drops pending calls that no future line of any other session can use. A future line is read further back
-// than its session's oldest item; once that frontier is strictly before the call's time, the call would be after
-// the line and cannot prove it. Proofs for lines already read are refreshed before anything is dropped.
-func (e *ownerEvidence) prune(lines []ownerScanned, states []ownerReadState, used map[string]int, pageLimit int) {
-	if len(e.calls) == 0 {
-		return
-	}
-	e.sort()
-	e.refreshProofs(lines)
-	kept := e.calls[:0]
-	for _, c := range e.calls {
-		needed := false
-		for i := range states {
-			s := &states[i]
-			if s.target.machine == c.machine && s.target.session == c.session {
-				continue // a session does not prove its own lines
-			}
-			closed := s.done || s.err != nil || s.pageTooLarge || (used[s.target.machine] >= pageLimit && !s.reading)
-			if !closed && (s.reading || s.oldestTS.IsZero() || !s.oldestTS.Before(c.at)) {
-				needed = true
+	old := e.byTime[:older]
+	for _, c := range fresh {
+		lo := sort.Search(len(old), func(k int) bool { return !lines[old[k]].line.item.TS.Before(c.at) })
+		for _, i := range old[lo:] {
+			l := &lines[i]
+			at := l.line.item.TS
+			if at.After(c.at.Add(ownerMaxLookback)) {
 				break
 			}
-		}
-		if needed {
-			kept = append(kept, c)
+			e.work++
+			q, _ := l.senderQuery()
+			if c.at.Before(at.Add(-ownerQueryLookback(q))) || (c.machine == l.line.machine && c.session == l.line.session) {
+				continue
+			}
+			if ownerCarries(c.words, q.Windows) {
+				e.offer(q.Key, c, charge)
+			}
 		}
 	}
-	e.calls = kept
+	if newer := e.byTime[older:]; len(newer) > 0 {
+		byTS := func(a, b int) int { return lines[a].line.item.TS.Compare(lines[b].line.item.TS) }
+		slices.SortStableFunc(newer, byTS)
+		if older > 0 && byTS(newer[0], old[older-1]) < 0 {
+			merged := make([]int, 0, len(e.byTime))
+			i, j := 0, 0
+			for i < len(old) || j < len(newer) {
+				if j == len(newer) || (i < len(old) && byTS(old[i], newer[j]) <= 0) {
+					merged = append(merged, old[i])
+					i++
+				} else {
+					merged = append(merged, newer[j])
+					j++
+				}
+			}
+			e.byTime = merged
+		}
+	}
+	e.seen = len(lines)
+}
+
+// offer keeps c as line id's proof when it is later, under the sender's total order, than the proof kept so far.
+func (e *ownerEvidence) offer(id string, c ownerCall, charge func(int)) {
+	if e.proofs == nil {
+		e.proofs = map[string]ownerCall{}
+	}
+	c.words = ""
+	old, exists := e.proofs[id]
+	if exists && !ownerCallProofLess(old, c) {
+		return
+	}
+	if charge != nil {
+		n := ownerProofBytes(id, c)
+		if exists {
+			n -= ownerProofBytes(id, old)
+		}
+		charge(n)
+	}
+	e.proofs[id] = c
+}
+
+// ownerFrontier is the newest a line an open session may still yield can be: unbounded (inf) while its current page
+// is being consumed or before anything of it was read, else its oldest item so far.
+type ownerFrontier struct {
+	at               time.Time
+	inf, ok          bool
+	machine, session string
+}
+
+// newer says whether f bounds later lines than o does.
+func (f ownerFrontier) newer(o ownerFrontier) bool {
+	switch {
+	case !f.ok:
+		return false
+	case !o.ok:
+		return true
+	case f.inf != o.inf:
+		return f.inf
+	}
+	return f.at.After(o.at)
+}
+
+// ownerFrontiers are the two newest frontiers of the open sessions: a call's own session cannot use it, so the newest
+// frontier of another session is the first of these two that is not the call's.
+type ownerFrontiers [2]ownerFrontier
+
+// ownerFrontiersOf finds them in one pass. A session is open until it is done, failed or stopped at an oversized page;
+// a computer's spent page budget closes it only when no scheduled page of it is still waiting to be consumed.
+func ownerFrontiersOf(states []ownerReadState, used map[string]int, pageLimit int) ownerFrontiers {
+	var top ownerFrontiers
+	for i := range states {
+		s := &states[i]
+		if s.done || s.err != nil || s.pageTooLarge || (used[s.target.machine] >= pageLimit && !s.pending) {
+			continue
+		}
+		f := ownerFrontier{at: s.oldestTS, inf: s.reading || s.oldestTS.IsZero(), ok: true,
+			machine: s.target.machine, session: s.target.session}
+		switch {
+		case f.newer(top[0]):
+			top[1], top[0] = top[0], f
+		case f.newer(top[1]):
+			top[1] = f
+		}
+	}
+	return top
+}
+
+// needs says whether a line some open session other than c's may still yield can be at or after c's time.
+func (top ownerFrontiers) needs(c ownerCall) bool {
+	f := top[0]
+	if f.ok && f.machine == c.machine && f.session == c.session {
+		f = top[1]
+	}
+	return f.ok && (f.inf || !f.at.Before(c.at))
+}
+
+// prune refreshes the proofs of every line read so far, then drops the pending calls no future line can use, in
+// O(sessions + pending calls) after the refresh. The dropped calls' storage is cleared, not just resliced away.
+func (e *ownerEvidence) prune(lines []ownerScanned, states []ownerReadState, used map[string]int, pageLimit int, retain *ownerRetain) {
+	e.refresh(lines, retain.forceEvidence)
+	top := ownerFrontiersOf(states, used, pageLimit)
+	kept := e.calls[:0]
+	for _, c := range e.calls {
+		if top.needs(c) {
+			kept = append(kept, c)
+		} else {
+			retain.forceEvidence(-ownerCallBytes(c, retain.limit))
+		}
+	}
+	clear(e.calls[len(kept):])
+	e.calls, e.sorted = kept, len(kept)
 }
 
 // compact finishes the online pruning: every candidate keeps its latest proof and pending argument words are gone.
 func (e *ownerEvidence) compact(lines []ownerScanned) {
-	e.sort()
-	e.refreshProofs(lines)
-	e.calls = nil
+	e.refresh(lines, nil)
+	if e.proofs == nil {
+		e.proofs = map[string]ownerCall{}
+	}
+	e.calls, e.sorted, e.seen, e.byTime = nil, 0, 0, nil
 }
 
 // ownerCallProofLess orders two possible proofs by time and identity, never by their now-empty argument words.
@@ -424,7 +635,7 @@ func ownerCallProofLess(a, b ownerCall) bool {
 	return false
 }
 
-// sort orders equal-time calls by their identity too, never by which reader finished first.
+// ownerCallLess orders equal-time calls by their identity too, never by which reader finished first.
 func ownerCallLess(a, b ownerCall) bool {
 	if !a.at.Equal(b.at) {
 		return a.at.Before(b.at)
@@ -437,6 +648,18 @@ func ownerCallLess(a, b ownerCall) bool {
 	return false
 }
 
+// ownerCallCmp is ownerCallLess as a comparison.
+func ownerCallCmp(a, b ownerCall) int {
+	switch {
+	case ownerCallLess(a, b):
+		return -1
+	case ownerCallLess(b, a):
+		return 1
+	}
+	return 0
+}
+
+// proof is the latest call proving l: the kept proof once the read is compacted, else a search of the sorted calls.
 func (e *ownerEvidence) proof(words string, l ownerLine) (ownerCall, bool) {
 	if e.proofs != nil {
 		c, ok := e.proofs[ownerLineID(l)]

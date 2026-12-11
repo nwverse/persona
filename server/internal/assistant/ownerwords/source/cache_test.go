@@ -31,9 +31,57 @@ func TestOwnerCacheMovesOversizedAndLimitedScansToHandoff(t *testing.T) {
 		finishTestScan(r, 1, 32, true)
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if len(r.scans) != 0 || len(r.handoffs) != ownerHandoffMax || r.timer == nil {
+		if len(r.scans) != 0 || len(r.handoffs) != 1 || r.timer == nil {
 			t.Fatalf("oversized/limited results did not get one handoff: scans=%d handoffs=%d timer=%v",
 				len(r.scans), len(r.handoffs), r.timer)
+		}
+		if _, newest := r.handoffs[ownerScanKey{from: ownerT0.Add(time.Hour)}]; !newest {
+			t.Fatal("the handoff slot did not keep the newest result")
+		}
+	})
+}
+
+func TestOwnerHandoffRefusesResultsOverItsByteCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(nil)
+		defer r.Close()
+		finishTestScan(r, 0, ownerRetainBytes+1, false)
+		finishTestScan(r, 1, ownerHandoffBytes+1, false)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.scans) != 0 {
+			t.Fatalf("a result over the handoff cap stayed in the cache: %d", len(r.scans))
+		}
+		if _, over := r.handoffs[ownerScanKey{from: ownerT0.Add(time.Hour)}]; over {
+			t.Fatal("a result over ownerHandoffBytes took the handoff slot")
+		}
+		if _, kept := r.handoffs[ownerScanKey{from: ownerT0}]; !kept || len(r.handoffs) != 1 {
+			t.Fatalf("a refused result displaced the newest one that fits: %d handoffs", len(r.handoffs))
+		}
+	})
+}
+
+func TestOwnerHandoffExpiresAfterIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(nil)
+		defer r.Close()
+		finishTestScan(r, 0, ownerRetainBytes+1, false)
+		finishTestScan(r, 1, ownerRetainBytes+1, false)
+		time.Sleep(ownerHandoffIdle - time.Second) // sleep-ok: advances only the synctest clock, never wall time
+		synctest.Wait()
+		r.mu.Lock()
+		_, kept := r.handoffs[ownerScanKey{from: ownerT0.Add(time.Hour)}]
+		n := len(r.handoffs)
+		r.mu.Unlock()
+		if !kept || n != 1 {
+			t.Fatalf("before its idle lease ended the slot held %d results, newest kept=%v", n, kept)
+		}
+		time.Sleep(2 * time.Second) // sleep-ok: advances only the synctest clock, never wall time
+		synctest.Wait()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.handoffs) != 0 || r.timer != nil {
+			t.Fatalf("an idle handoff outlived ownerHandoffIdle without another request: %d, timer %v", len(r.handoffs), r.timer)
 		}
 	})
 }

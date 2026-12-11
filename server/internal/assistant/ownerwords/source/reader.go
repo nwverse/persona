@@ -43,7 +43,7 @@ const (
 	ownerPageBudget   = 4000 // pages the read of one computer takes at most, across its sessions
 	ownerReadTimeout  = 4 * time.Minute
 	ownerCallTimeout  = 30 * time.Second
-	ownerReaders      = 4 // pages in flight across the whole fleet
+	ownerReaders      = 4 // session.items requests one read has in flight
 	ownerCacheTTL     = 10 * time.Minute
 	ownerCacheMax     = 4
 	ownerDefaultLimit = 50
@@ -156,6 +156,42 @@ type ownerReader func(ctx context.Context, machine, session string, before int) 
 type ownerScanned struct {
 	line   ownerLine
 	target *ownerTarget
+	// judged: verdict, record and query were taken from the whole line when it was read (newOwnerScanned), and line
+	// keeps only the item's identity and time. A line built without them is judged from its item when asked.
+	judged  bool
+	verdict ownerVerdict
+	record  string            // ownerRecordWords of the line's words
+	query   proto.SenderQuery // the runs its sender's call must carry, when queried
+	queried bool
+}
+
+// verdictOf is what the line itself says (judgeOwnerLine).
+func (l *ownerScanned) verdictOf() ownerVerdict {
+	if l.judged {
+		return l.verdict
+	}
+	return judgeOwnerLine(l.line)
+}
+
+// recordWords is what an owner-input record of the line must say (ownerRecordWords).
+func (l *ownerScanned) recordWords() string {
+	if l.judged {
+		return l.record
+	}
+	return ownerRecordWords(l.verdictOf().words)
+}
+
+// senderQuery is the line's sender query (proto.SenderQueryFor); false when it is not a typed or routed line, or its
+// words are too short for runs.
+func (l *ownerScanned) senderQuery() (proto.SenderQuery, bool) {
+	if l.judged {
+		return l.query, l.queried
+	}
+	v := l.verdictOf()
+	if v.skip || (v.source != ownerSourceTyped && v.source != ownerSourceRoute) {
+		return proto.SenderQuery{}, false
+	}
+	return proto.SenderQueryFor(ownerLineID(l.line), l.line.item.TS, l.line.session, l.line.pane, v.words)
 }
 
 // ownerScan is what one read of a window found, over every computer, kept a while so the next page of rows (or
@@ -577,10 +613,9 @@ func ownerRecordWords(s string) string {
 	return string(r[:min(len(r), ownerWindowRunes)])
 }
 
-// ownerRecorded says whether one of the records unused yet is of these words, kept in the lookback before at (or
-// just after it), and uses it.
-func ownerRecorded(records []*ownerRecord, words string, at time.Time) bool {
-	w := ownerRecordWords(words)
+// ownerRecorded says whether one of the records unused yet says w (ownerRecordWords of a line's words), kept in the
+// lookback before at (or just after it), and uses it.
+func ownerRecorded(records []*ownerRecord, w string, at time.Time) bool {
 	if w == "" {
 		return false
 	}
@@ -607,13 +642,13 @@ func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, 
 	byKey := map[string]int{}
 	var out []kept
 	for _, l := range lines {
-		v := judgeOwnerLine(l.line)
+		v := l.verdictOf()
 		if v.skip {
 			continue
 		}
 		recorded := false
 		if v.source == ownerSourceTyped || v.source == ownerSourceRoute {
-			recorded = ownerRecorded(records[[2]string{l.line.machine, l.line.session}], v.words, l.line.item.TS)
+			recorded = ownerRecorded(records[[2]string{l.line.machine, l.line.session}], l.recordWords(), l.line.item.TS)
 		}
 		v = judgeOwnerSender(v, l.line, recorded, &sc.evidence, sc.disk.of(l.line), prefix)
 		at := l.line.item.TS
