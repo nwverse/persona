@@ -299,6 +299,8 @@ export function parseWorkspaceRemoval(raw: Record<string, Object>, machine: stri
     throw new Error('result_unknown');
   }
   const blocker = asStr(item, 'skip_reason');
+  // The node supplied no execution receipt. This workspace may already be gone.
+  if (blocker === 'operation_unknown') throw new Error('result_unknown');
   if (blocker && item['removed'] === false) return blocker;
   if (blocker || !asBool(item, 'removed')) throw new Error('result_unknown');
   return '';
@@ -306,6 +308,7 @@ export function parseWorkspaceRemoval(raw: Record<string, Object>, machine: stri
 
 export function reclaimBlockerKey(code: string): string {
   switch (code) {
+    case 'operation_unknown': return 'w44c_reclaim_unknown';
     case 'retention_pending': return 'w44c_retention_pending';
     case 'task_open': return 'w44c_task_open';
     case 'dirty_files': case 'worktree_dirty': case 'ignored_files': case 'worktree_ignored_files': return 'tree_changed_files';

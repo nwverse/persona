@@ -13,6 +13,7 @@
     {"name": "w44c_retention_pending", "value": "Still within the retention period"},
     {"name": "w44c_task_open", "value": "Task is still open"},
     {"name": "w44c_retained", "value": "Retained"},
+    {"name": "w44c_reclaim_unknown", "value": "The computer did not confirm whether it removed this workspace. Refresh the list to check."},
     {"name": "w44c_memory_context_title", "value": "Lessons from accepted tasks ({count})"},
     {"name": "w44c_leader_candidate", "value": "Eligible for the project leader’s context"},
     {"name": "w44c_older_lesson", "value": "No longer shared with agents"},

@@ -13,6 +13,7 @@
     {"name": "w44c_retention_pending", "value": "保持期間内"},
     {"name": "w44c_task_open", "value": "タスクが未完了"},
     {"name": "w44c_retained", "value": "保持中"},
+    {"name": "w44c_reclaim_unknown", "value": "ワークスペースが削除されたかどうか確認できません。リストを更新して確認してください。"},
     {"name": "w44c_memory_context_title", "value": "承認済みタスクからの学び（{count} 件）"},
     {"name": "w44c_leader_candidate", "value": "プロジェクトリーダーの参照候補"},
     {"name": "w44c_older_lesson", "value": "エージェントへの共有は終了"},

@@ -9,6 +9,7 @@ import { Colors } from '../design/Colors';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { HttpFailure } from '../platform/HubTransport';
 import type { WorkspaceStorageItem } from '../core/AgentWorktree';
 import { reclaimBlockerKey } from '../core/AgentWorktree';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -172,7 +173,7 @@ struct MachineWorkspaceReclaim {
   private async confirm(item: WorkspaceStorageItem): Promise<void> {
     if (!this.alive || this.busy || !this.expanded || !this.preview || !this.ownsPreview?.() ||
         this.preview.id !== item.id || this.preview.previewToken !== item.previewToken) return;
-    this.preview = undefined; this.busy = true; this.error = '';
+    this.preview = undefined; this.busy = true; this.error = ''; this.receipt = '';
     const current = this.ticket();
     try {
       const blocker = await WorktreeActions.confirmWorkspaceReclaim(this.owner, this.machine.id, item);
@@ -187,7 +188,12 @@ struct MachineWorkspaceReclaim {
       }
       await this.load();
     } catch (e) {
-      if (current()) { this.items = []; this.error = (e as Error).message; }
+      if (current()) {
+        this.items = [];
+        const message = (e as Error).message;
+        this.error = message === 'result_unknown' || (e instanceof HttpFailure && e.resultUnknown)
+          ? 'w44c_reclaim_unknown' : message;
+      }
     } finally { if (current()) this.busy = false; }
   }
 
@@ -227,7 +233,7 @@ struct MachineWorkspaceReclaim {
         if (this.busy) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol)
         if (this.error) {
           this.note(trError(this.error))
-          this.action(tr('retry'), () => { void this.load(); })
+          this.action(tr(this.error === 'w44c_reclaim_unknown' ? 'refresh' : 'retry'), () => { void this.load(); })
         }
         if (this.partial) this.note(tr('project_catalog_partial'))
         if (!this.busy && !this.error && !this.partial && !this.items.length) this.note(tr('w44c_no_workspaces'))

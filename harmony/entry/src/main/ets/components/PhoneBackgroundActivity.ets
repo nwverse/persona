@@ -2,6 +2,7 @@ import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
+import { extractFeedPlansIndex, hydrateFeedItemsWithPlans } from '../core/FeedTailProtocol';
 import type { BackgroundStallPresentation } from '../core/HomeTerminal';
 import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
@@ -46,12 +47,15 @@ function auditSummary(item: Record<string, Object>): string {
   const body = Wire.object(item, 'body');
   const kind = Wire.text(item, 'kind');
   if (kind === 'plan') {
-    const plan = Wire.object(item, 'plan');
-    const tasks = Wire.rows(plan, 'tasks').map((task: Record<string, Object>) => Wire.text(task, 'title')).filter(Boolean);
-    if (tasks.length) return tasks.join(' · ');
+    const tasks = Wire.rows(Wire.object(body, 'plan'), 'tasks');
+    const titles = tasks.map((task: Record<string, Object>) => Wire.text(task, 'title')).filter(Boolean);
+    if (titles.length) return titles.join(' · ');
   }
   if (kind === 'message') {
-    const words = Wire.text(Wire.object(item, 'sent'), 'text') || Wire.text(body, 'draft');
+    const sent = Wire.text(body, 'sent');
+    if (sent) return sent;
+    if (Wire.text(body, 'sent_at')) return tr('assistant_feed_message_sent');
+    const words = Wire.text(body, 'draft') || Wire.text(body, 'text');
     if (words) return words;
   }
   const lines = new Set<string>();
@@ -186,7 +190,7 @@ export struct PhoneBackgroundActivity {
       const id = Wire.text(item, 'id');
       if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
-    this.feed = Array.from(items.values());
+    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), this.row.id);
     this.eventRows = reconcileBoundRows(this.eventRows, this.feed, (item: Record<string, Object>) => Wire.text(item, 'id'),
       this.model, this.model, this.scope, this.scope);
     const next = Wire.text(page, 'next_cursor');
@@ -474,7 +478,8 @@ export struct PhoneBackgroundActivity {
       }.padding(0).backgroundColor($r('app.color.activity_answer_chip')).constraintSize({ maxWidth: '100%' })
         .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
         .accessibilityText(this.taskTitle(item) + ' · ' + tr('activity_answered'))
-        .accessibilitySelected(this.opened.includes(Wire.text(item,'id'))).onClick(() => this.toggle(Wire.text(item, 'id'))).id('answered-line')
+        .accessibilitySelected(this.opened.includes(Wire.text(item,'id'))).onClick(() => this.toggle(Wire.text(item, 'id')))
+        .id('answered-line.' + Wire.text(item, 'id'))
       if (this.opened.includes(Wire.text(item, 'id'))) {
         Column({ space: 6 }) {
           Text(Wire.text(Wire.object(item, 'body'), 'question')).fontColor(Colors.ink)
@@ -492,7 +497,8 @@ export struct PhoneBackgroundActivity {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
           }
-        }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14).id('answered-detail')
+        }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14)
+          .id('answered-detail.' + Wire.text(item, 'id'))
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -515,14 +521,15 @@ export struct PhoneBackgroundActivity {
         }
       }.padding(0).backgroundColor(Color.Transparent)
         .constraintSize({ minHeight: Tokens.controlBar })
-        .accessibilityText(this.taskTitle(item)).enabled(!!this.task(item)).onClick(() => this.follow(item)).id('activity.routed.task')
+        .accessibilityText(this.taskTitle(item)).enabled(!!this.task(item)).onClick(() => this.follow(item))
+        .id('activity.routed.task.' + Wire.text(item, 'id'))
       Text(Wire.text(Wire.object(item, 'body'), 'text')).width('100%').textAlign(TextAlign.Start)
         .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('bodyReading'))
         .maxFontScale(Tokens.typeMaxScale('bodyReading'))
         .fontColor(Colors.ink).padding({ left: 16, right: 16, top: 12, bottom: 12 }).backgroundColor($r('app.color.activity_exchange_fill')).borderRadius(17)
-        .id('exchange.text')
-    }.width('100%').padding({ right: 32 }).alignItems(HorizontalAlign.Start).id('exchange.routed')
+        .id('exchange.text.' + Wire.text(item, 'id'))
+    }.width('100%').padding({ right: 32 }).alignItems(HorizontalAlign.Start).id('exchange.routed.' + Wire.text(item, 'id'))
   }
 
   @Builder feedRow(item: Record<string, Object>) {

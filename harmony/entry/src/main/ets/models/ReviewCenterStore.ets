@@ -128,25 +128,39 @@ export class ReviewCenterStore {
   private listSeq: number = 0;
   private detailSeq: number = 0;
   private detailMutationVersion: number = 0;
+  private detailPage: (() => void) | undefined = undefined;
   private stopObservingEvents: (() => void) | undefined = undefined;
 
   /**
    * Acquires a component-scoped store lease so multiple views sharing `reviewCenterStore`
    * do not clobber each other on unmount, while the final unmount cleanly tears down observers.
    */
-  attach(model: ClientModel): () => void {
+  attach(model: ClientModel, ownsDetail: boolean = false): () => void {
     const lease = 'w43a-' + String(this.nextLeaseId++);
     this.retainers.add(lease);
     this.configure(model);
     let released = false;
-    return (): void => {
+    const release = (): void => {
       if (released) return;
       released = true;
       this.retainers.delete(lease);
+      if (this.detailPage === release) {
+        this.closeShare();
+        this.detailPage = undefined;
+      }
       if (this.retainers.size === 0) {
-        this.dispose(model);
+        this.dispose();
       }
     };
+    if (ownsDetail) {
+      this.closeShare();
+      this.detailPage = release;
+    }
+    return release;
+  }
+
+  ownsDetailPage(release: (() => void) | undefined): boolean {
+    return !!release && this.detailPage === release;
   }
 
   configure(model: ClientModel): void {
@@ -261,6 +275,7 @@ export class ReviewCenterStore {
     this.boundHub = '';
     this.boundGeneration = -1;
     this.boundConnected = false;
+    this.detailPage = undefined;
   }
 
   closeShare(): void {
@@ -478,7 +493,7 @@ export class ReviewCenterStore {
       this.setSummaryList(replaceSummaryInList(this.reviews, bundle.review));
       if (bundle.review.unread_comment_count > 0) {
         const seenVer = this.detailMutationVersion;
-        void this.markSeen(cleanId, model, epoch, generation, scope, seenVer);
+        void this.markSeen(cleanId, repo, admit, seenVer);
       }
       return bundle;
     } catch (error) {
@@ -494,19 +509,15 @@ export class ReviewCenterStore {
 
   private async markSeen(
     id: string,
-    model: ClientModel,
-    epoch: number,
-    generation: number,
-    scope: string,
+    repo: HubRepository,
+    admit: () => boolean,
     mutationVer: number
   ): Promise<void> {
-    const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
     try {
-      const repo = model.repo();
       const raw = await this.requestJson(repo, reviewShareSeenPath(id), 'POST', {}, admit);
       if (!admit()) return;
       const rec = asRecord(raw['review']);
-      if (Wire.text(rec, 'id')) {
+      if (Wire.text(rec, 'id') === id) {
         const updated = parseReviewSnapshotSummary(rec);
         this.setSummaryList(
           applyTargetedSeenSummary(this.reviews, updated.id, updated.owner_seen_at, updated.unread_comment_count)
