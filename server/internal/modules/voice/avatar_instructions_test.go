@@ -12,25 +12,26 @@ import (
 )
 
 // What the upstream model is told of the avatar's face (voice/avatar, avatar_instructions.go, docs/assistant/voice.md
-// 5.13 "What the model is told"): only while the call's avatar is live and the app shows it; a realtime session is told
-// again at each change, a live-dialect session only at the next session's start.
+// 5.13 "What the model is told"): a realtime session is told while the avatar's video is shown and told again at each
+// change; a session on another dialect is told as it starts when the avatar is expected on screen, without waiting for
+// its video, and keeps it until the next session.
 
 // avatarLine is voice/avatar in language l for owner ("" is the language's word for the user).
 func avatarLine(t *testing.T, l i18n.Lang, owner string) string {
 	t.Helper()
 	switch l {
 	case i18n.En:
-		return fmt.Sprintf("On %s's screen you appear as an animated character's face made from a portrait, and its lips move with "+
-			"your voice. You cannot see that face and cannot change the face, the eyes or the expression when asked; you do not "+
-			"know what the portrait looks like unless you are told. Never say you have no image or are only a voice; bring it up "+
-			"only when asked or when it matters, and keep it short.", firstNonEmpty(owner, "the user"))
+		return firstNonEmpty(owner, "the user") + "'s screen shows your image: an animated character's face made from a portrait, whose " +
+			"lips move with your voice while its video plays. You cannot see that screen and cannot change the face, the eyes or " +
+			"the expression when asked; you do not know what the portrait looks like unless you are told. Never say you have no " +
+			"image or are only a voice; bring it up only when asked or when it matters, and keep it short."
 	case i18n.Ja:
-		return firstNonEmpty(owner, "ユーザー") + "の画面では、あなたは一枚の肖像から作ったキャラクターの顔のアニメーションとして映っていて、あなたの声に合わせて口が動きます。" +
-			"その顔はあなたには見えず、頼まれても顔や目、表情を変えることはできません。肖像がどんな見た目かも、教えられないかぎりわかりません。" +
+		return firstNonEmpty(owner, "ユーザー") + "の画面には、あなたの姿が映っています。一枚の人物像から作ったキャラクターの顔のアニメーションで、映像が流れているあいだはあなたの声に合わせて口が動きます。" +
+			"あなたにはその画面は見えず、頼まれても顔や目、表情を変えることはできません。人物像がどんな見た目かも、教えられないかぎりわかりません。" +
 			"自分には姿がない、声だけだとは決して言わないでください。顔のことは聞かれたときや関係があるときだけ、短く話してください。"
 	case i18n.ZhHans:
-		return "在" + firstNonEmpty(owner, "用户") + "的屏幕上，你显示为一张由肖像生成的动画人物脸，嘴会跟着你的声音动。你看不到这张脸，也不能按要求改变脸、眼睛或表情；" +
-			"没人告诉你的话，你也不知道肖像长什么样。绝不要说自己没有形象或只是语音。只在被问到或相关时提起，简短说。"
+		return firstNonEmpty(owner, "用户") + "的屏幕上显示的是你的形象：一张由人像生成的动画角色脸，视频正常时嘴会跟着你的声音动。你看不到屏幕，也不能按要求改变脸、眼睛或表情；" +
+			"没人告诉你的话，你也不知道人像长什么样。绝不要说自己没有形象或只是语音。只在被问到或相关时提起，简短说。"
 	}
 	t.Fatalf("no avatar line in %s", l)
 	return ""
@@ -167,32 +168,34 @@ func TestAvatarInstructionsLiveAndShown(t *testing.T) {
 	}
 }
 
-// Without the avatar, the instructions are what they always were: a call on an extension without the avatar, and one
-// from an app that cannot show it on an extension with one, are told the same, byte for byte, and nothing more, even
-// for a stray avatar_view; the avatar is never dialed for the app that did not ask.
+// Without the avatar, the instructions are what they always were, on either kind of dialect: a call on an extension
+// without the avatar, and one from an app that cannot show it on an extension with one, are told the same, byte for
+// byte, and nothing more, even for a stray avatar_view; the avatar is never dialed for the app that did not ask.
 func TestAvatarInstructionsWithoutTheAvatar(t *testing.T) {
-	for _, l := range i18n.Langs {
-		t.Run(string(l), func(t *testing.T) {
-			up, a := avatarInstructionsCall(t, l, DialectRealtime, false, true, nil)
-			unset := startInstructions(t, up, 0)
-			fake := newFakeAvatar()
-			up2, a2 := avatarInstructionsCall(t, l, DialectRealtime, true, false, fake)
-			if old := startInstructions(t, up2, 0); old != unset {
-				t.Fatalf("an app without the avatar is told differently on an extension with one:\n%s\n---\n%s", old, unset)
-			}
-			for _, word := range []string{"portrait", "肖像"} {
-				if strings.Contains(unset, word) {
-					t.Fatalf("a call without the avatar mentions %q:\n%s", word, unset)
+	for _, dialect := range []string{DialectRealtime, DialectLive} {
+		for _, l := range i18n.Langs {
+			t.Run(dialect+"/"+string(l), func(t *testing.T) {
+				up, a := avatarInstructionsCall(t, l, dialect, false, true, nil)
+				unset := startInstructions(t, up, 0)
+				fake := newFakeAvatar()
+				up2, a2 := avatarInstructionsCall(t, l, dialect, true, false, fake)
+				if old := startInstructions(t, up2, 0); old != unset {
+					t.Fatalf("an app without the avatar is told differently on an extension with one:\n%s\n---\n%s", old, unset)
 				}
-			}
-			a.send(avatarView(true))
-			a2.send(avatarView(true))
-			noMoreUpdates(t, up, 0, 0)
-			noMoreUpdates(t, up2, 0, 0)
-			if n := fake.dialCount(); n != 0 {
-				t.Fatalf("%d avatar sessions dialed for an app that did not ask", n)
-			}
-		})
+				for _, word := range []string{"portrait", "人像", "人物像"} {
+					if strings.Contains(unset, word) {
+						t.Fatalf("a call without the avatar mentions %q:\n%s", word, unset)
+					}
+				}
+				a.send(avatarView(true))
+				a2.send(avatarView(true))
+				noMoreUpdates(t, up, 0, 0)
+				noMoreUpdates(t, up2, 0, 0)
+				if n := fake.dialCount(); n != 0 {
+					t.Fatalf("%d avatar sessions dialed for an app that did not ask", n)
+				}
+			})
+		}
 	}
 }
 
@@ -264,27 +267,114 @@ func TestAvatarInstructionsTurnedOffMidCall(t *testing.T) {
 	})
 }
 
-// The live dialect's service takes no new instructions within a session (immutable_field_update): nothing is sent to a
-// session as the face comes and goes; the next session starts as the face is then.
-func TestAvatarInstructionsWaitForTheNextSessionOnTheLiveDialect(t *testing.T) {
-	line := avatarLine(t, i18n.En, "")
-	fake := newFakeAvatar()
-	up, a := avatarInstructionsCall(t, i18n.En, DialectLive, true, true, fake)
-	start := startInstructions(t, up, 0)
-	goLive(a, fake.session(t))
-	a.send(avatarView(true))
-	noMoreUpdates(t, up, 0, 0)
-	if n := up.fakeUpstream.count(ofType("session.update")); n != 0 {
-		t.Fatalf("a live-dialect session was sent %d session.update frames", n)
+// injected are the frames of session n that put text into a live-dialect session after its start (a typed turn, a
+// thinking): none may come of the avatar.
+func injected(up *sessionsUp, n int) []map[string]any {
+	var out []map[string]any
+	for _, f := range up.frames(n) {
+		if f["type"] == "session.commentary.append" || f["type"] == "session.thinking.append" || f["type"] == "session.update" {
+			out = append(out, f)
+		}
 	}
-	up.drop(0)
-	a.until(linkIn(linkLive))
-	withLine(t, startInstructions(t, up, 1), start, line)
-	a.send(avatarView(false))
-	noMoreUpdates(t, up, 1, 0)
-	up.drop(1)
-	a.until(linkIn(linkLive))
-	if got := startInstructions(t, up, 2); got != start {
-		t.Fatalf("the session after the face was hidden is not told as the first:\n%s", got)
+	return out
+}
+
+// noInjection: session n gets nothing of the avatar after its start for a while (no new instructions, no text).
+func noInjection(t *testing.T, up *sessionsUp, n int) {
+	t.Helper()
+	wait := time.NewTimer(300 * time.Millisecond)
+	defer wait.Stop()
+	<-wait.C
+	if got := injected(up, n); len(got) != 0 {
+		t.Fatalf("session %d was sent %d frames after its start: %v", n, len(got), got)
 	}
+}
+
+// The live dialect's service takes no new instructions within a session (immutable_field_update) and nothing put into
+// one is sure to stay unspoken: a session is told as it starts, the line in when the avatar is expected on screen,
+// without waiting for its first video frame; nothing is sent to a session as the face comes and goes; the next session
+// starts as things are then, byte for byte a call's without the avatar when it is not on screen.
+func TestAvatarInstructionsOnTheLiveDialect(t *testing.T) {
+	plain := func(t *testing.T, l i18n.Lang) string {
+		up, _ := avatarInstructionsCall(t, l, DialectLive, false, true, nil)
+		return startInstructions(t, up, 0)
+	}
+	t.Run("the first session, before the first frame", func(t *testing.T) {
+		for _, l := range i18n.Langs {
+			t.Run(string(l), func(t *testing.T) {
+				up, _ := avatarInstructionsCall(t, l, DialectLive, true, true, nil) // the avatar's dial never returns: starting
+				withLine(t, startInstructions(t, up, 0), plain(t, l), avatarLine(t, l, ""))
+			})
+		}
+	})
+	t.Run("the app does not show it: the next session drops it, and takes it back", func(t *testing.T) {
+		fake := newFakeAvatar()
+		up, a := avatarInstructionsCall(t, i18n.En, DialectLive, true, true, fake)
+		without, line := plain(t, i18n.En), avatarLine(t, i18n.En, "")
+		withLine(t, startInstructions(t, up, 0), without, line)
+		goLive(a, fake.session(t))
+		next := func(n int) string {
+			noInjection(t, up, n)
+			up.drop(n)
+			a.until(linkIn(linkLive))
+			return startInstructions(t, up, n+1)
+		}
+		a.send(avatarView(false)) // its first word: the call page hidden from the start, Show Avatar off, Reduce Motion
+		if got := next(0); got != without {
+			t.Fatalf("the session after the app said it does not show the avatar is not a call's without it:\n%s", got)
+		}
+		a.send(avatarView(true))
+		withLine(t, next(1), without, line)
+		a.send(avatarView(false)) // stopped showing it: Low Power, the call minimised
+		if got := next(2); got != without {
+			t.Fatalf("the session after the app stopped showing the avatar is not a call's without it:\n%s", got)
+		}
+	})
+	t.Run("the avatar fails: the next session drops it", func(t *testing.T) {
+		fake := newFakeAvatar()
+		fake.block, fake.fail = make(chan struct{}), &avatarDialError{step: avatarStepCreate, err: avatarHTTPError{status: 503}}
+		up, a := avatarInstructionsCall(t, i18n.En, DialectLive, true, true, fake)
+		without, line := plain(t, i18n.En), avatarLine(t, i18n.En, "")
+		withLine(t, startInstructions(t, up, 0), without, line) // still starting
+		close(fake.block)
+		a.until(avatarIn(avatarOff, avatarCreateFailed))
+		a.send(avatarView(false)) // as the apps do for an avatar that is off
+		noInjection(t, up, 0)
+		up.drop(0)
+		a.until(linkIn(linkLive))
+		if got := startInstructions(t, up, 1); got != without {
+			t.Fatalf("the session after the avatar failed is not a call's without it:\n%s", got)
+		}
+	})
+	t.Run("paused and woken: the woken session has it before the app says again", func(t *testing.T) {
+		fake := newFakeAvatar()
+		up, a := avatarInstructionsCall(t, i18n.En, DialectLive, true, true, fake)
+		s := fake.session(t)
+		goLive(a, s)
+		a.send(avatarView(true))
+		a.send(hold(true))
+		a.until(avatarIn(avatarOff, avatarPaused))
+		a.send(avatarView(false)) // the apps stop showing an avatar that is off
+		s.next(t, "close")
+		a.send(hold(false))
+		a.until(linkIn(linkLive))
+		withLine(t, startInstructions(t, up, 1), plain(t, i18n.En), avatarLine(t, i18n.En, ""))
+	})
+	t.Run("a wake that does not build it again drops it", func(t *testing.T) {
+		setVar(t, &avatarFirstVideoMost, 200*time.Millisecond)
+		fake := newFakeAvatar()
+		up, a := avatarInstructionsCall(t, i18n.En, DialectLive, true, true, fake)
+		fake.session(t)
+		a.until(avatarIn(avatarOff, avatarNoVideo))
+		a.send(hold(true))
+		a.until(linkIn(linkPaused))
+		a.send(hold(false))
+		a.until(linkIn(linkLive))
+		if got := startInstructions(t, up, 1); got != plain(t, i18n.En) {
+			t.Fatalf("the woken session is told about an avatar that stays off:\n%s", got)
+		}
+		if n := fake.dialCount(); n != 1 {
+			t.Fatalf("%d avatar sessions dialed, want 1 (the wake does not try again)", n)
+		}
+	})
 }

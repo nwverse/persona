@@ -103,8 +103,8 @@ func TestGoldenVoicePrompts(t *testing.T) {
 				Waiting: x.waiting, Paused: true}),
 			// With external streaming TTS (#17843): adds voice/tts_after_ack; non-TTS goldens stay byte-for-byte identical.
 			"bound_tts": render("bound_tts", prompts.VoiceInstructions{Owner: x.owner, Tools: "bound", Target: x.agent, TTS: true}),
-			// With the live avatar's face shown (docs/assistant/voice.md 5.13): adds voice/avatar after the identity line,
-			// and nothing else.
+			// With the avatar on the user's screen (docs/assistant/voice.md 5.13): adds voice/avatar after the identity
+			// line, and nothing else.
 			"bound_avatar": render("bound_avatar", prompts.VoiceInstructions{Owner: x.owner, Tools: "bound", Target: x.agent, TTS: true,
 				Avatar: true}),
 		}
