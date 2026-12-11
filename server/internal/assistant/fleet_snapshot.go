@@ -54,6 +54,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	}
 	oldWork, oldOn, oldLinks, oldQuiet, oldMarks := r.work, r.workOn, r.links, r.quiet, r.marks
 	oldCompleted := r.completed
+	oldOrigins := r.originWork
 	oldSupervisedQuiet := r.profile != nil && r.profile.SupervisedTasksQuietUnread
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
@@ -85,6 +86,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		for _, q := range t.Quiet {
 			r.quiet[[2]string{q.MachineID, q.SessionID}] = true
 		}
+		r.originWork = t.Origins
 	}
 	if c := snap.Channels; c != nil {
 		r.marks = make(map[[2]string][]string, len(c.Marks))
@@ -127,6 +129,23 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	for k := range oldWork {
 		if _, ok := r.work[k]; !ok {
 			add(k[0])
+		}
+	}
+	// A todo changed under an origin conversation: refresh the machine hosting that conversation even when the
+	// todo has no linked agent or its agent runs on another computer.
+	addOrigin := func(origin string) {
+		if mid := originHost(origin, r.sessions, r.profile); mid != "" {
+			add(mid)
+		}
+	}
+	for origin, w := range r.originWork {
+		if o, ok := oldOrigins[origin]; !ok || !sameJSON(o, w) {
+			addOrigin(origin)
+		}
+	}
+	for origin := range oldOrigins {
+		if _, ok := r.originWork[origin]; !ok {
+			addOrigin(origin)
 		}
 	}
 	for k, l := range r.links {
@@ -190,6 +209,21 @@ func sameJSON(a, b any) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
+}
+
+// originHost is the computer hosting an origin conversation whose todo counts changed. The conversation view is
+// authoritative; the main profile is the fallback while a partial snapshot has not supplied it.
+func originHost(origin string, sessions map[string]SessionView, profile *Profile) string {
+	if v, ok := sessions[origin]; ok && v.MachineID != "" {
+		return v.MachineID
+	}
+	if profile != nil && origin == profile.Main {
+		if profile.MainMachineID != "" {
+			return profile.MainMachineID
+		}
+		return profile.MachineID
+	}
+	return ""
 }
 
 // quietSession: mid/sid works (or worked) for a quiet task: the main conversation hears about it, nothing else does.

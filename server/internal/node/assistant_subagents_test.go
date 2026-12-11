@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,24 +47,38 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	}
 	writeSubagent(t, dir, "a1", `{"agentType":"general-purpose","description":"scan documents","requestShape":"background","finished":false}`, time.Minute)
 	n.paths[id] = path
-	n.procs[id] = &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: cwd, lastActive: time.Now()}
+	p := &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: cwd, lastActive: time.Now()}
+	if _, _, err := p.recordBackgroundTasksChanged(json.RawMessage(`{"tasks":[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	n.procs[id] = p
 
 	rows := n.assistantSessions()
-	var got *proto.Session
+	row := -1
 	for i := range rows {
 		if rows[i].SessionID == id {
-			got = &rows[i]
+			row = i
 			break
 		}
 	}
-	if got == nil {
+	if row < 0 {
 		t.Fatalf("assistant row missing from %d sessions", len(rows))
 	}
+	got := &rows[row]
 	if len(got.Subagents) != 1 || !got.Subagents[0].Running {
 		t.Fatalf("subagents = %+v, want one running agent", got.Subagents)
 	}
 	if got.Subagents[0].SessionID != id+"@a1" {
 		t.Fatalf("subagent id = %q", got.Subagents[0].SessionID)
+	}
+	for _, task := range got.Background {
+		if task.Description == "scan documents" || task.Kind == proto.BackgroundTaskKindShell {
+			t.Fatalf("native agent was duplicated as background shell: %+v", got.Background)
+		}
+	}
+	convworkapply.Decorate(rows, nil, nil)
+	if got.Work == nil || got.Work.Running != 1 {
+		t.Fatalf("conversation work = %+v, want exactly one running unit", got.Work)
 	}
 }
 
@@ -99,5 +115,42 @@ func TestSpaceSystemDenyRules(t *testing.T) {
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], wantSpace) {
 		t.Fatalf("launch flags miss the .space deny rule: %q", flags)
+	}
+}
+
+func TestSpaceGuardStopsAtMainAndFollowsSymlink(t *testing.T) {
+	_, home := testNode(t)
+	if err := os.MkdirAll(filepath.Join(home, ".space"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "SPACE.md"), []byte("unrelated ancestor marker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mainDir := filepath.Join(home, ".persona", "assistant")
+	if err := os.MkdirAll(mainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if rules := spaceSystemDenyRules(mainDir); len(rules) != 0 {
+		t.Fatalf("main assistant climbed into an ancestor .space: %q", rules)
+	}
+
+	real := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(real, ".space"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "SPACE.md"), []byte("# Custom space\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "space-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Edit(/" + filepath.ToSlash(filepath.Join(resolved, ".space")) + "/**)"
+	if rules := spaceSystemDenyRules(link); !slices.Contains(rules, want) {
+		t.Fatalf("symlinked Space rules %q miss %s", rules, want)
 	}
 }

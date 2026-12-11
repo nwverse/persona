@@ -493,6 +493,8 @@ func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryO
 	// while archived stays in the subagent negative-cache retention set.
 	s.foldInventoryWithRetained(machine, shown, archived)
 	s.foldSubset(machine, archived.rows)
+	s.decorateConversationWork(machine, shown, true)
+	s.decorateConversationWork(machine, archived.rows, false)
 	return shown, archived, true
 }
 
@@ -789,6 +791,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.fillStateMarks(machine, list, time.Now(), complete && slices.Contains(opts, markPublishedStates))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
+		s.decorateConversationWork(machine, list, false)
 	}
 	return s.deletionRows(context.Background(), machine, list, false)
 }
@@ -821,6 +824,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	one := []proto.Session{row}
 	s.decorateSubagents(context.Background(), machine, one)
 	s.foldSubset(machine, one) // what the last complete list folded it as, as for a row the node lists
+	s.decorateConversationWork(machine, one, false)
 	return one[0], true
 }
 
@@ -868,23 +872,62 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 		list[i].SetHiddenByDirectory(s.hiddenByDirectory(m.ID, list[i]))
 	}
 	s.foldSubset(m.ID, list) // never stored: the fold is the complete list's, archive rows and all (foldInventory)
+	s.decorateConversationWork(m.ID, list, true)
 	return list, nil
 }
 
-// decorateTodos keeps active/completed ownership separate and fills the conversation-work counts from todos and native background work.
+// decorateTodos keeps active/completed ownership separate, with quiet still decided by its own report.
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
 	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
 	r.mu.RUnlock()
+}
+
+// todoWorkSource yields the todo fields the conversation-work projection reads. The caller holds s.todos.mu.
+func todoWorkSource(todos map[string]*Todo) convworkapply.TodoSource {
+	return func(yield convworkapply.TodoYield) {
+		for _, t := range todos {
+			if t == nil {
+				continue
+			}
+			supervision := ""
+			if t.Supervision != nil {
+				supervision = t.Supervision.State
+			}
+			yield(t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision)
+		}
+	}
+}
+
+// decorateConversationWork runs after folding, so Hierarchy.Children is the single source for child sessions
+// (cross-machine, multi-level and archive/hide filtered). full remembers the local duplicate counts for one-row
+// subset refreshes, whose child rows are not present.
+func (s *Service) decorateConversationWork(mid string, list []proto.Session, full bool) {
 	s.todos.mu.RLock()
-	convworkapply.Decorate(list, func(yield func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time)) {
-		for _, t := range s.todos.todos {
-			if t != nil {
-				yield(t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt)
+	origins := map[string]string{}
+	for _, t := range s.todos.todos {
+		if t != nil && t.Origin != "" {
+			origins[t.ID] = t.Origin
+		}
+	}
+	dedup := fleetinventory.TodoLinkedChildren(list, origins)
+	r := &s.fleet.rep
+	r.mu.Lock()
+	if r.workDedup == nil {
+		r.workDedup = map[string]map[string]proto.SessionChildren{}
+	}
+	if full {
+		r.workDedup[mid] = dedup
+	} else if saved := r.workDedup[mid]; saved != nil {
+		for i := range list {
+			if d, ok := saved[list[i].SessionID]; ok {
+				dedup[list[i].SessionID] = d
 			}
 		}
-	})
+	}
+	r.mu.Unlock()
+	convworkapply.Decorate(list, todoWorkSource(s.todos.todos), dedup)
 	s.todos.mu.RUnlock()
 }
 

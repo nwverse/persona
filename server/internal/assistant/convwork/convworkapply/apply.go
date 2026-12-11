@@ -12,6 +12,13 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
+// TodoYield is one todo fact: origin, completion/start evidence, phase and wait, cancellation, and supervision state.
+type TodoYield func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string)
+
+// TodoSource calls yield once for each todo while the caller holds its lock.
+type TodoSource func(TodoYield)
+
 // todoFact is the part of a manager todo the summary reads.
 type todoFact struct {
 	origin      string
@@ -20,33 +27,19 @@ type todoFact struct {
 	waitState   *assistantwire.TaskWaitState
 	doneBy      string
 	cancelledAt *time.Time
+	phase       assistantwire.TaskPhase
+	supervision string
 }
 
 // Decorate fills the rows at the manager's current time.
-func Decorate(sessions []proto.Session, todos func(func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time))) {
-	DecorateAt(sessions, time.Now(), todos)
+func Decorate(sessions []proto.Session, todos TodoSource, dedup map[string]proto.SessionChildren) {
+	DecorateAt(sessions, time.Now(), todos, dedup)
 }
 
-// DecorateAt is Decorate with an explicit clock for tests and deterministic callers.
-func DecorateAt(sessions []proto.Session, now time.Time,
-	todos func(func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time))) {
-	byOrigin := map[string]convwork.Totals{}
-	if todos != nil {
-		todos(func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-			doneBy string, cancelledAt *time.Time) {
-			t := todoFact{origin: origin, doneAt: doneAt, startError: startError, waitState: waitState,
-				doneBy: doneBy, cancelledAt: cancelledAt}
-			if t.origin == "" {
-				return
-			}
-			if b, ok := todoBucket(t, now); ok {
-				byOrigin[t.origin] = byOrigin[t.origin].Add(b)
-			}
-		})
-	}
-	// Complete lists reach this before the manager's fold attaches SessionChildren. The direct parent ids then cover
-	// Codex/A2A child sessions; a stored rollup wins for subset rows and for lists folded earlier.
-	direct := childTotals(sessions)
+// DecorateAt is Decorate with an explicit clock for tests and deterministic callers. dedup holds child counts that
+// are already represented by an origin todo for the same parent, so a dispatched agent is not counted twice.
+func DecorateAt(sessions []proto.Session, now time.Time, todos TodoSource, dedup map[string]proto.SessionChildren) {
+	byOrigin := originTotals(now, todos)
 	for i := range sessions {
 		s := &sessions[i]
 		totals := byOrigin[s.SessionID]
@@ -65,10 +58,12 @@ func DecorateAt(sessions []proto.Session, now time.Time,
 				totals = totals.Add(b)
 			}
 		}
-		children := direct[s.SessionID]
+		var children proto.SessionChildren
 		if s.Hierarchy != nil && s.Hierarchy.Children != nil {
 			children = *s.Hierarchy.Children
 		}
+		children.Working = max(0, children.Working-dedup[s.SessionID].Working)
+		children.NeedsYou = max(0, children.NeedsYou-dedup[s.SessionID].NeedsYou)
 		totals = addChildren(totals, children)
 		wire := &convworkadapt.Work{}
 		totals.Accept(wire)
@@ -85,6 +80,38 @@ func DecorateAt(sessions []proto.Session, now time.Time,
 	}
 }
 
+// TodoWork summarizes each origin conversation's todos for snapshot change detection. Origins with no counted units
+// are omitted; the caller compares maps to decide which conversation hosts to refresh.
+func TodoWork(now time.Time, todos TodoSource) map[string]proto.WorkState {
+	out := map[string]proto.WorkState{}
+	for origin, totals := range originTotals(now, todos) {
+		wire := &convworkadapt.Work{}
+		totals.Accept(wire)
+		out[origin] = wire.Counts()
+	}
+	return out
+}
+
+// originTotals classifies the todos by their origin conversation.
+func originTotals(now time.Time, todos TodoSource) map[string]convwork.Totals {
+	byOrigin := map[string]convwork.Totals{}
+	if todos == nil {
+		return byOrigin
+	}
+	todos(func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string) {
+		t := todoFact{origin: origin, doneAt: doneAt, startError: startError, waitState: waitState,
+			doneBy: doneBy, cancelledAt: cancelledAt, phase: phase, supervision: supervision}
+		if t.origin == "" {
+			return
+		}
+		if b, ok := todoBucket(t, now); ok {
+			byOrigin[t.origin] = byOrigin[t.origin].Add(b)
+		}
+	})
+	return byOrigin
+}
+
 // noBucket reports a unit the summary leaves out.
 func noBucket() (convwork.Bucket, bool) {
 	var b convwork.Bucket
@@ -94,7 +121,7 @@ func noBucket() (convwork.Bucket, bool) {
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
 func todoBucket(t todoFact, now time.Time) (convwork.Bucket, bool) {
-	if t.cancelledAt != nil || t.doneBy == "cancelled" {
+	if t.cancelledAt != nil || t.doneBy == "cancelled" || t.supervision == "cancelled" {
 		return noBucket()
 	}
 	if t.doneAt != nil {
@@ -109,13 +136,18 @@ func todoBucket(t todoFact, now time.Time) (convwork.Bucket, bool) {
 	if t.startError != "" {
 		return convwork.BucketFailed(), true
 	}
-	if t.waitState != nil {
-		switch t.waitState.WaitingOn {
-		case assistantwire.WaitUser:
+	switch t.supervision {
+	case "needs_user", "user_check":
+		return convwork.BucketNeedsYou(), true
+	case "parked":
+		return noBucket()
+	}
+	// A retained wait state still describes the task only while its phase is waiting.
+	if t.phase == assistantwire.TaskPhaseWaiting && t.waitState != nil {
+		if t.waitState.WaitingOn == assistantwire.WaitUser {
 			return convwork.BucketNeedsYou(), true
-		case assistantwire.WaitExternal, assistantwire.WaitDependency, assistantwire.WaitDate:
-			return noBucket() // a known non-user wait is not running
 		}
+		return noBucket() // external, dependency or date wait
 	}
 	return convwork.BucketRunning(), true
 }
@@ -161,45 +193,41 @@ func workflowBucket(w proto.Workflow, now time.Time) (convwork.Bucket, bool) {
 	}
 }
 
-// backgroundBucket covers background shells and monitors. Agent and workflow entries are skipped when their typed
-// lists carry the same unit; the fallback matches the hub's legacy summary for runtimes that report only Background.
+// backgroundBucket covers live fallback agent/workflow entries and background shells/monitors. A typed list suppresses
+// only a fallback for a currently running unit; finished history must not hide a newly started live task.
 func backgroundBucket(t proto.BackgroundTask, s *proto.Session) (convwork.Bucket, bool) {
 	switch t.Kind {
 	case proto.BackgroundTaskKindAgent:
-		if len(s.Subagents) > 0 {
+		if runningSubagent(s.Subagents) {
 			return noBucket()
 		}
 	case proto.BackgroundTaskKindWorkflow:
-		if len(s.Workflows) > 0 {
+		if runningWorkflow(s.Workflows) {
 			return noBucket()
 		}
 	}
 	return convwork.BucketRunning(), true
 }
 
-// childTotals rolls direct child rows up by ParentSessionID for a list that has not been folded yet.
-func childTotals(sessions []proto.Session) map[string]proto.SessionChildren {
-	out := map[string]proto.SessionChildren{}
-	for _, child := range sessions {
-		parent := child.ParentSessionID
-		if parent == "" || parent == child.SessionID {
-			continue
+func runningSubagent(agents []proto.Subagent) bool {
+	for _, a := range agents {
+		if a.Running {
+			return true
 		}
-		counts := out[parent]
-		switch {
-		case child.State == proto.StateNeedsYou || child.PendingInteractions > 0:
-			counts.NeedsYou++
-		case child.State == proto.StateWorking || child.BackgroundWorking:
-			counts.Working++
-		default:
-			continue
-		}
-		out[parent] = counts
 	}
-	return out
+	return false
 }
 
-// addChildren adds the manager's folded child rollup.
+func runningWorkflow(flows []proto.Workflow) bool {
+	for _, w := range flows {
+		if w.Running || w.Status == proto.WorkflowRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// addChildren adds the manager's folded child rollup after todo-linked duplicates were removed.
 func addChildren(totals convwork.Totals, c proto.SessionChildren) convwork.Totals {
 	for range c.Working {
 		totals = totals.Add(convwork.BucketRunning())

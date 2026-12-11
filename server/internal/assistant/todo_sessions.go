@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
@@ -773,6 +774,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 		return latest
 	}
 	r := &TodoReport{Links: []TodoLink{}}
+	r.Origins = convworkapply.TodoWork(now, todoWorkSource(s.todos.todos))
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
 			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}

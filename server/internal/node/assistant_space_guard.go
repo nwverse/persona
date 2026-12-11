@@ -52,7 +52,13 @@ func spaceRootAt(path string) string {
 	if path == "" {
 		return ""
 	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real // a symlinked Space entry must reach the prepared directory and its .space marker
+	}
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if identity.IsAssistantDir(p) && identity.SpaceOf(p) == "" {
+			return "" // the main assistant's control plane: never climb into an ancestor .space directory
+		}
 		if identity.SpaceOf(p) != "" || spaceMarkerDir(p) {
 			return p
 		}
@@ -63,9 +69,13 @@ func spaceRootAt(path string) string {
 	}
 }
 
-// spaceMarkerDir recognizes a prepared Space even when its custom track directory is not in the current identity
-// registry (for example while a node is restarting). .space is created only by assistant.prepare.
+// spaceMarkerDir recognizes a prepared custom Space only when both its manager-owned .space directory and its
+// SPACE.md are present. Requiring SPACE.md keeps an unrelated ancestor's .space directory from becoming a deny root.
 func spaceMarkerDir(path string) bool {
 	st, err := os.Stat(filepath.Join(path, ".space"))
-	return err == nil && st.IsDir()
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	md, err := os.Stat(filepath.Join(path, "SPACE.md"))
+	return err == nil && md.Mode().IsRegular()
 }

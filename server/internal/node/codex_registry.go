@@ -1286,7 +1286,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		// A thread_spawn child of an assistant conversation works in its parent's Space directory. Allow that
 		// verified child through the assistant-dir exclusion so the manager can fold it under the conversation and
 		// count its work; unrelated assistant-directory threads stay hidden (#29846).
-		allowAssistantChild := origin.sub && n.assistantCodexParent(src.home, origin.parent, pass)
+		allowAssistantChild := origin.sub && (n.assistantCodexParent(src.home, origin.parent, pass) ||
+			origin.root != "" && origin.root != origin.parent && n.assistantCodexParent(src.home, origin.root, pass))
 		if n.agentFiltered("codex", src.path) && !n.keptSessions()[id] { // another platform's runs (agentfilters.go)
 			continue
 		}
