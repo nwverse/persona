@@ -60,7 +60,7 @@ func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return 
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
 }
-func (h *busyModelsHost) TaskModelBaseline(context.Context, string) (assistantwire.ModelBinding, error) {
+func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 

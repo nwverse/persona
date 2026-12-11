@@ -174,7 +174,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if !ok || !d.Online {
 		return ex, i18n.Err("assistant-schedule.execution_offline")
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: machine}
+	p := models.TaskModelPurpose(t.ID, machine)
 	if err := models.CheckModelID(b.Model); err != nil {
 		return ex, err
 	}
@@ -289,8 +289,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	// execution-aware clients. Preserve an equal effective binding rather than creating new pins.
 	if changed && raw["model_revision"] == nil && raw["model"] == nil && raw["cwd"] == nil && raw["execution_machine_id"] == nil && string(patch.Provider) != "null" && string(patch.Effort) != "null" {
 		if b != old.Binding {
-			p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
-			base, _, err := c.host.Models().ModelBaseline(ctx, p)
+			base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, *t))
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +319,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
 		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
 	}
-	p := models.ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: c.TaskMachine(ctx, *t)}
+	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
 	if err != nil {
 		return nil, err
