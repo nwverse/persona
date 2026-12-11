@@ -85,6 +85,18 @@ func TestEvidenceHasGapBoundaries(t *testing.T) {
 		{"CI is still pending", true}, {"checks are still pending", true}, {"The build is still pending", true},
 		{"No deployment pending", false}, {"Nothing is pending", false}, {"All reviews are complete", false},
 		{"It is not pending", false},
+		// Mid-sentence direct negation of the pending tail must not be generic gaps.
+		{"Deployment is not still pending", false},
+		// The negation scope hole also applies to and/yet/while joins (ARK on 536e6b8).
+		{"Nothing failed and verification is pending", true},
+		{"Nothing failed while verification is pending", true},
+		{"No blockers, yet CI pending", true},
+		// "not yet" must keep matching after teaching the splitter about "yet".
+		{"Tests are not yet complete", true},
+		// Splitting on and/while must not turn a completed second clause into a gap.
+		{"No errors and all checks pass", false},
+		{"Nothing failed and deployment is complete", false},
+		{"No blockers while the release is live", false},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
 			if got := EvidenceHasGap(tc.text); got != tc.gap {
