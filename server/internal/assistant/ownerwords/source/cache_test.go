@@ -159,7 +159,8 @@ func TestOwnerModuleUsesSynchronousStopHook(t *testing.T) {
 
 func TestOwnerHandoffRenewalNeverExtendsPastAbsoluteAge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := New(nil)
+		h := (&fakeHost{owners: true}).start(t)
+		r := New(h)
 		defer r.Close()
 		key := ownerScanKey{from: ownerT0}
 		sc := finishTestScan(r, 0, ownerRetainBytes+1, false)
@@ -173,13 +174,31 @@ func TestOwnerHandoffRenewalNeverExtendsPastAbsoluteAge(t *testing.T) {
 				t.Fatalf("handoff retry: %v %v", got, err)
 			}
 		}
-		// Repeated use renewed the idle lease through minute 8; the absolute deadline is minute 10.
-		time.Sleep(3 * time.Minute) // sleep-ok: advances only the synctest clock, never wall time
+		time.Sleep(90 * time.Second) // minute 9.5: one more idle renewal before the absolute deadline
+		if _, err := r.scanCached(context.Background(), key, func() []ownerTarget {
+			t.Fatal("the handoff expired before its absolute age")
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(31 * time.Second) // just past minute 10; renewal must not move this deadline
 		synctest.Wait()
 		r.mu.Lock()
-		defer r.mu.Unlock()
-		if len(r.handoffs) != 0 {
+		_, kept := r.handoffs[key]
+		r.mu.Unlock()
+		if kept {
 			t.Fatal("a handoff outlived its absolute age because callers kept renewing it")
+		}
+
+		listed := 0
+		if _, err := r.scanCached(context.Background(), key, func() []ownerTarget {
+			listed++
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if listed != 1 {
+			t.Fatalf("after absolute expiry the next call listed the fleet %d times", listed)
 		}
 	})
 }
@@ -188,8 +207,12 @@ func TestOwnerTimedOutCallerRetriesAndPagesFromHandoff(t *testing.T) {
 	from := ownerT0
 	hold := make(chan struct{})
 	h := (&fakeHost{owners: true,
-		machines: []fakeMachine{{id: "mac", name: "Mac", reachable: true,
-			sessions: []proto.Session{{SessionID: "s", Title: "S", UpdatedAt: from.Add(time.Hour)}}}},
+		machines: []fakeMachine{
+			{id: "mac", name: "Mac", reachable: true,
+				sessions: []proto.Session{{SessionID: "s", Title: "S", UpdatedAt: from.Add(time.Hour)}}},
+			// A huge gap makes the finished scan exceed the normal retain limit without a large transcript fixture.
+			{id: "off", name: strings.Repeat("x", ownerRetainBytes+1)},
+		},
 		pages: &ownerPages{items: map[string][]proto.Item{
 			"mac/s": {ownerText(1, from.Add(time.Minute), "A complete owner line for the retry test.")},
 		}, hold: hold},
@@ -197,7 +220,6 @@ func TestOwnerTimedOutCallerRetriesAndPagesFromHandoff(t *testing.T) {
 	}).start(t)
 	r := New(h)
 	defer r.Close()
-	r.retainBytes = 1 // force the finished scan into the handoff without a large fixture
 	key := ownerScanKey{from: from, until: from.Add(24 * time.Hour)}
 	targets := func() []ownerTarget { return r.targets(context.Background(), from) }
 

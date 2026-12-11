@@ -172,7 +172,6 @@ type ownerScan struct {
 	cancel     context.CancelFunc
 	limited    bool
 	bytes      int
-	readPeak   int // largest page payload held by the in-flight semaphore, for tests and diagnostics
 	// handoffUntil is the absolute end of an oversized result's short second life. Renewing its idle lease never
 	// moves this deadline. Both fields are read under Reader.mu once the scan has finished.
 	handoffIdle  time.Time
@@ -220,14 +219,13 @@ type Host interface {
 // Reader answers owner_messages over its host, keeping the last few reads so the pages of one answer come from one
 // read. The zero Reader is not one: New makes it.
 type Reader struct {
-	host        Host
-	mu          sync.Mutex
-	scans       map[ownerScanKey]*ownerScan
-	handoffs    map[ownerScanKey]*ownerScan
-	timer       *time.Timer
-	closed      bool
-	reads       sync.WaitGroup
-	retainBytes int // test override for ownerRetainBytes; zero uses the default
+	host     Host
+	mu       sync.Mutex
+	scans    map[ownerScanKey]*ownerScan
+	handoffs map[ownerScanKey]*ownerScan
+	timer    *time.Timer
+	closed   bool
+	reads    sync.WaitGroup
 }
 
 // New is a Reader over h.

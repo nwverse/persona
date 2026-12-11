@@ -8,6 +8,7 @@ import (
 
 const (
 	ownerCacheBytes    = 24 << 20
+	ownerHandoffBytes  = 24 << 20         // a result larger than this is not retained even in the short handoff slot
 	ownerHandoffIdle   = 3 * time.Minute  // a page request usually follows immediately; an idle handoff is short-lived
 	ownerHandoffMaxAge = 10 * time.Minute // absolute from completion; use never extends it
 	ownerHandoffMax    = 1                // oversized scans are large, so only the newest gets the second lease
@@ -93,14 +94,13 @@ func (r *Reader) finishScan(key ownerScanKey, sc *ownerScan) {
 		delete(r.handoffs, key)
 		return
 	}
-	retain := r.retainBytes
-	if retain <= 0 {
-		retain = ownerRetainBytes
-	}
+	retain := ownerRetainBytes
 	r.expireScansAt(now)
 	if sc.limited || sc.bytes > retain || sc.bytes > ownerCacheBytes {
 		delete(r.scans, key)
-		r.putHandoffLocked(key, sc, now)
+		if sc.bytes <= ownerHandoffBytes {
+			r.putHandoffLocked(key, sc, now)
+		}
 	} else {
 		for r.cacheBytes() > ownerCacheBytes {
 			if !r.dropOldest() {

@@ -27,18 +27,12 @@ func TestOwnerEveryPageIsReadWithReturnedPermits(t *testing.T) {
 		pages.items[m+"/a"] = items
 		targets = append(targets, ownerTarget{machine: m, machineName: m, session: "a", title: "A"})
 	}
-	probe := ownerPage{Items: pages.items["one/a"][:2], HasMore: true}
-	inFlight := ownerSize(probe, ownerReadPageBytes)
-
-	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 2, inFlight, ownerReadMaxItemBytes)
+	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 2, ownerReadMaxItemBytes, ownerRetainBytes)
 	if sc.limited || len(sc.lines) != 2*messages {
 		t.Fatalf("lines=%d want %d; limited=%v gaps=%v/%v", len(sc.lines), 2*messages, sc.limited, sc.unread, sc.incomplete)
 	}
 	if len(sc.unread)+len(sc.incomplete) != 0 {
 		t.Fatalf("complete reads marked partial: %v / %v", sc.unread, sc.incomplete)
-	}
-	if sc.readPeak <= 0 || sc.readPeak > inFlight {
-		t.Fatalf("in-flight peak %d over the %d share", sc.readPeak, inFlight)
 	}
 }
 
@@ -57,7 +51,7 @@ func TestOwnerOversizedItemIsSkippedOnlyForItsSession(t *testing.T) {
 		{machine: "quiet", machineName: "Quiet", session: "b", title: "B"},
 	}
 	sc := ownerScanBounded(context.Background(), targets, from, until, pages.read, nil, 100, 1,
-		ownerReadInFlightBytes, 4096)
+		4096, ownerRetainBytes)
 	var big, quiet int
 	for _, l := range sc.lines {
 		if l.line.machine == "big" {
@@ -96,7 +90,7 @@ func TestOwnerOversizedPageStopsOnlyItsSession(t *testing.T) {
 		return ownerPage{Items: []proto.Item{ownerText(1, from.Add(time.Minute), "Quiet line.")}}, nil
 	}
 	sc := ownerScanBounded(context.Background(), targets, from, until, read, nil, 20, 1,
-		ownerReadInFlightBytes, ownerReadMaxItemBytes)
+		ownerReadMaxItemBytes, ownerRetainBytes)
 	if len(sc.lines) != 1 || sc.lines[0].line.machine != "quiet" {
 		t.Fatalf("other computer did not finish: %+v", sc.lines)
 	}
@@ -126,9 +120,9 @@ func TestOwnerParallelScanMatchesSerial(t *testing.T) {
 			}
 			return pages[m], nil
 		}
-		for _, inFlight := range []int{ownerReadInFlightBytes, ownerSize(pages["receiver"], ownerReadPageBytes)} {
-			serial := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, 1, inFlight, ownerReadMaxItemBytes)
-			parallel := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, ownerReaders, inFlight, ownerReadMaxItemBytes)
+		for _, retain := range []int{ownerRetainBytes, 1 << 20} {
+			serial := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, 1, ownerReadMaxItemBytes, retain)
+			parallel := ownerScanBounded(context.Background(), targets, from, until, read, nil, 10, ownerReaders, ownerReadMaxItemBytes, retain)
 			if !reflect.DeepEqual(serial, parallel) {
 				t.Fatalf("parallel scan differs from serial: %+v / %+v", serial, parallel)
 			}
