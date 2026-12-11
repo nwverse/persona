@@ -562,7 +562,7 @@ func TestTodosEventWaitsForTheRestOfTheWrite(t *testing.T) {
 	f := newFakeHub()
 	s := New(Options{Hub: f, Logf: testLogf(t)})
 	clock := newFakeClock()
-	s.tpush.after = clock.After
+	s.tpush.SetAfter(clock.After)
 	sent := func() int { return todosSent(&todoEnv{f: f}) }
 	ctx := context.Background()
 	for range 5 {

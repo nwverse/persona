@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,8 @@ func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
 			s := manyTodos(0)
 			now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 			clock := &fakeClock{now: now}
-			s.tpush.after, s.tview.after = clock.After, clock.After
+			s.tpush.SetAfter(clock.After)
+			s.tview.after = clock.After
 			pendingAt := now.Add(-15 * time.Hour)
 			s.todos.mu.Lock()
 			s.todos.todos["todo_pending"] = &Todo{ID: "todo_pending", Title: "Ready for review",
@@ -139,7 +141,7 @@ func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 func TestTodosRevisionChangesWithV2SettingsWithoutRows(t *testing.T) {
 	e := directionEnv(t, &memStore{})
 	s := e.s
-	s.tpush.after = e.clock.After
+	s.tpush.SetAfter(e.clock.After)
 	full := func(t *testing.T) string {
 		t.Helper()
 		w := e.must(http.MethodGet, "/api/v1/todos", "")
@@ -195,7 +197,7 @@ func TestTodosRevisionChangesWithDirectionNamesWithoutRows(t *testing.T) {
 	st := &memStore{}
 	e := directionEnv(t, st)
 	s := e.s
-	s.tpush.after = e.clock.After
+	s.tpush.SetAfter(e.clock.After)
 	const lead = "conv_lead_a"
 	e.title(lead, "Direction title")
 	e.leaders(lead)
@@ -243,7 +245,7 @@ func TestTodosRevisionFingerprintsProjectionInputs(t *testing.T) {
 	e := directionEnv(t, &memStore{})
 	s := e.s
 	setTodosV2Enabled(t, s, false)
-	s.tpush.after = e.clock.After
+	s.tpush.SetAfter(e.clock.After)
 	const lead = "conv_lead_a"
 	e.title(lead, "Direction title")
 	e.leaders(lead)
@@ -352,5 +354,43 @@ func TestTodosRevisionChangesWithBrief(t *testing.T) {
 	s.ServeHTTP(w, r)
 	if w.Code != http.StatusOK || w.Header().Get("ETag") == tag {
 		t.Fatalf("brief change left revision %q: %d", tag, w.Code)
+	}
+}
+
+func TestTodoCreatePushPrecedesFeedAndExposesWriteSeq(t *testing.T) {
+	f := newFakeHub()
+	s := newTestService(t, f)
+	s.tpush.SetAfter(func(d time.Duration, send func()) {
+		if d <= 0 {
+			send()
+		}
+	})
+	ctx := t.Context()
+	todo, err := s.createTaskTodo(ctx, "First task", "", "conv_main", "plan_first", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := s.trevision.writes.Load()
+	if seq == 0 {
+		t.Fatal("creation did not advance the write sequence")
+	}
+	item, err := s.appendFeed(ctx, "conv_main", feedTask, todo.ID, nil)
+	if err != nil || item.TodoWriteSeq < seq {
+		t.Fatalf("feed water mark %d, creation %d, err %v", item.TodoWriteSeq, seq, err)
+	}
+	f.mu.Lock()
+	events := strings.Join(f.events, ",")
+	f.mu.Unlock()
+	if strings.Index(events, "todos") < 0 || strings.Index(events, "todos") > strings.Index(events, "assistant_feed") {
+		t.Fatalf("todos did not precede assistant_feed: %s", events)
+	}
+	s.trevision.changed()
+	if s.trevision.writes.Load() <= seq {
+		t.Fatal("write sequence is not monotonic")
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil))
+	if got, err := strconv.ParseUint(w.Header().Get(assistantwire.TodoWriteSeqHeader), 10, 64); err != nil || got == 0 {
+		t.Fatalf("write-seq header %q: %v", w.Header().Get(assistantwire.TodoWriteSeqHeader), err)
 	}
 }

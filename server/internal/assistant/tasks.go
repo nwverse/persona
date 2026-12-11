@@ -253,6 +253,8 @@ type PlanTask struct {
 	// start_error_code / start_error_args), for a card to offer its remedy (#1642). ErrorArgs' launcher is the launcher
 	// that start ran, added by the hub when the refusal does not name it, also with no code (ranLauncher, #10365).
 	TodoID string `json:"todo_id,omitempty"`
+	// TodoWriteSeq is the to-do write high-water mark when this task acquired TodoID. Hub-owned and optional for old rows.
+	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
 	// CoveredBy and Skipped record when a planned task was skipped or automatically reconciled because existing work
 	// already covered it. Both are hub-owned; incoming tool arguments clear them.
 	CoveredBy *assistantwire.PlanTaskCoveredBy `json:"covered_by,omitempty"`
@@ -803,6 +805,9 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 		return FeedItem{}, true, nil
 	}
 	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
+	if kind == feedTask || kind == feedPlan {
+		it.TodoWriteSeq = s.trevision.writes.Load()
+	}
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {

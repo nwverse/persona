@@ -9,9 +9,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -321,8 +323,16 @@ class TasksStore(
                 when (e) {
                     is TodosEvent -> requestTodosReload(immediate = false)
                     is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
-                    is AssistantFeedEvent -> { api.noteFeedOwner(e.item, e.manager); received(listOf(e.item)) }
-                    is TaskPlanEvent -> putPlans(mapOf(e.plan.id to e.plan))
+                    is AssistantFeedEvent -> {
+                        api.noteFeedOwner(e.item, e.manager)
+                        received(listOf(e.item))
+                        if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
+                        e.item.plan?.let(::ensurePlanTodos)
+                    }
+                    is TaskPlanEvent -> {
+                        putPlans(mapOf(e.plan.id to e.plan))
+                        ensurePlanTodos(e.plan)
+                    }
                     is AssistantViewEvent -> cards.view(e.conversation, e.view)
                     is AssistantViewActionEvent -> cards.answer(e.conversation, e.action)
                     is AssistantViewBlockEvent -> cards.block(e.conversation, e.key)
@@ -382,6 +392,45 @@ class TasksStore(
     }
 
     fun reloadTodos() = requestTodosReload(immediate = true)
+
+    fun missingElapsedMs(id: String): Long = clock.millis() - (missingFirstSeen[id] ?: clock.millis())
+
+    /**
+     * A plan/feed named an unknown to-do: skip the push settle and read now. Older hubs have no write sequence, so a
+     * second explicit read after the grace window is what permits the gone state. Coalesced per id.
+     */
+    fun ensureTodo(id: String?, writeSeq: Long? = null) {
+        if (id.isNullOrEmpty() || _todos.value.any { it.id == id } || !missingEnsureJobs.add(id)) return
+        missingFirstSeen.putIfAbsent(id, clock.millis())
+        val readBefore = todoReadVersion.value
+        reloadTodos()
+        scope.launch {
+            try {
+                val answered = withTimeoutOrNull(15_000) { todoReadVersion.first { it > readBefore } } != null
+                if (!answered || _todos.value.any { it.id == id }) return@launch
+                markLegacyRefetch(id)
+                if (writeSeq != null) return@launch
+                val wait = (HANDOFF_TODO_LEGACY_GRACE_MS - missingElapsedMs(id)).coerceAtLeast(0)
+                delay(wait)
+                if (_todos.value.any { it.id == id }) return@launch
+                val secondBefore = todoReadVersion.value
+                reloadTodos()
+                withTimeoutOrNull(15_000) { todoReadVersion.first { it > secondBefore } }
+                if (_todos.value.none { it.id == id }) markLegacyRefetch(id)
+            } finally {
+                missingEnsureJobs.remove(id)
+            }
+        }
+    }
+
+    private fun markLegacyRefetch(id: String) {
+        _todoLegacyConfirmed.update { it + id }
+        _todoLegacyVersion.update { it + 1 }
+    }
+
+    private fun ensurePlanTodos(plan: TaskPlan) {
+        for (task in plan.tasks) ensureTodo(task.todoId, task.todoWriteSeq)
+    }
 
     /**
      * Single-flight to-do refresh with dirty coalescing:
@@ -458,6 +507,7 @@ class TasksStore(
 
     private suspend fun executeTodosReload() {
         refreshingTodos.withLock {
+            _todoRefreshing.value = true
             try {
                 val completionsBeforeRead = synchronized(todosLock) { finishedTasks.toMap() }
                 val snapshot = api.todoList()
@@ -497,6 +547,10 @@ class TasksStore(
                 }
                 dropStaleRoutes()
                 remember()
+                _todoWriteSeq.value = snapshot.todoWriteSeq ?: 0L
+                for (row in snapshot.todos) missingFirstSeen.remove(row.id)
+                _todoLegacyConfirmed.update { current -> current - snapshot.todos.map { it.id }.toSet() }
+                todoReadVersion.value += 1
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -514,8 +568,11 @@ class TasksStore(
                         todosReady.value = true
                     }
                     remember()
+                    todoReadVersion.value += 1
                 }
                 // Failed reads retain the last confirmed binding; a reconnect or open retries the read.
+            } finally {
+                _todoRefreshing.value = false
             }
         }
     }
@@ -894,6 +951,19 @@ class TasksStore(
      * A hub switch builds a new [TasksStore] (`AppServices`), so this starts false again with that hub.
      */
     val todosReady = MutableStateFlow(false)
+
+    /** Write high-water mark of the last complete list answer; 0 from an older hub. */
+    private val _todoWriteSeq = MutableStateFlow(0L)
+    val todoWriteSeq: StateFlow<Long> = _todoWriteSeq.asStateFlow()
+    private val _todoRefreshing = MutableStateFlow(false)
+    val todoRefreshing: StateFlow<Boolean> = _todoRefreshing.asStateFlow()
+    private val _todoLegacyConfirmed = MutableStateFlow<Set<String>>(emptySet())
+    val todoLegacyConfirmed: StateFlow<Set<String>> = _todoLegacyConfirmed.asStateFlow()
+    private val _todoLegacyVersion = MutableStateFlow(0)
+    val todoLegacyVersion: StateFlow<Int> = _todoLegacyVersion.asStateFlow()
+    private val todoReadVersion = MutableStateFlow(0L)
+    private val missingFirstSeen = mutableMapOf<String, Long>()
+    private val missingEnsureJobs = mutableSetOf<String>()
 
     /** A read of the to-dos has answered: until then nothing tells whether the hub knows projects. */
     @Volatile private var todosLoaded = false

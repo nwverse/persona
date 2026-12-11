@@ -368,6 +368,7 @@ go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todo/visual/integration core
+go server/internal/assistant/todopush core
 go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core

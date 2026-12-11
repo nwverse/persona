@@ -272,6 +272,7 @@ func writeTaggedList(w http.ResponseWriter, r *http.Request, key string, answers
 			if revision, complete := todoRevisionOfAnswers(answers); complete {
 				hd.Set(assistantwire.TodoRevisionHeader, revision)
 			}
+			setTodoWriteSeqHeader(hd, answers)
 		}
 		sum := sha256.Sum256(out.body.Bytes())
 		tag := `W/"t1-` + hex.EncodeToString(sum[:16]) + `"`

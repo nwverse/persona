@@ -7,9 +7,34 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+// setTodoWriteSeqHeader exposes the merged managers' highest write water mark. A missing or invalid answer omits it:
+// clients then use the legacy explicit-refetch path instead of comparing against an incomplete fleet.
+func setTodoWriteSeqHeader(h http.Header, answers []listAnswer) uint64 {
+	if len(answers) == 0 {
+		return 0
+	}
+	var highest uint64
+	for _, a := range answers {
+		raw := a.header.Get(assistantwire.TodoWriteSeqHeader)
+		if !a.ok() || raw == "" {
+			return 0
+		}
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return 0
+		}
+		if n > highest {
+			highest = n
+		}
+	}
+	h.Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(highest, 10))
+	return highest
+}
 
 // The hub-wide to-do revision is a hash of every participating manager's id and token. A partial or failed answer never
 // gets one: treating an old manager's omission as an empty list could incorrectly 304 a mixed-fleet read.
@@ -57,14 +82,16 @@ func (h *Hub) mergeTodoRevision(w http.ResponseWriter, r *http.Request) {
 	hd.Set("Content-Type", "application/json")
 	hd.Set("ETag", tag)
 	hd.Set(assistantwire.TodoRevisionHeader, tag)
+	writeSeq := setTodoWriteSeqHeader(hd, answers)
 	if lines := r.Header.Values("If-None-Match"); len(lines) > 0 && tagMatches(lines, tag) {
 		hd.Del("Content-Length")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	bodyOut, _ := json.Marshal(struct {
-		Revision string `json:"revision"`
-	}{Revision: tag})
+		Revision     string `json:"revision"`
+		TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
+	}{Revision: tag, TodoWriteSeq: writeSeq})
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(bodyOut)
 }
