@@ -3,7 +3,7 @@
 
 /* The rendered opening of the document in the preview card: a glimpse with a fade, not the page. */
 .review-share-excerpt { max-height: 11rem; overflow: hidden; min-width: 0;
-  -webkit-mask-image: linear-gradient(to bottom, #000 7.5rem, transparent 11rem); mask-image: linear-gradient(to bottom, #000 7.5rem, transparent 11rem); }
+  -webkit-mask-image: linear-gradient(to bottom, black 7.5rem, transparent 11rem); mask-image: linear-gradient(to bottom, black 7.5rem, transparent 11rem); }
 .review-share-excerpt .prose-j > :first-child { margin-top: 0; }
 
 /* The full preview: the whole document as it will read, in its own scrolling well. */
