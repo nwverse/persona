@@ -268,6 +268,14 @@ def prompt_caches():
         yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
 
 
+def plan_snapshots():
+    """(definition, sample) of every plan plan-snapshot expects a plan call's result to carry (#29553)."""
+    for where, c in domain_cases("plan-snapshot"):
+        for i, plan in enumerate(c["expected"]["plan_snapshots"]):
+            if plan is not None:
+                yield "PlanSnapshot", f"{where}.expected.plan_snapshots[{i}]", plan
+
+
 def weekly_reviews():
     """(definition, sample) of every weekly review shape weekly-review pins (#19125)."""
     for where, c in domain_cases("weekly-review"):
@@ -395,6 +403,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "task-core.schema.json": functools.partial(task_contracts, "task-core"),
            "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
            "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),
+           "plan-snapshot.schema.json": plan_snapshots,
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,

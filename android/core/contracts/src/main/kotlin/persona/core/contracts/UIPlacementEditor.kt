@@ -43,6 +43,7 @@ data class UIPlacementVisibilityEdit(
     val target: UIPlacementTarget,
     val visibility: UIPlacementVisibility?,
     val adoptBinding: Boolean = false,
+    val adoptVisibility: Boolean = false,
 ) : UIPlacementEdit {
     init {
         require(visibility !is UIPlacementVisibility.Unknown)
@@ -56,7 +57,10 @@ data class UIPlacementVisibilityEdit(
                 if (adoptBinding) add(UIPlacementAdoptRecommendation(
                     revision = preview.layout.revision,
                     recommendationDigest = preview.recommendation.digest,
-                    confirmed = listOf(UIPlacementConfirmation(target, UIPlacementLeaf.Binding)),
+                    confirmed = buildList {
+                        add(UIPlacementConfirmation(target, UIPlacementLeaf.Binding))
+                        if (adoptVisibility) add(UIPlacementConfirmation(target, UIPlacementLeaf.Visibility))
+                    },
                 ))
                 add(UIPlacementSetVisibility(target = target, visibility = visibility))
             }
