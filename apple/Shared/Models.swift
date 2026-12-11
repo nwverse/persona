@@ -4142,6 +4142,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
     var toolInput: JSONValue?
+    /// Derived from tool_input while decoding the interaction. The original JSON remains the wire representation.
+    var settingsApprovalDiff: SettingsApprovalPresentation? = nil
     var summary: String?
     /// A script ask's opt-in reply-Markdown rendering; missing and unrecognized values stay literal (#10857).
     var format: String?
@@ -4407,6 +4409,9 @@ nonisolated extension Interaction {
         dialog = try c.decodeIfPresent(ScreenDialog.self, forKey: .dialog)
         secret = try c.decodeIfPresent(Bool.self, forKey: .secret)
         fields = try c.decodeIfPresent([InteractionField].self, forKey: .fields)
+        if toolName == "persona_settings", fields?.contains(where: { $0.secret == true }) != true {
+            settingsApprovalDiff = SettingsApprovalPresentation.decode(toolInput)
+        }
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
         alwaysLabel = try c.decodeIfPresent(String.self, forKey: .alwaysLabel)
@@ -4533,6 +4538,59 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(reviewerModel, forKey: .reviewerModel)
         try c.encodeIfPresent(reviewKind, forKey: .reviewKind)
         try c.encodeIfPresent(reviewContentHash, forKey: .reviewContentHash)
+    }
+}
+
+nonisolated struct SettingsApprovalPresentation: Decodable, Hashable, Sendable {
+    struct Labels: Decodable, Hashable, Sendable {
+        let order, model, effort, permission, details: String
+    }
+
+    enum Change: String, Decodable, Hashable, Sendable {
+        case added, removed, unchanged, moved
+
+        var mark: String {
+            switch self {
+            case .added: "+"
+            case .removed: "−"
+            case .unchanged: "="
+            case .moved: "↕"
+            }
+        }
+    }
+
+    struct Candidate: Decodable, Hashable, Sendable {
+        let change: Change
+        let changeLabel, order, launcher, model, effort, permission: String
+        let modelId, options: String?
+    }
+
+    struct Field: Decodable, Hashable, Sendable {
+        let label, before: String
+        let after: String?
+    }
+
+    struct Group: Decodable, Hashable, Sendable {
+        let title: String
+        let candidates: [Candidate]?
+        let fields: [Field]?
+        let note: String?
+    }
+
+    let version: Int
+    let labels: Labels
+    let groups: [Group]
+    let context: String?
+
+    static func decode(_ input: JSONValue?) -> Self? {
+        guard input?["redacted"]?.bool != true, let raw = input?["settings_diff"],
+              let encoded = try? JSONEncoder().encode(raw) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let diff = try? decoder.decode(Self.self, from: encoded), diff.version == 1, !diff.groups.isEmpty,
+              diff.groups.allSatisfy({ $0.candidates?.isEmpty == false || $0.fields?.isEmpty == false || $0.note?.isEmpty == false })
+        else { return nil }
+        return diff
     }
 }
 

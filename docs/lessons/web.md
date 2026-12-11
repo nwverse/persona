@@ -2189,3 +2189,22 @@ assistant's capability catalog before making the detail request. A registered pr
 the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
 catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
 review on `/reviews/<id>` when the weekly review module is off.
+
+## A smaller lazy chunk does not make a cold deep link faster (2026-12-12, #29794)
+
+Splitting Settings into a page per chunk cut its shell from ~560 KB to ~50 KB and made opening Settings from a loaded
+app about three times faster, yet a cold `/settings` under 4x CPU throttling drew 0.3-0.5 s later. During a cold start
+the main thread is busy from first paint until the sidebar settles, and the browser runs a loaded module only when it
+gets a turn: the smaller shell arrived earlier but ran later, after the sidebar's renders instead of before them.
+Two things helped the warm path and are worth keeping in mind: React holds a suspended `React.lazy` retry back until
+300 ms after its fallback showed, which a chunk that arrives quickly then waits out (`lazyPage` draws on arrival); and
+a chunk asked for by another lazy chunk's code starts only once that code has run, so start the page a route shows
+from the shell's own module. Measure a split under CPU throttling, cold and warm; the two can move in opposite
+directions.
+
+## Tailwind scans `web/public` unless told not to (2026-12-12, #29794)
+
+Tailwind v4 writes a rule for every class-like word in the files it scans, and `web/public/` is under the project. A
+vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
+CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
+an excluded path.

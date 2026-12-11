@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1057,9 +1058,7 @@ func (b *inboxBook) needsReplyPolicyQueueCheckLocked(it *InboxItem, policy reply
 	if it.VisibilityExcluded || !policy.appliesToItem(it) || !it.open() || it.Context == "" {
 		return false
 	}
-	cv := replyPolicyContentVersion(it)
-	if it.ReplyPolicy != nil && it.ReplyPolicy.Error == "" &&
-		it.ReplyPolicy.ContentVersion == cv && it.ReplyPolicy.PolicyRevision == policy.revision {
+	if it.ReplyPolicy != nil && it.ReplyPolicy.Error == "" && !replyPolicyCompiledPendingLocked(it, policy) {
 		return false // already has a non-error classification for this exact content and policy revision
 	}
 	if replyPolicyContextTruncated(it) {
@@ -1083,6 +1082,15 @@ func (b *inboxBook) needsReplyPolicyQueueCheckLocked(it *InboxItem, policy reply
 		return false
 	}
 	return true
+}
+
+func replyPolicyCompiledPendingLocked(it *InboxItem, policy replyPolicySpec) bool {
+	s := it.ReplyPolicy
+	if s == nil {
+		return inboxreconcile.CompiledReplyPolicyPending(policy.appliesToItem(it), false, "", "", "", "", "", false, false)
+	}
+	return inboxreconcile.CompiledReplyPolicyPending(policy.appliesToItem(it), true,
+		s.ContentVersion, replyPolicyContentVersion(it), s.PolicyRevision, policy.revision, s.Error, policy.requireIndependentReview, s.Reviewed)
 }
 
 // replyPolicyAllowsQueueLocked is Gate 1's enforcement check in escalateWithPolicy and startInboxAgents.

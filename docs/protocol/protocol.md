@@ -1698,6 +1698,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "tool_name":"Bash", "tool_input":{...},              // tool_use only
  "is_error":false,                                    // tool_result only
  "outcome":{"status":"failed","exit_code":2,"tail":"…"}, // tool_result only, optional: what the call came to (status, exit code, duration, the output's end, patch, files, git, read range, answers), see "Tool outcomes"
+ "plan_snapshot":{"items":[{"id":"task:1","subject":"Fix the layout","status":"in_progress","active_form":"Fixing the layout"}],"done":0,"total":1,"current":"Fixing the layout"}, // a plan call's tool_result only, optional: the whole plan right after the call changed it, see "Folded work"
  "full_size":4874,                                    // text was truncated (in pages and pushes, tool output is at most 4 KB, other text 24 KB): the byte size of the full text;
                                                       // truncated text ends in a note line: for tool output "…（已截断，点开看全文，共 N 字节）" ("truncated, tap to see the full text, N bytes"; the App has a "view full text" button),
                                                       // for other text "…（已截断，共 N 字节）" ("truncated, N bytes"); old Apps still understand it
@@ -5992,6 +5993,13 @@ with one item of `kind: fold` (`transcript.FoldWork`):
     Android can rebuild progress without expanding; to view the record it first expands the containing work row, then fetches the original records by range and scrolls to it. Later real results keep updating by the original rules.
 
   For example: `"tasks":[{"replace":"todo","entries":[{"id":"todo:0","subject":"Check the form","status":"in_progress"}],"source_item_id":"entry_tool#0","source_tool_use_id":"call_example","source_seq":3}]`.
+- `plan_snapshot` (#29553, `schema/wire/plan-snapshot.schema.json`): on the `tool_result` of a plan call (TodoWrite, Claude Code's
+  TaskCreate / TaskUpdate / TaskList, Claude Desktop's plan) that changed the plan, the whole plan right after it: `items` (`id`, `subject`,
+  `status` `pending` / `in_progress` / `completed`, optional `active_form`), `done`, `total` and optional `current`, counted by the node with
+  the rules that make `Session.plan` (`docs/integrations/agent-goal.md` "Plan"). The node counts it from the whole transcript, also when it
+  read a big one from a window at its end, so a page or a fold carries the same plan whatever the client has loaded. `fold.plan_snapshot`
+  is the run's last one. A call that changed nothing (refused, failed, an unknown task, no result) carries none, and so does every call from
+  an older node. Clients draw it as it is and never fold the calls into a list themselves; `fold.tasks` stays for older clients.
 - `fold.images` is an optional array: the images this run of work looked at (`transcript.ViewedImages`); rules are in "Images viewed this turn" below. Omitted when there are none.
   Old clients ignore this field.
 - `fold.latest_thinking` optionally carries the run's newest nonempty thinking item so a live work row can preview the agent's narration on first load.
@@ -7129,7 +7137,7 @@ Since 2026-11-04 computers are connected by the manager that carries them (curre
   - Call `devices.ssh_probe {ssh_host}` → `{outcome}` on the built-in manager if it advertises `devices.ssh_probe`. The manager runs a cancellable SSH test and returns a stable outcome (`ok` on success). Raw SSH diagnostics stay in the manager process.
   - Calls `devices.machines.put {entry}` → `{}`, `devices.machines.remove {machine_id}` → `{removed}`, `devices.machines.get {machine_id}` → `{entry}`: the hub's edits of a manager's own list of computers (its `manager.json` `machines`), and an entry as the manager has it (its secrets too: a move hands it to the new manager). Only for a manager the hub handed `machines_own` in `devices` (one that named the capability `machines.own`): the first such hand-over's `machines` is taken over as its own, and from then on its own list is the list, which later hand-overs don't change. A manager not handed `machines_own`, or whose list was not taken over as its own, refuses them `not_own_list`; `get` of a machine it does not have, `no_device` ([managers.md](../assistant/managers.md) ("Each manager's computers")).
   - Calls `devices.engine.get {machine_id}` → `{machine_id, choice?}`, `devices.engine.put {machine_id, choice: {hosts, default}}` → `{}`: a computer's engine choice as the manager keeps it in its own settings (`choice` absent: never chosen). A move reads it from the manager the computer leaves and puts it in the one it goes to before handing the computer over (#3611).
-  - Call `devices.usage_gateway_accounts {}` → `{sources, accounts}`: the account list of account-pool gateways among the quota sources, as last read by the manager (it doesn't query the gateway; no keys or addresses; #4576, `docs/server/usage-windows.md` ("The gateway's account list")).
+  - Call `devices.usage_gateway_accounts {}` → `{sources, accounts}`: the account list of account-pool gateways among the quota sources, as last read by the manager (it doesn't query the gateway; no keys or addresses; #4576, `docs/server/usage-windows.md` ("The gateway's account list")). An account may additionally carry optional `model_availability` answers; an absent or empty list preserves account-level consumers.
     The extensions' `usage.gateway_accounts` (permission `usage_gateways`, `docs/extensions/extensions.md` ("Quota")) is asked of it in-process by the extension manager inside the manager; the hub doesn't call it.
   - Routes the manager answers itself (`devicewire.Routes`) are forwarded via `http.request`: `POST /api/v1/machines/{mid}/reconnect`, `PUT …/engine`, `GET/PUT …/herdr`, `POST …/herdr/start`, `GET …/herdr/sessions`, `PUT …/herdr/sessions/blocked`, `GET/PUT …/botmux`, `POST …/deploy`, `GET …/diagnosis`, `POST …/cleanup`, `GET …/storage/usage`, `POST …/storage/trash`, `POST …/storage/trash/undo`, `POST …/storage/trash/purge`, `GET …/claude-dirs`, `PUT …/claude-dirs/blocked`, `GET/PUT …/claude-live-replies`, `GET/PUT …/clipboard`, `GET/PUT …/clipboard/settings`, `GET …/files/operations/{oid}`, `POST …/link-switch`.
 - **Relay channel** `GET /api/v1/bus/relay` (WebSocket, the manager's bus token, same authentication as `/api/v1/bus`; only the manager that carries computers can open it): `?id=` takes over a connection the hub holds; `?hub=<hub_id>&machine=<id>` asks for a node stream to that hub's computer through that hub (if the hub can't open it, it returns 502 before upgrading, with `error` as the reason).
@@ -8417,14 +8425,37 @@ the current Manager cannot serve the contract.
   its digest), and `effective` buckets computed by the Manager. The first GET initializes the owner's missing row.
   The shared form-factor projections also serve clients without a client-specific bucket. The response includes
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
-  The public recommendation includes Web conversation and message actions, the sidebar conversation menu, and built-in
+  The public recommendation includes Web conversation and message actions, sidebar controls, and built-in
   controls for Agents, file browsing and preview, Git workspaces, Terminal, Inbox, Overview, Tasks, routines and
-  subscriptions, Devices, Spaces, Messages and link previews. The secondary-page entries use Web registry IDs and
-  Web-only host bindings. Independent module controls stay with their modules.
-  The catalog also describes native conversation header, message footer, composer and mobile tab controls where clients
-  implement them. Defaults follow each host's existing toolbar, menu or hidden placement. The Web compact scope moves
-  New agent in the Agents directory and the Inbox detail task and to-do actions into their phone menus. Clients apply
-  their own availability rules for individual conversations, messages and window layouts.
+  subscriptions, Devices, Spaces, Messages and link previews. The catalog reuses Web registry IDs and binds existing
+  native controls in Inbox, Tasks, Agents, Terminal, Files and generic Web and document previews. Independent module
+  controls stay with their modules.
+  The catalog also describes native conversation header, message footer, composer and mobile tab controls. A host
+  binding identifies the clients a recommendation targets. Clients apply entries they support with their existing
+  contextual availability rules and native presentation.
+  Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
+  defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
+  widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
+  The Web sidebar catalog includes the conversation status counts, row hover preview, View all chats, list sections,
+  direction disclosure and details link, and row metadata in `core/navigation.sidebar-conversations`.
+  `core/navigation.sidebar-hover-card` covers the preview text, chips, activity time, computer, workspace, branch,
+  source and bound to-do in the hover card. The Agents section, its header controls and the History and Terminal
+  shortcuts are in `core/navigation.sidebar-agents`. The Spaces section and model usage bar are in
+  `core/navigation.sidebar-footer`. The assistant switcher, main conversation and sidebar collapse button remain
+  host-protected.
+  The Web recommendation gives Move to direction and Background activity `more` defaults in `core/conversation.header`.
+  The current Web registry lists both in `core/conversation.header-overflow`, where they appear in the header menu.
+  The permission picker is in `core/composer.actions`. `core/composer.status-bar` covers the source, workspace and
+  quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
+  rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
+  and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
+  controls, pinned accounts bar, reset timeline and unconnected providers.
+  These entries bind only Web. The remaining entries default to `pinned` at both widths.
+  `core/message.process-blocks` recommends thinking, work steps, the answer body, turn sources and changed files in
+  that order. All five default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
+  work steps, the answer body and changed files. The native macOS transcript has the answer body.
+  Clients use the answer body's placement for ordering and keep the reply visible under host protection. They keep
+  tool execution collapsed by default and apply the existing Changed files after each reply setting.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named

@@ -1722,7 +1722,7 @@ extension AssistantSidebar {
     /// the open conversation's row is.
     @ViewBuilder private var tabPlaceRows: some View {
         if let shell {
-            let places = ShellTabBar.Item.places(messages: MessagesPreference.shared.shows)
+            let places = ShellTabBar.Item.places(messages: ShellTabBar.showsMessages(on: model))
             ForEach(places.filter { $0 != .more }, id: \.self) { item in
                 placeRow(item, shell: shell)
             }

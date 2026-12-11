@@ -11,10 +11,11 @@
 // signed-in scenario: a connector link containing "fail" fails to pair. Extensions: a built-in one, two installed (one
 // upgraded, one waiting for its key), a broken hub.json one; a source containing "fail" does not preview, an upgrade
 // asks for one more host.
+import { MANAGER_HEADER } from "../lib/manager-choice";
 import { setTransport } from "./api";
 import { installMockFollower, mockLogs, mockMetrics, mockOverview } from "./mock-metrics";
 import type { CatalogItem, Market } from "../lib/extension-market";
-import type { UsageSource, UsageSources, AdminMachine, AdminExtension, AdminState, AdminSessionRow, AdminOwnerShare, Device, DeviceOwnerBinding, DiscoveredHub, MeshView, MetricsWindow, NetworkView, Overview, OwnerSubject, OwnershipInspection, Peer, PermissionLine, ExtensionPreview } from "./types";
+import type { UsageSource, UsageSources, AdminMachine, AdminManager, AdminExtension, AdminState, AdminSessionRow, AdminOwnerShare, Device, DeviceOwnerBinding, DiscoveredHub, MeshView, MetricsWindow, NetworkView, Overview, OwnerSubject, OwnershipInspection, Peer, PermissionLine, ExtensionPreview } from "./types";
 import { deviceIneligibleReason, isOrdinaryOwnerCredential } from "./logic";
 import { t } from "../i18n";
 
@@ -297,22 +298,52 @@ export function installMock(scenario: string) {
   const RUNS: PermissionLine = { key: "runs_code", title: "在运行 Persona 服务器的电脑上运行程序", detail: "以运行 Persona 服务器的系统用户身份运行，能读写这个用户能读写的文件；不在沙箱里" };
   const net = (hosts: string) => ({ key: "network", title: "访问网络", detail: `${hosts}（hub 暂不拦截别的地址）` });
   const keys = (names: string) => ({ key: "secrets", title: "使用你填的密钥", detail: names });
-  let extensions: AdminExtension[] =
+  const mockManagers: AdminManager[] =
     scenario === "empty"
-      ? []
+      ? [{ id: "assistant", name: "Persona", online: true, default: true, builtin: true, host: "home-server", version: VERSION }]
       : [
-          { id: "example-calendar", name: "Example Calendar", kind: "connectors", status: "needs_setup", version: "0.3.0", source: "installed", enabled: true, description: "把日程同步进知识库",
-            contributes: { connectors: ["examplecal"] }, needs_setup: ["API Key"], origin: "upload:example-calendar-0.3.0.tar.gz", publisher: "example",
-            permissions: [RUNS, net("calendar.example.com"), keys("API Key")], secrets: [{ name: "api_key", title: "API Key", required: true, set: false }] },
-          { id: "example-notes", name: "Example Notes", kind: "connectors", status: "running", version: "1.2.0", source: "installed", enabled: true, description: "把 Example Notes 的笔记同步进知识库，并给助手一个搜索工具",
-            contributes: { connectors: ["examplenotes"] }, previous_version: "1.1.0", origin: `https://example.com/example-notes-1.2.0.tar.gz#sha256=${"9f2c".repeat(16)}`, publisher: "example", homepage: "https://example.com/persona-extension",
-            permissions: [RUNS, net("notes.example.com"), keys("API Key")], secrets: [{ name: "api_key", title: "API Key", required: true, set: true }] },
-          { id: "telegram", name: "Telegram", kind: "connectors", status: "stopped", version: VERSION, source: "builtin", enabled: true, description: "用你自己的 Telegram 账号收消息（只读）",
-            contributes: { connectors: ["telegram"] }, permissions: [RUNS, net("*.telegram.org")] },
-          { id: "voice", name: "语音", kind: "voice", status: "error", error: "连不上 socket：/run/persona/voice.sock", source: "hub.json", enabled: true, read_only: true, contributes: { voice: ["voice"] }, permissions: [] },
+          { id: "assistant", name: "Persona", online: true, default: true, builtin: true, host: "home-server", version: VERSION },
+          { id: "work-mac", name: "Work", online: true, host: "work-mac.local", version: VERSION },
+          { id: "work-linux", name: "Work", online: true, host: "dev-box.local", version: VERSION },
+          { id: "lab", name: "Lab", online: false, host: "lab-nas.local", version: "v1.3.9", last_seen: iso(95) },
         ];
-  const previewOf = (source: string, upgrade?: string): ExtensionPreview => {
-    const cur = extensions.find((p) => p.id === upgrade);
+  const defaultManagerId = mockManagers.find((m) => m.default)?.id ?? "assistant";
+  const extensionsByAssistant: Record<string, AdminExtension[]> = {
+    assistant:
+      scenario === "empty"
+        ? []
+        : [
+            { id: "example-calendar", name: "Example Calendar", kind: "connectors", status: "needs_setup", version: "0.3.0", source: "installed", enabled: true, description: "把日程同步进知识库",
+              contributes: { connectors: ["examplecal"] }, needs_setup: ["API Key"], origin: "upload:example-calendar-0.3.0.tar.gz", publisher: "example",
+              permissions: [RUNS, net("calendar.example.com"), keys("API Key")], secrets: [{ name: "api_key", title: "API Key", required: true, set: false }] },
+            { id: "example-notes", name: "Example Notes", kind: "connectors", status: "running", version: "1.2.0", source: "installed", enabled: true, description: "把 Example Notes 的笔记同步进知识库，并给助手一个搜索工具",
+              contributes: { connectors: ["examplenotes"] }, previous_version: "1.1.0", origin: `https://example.com/example-notes-1.2.0.tar.gz#sha256=${"9f2c".repeat(16)}`, publisher: "example", homepage: "https://example.com/persona-extension",
+              permissions: [RUNS, net("notes.example.com"), keys("API Key")], secrets: [{ name: "api_key", title: "API Key", required: true, set: true }] },
+            { id: "telegram", name: "Telegram", kind: "connectors", status: "stopped", version: VERSION, source: "builtin", enabled: true, description: "用你自己的 Telegram 账号收消息（只读）",
+              contributes: { connectors: ["telegram"] }, permissions: [RUNS, net("*.telegram.org")] },
+            { id: "voice", name: "语音", kind: "voice", status: "error", error: "连不上 socket：/run/persona/voice.sock", source: "hub.json", enabled: true, read_only: true, contributes: { voice: ["voice"] }, permissions: [] },
+          ],
+    "work-mac": [
+      { id: "work-calendar", name: "Work Calendar", kind: "connectors", status: "running", version: "1.4.0", source: "installed", enabled: true, description: "同步工作日程与会议纪要",
+        contributes: { connectors: ["workcal"] }, origin: "https://extensions.example.com/work-calendar-1.4.0.tar.gz", publisher: "example",
+        permissions: [RUNS, net("calendar.work.example.com")],
+        sandbox: { enabled: true, default: true, chosen: false, active: true, owner_allowed: [{ host: "calendar.work.example.com", at: iso(40) }], egress: { allowed: 18, denied: 1, last_denied: "cdn.work.example.com", recent_denied: [{ target: "cdn.work.example.com", count: 1, at: iso(12) }] } } },
+      { id: "work-docs", name: "Work Docs", kind: "connectors", status: "running", version: "0.9.1", source: "installed", enabled: true, description: "检索项目文档与技术规范",
+        contributes: { connectors: ["workdocs"] }, origin: "https://extensions.example.com/work-docs-0.9.1.tar.gz", publisher: "example",
+        permissions: [RUNS, net("docs.work.example.com")] },
+    ],
+    "work-linux": [
+      { id: "build-notify", name: "Build Notify", kind: "events", status: "running", version: "0.5.0", source: "installed", enabled: true, description: "汇总构建与测试结果",
+        contributes: { events: ["build"] }, origin: "dir:/opt/persona-extensions/build-notify", publisher: "team",
+        permissions: [RUNS] },
+    ],
+  };
+  const extensionsOf = (assistantId: string) => extensionsByAssistant[assistantId] ?? [];
+  const setExtensionsOf = (assistantId: string, next: AdminExtension[]) => {
+    extensionsByAssistant[assistantId] = next;
+  };
+  const previewOf = (assistantId: string, source: string, upgrade?: string): ExtensionPreview => {
+    const cur = extensionsOf(assistantId).find((p) => p.id === upgrade);
     const base = { preview_id: `pv_${Date.now()}`, permissions_digest: "d1c3".repeat(16), expires_at: later(10) };
     if (cur)
       return {
@@ -346,7 +377,8 @@ export function installMock(scenario: string) {
           { id: MB, spec: "github:example/team-extensions", name: "团队扩展", has_token: true, extensions: 2, warnings: ["第 3 个扩展：没有 manifest，跳过"], fetched_at: iso(95), added_at: iso(60 * 48),
             signature: { state: "signed", key_id: "5d1e0c7a9b3f2468" }, trusted_keys: { "5d1e0c7a9b3f2468": "ed25519:" + "Q".repeat(43) + "=" } },
         ];
-  const catalogItems = (): CatalogItem[] => {
+  const catalogItems = (assistantId: string): CatalogItem[] => {
+    const currentExtensions = extensionsOf(assistantId);
     const raw: CatalogItem[] = [
       { market: MA, market_name: "", id: "example-notes", name: "Example Notes", version: "1.3.0", description: "把 Example Notes 的笔记同步进知识库，并给助手一个搜索工具", publisher: "example", tags: ["笔记", "连接器"],
         contributes: { connectors: ["examplenotes"] }, permissions: [RUNS, net("files.example.com、notes.example.com"), keys("API Key")] },
@@ -363,7 +395,7 @@ export function installMock(scenario: string) {
     return raw
       .filter((c) => markets.some((m) => m.id === c.market))
       .map((c) => {
-        const pl = extensions.find((p) => p.id === c.id);
+        const pl = currentExtensions.find((p) => p.id === c.id);
         const it: CatalogItem = { ...c, market_name: markets.find((m) => m.id === c.market)?.name ?? "" };
         if (pl) {
           it.installed = pl.version;
@@ -392,12 +424,25 @@ export function installMock(scenario: string) {
   const wait = (ms = 220) => new Promise((r) => setTimeout(r, ms));
   let failures = 0;
 
+  const resolveExtensionAssistant = (init: RequestInit): { ok: true; id: string } | { ok: false; response: Response } => {
+    const header = new Headers(init.headers).get(MANAGER_HEADER);
+    if (header === null) return { ok: true, id: defaultManagerId };
+    if (!header || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(header)) {
+      return { ok: false, response: fail(400, "invalid_manager", "expected a single valid manager ID") };
+    }
+    const target = mockManagers.find((m) => m.id === header);
+    if (!target) return { ok: false, response: fail(404, "no_manager", `no such manager: ${header}`) };
+    if (!target.online) return { ok: false, response: fail(503, "assistant_offline", `${target.name} is offline`) };
+    return { ok: true, id: target.id };
+  };
+
   const answer = async (url: string, init: RequestInit): Promise<Response> => {
     await wait();
     const path = url.replace(/^\/api\/v1\/admin/, "");
     const method = init.method ?? "GET";
     const body = typeof init.body === "string" && init.body ? JSON.parse(init.body) : {};
-    const key = `${method} ${path.split("?")[0]}`;
+    const pathOnly = path.split("?")[0];
+    const key = `${method} ${pathOnly}`;
     if (key === "GET /state") return json(state);
     if (key === "POST /setup") {
       if (state.setup_code_required) {
@@ -418,6 +463,16 @@ export function installMock(scenario: string) {
     }
     if (!state.logged_in) return fail(401, "login_required");
     if (method !== "GET" && (init.headers as Record<string, string>)["X-Persona-CSRF"] !== state.csrf) return fail(403, "csrf");
+    if (key === "GET /managers") {
+      return scenario === "nopeers" ? fail(404, "not_found", "404 page not found") : json({ managers: mockManagers, default: defaultManagerId });
+    }
+    let extAssistant = defaultManagerId;
+    if (pathOnly === "/extensions" || pathOnly.startsWith("/extensions/")) {
+      const resolved = resolveExtensionAssistant(init);
+      if (!resolved.ok) return resolved.response;
+      extAssistant = resolved.id;
+    }
+    const extensions = extensionsOf(extAssistant);
     switch (key) {
       case "POST /logout":
         state.logged_in = false;
@@ -482,13 +537,13 @@ export function installMock(scenario: string) {
         await wait(700);
         const source = String(body.source ?? "");
         if (source.includes("fail")) return fail(400, "invalid_plugin", "包里没有 persona-extension.json（根目录或唯一的顶层目录里）");
-        pending = previewOf(source, body.upgrade);
+        pending = previewOf(extAssistant, source, body.upgrade);
         return json(pending);
       }
       case "POST /extensions/upload": {
         await wait(900);
         const q = new URLSearchParams(url.split("?")[1] ?? "");
-        pending = previewOf(`upload:${q.get("name")}`, q.get("upgrade") ?? undefined);
+        pending = previewOf(extAssistant, `upload:${q.get("name")}`, q.get("upgrade") ?? undefined);
         return json(pending);
       }
       case "POST /extensions/install": {
@@ -496,7 +551,7 @@ export function installMock(scenario: string) {
         const m = pending.manifest;
         const p: AdminExtension = { id: m.id, name: m.name, kind: "connectors", status: "needs_setup", version: m.version, source: "installed", enabled: true, description: m.description,
           contributes: { connectors: ["exampleweather"] }, needs_setup: ["API Key"], origin: pending.market ? `market:${pending.market}/${m.id}` : "dir:/opt/persona-extensions/example-weather", publisher: m.publisher, permissions: pending.permissions };
-        extensions = [...extensions, p].sort((a, b) => a.id.localeCompare(b.id));
+        setExtensionsOf(extAssistant, [...extensions, p].sort((a, b) => a.id.localeCompare(b.id)));
         pending = null;
         return json(p);
       }
@@ -517,14 +572,14 @@ export function installMock(scenario: string) {
         if (q.get("refresh") === "1") await wait(700);
         const words = (q.get("q") ?? "").toLowerCase();
         const only = q.get("market") ?? "";
-        const items = catalogItems().filter(
+        const items = catalogItems(extAssistant).filter(
           (c) => (!only || c.market === only) && (!words || [c.id, c.name, c.description ?? "", c.publisher ?? "", ...(c.tags ?? [])].join("\n").toLowerCase().includes(words)),
         );
         return json({ markets, extensions: items, platform: "linux-amd64" });
       }
       case "POST /extensions/-/catalog/preview": {
         await wait(700);
-        const c = catalogItems().find((x) => x.market === body.market && x.id === body.extension);
+        const c = catalogItems(extAssistant).find((x) => x.market === body.market && x.id === body.extension);
         if (!c || c.problem) return fail(400, "invalid_plugin", c?.problem ?? `这个市场里没有扩展 ${body.extension}`);
         const cur = extensions.find((p) => p.id === c.id && p.source === "installed");
         const base = { preview_id: `pv_${Date.now()}`, permissions_digest: "a7e2".repeat(16), expires_at: later(10), market: c.market, permissions: c.permissions ?? [] };
@@ -758,10 +813,10 @@ export function installMock(scenario: string) {
       const i = extensions.findIndex((x) => x.id === decodeURIComponent(pl[1]));
       if (i < 0) return fail(404, "not_found", "没有这个扩展");
       const p = extensions[i];
-      const put = (np: AdminExtension) => ((extensions = extensions.map((x, j) => (j === i ? np : x))), json(np));
+      const put = (np: AdminExtension) => (setExtensionsOf(extAssistant, extensions.map((x, j) => (j === i ? np : x))), json(np));
       if (method === "DELETE") {
         if (p.source !== "installed") return fail(409, "uninstall_failed", `${p.id} 是内置的扩展，只能停用`);
-        extensions = extensions.filter((x) => x.id !== p.id);
+        setExtensionsOf(extAssistant, extensions.filter((x) => x.id !== p.id));
         return json({ ok: true });
       }
       if (pl[2] === "/enabled") return put({ ...p, enabled: body.enabled, status: body.enabled ? "running" : "disabled" });

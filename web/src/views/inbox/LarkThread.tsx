@@ -44,6 +44,9 @@ import { useOutboundSenderSelection } from "../chat/outbound-sender";
 import { MessageBar, LarkAvatar, useFollowEnd } from "./InboxParts";
 import { LarkEditHistoryDialog } from "./LarkEditHistory";
 import { LarkComposer, type LarkComposerHandle, type LarkReplyTarget } from "./LarkComposer";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
+import { INBOX_REPLY_QUOTE, projectInboxDetailToolbar } from "./inbox-detail-toolbar-placements";
 import { CardButtons, FilePart, ProfileDialog, ReactionPicker, Reactions, ReadMarkView, VideoPart, VoicePart } from "./LarkExtras";
 import { newClientID, useLarkOutbox, type LarkOutgoing } from "./LarkOutbox";
 import { LarkPinsDialog } from "./LarkPins";
@@ -232,6 +235,12 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const support = useAttachmentSupport();
   const anchor = useRef<{ height: number; top: number; id?: string; offset?: number } | null>(null);
   const placed = useRef(false);
+  const publicPlacements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  const detailPlacement = useMemo(
+    () => projectInboxDetailToolbar(publicPlacements, phone ? "compact" : "regular"),
+    [publicPlacements, phone],
+  );
   const base = `/lark/conversations/${enc(feed)}/messages`;
   const topic = Boolean(chat.topic);
   const tracker = useRef<LarkReadTracker | null>(null);
@@ -825,7 +834,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
                   account={ol}
                   replies={topicReplies}
                   onOpen={setOpenTopic}
-                  onReply={readOnly ? undefined : handleReply}
+                  onReply={readOnly || !detailPlacement.showReplyQuote ? undefined : handleReply}
                   onCopy={handleCopy}
                   onPin={!readOnly && onPinsOpen && !changingPin && !pinRecheck && canAddPin(m) ? setAdding : undefined}
                   flash={flash?.id === m.id ? flash.n : undefined}
@@ -1472,6 +1481,7 @@ const Message = memo(function Message({
           {onReply && (
             <button
               type="button"
+              data-ui-placement={INBOX_REPLY_QUOTE}
               onClick={() => onReply(m)}
               className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-2 hover:bg-surface-hover hover:text-ink"
               title={t("inbox-larkthread.reply")}

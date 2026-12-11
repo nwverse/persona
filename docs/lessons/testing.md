@@ -3,6 +3,8 @@
 - When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+  For a report that skips malformed journal rows (#29767), decode each row inside that same skip boundary
+  so valid traffic buckets still reach the report.
 
 - Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
   A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,

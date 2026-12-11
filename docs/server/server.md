@@ -837,7 +837,7 @@ rows to the release's columns.
 
 ### The default manager's own database
 
-The built-in manager (the assistant the hub starts) used to keep its state in the hub's database. Now it has one of its own, and its data moves there once (`internal/assistant/owndb.go`, `internal/db/copy.go`).
+The built-in manager (the assistant the hub starts) used to keep its state in the hub's database. Now it has one of its own, and its data moves there once (`internal/assistant/owndb/owndb.go`, `internal/db/copy.go`).
 
 - **Where.** `database_location` in its `managers/assistant/manager.json` decides; without it the default applies.
   - `hub_server`: a second database in the hub's Postgres server, named after the hub's with `_manager` (for example `persona_manager`). This is the default. The built-in manager's data lives in the hub's Postgres server: removing that server removes it too, and a backup of the hub must have both databases, `persona` and `persona_manager` (a `pg_dump` of each, or `pg_dumpall`). `manager.json` keeps only the name (`database_name`); the address is the hub's `database_url` with it at each start, so moving the server keeps it found.

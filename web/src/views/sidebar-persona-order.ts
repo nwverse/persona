@@ -20,10 +20,10 @@ import { unreadShown } from "./SidebarRows";
 // hand and so gets a subgroup of its own above Recent; one at work (its row's arc); one holding a reply nobody has read
 // (its row's Unread dot). Just finished's plain dot stays an ordinary chat. The rows are the store's, which the seen
 // outbox already holds seen (lib/store.ts).
-export const alwaysKind = (c: Session, mutes: AgentMutes): AlwaysKind | undefined => {
+export const alwaysKind = (c: Session, mutes: AgentMutes, treeRunning = false): AlwaysKind | undefined => {
   const st = activityOf(c);
   if (st === "needs_you" || awaitsReply(c, mutes)) return "waiting";
-  if (st === "working") return "running";
+  if (st === "working" || treeRunning) return "running";
   if (unreadShown(c)) return "unread";
 };
 
@@ -65,6 +65,7 @@ export function personaChatOrder(o: {
   mutes: AgentMutes;
   alwaysOpen?: boolean;
   codeProjects?: boolean;
+  treeRunningIds?: ReadonlySet<string>;
 }): PersonaChatOrder {
   const a = o.assistant;
   const leaders = sidebarLeaders(a);
@@ -79,7 +80,7 @@ export function personaChatOrder(o: {
   const chats = withPendingTags(own, o.pendingTags);
   const groupList = conversationGroups(a);
   const { groups: tagGroups, ungrouped } = groupConversations(chats, groupList);
-  const plan = o.codeProjects ? NO_PLAN : planRecent(ungrouped, o.recentCount, ALWAYS_SHOWN_CAP, (c) => alwaysKind(c, o.mutes), o.alwaysOpen ?? false);
+  const plan = o.codeProjects ? NO_PLAN : planRecent(ungrouped, o.recentCount, ALWAYS_SHOWN_CAP, (c) => alwaysKind(c, o.mutes, o.treeRunningIds?.has(c.session_id)), o.alwaysOpen ?? false);
   const shown = new Set([...plan.waiting, ...plan.recent]);
   return {
     directions,
