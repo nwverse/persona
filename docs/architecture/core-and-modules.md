@@ -201,7 +201,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
   the same choices. For built-ins that declare `"hot_reload": true`, the settings coordinator applies subsequent
   choices in commit order after the database releases the row lock. It refreshes MCP discovery and the manager's
   advertised capabilities after publication. Second opinion, briefing, web publishing, personal to-dos, weekly review,
-  Task Workspace, and Cache Monitor accept live changes. Second opinion retains its per-manager quota, briefing finishes
+  Task Workspace, Cache Monitor, and GitHub accept live changes. Second opinion retains its per-manager quota, briefing finishes
   admitted runs with the same runner, and publishing confirms work through the same port. Core owns the single to-do
   reminder job. Weekly review and Task Workspace cancel and join their jobs on disable. The extension host reconciles
   Cache Monitor's registry entry and UI with the published switch before the settings write returns. Its extension
@@ -404,8 +404,10 @@ an extension's GitHub connector can still take the id (`TestManagerWithoutGitHub
 `scripts/ci/server.sh build` runs "Builds without the connector modules" with both tags, and
 `scripts/ci/core-only-smoke.py` checks that a core-only hub lists no GitHub connector.
 Its `module.json` declares `feature` = `module.github`, so a hub whose manager loaded the module announces it.
-Switched off in the `modules` row, `githubport` hands the manager no factory, so the connector is absent as in a build
-without it (`TestManagerWithoutGitHub` runs both ways).
+Live module updates are applied per Manager. Switching off withdraws its built-in connector and joins its background
+workers before another module change can start them again. Switching on restores the saved connector switch, feeds,
+options and token source before the new connector can run. An installed extension holding the `github` connector id
+keeps it through either change. When that extension gives up the id, the built-in connector returns if its module is on.
 
 The iMessage connector (`server/internal/modules/imessage`, #13936) is the same kind of connector, with a second side:
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract

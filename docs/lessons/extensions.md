@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- A module switch that removes a connector must join its workers even if the connector preference already canceled
+  them (#28871). The registry keeps those workers joinable after cancellation. Apply the saved switch and token source
+  before starting a new connector, and leave an extension holding the same id in place.
+
 - Re-run module-switch bus tests with a real database when a manifest changes its hot-reload policy (#28871).
   `TestAssistantModulesOverBus` skips without `PERSONA_TEST_DATABASE_URL`, even with `PERSONA_SLOW_TESTS=1`. Assert the
   loaded module and restart receipt after the write through the selected manager.

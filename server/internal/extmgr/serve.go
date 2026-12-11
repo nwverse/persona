@@ -102,7 +102,9 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.apiMux = http.NewServeMux()
 	h.registerRoutes(h.apiMux)
 	h.moduleUpdates.Lock()
-	h.syncCacheMonitor() // apply a module choice published while the extension registry was starting
+	// Reconcile choices published while the extension host was starting.
+	h.syncCacheMonitor()
+	h.syncGitHubConnector()
 	close(h.started)
 	h.moduleUpdates.Unlock()
 	h.sendReport()
