@@ -2132,9 +2132,13 @@ explicit user-facing actions still follow the usual visibility rules.
   `background=true`; the receipt, tool call and reply stay in Background activity. `user_check`, `needs_user`, an
   unmarked legacy review, or missing/ambiguous source metadata stays visible. The attention-cache version changes
   with this classification so an older visible verdict is recomputed.
-  For an owner-requested read-only result delivered during supervision in its original conversation, the hub
-  promotes the turn and commits an informational notice with the acceptance. The notice stays visible outside
-  folded work and calls for no owner action. A later silent finish is refused for the promoted turn.
+  For read-only research (#29297), `task_plan` names the intended reader with `audience`, shown in supervision events
+  and `todo_get`. The supervising conversation accepts `autonomous` work after using its findings. Read-only `human`
+  work and owner-requested read-only work with no audience require an owner check or visible delivery in the
+  original conversation. For owner-requested reports, an existing owner check takes precedence over audience.
+  Group Inbox tasks require owner action. When the supervisor delivers the result with acceptance in the original
+  conversation's supervision turn, the hub promotes that turn and commits an informational notice. The notice stays
+  visible outside folded work and calls for no owner action. A later silent finish is refused for the promoted turn.
   Existing daily-briefing totals keep their meaning; a separate exact silently-handled daily total is out of scope
   because round metrics do not record visibility.
 - **Not folded** (the visibility rule supervision rounds use, `supervisionVisible` / `fold.supervision_user` from
