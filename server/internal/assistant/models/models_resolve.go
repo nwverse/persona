@@ -39,14 +39,16 @@ func PermissionParent(p ModelPurpose) string {
 // fallbackAPIProvider's pick; "Inherited from" names the pick (inheritedLabel).
 const modelAutoSource = "source_auto"
 
-// inheritedLabel is what "Inherited from" says for p, whose default is base (from: what modelBaseline calls it). Nothing when
-// p picks its own connection: none of it is inherited. Where the default is not a fixed place it names what it
-// actually runs on: the connection and model used for delegation and translation, or the connection an unconfigured
-// API use falls back to.
-func inheritedLabel(l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) string {
+func backgroundModelChild(id string) bool {
+	return id == "inbox.triage" || id == "agent.delegate" || id == PurposeTranslate
+}
+
+// inheritedLabel describes the evaluated baseline, including any model derived from a parent's connection.
+func inheritedLabel(l i18n.Lang, p ModelPurpose, result modelEvaluation, providers []ModelProvider) string {
 	if p.Override.Provider != "" {
 		return ""
 	}
+	base, from := result.base, result.from
 	name, model := base.Provider, base.Model
 	for _, v := range providers {
 		if v.ID == base.Provider {
@@ -187,8 +189,12 @@ func MergeModel(base, over assistantwire.ModelBinding) assistantwire.ModelBindin
 	return base
 }
 
-// EffectiveModel applies purpose defaults after merging, so choosing another provider cannot clear triage's default.
+// EffectiveModel merges a sparse binding and fills purpose defaults.
 func EffectiveModel(p ModelPurpose, base, over assistantwire.ModelBinding) assistantwire.ModelBinding {
+	if p.ID == "inbox.triage" && p.modelParent != "" && over.Provider != "" {
+		// An explicit triage connection owns its model and effort, even when KB uses the same connection.
+		base = assistantwire.ModelBinding{ConfigDir: base.ConfigDir}
+	}
 	b := MergeModel(base, over)
 	if p.ID == "inbox.triage" && b.Effort == "" {
 		b.Effort = "off"

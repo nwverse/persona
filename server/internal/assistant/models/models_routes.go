@@ -44,7 +44,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 		p.Override = assistantwire.ModelBinding{}
 	}
 	p.Effective = resolution.effective
-	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, resolution.base, resolution.from, providers)
+	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, resolution, providers)
 	if isExtensionPurpose(p.ID) && !readOnly {
 		p.Candidates = c.purposeCandidates(ctx, p.ID, r.Candidates, p.Effective)
 	}
