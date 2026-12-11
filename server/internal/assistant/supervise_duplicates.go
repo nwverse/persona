@@ -33,15 +33,9 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		if o.DoneAt != nil {
 			continue
 		}
-		sameDir := false
-		for _, a := range o.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == t.Machine && sharedWorkDir(isHost, a.MachineID, a.Cwd, t.Machine, t.Cwd) {
-				sameDir = true
-			}
-		}
 		if shared := sharedRef(refs, issueRefs(o.Title+" "+o.Notes+" "+o.PRURL)); shared != "" {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）也提到 %s", o.Title, o.ID, shared))
-		} else if sim := titleSimilarity(t.Title, o.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
+		} else if similar, sameDir := similarPlanTodoTitle(t, o, isHost); similar {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）标题相近%s", o.Title, o.ID, map[bool]string{true: "，在同一个目录", false: ""}[sameDir]))
 		}
 	}
@@ -59,6 +53,15 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		}
 	}
 	return out
+}
+
+func similarPlanTodoTitle(t PlanTask, todo Todo, isHost func(machine, dir string) bool) (similar, sameDir bool) {
+	sameDir = slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
+		return a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == t.Machine &&
+			sharedWorkDir(isHost, a.MachineID, a.Cwd, t.Machine, t.Cwd)
+	})
+	sim := titleSimilarity(t.Title, todo.Title)
+	return sim >= 0.7 || sameDir && sim >= 0.4, sameDir
 }
 
 // issueRefs are the issue / PR numbers s names: #123, issues/123, pull/123 (three digits or more: not a list's #1).

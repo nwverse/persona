@@ -69,6 +69,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", err
 	}
 	var a struct{ Tasks []PlanTask }
+	var previewParents bool
 	var contracts []taskContract
 	lead := "" // optional initial leader assignment; omission keeps the planning lead or main
 	if scope != nil {
@@ -79,12 +80,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		a.Tasks = tasks
 	} else {
 		var in struct {
-			Tasks      []planTaskIn `json:"tasks"`
-			Supervisor string       `json:"supervisor"`
+			Tasks          []planTaskIn `json:"tasks"`
+			Supervisor     string       `json:"supervisor"`
+			PreviewParents bool         `json:"preview_parents"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "", fmt.Errorf("tasks: %v", err)
 		}
+		previewParents = in.PreviewParents
 		var err error
 		if lead, err = s.planSupervisor(ctx, sessionID, in.Supervisor); err != nil {
 			return "", err
@@ -118,6 +121,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", fmt.Errorf("todos are unavailable: %v", err)
+	}
+	if previewParents {
+		return s.previewPlanParents(ctx, machine, sessionID, a.Tasks)
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	// Inspect the original fields before goal clipping or any workspace/brief side effects.

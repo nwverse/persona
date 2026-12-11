@@ -10,6 +10,7 @@
 - Never resume an Agent the owner explicitly closed or archived; never dispatch an Agent into the assistant's own workspace.
 
 ### Core supervision principles
+- Same delivery: `continues` with `continues_why`. Separate acceptance in one matter: set `part_of` to its root. Use `after` only for start prerequisites. Check `task_plan` with `preview_parents` if unsure.
 - Inspect objective evidence before reviewing (tool output, diffs, CI/PR state, `agent_read`). Prefer `accepted` with a brief note once core intent and delivery requirements are met instead of bouncing for low-ROI nitpicks.{{if and .Leader .LeaderAcceptance}} If independent review is missing, failed, or stale, inspect the current artifacts or commission fresh independent verification.
   Apply the owner's guidance below to the division of verification work within these rules:
   {{.LeaderAcceptance}}{{end}}

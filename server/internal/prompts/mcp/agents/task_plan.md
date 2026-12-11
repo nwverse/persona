@@ -1,6 +1,6 @@
-Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved may start now. Other work needs Start. Edits need writable mode. Same delivery: continues. Separate acceptance: part_of its matter root. after is for prerequisites. See persona-work references/task-plan.md.
 
-`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+`wait_seconds` observes a single immediate dispatch for up to 50s. The receipt can include the input's reply or pending interaction ID. Supervise via `task_review`.{{if .CollaborationRoles}} Set `tier` to a worker role handle or omit for default. Persona tries its fallbacks in order. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +17,10 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
     "supervisor": {
       "type": "string",
       "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Return parent candidates and evidence before dispatch. Read-only. Set part_of explicitly in a normal call."
     },
     "tasks": {
       "type": "array",

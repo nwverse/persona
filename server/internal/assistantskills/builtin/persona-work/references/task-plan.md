@@ -2,6 +2,8 @@
 
 Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
 
+When the matter is unclear, call `task_plan` with the proposed tasks and `preview_parents: true`. The receipt lists possible matter roots and their evidence. Check scope before dispatch. Use `continues` and `continues_why` for the original delivery, `part_of` for a new separately accepted delivery under the same matter, and `after` only for a prerequisite. For independent work, leave `part_of` unset. If the duplicate guard finds separate work with a shared reference, explain the scope difference using `distinct_from`. Dispatch with a second call that omits `preview_parents`.
+
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.

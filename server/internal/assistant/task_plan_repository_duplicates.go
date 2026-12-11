@@ -128,21 +128,11 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 			s.todos.mu.RUnlock()
 			slices.SortFunc(open, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
 			for _, todo := range open {
-				st, ok := s.store().(todoRepositoryStore)
-				if !ok {
-					return nil, nil, fmt.Errorf("task %d: repository links are unavailable; nothing was dispatched", i+1)
-				}
-				set, err := st.TodoRepositories(ctx, todo.ID)
+				links, err := s.savedPlanRepositoryLinks(ctx, todo.ID)
 				if err != nil {
-					return nil, nil, fmt.Errorf("task %d: read repository links for to-do %s: %w; nothing was dispatched", i+1, todo.ID, err)
+					return nil, nil, fmt.Errorf("task %d: %w; nothing was dispatched", i+1, err)
 				}
-				row := linkedTodo{todo: todo}
-				for _, repo := range set.Repositories {
-					for _, link := range repo.Links {
-						row.refs = append(row.refs, link.CanonicalURL)
-					}
-				}
-				linked = append(linked, row)
+				linked = append(linked, linkedTodo{todo: todo, refs: links})
 			}
 			loaded = true
 		}
@@ -215,4 +205,22 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 		}
 	}
 	return warnings, foundConflicts, nil
+}
+
+func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]string, error) {
+	st, ok := s.store().(todoRepositoryStore)
+	if !ok {
+		return nil, errors.New("repository links are unavailable")
+	}
+	set, err := st.TodoRepositories(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("read repository links for to-do %s: %w", id, err)
+	}
+	var links []string
+	for _, repo := range set.Repositories {
+		for _, link := range repo.Links {
+			links = append(links, link.CanonicalURL)
+		}
+	}
+	return links, nil
 }
