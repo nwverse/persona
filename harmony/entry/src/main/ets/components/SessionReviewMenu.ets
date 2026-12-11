@@ -12,6 +12,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 export type ChatMenuGroup = 'workspace' | 'controls' | 'chat';
 
 export interface ChatActionEntry extends SheetInfo {
+  title: string;
   identity?: string;
   group?: ChatMenuGroup;
   symbol?: Resource;
