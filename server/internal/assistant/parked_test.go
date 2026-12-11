@@ -81,6 +81,7 @@ func TestParkedIsRefusedWithoutEachRequiredField(t *testing.T) {
 	}
 }
 
+// until: a duration that may count days, an RFC 3339 time, or nothing (a day).
 func TestParkUntil(t *testing.T) {
 	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
 	for raw, want := range map[string]time.Duration{"": 24 * time.Hour, "3d": 72 * time.Hour, "2d12h": 60 * time.Hour, "36h": 36 * time.Hour,
@@ -594,7 +595,6 @@ func TestOwnersDecisionEndsAParkingThatWaitsForThem(t *testing.T) {
 			t.Errorf("the message lacks %q:\n%s", want, n)
 		}
 	}
-	// Handling belongs to the role-scoped system policy, not every decision event.
 	for _, manual := range []string{"搁置期间记下决定的：", "agent_send", "task_review"} {
 		if strings.Contains(n, manual) {
 			t.Errorf("the event repeats handling policy %q:\n%s", manual, n)
