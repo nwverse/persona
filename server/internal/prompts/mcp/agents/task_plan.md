@@ -1,6 +1,6 @@
-Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo wins. Lookup only for repo work. See persona-work references/task-plan.md.
 
-wait_seconds observes inline up to 50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate dispatch for up to 50s: completed(reply for this input), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed, and known input/session IDs. task_review applies. Older nodes time out.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -20,7 +20,7 @@ wait_seconds observes inline up to 50s after dispatch: completed(this input's re
     },
     "preview_parents": {
       "type": "boolean",
-      "description": "Return parent candidates and evidence before dispatch. Read-only. Set part_of explicitly in a normal call."
+      "description": "Read-only parent suggestions with evidence."
     },
     "tasks": {
       "type": "array",
