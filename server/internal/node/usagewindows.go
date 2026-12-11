@@ -49,6 +49,7 @@ const (
 
 type usageWindowsState struct {
 	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	localFileScan      sync.Mutex // a slow filesystem must not leave a new outstanding read on every round
 	restore            sync.Once
 	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
 	mu                 sync.Mutex
@@ -141,6 +142,7 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode usageRefreshMod
 	homes := n.usageWindowCodexHomes()
 	claudeDirs := n.usageWindowClaudeDirs()
 	found := n.collectUsageWindowsWithClaudeDirs(time.Now(), homes, claudeDirs)
+	maps.Copy(found, n.collectLocalUsageFiles(ctx, time.Now()))
 	collectCodexAppUsage(ctx, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, prevAccounts, found, mode)
@@ -226,6 +228,9 @@ func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) p
 	out := proto.UsageSnapshot{Enabled: true, CollectedAt: at, Accounts: []proto.UsageNodeAccount{}}
 	for _, k := range keys {
 		a := view[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && len(a.Windows) == 0 && a.Balance == nil {
+			continue
+		}
 		sanitizeClaudeDetailsAccount(&a)
 		normalizeAgyUsageTitle(&a.UsageAccount)
 		out.Accounts = append(out.Accounts, a)
@@ -244,6 +249,9 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 	}
 	for k, a := range found {
 		previous, hadPrev := out[k]
+		if a.ReadingSource == proto.UsageReadingLocalFile && hadPrev && !a.SampledAt.After(previous.SampledAt) {
+			continue
+		}
 		if previous.AccountKey != "" && a.AccountKey == "" && !a.SampledAt.After(previous.SampledAt) {
 			continue
 		}
@@ -271,6 +279,7 @@ func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		}
 		out[k] = a
 	}
+	boundLocalUsageFiles(out)
 	carryClaudeCLIPlansToStatus(out)
 	return out
 }

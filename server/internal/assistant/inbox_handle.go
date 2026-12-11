@@ -116,6 +116,11 @@ func (b *inboxBook) queueInboxWake(it *InboxItem, n inboxNote, reuseSlot bool, n
 	}
 }
 
+func clearTurnRetry(a *InboxAgent, forceBackoff bool) {
+	a.TurnRetries = 0
+	a.Pending, a.deliveryFails, a.deliveryAfter = inboxreconcile.ClearSupersededContinue(a.Pending, func(n inboxNote) bool { return n.Name == prompts.NoteContinue }, a.deliveryFails, a.deliveryAfter, forceBackoff)
+}
+
 // admitInboxSourceWake releases every held note on one item in its original order and applies the same handling and
 // restoration transitions as the former immediate paths. The caller has already reserved a slot, or the item is
 // reusing its own active slot. Under b.mu.
@@ -124,10 +129,11 @@ func (b *inboxBook) admitInboxSourceWake(it *InboxItem, now time.Time) {
 	if a == nil {
 		return
 	}
+	clearTurnRetry(a, false)
 	inboxreconcile.ReplayDeferredNotes(a.Pending,
 		func(n *inboxNote) bool { return n.Deferred },
 		func(n *inboxNote) { n.Deferred = false },
-		func(n inboxNote, progressChecked *bool) {
+		func(n inboxNote, _ *bool) {
 			switch n.Name {
 			case prompts.NoteAgentStopped:
 				if inboxCurrentAgentStopNote(it, n) {
@@ -165,10 +171,7 @@ func (b *inboxBook) admitInboxSourceWake(it *InboxItem, now time.Time) {
 				b.wakeInboxConversation(it, now)
 				if it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetTask && it.Follow.TaskID == n.TaskID {
 					if taskapp.IsTaskProgressToken(n.Text) {
-						if !*progressChecked {
-							*progressChecked = true
-							it.Follow.Checks++
-						}
+						stampTaskEventWake(it, n.TaskID, now)
 					} else {
 						it.Follow.CheckAt, it.Follow.Due, a.Back = nil, false, HandlingDone
 					}
@@ -218,7 +221,7 @@ func (b *inboxBook) dropInboxWakes(it *InboxItem) {
 		return
 	}
 	a.Pending = inboxreconcile.DropNotes(a.Pending,
-		func(n inboxNote) bool { return !n.Deferred && !n.Retry },
+		func(n inboxNote) bool { return !n.Deferred && !n.Retry && n.Name != prompts.NoteContinue },
 		func(n inboxNote) {
 			if n.Name == prompts.NoteTaskEvent && n.TaskID != "" {
 				clearTaskEventKey(it, n.TaskID)
@@ -264,7 +267,7 @@ func (b *inboxBook) setHandling(it *InboxItem, state, errText string, now time.T
 func (b *inboxBook) failHandling(it *InboxItem, reason string, now time.Time) {
 	it.Suggestion = nil
 	if it.Agent != nil {
-		it.Agent.Wake = false
+		it.Agent.Wake, it.Agent.TurnRetries = false, 0
 		it.Agent.InterruptedByDisable = false // a later genuine failure supersedes an off-transition interruption
 	}
 	b.dropInboxWakes(it)
@@ -302,7 +305,7 @@ func (b *inboxBook) closeHandling(it *InboxItem, why string, now time.Time) bool
 		}
 	}
 	it.Suggestion = nil
-	a.Wake, a.Back, a.Pending, a.Lost, a.RecoveryAttempts = false, "", nil, nil, 0
+	a.Wake, a.Back, a.Pending, a.Lost, a.RecoveryAttempts, a.TurnRetries = false, "", nil, nil, 0, 0
 	a.StartedAt, a.DeferredAt, a.WakeSlot = nil, nil, false
 	a.AutoAgentNotify, a.DebounceUntil = nil, time.Time{}
 	a.deliveryFails, a.deliveryAfter = 0, time.Time{}
@@ -385,7 +388,8 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 			continue
 		}
 		if !it.handlesNewMessages() &&
-			(!it.tiered() || twin == TwinNever || !it.handled() && it.Tier != TierAction && twin != TwinFirst) {
+			(!it.tiered() || twin == TwinNever || !it.handled() && it.Tier != TierAction && twin != TwinFirst) ||
+			!inboxautoagent.ShouldAutoEscalate(it.ResponseTier, twin, it.handlesNewMessages(), len(only) > 0) {
 			continue
 		}
 		if !replyPolicyAllowsQueueLocked(it, policy) {
@@ -402,7 +406,7 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 			a = &InboxAgent{State: AgentQueued}
 			it.Agent = a
 		}
-		a.Of, a.Task, a.Reason = it.Last, it.Summary, it.Reason
+		a.Of, a.Task, a.Reason, a.TurnRetries = it.Last, it.Summary, it.Reason, 0
 		b.flushInboxWakes(it, now)
 		note := inboxNote{Name: prompts.NoteNewMessages, Context: it.Context}
 		hasUserPending := slices.ContainsFunc(a.Pending, func(n inboxNote) bool { return !n.Deferred && n.Name != prompts.NoteNewMessages })
@@ -439,12 +443,9 @@ func (s *Service) conversationsByEvent(ctx context.Context) map[string]SessionRe
 		ref, machine, sid string
 		at                time.Time
 	}
-	cands := make([]candidate, 0, len(b.m))
-	for sid, o := range b.m {
-		if o.Origin == OriginInbox && o.Ref != "" {
-			cands = append(cands, candidate{ref: o.Ref, machine: o.MachineID, sid: sid, at: o.At})
-		}
-	}
+	cands := inboxreconcile.CollectMapEntries(b.m, func(sid string, o *convOrigin) (candidate, bool) {
+		return candidate{ref: o.Ref, machine: o.MachineID, sid: sid, at: o.At}, o.Origin == OriginInbox && o.Ref != ""
+	})
 	b.mu.Unlock()
 	deletedRows, delErr := s.deletedConversationsSnapshot(ctx)
 	deletedIDs := inboxreconcile.MapKeySet(deletedRows, func(r deletedConversation) string { return r.ID })
@@ -705,7 +706,15 @@ func executeInboxHardBrakes(ctx context.Context, s *Service, plans []inboxautoag
 				s.saveInbox(cctx, []*InboxItem{toSave})
 			}
 		},
-		func(itemID, trigger string) { settleInboxSpawnedTodos(cctx, s, itemID, trigger) })
+		func(itemID, trigger string) { settleInboxSpawnedTodos(cctx, s, itemID, trigger) },
+		func(_, twinMachine, twinSid string) bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return inboxautoagent.SessionSharedByOtherOpen(b.items, "", func(o *InboxItem) bool {
+				return o != nil && o.open() && o.Agent != nil && o.Agent.SessionID == twinSid &&
+					(twinMachine == "" || o.Agent.MachineID == "" || s.sameMachine(o.Agent.MachineID, twinMachine))
+			})
+		})
 }
 
 func inboxClosedSessionInteraction(s *Service, ix proto.Interaction) (proto.Resolution, bool) {

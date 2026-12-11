@@ -1,6 +1,7 @@
 package prompts
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -196,6 +197,20 @@ func TestAutonomousSupervisionLeaderAcceptance(t *testing.T) {
 		parts.ModelLed = true
 		if got := RenderSupervisionInstructionsFor(parts); got != guided {
 			t.Fatalf("ModelLed without Autonomous no longer renders the guided policy: %+v", parts)
+		}
+	}
+}
+
+// A bullet must start on its own line. A dropped newline ("...rule.- `next`: ...") renders two rules as one bullet,
+// and the size ratchet/golden do not catch it because they are regenerated from the glued text (#12648 review).
+func TestSupervisionInstructionsBulletsAreSeparateLines(t *testing.T) {
+	raw, err := os.ReadFile("assistant/supervision_instructions.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, ".- ") {
+			t.Fatalf("two bullets are glued on one line (missing newline): %q", line)
 		}
 	}
 }
