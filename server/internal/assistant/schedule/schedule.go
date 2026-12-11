@@ -599,7 +599,7 @@ type Schedule struct {
 	// Sending: tasks whose run is being sent right now (runTask), so two can't go into one conversation at once.
 	Sending     map[string]bool           `json:"-"`
 	StateDrafts map[string]TaskStateDraft `json:"-"`
-	// held: by task, until when its due run waits for the owner (runDue, relay_presence.go runHold); in memory only.
+	// held: by task, until when its due run waits for the owner (runDue, relay_drain.go runHold); in memory only.
 	held map[string]time.Time
 	// Inflight: runs started by the scheduler that have not recorded their result yet.
 	Inflight      sync.WaitGroup `json:"-"`
@@ -2687,7 +2687,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	if err != nil {
 		return // this turn is skipped: a task run now could not be marked as run
 	}
-	// A run that goes into a conversation the owner is talking in waits (relay_presence.go runHold): it stays due,
+	// A run that goes into a conversation the owner is talking in waits (relay_drain.go runHold): it stays due,
 	// nothing of it is consumed or recorded, and nextDue looks again when the hold ends.
 	held := map[string]time.Time{}
 	busyHeldActive := map[string]struct{}{}

@@ -71,6 +71,7 @@ describe("Web placement composition root", () => {
     for (const region of regions) {
       verify(region.id, regionIDPattern);
       if ("entries" in region) region.entries.forEach((entry) => verify(entryID(entry), entryIDPattern));
+      if ("pendingEntries" in region) region.pendingEntries.forEach((id) => verify(id, entryIDPattern));
     }
   });
 
