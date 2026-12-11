@@ -4,7 +4,7 @@ import { lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEf
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, stepPlan, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
@@ -476,7 +476,12 @@ export const StepView = memo(function StepView({ step, p, live, fade, awaitingAp
       if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace awaitingApproval={awaitingApproval} />;
       if (isChildSessionStep(step)) return <Suspense fallback={null}><ChildSessionCard mid={childMachineOf(step, p.mid)} sid={childSessionOf(step)} parentMid={p.mid} parentSid={p.sid} scope={p.scope} /></Suspense>;
       if (isAgentStep(step) || (p.collaborationRoles && isCollaborationStep(step))) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles={p.collaborationRoles} /></Suspense>;
-      if (isPlanStep(step)) return <Suspense fallback={null}><PlanCard id={step.id} todos={planTodos(step)} live={live} /></Suspense>;
+      if (isPlanStep(step)) {
+        // the plan as the call left it, the hub's (work-groups.ts stepPlan); a call with none (a task call from an older
+        // hub, one that changed nothing) is a row
+        const plan = stepPlan(step);
+        if (plan?.todos.length) return <Suspense fallback={null}><PlanCard id={step.id} todos={plan.todos} done={plan.done} total={plan.total} live={live} /></Suspense>;
+      }
       if (workflowCard(step, p)) return <WorkflowCallCard step={step} mid={p.mid} sid={p.sid} scope={p.scope} />;
       return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} awaitingApproval={awaitingApproval} />;
     case "thinking":

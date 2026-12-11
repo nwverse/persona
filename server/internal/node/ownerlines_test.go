@@ -737,3 +737,97 @@ func TestOneShotIsProgramKeepsTheOfflineListsExceptions(t *testing.T) {
 		t.Error("taken for a program's while the state loads")
 	}
 }
+
+// olSaid is an Agent's reply line with these text items (and a tool call between them, as a turn has).
+func olSaid(uuid string, at time.Time, texts ...string) string {
+	content := []map[string]any{}
+	for i, t := range texts {
+		if i > 0 {
+			content = append(content, map[string]any{"type": "tool_use", "id": "tool-" + uuid, "name": "Bash", "input": map[string]any{"command": "true"}})
+		}
+		content = append(content, map[string]any{"type": "text", "text": t})
+	}
+	b, _ := json.Marshal(map[string]any{"type": "assistant", "uuid": uuid, "timestamp": at.Format(time.RFC3339Nano),
+		"message": map[string]any{"role": "assistant", "content": content}})
+	return string(b)
+}
+
+// A line carries the end of the Agent's reply before it (#29254): "合" answers the question that reply ends with. The
+// reply is the Agent's text since the user line before it, joined; a second line with no reply between gets the same
+// one; a long reply keeps its end, masked; a line nothing of the Agent's came before carries none.
+func TestOwnerLinesCarryTheReplyTheyAnswer(t *testing.T) {
+	f := newOwnerLinesFixture(t, olReceiver, olSender)
+	f.round()
+	t1 := f.clock.Add(time.Second)
+	long := strings.Repeat("measured again, ", 300) + "token sk-ant-api03-" + strings.Repeat("A", 40) + " Reply merge to open the MR."
+	f.append(olReceiver,
+		olUser("u0", t1, "run the replay"),
+		olSaid("a1", t1.Add(time.Second), "The slim version is twice as fast.", "Merge it? Reply 合 and I open the MR."),
+		olUser("u1", t1.Add(2*time.Second), "合"),
+		olUser("u2", t1.Add(3*time.Second), "and keep an eye on it for a week"),
+		olSaid("a2", t1.Add(4*time.Second), long),
+		olUser("u3", t1.Add(5*time.Second), "merge"))
+	f.append(olSender, olUser("s1", t1, "first words here"))
+	f.clock = t1.Add(6 * time.Second)
+	f.round()
+	f.round()
+	got := map[string]assistantwire.OwnerLine{}
+	for _, l := range f.all() {
+		got[string(l.Item)] = l
+	}
+	if r := got["u0#0"].Reply; r != "" {
+		t.Errorf("the first line carries %q, want no reply", r)
+	}
+	want := "The slim version is twice as fast.\nMerge it? Reply 合 and I open the MR."
+	if r := got["u1#0"].Reply; r != want {
+		t.Errorf("合 carries %q, want %q", r, want)
+	}
+	if r := got["u2#0"].Reply; r != want {
+		t.Errorf("the next line carries %q, want the same reply", r)
+	}
+	r := got["u3#0"].Reply
+	if len(r) > assistantwire.OwnerLineReplyMax || !strings.HasSuffix(r, "Reply merge to open the MR.") || strings.Contains(r, "AAAAAAAAAAAAAAAA") {
+		t.Errorf("a long reply: %d bytes, %q; want its end, at most %d bytes, the key masked", len(r), r, assistantwire.OwnerLineReplyMax)
+	}
+	if r := got["s1#0"].Reply; r != "" {
+		t.Errorf("a line with no reply before it carries %q", r)
+	}
+}
+
+// A node restarted between the Agent's reply and the owner's answer to it still sends the answer with that reply
+// (#29254): the reader that starts over from the saved position reads the reply back from before it. One whose
+// transcript was replaced reads it cold, from its start.
+func TestOwnerLinesCarryTheReplyAcrossARestart(t *testing.T) {
+	f := newOwnerLinesFixture(t, olReceiver)
+	f.round()
+	at := f.clock
+	f.append(olReceiver, olUser("u0", at.Add(time.Second), "run the replay"),
+		olSaid("a1", at.Add(2*time.Second), "The slim version is twice as fast.", "Merge it? Reply 合 and I open the MR."))
+	f.round()
+	f.round()
+	f.clock = f.clock.Add(time.Minute)
+	f.round() // the position, after the reply, is saved
+	info, err := os.Stat(f.path(olReceiver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := f.savedState().Tails[f.path(olReceiver)]; m.Off != info.Size() {
+		t.Fatalf("saved position %+v, want the end (%d bytes)", m, info.Size())
+	}
+	f.r = f.report() // the node starts again
+	f.round()
+	f.append(olReceiver, olUser("u1", f.clock.Add(time.Second), "合"))
+	f.clock = f.clock.Add(2 * time.Second)
+	f.round()
+	f.round()
+	var got *assistantwire.OwnerLine
+	for _, l := range f.all() {
+		if l.Item == "u1#0" {
+			got = &l
+		}
+	}
+	want := "The slim version is twice as fast.\nMerge it? Reply 合 and I open the MR."
+	if got == nil || got.Reply != want {
+		t.Fatalf("合 after a restart: %+v, want the reply %q", got, want)
+	}
+}

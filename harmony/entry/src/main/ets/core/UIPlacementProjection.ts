@@ -1,6 +1,8 @@
 import { parseUIPlacementVisibility } from '../models/UIPlacementsWire';
-import type { UIPlacementBucket, UIPlacementEntry, UIPlacementID, UIPlacementLayout,
-  UIPlacementRecommendation, UIPlacementRegionID, UIPlacementVariantID } from '../models/UIPlacementsWire';
+import type { UIPlacementBucket, UIPlacementConfirmation, UIPlacementEntry, UIPlacementID, UIPlacementLayout, UIPlacementOp, UIPlacementPatch,
+  UIPlacementRecommendation, UIPlacementRegionID, UIPlacementTarget, UIPlacementVariantID, UIPlacementVisibility } from '../models/UIPlacementsWire';
+import type { UIPlacementEditorStatus } from './UIPlacementReads';
+import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 
 export type UIPlacementFormFactor = 'compact' | 'regular';
 
@@ -21,6 +23,15 @@ function layers(sheet: readonly UIPlacementBucket[], region: UIPlacementRegionID
     if (layer) result.push(layer);
   }
   return result;
+}
+
+// A partial order moves only the named entries, leaving the other slots in place.
+function applyOrder(ids: string[], order: readonly string[]): string[] {
+  const available = new Set(ids);
+  const ranked = new Set(order.filter((id: string) => available.has(id)));
+  const ordered = Array.from(ranked);
+  let index = 0;
+  return ids.map((id: string) => ranked.has(id) ? ordered[index++] : id);
 }
 
 function combine(region: UIPlacementRegion, scope: string, buckets: UIPlacementBucket[]): UIPlacementBucket {
@@ -44,16 +55,11 @@ function combine(region: UIPlacementRegion, scope: string, buckets: UIPlacementB
     if (bucket.variant !== undefined && region.variants.includes(bucket.variant)) result.variant = bucket.variant;
   }
 
-  let entries = Array.from(byId.values());
-  // Apply each partial order once all layers have supplied their entries. Unnamed entries keep their positions.
+  let ids = Array.from(byId.keys());
   for (const bucket of buckets) {
-    if (!Array.isArray(bucket.order)) continue;
-    const ranked = new Set(bucket.order.filter((id: UIPlacementID) => byId.has(id)));
-    const ordered = Array.from(ranked, (id: UIPlacementID) => byId.get(id)!);
-    let index = 0;
-    entries = entries.map((entry: UIPlacementEntry) => ranked.has(entry.id) ? ordered[index++] : entry);
+    if (Array.isArray(bucket.order)) ids = applyOrder(ids, bucket.order);
   }
-  result.entries = entries;
+  result.entries = ids.map((id: UIPlacementID) => byId.get(id)!);
   return result;
 }
 
@@ -82,4 +88,139 @@ export function projectUIPlacements(layout: UIPlacementLayout, recommendation: U
   }
   accepted.entries = entries;
   return accepted;
+}
+
+export type UIPlacementChoice = UIPlacementVisibility | 'restore';
+
+export interface UIPlacementOption {
+  id: UIPlacementID;
+  label: string;
+  defaultVisibility: UIPlacementVisibility;
+}
+
+export interface UIPlacementRow {
+  id: UIPlacementID;
+  label: string;
+  visibility: UIPlacementVisibility;
+  canEdit: boolean;
+  canRestore: boolean;
+}
+
+export interface NativePlacementActions {
+  visibility: Map<UIPlacementID, UIPlacementVisibility>;
+  edited: Set<UIPlacementID>;
+  orders: UIPlacementID[][];
+}
+
+/** Use the bundled positions until the Hub accepts a binding. Native order stays until an order leaf is accepted. */
+export function nativePlacementActions(read: UIPlacementRead | undefined, region: UIPlacementRegion,
+  formFactor: UIPlacementFormFactor, options: readonly UIPlacementOption[], pinOnlyOnEdit: boolean): NativePlacementActions {
+  const visibility = new Map<UIPlacementID, UIPlacementVisibility>();
+  for (const option of options) visibility.set(option.id, option.defaultVisibility);
+  const edited = new Set<UIPlacementID>();
+  const orders: UIPlacementID[][] = [];
+  if (!read) return { visibility, edited, orders };
+  const projected = projectUIPlacements(read.layout, read.recommendation, region, formFactor);
+  const overrides = resolveUIPlacementBuckets(region, formFactor, [], read.layout.overrides);
+  for (const entry of projected.entries ?? []) {
+    if (hasVisibilityOverride(overrides, entry.id)) edited.add(entry.id);
+    // A Web baseline can already pin a message action when HarmonyOS adopts only its binding.
+    if (pinOnlyOnEdit && entry.visibility === 'pinned' && visibility.get(entry.id) === 'more' && !edited.has(entry.id)) continue;
+    if (entry.visibility) visibility.set(entry.id, entry.visibility);
+  }
+  const scopes = ['global', formFactor, harmonyPlacementScope(formFactor)];
+  for (const bucket of [...layers(read.layout.baseline, region.id, scopes), ...layers(read.layout.overrides, region.id, scopes)]) {
+    if (Array.isArray(bucket.order)) {
+      const available = bucket.order.filter((id: UIPlacementID) => entryIn(projected, id) !== undefined);
+      if (available.length > 1) orders.push(available);
+    }
+  }
+  return { visibility, edited, orders };
+}
+
+export function nativeActionOrder(ids: string[], layout: NativePlacementActions): string[] {
+  for (const order of layout.orders) ids = applyOrder(ids, order);
+  return ids;
+}
+
+function hasHarmonyBinding(entry: UIPlacementEntry | undefined): boolean {
+  return entry?.binding?.hosts.includes('harmony') === true;
+}
+
+function entryIn(bucket: UIPlacementBucket | undefined, id: UIPlacementID): UIPlacementEntry | undefined {
+  return Array.isArray(bucket?.entries) ? bucket.entries.find((entry: UIPlacementEntry) => entry?.id === id) : undefined;
+}
+
+function scopedOverride(read: UIPlacementRead, region: UIPlacementRegion, formFactor: UIPlacementFormFactor): UIPlacementBucket | undefined {
+  return read.layout.overrides.find((bucket: UIPlacementBucket) =>
+    bucket?.scope === harmonyPlacementScope(formFactor) && bucket.region_id === region.id);
+}
+
+function hasVisibilityOverride(bucket: UIPlacementBucket | undefined, id: UIPlacementID): boolean {
+  const visibility = entryIn(bucket, id)?.visibility;
+  return visibility !== undefined && typeof parseUIPlacementVisibility(visibility) === 'string';
+}
+
+export function harmonyPlacementRows(read: UIPlacementRead | undefined, region: UIPlacementRegion, formFactor: UIPlacementFormFactor,
+  status: UIPlacementEditorStatus, options: readonly UIPlacementOption[], native?: NativePlacementActions): UIPlacementRow[] {
+  const projected = read && !native ? projectUIPlacements(read.layout, read.recommendation, region, formFactor) : undefined;
+  const recommended = read ? resolveUIPlacementBuckets(region, formFactor, read.recommendation.baseline) : undefined;
+  const override = read ? scopedOverride(read, region, formFactor) : undefined;
+  const writable = !!read?.recommendation.digest && (status === 'ready' || status === 'conflict' || status === 'failed');
+  return options.map((option: UIPlacementOption): UIPlacementRow => {
+    const canEdit = writable && hasHarmonyBinding(entryIn(recommended, option.id));
+    return {
+      id: option.id, label: option.label,
+      visibility: native?.visibility.get(option.id) ?? entryIn(projected, option.id)?.visibility ?? option.defaultVisibility,
+      canEdit, canRestore: canEdit && hasVisibilityOverride(override, option.id),
+    };
+  });
+}
+
+export function placementResetPatch(read: UIPlacementRead, region: UIPlacementRegion,
+  formFactor: UIPlacementFormFactor): UIPlacementPatch | undefined {
+  const overrides = scopedOverride(read, region, formFactor);
+  if (!overrides || !read.recommendation.digest) return undefined;
+  const recommended = resolveUIPlacementBuckets(region, formFactor, read.recommendation.baseline);
+  const scope = harmonyPlacementScope(formFactor);
+  const operations: UIPlacementOp[] = [];
+  for (const id of region.entries) {
+    if (!hasHarmonyBinding(entryIn(recommended, id))) continue;
+    const target: UIPlacementTarget = { scope, region_id: region.id, id };
+    if (hasVisibilityOverride(overrides, id)) operations.push({ op: 'clear_override', target, leaf: 'visibility' });
+    if (overrides.order?.includes(id)) operations.push({ op: 'clear_override', target, leaf: 'order' });
+  }
+  if (overrides.limit !== undefined && recommended.entries?.some(hasHarmonyBinding)) {
+    operations.push({ op: 'clear_override', target: { scope, region_id: region.id }, leaf: 'limit' });
+  }
+  // The placement protocol caps a transaction at 64 operations. Large prompt libraries can need another transaction.
+  return operations.length ? { owner: read.layout.owner, revision: read.layout.revision, operations: operations.slice(0, 64) } : undefined;
+}
+
+export function placementVisibilityPatch(read: UIPlacementRead, region: UIPlacementRegion, formFactor: UIPlacementFormFactor,
+  id: UIPlacementID, choice: UIPlacementChoice, adoptNativeDefault: boolean = false): UIPlacementPatch | undefined {
+  const recommended = resolveUIPlacementBuckets(region, formFactor, read.recommendation.baseline);
+  const recommendation = entryIn(recommended, id);
+  if (!read.recommendation.digest || !hasHarmonyBinding(recommendation)) return undefined;
+  const target: UIPlacementTarget = { scope: harmonyPlacementScope(formFactor), region_id: region.id, id };
+  const revision = read.layout.revision;
+  const operations: UIPlacementOp[] = [];
+  if (choice === 'restore') {
+    if (!hasVisibilityOverride(scopedOverride(read, region, formFactor), id)) return undefined;
+    operations.push({ op: 'clear_override', target, leaf: 'visibility' });
+  } else {
+    const accepted = resolveUIPlacementBuckets(region, formFactor, read.layout.baseline, read.layout.overrides);
+    const entry = entryIn(accepted, id);
+    if (!hasHarmonyBinding(entry)) {
+      // Choosing a position also confirms the new Harmony binding in this scope.
+      const confirmed: UIPlacementConfirmation[] = [{ target, leaf: 'binding' }];
+      if (adoptNativeDefault && entry?.visibility !== undefined && entry.visibility !== recommendation?.visibility) {
+        confirmed.push({ target, leaf: 'visibility' });
+      }
+      operations.push({ op: 'adopt_recommendation', revision, recommendation_digest: read.recommendation.digest,
+        confirmed });
+    }
+    operations.push({ op: 'set_visibility', target, visibility: choice });
+  }
+  return { owner: read.layout.owner, revision, operations };
 }

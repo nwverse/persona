@@ -42,6 +42,9 @@ vi.mock("../lib/store", () => ({
   markRowSeen: mocks.markRowSeen,
   refresh: mocks.refresh,
   refreshTodos: mocks.refreshTodos,
+  onUIPlacementMessage: () => () => {},
+  onAppSocket: () => () => {},
+  onHubEvent: () => () => {},
 }));
 vi.mock("../lib/agent-actions", async (original) => ({
   ...await original<typeof import("../lib/agent-actions")>(),

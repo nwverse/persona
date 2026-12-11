@@ -336,3 +336,397 @@ func TestRecursiveCopyDestinationTreeHardlink(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckCommandReadOnlyAndSedFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed -nE '1,20p' README.md",
+		"sed -nr 's/foo/bar/g' README.md",
+		"sed --quiet --regexp-extended '1,5p' README.md",
+		"sed --silent '1,5p' README.md",
+		"sed -e's/a/b/g' README.md",
+		"sed --expression='s/a/b/g' README.md",
+		"sed 's|http://old|https://new|g' README.md",
+		"sed 's#old/path#new/path#g' README.md",
+		"sed 's@a\\@b@c@g' README.md",
+		"sed --in-place= 's|old|new|g' " + f.assistant + "/notes.md",
+		"command -p git status",
+		"command -pv jq",
+		"command -p -v jq",
+		"command -pV -- jq",
+		"nice -n 19 git status",
+		"nice -n19 git log -n 5",
+		"nice --adjustment=10 git diff",
+		"nice --adjustment 10 -- git status",
+		"git -P status",
+		"git shortlog -sn",
+		"git show-ref --heads",
+		"git name-rev HEAD",
+		"git for-each-ref",
+		"git diff-tree --no-commit-id --name-only -r HEAD",
+		"git diff-index --quiet HEAD",
+		"git diff-files",
+		"git cherry main",
+		"sort --version-sort file.txt",
+		"sort --human-numeric-sort --ignore-case --stable file.txt",
+		"sort --check --zero-terminated file.txt",
+		"tree --dirsfirst --noreport --gitignore --prune -L 2",
+		"date --rfc-2822",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"sed 's|a|b|e' README.md",
+		"sed 's|a|b|w " + f.repo + "/out.txt' README.md",
+		"sed --in-place=.bak 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed --in-place= 's/a/b/g' " + f.repo + "/notes.md",
+		"sed 's/a/b/g; w " + f.repo + "/out.txt' README.md",
+		"command -p git push",
+		"nice -n 19 git push",
+		"nice -n bad git status",
+		"git -P push",
+		"sort --version-sort --output=" + f.repo + "/out.txt file.txt",
+		"tree --dirsfirst -o " + f.repo + "/out.txt",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandSedCombinedInPlaceFlags(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed -ni 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ri 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ui 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -nEi '' 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei '' -e 's/a/b/g' " + f.assistant + "/notes.md",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []struct {
+		cmd  string
+		kind string
+	}{
+		{"sed -ni 's/a/b/p' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -Ei '' 's/a/b/g' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -in 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ie 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ni.bak 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -Eibak 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{`sed -nEi "$EXT" 's/a/b/p' ` + f.assistant + "/notes.md", "unverified sed arguments"},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, tc.cmd); got.Action() != Deny || got.kind != tc.kind {
+				t.Errorf("%q should be denied with kind %q, got %+v", tc.cmd, tc.kind, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandGitRefListFlags(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"git branch --sort=-committerdate",
+		"git branch --sort -committerdate",
+		"git branch --format='%(refname:short)'",
+		"git branch --format '%(refname:short)'",
+		"git branch --color=never",
+		"git branch --color",
+		"git branch --no-color",
+		"git branch --sort=-committerdate --",
+		"git branch --sort=-committerdate -a",
+		"git branch --sort=-committerdate --list 'fix/*'",
+		"git branch --merged",
+		"git branch --merged main",
+		"git branch --no-merged=main",
+		"git branch --contains HEAD",
+		"git branch --no-contains HEAD",
+		"git branch --points-at HEAD",
+		"git tag --sort=-v:refname",
+		"git tag --sort -v:refname",
+		"git tag --format='%(refname:short)'",
+		"git tag --color=never",
+		"git tag --contains HEAD",
+		"git tag --points-at=HEAD",
+		"git tag --merged main",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"git branch newbranch",
+		"git branch --sort=-committerdate newbranch",
+		"git branch --sort -committerdate newbranch",
+		"git branch --format='%(refname:short)' newbranch",
+		"git branch --format -l newbranch",
+		"git branch --sort -a newbranch",
+		"git branch --color=never newbranch",
+		"git branch --color always",
+		"git branch --no-color newbranch",
+		"git branch --sort=-committerdate -- newbranch",
+		"git branch --sort",
+		"git branch --format",
+		"git branch --merged -D oldbranch",
+		"git tag v1.0",
+		"git tag --sort=-v:refname v1.0",
+		"git tag --format='%(refname:short)' v1.0",
+		"git tag --sort",
+		"git tag -d v1.0",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandSedSortGitReadOnlyForms(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed 's/foo/bar/gi' a.txt",
+		"sed 's/foo/bar/i' a.txt",
+		"sed 's/foo/bar/im' a.txt",
+		"sed 's/foo/bar/gM' a.txt",
+		"sed -i '' 's/foo/bar/gi' " + f.assistant + "/notes.md",
+		"sort --key=2,2 a.txt",
+		"sort --key 2,2n a.txt",
+		"sort --field-separator=: --key=2,2n a.txt",
+		"sort --field-separator : --key 1,1 a.txt",
+		"sort --field-separator=' ' --unique a.txt",
+		"git -C" + f.repo + " status",
+		"git -C" + f.repo + " -P log -n 5 --oneline",
+		"git -C. diff --stat",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"sed 's/foo/bar/ie' a.txt",
+		"sed 's/foo/bar/iw out.txt' a.txt",
+		"sed -i '' 's/foo/bar/gi' " + f.repo + "/a.txt",
+		"sort --key",
+		"sort --key=",
+		"sort --field-separator",
+		"sort --field-separator=",
+		"sort --key=2,2 -o out.txt a.txt",
+		"sort --key=2,2 --output=out.txt a.txt",
+		"sort --field-separator=: --compress-program=sh a.txt",
+		"git -C" + f.repo + " commit -m test",
+		"git -C" + f.repo + " -c core.pager=sh log",
+		"git -C" + f.repo + " diff --output=out.patch",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandFileOptionsGitBranchFdAndPureStdout(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"mkdir -m 0755 " + f.assistant + "/sub",
+		"mkdir -pm 0700 " + f.assistant + "/a/b",
+		"mkdir -m0755 " + f.assistant + "/attached",
+		"mkdir --mode=0755 --parents " + f.assistant + "/c/d",
+		"mkdir --mode 0755 " + f.assistant + "/spaced",
+		"touch -t 202612110800 " + f.assistant + "/stamp",
+		"touch -d 2026-12-11 " + f.assistant + "/dated",
+		"touch --date=2026-12-11 " + f.assistant + "/dated2",
+		"touch -ct 202612110800 " + f.assistant + "/stamp2",
+		"git branch -av",
+		"git branch -avv",
+		"git branch -rv",
+		"git branch -rvv",
+		"git branch -va",
+		"git branch -la 'feature/*'",
+		"fd -e go server/",
+		"fd -HI -t f --max-depth 2 --exclude vendor main",
+		"fd --type=f --extension=ts --search-path web/src",
+		"fdfind -tf -ego .",
+		`comm -12 "$a" "$b"`,
+		`strings "$bin"`,
+		`column -t "$file"`,
+		`rev "$file"`,
+		`tac "$file"`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"mkdir -m 0755 " + f.repo + "/outside",
+		"mkdir --mode=0755 " + f.repo + "/outside",
+		"mkdir --mode 0755 " + f.repo + "/outside",
+		"mkdir --mode=",
+		"mkdir -m",
+		"touch -t 202612110800 " + f.repo + "/outside",
+		"touch --date=2026-12-11 " + f.repo + "/outside",
+		"touch -r " + f.repo + "/a.txt " + f.assistant + "/x",
+		"touch --date=",
+		"git branch -avD oldbranch",
+		"git branch -ad oldbranch",
+		"git branch -am newname",
+		"git tag -a v1.0",
+		"git tag -av v1.0",
+		"fd -x rm {} server/",
+		"fd -X rm server/",
+		"fd -Hx rm {} server/",
+		"fd --exec rm {} server/",
+		"fd --exec=rm server/",
+		"fd --exec-batch rm server/",
+		"fd --exec-batch=rm server/",
+		"fdfind -x sh -c 'touch x'",
+		`fd "$flag" server/`,
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandGrepGitGhAndDateReadOnlyForms(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		`grep -rn foo src/*.go`,
+		`grep "$PAT" README.md`,
+		`egrep "err|warn" logs/*.log`,
+		`fgrep "$NEEDLE" "$FILE"`,
+		"git remote",
+		"git remote -v",
+		"git remote --verbose",
+		"git remote get-url origin",
+		"git remote get-url --all origin",
+		"git remote show -n origin",
+		"git cat-file -p HEAD:README.md",
+		"git cat-file -t HEAD",
+		"git count-objects -vH",
+		"git show-branch --all",
+		"git reflog",
+		"git reflog -n 5",
+		"git reflog show -n 5",
+		"git reflog list",
+		"git reflog exists HEAD",
+		"git symbolic-ref HEAD",
+		"git symbolic-ref --short -q HEAD",
+		"gh search issues --repo nwverse/persona bug",
+		"gh search prs --repo nwverse/persona fix",
+		"gh search code --repo nwverse/persona writeboundary",
+		"gh search repos nwverse",
+		"gh search commits --repo nwverse/persona fix",
+		"gh auth status",
+		"gh status",
+		"gh status -o nwverse",
+		"gh label list",
+		"gh gist list",
+		"gh gist view abc123",
+		`date -d "2026-01-01" +%s`,
+		`date --date="yesterday" +%Y-%m-%d`,
+		`date --date "2026-12-11" -u +%s`,
+		`date -r 1700000000 +%Y-%m-%d`,
+		`date -r1700000000 +%s`,
+		`date --reference=README.md +%s`,
+		`date --reference README.md`,
+		`date -v-1d +%Y-%m-%d`,
+		`date -v +7d +%Y-%m-%d`,
+		`date -z UTC +%Y-%m-%d`,
+		`date -j -f "%Y-%m-%d" "2026-01-01" +%s`,
+		`date -ju -f "%Y-%m-%d" "2026-01-01" +%s`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"git remote add upstream https://example.com/repo.git",
+		"git remote remove origin",
+		"git remote set-url origin https://example.com/repo.git",
+		"git remote -v add upstream https://example.com/repo.git",
+		"git cat-file --filters HEAD:README.md",
+		"git cat-file --textconv HEAD:README.md",
+		"git reflog expire --all",
+		"git reflog delete HEAD@{0}",
+		"git symbolic-ref HEAD refs/heads/other",
+		"git symbolic-ref -d refs/heads/other",
+		"git symbolic-ref --delete refs/heads/other",
+		"gh search issues --web bug",
+		"gh status --web",
+		"gh status -w",
+		"gh auth login",
+		"gh label create bug",
+		"gh gist create notes.md",
+		"gh repo clone nwverse/persona",
+		`date -s "2026-01-01"`,
+		`date --set="2026-01-01"`,
+		`date 010100002026`,
+		`date -f "%Y-%m-%d" "2026-01-01" +%s`,
+		`date -d`,
+		`date --date=`,
+		`date -r`,
+		`date --reference=`,
+		`rg --pre=sh pattern *.go`,
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}

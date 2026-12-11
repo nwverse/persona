@@ -900,7 +900,7 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
 
 ## Next-message suggestions (#4644)
 
-The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggest_next.go`).
+The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggestnext/suggest_next.go`).
 
 - **An Agent's explicit offer** (#11874). A completed final work report can supply one optional `next` reply. It is available even if the owner opens the chat after the turn ends. The turn stays done and the owner decides whether to answer. A new message or turn spends the offer. Blocked or unfinished reports, pending decisions, quoted examples and free-form questions do not produce this suggestion.
 
@@ -2132,9 +2132,13 @@ explicit user-facing actions still follow the usual visibility rules.
   `background=true`; the receipt, tool call and reply stay in Background activity. `user_check`, `needs_user`, an
   unmarked legacy review, or missing/ambiguous source metadata stays visible. The attention-cache version changes
   with this classification so an older visible verdict is recomputed.
-  For an owner-requested read-only result delivered during supervision in its original conversation, the hub
-  promotes the turn and commits an informational notice with the acceptance. The notice stays visible outside
-  folded work and calls for no owner action. A later silent finish is refused for the promoted turn.
+  For read-only research (#29297), `task_plan` names the intended reader with `audience`, shown in supervision events
+  and `todo_get`. The supervising conversation accepts `autonomous` work after using its findings. Read-only `human`
+  work and owner-requested read-only work with no audience require an owner check or visible delivery in the
+  original conversation. For owner-requested reports, an existing owner check takes precedence over audience.
+  Group Inbox tasks require owner action. When the supervisor delivers the result with acceptance in the original
+  conversation's supervision turn, the hub promotes that turn and commits an informational notice. The notice stays
+  visible outside folded work and calls for no owner action. A later silent finish is refused for the promoted turn.
   Existing daily-briefing totals keep their meaning; a separate exact silently-handled daily total is out of scope
   because round metrics do not record visibility.
 - **Not folded** (the visibility rule supervision rounds use, `supervisionVisible` / `fold.supervision_user` from
@@ -2163,7 +2167,7 @@ explicit user-facing actions still follow the usual visibility rules.
 ## Messages from the system wait for the owner (#4925)
 
 The owner comes first in every assistant conversation, the main chat and leader conversations alike
-(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_presence.go`).
+(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_drain.go`).
 What the system puts into a conversation (supervision messages, task notices, late `ask_user` answers, messages from
 other conversations) goes through one per-conversation queue (`assistant.relay`, "Managing its own conversations"):
 
@@ -2407,6 +2411,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
+  A node's `queued: true` receipt keeps the message in the relay queue until its transcript confirms delivery.
+  If the send reply was lost, the sender sees that delivery is awaiting confirmation. A requested interjection
+  gets an interjection receipt only when the node accepts it for immediate delivery. Queue reminders show the
+  wait and the queue position when Persona can determine it. The receiving runtime may report queuing without a position.
 
   What a failed relay send means is decided once, by `relayFailureOf` (`server/internal/assistant/relay_refusal.go`,
   #11393), for every path that relays into an assistant conversation: `conversation_send`, the queue's drain,
@@ -2437,6 +2445,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
 
   Each refusal for good is logged once; no work event records it yet (#11399), which is why Persona's own notices
   end with a push. A queued hand-over dropped because its receiver is gone becomes `not_delivered` with `gone`.
+
+- **Stuck supervision.** The watch escalates an unresolved incident to the main conversation once, 30 minutes after
+  issuing the original reminder. The escalation reports whether the supervisor received it, it remains queued, or
+  delivery is unconfirmed. It includes the wait for delivery and the blocker when known. The supervisor or owner
+  can inspect or resume a blocked conversation. Escalation sends a reminder and leaves process control with the owner.
 
 ### Messages to an Agent whose computer is away (#10661)
 
@@ -3715,17 +3728,16 @@ classifier and queue behavior.
 
 #### Automatic idle fresh-segment rotation
 
-Administrators can opt into automatic idle `fresh_segment` rotation for long-lived main and active direction lead
-conversations via `assistant.auto_fresh_segment` in `manager.json`
-(`server/internal/assistant/autofresh/auto_fresh_segment.go`, `docs/operations/config.md`). It defaults to off
-(`enabled: false`), preserving existing behavior when omitted or disabled. Unlike `assistant.idle_auto_rotate`
-(which archives the main chat into a new logical conversation ID), this
-maintenance reuses `conversations_switch` and `logical_switch` to activate a clean empty physical segment while keeping
-the exact original logical `(machine_id, session_id)`, supervision ownership, deep links, and unified logical history.
-Every candidate must pass strict fail-closed fences (enabled segments switch, non-standby manager, continuous idle time
-past `idle_minutes`, no active or starting turn, no running compaction, no terminal pane, no queued/undelivered/pending
-durable input, no pending interaction cards, no active switch or batch, healthy launcher, and active-segment compaction
-count `>= min_compactions` or item volume `>= max_items`). Operators can scope eligible targets by role (`include_main`,
+Owners can opt into automatic new sections for long-running main and active direction lead chats in Web settings.
+Operators can supply values in `assistant.auto_fresh_segment` in `manager.json` (`docs/operations/config.md`). The feature
+defaults to off. It uses `conversations_switch` and `logical_switch` to open a new physical segment in the same logical
+conversation, which keeps supervision ownership, deep links, and history.
+
+A conversation must be idle and have no active or starting turn, compaction, terminal pane, queued or pending input,
+interaction card, or switch. The manager must be active, segment switching enabled, and the launcher usable. At least one
+threshold must be reached. The manager checks recent compactions, the active segment's history position (default 1,000),
+and reported tokens when configured (default 0). After a task ends, the shorter idle window applies to the compaction and
+token checks. History positions can exceed the 500-item probe page. Operators can scope eligible targets by role (`include_main`,
 `include_leaders`), restrict to an explicit allowlist (`session_ids`), or always exclude specific conversations
 (`exclude_session_ids`, taking highest precedence). Completed rotations enforce `cooldown_minutes`; refused or failed
 attempts leave the original segment active without blocking subsequent messages and back off exponentially from

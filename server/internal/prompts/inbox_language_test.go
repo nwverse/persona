@@ -133,11 +133,13 @@ func TestInboxAgentAutoStartPromptLanguages(t *testing.T) {
 		wantOff   string
 		wantZero  string
 		wantDelay string
+		want30Sec string
+		want90Sec string
 		wantNote  string
 	}{
-		{"", "点「开始」才开", "立即自动启动", "5 分钟后自动启动", "自动启动设置自动开启"},
-		{"English", "starts only when Example owner presses Start.", "starts automatically right away", "starts automatically after 5 minutes", "started automatically per Example owner's auto-start setting"},
-		{"日本語", "「開始」を押すまで起動しません", "すぐに自動起動されます", "5 分後に自動起動されます", "自動起動設定により Agent が起動しました"},
+		{"", "点「开始」才开", "立即自动启动", "5 分钟后自动启动", "30 秒后自动启动", "90 秒后自动启动", "自动启动设置自动开启"},
+		{"English", "starts only when Example owner presses Start.", "starts automatically right away", "starts automatically after 5 minutes", "starts automatically after 30 seconds", "starts automatically after 90 seconds", "started automatically per Example owner's auto-start setting"},
+		{"日本語", "「開始」を押すまで起動しません", "すぐに自動起動されます", "5 分後に自動起動されます", "30 秒後に自動起動されます", "90 秒後に自動起動されます", "自動起動設定により Agent が起動しました"},
 	} {
 		t.Run("lang="+tc.lang, func(t *testing.T) {
 			base := InboxAgent{
@@ -163,6 +165,18 @@ func TestInboxAgentAutoStartPromptLanguages(t *testing.T) {
 			if got := RenderInboxAgent(delayed); !strings.Contains(got, tc.wantDelay) {
 				t.Fatalf("delayed prompt missing %q:\n%s", tc.wantDelay, got)
 			}
+			sec30 := base
+			sec30.AutoStartAgent = true
+			sec30.AutoStartDelaySeconds = 30
+			if got := RenderInboxAgent(sec30); !strings.Contains(got, tc.want30Sec) {
+				t.Fatalf("30s prompt missing %q:\n%s", tc.want30Sec, got)
+			}
+			sec90 := base
+			sec90.AutoStartAgent = true
+			sec90.AutoStartDelaySeconds = 90
+			if got := RenderInboxAgent(sec90); !strings.Contains(got, tc.want90Sec) {
+				t.Fatalf("90s prompt missing %q:\n%s", tc.want90Sec, got)
+			}
 			note := RenderInboxHandlingNote(NoteAgentStarted, InboxHandlingNote{
 				Language:    tc.lang,
 				Owner:       "Example owner",
@@ -173,6 +187,64 @@ func TestInboxAgentAutoStartPromptLanguages(t *testing.T) {
 			})
 			if !strings.Contains(note, tc.wantNote) || !strings.Contains(note, "Query weekly metrics") {
 				t.Fatalf("auto-started note missing %q:\n%s", tc.wantNote, note)
+			}
+		})
+	}
+}
+
+func TestInboxAgentPromptListsLinkedAgentsAndRoutingInAllLanguages(t *testing.T) {
+	linked := []InboxLinkedAgent{
+		{Machine: "box", Session: "ag-1", Title: "Check release metrics"},
+	}
+	for _, tc := range []struct {
+		lang string
+		want []string
+	}{
+		{"", []string{"本事项已关联的现有 Agent", "Check release metrics（machine: box, session: ag-1）", "readonly: true", "model_profiles_list", "machine 和 session 续跑复用上下文"}},
+		{"English", []string{"Existing Agents already linked to this matter", "Check release metrics (machine: box, session: ag-1)", "readonly: true", "model_profiles_list", "machine and session to continue with its existing context"}},
+		{"日本語", []string{"この件でこれまでに起動した既存の Agent", "Check release metrics（machine: box, session: ag-1）", "readonly: true", "model_profiles_list", "machine と session を渡して文脈を引き継ぐ"}},
+	} {
+		t.Run("lang="+tc.lang, func(t *testing.T) {
+			got := RenderInboxAgent(InboxAgent{
+				Language:     tc.lang,
+				Owner:        "Example owner",
+				EventID:      "lark:f1:100",
+				Title:        "Metrics question",
+				Item:         InboxItem{Language: tc.lang, Kind: "dm", Context: "Please update the chart"},
+				LinkedAgents: linked,
+			})
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("missing %q in:\n%s", w, got)
+				}
+			}
+		})
+	}
+}
+
+func TestInboxHandlingNotesContinueAndInstructedInAllLanguages(t *testing.T) {
+	for _, tc := range []struct {
+		lang           string
+		wantInstructed string
+		wantContinued  string
+		wantFreshStart string
+	}{
+		{"", "原 Agent 的 machine 和 session", "已向原 Agent 发送后续指令", "Agent 已经开了"},
+		{"English", "that Agent's machine and session", "follow-up instructions were sent to the existing Agent", "the Agent has started"},
+		{"日本語", "その Agent の machine と session", "既存の Agent に続行指示を送りました", "Agent が起動しました"},
+	} {
+		t.Run("lang="+tc.lang, func(t *testing.T) {
+			inst := RenderInboxHandlingNote(NoteInstructed, InboxHandlingNote{Language: tc.lang, Owner: "Owner", Text: "Adjust the table"})
+			if !strings.Contains(inst, tc.wantInstructed) || !strings.Contains(inst, "readonly: true") {
+				t.Errorf("instructed note (%q) missing guidance:\n%s", tc.lang, inst)
+			}
+			cont := RenderInboxHandlingNote(NoteAgentStarted, InboxHandlingNote{Language: tc.lang, Owner: "Owner", Machine: "box", Session: "ag-1", Text: "Adjust", Continued: true})
+			if !strings.Contains(cont, tc.wantContinued) || !strings.Contains(cont, "ag-1") {
+				t.Errorf("continued agent_started note (%q) mismatch:\n%s", tc.lang, cont)
+			}
+			fresh := RenderInboxHandlingNote(NoteAgentStarted, InboxHandlingNote{Language: tc.lang, Owner: "Owner", Machine: "box", Session: "ag-2", Text: "Inspect", Continued: false})
+			if !strings.Contains(fresh, tc.wantFreshStart) || !strings.Contains(fresh, "ag-2") {
+				t.Errorf("fresh agent_started note (%q) mismatch:\n%s", tc.lang, fresh)
 			}
 		})
 	}

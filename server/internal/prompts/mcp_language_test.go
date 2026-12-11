@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -242,6 +243,26 @@ func TestMCPLocalizationPreservesAuthoredToolsAndAliases(t *testing.T) {
 
 func TestMCPAgentCommunicationGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
+}
+
+func TestMCPWatchApprovalRecheckIsOptional(t *testing.T) {
+	const option = "recheck_url_if_approval_required"
+	for _, name := range []string{"task_review", "wait_until"} {
+		for _, lang := range []string{"en", "zh-Hans", "ja"} {
+			var schema struct {
+				Required   []string `json:"required"`
+				Properties map[string]struct {
+					Type string `json:"type"`
+				} `json:"properties"`
+			}
+			if err := json.Unmarshal(Tool(name, lang).InputSchema, &schema); err != nil {
+				t.Fatalf("%s/%s schema: %v", name, lang, err)
+			}
+			if schema.Properties[option].Type != "string" || slices.Contains(schema.Required, option) {
+				t.Errorf("%s/%s must offer %s as an optional URL string", name, lang, option)
+			}
+		}
+	}
 }
 
 func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {

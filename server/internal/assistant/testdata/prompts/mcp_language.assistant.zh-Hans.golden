@@ -1582,7 +1582,7 @@
   },
   {
     "name": "inbox_suggest",
-    "description": "Submit recap \u0026 1 suggestion (replaces prior; runs verbatim on confirm). `kind`: `reply` user draft (no 【…】; unknowns in `note`; Feishu @: `mentions` `{id,name}`+`@name` in `text`; sheet `changes`: ref/field/value); `agent` prompt in `text` (`machine`,`cwd` opt); `handoff` main/leader/linked task (`machine`,`session`,`text`; processing chat); `todo` verb `text`, `due` (`2006-01-02`/RFC3339+tz); `conclusion` (`text`,`outcome` `fyi`|`done`). `handback:true` returns here. Pass `recap` (≤600c, progress here), `title` (no chats/people; skip mail/docs/PRs/issues), `summary` (1 line, external ask), `note` (1-2 lines), `links` (≤5 `{title,url}` http(s)), `related` (ids). No `kind`: `follow` (`target_kind`: `counterparty`|`task`|`external_entity`; confirmed `task_id` def `72h`; `external_ref`,`who`,`next`,`check_at` RFC3339+tz/`check_in` `4h`/`2d`, def `24h`, 30m-14d). `reported` `{text,by}`: done external action (`agent`|`assistant`, ≤120c, open, deduped). `task_link` (processing chat): `confirm`/`reject` (`task_id`), `rebind` (`to_task_id`, opt `task_id`). Handed-off: `item`. Call at turn end.",
+    "description": "Submit recap \u0026 1 suggestion (replaces prior; verbatim on confirm). `kind`: `reply` user draft (no 【…】; unknowns in `note`; Feishu @ `mentions` `{id,name}`+`@name`; sheet `changes`); `agent` prompt `text` (new: `machine`,`cwd`,`tier`,`model`,`readonly`; reuse: `machine`,`session`); `handoff` (`machine`,`session`,`text`; processing chat; main/leader/linked task); `todo` verb `text`, `due` (`2006-01-02`/RFC3339+tz); `conclusion` (`text`,`outcome` `fyi`|`done`). `handback:true` returns here. Pass `recap` (≤600c), `title` (no chats/people; skip mail/docs/PRs/issues), `summary` (1 line, external ask), `note` (1-2 lines), `links` (≤5 `{title,url}` http(s)), `related`. No `kind`: `follow` (`target_kind`: `counterparty`|`task`|`external_entity`; `task_id` def 72h; `external_ref`,`who`,`next`,`check_at`/`check_in` 30m-14d, def 24h). `reported` `{text,by}`: done action (`agent`|`assistant`, ≤120c, open). `task_link`: `confirm`/`reject` (`task_id`), `rebind` (`to_task_id`, `task_id`). Handed-off: `item`.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1704,6 +1704,15 @@
         },
         "cwd": {
           "type": "string"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
         },
         "due": {
           "type": "string"
@@ -3260,7 +3269,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\n`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3687,6 +3696,7 @@
               },
               "audience": {
                 "type": "string",
+                "description": "autonomous for caller, human for owner review",
                 "enum": [
                   "human",
                   "autonomous"
@@ -3955,7 +3965,6 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "visual proof",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -3992,6 +4001,10 @@
         "until": {
           "type": "string",
           "description": "duration/RFC3339"
+        },
+        "recheck_url_if_approval_required": {
+          "type": "string",
+          "description": "Job URL for timed recheck if watch needs approval. Give until."
         },
         "link": {
           "type": "string"
@@ -4069,8 +4082,7 @@
           "maxLength": 80
         },
         "question_quote": {
-          "type": "string",
-          "description": "Agent question"
+          "type": "string"
         },
         "can_wait": {
           "type": "boolean",
@@ -4160,8 +4172,7 @@
                 "merged",
                 "terminal",
                 "terminal_or_review"
-              ],
-              "description": "PR wake"
+              ]
             },
             "watch": {
               "type": "object",
@@ -4213,7 +4224,6 @@
             },
             "deploy_contains": {
               "type": "object",
-              "description": "wake on deploy",
               "required": [
                 "environment",
                 "repository",
@@ -4363,7 +4373,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "Parked: poll watch, wake_on replies"
+          "description": "watch, wake_on"
         }
       }
     },

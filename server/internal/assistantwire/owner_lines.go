@@ -39,6 +39,7 @@ const ManagerFeatureOwnerLines = "owner_lines_v1"
 const (
 	OwnerLinesBatchMax = 50       // lines in one request
 	OwnerLineTextMax   = 16 << 10 // bytes of one line's text (longer is clipped on the node)
+	OwnerLineReplyMax  = 2 << 10  // bytes of the reply before a line (the end of a longer one is kept)
 )
 
 // OwnerLinesRequest is one batch, oldest line first. The machine is the connection's, never named by the node.
@@ -75,6 +76,10 @@ type OwnerLine struct {
 	Text string `json:"text"`
 	// Clipped: Text was longer and was cut.
 	Clipped bool `json:"clipped,omitempty"`
+	// Reply is the end of the Agent's latest reply before the line in its transcript (its text items since the line
+	// before, joined, the last OwnerLineReplyMax bytes, masked as Text is; #29254): what a short answer such as "ok"
+	// answers. Empty when nothing the Agent wrote came before the line in what the node read of the transcript.
+	Reply string `json:"reply,omitempty"`
 	// TypedTurn: the transcript counts the line as a typed turn (transcript.UserInputPositions); a notice, a wake-up
 	// or a supervision line is not one.
 	TypedTurn bool `json:"typed_turn,omitempty"`

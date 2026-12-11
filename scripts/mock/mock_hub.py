@@ -389,6 +389,7 @@ def mock_workspaces():
 # GET /api/v1/machines/{mid}/doctor and POST …/doctor/fix: the report `personad node doctor` prints, as the hub relays it.
 #   MOCK_TOKENS=none (a hub without per-machine token usage: no card tokens, the usage route 404s) | empty (nothing ran)
 #               | lopsided (the server ran nearly everything, the others a thousandth as much)
+#               | older-ranges (usage/projects' ranges without their machines and agents: a hub before #29451)
 #   MOCK_DOCTOR=healthy (default) | stale (hooks and MCP files out of date, "Repair" puts them right) | broken (node.sock gone)
 #                | mixed (stale files, the user's own PermissionRequest hook, no runtime.sock) | old (the node has no such method)
 #                | error (the check fails) | slow (the check takes MOCK_DOCTOR_SECONDS, default 3)
@@ -902,7 +903,15 @@ def usage_projects():
                      "tokens": per[key]}
                     for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
         projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
-        ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
+        # the same range by machine and by agent (#29451), the hours' shares, largest first
+        weights = {m["id"]: USAGE_SCALE[m["id"]] for m in MACHINES if m["id"] in USAGE_SCALE}
+        all_w = sum(weights.values()) or 1
+        machines = sorted(({"key": m["id"], "name": m["name"], "tokens": mock_scaled(total, weights[m["id"]] / all_w)}
+                           for m in MACHINES if m["id"] in weights), key=lambda x: -mock_tokens_total(x["tokens"]))
+        agents = [{"key": a, "tokens": mock_scaled(total, f)}
+                  for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
+        ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split,
+                       **({} if MOCK_TOKENS == "older-ranges" else {"machines": machines, "agents": agents})})
     out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
     if USAGE_MODELS:
         usage_models(out, days)
@@ -5283,9 +5292,14 @@ def manager_moves_route(h, method, p, raw):
     return h.send_json({"source": src, "manager": m["id"], "from": body.get("from") or MANAGERS["default"]}) or True
 
 
+def _client_wants(client, feature):
+    # Like client.wants in server/internal/hub/clientmeta.go, opt-in events accept either declaration.
+    return feature in client["asked"] or feature in client["features"]
+
+
 def _managers_changed():
     with FAULT_LOCK:
-        targets = [c["send"] for c in CLIENTS.values() if "managers" in c["features"]]
+        targets = [c["send"] for c in CLIENTS.values() if _client_wants(c, "managers")]
     for send in targets:
         try: send({"type": "managers"})
         except OSError: pass
@@ -16969,6 +16983,71 @@ if os.environ.get("MOCK_PLAN_CARDS") == "1":
     mock_plan_cards()
 
 
+# MOCK_TASK_PLANS=1|old: an agent that keeps its plan with Claude Code's task tools (TaskCreate / TaskUpdate, #29276,
+# #29553): an earlier long answer, then four tasks made and worked through, two done and the third in progress. Each
+# call's result carries the plan as it left it (plan_snapshot), as the node sends it; old: a node from before #29553,
+# whose results carry none, with the session's own plan (Session.plan) only.
+TASKPLANS = "a1f3c2d4-0000-4000-8000-0000000c1e23"
+
+
+def mock_task_plans(old):
+    subjects = [("复现登录页的崩溃", "正在复现登录页的崩溃"), ("修掉空的用户名导致的崩溃", "正在修空用户名的崩溃"),
+                ("补一个单元测试", "正在补单元测试"), ("在模拟器上走一遍登录", "正在模拟器上走登录")]
+    plan = []  # [id, subject, status, active form], as the node keeps it
+
+    def snapshot():
+        items = [{"id": "task:" + i, "subject": sub, "status": st, "active_form": af} for i, sub, st, af in plan]
+        current = next((af or sub for _, sub, st, af in plan if st == "in_progress"), "")
+        return {"items": items, "done": sum(st == "completed" for _, _, st, _ in plan), "total": len(plan),
+                **({"current": current} if current else {})}
+
+    def call(name, inp, result, ts_min):
+        items = tool(name, inp, result, ts_min)
+        if not old:
+            items[1]["plan_snapshot"] = snapshot()
+        return items
+
+    def create(n, ts_min):
+        sub, af = subjects[n - 1]
+        plan.append([str(n), sub, "pending", af])
+        return call("TaskCreate", {"subject": sub, "description": "", "activeForm": af}, "Task #%d created successfully: %s" % (n, sub), ts_min)
+
+    def update(n, status, ts_min):
+        plan[n - 1][2] = status
+        return call("TaskUpdate", {"taskId": str(n), "status": status}, "Updated task #%d status" % n, ts_min)
+
+    _t = [it("user", "text", 50, text="登录页偶尔会闪退，是什么原因？")]
+    _t.append(it("assistant", "text", 49, text="\n\n".join([
+        "看了崩溃日志，闪退都发生在点「登录」的那一刻：用户名输入框是空的时候，校验函数取了第一个字符，空字符串没有第一个字符就崩了。",
+        "修法是先判断是不是空，空的就提示「请输入用户名」，不再往下走；再补一个测试盖住这个情况。"] * 4)))
+    _t.append(it("user", "text", 30, text="按这个修，修完跑一下测试"))
+    _t.append(it("assistant", "text", 29.9, text="好，我分四步来。"))
+    for n in range(1, 5):
+        _t += create(n, 29.8 - n / 10)
+    _t += update(1, "in_progress", 29)
+    _t += tool("Bash", {"command": "xcodebuild test -scheme Login -only-testing:LoginTests/testEmptyName", "description": "复现崩溃"},
+               "Test Case 'testEmptyName' crashed: Fatal error: Index out of range", 27)
+    _t += update(1, "completed", 26)
+    _t += update(2, "in_progress", 25.9)
+    _t += tool("Edit", {"file_path": "/Users/me/code/app/Login/NameCheck.swift", "old_string": "let first = name.first!",
+                        "new_string": "guard let first = name.first else { return .empty }"}, "ok", 20)
+    _t += update(2, "completed", 19)
+    _t += update(3, "in_progress", 18.9)
+    _t.append(it("assistant", "text", 10, text="空用户名的崩溃修好了，在补单元测试。"))
+    _t.append(it("assistant", "tool_use", 1, tool_use_id="toolu_taskplans", tool_name="Bash",
+                 tool_input={"command": "xcodebuild test -scheme Login -quiet", "description": "跑登录的测试"}))
+    ITEMS[TASKPLANS] = _t
+    s = sess("macbook", TASKPLANS, "登录页的闪退", "/Users/me/code/app", "working", "working", "app", 1, "login", 9, 0,
+             "空用户名的崩溃修好了，在补单元测试。")
+    s["plan"] = {"done": 2, "total": 4, "current": "正在补单元测试", "at": ago(minutes=18),
+                 "items": [{"text": sub, "status": {"completed": "done"}.get(st, st)} for _, sub, st, _ in plan]}
+    SESSIONS.append(s)
+
+
+if os.environ.get("MOCK_TASK_PLANS") in ("1", "old"):
+    mock_task_plans(os.environ.get("MOCK_TASK_PLANS") == "old")
+
+
 # MOCK_SUBAGENT_REPORTS=1: long subagent reports start folded (#6381): a background subagent's report in its card and in
 # its notice, and a hand-back that an older node handed on as a message from "general-purpose" (Claude Code's frame
 # first, the report indented under it). The launch receipt is Claude Code 2.1.319's ("the agentId below" before the id)
@@ -18973,13 +19052,22 @@ def viewed_images(run, page):
 
 
 def fold_task_snapshots(items):
-    """Capture successful TodoWrite snapshots used by the conversation fixtures."""
+    """Capture successful TodoWrite snapshots, and TaskCreate / TaskUpdate entries, used by the conversation fixtures."""
     uses = {x.get("tool_use_id"): x for x in items if x["kind"] == "tool_use"}
     snapshots = []
     for result in items:
         if result["kind"] != "tool_result" or result.get("is_error"):
             continue
         use = uses.get(result.get("tool_use_id"))
+        if use and use.get("tool_name") in ("TaskCreate", "TaskUpdate"):
+            inp = use.get("tool_input") or {}
+            made = re.search(r"Task #(\w+) created successfully", result.get("text") or "")
+            tid = made.group(1) if use["tool_name"] == "TaskCreate" and made else inp.get("taskId")
+            if tid:
+                entry = {"id": "task:%s" % tid, **{k: inp[k] for k in ("subject", "description", "status") if isinstance(inp.get(k), str)}}
+                snapshots.append({**({"fallback_status": "pending"} if use["tool_name"] == "TaskCreate" else {}), "entries": [entry],
+                                  "source_item_id": use["id"], "source_tool_use_id": use["tool_use_id"], "source_seq": use["seq"]})
+            continue
         if not use or use.get("tool_name") != "TodoWrite":
             continue
         try:
@@ -19199,6 +19287,7 @@ def fold_work(items):
             out += run
         else:
             tasks, images = fold_task_snapshots(run), viewed_images(run, items)
+            plan_snapshot = next((x["plan_snapshot"] for x in reversed(run) if x.get("plan_snapshot")), None)
             latest = next((x for x in reversed(run) if x["kind"] == "thinking" and (x.get("text") or "").strip()), None)
             narration = {}
             if latest:
@@ -19212,7 +19301,8 @@ def fold_work(items):
                         "fold": {"items": len(run), "tools": sum(x["kind"] == "tool_use" for x in run),
                                  "thoughts": sum(x["kind"] == "thinking" and bool((x.get("text") or "").strip()) for x in run),
                                  "until": run[-1]["ts"], "through_seq": run[-1]["seq"], "through_id": run[-1]["id"],
-                                 **({"tasks": tasks} if tasks else {}), **({"images": images} if images else {}), **narration,
+                                 **({"tasks": tasks} if tasks else {}), **({"plan_snapshot": plan_snapshot} if plan_snapshot else {}),
+                                 **({"images": images} if images else {}), **narration,
                                  "changes": fold_changes(run), **({"usage": usage} if usage else {}),
                                  **({"sources": sources} if sources else {})}})
         i = j
@@ -21644,7 +21734,7 @@ def search_index_text(item):
     return text if text.strip() else None
 
 
-# A reply's Markdown as the chat shows it (#7072): the manager's searchPlain (server/internal/assistant/chatsearch/text.go),
+# A reply's Markdown as the chat shows it (#7072): the manager's searchPlain (server/internal/chatsearch/text.go),
 # pattern for pattern; spec/fixtures/chat-search checks both.
 _PLAIN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _PLAIN_RULE = re.compile(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -23955,6 +24045,62 @@ def set_session_state(query):
                    rev=(session.get("rev") or 0) + 1)
     push_machine(mid)
     return {"session": stamp_row(with_fold(decorated_session(session)))}, 200
+
+
+# GET /mock/session_send?mid=&sid=&send=0|1: a session that cannot take messages now (send=0: `capabilities.send` false,
+# a view-only session), then can again (send=1: the capabilities it had before), pushed in its computer's sessions as
+# the hub pushes them. The composer of a view-only session is disabled, its model button included (#29052).
+SEND_BEFORE = {}  # each session's capabilities before session_send changed them (absent: it had none)
+
+
+def set_session_send(query):
+    if set(query) != {"mid", "sid", "send"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+        return {"error": "Provide exactly one mid, sid and send"}, 400
+    mid, sid, send = (query[key][0] for key in ("mid", "sid", "send"))
+    if send not in ("0", "1"):
+        return {"error": "send is 0 or 1"}, 400
+    session = next((s for s in SESSIONS + ASSISTANT if s["machine_id"] == mid and s["session_id"] == sid), None)
+    if session is None:
+        return {"error": "Session not found"}, 404
+    key = (mid, sid)
+    if send == "0":
+        if key not in SEND_BEFORE: SEND_BEFORE[key] = copy.deepcopy(session.get("capabilities"))
+        caps = dict(session.get("capabilities") or {"read": True, "interrupt": True, "approve": True, "answer_questions": True,
+                                                    "terminal": True, "attach": True})
+        session["capabilities"] = dict(caps, send=False)
+    elif key in SEND_BEFORE:
+        before = SEND_BEFORE.pop(key)
+        if before is None: session.pop("capabilities", None)
+        else: session["capabilities"] = before
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    session.update(updated_at=now, rev=(session.get("rev") or 0) + 1)
+    push_machine(mid)
+    return {"session": stamp_row(with_fold(decorated_session(session)))}, 200
+
+
+# GET /mock/manager_online?id=<manager>&online=0|1: a manager goes offline or comes back, as the hub tells the clients:
+# the `managers` push to clients that declared it in the WebSocket URL or client_hello (they read the roster again),
+# then the computers and the sessions with their manager's state.
+# While it is offline, nothing goes to its conversations: their composer is disabled (#29052).
+def set_manager_online(query):
+    if set(query) != {"id", "online"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+        return {"error": "Provide exactly one id and online"}, 400
+    mid, online = query["id"][0], query["online"][0]
+    if online not in ("0", "1"):
+        return {"error": "online is 0 or 1"}, 400
+    manager = next((m for m in MANAGERS["list"] if m["id"] == mid), None)
+    if manager is None:
+        return {"error": "Manager not found"}, 404
+    manager["online"] = online == "1"
+    if manager["online"]: manager.pop("last_seen", None)
+    else: manager["last_seen"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    _managers_changed()
+    for send, _ in list(LIVE):
+        try: send({"type": "machines", "machines": out_machines()})
+        except Exception: pass
+    for m in MACHINES:
+        if machine_manager(m["id"]) == mid: push_machine(m["id"])
+    return {"manager": roster_entry(manager)}, 200
 
 
 def incoming_message(query):
@@ -28004,6 +28150,12 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/session_state":
             body, status = set_session_state(q)
             return self.send_json(body, status)
+        if p == "/mock/session_send":
+            body, status = set_session_send(q)
+            return self.send_json(body, status)
+        if p == "/mock/manager_online":
+            body, status = set_manager_online(q)
+            return self.send_json(body, status)
         if p == "/mock/incoming":
             body, status = incoming_message(q)
             return self.send_json(body, status)
@@ -30858,10 +31010,8 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(bytes([0x88, len(body)]) + body); self.wfile.flush()
             self.connection.shutdown(socket.SHUT_RDWR)
 
-        # ?features=managers: the roster event (hub/managers.go); the rest of ?features= keeps its old meaning here,
-        # and stays in asked for the opt-in events a hub sends on either declaration (todo_view_mock.py)
-        client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "asked": set(asked),
-                  "close": close_going_away}
+        # Keep client_hello capabilities separate from URL opt-ins.
+        client = {"send": send, "features": set(), "asked": set(asked), "close": close_going_away}
         ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip() or ws_auth.token(self.headers)
         if not ws_token:
             ws_token = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
@@ -31083,10 +31233,11 @@ class H(BaseHTTPRequestHandler):
                 if msg.get("type") == "subscribe":
                     sid, mid = msg.get("session_id"), msg.get("machine_id")
                     subscribed.add(sid)
-                    if LIVE_STATUS and "session_live" in asked:
-                        live_status_subscribe(send, mid, sid)
-                    if WORK_TIMELINE and "session_live" in asked:
-                        work_timeline_live(send, mid, sid)
+                    if _client_wants(client, "session_live"):
+                        if LIVE_STATUS:
+                            live_status_subscribe(send, mid, sid)
+                        if WORK_TIMELINE:
+                            work_timeline_live(send, mid, sid)
                     items = find_items(sid)
                     since = msg.get("since_seq") or 0
                     if GAP and sid == SESSIONS[0]["session_id"] and not GAP_STATE["started"]:
@@ -31375,6 +31526,7 @@ def features():
             + (["inbox_sources", "inbox_sources_graph"] if SUBSCRIPTION_INBOX and SUBSCRIPTION_INBOX != "old" else []))
 
 
+MOCK_HELP.append("MOCK_TASK_PLANS=1|old  macbook 上「登录页的闪退」用 Claude Code 的任务工具记计划（4 项，做完 2 项，第 3 项进行中），每次调用的结果带 plan_snapshot（#29553）；old：旧节点，结果不带快照，只有会话的 plan")
 MOCK_HELP.append("MOCK_TASKS_CONTINUED=1|starting  (with MOCK_TASKS=1) One to-do two later plans continued: two released Agents and a running one, each plan's hand-off card its own Agent (#11854); starting: the newest Agent not linked yet")
 MOCK_HELP.append("MOCK_BG_MONITOR=1 The widget chat's Background tasks also list a running Monitor whose output file is not known yet (#10852); GET /mock/monitor_event names it, as its first event would; a watch command beside them has printed nothing yet (an empty output file, #28980)")
 MOCK_HELP.append("MOCK_SIDEBAR_GROUPS=1  (with MOCK_EXTENSIONS=1 MOCK_EXTENSION_COLUMNS=1) Today, Lark and Calendar name the sidebar group 工作台, Assets 资产 and Home devices 家里 (#9071)")
@@ -31763,7 +31915,7 @@ MOCK_HELP.append("MOCK_INBOX_ITEM_UI=1  （和 MOCK_EXTENSIONS=1 一起）收件
 
 
 # ---------- MOCK_LIVE_STATUS: a working Claude's status line (session.live, #1963) ----------
-# MOCK_LIVE_STATUS=1: a connection that declared session_live (?features=) and subscribes to a Claude session gets a
+# MOCK_LIVE_STATUS=1: a connection that declared session_live (URL or client_hello) and subscribes to a Claude session gets a
 # run of `live` pushes for it, one per MOCK_LIVE_STATUS_TICK seconds (default 1): thinking, "thought for 3s", tokens
 # growing, the verb changing, the count holding still for a tick; then `live: null` and the session goes idle (the
 # turn is over). Subscribing again once it is over starts another run (the session working again).

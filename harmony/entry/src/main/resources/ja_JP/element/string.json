@@ -11513,6 +11513,50 @@
       "value": "会話レイアウト"
     },
     {
+      "name": "conversation_layout_attach_local",
+      "value": "写真やファイルを追加"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "ファイルを参照"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "会話を参照"
+    },
+    {
+      "name": "conversation_layout_header",
+      "value": "会話のヘッダー"
+    },
+    {
+      "name": "conversation_layout_messages",
+      "value": "メッセージ操作"
+    },
+    {
+      "name": "conversation_layout_composer",
+      "value": "入力欄のツール"
+    },
+    {
+      "name": "conversation_layout_below_message",
+      "value": "メッセージの下"
+    },
+    {
+      "name": "conversation_layout_in_message_menu",
+      "value": "メッセージメニュー内"
+    },
+    {
+      "name": "conversation_layout_in_composer",
+      "value": "入力欄に表示"
+    },
+    {
+      "name": "conversation_layout_in_tool_menu",
+      "value": "ツールメニュー内"
+    },
+    {
+      "name": "conversation_layout_restore_section",
+      "value": "このセクションを既定に戻す"
+    },
+    {
       "name": "conversation_layout_scope_compact",
       "value": "変更は HarmonyOS の狭いウィンドウに適用されます。"
     },
@@ -11521,20 +11565,44 @@
       "value": "変更は HarmonyOS の広いウィンドウに適用されます。"
     },
     {
-      "name": "conversation_layout_topics_shown",
-      "value": "「その他」に表示中"
+      "name": "conversation_layout_in_title",
+      "value": "上部バーに表示"
     },
     {
-      "name": "conversation_layout_topics_hidden",
-      "value": "「その他」では非表示"
+      "name": "conversation_layout_in_more",
+      "value": "その他に表示"
     },
     {
-      "name": "conversation_layout_hide",
-      "value": "「その他」から隠す"
+      "name": "conversation_layout_hidden",
+      "value": "非表示"
     },
     {
-      "name": "conversation_layout_show",
-      "value": "「その他」に表示"
+      "name": "conversation_layout_prompt_shortcuts",
+      "value": "保存済みプロンプトのショートカット"
+    },
+    {
+      "name": "conversation_layout_prompt_scope",
+      "value": "この設定は現在のアシスタントに適用されます。"
+    },
+    {
+      "name": "conversation_layout_no_prompts",
+      "value": "保存済みのプロンプトはありません。"
+    },
+    {
+      "name": "conversation_layout_above_draft",
+      "value": "下書きの上に表示"
+    },
+    {
+      "name": "conversation_layout_in_quick_commands",
+      "value": "クイックコマンドに表示"
+    },
+    {
+      "name": "conversation_layout_fill_prompt",
+      "value": "下書きに{name}を挿入"
+    },
+    {
+      "name": "conversation_layout_title_overflow",
+      "value": "上部バーに収まらない操作は「その他」に表示されます。"
     },
     {
       "name": "conversation_layout_restore",

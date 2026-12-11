@@ -122,6 +122,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
 			Value: "true or false",
 		},
+		"assistant.cross_space_borrow_enabled": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_cross_space_borrow"),
+			About: "Off by default. When on, the user's own turn in the main conversation may read a private space's conversation (such as health) once, read-only, after a fresh confirmation on the phone each time; the turn that holds it is skipped by memory dreaming and chat search, and it cannot write the shared knowledge base",
+			Value: "true or false (default false)",
+		},
 		PromptWorkerSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
 			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
@@ -148,8 +153,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		AutoFreshSegmentKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_auto_fresh_segment"),
 			About: "Off by default. Start a new section within an idle long-running chat, keeping its earlier messages and carrying a summary forward. Only named fields change; the file still supplies the other policy settings.",
-			Value: fmt.Sprintf("partial object {enabled?, idle_minutes? (%d–%d, default %d), min_compactions? (0–%d, default %d)}",
-				segmentrotate.MinIdleMinutes, segmentrotate.MaxIdleMinutes, segmentrotate.DefaultIdleMinutes, segmentrotate.MaxMinCompactions, segmentrotate.DefaultMinCompactions),
+			Value: fmt.Sprintf("partial object {enabled?, idle_minutes? (%d–%d, default %d), min_compactions? (0–%d, default %d), max_items? (0–%d, default %d), max_tokens? (0–%d, default %d)}",
+				segmentrotate.MinIdleMinutes, segmentrotate.MaxIdleMinutes, segmentrotate.DefaultIdleMinutes,
+				segmentrotate.MaxMinCompactions, segmentrotate.DefaultMinCompactions,
+				segmentrotate.MaxItemsLimit, segmentrotate.DefaultMaxItems, segmentrotate.MaxTokensLimit, segmentrotate.DefaultMaxTokens),
 		},
 		"assistant.idle_auto_compact_minutes": {
 			Title: "Idle time before compaction",
@@ -372,6 +379,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"supervisor started (they stay in All chats and under Scheduled Tasks); on: Recent lists them by last activity with " +
 				"the user's other chats, within its usual count. One value for all of the user's devices. Display only: what runs " +
 				"is unchanged",
+			Value: "true or false",
+		},
+		"assistant.sidebar_derived_nav": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_sidebar_derived_nav"),
+			About: "off (the default): uses the standard unified sidebar and navigation. on: splits the sidebar into Chats, Dispatched, " +
+				"and Local tabs with origin filters, inline derived work popovers, and session lineage links across connected clients. " +
+				"Display only: no conversations, to-dos, or sessions are altered",
 			Value: "true or false",
 		},
 		"assistant.meeting_attendance_default": {
@@ -1017,6 +1031,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
+	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
 	"assistant.load_all_tools":                      "title_load_all_tools",
 	"assistant.tool_folding":                        "title_tool_folding",
@@ -1031,6 +1046,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.main_compact_window":                 "title_main_compact_window",
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",
+	"assistant.sidebar_derived_nav":                 "title_sidebar_derived_nav",
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",

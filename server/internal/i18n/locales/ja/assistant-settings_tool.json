@@ -2,7 +2,7 @@
   "title_promise_check": "フォローの約束を確認",
   "change_promise_check": "「フォローの約束を確認」：{before} → {after}",
   "title_auto_fresh_segment": "会話に新しい区切りを自動で作る",
-  "describe_auto_fresh_segment": "{state}、待ち時間 {minutes} 分、履歴の要約 {count} 回",
+  "describe_auto_fresh_segment": "{state}、待ち時間 {minutes} 分、履歴の要約 {count} 回、履歴 {items} 件、{tokens} トークン",
   "auto_fresh_segment_changed": "確認を待つ間に設定が変わりました。現在の設定を確認して、もう一度お試しください。",
   "auto_fresh_segment_saved": "会話の区切りの設定を保存しました。",
   "list_summary": "確認や変更の依頼ができる設定です。",
@@ -233,6 +233,8 @@
   "main_compact_window_tokens": "{tokens} トークン",
   "title_recent_task_chats": "最近の一覧に定期タスクのチャットを表示",
   "change_recent_task_chats": "「最近の一覧に定期タスクのチャットを表示」：{before} → {after}",
+  "title_sidebar_derived_nav": "サイドバーで会話と作業を分ける",
+  "change_sidebar_derived_nav": "「サイドバーで会話と作業を分ける」：{before} → {after}",
   "title_standing_authorizations": "継続的な承認",
   "title_meeting_transcription_default": "会議の文字起こし",
   "change_meeting_transcription_default": "会議の文字起こし：{before} → {after}。これから開始する会議に適用されます。Persona サーバーで文字起こしする場合、会議の音声は Persona サーバーの文字起こしサービスに送信され、議事録の作成後に Persona サーバーから削除されます。",
@@ -446,5 +448,7 @@
   "change_discovered_opt_in_disable": "{machine} で検出された外部ランチャー {launcher}（{details}）を無効にします。タスク計画、Agent の起動、ヘルスチェックで使用されなくなります。",
   "discovered_opt_in_source_runtime_socket": "ランタイムソケット",
   "discovered_opt_in_source_shell_path": "シェル/PATH",
-  "discovered_opt_in_source_desktop_app": "デスクトップアプリ"
+  "discovered_opt_in_source_desktop_app": "デスクトップアプリ",
+  "title_cross_space_borrow": "メイン会話がプライベートスペースを一時参照できるようにする",
+  "change_cross_space_borrow": "メイン会話がプライベートスペースを一時参照できるようにする：{before} → {after}"
 }

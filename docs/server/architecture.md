@@ -1788,7 +1788,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `server/scripts/assistant_extract/notifylog.map`, whose header says why the codemod's rewrite does not fit: the log
   shares the `Service`'s `notifs` book with root code that stays. The book keeps the log's lock and records
   (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`), the
-  owner quotes (`notify_decision_gate.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
+  owner quotes (`notifygate_wire.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
   follow-ups mark records in place, and a test of #19908's lane reads the records; the log's own state (what it read,
   the acknowledged and reopened runs, the early delivery failures and the lock-free view) is the component's, so the
   `Service` gains no field. The root reaches it through `s.notifyLog()`, with its `Host` over `platform.Base` and
@@ -1962,9 +1962,22 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `Todo`, a gate as its record, the task as written, and the decisions store's absence as its error. `task_tools.go`
   (#19908's lane) compiles unchanged through one-line forwarders. The rest of the Core Task's root code stays: the reads
   (`task_reads.go`) and the stages (`task_stages.go`, `task_stage_kind.go`) read and write the to-do book, the task view
-  and revision books, the reports' stage book and the fleet's interactions under their locks, and `task_writes.go` and
-  `task_links.go` hold the root's side of `assistant/task/taskapp`'s `Host`. The root's integration tests of the tools
-  stay in the root; the tools' own tests are the component's, on a `platformtest.FakeBase`.
+  and revision books, the reports' stage book and the fleet's interactions under their locks. The root's integration
+  tests of the tools stay in the root; the tools' own tests are the component's, on a `platformtest.FakeBase`.
+- **The Core Task's write routes** are `assistant/task/routes`, beside its read routes (#7891; step 1 of the move plan
+  on #19908): they install a task's write routes behind the kernel's setting and an extension's scope, and answer the
+  quiet write, the owner's check before a task's links and prerequisites, a missing task's 404 and the link routes'
+  errors. `task_writes.go` and `task_links.go` moved with the codemod (`server/scripts/assistant_extract/taskroutes.map`
+  has the replay command and the hand edits, so an open branch of #19908 can replay the move). They hold no state, so
+  the root makes them at each use through `taskRoutesOf(s)` (`taskroutes_wire.go`, with their `Host` over
+  `platform.Base` and `platform.Routes`), and the `Service` gains neither a field nor a method. Their `Host` asks the
+  to-do book in narrow words: whether an extension may see a task, an edit answered as the task written, whether a task
+  is found, and the book's error when it cannot be loaded. `service.go`, `bus.go` and the to-do and task files (#19908's
+  lane) compile unchanged through one-line forwarders. The root's own part of the writes and links stays in
+  `taskroutes_wire.go`: the task as written from the root's `Todo`, and the root's side of `assistant/task/taskapp`'s
+  `Host` (the inbox commit, the repository links), which read and write the to-do book under its locks. The root's
+  integration tests of the routes stay in the root; the routes' own tests are the component's, on a
+  `platformtest.FakeBase`.
 - **Tell Health** is `assistant/healthtell` (#7891, #14714): the receipt route (`POST /api/v1/assistant/health/tell`),
   the training chat's pointer, and the single worker that delivers the kept sentences in order to the day's training
   chat or to a new Health conversation. `health_tell.go` moved with the codemod
@@ -2001,6 +2014,112 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
   stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
   only the store and the sessions are the component's, on a `platformtest.FakeBase`.
+- **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
+  the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
+  a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
+  codemod (`server/scripts/assistant_extract/workspace.map` has the replay command, which runs only after the two
+  commits that prepared the root's side, and the hand edits). It uses no `Service` member and holds no state, so it is a
+  package of functions with no `Host`: it reads a listed to-do through `workspace.Row` and `workspace.DirectionRow`,
+  which the root's listed rows answer in `todo_board_rows.go` (the section from `classifyBoardSection`, the owner from
+  the direction tree's `taskOwner`), and the names the rest of the root calls it by stay as one-line root functions, so
+  the files of #19908's lane compile unchanged. The rest of the board's root code stays: the section of a listed to-do,
+  the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
+  view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
+  root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
+- **The execution gates' rules** are `assistant/task/gates` (#7891; step 3 of the move plan on #19908): the rules of the
+  Core Task's gates that read no to-do, which are the blockers several to-dos wait on together, the normal form of a PR
+  a blocker waits for, the `blocked_by_pr` URL list, which resolution of a to-do's blockers came last, and the
+  weakest-link delivery gate over a task's target repositories with the "waiting on a PR" it shows.
+  `todo_blockers_engine.go` and `todo_repo_gate.go` moved with the codemod
+  (`server/scripts/assistant_extract/gates.map` has the replay command and the hand edits, so an open branch of #19908
+  can replay the move). It uses no `Service` member and holds no state, so it is a library with no `Host`, and the
+  `Service` gains no field. `gates_wire.go` keeps the root's side: `projectRepoGate`, which reads the root's `Todo`,
+  the gate states' root names, and one-line forwarders through which the files of #19908's lane and
+  `todo_after_ready.go` compile unchanged. The rest of the gates stays in the root: the blockers' reconciliation and the
+  PR watch (`todo_blockers_reconcile.go`, `todo_blocker_pr_watch.go`) read and write the to-do book and hand a resolved
+  round to supervision, and `acceptance_loop.go` reads the PR observations through the `Service`; the start readiness
+  (`todo_readiness.go`) is read through unexported fields by the root's start, placement and projection code; the gate
+  routes (`todo_blockers_routes.go`) write through the to-do book's topology write. The root's integration tests stay
+  in the root; the rules' own tests are the package's.
+- **The supervised task's restart recovery** is `assistant/task/recovery` (#7891, #16099; step 4 of the move plan on
+  #19908): the checkpoint of a linked, supervised Agent seen working, its reset when the task makes progress or
+  completes, and the sweep that resumes the Agent of a task a manager or computer restart interrupted, or reports the
+  task to its supervisor, over the ledger and policy of `assistant/todo/runtime`. `todo_recovery.go` moved with the
+  codemod (`server/scripts/assistant_extract/taskrecovery.map` has the replay command and the hand edits, so an open
+  branch of #19908 can replay the move). It holds no state, so the root makes it at each use through
+  `taskRecoveryOf(s)` (`taskrecovery_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field.
+  Its `Host` asks in narrow words: the task's conversation and whether it may be recovered now rather than the `Todo`,
+  the open asks as a set of task ids, the supervisor's report as the checkpoint, and a stopped Agent's resume as one
+  call, so no root type is in its signatures. The supervision sweep, the task starts, the reviews and the to-do tools
+  compile unchanged through one-line forwarders in the wire file. The rest of step 4 stays in the root for now: the
+  delivery outbox and the PR delivery send the supervisor's signals and the relay's messages, the context handoff and
+  snapshot and the continuation guards serve the continuation that waits for #26817, and the plan recovery reads the
+  task plan's centre file. The root's integration tests (`todo_recovery_test.go`) run the recovery through a whole
+  `Service` and stay in the root, reaching the delivery's session check through `hooks.go`; the component's own tests
+  run on a `platformtest.FakeBase`.
+- **The notify decision gate** is `assistant/notifygate` (#7891): the decision-rights gate that says which
+  `notify_user` and `phone_notify` calls may ring the phone (an owner-subscribed scheduled or watch task, a one-time
+  `owner_quote` verified against the owner's own recent words, an uncapped P0), the same gate under push grading and
+  attention mode for `phone_notify`, the conversations whose scheduled tasks are internal, the gate's arguments in the
+  phone's `phone_notify` schema and the answer a held `phone_notify` gives. `notify_decision_gate.go` moved with the
+  codemod (`server/scripts/assistant_extract/notifygate.map` has the replay command and the hand edits). It holds no
+  state, so the `Service` gains no field: the root makes it at each use through `s.notifyGate()`
+  (`notifygate_wire.go`, with its `Host` over `platform.Base`). Its `Host` asks in its own words, so no root type is
+  in its signatures: the task a conversation was opened for rather than the origin book, the main and supervisor
+  conversations rather than the settings, and whether an owner quote was used up. The quotes used up stay in the
+  root, in the wire file, because they live on the notifications book under its lock (`notifylog_wire.go`).
+  `card_layers.go`'s two card sources (its test parses that file by name) and `fleet_push.go`'s `reportLead` are
+  handed to `New`, and `track_attention.go`'s level cap (#19908's file) is reached through the `Host`, so none is
+  copied. `fleet_tools.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, and the
+  schedule's adapter asks the component for the internal callers. The root's integration tests run the gate through
+  a whole `Service` (the tools, the schedule's live rounds, the tracks' caps, the notifications log) and reach one
+  unexported step through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **The information tagging** is `assistant/infotag` (#7891): a conversation's information categories (its track's
+  floor and what was tagged since, which only the user takes away), the tagging of each turn after it ends and of a
+  text on its way out by the `info.tag` use, and the reads of those categories. `info_tag.go` moved with the codemod
+  (`server/scripts/assistant_extract/infotag.map` has the replay command and the hand edits). It holds no state of its
+  own: the kept answers with their failure book (`infotagcap`) and the turns waiting to be tagged (`infotagwait`) stay
+  the `Service`'s fields, which its `Host` hands over, so the `Service` gains no field and `service.go` is not edited.
+  The root makes it at each use through `infoTagOf(s)` (`infotag_wire.go`, with its `Host` over `platform.Base` and
+  `platform.SessionLookup`). The `Host` asks in its own words: the categories the manager knows with their version, a
+  conversation's track, a track's floor and its focus (two values of the registry's entry rather than the entry), the
+  models and the two books. The root keeps its own normalization of categories (`normalCategories`, which a dozen of
+  its files call, `start.go` and `track_kinds.go` among them) and the uses of what was tagged (`info_use.go`);
+  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders, in the wire file and
+  `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
+  the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
+  component's own tests, on a `platformtest.FakeBase`.
+- **The next-message suggestion** is `assistant/suggestnext` (#7891): when a turn ends, the next step the agent's
+  final work report offers, or for an opted-in chat an app has open, one line the small model proposes; kept per
+  session until a new turn or a message takes it away, and shown on the session lists with the fill-only treatment of
+  a risky suggestion. `suggest_next.go` moved with the codemod (`server/scripts/assistant_extract/suggestnext.map`
+  has the replay command and the hand edits). The suggestions' book is the component's; the root reaches it through
+  `s.suggestNext()` (`suggestnext_wire.go`, with its `Host` over `platform.Base`), which makes it on first use in the
+  `Service` field that held the book, so the `Service` gains no field and `service.go` changes only that line. Its
+  `Host` asks in its own words: whether the switch is on (so `Settings` stays out of it), whether an app has the
+  session open, whether the turn failed, the last turn of a list, one item whole, and the reply's final work record;
+  the root's helpers behind them stay in their files, so nothing is copied. The risky words the work agents share
+  reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
+  one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
+  reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
+- **The supervision's routine digest policy** is `assistant/task/supervision` (#7891, #24025; the first part of step 5
+  of the move plan on #19908): the policy the saved settings make, the small model's fail-open verdict on whether a
+  notice can wait, the wake a to-do's P0 priority forces, and when the pending notices are due under the enabled digest.
+  `supervise_digest_policy.go` moved with the codemod (`server/scripts/assistant_extract/supervision.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). It holds no state, so the root makes it at each use through `taskSupervisionOf(s)`
+  (`supervision_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field. It reads a
+  supervision signal only as a `supervision.Notice`, which the root's `digestSignal` answers for a `superviseSignal`
+  (recording the policy's verdict on the signal itself), and its `Host` asks only for a to-do's title and priority and
+  the small model, so no root type is in its signatures. The policy in effect stays the root's record
+  (`supervisionDigestPolicy`), filled from `PolicyOf`'s values, so the component exports no record. The digest, its
+  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest
+  of step 5 stays in the root for now: the gate and the batch hold and release the supervise book's signals under its
+  lock, the signals declare `superviseSignal` and the supervise book that the root's other supervise, task and to-do
+  files use directly, the dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints
+  read the to-do book and the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898.
+  The root's integration tests run the policy through a whole `Service` and stay in the root; the component's own tests
+  run on a `platformtest.FakeBase` with fake notices.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

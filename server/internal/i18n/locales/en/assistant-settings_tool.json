@@ -2,7 +2,7 @@
   "title_promise_check": "Check follow-up promises",
   "change_promise_check": "“Check follow-up promises”: {before} → {after}",
   "title_auto_fresh_segment": "Start new chat sections automatically",
-  "describe_auto_fresh_segment": "{state}, {minutes} minutes idle, {count} history summaries",
+  "describe_auto_fresh_segment": "{state}, {minutes} minutes idle, {count} history summaries, {items} history entries, {tokens} tokens",
   "auto_fresh_segment_changed": "These settings changed while this request was open. Review the current values and try again.",
   "auto_fresh_segment_saved": "Automatic chat section settings saved.",
   "list_summary": "Settings you can read or request to change.",
@@ -233,6 +233,8 @@
   "main_compact_window_tokens": "{tokens} tokens",
   "title_recent_task_chats": "Show scheduled task chats in Recent",
   "change_recent_task_chats": "“Show scheduled task chats in Recent”: {before} → {after}",
+  "title_sidebar_derived_nav": "Separate chats and work in the sidebar",
+  "change_sidebar_derived_nav": "“Separate chats and work in the sidebar”: {before} → {after}",
   "title_standing_authorizations": "Standing authorizations",
   "title_meeting_transcription_default": "Meeting transcription",
   "change_meeting_transcription_default": "Meeting transcription: {before} → {after}, for meetings started from now on. When transcribing on the Persona server, the meeting’s audio is sent to the Persona server’s transcription service. The Persona server deletes the audio once the minutes are written.",
@@ -446,5 +448,7 @@
   "change_discovered_opt_in_disable": "Disable discovered external launcher {launcher} on {machine} ({details}). Stops task planning, Agent starts, and health checks from using it.",
   "discovered_opt_in_source_runtime_socket": "runtime socket",
   "discovered_opt_in_source_shell_path": "shell/PATH",
-  "discovered_opt_in_source_desktop_app": "desktop app"
+  "discovered_opt_in_source_desktop_app": "desktop app",
+  "title_cross_space_borrow": "Let the main conversation borrow from private spaces",
+  "change_cross_space_borrow": "“Let the main conversation borrow from private spaces”: {before} → {after}"
 }

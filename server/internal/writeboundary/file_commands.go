@@ -14,8 +14,8 @@ func (c *shellCheck) fileCommand(command string, args []shellWord, state *shellS
 		c.sed(args, state)
 		return
 	}
-	short, long := fileCommandOptions(command)
-	paths, ok := fileOperands(args, short, long)
+	short, valuedShort, long, valuedLong := fileCommandOptions(command)
+	paths, ok := fileOperandsWithArgs(args, short, valuedShort, long, valuedLong)
 	if !ok {
 		c.refuse("unverified shell file command", command)
 		return
@@ -30,35 +30,36 @@ func (c *shellCheck) fileCommand(command string, args []shellWord, state *shellS
 	}
 }
 
-func fileCommandOptions(command string) (short string, long []string) {
+func fileCommandOptions(command string) (short, valuedShort string, long, valuedLong []string) {
 	switch command {
 	case "tee":
-		return "ai", []string{"--append", "--ignore-interrupts"}
+		return "ai", "", []string{"--append", "--ignore-interrupts"}, nil
 	case "touch":
-		return "amc", []string{"--no-create"}
+		return "amc", "dt", []string{"--no-create"}, []string{"--date"}
 	case "mkdir":
-		return "pv", []string{"--parents", "--verbose"}
+		return "pv", "m", []string{"--parents", "--verbose"}, []string{"--mode"}
 	case "rm":
-		return "fdiIrRv", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root"}
+		return "fdiIrRv", "", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root"}, nil
 	case "rmdir":
-		return "v", []string{"--verbose", "--ignore-fail-on-non-empty"}
+		return "v", "", []string{"--verbose", "--ignore-fail-on-non-empty"}, nil
 	case "cp":
-		return "aPfinprRv", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose"}
+		return "aPfinprRv", "", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose"}, nil
 	case "mv":
-		return "finv", []string{"--force", "--interactive", "--no-clobber", "--verbose"}
+		return "finv", "", []string{"--force", "--interactive", "--no-clobber", "--verbose"}, nil
 	default:
-		return "", nil
+		return "", "", nil, nil
 	}
-}
-
-// fileOperands handles options with no arguments and never ignores unknown flags that can change an operation's target.
-func fileOperands(args []shellWord, short string, long []string) ([]shellWord, bool) {
-	return fileOperandsWithShortArgs(args, short, "", long)
 }
 
 // fileOperandsWithShortArgs additionally accepts valued short options in valuedShort
 // (either attached, e.g. -k2,2n / -t: / -L2, or consuming the next argument).
 func fileOperandsWithShortArgs(args []shellWord, short, valuedShort string, long []string) ([]shellWord, bool) {
+	return fileOperandsWithArgs(args, short, valuedShort, long, nil)
+}
+
+// fileOperandsWithArgs additionally accepts valued long options in valuedLong
+// (either inline, e.g. --key=2,2, or consuming the next argument).
+func fileOperandsWithArgs(args []shellWord, short, valuedShort string, long, valuedLong []string) ([]shellWord, bool) {
 	var paths []shellWord
 	options := true
 	for i := 0; i < len(args); i++ {
@@ -70,9 +71,24 @@ func fileOperandsWithShortArgs(args []shellWord, short, valuedShort string, long
 			if word.text == "--" {
 				options = false
 			} else if strings.HasPrefix(word.text, "--") {
-				if !slices.Contains(long, word.text) {
-					return nil, false
+				flag, val, inline := strings.Cut(word.text, "=")
+				if !inline && slices.Contains(long, flag) {
+					continue
 				}
+				if slices.Contains(valuedLong, flag) {
+					if inline {
+						if val == "" {
+							return nil, false
+						}
+						continue
+					}
+					if i+1 >= len(args) || args[i+1].dynamic {
+						return nil, false
+					}
+					i++
+					continue
+				}
+				return nil, false
 			} else {
 				flags := word.text[1:]
 				for j := 0; j < len(flags); j++ {
@@ -195,9 +211,58 @@ func (c *shellCheck) transfer(command string, args, paths []shellWord, state *sh
 	}
 }
 
-// Restrict scripts to printing, deleting or quitting on addressed lines, and slash-delimited substitution without
-// e/w flags. Sed's read/write/execute language is distinct from the outer shell AST.
-var inertSedScript = lazyre.New(`^(?:[0-9$]+(?:,[0-9$]+)?[ \t]*)?(?:[pqd]|s/(?:[^/\\\n]|\\.)*/(?:[^/\\\n]|\\.)*/[gIp0-9]*)$`)
+// Restrict scripts to printing, deleting or quitting on addressed lines, and substitution using a common
+// delimiter (/|#@:,) without e/w flags. Sed's read/write/execute language is distinct from the outer shell AST.
+var sedAddressPrefix = lazyre.New(`^(?:[0-9$]+(?:,[0-9$]+)?[ \t]*)`)
+
+func isInertSedScript(script string) bool {
+	if strings.ContainsAny(script, "\r\n") {
+		return false
+	}
+	s := script
+	if loc := sedAddressPrefix.FindStringIndex(s); loc != nil {
+		s = s[loc[1]:]
+	}
+	if s == "p" || s == "q" || s == "d" {
+		return true
+	}
+	if len(s) < 4 || s[0] != 's' {
+		return false
+	}
+	delim := s[1]
+	if strings.IndexByte("/|#@:,", delim) < 0 {
+		return false
+	}
+	i := 2
+	for range 2 {
+		closed := false
+		for i < len(s) {
+			if s[i] == '\\' {
+				if i+1 >= len(s) {
+					return false
+				}
+				i += 2
+				continue
+			}
+			if s[i] == delim {
+				i++
+				closed = true
+				break
+			}
+			i++
+		}
+		if !closed {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c != 'g' && c != 'i' && c != 'I' && c != 'm' && c != 'M' && c != 'p' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
 
 func (c *shellCheck) sed(args []shellWord, state *shellState) {
 	var scripts, paths []shellWord
@@ -213,27 +278,62 @@ func (c *shellCheck) sed(args []shellWord, state *shellState) {
 			case arg.text == "--":
 				options = false
 				continue
-			case arg.text == "-n" || arg.text == "-E" || arg.text == "-r" || arg.text == "-u":
+			case arg.text == "--quiet" || arg.text == "--silent" || arg.text == "--regexp-extended" || arg.text == "--unbuffered":
 				continue
 			case arg.text == "-e" || arg.text == "--expression":
 				i++
-				if i < len(args) {
-					scripts = append(scripts, args[i])
+				if i >= len(args) {
+					c.refuse("unverified sed arguments", "sed "+arg.text)
+					return
 				}
+				scripts = append(scripts, args[i])
 				continue
-			case strings.HasPrefix(arg.text, "-i") || arg.text == "--in-place":
+			case strings.HasPrefix(arg.text, "--expression="):
+				scripts = append(scripts, shellWord{text: strings.TrimPrefix(arg.text, "--expression=")})
+				continue
+			case arg.text == "--in-place" || strings.HasPrefix(arg.text, "--in-place="):
 				inPlace = true
-				// BSD sed may take a separate empty backup suffix. Only the empty suffix has no second write path.
-				if arg.text == "-i" && i+1 < len(args) && args[i+1].text == "" && !args[i+1].dynamic {
-					i++
-				} else if arg.text != "-i" && arg.text != "--in-place" {
+				if arg.text != "--in-place" && arg.text != "--in-place=" {
 					c.refuse("unverified sed backup path", "sed "+arg.text)
 					return
 				}
 				continue
-			case strings.HasPrefix(arg.text, "-"):
+			case strings.HasPrefix(arg.text, "--"):
 				c.refuse("unverified sed arguments", "sed "+arg.text)
 				return
+			case strings.HasPrefix(arg.text, "-") && len(arg.text) > 1:
+				flags := arg.text[1:]
+				for j := 0; j < len(flags); j++ {
+					switch flags[j] {
+					case 'n', 'E', 'r', 'u':
+					case 'i':
+						inPlace = true
+						if j+1 < len(flags) {
+							c.refuse("unverified sed backup path", "sed "+arg.text)
+							return
+						}
+						// BSD sed may take a separate empty backup suffix. Only the empty suffix has no second write path.
+						if i+1 < len(args) && args[i+1].text == "" && !args[i+1].dynamic {
+							i++
+						}
+					case 'e':
+						if j+1 < len(flags) {
+							scripts = append(scripts, shellWord{text: flags[j+1:]})
+						} else {
+							i++
+							if i >= len(args) {
+								c.refuse("unverified sed arguments", "sed "+arg.text)
+								return
+							}
+							scripts = append(scripts, args[i])
+						}
+						j = len(flags)
+					default:
+						c.refuse("unverified sed arguments", "sed "+arg.text)
+						return
+					}
+				}
+				continue
 			}
 		}
 		if len(scripts) == 0 {
@@ -244,7 +344,7 @@ func (c *shellCheck) sed(args []shellWord, state *shellState) {
 		}
 	}
 	if len(scripts) == 0 || slices.ContainsFunc(scripts, func(script shellWord) bool {
-		return script.dynamic || !inertSedScript.MatchString(script.text)
+		return script.dynamic || !isInertSedScript(script.text)
 	}) {
 		c.refuse("unverified sed script", "sed")
 		return

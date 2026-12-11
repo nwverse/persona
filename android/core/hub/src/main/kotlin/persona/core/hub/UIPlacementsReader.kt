@@ -10,28 +10,34 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.SavedPromptsEvent
 import persona.core.contracts.UIPlacementAccess
+import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
-import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.SocketHello
+import persona.core.contracts.generated.UIPlacementManagerID
 import persona.core.contracts.generated.UIPlacementOwnerKind
 import persona.core.contracts.generated.UIPlacementOwnerRef
 import persona.core.contracts.generated.UIPlacementPatch
@@ -40,17 +46,25 @@ import persona.core.contracts.generated.UIPlacementRejectCode
 import persona.core.contracts.generated.UIPlacementRejection
 import persona.core.contracts.generated.UIPlacementRevision
 
-/** One pairing's public placements. Socket generations fence requests, and the full owner reference keys the cache. */
+/** One pairing's public or assistant-private layout. Each reader owns its own state, invalidations and writes. */
 class UIPlacementsReader internal constructor(
     scope: CoroutineScope,
     private val connection: HubConnection,
-    private val write: suspend (SocketHello, UIPlacementPatch) -> UIPlacementReceipt,
-    private val read: suspend (SocketHello) -> UIPlacementSnapshot?,
+    private val assistant: StateFlow<AssistantManagerChoice.Choice>?,
+    private val write: suspend (SocketHello, UIPlacementOwnerRef, UIPlacementPatch) -> UIPlacementReceipt,
+    private val read: suspend (SocketHello, UIPlacementOwnerRef) -> UIPlacementSnapshot?,
 ) : UIPlacementEditor {
-    constructor(scope: CoroutineScope, connection: OkHttpHubConnection) : this(
-        scope, connection, { socket, patch -> connection.placementRequest(socket, patch) },
-        { socket -> connection.placementRequest<UIPlacementSnapshot>(socket) },
+    constructor(
+        scope: CoroutineScope,
+        connection: OkHttpHubConnection,
+        assistant: StateFlow<AssistantManagerChoice.Choice>? = null,
+    ) : this(
+        scope, connection, assistant,
+        { socket, owner, patch -> connection.placementRequest(socket, owner, patch) },
+        { socket, owner -> connection.placementRequest<UIPlacementSnapshot>(socket, owner) },
     )
+
+    private data class Source(val socket: SocketHello?, val assistant: AssistantManagerChoice.Choice?)
 
     private val cache = mutableMapOf<UIPlacementOwnerRef, UIPlacementSnapshot>()
     private val active = MutableStateFlow<Session?>(null)
@@ -59,31 +73,47 @@ class UIPlacementsReader internal constructor(
 
     init {
         scope.launch {
-            connection.currentHello.collectLatest { socket ->
-                val owner = socket?.hello?.uiPlacementsOwner?.takeIf {
+            val sources = assistant?.let { combine(connection.currentHello, it, ::Source) }
+                ?: connection.currentHello.map { Source(it, null) }
+            sources.collectLatest { source ->
+                if (!source.isCurrent()) return@collectLatest
+                val (socket, choice) = source
+                val publicOwner = socket?.hello?.uiPlacementsOwner?.takeIf {
                     !socket.hello.readOnly && it.kind == UIPlacementOwnerKind.HubPublic &&
                         it.hubScope.isNotBlank() && it.hubScope == socket.hello.hubId && it.managerId.raw.isNotBlank()
                 }
+                val owner = if (choice == null) publicOwner else
+                    choice.hubId?.takeIf { it.isNotBlank() && it == socket?.hello?.hubId }
+                        ?.let { UIPlacementOwnerRef(UIPlacementOwnerKind.AssistantPrivate, it, UIPlacementManagerID(choice.shown)) }
+                // The owner announcement also identifies a Hub with placement routes when its public Manager is offline.
+                val privateRoute = choice != null && publicOwner != null
                 val access = when {
                     socket == null -> UIPlacementAccess.Unavailable
                     socket.hello.readOnly -> UIPlacementAccess.ReadOnly
-                    // New Hubs name the owner even when its Manager cannot currently serve placements.
-                    UIPlacementsFeature !in socket.hello.features ->
-                        if (owner == null) UIPlacementAccess.Unsupported else UIPlacementAccess.Unavailable
+                    UIPlacementsFeature !in socket.hello.features && !privateRoute ->
+                        if (publicOwner == null) UIPlacementAccess.Unsupported else UIPlacementAccess.Unavailable
                     owner == null -> UIPlacementAccess.Unavailable
                     else -> UIPlacementAccess.Loading
                 }
-                editor.value = UIPlacementEditorState(owner?.let(cache::get), access)
+                editor.value = UIPlacementEditorState(owner?.let(cache::get), access, choice)
                 if (socket == null || owner == null || access != UIPlacementAccess.Loading) return@collectLatest
 
                 coroutineScope {
-                    val session = Session(this, socket, owner)
+                    val session = Session(this, socket, owner, source)
                     active.value = session
                     launch(start = CoroutineStart.UNDISPATCHED) {
-                        connection.events.filterIsInstance<UIPlacementsChangedEvent>().collect { event ->
-                            val hint = event.invalidation
-                            if (hint.owner == owner && hint.revision.raw.isNotBlank() && hint.scopes.isNotEmpty()) {
-                                val _ = session.refreshes.trySend(hint.revision)
+                        connection.events.collect { event ->
+                            when (event) {
+                                is UIPlacementsChangedEvent -> {
+                                    val hint = event.invalidation
+                                    if (hint.owner == owner && hint.revision.raw.isNotBlank() && hint.scopes.isNotEmpty()) {
+                                        val _ = session.refreshes.trySend(hint.revision)
+                                    }
+                                }
+                                is SavedPromptsEvent -> if (choice?.owns(event.manager) == true) {
+                                    val _ = session.refreshes.trySend(null)
+                                }
+                                else -> Unit
                             }
                         }
                     }
@@ -100,6 +130,8 @@ class UIPlacementsReader internal constructor(
         }
     }
 
+    private fun Source.isCurrent() = socket == connection.currentHello.value && assistant == this@UIPlacementsReader.assistant?.value
+
     override fun refresh() {
         val session = active.value
         if (session != null) {
@@ -109,9 +141,9 @@ class UIPlacementsReader internal constructor(
         }
     }
 
-    override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult {
+    override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
         val session = active.value ?: return UIPlacementEditResult.Unavailable
-        // An edit survives closing Settings. Switching sockets cancels it and fences off its response.
+        // An edit survives closing Settings. A socket or assistant change retires its request and response.
         return try {
             session.scope.async { session.save(preview, change) }.await()
         } catch (_: CancellationException) {
@@ -124,10 +156,11 @@ class UIPlacementsReader internal constructor(
         val scope: CoroutineScope,
         private val socket: SocketHello,
         private val owner: UIPlacementOwnerRef,
+        private val source: Source,
     ) {
         val refreshes = Channel<UIPlacementRevision?>(Channel.CONFLATED)
         private val requests = Mutex()
-        private val current get() = connection.currentHello.value == socket
+        private val current get() = source.isCurrent()
 
         suspend fun load(hint: UIPlacementRevision?) = requests.withLock {
             if (!current) return@withLock
@@ -137,13 +170,13 @@ class UIPlacementsReader internal constructor(
             readLatest()
         }
 
-        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult = requests.withLock {
+        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult = requests.withLock {
             val shown = state.value
             if (!current || shown.access != UIPlacementAccess.Ready) return@withLock UIPlacementEditResult.Unavailable
             if (shown.snapshot !== preview) return@withLock UIPlacementEditResult.Conflict
             editor.value = shown.copy(access = UIPlacementAccess.Saving)
             val result = try {
-                val receipt = write(socket, change.patch(preview))
+                val receipt = write(socket, owner, change.patch(preview))
                 if (accept(preview.copy(layout = receipt.layout))) UIPlacementEditResult.Saved else UIPlacementEditResult.Failed
             } catch (failure: IOException) {
                 (failure as? HubFailure).layoutEditResult()
@@ -162,8 +195,12 @@ class UIPlacementsReader internal constructor(
 
         private suspend fun readLatest() {
             val loaded = try {
-                read(socket)
-            } catch (_: IOException) {
+                read(socket, owner)
+            } catch (failure: IOException) {
+                if ((failure as? HubFailure)?.status == 404 && current) {
+                    editor.value = UIPlacementEditorState(access = UIPlacementAccess.Unsupported, assistant = source.assistant)
+                    return
+                }
                 null
             } catch (_: SerializationException) {
                 null
@@ -173,8 +210,8 @@ class UIPlacementsReader internal constructor(
 
         private fun accept(loaded: UIPlacementSnapshot?): Boolean {
             if (!current || loaded?.layout?.owner != owner || loaded.layout.revision.raw.isBlank()) return false
-            cache[owner] = loaded
-            editor.value = UIPlacementEditorState(loaded, UIPlacementAccess.Ready)
+            if (source.assistant == null) cache[owner] = loaded
+            editor.value = UIPlacementEditorState(loaded, UIPlacementAccess.Ready, source.assistant)
             return true
         }
 
@@ -198,13 +235,18 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
 
 private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     socket: SocketHello,
+    owner: UIPlacementOwnerRef,
     patch: UIPlacementPatch? = null,
 ): T = withContext(RequestManager("")) {
     val selected = route.value ?: throw HubFailure(HubError.NoNetwork)
     if (currentHello.value != socket) throw HubFailure(HubError.NoNetwork)
     val body = patch?.let { JsonCodec.encodeToString(UIPlacementPatch.serializer(), it).toRequestBody("application/json".toMediaType()) }
+    val path = if (owner.kind == UIPlacementOwnerKind.AssistantPrivate) {
+        HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
+            .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath
+    } else "/api/v1/navigation/placements"
     request(
-        "/api/v1/navigation/placements",
+        path,
         method = if (patch == null) "GET" else "PATCH",
         body = body,
         expectedRoute = selected,

@@ -232,6 +232,7 @@ type InboxAgent struct {
 	// leaves the legacy prompt byte-identical.
 	AutoStartAgent        bool
 	AutoStartDelayMinutes int
+	AutoStartDelaySeconds int
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
@@ -245,10 +246,13 @@ type InboxAgent struct {
 	// HandoffTargets are the eligible existing conversations on this manager (main, leaders, linked task)
 	// that kind "handoff" may propose handing the item to (#13562).
 	HandoffTargets []InboxHandoffTarget
-	Lark           *InboxAgentLark
-	Doc            *InboxAgentDoc
-	Moment         *InboxAgentMoment
-	Mail           *InboxAgentMail
+	// LinkedAgents lists non-deleted ChainAgent sessions already started for this item so kind "agent"
+	// can pass machine and session to continue them with context instead of starting over.
+	LinkedAgents []InboxLinkedAgent
+	Lark         *InboxAgentLark
+	Doc          *InboxAgentDoc
+	Moment       *InboxAgentMoment
+	Mail         *InboxAgentMail
 	// Connector: an item of a connector's (GitHub…).
 	Connector *InboxAgentConnector
 	KB        *KBContext // what the knowledge base knows about the item's chat
@@ -273,6 +277,28 @@ type InboxAgent struct {
 	// (sender metadata without private DM summaries, project progress logs, active/recent tasks
 	// without internal IDs, and earlier same-chat history). Nil leaves the rendered prompt byte-identical.
 	RichContext *InboxAgentRichContext
+}
+
+// EffectiveAutoStartDelaySeconds returns AutoStartDelaySeconds when set, falling back to AutoStartDelayMinutes*60.
+func (a InboxAgent) EffectiveAutoStartDelaySeconds() int {
+	if a.AutoStartDelaySeconds > 0 {
+		return a.AutoStartDelaySeconds
+	}
+	if a.AutoStartDelayMinutes > 0 {
+		return a.AutoStartDelayMinutes * 60
+	}
+	return 0
+}
+
+// AutoStartDelayIsWholeMinutes reports whether the effective auto-start delay is a positive exact multiple of 60 seconds.
+func (a InboxAgent) AutoStartDelayIsWholeMinutes() bool {
+	s := a.EffectiveAutoStartDelaySeconds()
+	return s > 0 && s%60 == 0
+}
+
+// AutoStartDelayDisplayMinutes returns the effective auto-start delay in whole minutes.
+func (a InboxAgent) AutoStartDelayDisplayMinutes() int {
+	return a.EffectiveAutoStartDelaySeconds() / 60
 }
 
 // InboxAgentRichContext holds bounded, privacy-filtered local context for the automatic Inbox AI twin
@@ -307,6 +333,13 @@ type InboxHandoffTarget struct {
 	Machine string
 	Session string
 	Role    string // main | leader | task
+	Title   string
+}
+
+// InboxLinkedAgent is a previously linked ChainAgent session on the current item listed in inbox/agent.
+type InboxLinkedAgent struct {
+	Machine string
+	Session string
 	Title   string
 }
 
@@ -396,6 +429,7 @@ type InboxHandlingNote struct {
 	Next             string // the next step to consider on a due check
 	Checks           int    // the consecutive due check's number, starting at 1
 	Machine, Session string
+	Continued        bool   // true when NoteAgentStarted reports continuing an existing Agent via agent_send
 	TaskID           string // linked task id for NoteTaskEvent
 	Handoff          bool   // the note goes to a conversation the event was handed to (wrapped by inbox/handoff_note)
 }

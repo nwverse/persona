@@ -33,6 +33,7 @@ import org.junit.Test
 import persona.core.contracts.Endpoint
 import persona.core.contracts.Hello
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.SavedPromptsEvent
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.ServerEventSerializer
 import persona.core.contracts.UIPlacementAccess
@@ -41,6 +42,7 @@ import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.RequestManager
@@ -70,8 +72,8 @@ class UIPlacementsReaderTest {
         val connection = TestConnection()
         val reads = mutableListOf<SocketHello>()
         var response: UIPlacementSnapshot? = null
-        val reader = UIPlacementsReader(backgroundScope, connection, { _, _ -> error("Unexpected PATCH") }) {
-            reads.add(it)
+        val reader = UIPlacementsReader(backgroundScope, connection, null, { _, _, _ -> error("Unexpected PATCH") }) { socket, _ ->
+            reads.add(socket)
             response
         }
         assertNull(reader.state.value.snapshot)
@@ -116,7 +118,7 @@ class UIPlacementsReaderTest {
         val reads = mutableListOf<Long>()
         val firstRead = CompletableDeferred<UIPlacementSnapshot>()
         val oldRead = CompletableDeferred<UIPlacementSnapshot>()
-        val reader = UIPlacementsReader(backgroundScope, connection, { _, _ -> error("Unexpected PATCH") }) { socket ->
+        val reader = UIPlacementsReader(backgroundScope, connection, null, { _, _, _ -> error("Unexpected PATCH") }) { socket, _ ->
             reads.add(socket.generation)
             when {
                 reads.size == 1 -> firstRead.await()
@@ -154,10 +156,10 @@ class UIPlacementsReaderTest {
         val receipts = Channel<UIPlacementReceipt>(Channel.UNLIMITED)
         val writes = mutableListOf<UIPlacementPatch>()
         val secondOwner = owner.copy(managerId = UIPlacementManagerID("second-owner"))
-        val reader = UIPlacementsReader(backgroundScope, connection, { _, patch ->
+        val reader = UIPlacementsReader(backgroundScope, connection, null, { _, _, patch ->
             writes.add(patch)
             withContext(NonCancellable) { receipts.receive() }
-        }) { socket -> layout(requireNotNull(socket.hello.uiPlacementsOwner), "fresh") }
+        }) { _, target -> layout(target, "fresh") }
 
         connection.announce(1, owner)
         runCurrent()
@@ -269,6 +271,17 @@ class UIPlacementsReaderTest {
         assertEquals(UIPlacementRevision("back-online"), ready().layout.revision)
     }
 
+    @Test fun a404OnThePublicRouteDropsTheCachedPreviewAndBlocksEdits() = withHub {
+        request("GET")
+        val previous = ready()
+        getReply.set(MockResponse().setResponseCode(404))
+        reader.refresh()
+        request("GET")
+        assertNull(reader.state.first { it.access == UIPlacementAccess.Unsupported }.snapshot)
+        assertEquals(UIPlacementEditResult.Unavailable, reader.edit(previous, visibilityEdit()))
+        assertNoRequests()
+    }
+
     @Test fun historicalHubDoesNotReceivePlacementRequests() = withHub(capable = false) {
         val state = reader.state.first { it.access == UIPlacementAccess.Unsupported }
         assertNull(state.snapshot)
@@ -276,13 +289,132 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
-    private fun withHub(capable: Boolean = true, block: suspend LiveHub.() -> Unit) = runBlocking(RequestManager("shown-assistant")) {
+    @Test fun privateReadsRetireAcrossASwitchAndSwitchBackEvenIfBothPicksConflate() = runTest {
+        val connection = TestConnection()
+        val selected = AssistantManagerChoice
+        selected.choose("test-hub", "first", "default")
+        try {
+            val late = CompletableDeferred<UIPlacementSnapshot>()
+            val reads = mutableListOf<UIPlacementOwnerRef>()
+            val cancelled = mutableListOf<UIPlacementOwnerRef>()
+            val reader = UIPlacementsReader(backgroundScope, connection, selected.current, { _, _, _ -> error("Unexpected PATCH") }) { _, target ->
+                reads += target
+                when {
+                    reads.size == 1 -> withContext(NonCancellable) { late.await() }
+                    reads.size == 3 -> try {
+                        CompletableDeferred<UIPlacementSnapshot>().await()
+                    } finally {
+                        cancelled += target
+                    }
+                    else -> layout(target, "fresh-${reads.size}")
+                }
+            }
+            connection.announce(1, owner)
+            runCurrent()
+            val first = privateOwner("first")
+            val second = privateOwner("second")
+            assertEquals(listOf(first), reads)
+            val initial = selected.current.value.generation
+            selected.pick("second")
+            selected.pick("first")
+            assertTrue(selected.current.value.generation > initial)
+            late.complete(layout(first, "stale"))
+            runCurrent()
+            assertEquals(listOf(first, first), reads)
+            assertEquals(layout(first, "fresh-2"), reader.state.value.snapshot)
+            assertEquals(selected.current.value, reader.state.value.assistant)
+
+            connection.events.emit(SavedPromptsEvent("second"))
+            connection.events.emit(change(owner, "public"))
+            runCurrent()
+            assertEquals(2, reads.size)
+            connection.events.emit(SavedPromptsEvent("first"))
+            runCurrent()
+            assertEquals(listOf(first, first, first), reads)
+
+            selected.pick("second")
+            runCurrent()
+            assertEquals(listOf(first), cancelled)
+            assertEquals(layout(second, "fresh-4"), reader.state.value.snapshot)
+        } finally {
+            selected.reset()
+        }
+    }
+
+    @Test fun switchingAssistantCancelsTheEditAndLeavesTheNewAssistantUntouched() = runTest {
+        val connection = TestConnection()
+        val selection = MutableStateFlow(AssistantManagerChoice.Choice("test-hub", "first"))
+        val receipt = CompletableDeferred<UIPlacementReceipt>()
+        val sent = mutableListOf<UIPlacementOwnerRef>()
+        val reader = UIPlacementsReader(backgroundScope, connection, selection, { _, owner, patch ->
+            assertEquals(owner, patch.owner)
+            sent += owner
+            withContext(NonCancellable) { receipt.await() }
+        }) { _, owner -> layout(owner, "current") }
+        connection.announce(1, owner)
+        runCurrent()
+        val stale = requireNotNull(reader.state.value.snapshot)
+        val saving = async { reader.edit(stale, promptEdit()) }
+        runCurrent()
+        assertEquals(UIPlacementAccess.Saving, reader.state.value.access)
+        selection.value = selection.value.copy(manager = "second", generation = 1)
+        receipt.complete(UIPlacementReceipt(layout(privateOwner("first"), "late").layout))
+        runCurrent()
+        assertEquals(UIPlacementEditResult.Unavailable, saving.await())
+        assertEquals(layout(privateOwner("second"), "current"), reader.state.value.snapshot)
+        assertEquals(UIPlacementEditResult.Conflict, reader.edit(stale, promptEdit()))
+        assertEquals(listOf(privateOwner("first")), sent)
+    }
+
+    @Test fun privateRouteCanWriteWithoutThePublicManagerAndRereadsOnceOnConflict() =
+        withHub(capable = false, privateManager = "work", announceOwner = true) {
+            request("GET")
+            val preview = ready()
+            val edit = promptEdit()
+            patchReply.set(MockResponse().setResponseCode(409))
+            getReply.set(MockResponse().setBody(body(responseOwner, "current")))
+            assertEquals(UIPlacementEditResult.Conflict, reader.edit(preview, edit))
+            val patch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
+            assertEquals(responseOwner, patch.owner)
+            assertEquals(preview.layout.revision, patch.revision)
+            val adopt = patch.operations[0] as UIPlacementAdoptRecommendation
+            assertEquals(preview.recommendation.digest, adopt.recommendationDigest)
+            assertEquals(edit.target, adopt.confirmed.single().target)
+            val set = patch.operations[1] as UIPlacementSetVisibility
+            assertEquals("android:compact", set.target.scope.raw)
+            assertEquals("saved-prompt/fill_draft/one", set.target.id?.raw)
+            request("GET")
+            assertEquals(layout(responseOwner, "current"), ready())
+            assertNoRequests()
+
+            patchReply.set(MockResponse().setResponseCode(503))
+            assertEquals(UIPlacementEditResult.Unavailable, reader.edit(ready(), edit))
+            request("PATCH")
+            assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
+            assertEquals(UIPlacementEditResult.Unavailable, reader.edit(requireNotNull(reader.state.value.snapshot), edit))
+            assertNoRequests()
+        }
+
+    @Test fun privateLayoutOnAnOldHubIsReadOnlyAndDoesNotProbeTheRoute() = withHub(capable = false, privateManager = "work") {
+        assertNull(reader.state.first { it.access == UIPlacementAccess.Unsupported }.snapshot)
+        assertEquals(UIPlacementEditResult.Unavailable, reader.edit(layout(responseOwner, "unused"), promptEdit()))
+        assertNoRequests()
+    }
+
+    private fun withHub(
+        capable: Boolean = true,
+        privateManager: String? = null,
+        announceOwner: Boolean = capable,
+        block: suspend LiveHub.() -> Unit,
+    ) = runBlocking(RequestManager("shown-assistant")) {
         val requests = Channel<RecordedRequest>(Channel.UNLIMITED)
         val sockets = Channel<WebSocket>(Channel.UNLIMITED)
-        val getReply = AtomicReference(MockResponse().setBody(body(owner, "initial")))
+        val responseOwner = privateManager?.let(::privateOwner) ?: owner
+        val path = privateManager?.let { "/api/v1/managers/$it/navigation/placements" } ?: "/api/v1/navigation/placements"
+        val getReply = AtomicReference(MockResponse().setBody(body(responseOwner, "initial")))
         val patchReply = AtomicReference(MockResponse().setResponseCode(500))
         val features = if (capable) """["ui_placements_v1"]""" else "[]"
-        val ownerField = if (capable) ""","ui_placements_owner":${ownerJson(owner)}""" else ""
+        val ownerField = if (announceOwner) ""","ui_placements_owner":${ownerJson(owner)}""" else ""
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
@@ -295,7 +427,7 @@ class UIPlacementsReaderTest {
                             }
                         }
                     })
-                    "/api/v1/navigation/placements" -> {
+                    path -> {
                         val _ = requests.trySend(request)
                         if (request.method == "PATCH") patchReply.get() else getReply.get()
                     }
@@ -310,9 +442,10 @@ class UIPlacementsReaderTest {
             ).use { connection ->
                 val scope = CoroutineScope(coroutineContext + SupervisorJob())
                 try {
-                    val reader = UIPlacementsReader(scope, connection)
+                    val selection = privateManager?.let { MutableStateFlow(AssistantManagerChoice.Choice("test-hub", it)) }
+                    val reader = UIPlacementsReader(scope, connection, selection)
                     withTimeout(10_000) {
-                        LiveHub(reader, sockets.receive(), requests, getReply, patchReply).block()
+                        LiveHub(reader, sockets.receive(), requests, getReply, patchReply, path, responseOwner).block()
                     }
                 } finally {
                     scope.cancel()
@@ -327,10 +460,12 @@ class UIPlacementsReaderTest {
         private val requests: Channel<RecordedRequest>,
         val getReply: AtomicReference<MockResponse>,
         val patchReply: AtomicReference<MockResponse>,
+        private val path: String,
+        val responseOwner: UIPlacementOwnerRef,
     ) {
         suspend fun request(method: String): RecordedRequest = requests.receive().also {
             assertEquals(method, it.method)
-            assertEquals("/api/v1/navigation/placements", it.path)
+            assertEquals(path, it.path)
             assertNull(it.getHeader("X-Persona-Manager"))
         }
 
@@ -347,6 +482,16 @@ class UIPlacementsReaderTest {
         UIPlacementTarget(UIPlacementScope("android:regular"), UIPlacementRegionID("core/conversation.header"), UIPlacementID("core/conversation.find")),
         UIPlacementVisibility.Pinned,
         adoptBinding,
+    )
+
+    private fun privateOwner(manager: String) =
+        UIPlacementOwnerRef(UIPlacementOwnerKind.AssistantPrivate, owner.hubScope, UIPlacementManagerID(manager))
+
+    private fun promptEdit() = UIPlacementVisibilityEdit(
+        UIPlacementTarget(UIPlacementScope("android:compact"), UIPlacementRegionID("core/composer.saved-prompts"),
+            UIPlacementID("saved-prompt/fill_draft/one")),
+        UIPlacementVisibility.Pinned,
+        adoptBinding = true,
     )
 
     private fun receipt(revision: String) = MockResponse().setBody(

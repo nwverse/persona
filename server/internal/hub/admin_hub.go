@@ -154,6 +154,7 @@ func (h *Hub) adminReload() error {
 }
 
 func (h *Hub) adminHubRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/admin/managers", h.getAdminManagers)
 	mux.HandleFunc("GET /api/v1/admin/overview", func(w http.ResponseWriter, r *http.Request) {
 		total, online := 0, 0
 		for _, m := range h.machineList() {

@@ -601,7 +601,8 @@ export const SegmentView = memo(function SegmentView({
     [own, nesting, placed],
   );
   const turnStart = seg.user?.ts ?? seg.start;
-  // one plan card per exchange, where its latest list was written (cindy); the other updates are rows
+  // one plan card per exchange, where its latest list was written (cindy); the other updates are rows. A call's card
+  // draws the plan the hub sent with it (work-groups.ts stepPlan)
   const plan = useMemo(() => planCardStep(steps), [steps]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>

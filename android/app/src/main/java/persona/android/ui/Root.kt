@@ -777,9 +777,18 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val appContext = LocalContext.current.applicationContext
     val moduleSettingsPages = remember(hubFeatures) { persona.android.Modules.carried.settingsPages(hubFeatures) }
     val modulePlaces = remember(modules) { modules.flatMap { it.places }.toSet() }
+    // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
+    // free-form windows, rotation and folding all just recompose this.
+    val adaptive = currentWindowAdaptiveInfo().let { real -> shell.posture.value?.let { pretendFold(real, it, windowSize) } ?: real }
+    val expanded = adaptive.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
+    val hinge = adaptive.windowPosture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
+    val windowLayout = WindowLayout(expanded = expanded, tabletop = adaptive.windowPosture.isTabletop && hinge != null,
+        hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f, regular = regular)
     CompositionLocalProvider(persona.core.moduleapi.LocalModuleActions provides moduleActions,
         persona.core.moduleapi.LocalModuleSettingsPages provides moduleSettingsPages,
-        persona.core.moduleapi.LocalModulePlaces provides modulePlaces) {
+        persona.core.moduleapi.LocalModulePlaces provides modulePlaces,
+        LocalWindowLayout provides windowLayout,
+        persona.core.moduleapi.LocalUIPlacementState provides services.uiPlacements?.state) {
     ShellLinkHost(session, navigator, shell.feedback) {
         val uriHandler = LocalUriHandler.current
         // Each page shows the connection state in its own title, so the shell adds no banner above it.
@@ -804,13 +813,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             showWorkspaceBoard = session.demo == null,
         )
         val organizerPages = shellTasksRouting(currentAssistant, hubFeatures, session).let { r -> shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null, tasksSplit = true, showPersonalTodos = r.personalTodosAvailable) }
-        // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
-        // free-form windows, rotation and folding all just recompose this.
-        val adaptive = currentWindowAdaptiveInfo().let { real -> shell.posture.value?.let { pretendFold(real, it, windowSize) } ?: real }
-        val expanded = adaptive.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
-        val hinge = adaptive.windowPosture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
-        val windowLayout = WindowLayout(expanded = expanded, tabletop = adaptive.windowPosture.isTabletop && hinge != null,
-            hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f, regular = regular)
         // Zero size is not compact: the first frame can be unmeasured, and a place route then stays pending.
         SideEffect { window.noteSize(windowWidth.value, windowHeight.value) }
         // Once, from the restored visible stack. A saved flag would skip this after process death, because
@@ -1317,7 +1319,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         // shell keeps clear of them, while the background still runs under them (2026-11-02, the old app's shell did so).
         val sideRoom = sideLeft > 0 || sideRight > 0
         val stackEvidence = assistantStackEvidence(visible, selected)
-        CompositionLocalProvider(LocalAmbience provides ambience, LocalWindowLayout provides windowLayout, LocalLargeWindowInput provides regular,
+        CompositionLocalProvider(LocalAmbience provides ambience, LocalLargeWindowInput provides regular,
             LocalInboxItemPages provides inboxItemPages,
             LocalInboxTriageSetup provides triageSetup, LocalAssistantSidebarHost provides sidebar,
             LocalSidebarUsage provides sidebarUsage.takeIf { merged && session.machines != null }) {

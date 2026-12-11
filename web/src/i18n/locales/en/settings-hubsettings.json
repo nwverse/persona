@@ -87,6 +87,7 @@
   "update_now": "Update now",
   "confirm_body": "This won't wait for them to finish: anything waiting on the Persona server is interrupted (the assistant's current turn, file uploads, terminal connections). Agents in your computers' terminals aren't affected and reconnect once the Persona server is back.",
   "update_now_ellipsis": "Update now…",
+  "busy_open": "Open conversation: {title}",
   "copy": "Copy",
   "copied": "Copied",
   "nodes": "Persona on your computers",
