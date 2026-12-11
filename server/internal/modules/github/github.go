@@ -359,6 +359,7 @@ var (
 
 // Run checks the sign-in now and then until ctx ends: again soon while it fails, and when the machine connects.
 func (c *Connector) Run(ctx context.Context) {
+	defer c.client.CloseIdleConnections()
 	for {
 		c.check(ctx)
 		wait := checkOK

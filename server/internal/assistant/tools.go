@@ -121,8 +121,12 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if err != nil {
 		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 	}
-	ctx, record := s.fleet.telemetry.BeginTool(ctx, scene, call.Name, false)
+	ctx, record := s.fleet.telemetry.BeginTool(ctx, scene, call.Name)
 	defer func() { record(ret) }()
+	call.Name, call.Arguments, err = toolfold.AdaptSOTACall(call.Name, call.Arguments)
+	if err != nil {
+		return proto.TextResult(err.Error(), true)
+	}
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
@@ -394,7 +398,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		notifID := "ntf_" + randomHex(8)
 		suppressWake := s.inDeliveryFollowupTurn(self)
 		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass,
+			ScheduledBriefing: s.schedule().ScheduledBriefingTurn(ctx, machine, self)})
 		if err != nil {
 			return "", err
 		}
@@ -485,6 +490,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		if name == "schedule_routine" {
+			if s.sotaToolSurfaceOn(ctx) && s.toolFoldingScene(ctx, machine, self, true, s.isGuest(ctx, machine, self), nil) == toolfold.SceneMain {
+				return s.schedule().ToolSOTARoutine(ctx, machine, self, args, s.toolVisibilityDecision(ctx, machine, self, false).Allows("schedule_followup"))
+			}
 			return s.schedule().ToolScheduleRoutine(ctx, machine, self, args)
 		}
 		return s.schedule().ToolScheduleFollowup(ctx, machine, self, args)
@@ -1509,7 +1517,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		finish := func(receipt string) string {
 			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, res.Session.SessionID))
 		}
-		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt) // an inbox event's conversation: its chain
+		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)

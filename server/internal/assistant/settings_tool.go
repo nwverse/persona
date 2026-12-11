@@ -266,6 +266,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setApprovalMirrorMain},
 		s.offByDefaultBoolSetting(approvalPlainExplainKey, "assistant-settings_tool.change_approval_plain_explain", getSet,
 			func(v *Settings) **bool { return &v.ApprovalPlainExplain }),
+		sidebarDerivedNavSetting(s, getSet),
 		{Setting: settings.ManagerEntry(settings.PromptWorkerSlimKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.promptWorkerSlimOn(ctx)), nil },
 			set: s.setPromptWorkerSlim},
@@ -318,6 +319,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(settings.CapabilityUsageKey, []string{"get"}), get: func(ctx context.Context) (string, error) {
 			return s.fleet.telemetry.WeeklyUsageForSettings(ctx, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) }, s.capabilitySensitivity)
 		}},
+		{Setting: settings.ManagerEntry(settings.ToolSurfaceKey, getSet), get: func(ctx context.Context) (string, error) {
+			return string(reversibleSettingJSON(s.ToolSurfaceStatus(ctx))), nil
+		}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			return adaptSettingsChange(settings.SetToolSurface(ctx, raw, s))
+		}, cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.tool_surface_title") }},
 		{Setting: settings.ManagerEntry(settings.ModelLedBundleKey, []string{"get"}),
 			get: func(ctx context.Context) (string, error) {
 				snap, err := s.readModelLedBundleSnapshot(ctx)
@@ -1230,6 +1236,43 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 			customSave: applyFn,
 		},
 	}, nil
+}
+
+func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
+	base := s.offByDefaultBoolSetting("assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions,
+		func(v *Settings) **bool { return &v.SidebarDerivedNav })
+	origSet := base.set
+	base.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+		ch, err := origSet(ctx, raw)
+		if err != nil || ch == nil || ch.apply == nil {
+			return ch, err
+		}
+		origApply := ch.apply
+		ch.apply = func(ctx context.Context) (string, error) {
+			out, err := origApply(ctx)
+			if err == nil {
+				broadcastSettingsChanged(ctx, s)
+			}
+			return out, err
+		}
+		if ch.reversible != nil {
+			origAfter := ch.reversible.afterSave
+			ch.reversible.afterSave = func(ctx context.Context) {
+				if origAfter != nil {
+					origAfter(ctx)
+				}
+				broadcastSettingsChanged(ctx, s)
+			}
+		}
+		return ch, nil
+	}
+	return base
+}
+
+func broadcastSettingsChanged(ctx context.Context, s *Service) {
+	s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
+		Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),
+	})
 }
 
 // setBoolSetting changes one of the assistant's on/off settings: v is the new value, current reads it, unchanged is

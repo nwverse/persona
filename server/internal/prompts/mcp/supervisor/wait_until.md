@@ -8,6 +8,7 @@ Wait for CI, releases, approvals or batch jobs on your own task, then end the tu
     "reason": {"type": "string", "minLength": 1, "maxLength": 200, "description": "What external result is awaited, in one sentence."},
     "until": {"type": "string", "description": "Duration or RFC3339; default 2h, range 1m–30d."},
     "target": {"type": "string", "maxLength": 200, "description": "Optional name of the person, system or object being awaited."},
+    "recheck_url_if_approval_required": {"type": "string", "description": "Job URL for timed recheck if watch needs approval. Give target and until."},
     "watch": {
       "type": "object",
       "description": "A read-only command observation. Its first changed result establishes the baseline; match and exit_code=0 require a successful command.",

@@ -115,8 +115,8 @@ import (
 // Guarding Antigravity ACP stdout/nativeRequest against JSON null/non-object payloads and rejecting stale _start() after stop/process replacement add 107 B (308,409 B -> 308,516 B).
 // Hardening opencode companion & plugin assistant isMemoryWrite with symlink/namei/multi-resource/allowlisted-rawInput/diff/metadata containment (opencode/lib/memory-write.js) adds 2,064 B (308,516 B -> 310,580 B).
 // Persona-owned prepared identity persistence, scoped marker validation, lazy restoration and fail-closed
-// supervision-policy recovery (#17348) measured 310,620 B against the 308,516 B ACP main: +2,104 B.
-// Its Antigravity part is unchanged by the separately packed OpenCode change above, giving a 312,684 B union.
+// supervision-policy recovery (#17348) grew the packed size; its Antigravity part is unchanged by the separately
+// packed OpenCode change above, so the two additions are counted independently.
 // Fixing Antigravity supervision policy >24KB early-newline split fallback and hardening policyRoot/session/file symlink + O_NOFOLLOW checks add 337 B (312,684 B -> 313,021 B).
 // Hardening Paseo read-only (plan) start and takeover (withholding initialPrompt until verified, active-receiver resolution, pre-mutation pendingReadonly eviction, 0..callWait op/send coordination, and zombie inFlight cleanup) adds 2,516 B (313,021 B -> 315,537 B).
 // Refreshing expired native Antigravity OAuth through bounded ACP authentication (#17537) brought main to 317,692 B (+2,155 B); Antigravity readNativeError reload-on-not_found, fail-fast permanent loss, and non-API local notice / timeout formatting (#17577) add 271 B (317,692 B -> 317,963 B).
@@ -477,7 +477,22 @@ func TestDistBudget(t *testing.T) {
 	// Packing runtime packages without their JavaScript comments (`jscomments.go`, #28442) brings them from 498,877 B
 	// to 437,677 B (Go 1.27.3, after merging 6c5e4e8bc5). This lowers the budget; it does not loosen it: 440,000 B is
 	// 58,903 B under the 498,903 B before it and leaves 2,323 B (about 0.5 %) for toolchain drift and concurrent merges.
-	const budget = 440_000
+	// Skipping text-edit Target snippet keys in Inbox path checks in `integrations/antigravity/lib/inbox-policy.js`
+	// (#29182) adds 112 B packed (439,999 B -> 440,111 B).
+	// Embedding persona-kiro-runtime so the node can supervise the Kiro CLI companion when kiro-cli is installed
+	// (#28619: kiro/package.json, companion.mjs and lib/*.js, without tests or the README; the shared runtime-sdk blob
+	// is reused) adds 12,663 B packed, with comments stripped (440,111 B -> 452,774 B, measured after merging
+	// e29baf8074). The node starts this companion itself, as it does opencode's, so its code has to ship.
+	// The OpenCode 2.x ACP startup/permission-ask fix (#29327) grows the packed acp.js and companion.js lib files
+	// (its test files are not packed) by 774 B (452,774 B -> 453,548 B), measured at main tip 365fe8f78a with the
+	// releasecheck tag and the module-pinned Go toolchain (issue #29350).
+	// Main at 296342a39 measured 453,936 B after later runtime merges, and #29416 adds 58 B. Preserving a
+	// current_mode_update observed during an explicit set_mode request adds 95 B packed; the union measures
+	// 454,089 B after merging main b71868653. Raise the ceiling to that size rather than weakening the check.
+	// Counting a Swarm coordinator's running workers as live work for the agy prompt watchdog and the stalled-worker
+	// replacement in `integrations/antigravity/lib/runtime.js` (#29258) adds 441 B packed (454,089 B -> 454,530 B),
+	// measured after merging main 0ec0fb6d02.
+	const budget = 454_530
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -1,4 +1,29 @@
-Without a task, `at` wakes a model once to recheck. On tasks prefer model-free hub watches for CI/releases/approvals/jobs. Avoid Monitor/sleep polling; Monitor only <=10m, changes-only. Wakes reset hops <=1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, >=5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.
+{{if .Sota}}Schedule one wake without a task; matching replies wake early. On tasks prefer model-free hub watches. Discover schedule_routine for repetition or overrides.
+
+```json
+{
+  "type": "object",
+  "required": ["at", "prompt"],
+  "properties": {
+    "at": {"type": "string", "description": "RFC3339 or 30m/2h/1d."},
+    "prompt": {"type": "string"},
+    "title": {"type": "string"},
+    "wake_on": {
+      "type": "object",
+      "required": ["source", "chat"],
+      "properties": {
+        "source": {"type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"]},
+        "chat": {"type": "string"},
+        "thread": {"type": "string"},
+        "from": {"type": "array", "items": {"type": "string"}, "description": "Senders; required for groups."}
+      }
+    },
+    "push": {"type": "string", "enum": ["every", "asked"], "description": "Defaults to every."},
+    "user_requested": {"type": "boolean", "description": "User asked this turn (verified)."}
+  },
+  "additionalProperties": false
+}
+```{{else}}Without a task, `at` wakes a model once to recheck. On tasks prefer model-free hub watches for CI/releases/approvals/jobs. Avoid Monitor/sleep polling; Monitor only <=10m, changes-only. Wakes reset hops <=1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, >=5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.
 
 Inherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.
 
@@ -35,6 +60,7 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
     "prompt": {
       "type": "string"
     },
+    "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 16, "description": "Trim; dedupe in order; omit=keep, []=clear." },
     "title": {
       "type": "string"
     },
@@ -44,7 +70,7 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
       "description": "one-off: wake on a chat reply, else at `at`",
       "required": ["source", "chat"],
       "properties": {
-        "source": { "type": "string", "enum": ["lark", "larkx", "larkcli"] },
+        "source": { "type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"] },
         "chat": { "type": "string" },
         "thread": { "type": "string", "description": "larkcli topic id" },
         "from": {
@@ -57,7 +83,7 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "asked = watches only (recurring default); every = push each run (one-shot default); omit keeps"
+      "description": "asked=watches only (recurring default); every=push/run (one-shot default); omit=keep"
     },
     "inbox": {
       "type": "string",
@@ -71,11 +97,11 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
     },
     "inbox_folder": {
       "type": "string",
-      "description": "folder, e.g. Work/Briefs (\"\"=default; omit=keep)"
+      "description": "folder (\"\"=default; omit=keep)"
     },
     "delivery": {
       "type": "object",
-      "description": "Feishu thread anchor for result (ids from context); omit=DM",
+      "description": "Feishu result thread (ids from context); omit=DM",
       "required": ["channel", "chat_id", "thread_id"],
       "properties": {
         "channel": { "type": "string", "enum": ["feishu"] },
@@ -94,7 +120,7 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
     },
     "model": {
       "type": "string",
-      "description": "model id; \"\"=default, omit=keep"
+      "description": "\"\"=default; omit=keep"
     },
     "effort": {
       "type": "string",
@@ -102,4 +128,4 @@ Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). P
     }
   }
 }
-```
+```{{end}}

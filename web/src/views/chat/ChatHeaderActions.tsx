@@ -1,7 +1,103 @@
-import { IconButton } from "../../ui/atoms";
+import { cx, IconButton } from "../../ui/atoms";
+import { Icon } from "../../ui/icons";
 import type { ChatHeaderAction } from "./conversation-header-placements";
 
-/** The managed toolbar slot. Its host supplies the resolved action and handles selection. */
-export function ChatHeaderActions({ action }: { action: ChatHeaderAction | undefined }) {
-  return action && <IconButton icon={action.icon} label={action.label} pressed={action.checked} onClick={action.onSelect} />;
+function ChatHeaderActionItem({ action }: { action: ChatHeaderAction }) {
+  if (action.overviewTrigger) {
+    return (
+      /* ui-placement-ok: renders projected core/conversation.header actions */
+      <button
+        type="button"
+        data-session-overview-trigger
+        data-ui-placement={action.key}
+        aria-label={action.label}
+        aria-pressed={action.pressed}
+        aria-description={action.ariaDescription}
+        aria-controls={action.ariaControls}
+        title={action.title === null ? undefined : (action.title ?? action.label)}
+        disabled={action.disabled}
+        onClick={action.onSelect}
+        className={cx(
+          "touch-hit relative flex size-7 shrink-0 items-center justify-center rounded-control transition-colors hover:bg-hover hover:text-ink disabled:opacity-40",
+          action.pressed ? "bg-hover text-ink" : "text-ink-3",
+          action.className,
+        )}
+      >
+        <Icon name={action.icon} size={15} />
+        {action.badgeCount !== undefined && action.badgeCount > 0 && !action.pressed && (
+          <span
+            aria-hidden
+            data-background-count
+            className="pointer-events-none absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-field px-1 text-submeta leading-none font-semibold text-ink-2 tabular-nums ring-2 ring-page"
+          >
+            {action.badgeCount}
+          </span>
+        )}
+      </button>
+    );
+  }
+
+  const button = (
+    /* ui-placement-ok: renders projected core/conversation.header actions */
+    <IconButton
+      icon={action.icon}
+      label={action.label}
+      title={action.title}
+      pressed={action.pressed}
+      active={action.active}
+      disabled={action.disabled}
+      testId={action.testId}
+      className={cx(action.className, action.danger && "hover:text-red")}
+      onClick={action.onSelect}
+    />
+  );
+
+  if (action.tooltip) {
+    return (
+      <span className="relative flex shrink-0" data-ui-placement={action.key}>
+        {button}
+        <span
+          aria-hidden
+          data-testid={action.tooltip.testId}
+          className="pointer-events-none invisible absolute top-full right-0 z-30 mt-1 w-max max-w-60 rounded-control border border-tooltip-border bg-tooltip-bg px-2.5 py-1.5 text-xs leading-snug text-tooltip-fg shadow-overlay transition-[visibility] peer-hover/locate:visible peer-hover/locate:delay-300 peer-focus-visible/locate:visible"
+        >
+          {action.tooltip.text}
+        </span>
+      </span>
+    );
+  }
+
+  if (action.attentionDot) {
+    return (
+      <span className="relative flex shrink-0" data-ui-placement={action.key} title={action.attentionDot.title}>
+        {button}
+        <span
+          aria-hidden
+          data-terminal-waits={action.attentionDot.terminalWaits || undefined}
+          className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs"
+        />
+      </span>
+    );
+  }
+
+  return button;
+}
+
+/** The managed toolbar slot for core/conversation.header. Its host supplies resolved actions and handles selection. */
+export function ChatHeaderActions({
+  action,
+  actions,
+}: {
+  action?: ChatHeaderAction;
+  actions?: readonly ChatHeaderAction[];
+}) {
+  const list = actions ?? (action ? [action] : []);
+  if (list.length === 0) return null;
+  return (
+    <>
+      {list.map((item) => (
+        <ChatHeaderActionItem key={item.key} action={item} />
+      ))}
+    </>
+  );
 }

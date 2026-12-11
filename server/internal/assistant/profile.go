@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -132,20 +133,21 @@ type Settings struct {
 	// MainAutoCompactTurnEnd is opt-in (nil is off, preserving existing settle delay and relay queue behavior):
 	// when true alongside idle_auto_compact, an over-threshold main conversation compacts shortly after turn end
 	// and ahead of preemptible unattended supervision wakes.
-	MainAutoCompactTurnEnd    *bool `json:"main_auto_compact_turn_end,omitempty"`
-	IdleAutoRotate            *bool `json:"idle_auto_rotate,omitempty"`
-	IdleAutoRotateMinutes     *int  `json:"idle_auto_rotate_minutes,omitempty"`
-	IdleAutoRotateTurns       *int  `json:"idle_auto_rotate_turns,omitempty"`
-	IdleAutoRotateDays        *int  `json:"idle_auto_rotate_days,omitempty"`
-	AgyIdleAutoCompact        *bool `json:"agy_idle_auto_compact,omitempty"`
-	AgyIdleAutoCompactMinutes *int  `json:"agy_idle_auto_compact_minutes,omitempty"`
-	AgyIdleAutoCompactTokens  *int  `json:"agy_idle_auto_compact_tokens,omitempty"`
-	CacheKeepalive            *bool `json:"cache_keepalive,omitempty"`
-	CacheKeepaliveMinutes     *int  `json:"cache_keepalive_minutes,omitempty"`
-	CacheKeepaliveMax         *int  `json:"cache_keepalive_max,omitempty"`
-	IdleReleaseMinutes        *int  `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
+	MainAutoCompactTurnEnd    *bool                            `json:"main_auto_compact_turn_end,omitempty"`
+	IdleAutoRotate            *bool                            `json:"idle_auto_rotate,omitempty"`
+	IdleAutoRotateMinutes     *int                             `json:"idle_auto_rotate_minutes,omitempty"`
+	IdleAutoRotateTurns       *int                             `json:"idle_auto_rotate_turns,omitempty"`
+	IdleAutoRotateDays        *int                             `json:"idle_auto_rotate_days,omitempty"`
+	AgyIdleAutoCompact        *bool                            `json:"agy_idle_auto_compact,omitempty"`
+	AgyIdleAutoCompactMinutes *int                             `json:"agy_idle_auto_compact_minutes,omitempty"`
+	AgyIdleAutoCompactTokens  *int                             `json:"agy_idle_auto_compact_tokens,omitempty"`
+	CacheKeepalive            *bool                            `json:"cache_keepalive,omitempty"`
+	CacheKeepaliveMinutes     *int                             `json:"cache_keepalive_minutes,omitempty"`
+	CacheKeepaliveMax         *int                             `json:"cache_keepalive_max,omitempty"`
+	CacheKeepaliveCloudCode   assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code,omitempty"`
+	IdleReleaseMinutes        *int                             `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
 	// AutoFreshSegment overrides only the fields the owner saves in Settings.
-	AutoFreshSegment *autoFreshSegmentPatch `json:"auto_fresh_segment,omitempty"`
+	AutoFreshSegment *assistantwire.AutoFreshSegmentPatch `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks: a task_plan task the user asked for in so many words starts without the card's "Start"
 	// (#2559). nil is on (the default).
 	StartRequestedTasks       *bool  `json:"start_requested_tasks,omitempty"`
@@ -280,6 +282,8 @@ type Settings struct {
 	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
 	// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264). nil is off (the default).
 	WorktreeBuildCache *bool `json:"worktree_build_cache,omitempty"`
+	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
+	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -436,7 +440,8 @@ type Settings struct {
 	OwnerApprovalPhrases []string `json:"owner_reply_approval_phrases"`
 	// LoadAllTools: every Persona tool of an assistant conversation is loaded up front, as before #7317. nil is off
 	// (the default): only the frequently used ones are, the rest wait behind ToolSearch (tool_loading.go).
-	LoadAllTools *bool `json:"load_all_tools,omitempty"`
+	LoadAllTools *bool                         `json:"load_all_tools,omitempty"`
+	ToolSurface  assistantwire.ToolSurfaceMode `json:"sota_tool_surface,omitempty"`
 	// ToolFolding is the MCP tool-folding switch (#23568); an unset value defaults on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
 	ToolFolding *bool `json:"tool_folding,omitempty"`
 	// ToolFoldingSensitive selects the high-sensitivity treatment: "exclude" (default scene baseline) or "fold" (fold-only).
@@ -699,23 +704,11 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
 }
 
-func (v Settings) promptContextDedupOn() bool {
-	return v.PromptContextDedup != nil && *v.PromptContextDedup
-}
-
-func (v Settings) restartAutoResumeOn() bool {
-	return v.RestartAutoResume != nil && *v.RestartAutoResume
-}
-func (v Settings) agentsHighlightsOn() bool {
-	return v.AgentsHighlights != nil && *v.AgentsHighlights
-}
-func (v Settings) timelineHighlightsOn() bool {
-	return v.TimelineHighlights != nil && *v.TimelineHighlights
-}
-
-func (v Settings) collaborationRolesOn() bool {
-	return settings.BoolOn(v.CollaborationRoles)
-}
+func (v Settings) promptContextDedupOn() bool { return settings.BoolOn(v.PromptContextDedup) }
+func (v Settings) restartAutoResumeOn() bool  { return settings.BoolOn(v.RestartAutoResume) }
+func (v Settings) agentsHighlightsOn() bool   { return settings.BoolOn(v.AgentsHighlights) }
+func (v Settings) timelineHighlightsOn() bool { return settings.BoolOn(v.TimelineHighlights) }
+func (v Settings) collaborationRolesOn() bool { return settings.BoolOn(v.CollaborationRoles) }
 
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
@@ -1258,6 +1251,7 @@ func stateDirOn(home, dataDir, name string) string {
 }
 
 type assistantView struct {
+	Sidebar *assistantwire.Sidebar `json:"sidebar,omitempty"`
 	assistantwire.TodoReadMetadata
 	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
 	WorkspaceNamingVersion    string                  `json:"workspace_naming_version"`
@@ -1274,29 +1268,30 @@ type assistantView struct {
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
 	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
-	InternalFleetAutonomy     bool     `json:"internal_fleet_autonomy"`
-	ApprovalPlainExplain      bool     `json:"approval_plain_explain"`
-	PromptWorkerSlim          bool     `json:"prompt_worker_slim"`
-	ApprovalMirrorMain        bool     `json:"approval_mirror_main"`
-	ApprovalMirrorTools       []string `json:"approval_mirror_tools"`
-	IdleAutoCompact           bool     `json:"idle_auto_compact"`
-	IdleAutoCompactMinutes    int      `json:"idle_auto_compact_minutes"`
-	IdleAutoCompactTokens     int      `json:"idle_auto_compact_tokens"`
-	MainAutoCompactTokens     int      `json:"main_auto_compact_tokens"`
-	MainAutoCompactTurnEnd    bool     `json:"main_auto_compact_turn_end"`
-	IdleAutoRotate            bool     `json:"idle_auto_rotate"`
-	IdleAutoRotateMinutes     int      `json:"idle_auto_rotate_minutes"`
-	IdleAutoRotateTurns       int      `json:"idle_auto_rotate_turns"`
-	IdleAutoRotateDays        int      `json:"idle_auto_rotate_days"`
-	AgyIdleAutoCompact        bool     `json:"agy_idle_auto_compact"`
-	AgyIdleAutoCompactMinutes int      `json:"agy_idle_auto_compact_minutes"`
-	AgyIdleAutoCompactTokens  int      `json:"agy_idle_auto_compact_tokens"`
-	CacheKeepalive            bool     `json:"cache_keepalive"`
-	CacheKeepaliveMinutes     int      `json:"cache_keepalive_minutes"`
-	CacheKeepaliveMax         int      `json:"cache_keepalive_max"`
-	IdleReleaseMinutes        int      `json:"idle_release_minutes"`
+	InternalFleetAutonomy     bool                             `json:"internal_fleet_autonomy"`
+	ApprovalPlainExplain      bool                             `json:"approval_plain_explain"`
+	PromptWorkerSlim          bool                             `json:"prompt_worker_slim"`
+	ApprovalMirrorMain        bool                             `json:"approval_mirror_main"`
+	ApprovalMirrorTools       []string                         `json:"approval_mirror_tools"`
+	IdleAutoCompact           bool                             `json:"idle_auto_compact"`
+	IdleAutoCompactMinutes    int                              `json:"idle_auto_compact_minutes"`
+	IdleAutoCompactTokens     int                              `json:"idle_auto_compact_tokens"`
+	MainAutoCompactTokens     int                              `json:"main_auto_compact_tokens"`
+	MainAutoCompactTurnEnd    bool                             `json:"main_auto_compact_turn_end"`
+	IdleAutoRotate            bool                             `json:"idle_auto_rotate"`
+	IdleAutoRotateMinutes     int                              `json:"idle_auto_rotate_minutes"`
+	IdleAutoRotateTurns       int                              `json:"idle_auto_rotate_turns"`
+	IdleAutoRotateDays        int                              `json:"idle_auto_rotate_days"`
+	AgyIdleAutoCompact        bool                             `json:"agy_idle_auto_compact"`
+	AgyIdleAutoCompactMinutes int                              `json:"agy_idle_auto_compact_minutes"`
+	AgyIdleAutoCompactTokens  int                              `json:"agy_idle_auto_compact_tokens"`
+	CacheKeepalive            bool                             `json:"cache_keepalive"`
+	CacheKeepaliveMinutes     int                              `json:"cache_keepalive_minutes"`
+	CacheKeepaliveMax         int                              `json:"cache_keepalive_max"`
+	CacheKeepaliveCloudCode   assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
+	IdleReleaseMinutes        int                              `json:"idle_release_minutes"`
 
-	AutoFreshSegment *autoFreshSegmentView `json:"auto_fresh_segment,omitempty"`
+	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
 	StartRequestedTasks             bool   `json:"start_requested_tasks"`
 	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
@@ -1349,6 +1344,7 @@ type assistantView struct {
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
+	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
@@ -1491,7 +1487,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
 		AutoFreshSegment:   s.autoFreshSegmentView(v.AutoFreshSegment),
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),
-		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests,
+		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests, CacheKeepaliveCloudCode: v.CacheKeepaliveCloudCode,
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
@@ -1531,6 +1527,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		WorktreeBuildCache:              settings.BoolOn(v.WorktreeBuildCache),
+		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
@@ -1580,24 +1577,13 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		NextSuggestions:                v.NextSuggestions != nil && *v.NextSuggestions}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
-		list := s.viewMachineConversations(ctx, d)
-		if len(list) > 0 {
-			out.Conversations = make([]proto.Session, 0, len(list))
-		}
-		for _, c := range list {
-			if !c.Assistant || c.IsDeleted() || c.IsAgentIntroduced() || !(withArchived || !c.Archived) {
-				continue
-			}
-			rowSpace, known := s.conversationRowSpace(ctx, c)
-			if !known || rowSpace != sp {
-				continue
-			}
-			c.Space = rowSpace
-			out.Conversations = append(out.Conversations, c)
-		}
 	}
-	if sp == "" && s.hasExtraViewMachines(ctx, v) {
-		out.Conversations = s.appendExtraViewConversations(ctx, v, withArchived, out.Conversations)
+	out.Conversations = s.viewConversations(ctx, v, withArchived, sp)
+	if sp == "" {
+		out.Sidebar = sidebar.CountPtr(out.Conversations, s.managerIdentity())
+		if !s.fleetOn() {
+			s.fleet.sidebar.Observe(*out.Sidebar)
+		}
 	}
 	var (
 		topicsAvailable bool
@@ -1610,6 +1596,32 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		}
 	}
 	return out, topicsAvailable, topicsErr
+}
+
+func (s *Service) viewConversations(ctx context.Context, v Settings, withArchived bool, space string) []proto.Session {
+	convs := []proto.Session{}
+	if d, ok := s.device(ctx, v.MachineID); ok {
+		convs = sidebar.Append(convs, s.viewMachineConversations(ctx, d), "", space, true, func(c proto.Session) (string, bool) { return s.conversationRowSpace(ctx, c) })
+	}
+	if space == "" {
+		convs = s.appendExtraViewConversations(ctx, v, true, convs)
+	}
+	// Choose the authoritative copy before an archived row can expose a stale remote duplicate.
+	if !withArchived {
+		convs = slices.DeleteFunc(convs, func(c proto.Session) bool { return c.Archived })
+	}
+	return convs
+}
+
+func (s *Service) publishSidebar(ctx context.Context) {
+	var devices []Device
+	for _, m := range s.fleetMachines() {
+		devices = append(devices, Device{ID: m.ID, Home: m.Home, DataDir: m.DataDir})
+	}
+	ctx = withRequestDevices(ctx, devices...)
+	s.fleet.sidebar.Publish(s.managerIdentity(), func() []proto.Session { return s.viewConversations(ctx, s.settings(ctx), false, "") }, func(event assistantwire.SidebarEvent) {
+		s.broadcastEvent(ctx, assistantwire.SidebarEvent{Type: "assistant_settings", Manager: event.Manager, Sidebar: event.Sidebar})
+	})
 }
 
 func (s *Service) viewMachineConversations(ctx context.Context, d Device) []proto.Session {
@@ -1628,16 +1640,7 @@ func (s *Service) viewMachineConversations(ctx context.Context, d Device) []prot
 
 func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, withArchived bool, convs []proto.Session) []proto.Session {
 	appendConv := func(machine string, c proto.Session) {
-		if !c.Assistant || c.IsDeleted() || c.IsAgentIntroduced() || !(withArchived || !c.Archived) {
-			return
-		}
-		rowSpace, known := s.conversationRowSpace(ctx, c)
-		if !known || rowSpace != "" {
-			return
-		}
-		c.MachineID = cmp.Or(c.MachineID, machine)
-		c.Space = rowSpace
-		convs = append(convs, c)
+		convs = sidebar.Append(convs, []proto.Session{c}, machine, "", withArchived, func(c proto.Session) (string, bool) { return s.conversationRowSpace(ctx, c) })
 	}
 	if v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID) {
 		if c, ok := s.session(ctx, v.MainMachineID, v.Main); ok && c.Assistant {

@@ -36,31 +36,34 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
-		AutoFreshSegmentPatch        json.RawMessage         `json:"auto_fresh_segment"`
-		ConversationTagFilters       json.RawMessage         `json:"conversation_tag_filters"`
-		LeaderOrder                  *[]string               `json:"leader_order"`
-		ExpectedWorkGuide            *bool                   `json:"expected_work_guide"`
-		ExpectedTodosV2              *bool                   `json:"expected_todos_v2"`
-		TasksKernel                  *bool                   `json:"tasks_kernel"`
-		ExpectedTasksKernel          *bool                   `json:"expected_tasks_kernel"`
-		ExpectedIntegrationsV2       *bool                   `json:"expected_integrations_v2"`
-		ExpectedAgentsHighlights     *bool                   `json:"expected_agents_highlights"`
-		ExpectedTimelineHighlights   *bool                   `json:"expected_timeline_highlights"`
-		ExpectedCollaborationRoles   *bool                   `json:"expected_collaboration_roles"`
-		ExpectedVisualAnswersDensity *string                 `json:"expected_visual_answers_density"`
-		ExpectedIntelligentUIV1      *bool                   `json:"expected_intelligent_ui_v1"`
-		ExpectedVisualAnswersLane2B  *bool                   `json:"expected_visual_answers_lane2b"`
-		WorktreeBuildCache           *bool                   `json:"worktree_build_cache"`
-		ExpectedWorktreeBuildCache   *bool                   `json:"expected_worktree_build_cache"`
-		VisualAnswersDensityRaw      json.RawMessage         `json:"visual_answers_density"`
-		WorkspaceRulesPatch          json.RawMessage         `json:"workspace_rules"`
-		WorkspaceCleanupRetention    taskworkspace.Retention `json:"workspace_cleanup_retention"`
-		Permission                   json.RawMessage         `json:"default_permission_mode"`
-		Readonly                     json.RawMessage         `json:"readonly_mode"`
-		ExtensionInstructionsMode    *string                 `json:"extension_instructions_mode"`
-		OrchestrationPolicyRaw       json.RawMessage         `json:"orchestration_policy"`
-		ConfirmAutonomous            *bool                   `json:"confirm_autonomous"`
-		OwnerWordsTriagePatch        json.RawMessage         `json:"owner_words_triage_enabled"`
+		CacheKeepaliveCloudCode      *assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
+		AutoFreshSegmentPatch        json.RawMessage                   `json:"auto_fresh_segment"`
+		ConversationTagFilters       json.RawMessage                   `json:"conversation_tag_filters"`
+		LeaderOrder                  *[]string                         `json:"leader_order"`
+		ExpectedWorkGuide            *bool                             `json:"expected_work_guide"`
+		ExpectedTodosV2              *bool                             `json:"expected_todos_v2"`
+		TasksKernel                  *bool                             `json:"tasks_kernel"`
+		ExpectedTasksKernel          *bool                             `json:"expected_tasks_kernel"`
+		ExpectedIntegrationsV2       *bool                             `json:"expected_integrations_v2"`
+		ExpectedAgentsHighlights     *bool                             `json:"expected_agents_highlights"`
+		ExpectedTimelineHighlights   *bool                             `json:"expected_timeline_highlights"`
+		ExpectedCollaborationRoles   *bool                             `json:"expected_collaboration_roles"`
+		ExpectedVisualAnswersDensity *string                           `json:"expected_visual_answers_density"`
+		ExpectedIntelligentUIV1      *bool                             `json:"expected_intelligent_ui_v1"`
+		ExpectedVisualAnswersLane2B  *bool                             `json:"expected_visual_answers_lane2b"`
+		WorktreeBuildCache           *bool                             `json:"worktree_build_cache"`
+		ExpectedWorktreeBuildCache   *bool                             `json:"expected_worktree_build_cache"`
+		SidebarDerivedNav            *bool                             `json:"sidebar_derived_nav"`
+		ExpectedSidebarDerivedNav    *bool                             `json:"expected_sidebar_derived_nav"`
+		VisualAnswersDensityRaw      json.RawMessage                   `json:"visual_answers_density"`
+		WorkspaceRulesPatch          json.RawMessage                   `json:"workspace_rules"`
+		WorkspaceCleanupRetention    taskworkspace.Retention           `json:"workspace_cleanup_retention"`
+		Permission                   json.RawMessage                   `json:"default_permission_mode"`
+		Readonly                     json.RawMessage                   `json:"readonly_mode"`
+		ExtensionInstructionsMode    *string                           `json:"extension_instructions_mode"`
+		OrchestrationPolicyRaw       json.RawMessage                   `json:"orchestration_policy"`
+		ConfirmAutonomous            *bool                             `json:"confirm_autonomous"`
+		OwnerWordsTriagePatch        json.RawMessage                   `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
@@ -116,7 +119,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
-		in.WorktreeBuildCache != nil ||
+		in.WorktreeBuildCache != nil || in.SidebarDerivedNav != nil ||
 		in.MemoryDreaming != nil || in.OutboundVoiceGate != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
@@ -313,7 +316,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if in.CacheKeepaliveMinutes != nil && (*in.CacheKeepaliveMinutes < 1 || *in.CacheKeepaliveMinutes > 55) || in.CacheKeepaliveMax != nil && (*in.CacheKeepaliveMax < 1 || *in.CacheKeepaliveMax > 144) {
+	if in.CacheKeepaliveCloudCode != nil && !in.CacheKeepaliveCloudCode.Valid() || in.CacheKeepaliveMinutes != nil && (*in.CacheKeepaliveMinutes < 1 || *in.CacheKeepaliveMinutes > 55) || in.CacheKeepaliveMax != nil && (*in.CacheKeepaliveMax < 1 || *in.CacheKeepaliveMax > 144) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_cache_keepalive"))
 		return
 	}
@@ -325,7 +328,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	var autoFreshPatch autoFreshSegmentPatch
+	var autoFreshPatch assistantwire.AutoFreshSegmentPatch
 	if in.AutoFreshSegmentPatch != nil {
 		if !s.explicitSettingsTarget(w, r) {
 			return
@@ -553,7 +556,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.BoolLock("collaboration_roles", in.CollaborationRoles, in.ExpectedCollaborationRoles, v.collaborationRolesOn()),
 			settings.BoolLock("intelligent_ui_v1", in.IntelligentUIV1, in.ExpectedIntelligentUIV1, settings.BoolOn(v.IntelligentUIV1)),
 			settings.BoolLock("visual_answers_lane2b", in.VisualAnswersLane2B, in.ExpectedVisualAnswersLane2B, settings.BoolOn(v.VisualAnswersLane2B)),
-			settings.BoolLock("worktree_build_cache", in.WorktreeBuildCache, in.ExpectedWorktreeBuildCache, settings.BoolOn(v.WorktreeBuildCache))); err != nil {
+			settings.BoolLock("worktree_build_cache", in.WorktreeBuildCache, in.ExpectedWorktreeBuildCache, settings.BoolOn(v.WorktreeBuildCache)),
+			settings.BoolLock("sidebar_derived_nav", in.SidebarDerivedNav, in.ExpectedSidebarDerivedNav, settings.BoolOn(v.SidebarDerivedNav))); err != nil {
 			return err
 		}
 		if len(in.WorkspaceRulesPatch) > 0 {
@@ -587,21 +591,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.OwnerAliases != nil {
 			v.OwnerAliases = knowledge.OwnerAliases(in.OwnerAliases)
 		}
-		if in.MainTasksQuiet != nil {
-			v.MainTasksQuiet = in.MainTasksQuiet
-		}
-		if in.SupervisedTasksQuietUnread != nil {
-			v.SupervisedTasksQuietUnread = in.SupervisedTasksQuietUnread
-		}
-		if in.ApprovalPlainExplain != nil {
-			v.ApprovalPlainExplain = in.ApprovalPlainExplain
-		}
-		if in.PromptWorkerSlim != nil {
-			v.PromptWorkerSlim = in.PromptWorkerSlim
-		}
-		if in.ApprovalMirrorMain != nil {
-			v.ApprovalMirrorMain = in.ApprovalMirrorMain
-		}
+		settings.ApplyOptionalBools(
+			settings.BoolPtrPair{Dst: &v.MainTasksQuiet, Src: in.MainTasksQuiet},
+			settings.BoolPtrPair{Dst: &v.SupervisedTasksQuietUnread, Src: in.SupervisedTasksQuietUnread},
+			settings.BoolPtrPair{Dst: &v.ApprovalPlainExplain, Src: in.ApprovalPlainExplain},
+			settings.BoolPtrPair{Dst: &v.PromptWorkerSlim, Src: in.PromptWorkerSlim},
+			settings.BoolPtrPair{Dst: &v.ApprovalMirrorMain, Src: in.ApprovalMirrorMain},
+		)
 		if in.ApprovalMirrorTools != nil {
 			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
 			v.ApprovalMirrorTools = &tools
@@ -614,6 +610,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.CacheKeepaliveMax != nil {
 			v.CacheKeepaliveMax = in.CacheKeepaliveMax
+		}
+		if in.CacheKeepaliveCloudCode != nil {
+			v.CacheKeepaliveCloudCode = *in.CacheKeepaliveCloudCode
 		}
 		if in.IdleAutoCompact != nil {
 			v.IdleAutoCompact = in.IdleAutoCompact
@@ -678,10 +677,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			n := *in.MaxReworkRounds
 			v.MaxReworkRounds = &n
 		}
-		if in.SentinelRecovery != nil {
-			b := *in.SentinelRecovery
-			v.SentinelRecovery = &b
-		}
+		settings.ApplyOptionalBools(
+			settings.BoolPtrPair{Dst: &v.SentinelRecovery, Src: in.SentinelRecovery},
+			settings.BoolPtrPair{Dst: &v.AutopullIdleDirections, Src: in.AutopullIdleDirections},
+			settings.BoolPtrPair{Dst: &v.AutopullReplenishIdleDirections, Src: in.AutopullReplenishIdleDirections},
+			settings.BoolPtrPair{Dst: &v.PrioritizeOwnerRequests, Src: in.PrioritizeOwnerRequests},
+		)
 		if in.SentinelRecoveryMaxNudges != nil {
 			n := *in.SentinelRecoveryMaxNudges
 			if n < 1 {
@@ -691,18 +692,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				n = 3
 			}
 			v.SentinelRecoveryMaxNudges = &n
-		}
-		if in.AutopullIdleDirections != nil {
-			b := *in.AutopullIdleDirections
-			v.AutopullIdleDirections = &b
-		}
-		if in.AutopullReplenishIdleDirections != nil {
-			b := *in.AutopullReplenishIdleDirections
-			v.AutopullReplenishIdleDirections = &b
-		}
-		if in.PrioritizeOwnerRequests != nil {
-			b := *in.PrioritizeOwnerRequests
-			v.PrioritizeOwnerRequests = &b
 		}
 		if in.RecordingDays != nil { // the old name: a client from before #16412 sets the audio's days
 			v.RecordingAudioDays = in.RecordingDays
@@ -716,38 +705,20 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MinutesDays != nil {
 			v.MinutesDays = in.MinutesDays
 		}
-		if in.KBTopics != nil {
-			v.KBTopics = in.KBTopics
-		}
-		if in.Dashboards != nil {
-			v.Dashboards = in.Dashboards
-		}
-		if in.MainBackgroundFolded != nil {
-			v.MainBackgroundFolded = in.MainBackgroundFolded
-		}
-		if in.FoldRoutineRelayReplies != nil {
-			v.FoldRoutineRelayReplies = in.FoldRoutineRelayReplies
-		}
-		if in.MainBackgroundHoldsTurn != nil {
-			v.MainBackgroundHoldsTurn = in.MainBackgroundHoldsTurn
-		}
+		settings.ApplyOptionalBools(
+			settings.BoolPtrPair{Dst: &v.KBTopics, Src: in.KBTopics},
+			settings.BoolPtrPair{Dst: &v.Dashboards, Src: in.Dashboards},
+			settings.BoolPtrPair{Dst: &v.MainBackgroundFolded, Src: in.MainBackgroundFolded},
+			settings.BoolPtrPair{Dst: &v.FoldRoutineRelayReplies, Src: in.FoldRoutineRelayReplies},
+			settings.BoolPtrPair{Dst: &v.MainBackgroundHoldsTurn, Src: in.MainBackgroundHoldsTurn},
+			settings.BoolPtrPair{Dst: &v.WorkGuide, Src: in.WorkGuide},
+			settings.BoolPtrPair{Dst: &v.PromptRuntimeSlim, Src: in.PromptRuntimeSlim},
+			settings.BoolPtrPair{Dst: &v.ConversationTopicsContext, Src: in.ConversationTopicsContext},
+			settings.BoolPtrPair{Dst: &v.ConversationTopicsAuto, Src: in.ConversationTopicsAuto},
+			settings.BoolPtrPair{Dst: &v.RestartAutoResume, Src: in.RestartAutoResume},
+		)
 		if in.MainCompactWindow != nil {
 			v.MainCompactWindow = in.MainCompactWindow
-		}
-		if in.WorkGuide != nil {
-			v.WorkGuide = in.WorkGuide
-		}
-		if in.PromptRuntimeSlim != nil {
-			v.PromptRuntimeSlim = in.PromptRuntimeSlim
-		}
-		if in.ConversationTopicsContext != nil {
-			v.ConversationTopicsContext = in.ConversationTopicsContext
-		}
-		if in.ConversationTopicsAuto != nil {
-			v.ConversationTopicsAuto = in.ConversationTopicsAuto
-		}
-		if in.RestartAutoResume != nil {
-			v.RestartAutoResume = in.RestartAutoResume
 		}
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen
@@ -758,34 +729,24 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.TodosV2CanWaitSLAHours != nil {
 			v.TodosV2CanWaitSLAHours = in.TodosV2CanWaitSLAHours
 		}
-		if in.TodosV2FoldChildren != nil {
-			v.TodosV2FoldChildren = in.TodosV2FoldChildren
-		}
 		if in.TodosV2QuietHoursPatch != nil {
 			v.TodosV2QuietHours = todosV2QuietHours
 		}
 		if in.TodosV2DigestWindowMinutes != nil {
 			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
-		if in.AgentsHighlights != nil {
-			v.AgentsHighlights = in.AgentsHighlights
-		}
-		if in.TimelineHighlights != nil {
-			v.TimelineHighlights = in.TimelineHighlights
-		}
-		if in.CollaborationRoles != nil {
-			v.CollaborationRoles = in.CollaborationRoles
-		}
+		settings.ApplyOptionalBools(
+			settings.BoolPtrPair{Dst: &v.TodosV2FoldChildren, Src: in.TodosV2FoldChildren},
+			settings.BoolPtrPair{Dst: &v.AgentsHighlights, Src: in.AgentsHighlights},
+			settings.BoolPtrPair{Dst: &v.TimelineHighlights, Src: in.TimelineHighlights},
+			settings.BoolPtrPair{Dst: &v.CollaborationRoles, Src: in.CollaborationRoles},
+			settings.BoolPtrPair{Dst: &v.WorktreeBuildCache, Src: in.WorktreeBuildCache},
+			settings.BoolPtrPair{Dst: &v.SidebarDerivedNav, Src: in.SidebarDerivedNav},
+			settings.BoolPtrPair{Dst: &v.RecentTaskChats, Src: in.RecentTaskChats},
+		)
 		settings.ApplyVisualAnswers(&v.VisualAnswersDensity, &v.IntelligentUIV1, &v.VisualAnswersLane2B, in.VisualAnswersDensityRaw, in.VisualAnswersDensity, in.IntelligentUIV1, in.VisualAnswersLane2B)
-		if in.WorktreeBuildCache != nil {
-			b := *in.WorktreeBuildCache
-			v.WorktreeBuildCache = &b
-		}
 		if in.MemoryExtensionStandingBytes != nil {
 			v.MemoryExtensionStandingBytes = in.MemoryExtensionStandingBytes
-		}
-		if in.RecentTaskChats != nil {
-			v.RecentTaskChats = in.RecentTaskChats
 		}
 		if in.ConversationOrder != nil {
 			v.ConversationOrder = conversationOrder
@@ -1016,16 +977,18 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		saved.collaborationRolesOn() != beforeTodoSettings.collaborationRolesOn() ||
 		settings.VisualAnswersChanged(beforeTodoSettings.VisualAnswersDensity, saved.VisualAnswersDensity, beforeTodoSettings.IntelligentUIV1, saved.IntelligentUIV1, beforeTodoSettings.VisualAnswersLane2B, saved.VisualAnswersLane2B) ||
 		settings.BoolOn(saved.WorktreeBuildCache) != settings.BoolOn(beforeTodoSettings.WorktreeBuildCache) ||
+		settings.BoolOn(saved.SidebarDerivedNav) != settings.BoolOn(beforeTodoSettings.SidebarDerivedNav) ||
 		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
-		s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
-			Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),
-		})
+		broadcastSettingsChanged(ctx, s)
 	}
 	if agyIdleAutoCompactOf(beforeTodoSettings) != agyIdleAutoCompactOf(saved) {
 		s.logf("assistant: agy_idle_auto_compact changed: %v -> %v (route=PUT /api/v1/assistant client=%q)", agyIdleAutoCompactOf(beforeTodoSettings), agyIdleAutoCompactOf(saved), r.Header.Get("X-Persona-Client"))
 	}
 	if settings.BoolOn(beforeTodoSettings.WorktreeBuildCache) != settings.BoolOn(saved.WorktreeBuildCache) {
 		s.logf("assistant: worktree_build_cache changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.WorktreeBuildCache), settings.BoolOn(saved.WorktreeBuildCache), r.Header.Get("X-Persona-Client"))
+	}
+	if settings.BoolOn(beforeTodoSettings.SidebarDerivedNav) != settings.BoolOn(saved.SidebarDerivedNav) {
+		s.logf("assistant: sidebar_derived_nav changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.SidebarDerivedNav), settings.BoolOn(saved.SidebarDerivedNav), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
 	if in.OutboundVoiceGate != nil {
@@ -1037,7 +1000,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Revoke already captured requests as part of a policy edit. Forwarding stays
 	// available; only a subsequent genuine request can rearm the snapshot.
 	cacheBefore, cacheAfter := cacheKeepaliveOf(before), cacheKeepaliveOf(saved)
-	if (in.CacheKeepalive != nil || in.CacheKeepaliveMinutes != nil || in.CacheKeepaliveMax != nil) && cacheBefore != cacheAfter {
+	if (in.CacheKeepalive != nil || in.CacheKeepaliveMinutes != nil || in.CacheKeepaliveMax != nil || in.CacheKeepaliveCloudCode != nil) && cacheBefore != cacheAfter {
 		clearCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		for _, ref := range s.cacheKeepaliveRefs(ctx, before) {

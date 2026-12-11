@@ -6,8 +6,8 @@
 
 import { t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
-import { PERSONA_SERVERS } from "./compatibility";
-import { canonicalMcpToolName, mcpServer, toolLabel, type Step } from "./turns";
+import { readPersonaToolCall } from "./persona-tool-call";
+import { toolLabel, type Step } from "./turns";
 import type { Item } from "./types";
 
 export type ToolStep = Extract<Step, { kind: "tool" }>;
@@ -54,12 +54,12 @@ const HISTORY_GAP_MS = 30 * 60 * 1000;
 
 const AGENT_TOOLS = new Set(["Task", "Agent"]);
 const PLAN_TOOLS = new Set(["TodoWrite"]);
+/** Claude Code's task tools: each call adds or edits one item, or reads them all back; lib/task-plan.ts folds them into
+ *  the list a TodoWrite would hold. */
+const TASK_TOOLS = new Set(["TaskCreate", "TaskUpdate", "TaskList"]);
 
 export function collaborationHandle(use: Item): string | undefined {
-  const args = use.tool_input;
-  const name = canonicalMcpToolName(use.tool_name) ?? "";
-  const server = mcpServer(name);
-  const tool = server && PERSONA_SERVERS.has(server) ? name.slice(5 + server.length + 2) : name;
+  const { bareName: tool, input: args } = readPersonaToolCall(use);
   if (tool === "task_spawn") return roleHandle(args?.tier) ?? "";
   if (tool === "agent_start") return roleHandle(args?.tier);
   if (tool === "task_plan" && Array.isArray(args?.tasks) && args.tasks.length === 1) {
@@ -73,7 +73,10 @@ function roleHandle(value: unknown): string | undefined {
 
 export const isCollaborationStep = (s: Step): s is ToolStep => s.kind === "tool" && collaborationHandle(s.use) !== undefined;
 export const isAgentStep = (s: Step): boolean => s.kind === "tool" && AGENT_TOOLS.has(s.use.tool_name ?? "");
-export const isPlanStep = (s: Step): boolean => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
+const isTodoWriteStep = (s: Step): s is ToolStep => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
+export const isTaskStep = (s: Step): boolean => s.kind === "tool" && TASK_TOOLS.has(s.use.tool_name ?? "");
+/** A call that writes the agent's plan: a TodoWrite, or a task call (its list is folded across the chat, lib/task-plan.ts). */
+export const isPlanStep = (s: Step): boolean => isTodoWriteStep(s) || isTaskStep(s);
 /** Claude Code's Workflow call (#3434): its run's card where the hub lists the run, else the row it always was. */
 export const isWorkflowStep = (s: Step): s is ToolStep => s.kind === "tool" && s.use.tool_name === "Workflow";
 /** A tool call drawn as an action row (not a subagent card, not a plan card, not a workflow's call). */
@@ -277,13 +280,26 @@ export function workBlocks(steps: Step[], opts: WorkGroupOptions): WorkNode[] {
 
 /** A TodoWrite that can be its exchange's plan card: the tool took it (a refused one did not change the plan, #5602)
  *  and it lists two or more items (cindy draws no card for a list of one). The one rule for the card and the pill. */
-export const isPlanList = (s: Step): s is ToolStep => isPlanStep(s) && !(s as ToolStep).result?.is_error && planTodos(s as ToolStep).length >= 2;
+export const isPlanList = (s: Step): s is ToolStep => isTodoWriteStep(s) && !s.result?.is_error && planTodos(s).length >= 2;
+
+/** A task call that can be its exchange's plan card: it changed the task list folded across the chat (`tasks`,
+ *  lib/task-plan.ts taskPlans) and left two or more items, the same rule as a TodoWrite's. */
+export const isTaskList = (s: Step, tasks: ReadonlyMap<string, Todo[]>): boolean => isTaskStep(s) && (tasks.get(s.id)?.length ?? 0) >= 2;
 
 /** The step of an exchange that draws its plan card: its latest plan list, "" for none (cindy draws one card per plan,
  *  where its latest list was written). Its other plan updates stay in the summary as ordinary rows, each inspectable
- *  (super rule 2; cindy drops them). */
-export function planCardStep(steps: Step[]): string {
-  for (let i = steps.length - 1; i >= 0; i--) if (isPlanList(steps[i])) return steps[i].id;
+ *  (super rule 2; cindy drops them). `tasks`: the chat's folded task lists (lib/task-plan.ts taskPlans). Only the
+ *  exchange's latest task call that changed the list can draw a task card: an earlier one shows a list it has changed
+ *  since. */
+export function planCardStep(steps: Step[], tasks: ReadonlyMap<string, Todo[]> = new Map()): string {
+  let taskSeen = false;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (isPlanList(steps[i])) return steps[i].id;
+    const s = steps[i];
+    if (taskSeen || !isTaskStep(s) || !tasks.has(s.id)) continue;
+    if (isTaskList(s, tasks)) return s.id;
+    taskSeen = true;
+  }
   return "";
 }
 
@@ -454,7 +470,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
   for (const child of g.children) {
     if (child.kind !== "step" || child.step.kind !== "tool") continue;
     const use = child.step.use;
-    const name = use.tool_name ?? "";
+    const { name = "", input } = readPersonaToolCall(use);
     const kind = name === "Read" ? "read" : ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(name) ? "edit" : ["Bash", "exec_command", "shell", "PowerShell"].includes(name) ? "run" : ["Grep", "Glob", "WebSearch"].includes(name) ? "search" : name;
     let entry = kinds.get(kind);
     if (!entry) {
@@ -462,7 +478,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
       entry = { count: 0, paths: new Set(), icon: known ? (kind === "edit" ? "write" : kind === "run" ? "terminal" : kind) : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
       kinds.set(kind, entry);
     }
-    const path = (use.tool_input as Record<string, unknown> | undefined)?.file_path;
+    const path = input?.file_path;
     if ((kind === "read" || kind === "edit") && typeof path === "string" && path) {
       if (entry.paths.has(path)) continue;
       entry.paths.add(path);

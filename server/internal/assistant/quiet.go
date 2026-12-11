@@ -178,8 +178,8 @@ func (s *Service) sendQuietNotice(id string) {
 			retryWith = p.Tasks[i].RetryWith[0]
 		}
 	}
-	msg := relayMsg{From: id, FromTitle: "任务「" + n.todo.Title + "」", Tool: noticeTool, Text: renderNotice(n, reporting, retryWith), At: time.Now().UTC(), State: n.state,
-		Card: n.card}
+	msg := relayMsg{From: id, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": n.todo.Title}),
+		Tool: noticeTool, Text: renderNotice(n, reporting, retryWith), At: time.Now().UTC(), State: n.state, Card: n.card}
 	if s.replaceQueuedNotice(to, msg) {
 		s.publish(ctx)
 		return
@@ -285,7 +285,7 @@ func (s *Service) replaceQueuedNotice(to string, msg relayMsg) bool {
 	for i := range q {
 		// The first one may be going in right now (drainRelays takes it off once delivered): leave it.
 		if q[i].Tool == noticeTool && q[i].State != "" && q[i].From == msg.From && (i > 0 || !b.draining[to]) {
-			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_presence.go)
+			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
 			s.saveRelayBestEffortLocked()
 			return true
 		}

@@ -25,7 +25,7 @@ var movedClusters = []struct {
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
-	{"assistant", "assistant/chatsearch", []string{"search_text"}, nil},
+	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "modules/knowledge-history/kbhistory", []string{"kb_history"}, nil}, // moved on into the history import module (#14407, #16266)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
@@ -53,7 +53,8 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines (pages_routine.go) and views_wire.go stay in the root and match none of these prefixes.
+	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
 		"timeline_importance", "view_actions", "views.go", "views_inline"}, nil},
@@ -203,6 +204,76 @@ var movedClusters = []struct {
 	// auto_fresh_segment_settings.go stay in the root and match no prefix; the root's integration tests keep their
 	// files' names.
 	{"assistant", "assistant/autofresh", []string{"auto_fresh_segment.go"}, nil},
+	// The independent session review (#7891, #1808): the book, its two routes, the tick, the reviewer's turn end and
+	// the result card's Send and Dismiss. sessionreview_wire.go (the Host, the two reads of the fleet's book that hold
+	// its locks, and the forwarders supervise_autoreview.go, supervise_signals.go, fleet_events.go, fleet_ix.go,
+	// tools.go and service.go call) is the root's side and matches no prefix; the root's integration tests keep their
+	// files' names.
+	{"assistant", "assistant/sessionreview", []string{"agents_session_review"}, nil},
+	// A dashboard page's bound routine (#7891, #13020): the routine following its page, the data grant a routine's run
+	// gets for its own page, the run's header and skip checks, and the routine's rule in the owner's words.
+	// pageroutine_wire.go (the Host, the origin book's read and the forwarders orchestration_policy.go, tools.go,
+	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
+	// names.
+	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
+	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
+	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
+	// calls) is the root's side and matches no prefix; the Core Task's reads and stages (task_reads.go, task_stages.go,
+	// task_stage_kind.go) stay in the root.
+	{"assistant", "assistant/task/records", []string{"task_tool_records"}, nil},
+	// The Core Task's write routes (#7891; step 1 of the move plan on #19908): the task's write routes behind the
+	// kernel's setting and an extension's scope, the quiet write, the owner's check, a missing task's 404 and the link
+	// routes' errors. taskroutes_wire.go (the Host, the forwarders that service.go, bus.go and #19908's to-do and task
+	// files call, and the root's own part of the writes and links) matches no prefix; the root's integration tests keep
+	// their files' names.
+	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
+	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
+	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
+	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
+	// adapter) stay in the root; the root's integration tests keep their files' names.
+	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
+	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
+	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
+	{"assistant", "assistant/devupdate", []string{"development_update"}, nil},
+	// The entity graph (#7891): the peer resources and links with the parent links' cycle check, the routes under
+	// /api/v1/entities/ and the links a session start asks for. entitylinks_wire.go (the Host, with the session lists'
+	// rule for hiding a session, and the forwarders service.go and bus.go call) matches no prefix; the root's
+	// integration tests keep their file's name.
+	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
+	// The Task Workspace board's projection (#7891; step 2 of the move plan on #19908): the status groups with goal
+	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
+	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
+	// calls) and todo_board_contract.go stay in the root and match no prefix.
+	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
+	// The execution gates' rules that read no to-do (#7891; step 3 of the move plan on #19908): the shared blockers, a
+	// PR reference's normal form, the blocked_by_pr list, the order of resolutions and the delivery gate over a task's
+	// target repositories. gates_wire.go (projectRepoGate, the gate states' root names and the forwarders the files of
+	// #19908's lane call) and the rest of the gates (todo_blockers_reconcile.go, todo_blocker_pr_watch.go,
+	// todo_blockers_routes.go, todo_readiness.go) stay in the root and match neither prefix; the root's integration
+	// tests keep their files' names.
+	{"assistant", "assistant/task/gates", []string{"todo_blockers_engine", "todo_repo_gate"}, nil},
+	// The supervised task's restart recovery (#7891, #16099; step 4 of the move plan on #19908): the checkpoint of a
+	// working supervised Agent, its reset, and the sweep that resumes or reports a task a restart interrupted.
+	// taskrecovery_wire.go (the Host, what it reads of the to-do book, the boot epoch, and the forwarders that the
+	// supervision sweep, the task starts, the reviews and the to-do tools call) is the root's side and matches no
+	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
+	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
+	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
+	// The notify decision gate (#7891): which notify_user and phone_notify calls may ring the phone, under push
+	// grading too, the internal schedule callers, phone_notify's gate arguments and its held answer. notifygate_wire.go
+	// (the Host, the owner quotes' bookkeeping on the notifications book, and the forwarders fleet_tools.go and
+	// tools.go call) matches no prefix; the root's integration tests keep their file's name.
+	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
+	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
+	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
+	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
+	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
+	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
+	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
+	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
+	// file's name.
+	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

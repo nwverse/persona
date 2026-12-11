@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -88,15 +89,16 @@ func (s *Component) Eligible(ctx context.Context, logical segmentrotate.Ref, now
 	return segmentrotate.NewActiveSegment(phys, row.Rev, row.UpdatedAt).WithTaskBoundaryOnly(taskBoundaryOnly).WithTokens(tokens), true
 }
 
-// ProbeMetrics counts the compactions and items of seg's physical session, from the durable history when it has
-// the segment's revision, else from its machine; ok is false when neither could be read.
+// ProbeMetrics reads the physical segment's history position and counts compaction markers in its recent page.
+// It uses durable history at the segment's revision and falls back to the machine. The history position can
+// exceed the page limit, so reaching the item threshold does not require reading that many items.
 func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSegment, policy segmentrotate.Policy) (compactions, itemCount int, ok bool) {
 	phys := seg.Physical()
 	if hs, hasHistory := s.host.Store().(durablehistory.PageStore); hasHistory {
 		hist, err := hs.ConversationHistory(ctx, phys.Machine(), phys.Session())
 		if err == nil && hist != nil && hist.TailSeq != nil && (seg.Rev() == 0 || hist.Revision == seg.Rev()) {
 			itemCount = *hist.TailSeq
-			if policy.MaxItems() > 0 && itemCount >= policy.MaxItems() {
+			if !seg.TaskBoundaryOnly() && policy.MaxItems() > 0 && itemCount >= policy.MaxItems() {
 				return 0, itemCount, true
 			}
 			if policy.MinCompactions() <= 0 || itemCount == 0 {
@@ -125,10 +127,12 @@ func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSe
 		return 0, 0, false
 	}
 	itemCount = len(page.Items)
-	if page.ToSeq != nil && *page.ToSeq > itemCount {
-		itemCount = *page.ToSeq
+	if page.ToSeq != nil {
+		itemCount = max(itemCount, *page.ToSeq)
 	}
 	for _, it := range page.Items {
+		// Some older sources report a position on each item without the page's tail.
+		itemCount = max(itemCount, it.Seq)
 		if segmentrotate.IsCompactionItem(it) {
 			compactions++
 		}
@@ -345,10 +349,21 @@ type autoFreshSegmentReceiptStore interface {
 	LastAutoFreshSegment(context.Context, string, string, int, int, []string) (int, error)
 }
 
-// LastSegment is the ordinal of conversation c's last automatic fresh segment past its clear floor, from the
-// switch receipts (and the operation ids of batches saved before receipts named them); 0 when there is none or the
-// owner's settings do not rotate it.
-func (s *Component) LastSegment(ctx context.Context, c *db.LogicalConversation) int {
+// LastSegment returns the last accepted automatic segment after the clear floor, even after a later manual switch.
+func (s *Component) LastSegment(ctx context.Context, c *db.LogicalConversation) (conversationlog.Segment, bool) {
+	if ordinal := s.lastSegmentOrdinal(ctx, c); ordinal > 1 {
+		for _, seg := range c.Segments {
+			if seg.Ordinal == ordinal && (seg.State == "active" || seg.State == "retired") {
+				return seg, true
+			}
+		}
+	}
+	var none conversationlog.Segment
+	return none, false
+}
+
+// Older receipts can be matched by the operation IDs of the automatic batches that produced them.
+func (s *Component) lastSegmentOrdinal(ctx context.Context, c *db.LogicalConversation) int {
 	st, ok := s.host.Store().(autoFreshSegmentReceiptStore)
 	a, active := c.Active()
 	if !ok || !active || a.Ordinal <= max(1, c.ClearFloorOrdinal) || !s.host.Rotates(ctx, c.MachineID, c.SessionID) {

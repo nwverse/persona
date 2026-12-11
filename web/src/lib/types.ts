@@ -119,9 +119,12 @@ export interface MeshHub {
 }
 
 /** A plan or task list a folded call wrote (the hub keeps it with the fold, transcript.foldTaskSnapshots): `replace:
- *  "todo"` is a TodoWrite's whole list. */
+ *  "todo"` is a TodoWrite's whole list, `replace: "task"` a TaskList's; without it, the entries are the items a
+ *  TaskCreate or TaskUpdate changed (lib/task-plan.ts). */
 export interface FoldTaskSnapshot {
   replace?: string;
+  /** A TaskCreate's: the status its task has when the entry names none. */
+  fallback_status?: string;
   entries: { id: string; subject?: string; description?: string; status?: string }[];
   source_item_id: string;
   source_tool_use_id: string;
@@ -1467,9 +1470,18 @@ export interface AutoFreshSegmentSettings {
   idle_minutes_max: number;
   min_compactions_default: number;
   min_compactions_max: number;
+  // Older managers omit the item and token settings.
+  max_items?: number;
+  max_items_default?: number;
+  max_items_max?: number;
+  max_tokens?: number;
+  max_tokens_default?: number;
+  max_tokens_max?: number;
 }
 
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Omitted by older hubs; zero is an authoritative empty list. */
+  sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
@@ -1551,6 +1563,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   visual_answers_lane2b?: boolean;
   /** Reuse dependency build caches between Git worktrees Labs toggle; off by default and absent from older managers. */
   worktree_build_cache?: boolean;
+  /** Separate chats and dispatched/local work in the sidebar Labs toggle; off by default and absent from older managers. */
+  sidebar_derived_nav?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

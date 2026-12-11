@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/db"
@@ -180,6 +181,117 @@ func TestParkWatchPreflightRejectsParseErrorWithOutput(t *testing.T) {
 	})
 	if err := s.approveParkWatch(t.Context(), ask, w); err != nil {
 		t.Fatalf("valid preflight failed: %v", err)
+	}
+}
+
+func TestParkWatchApprovalRecheck(t *testing.T) {
+	const source = "https://github.com/example/project/issues/42"
+	for _, tool := range []string{"task_review", "wait_until"} {
+		for _, tc := range []struct {
+			name, command, recheckURL, wantError string
+			omitOption, omitTarget, omitUntil    bool
+			past, approved                       bool
+			cards                                int
+		}{
+			{name: "approval required", recheckURL: source},
+			{name: "forbidden", command: "rm example", recheckURL: source, wantError: "watch command refused"},
+			{name: "missing source", wantError: "recheck_url_if_approval_required"},
+			{name: "invalid source", recheckURL: "https://example.com/", wantError: "recheck_url_if_approval_required"},
+			{name: "missing target", recheckURL: source, omitTarget: true, wantError: "target"},
+			{name: "missing until", recheckURL: source, omitUntil: true, wantError: "until"},
+			{name: "past until", recheckURL: source, past: true, wantError: "until"},
+			{name: "default requests approval", omitOption: true, wantError: "pending approval", cards: 1},
+			{name: "already approved keeps the watch", recheckURL: source, approved: true},
+		} {
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				const target = "Job 42"
+				const reason = "Job 42 reports a terminal result"
+				command := cmp.Or(tc.command, "example-cli jobs describe 42")
+				st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
+				if tc.approved {
+					st.granted = map[string]bool{"box\n" + command: true}
+				}
+				s, _, task := newSupervisedService(t)
+				holdDigest(s)
+				s.setStore(func() Store { return st })
+				setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "conv1", "server" })
+				enableWaitUntilForTest(t, s)
+				when := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+				if tc.past {
+					when = when.Add(-2 * time.Hour)
+				}
+				watch := map[string]any{"machine": "box", "command": command, "trigger": "changed"}
+				args := map[string]any{"reason": reason}
+				evidence := args
+				machine, session, assistant := "box", "s1", false
+				if tool == "task_review" {
+					machine, session, assistant = "server", "conv1", true
+					evidence = map[string]any{"kind": "watch", "wake": reason, "next_actor": "external"}
+					args["todo_id"], args["verdict"], args["waiting_on"], args["evidence"] = task.ID, "parked", "external_event", evidence
+				}
+				evidence["watch"] = watch
+				if !tc.omitTarget {
+					evidence["target"] = target
+				}
+				if !tc.omitUntil {
+					args["until"] = when.Format(time.RFC3339)
+				}
+				if !tc.omitOption {
+					args["recheck_url_if_approval_required"] = tc.recheckURL
+				}
+				raw, err := json.Marshal(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := s.mcpCall(t.Context(), machine, session, tool, raw, assistant)
+				out := resultText(res)
+				p := todoNow(s, task.ID).Supervision.parking()
+				s.askLaters.mu.Lock()
+				cards := len(s.askLaters.list)
+				s.askLaters.mu.Unlock()
+				if cards != tc.cards {
+					t.Errorf("approval cards = %d, want %d", cards, tc.cards)
+				}
+				if (len(st.granted) > 0) != tc.approved {
+					t.Errorf("command grants = %v", st.granted)
+				}
+				if tc.wantError != "" {
+					if !res.IsError || !strings.Contains(out, tc.wantError) || p != nil {
+						t.Fatalf("result = %q, park = %+v, want error containing %q", out, p, tc.wantError)
+					}
+					return
+				}
+				if res.IsError || p == nil || p.Evidence == nil || !p.Until.Equal(when) {
+					t.Fatalf("result = %q, park = %+v, want park at %s", out, p, when)
+				}
+				if tc.approved {
+					if p.Evidence.Kind != "watch" || p.Evidence.Watch == nil || strings.Contains(out, "watch_fallback") {
+						t.Fatalf("approved watch replaced: %+v, %q", p.Evidence, out)
+					}
+					return
+				}
+				if p.Evidence.Kind != "external_event" || p.Evidence.Watch != nil || p.Evidence.Target != target || p.Evidence.URL != source || p.Evidence.Wake != reason {
+					t.Fatalf("scheduled recheck evidence = %+v", p.Evidence)
+				}
+				s.sweepParkWatches(t.Context(), when.Add(-time.Minute))
+				if st.row.TodoID != "" || parkIssueURL(p) != "" {
+					t.Fatalf("a scheduled recheck created an observer: %+v", st.row)
+				}
+				var receipt struct {
+					Until         time.Time `json:"until"`
+					WatchFallback string    `json:"watch_fallback"`
+				}
+				if err := json.Unmarshal([]byte(out), &receipt); err != nil || receipt.WatchFallback != "approval_required" || !receipt.Until.Equal(when) {
+					t.Fatalf("missing scheduled recheck receipt: %q (%v)", out, err)
+				}
+				if tool == "wait_until" {
+					retry := s.mcpCall(t.Context(), machine, session, tool, raw, assistant)
+					if retry.IsError || !strings.Contains(resultText(retry), `"watch_fallback":"approval_required"`) || !strings.Contains(resultText(retry), `"state":"already_waiting"`) {
+						t.Fatalf("retry lost the scheduled recheck receipt: %q", resultText(retry))
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -1,5 +1,21 @@
 # Lessons: web UI and interactions
 
+## Live totals can precede the first snapshot (#26180)
+
+A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
+update. Keep the manager-scoped push revision independently and apply it over any response whose read started
+earlier; clear it with account state. Testing only a mounted sidebar misses this ordering. Older responses can omit
+`manager`, so use the established built-in manager identity rather than a new fallback.
+
+## A suffix Range on an empty file is a malformed 206, not a failure (#28980)
+
+The hub serves files through Go's `http.ServeContent`. For a 0-byte file and `Range: bytes=-N` it answers `206` with
+`Content-Range: bytes 0--1/0`, `Content-Length: 0` and no body. Background tasks read a command's output that way and
+showed "Couldn't load output" for every command that had printed nothing yet. Accept exactly that answer, with no
+body, as empty output; a server that ignores Range and every other malformed range still fail. The mock hub
+answered such a file with `416`, so screenshots and UI tests could not show the bug: make a mock answer what the hub
+answers, not what a range handler ought to.
+
 ## Resolve source references before sending file paths to a node (#28699)
 
 Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
@@ -849,6 +865,10 @@ A background wake can reopen an exchange before its recap. Find the live exchang
 
 A paged list can publish rows before its independent source-status request completes. Gate the optional Personal agents section on both results, not merely a loaded count, and keep its subscription mounted while hidden. An `agents` event that says the list changed (`session_ids: []`, which the hub sends when a source is added or removed, when its listing starts or stops failing, and for an extension's keyless `agentsrc.updated`) must reread source status as well as sessions in bounded mode; otherwise enabling a source leaves the entry hidden until a reload. An event naming sessions rereads only the sessions, and the status with them once it is a minute old (#7681): the status read asks every source's extension in turn, and a session's new message does not change it. Cold failures with no conversations stay hidden, while refresh errors for existing conversations retain their retry UI. Regress both result orders and live empty/setup transitions under StrictMode.
 
+## Edit the saved sidebar arrangement by group ID (#28869)
+
+An assistant switch changes the visible groups. Merge its group edits into the saved order by ID so other assistants' groups keep their titles, positions, and assignments. Legacy navigation replaces the whole `pages` object on a write. Carry along unedited fields, including another client's `more: false`, even when the Web sidebar does not use them to render.
+
 ## Report evidence is separate from report prose (#2554)
 
 The supervision feed's `body.evidence` is a separate array, not part of `body.text`. Hide that array only in the report renderer: preserve authored links and newlines in the body, as well as review-checklist evidence. The server also carries report evidence into its supervision prompt and uses it to validate completion handoffs; removing the wire field would change supervision behavior and break compatibility. Check the actual feed renderer, including expanded progress reports, rather than filtering URL-shaped text.
@@ -1587,6 +1607,13 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 A narrow shell can unmount its sidebar list and mount the same list in the Agents page in one React commit. A hook-local snapshot and cooldown make every handoff download the whole inventory again. Share the credential-scoped snapshot, in-flight request and refresh deadline; a one-second last-consumer grace permits handoff but does not keep the full inventory indefinitely. Reset must synchronously abort and invalidate even when the same credentials reload in one commit. Test simultaneous consumers, StrictMode, expiry, late responses and local-edit overlays. An 8,356-row synthetic fixture with 20 handoffs went from 21 GETs (159,636,834 response bytes) to one (7,601,754 bytes); those are uncompressed test response bytes, not production transfer bytes.
 
+## Route public layout invalidations by their own source (#28869)
+
+The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
+Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
+assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
+current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2099,6 +2126,17 @@ test: the fixture gave a due bucket's `todo_ids` as plain strings, and `TodoBoar
 branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run typecheck`; build wire ids in fixtures
 with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
 written.
+
+## A signed URL on screen may only move forward; one failed face load is not final (#29512)
+
+`useSignedURL` used to return the shared cache's URL while it was fresh and otherwise the first URL the hook had signed.
+A picture that stays on screen for minutes (the assistant's face in the sidebar and on the main conversation's row)
+showed the newer URL another copy of the same file had just signed, and on a later render went back to its own first
+one, expired by then. Signed answers are `private, no-store`, so the browser fetched it again, the hub answered 401,
+and the face fell back to the dumpling until the page reloaded. A hook that hands out signed URLs keeps the newest one
+it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
+and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
+short lives in a shot run); without it, the web takes the blob path and never meets this.
 
 ## A verdict on the session row reaches only the latest turn (#27007)
 

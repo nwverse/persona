@@ -996,7 +996,7 @@ func (s *Service) replaceQueuedSupervise(to string, msg relayMsg) bool {
 	}
 	for i := range q {
 		if q[i].Tool == superviseTool && (i > 0 || !b.draining[to]) {
-			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_presence.go)
+			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
 			if signals, structured := decodeDigestSignals(msg.Signals); structured {
 				ackSupervisePendingLocked(b.st.SupervisePending, signals)
 				if len(b.st.SupervisePending) == 0 {
@@ -1108,7 +1108,7 @@ func (s *Service) admissionWaitDigestEntry(ctx context.Context, g superviseSigna
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, DoneWhen: t.Supervision.DoneWhen,
 		Round: t.Supervision.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet}
-	s.setEntryOrigin(ctx, t, web, &e)
+	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }
 
@@ -1144,7 +1144,7 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 			Satisfied: prereqs,
 		},
 	}
-	s.setEntryOrigin(ctx, t, web, &e)
+	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }
 
@@ -1246,7 +1246,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		// Render through the existing review entry, with this receipt as the evidence.
 		e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: sigReview, Detail: handoffResultDetail(h),
 			DoneWhen: v.DoneWhen, Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet}
-		s.setEntryOrigin(ctx, t, web, &e)
+		s.setEntryTaskContext(ctx, t, web, &e)
 		return e, true
 	case sigFailed:
 		if !g.Generation.IsZero() && !g.Remedying && (!t.failedStart() || t.DoneAt.After(g.At) ||
@@ -1529,7 +1529,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 					ExternalInfo: s.needsUserExternalInfoEntry(ctx, t, source, summary),
 				}
 				e.LastReview = s.lastReviewEntry(ctx, v)
-				s.setEntryOrigin(ctx, t, web, &e)
+				s.setEntryTaskContext(ctx, t, web, &e)
 				s.briefEntry(ctx, t.ID, &e)
 				return e, true
 			}
@@ -1555,7 +1555,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e.Detail = ""
 		e.OutageRecovery = outageRecoveryText
 	}
-	s.setEntryOrigin(ctx, t, web, &e)
+	s.setEntryTaskContext(ctx, t, web, &e)
 	if note := breakerNote(g, answerLanguage(string(s.botLang(ctx)))); note != "" && g.Kind != sigAllStopped {
 		if e.Detail != "" {
 			e.Detail = note + "\n" + e.Detail
@@ -1738,7 +1738,7 @@ func (s *Service) agentSendRepliesDigestEntry(ctx context.Context, g superviseSi
 		return prompts.SuperviseEntry{}, false
 	}
 	e.ID, e.Title, e.Link, e.Quiet = t.ID, t.Title, todoLink(web, t.ID), t.Quiet
-	s.setEntryOrigin(ctx, t, web, &e)
+	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true
 }
 
@@ -1792,8 +1792,9 @@ func (s *Service) originAttribution(ctx context.Context, t Todo, web string) (id
 	return t.Origin, s.originDisplayName(ctx, cfg, t.Origin), sessionLink(web, s.directionMachine(ctx, cfg, t.Origin), t.Origin, true)
 }
 
-// setEntryOrigin populates e's origin conversation attribution from t.
-func (s *Service) setEntryOrigin(ctx context.Context, t Todo, web string, e *prompts.SuperviseEntry) {
+// setEntryTaskContext sets the audience and origin of a task entry.
+func (s *Service) setEntryTaskContext(ctx context.Context, t Todo, web string, e *prompts.SuperviseEntry) {
+	e.Audience = t.Audience
 	e.OriginID, e.OriginTitle, e.OriginLink = s.originAttribution(ctx, t, web)
 }
 

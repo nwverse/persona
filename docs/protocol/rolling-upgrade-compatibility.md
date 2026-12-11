@@ -2,6 +2,16 @@
 
 > 实现与本地隔离验证清单。基线为 `39a706a338`；改名提交为 `5969be6293`。验收范围为服务端、脚本、网页及 Android 协议／逻辑；原生系统升级边界另由 #6152／#6192 验证。本清单不授权部署、上传或恢复发布循环。
 
+## Persona chat totals (#26180)
+
+The main-space assistant response may include `sidebar.unarchived_chat_count`; `assistant_settings` broadcasts carry
+that same manager-scoped object after chat inventory changes. The object is optional, but its integer count is not:
+zero means no matching chats, not an older manager. Old managers omit the object. The existing settings event crosses
+old hubs unchanged; old clients ignore the optional payload and retain their normal settings refresh. New clients
+apply a count-only settings event without reloading. The web falls back to its existing unarchived conversation list
+only for a missing/null object or count, never for zero. Native clients must omit the number when absent. A sidebar push received during an assistant
+read wins over that older response. Keep this compatibility path while older managers remain supported.
+
 ## 协商规则（各端共同遵循）
 
 - 新 hub 在认证后的 `hello.features` 与受保护的 health 能力中报告 `persona_contracts_v1`；app 可在 WebSocket URL 的 `features` 或 `client_hello.features` 中报告同名能力。
@@ -805,6 +815,10 @@ side is the next step of #22393.
 | New node, manager that does not take them, or an older manager | No `owner_lines_v1`: the node reads and sends nothing, and writes no file. A full `node.configure` without the field turns it off; what it had queued waits for a manager that takes the lines again (at most 2,000 lines, 7 days). |
 | Older node, manager that takes the lines | The node announces no `owner_lines_v1`, so it is sent no partial `node.configure` (one it would read as an update of nothing, and reset its Claude directories with) and sends nothing. |
 | Any hub | Unchanged: the request never reaches it, and `manager_features` is the manager's own field of `node.configure`. |
+| New node, manager from before the `program` mark (#29255) | A program's `claude -p` prompt carries a mark the manager does not know, which it reads as `unverified`: the line is not kept, as the newer manager does not keep it. |
+| Older node, manager that knows `program` | No line carries the mark: a program's prompt is judged as before, and may be kept as `owner_typed`. |
+| New node, manager from before `reply` (#29254) | The manager ignores the field: the line is kept as before, without the reply. |
+| Older node, manager that keeps `reply` | No line carries one: the column stays empty and the triage shows the line as before. |
 
 ### Titles of new sessions in Claude's desktop app (#13728)
 

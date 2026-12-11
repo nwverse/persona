@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,6 +31,8 @@ type ParkEvidence struct {
 	Wake   string     `json:"wake"`
 	// NextActor is required on admission. Old reviews can have typed evidence without it.
 	NextActor string `json:"next_actor,omitempty"`
+	// WatchFallback records a timed recheck whose command watch required approval.
+	WatchFallback assistantwire.WatchFallbackReason `json:"watch_fallback,omitempty"`
 	// InteractionID is an external_event's existing pending owner request, verified against this task's worker.
 	InteractionID string                        `json:"interaction_id,omitempty"`
 	Deploy        *parkDeployment               `json:"deploy_contains,omitempty"`
@@ -39,6 +42,10 @@ type ParkEvidence struct {
 	RecordedBy    string                        `json:"recorded_by,omitempty"`
 	Reply         *connectorwire.LarkReplyWatch `json:"reply,omitempty"`
 	WakeOn        *schedule.TaskWakeOn          `json:"wake_on,omitempty"`
+}
+
+func (e *ParkEvidence) isScheduledRecheck() bool {
+	return e != nil && e.WatchFallback == assistantwire.WatchFallbackApprovalRequired
 }
 
 // ParkContact names an already sent request, not a draft, a proposed reminder or a send whose outcome is unknown.
@@ -85,7 +92,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	e := input.clone()
 	e.Kind, e.Target, e.URL, e.Wake = strings.TrimSpace(e.Kind), strings.TrimSpace(e.Target), strings.TrimSpace(e.URL), strings.TrimSpace(e.Wake)
 	e.InteractionID = strings.TrimSpace(e.InteractionID)
-	e.RecordedBy = ""
+	e.RecordedBy, e.WatchFallback = "", ""
 	var missing []string
 	text := func(name, value string, limit int) {
 		if value == "" || utf8.RuneCountInString(value) > limit {

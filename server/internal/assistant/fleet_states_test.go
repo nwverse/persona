@@ -452,8 +452,8 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 			Quiet: []SessionRef{ref("q1")}},
 		Channels: &ChannelsReport{Turns: []ChannelTurn{{MachineID: "mac", SessionID: "c1"}}},
 	})
-	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") {
-		t.Fatal("isInboxAgent")
+	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") || s.fleet.rep.sessions["provisional"].SessionID != "" {
+		t.Fatal("isInboxAgent, or the complete report kept the seeded cache's provisional view")
 	}
 	if !s.quietSession("mac", "q1") || s.quietSession("mac", "t1") {
 		t.Fatal("quietSession")
@@ -488,8 +488,8 @@ func TestFleetKeepSnapshotPartialDoesNotSkipSeed(t *testing.T) {
 		t.Fatal("the initial partial snapshot did not stay provisional")
 	}
 	s.viewMachineConversations(ctx, Device{ID: "mac"})
-	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != OriginUser || !s.fleet.rep.seedComplete {
-		t.Fatalf("seed after partial snapshot: complete=%t view=%+v", s.fleet.rep.seedComplete, got)
+	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != OriginUser || !s.fleet.rep.seedComplete || s.fleet.rep.sessions["provisional"].SessionID == "" {
+		t.Fatalf("seed after partial snapshot kept no provisional view or missed the book: complete=%t view=%+v", s.fleet.rep.seedComplete, got)
 	}
 }
 

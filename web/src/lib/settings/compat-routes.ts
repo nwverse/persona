@@ -4,7 +4,7 @@ import type { AgentTab, CoreTab } from "../settings-href";
 import { decodeURIComponentSafe } from "../uri";
 
 export const SETTINGS_CATEGORY_GROUPS = {
-  preferences: ["general", "appearance", "notifications", "shortcuts"],
+  preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
   intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
   capabilities: ["models", "agents", "repositories", "skills", "integrations"],
   system: ["devices", "hub", "labs"],
@@ -58,6 +58,7 @@ const ANCHORED_CATEGORIES = {
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
   ],
+  "interface-layout": ["interface-layout"],
   notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "extension-alerts"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
@@ -76,7 +77,7 @@ const ANCHORED_CATEGORIES = {
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
-    "standing-authorizations",
+    "standing-authorizations", "assistant-write-boundary",
   ],
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
@@ -85,7 +86,7 @@ const ANCHORED_CATEGORIES = {
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
-  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp"],
+  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],
   devices: ["devices", "this-browser", "hub-address", "computers", "install-app", "disconnect"],
   hub: ["hub-recovery", "hub-version", "hub-update", "hubs"],

@@ -1,0 +1,391 @@
+package uiplacementshttp
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+func placementsOn(buckets []assistantwire.UIPlacementBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID, host string) []string {
+	var entries []string
+	for _, bucket := range buckets {
+		if bucket.Scope == scope && bucket.RegionID == region {
+			for _, entry := range bucket.Entries {
+				if entry.Binding != nil && slices.Contains(entry.Binding.Hosts, host) {
+					entries = append(entries, entry.ID.String()+"="+string(entry.Visibility))
+				}
+			}
+		}
+	}
+	return entries
+}
+
+func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, nil, nil)
+	state := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "example-hub", "full", nil), http.StatusOK)
+	for _, tc := range []struct {
+		region assistantwire.UIPlacementRegionID
+		want   string
+	}{
+		{ConversationHeader, `
+			core/conversation.tasks=pinned core/conversation.locate-in-sidebar=pinned core/conversation.session-overview=pinned
+			core/conversation.files=pinned core/conversation.new-chat=pinned core/conversation.share=more core/conversation.find=more
+			core/conversation.knowledge=more core/conversation.ask-on-side=more core/conversation.rename=more
+			core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
+			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
+			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
+			core/conversation.copy-session-id=more core/conversation.delete=more`},
+		{"core/message.footer", `
+			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
+			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
+			core/message.edit=pinned core/message.select-text=more core/message.scroll-to-top=pinned core/message.use-as-context=more
+			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`},
+		{"core/message.selection-toolbar", `
+			core/message.selection-copy=pinned core/message.selection-share=pinned core/message.selection-translate=pinned
+			core/message.selection-ask-on-side=pinned core/message.selection-add-image=pinned`},
+		{"core/composer.actions", `
+			core/composer.open-attachments=pinned core/composer.model=pinned module/voice/dictation=pinned core/composer.context-meter=pinned
+			core/composer.attach-local=more core/composer.attach-plan=more core/composer.reference-file=more
+			core/composer.reference-session=more core/composer.reference-skill=more`},
+		{"core/navigation.sidebar-header", `
+			core/navigation.search-chats=pinned core/navigation.open-split=pinned core/navigation.theme=pinned core/navigation.fullscreen=hidden`},
+		{"core/navigation.sidebar-conversations", "core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned"},
+		{"core/navigation.sidebar-conversation-menu", `
+			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more
+			core/navigation.conversation-clear=more core/navigation.conversation-new-main=more core/navigation.conversation-move-direction=more
+			core/navigation.conversation-rename=more core/navigation.conversation-archive=more core/navigation.conversation-copy-id=more
+			core/navigation.conversation-delete=more`},
+		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
+	} {
+		t.Run(tc.region.String(), func(t *testing.T) {
+			want := strings.Fields(tc.want)
+			if got := placementsOn(state.Effective, "regular", tc.region, "web"); !slices.Equal(got, want) {
+				t.Fatalf("regular Web placements = %v, want %v", got, want)
+			}
+			if tc.region == ConversationHeader {
+				for i, entry := range want {
+					if id, pinned := strings.CutSuffix(entry, "=pinned"); pinned {
+						want[i] = id + "=more"
+					}
+				}
+			}
+			if got := placementsOn(state.Effective, "compact", tc.region, "web"); !slices.Equal(got, want) {
+				t.Fatalf("compact Web placements = %v, want %v", got, want)
+			}
+		})
+	}
+	row, _ := store.Raw(settingKey(state.Layout.Owner))
+	t.Logf("initialized public layout is %d bytes", len(row))
+}
+
+func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {
+	rec := publicRecommendation()
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier"}
+	row, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "initial", rec.Baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		want  string
+	}{
+		{"android:compact", `
+			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
+			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
+			core/conversation.topics=pinned core/conversation.terminal=more`},
+		{"android:regular", `
+			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
+			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
+			core/conversation.topics=pinned core/conversation.terminal=more`},
+		{"harmony:compact", `
+			core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more core/conversation.ask-on-side=more
+			core/conversation.export=more core/conversation.topics=more core/conversation.terminal=more`},
+		{"harmony:regular", `
+			core/conversation.new-chat=pinned core/conversation.share=more core/conversation.ask-on-side=more
+			core/conversation.export=more core/conversation.topics=more`},
+		{"ios:compact", `
+			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.new-chat=pinned
+			core/conversation.share=more core/conversation.knowledge=more core/conversation.rename=more core/conversation.terminal=more`},
+		{"ios:regular", `
+			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.share=pinned
+			core/conversation.knowledge=more core/conversation.rename=more core/conversation.terminal=more`},
+		{"macos:regular", "core/conversation.terminal=pinned"},
+	} {
+		t.Run(string(tc.scope), func(t *testing.T) {
+			view, err := uiplacementsadapt.Project(row, rec, tc.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, _, _ := strings.Cut(string(tc.scope), ":")
+			if got, want := placementsOn(view, tc.scope, ConversationHeader, host), strings.Fields(tc.want); !slices.Equal(got, want) {
+				t.Fatalf("native header placements = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestPublicRecommendationPreservesNativeFooterComposerAndTabDefaults(t *testing.T) {
+	rec := publicRecommendation()
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier"}
+	row, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "initial", rec.Baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const composer = `core/composer.open-attachments=pinned core/composer.model=pinned module/voice/dictation=pinned
+		core/composer.expand=pinned core/composer.attach-local=more core/composer.reference-file=more core/composer.reference-session=more`
+	for _, tc := range []struct {
+		host     string
+		scopes   []assistantwire.UIPlacementScope
+		footer   string
+		composer string
+	}{
+		{"android", []assistantwire.UIPlacementScope{"android:compact", "android:regular"}, `
+			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.turn-usage=pinned
+			core/message.forward=more core/message.share-image=more core/message.star=more core/message.edit=pinned
+			core/message.select-text=more core/message.use-as-context=more core/message.rewind-conversation=more
+			core/message.rewind-code=more core/message.delete=more`, composer},
+		{"harmony", []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"}, `
+			core/message.copy=more core/message.fork=more core/message.quote=more core/message.translate=pinned core/message.turn-usage=pinned
+			core/message.forward=more core/message.star=more core/message.edit=more core/message.select-text=more core/message.use-as-context=more
+			core/message.rewind-conversation=more core/message.rewind-code=more`, composer},
+		{"ios", []assistantwire.UIPlacementScope{"ios:compact", "ios:regular"}, `
+			core/message.copy=more core/message.fork=more core/message.quote=more core/message.translate=pinned core/message.turn-usage=pinned
+			core/message.forward=more core/message.share-image=more core/message.star=more core/message.edit=more core/message.select-text=more
+			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`, composer},
+		{"macos", []assistantwire.UIPlacementScope{"macos:regular"}, "", ""},
+	} {
+		for _, scope := range tc.scopes {
+			t.Run(string(scope), func(t *testing.T) {
+				view, err := uiplacementsadapt.Project(row, rec, scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantTabs := ""
+				if scope == "ios:compact" {
+					wantTabs = "core/navigation.phone-messages=hidden"
+				}
+				for _, region := range []struct {
+					id   assistantwire.UIPlacementRegionID
+					want string
+				}{
+					{"core/message.footer", tc.footer},
+					{"core/composer.actions", tc.composer},
+					{"core/navigation.mobile-tab-bar", wantTabs},
+					{"core/navigation.sidebar-conversation-menu", ""},
+				} {
+					if got, want := placementsOn(view, scope, region.id, tc.host), strings.Fields(region.want); !slices.Equal(got, want) {
+						t.Errorf("%s placements = %v, want %v", region.id, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+	const hub = "example-hub"
+	const footer assistantwire.UIPlacementRegionID = "core/message.footer"
+	const preview assistantwire.UIPlacementRegionID = "core/files.preview-toolbar"
+	const inbox assistantwire.UIPlacementRegionID = "core/inbox.list-toolbar"
+	const overview assistantwire.UIPlacementRegionID = "core/overview.header"
+	const scope assistantwire.UIPlacementScope = "web:regular"
+	// Freeze previously accepted entries across the catalog expansions.
+	legacy := assistantwire.UIPlacementLayout{
+		Owner:    assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"},
+		Revision: "accepted-before-upgrade",
+		Baseline: []assistantwire.UIPlacementBucket{
+			{Scope: "global", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{
+				{ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: "pinned"},
+				{ID: conversationTopics, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"harmony"}}, Visibility: "more"},
+				{ID: conversationFind, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"android"}}, Visibility: "more"},
+				{ID: conversationTerminal, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios", "macos"}}, Visibility: "more"},
+			}},
+			{Scope: "global", RegionID: footer, Entries: []assistantwire.UIPlacementEntry{
+				{ID: messageCopy, Visibility: "pinned", Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}},
+			}},
+			{Scope: "global", RegionID: preview, Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/files.edit", "pinned", "web"),
+			}},
+			{Scope: "global", RegionID: inbox, Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/inbox.search", "pinned", "web"),
+			}},
+			{Scope: "compact", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: "more"}}},
+			{Scope: "macos:regular", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: conversationTerminal, Visibility: "pinned"}}},
+		},
+		Overrides: []assistantwire.UIPlacementBucket{
+			{Scope: scope, RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: "hidden"}}},
+			{Scope: scope, RegionID: preview, Entries: []assistantwire.UIPlacementEntry{{ID: "core/files.edit", Visibility: "hidden"}}},
+		},
+	}
+	key := settingKey(legacy.Owner)
+	original := encode(t, legacy)
+	store.SetRaw(key, original)
+	get := func() assistantwire.UIPlacementState {
+		return response[assistantwire.UIPlacementState](t,
+			uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, hub, "full", nil), http.StatusOK)
+	}
+	before := get()
+	if current, _ := store.Raw(key); !bytes.Equal(current, original) || before.Layout.Revision != legacy.Revision {
+		t.Fatal("the new recommendation rewrote the accepted public layout")
+	}
+	oldRecommendation := recommendation(legacy.Baseline)
+	if before.Recommendation.Digest == oldRecommendation.Digest {
+		t.Fatal("the recommendation digest did not change")
+	}
+	if got := get().Recommendation.Digest; got != before.Recommendation.Digest {
+		t.Fatalf("recommendation digest changed between reads: %s, then %s", before.Recommendation.Digest, got)
+	}
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		host  string
+	}{
+		{"web:compact", "web"}, {scope, "web"}, {"android:compact", "android"}, {"android:regular", "android"},
+		{"harmony:compact", "harmony"}, {"harmony:regular", "harmony"}, {"ios:compact", "ios"}, {"ios:regular", "ios"}, {"macos:regular", "macos"},
+	} {
+		record := uiplacementsadapt.Record{Stored: original}
+		oldView, err := uiplacementsadapt.Project(record, oldRecommendation, tc.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newView, err := uiplacementsadapt.Project(record, before.Recommendation, tc.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, region := range []assistantwire.UIPlacementRegionID{ConversationHeader, footer, preview, inbox, overview} {
+			if got, want := placementsOn(newView, tc.scope, region, tc.host), placementsOn(oldView, tc.scope, region, tc.host); !slices.Equal(got, want) {
+				t.Errorf("%s %s changed across the upgrade: %v, want %v", tc.scope, region, got, want)
+			}
+		}
+	}
+
+	editMessage := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: messageEdit}
+	selectText := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: "core/message.select-text"}
+	patch := func(revision assistantwire.UIPlacementRevision, status int, ops ...assistantwire.UIPlacementOp) {
+		t.Helper()
+		req := assistantwire.UIPlacementPatch{Owner: legacy.Owner, Revision: revision, Operations: ops}
+		recorded := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, hub, "full", encode(t, req))
+		if recorded.Code != status {
+			t.Fatalf("PATCH returned %d, want %d: %s", recorded.Code, status, recorded.Body)
+		}
+	}
+	hide := assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpSetVisibility, Target: &selectText, Visibility: "hidden"}
+	patch(before.Layout.Revision, http.StatusBadRequest, hide)
+	adopt := assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision, RecommendationDigest: oldRecommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: editMessage, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: selectText, Leaf: assistantwire.UIPlacementLeafBinding},
+		},
+	}
+	patch(before.Layout.Revision, http.StatusConflict, adopt)
+	adopt.RecommendationDigest = before.Recommendation.Digest
+	patch(before.Layout.Revision, http.StatusOK, adopt)
+	requireFooter := func(want ...string) assistantwire.UIPlacementRevision {
+		t.Helper()
+		state := get()
+		if got := placementsOn(state.Effective, scope, footer, "web"); !slices.Equal(got, want) {
+			t.Fatalf("footer = %v, want %v", got, want)
+		}
+		raw, _ := store.Raw(key)
+		compactView, err := uiplacementsadapt.Project(uiplacementsadapt.Record{Stored: raw}, state.Recommendation, "web:compact")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := placementsOn(compactView, "web:compact", footer, "web"); !slices.Equal(got, []string{"core/message.copy=pinned"}) {
+			t.Fatalf("web:regular adoption changed web:compact: %v", got)
+		}
+		return state.Layout.Revision
+	}
+	revision := requireFooter("core/message.copy=pinned", "core/message.edit=pinned", "core/message.select-text=more")
+	patch(revision, http.StatusOK, hide,
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpMoveBefore, Target: &selectText, BeforeID: editMessage.ID})
+	revision = requireFooter("core/message.copy=pinned", "core/message.select-text=hidden", "core/message.edit=pinned")
+	patch(revision, http.StatusOK,
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &selectText, Leaf: assistantwire.UIPlacementLeafVisibility},
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &selectText, Leaf: assistantwire.UIPlacementLeafOrder})
+	revision = requireFooter("core/message.copy=pinned", "core/message.edit=pinned", "core/message.select-text=more")
+
+	// The old Web Copy remains accepted while iPhone opts into its own binding and menu default.
+	iosCopy := assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: footer, ID: messageCopy}
+	patch(revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: iosCopy, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: iosCopy, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	})
+	requireFooter("core/message.copy=pinned", "core/message.edit=pinned", "core/message.select-text=more")
+	native := get().Effective
+	if got := placementsOn(native, "ios:compact", footer, "ios"); !slices.Equal(got, []string{"core/message.copy=more"}) {
+		t.Fatalf("iPhone footer after adoption = %v", got)
+	}
+	if got := placementsOn(native, "ios:regular", footer, "ios"); len(got) != 0 {
+		t.Fatalf("iPhone adoption reached the regular iOS footer: %v", got)
+	}
+
+	// Adopt one new bucket entry and one tail entry without widening their scope or losing the prior edit override.
+	followAll := assistantwire.UIPlacementTarget{Scope: scope, RegionID: overview, ID: "core/overview.follow-all"}
+	download := assistantwire.UIPlacementTarget{Scope: scope, RegionID: preview, ID: "core/files.archive-entry-download"}
+	revision = get().Layout.Revision
+	patch(revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: followAll, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: followAll, Leaf: assistantwire.UIPlacementLeafVisibility},
+			{Target: download, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: download, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	})
+	effective := get().Effective
+	if got := placementsOn(effective, scope, overview, "web"); !slices.Equal(got, []string{"core/overview.follow-all=pinned"}) {
+		t.Errorf("regular Web Overview after adoption = %v", got)
+	}
+	if got := placementsOn(effective, scope, preview, "web"); !slices.Equal(got, []string{"core/files.edit=hidden", "core/files.archive-entry-download=pinned"}) {
+		t.Errorf("regular Web preview after adoption = %v", got)
+	}
+	if got := placementsOn(effective, "web:compact", overview, "web"); len(got) != 0 {
+		t.Errorf("regular Web adoption reached compact Web Overview: %v", got)
+	}
+	if got := placementsOn(effective, "web:compact", preview, "web"); !slices.Equal(got, []string{"core/files.edit=pinned"}) {
+		t.Errorf("regular Web adoption changed compact Web preview: %v", got)
+	}
+
+	// Phase 5 already offered Edit on Web. Confirm the native binding and its menu default on iPhone alone.
+	iosEdit := assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: preview, ID: "core/files.edit"}
+	revision = get().Layout.Revision
+	patch(revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: iosEdit, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: iosEdit, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	})
+	after := get()
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		host  string
+		want  string
+	}{
+		{"ios:compact", "ios", "core/files.edit=more"},
+		{"ios:regular", "ios", ""},
+		{"web:compact", "web", "core/files.edit=pinned"},
+		{scope, "web", "core/files.edit=hidden core/files.archive-entry-download=pinned"},
+	} {
+		if got, want := placementsOn(after.Effective, tc.scope, preview, tc.host), strings.Fields(tc.want); !slices.Equal(got, want) {
+			t.Errorf("%s preview after native adoption = %v, want %v", tc.scope, got, want)
+		}
+	}
+}

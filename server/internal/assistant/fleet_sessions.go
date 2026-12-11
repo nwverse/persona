@@ -189,7 +189,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.reconnectedTurnEnd(machine, sess, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
-	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
+	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
@@ -459,6 +459,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
 	}
 	s.liveChanged(false)
+	s.publishSidebar(context.Background())
 	return list, true
 }
 
@@ -791,22 +792,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	return s.deletionRows(context.Background(), machine, list, false)
 }
 
-// reconcileFoldedEffort aligns row.Effort with the active folded suffix effort when the session is already running a
-// model ID carrying that suffix (for example gemini-4-neon-high with model_pick {model: "gemini-4-neon", effort: "high"}),
-// preventing an older node or stale transcript mode from displaying the previous model's effort.
-func reconcileFoldedEffort(row *proto.Session) {
-	if row == nil || row.ModelPick == nil || row.ModelPick.Effort == "" || row.Model == "" {
-		return
-	}
-	base, suffixEffort, ok := models.SplitEffortSuffix(proto.TrimModelWindow(row.Model))
-	if !ok || suffixEffort != row.ModelPick.Effort {
-		return
-	}
-	pickModel := proto.TrimModelWindow(row.ModelPick.Model)
-	if pickModel == base || pickModel == proto.TrimModelWindow(row.Model) {
-		row.Effort = suffixEffort
-	}
-}
+func reconcileFoldedEffort(row *proto.Session) { models.ReconcileFoldedEffort(row) }
 
 // decoratedSession is one of the machine's sessions as the apps get it. Each row is decorated on its own, so the one
 // the node lists is decorated alone (listedSession, as readinessMain does), not the machine's whole list for each

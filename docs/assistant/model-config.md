@@ -207,6 +207,15 @@ only the prompt and the answer travel.
   its own address and key, as before; direct API connections are unchanged. Other CLIs/runtimes without a verified
   zero-tool contract (such as `omp` or external runtimes) are not offered. A launcher deleted since it was picked fails
   with "can't call this provider", never a run.
+- **An external Antigravity companion on the node's own sign-in** (#28936): the node yields to an external `agy`
+  companion (`docs/integrations/runtimes.md`, "Antigravity CLI"), and its `agy` launcher is then offered here too when the
+  node verified, as the companion said hello, that the run would be the same account: the companion's own process
+  connected on the node's `runtime.sock` (not a daemon's link, a named pipe or a relay) as the node's user, it is the
+  default `agy` runtime (not a custom runtime id nor a remote-agent instance) on the node's own companion package, and
+  the agy directory its hello names (`data_dir`) is the node's. The node then lists the launcher with `model_run: true`
+  and answers `model.run` with its own `agy`, as for the built-in companion; nothing runs through the companion. Without
+  any one of these the launcher stays refused, so a companion on another agy directory never runs on the node's
+  sign-in (#12120). Code: `localAgyAccount` in `server/internal/node/agybridge.go`.
 - **Which computer**: the main chat's (Settings › Assistant), which the purpose's `machine_id` in
   `GET /api/v1/model-config` names. With none set, the purpose says so.
 - **What is sent**: the manager resolves the purpose as always, then sends one `model.run` call to that computer's node
@@ -245,9 +254,12 @@ only the prompt and the answer travel.
   through", failures in the window show beside the status ("Recent: 2 of 6 failed"), and a tripped breaker's status
   is red (open) or orange (half open). `circuit.last_failure` is the last failure's one line (`ai.LogReason`) and
   `last_failure_kind` what it ran into, which the hub tells from the error itself, never its text
-  (`purposeFailureKindFor`: `timeout`, `truncated`, `rate_limit`, `auth`, `upstream`, `other`). The row's **?** and
-  the editor show both, and suggest a lower effort when the purpose runs at the highest (`xhigh`, `max`) and ran out
-  of time or output. The Apple and Android apps do not show it yet.
+  (`purposeFailureKindFor`: `timeout`, `truncated`, `rate_limit`, `auth`, `upstream`, `other`). The live window
+  excludes caller cancellation, a model refusal, a missing configuration, unsupported image input and a short-budget
+  best-effort call's timeout (logged `result=timeout_fallback`, not counted as a failure anywhere). An excluded
+  half-open probe only releases its probe generation. The separate 7-day usage accounting still records a completed
+  refused call as a failure. The row's **?** and the editor show both, and suggest a lower effort when the purpose runs
+  at the highest (`xhigh`, `max`) and ran out of time or output. The Apple and Android apps do not show it yet.
 - **How it runs and isolation guarantees**: the node runs the launcher in a fresh `persona-check-*` temporary directory
   that is removed afterwards. Prompts and system instructions are passed through `0600` temp files / stdin (never argv)
   and are never logged. Each supported CLI enforces zero-tool, zero-MCP, zero-hook, and no-session-persistence boundaries

@@ -22,7 +22,7 @@ import (
 const Purpose = assistantwire.PurposeOwnerWordsTriage
 
 // PromptVersion is the version of the triage's prompt and input, kept with each verdict it writes.
-const PromptVersion = 7
+const PromptVersion = 9
 
 const (
 	// batchSize is the most lines one model call sorts; roundBatches the most calls one round makes.
@@ -47,7 +47,7 @@ const (
 )
 
 // Host is what the triage needs of the manager: platform.Base, the triage model's client, the Task Kernel's create
-// path, and the settings that let triage run.
+// path, and the settings that let triage run. Waking a task's supervisor is the separate Waker collaborator (wake.go).
 type Host interface {
 	platform.Base
 	// PurposeModel is the client of the model use id (Purpose).
@@ -71,6 +71,8 @@ type Store interface {
 	OwnerUtteranceCorrections(ctx context.Context, limit int) ([]db.OwnerUtteranceRow, error)
 	SortOwnerUtteranceInto(ctx context.Context, s db.OwnerUtteranceSorting) error
 	TriageTasks(ctx context.Context, span db.TriageTaskSpan, limit int) ([]db.TriageTask, error)
+	// Setting reads the assistant's directions and the owner's filings of sessions under them (#29256).
+	Setting(ctx context.Context, key string, out any) (bool, error)
 	LatestTaskWords(ctx context.Context, tasks []string, perTask int) ([]db.TaskWordsLine, error)
 	SessionTaskHints(ctx context.Context, since time.Time) ([]db.SessionTaskWords, error)
 	SearchTurnReply(ctx context.Context, machine, session, item string, before, replies int) ([]db.SearchItemRow, []db.SearchItemRow, error)
@@ -96,22 +98,28 @@ var errLeaseLost = errors.New("the triage lease was lost mid-round")
 // lines, tasks and links are in the database.
 type Triage struct {
 	host    Host
+	waker   Waker  // the task-supervisor path (wake.go); nil tells nobody
 	holder  string // this triage's name for the background lease
 	running atomic.Bool
 	round   sync.Mutex    // one round at a time in this process; the lease keeps others out
 	renew   time.Duration // how often a round renews its lease (renewEvery; shorter in tests)
+	tick    time.Duration // how often the loop looks at the queue (tick; shorter in tests)
 	// wmu guards loop (the running loop's context, nil while it does not run: a window run lives in it) and win (the
 	// latest window run, window.go).
 	wmu  sync.Mutex
 	loop context.Context
 	win  *window
+	// waking is what the triage remembers of the supervisors it woke (wake.go); now its clock for them (time.Now).
+	waking waking
+	now    func() time.Time
 }
 
-// New is the triage of host's queue.
-func New(host Host) *Triage {
+// New is the triage of host's queue. waker is the supervision path for attached words (wake.go); nil disables those
+// messages, for a caller with no supervisor to tell.
+func New(host Host, waker Waker) *Triage {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery}
+	return &Triage{host: host, waker: waker, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery, tick: tick, now: time.Now}
 }
 
 // Run sorts the lines when enabled until ctx ends: at once when 20 are pending, else once the owner's interval has
@@ -130,7 +138,7 @@ func (t *Triage) Run(ctx context.Context) error {
 		t.loop = nil
 		t.wmu.Unlock()
 	}()
-	tk := time.NewTicker(tick)
+	tk := time.NewTicker(t.tick)
 	defer tk.Stop()
 	var last time.Time
 	for {
@@ -140,6 +148,7 @@ func (t *Triage) Run(ctx context.Context) error {
 			}
 			last = time.Now()
 		}
+		t.flush(ctx) // the lines held for a supervisor told less than wakeEvery ago (wake.go)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -165,7 +174,9 @@ func (t *Triage) enabled(ctx context.Context) bool {
 // due says a round should run now: 20 lines are pending, or any is and the last round was the owner's interval ago or
 // more.
 func (t *Triage) due(ctx context.Context, last time.Time) bool {
-	if !t.host.TasksKernelOn(ctx) || !t.enabled(ctx) {
+	on := t.host.TasksKernelOn(ctx) && t.enabled(ctx)
+	t.waking.seen(on, t.now()) // a line from before triage was turned on wakes nobody (wake.go)
+	if !on {
 		return false
 	}
 	st := t.store()
@@ -236,7 +247,12 @@ func (t *Triage) sort(ctx context.Context) (report modapi.OwnerUtteranceTriageRe
 	if _, err := withTimeout(ctx, func(ctx context.Context) (struct{}, error) { return struct{}{}, st.PruneTaskWords(ctx) }); err != nil {
 		t.host.Logf("assistant: owner words triage: prune: %v", err)
 	}
-	g := liveGround{st: st, host: t.host}
+	// What the round attaches, and the lines it read, for the supervisors it wakes once it ends (wake.go): only a
+	// round's, never a window run's.
+	start, read := t.now(), map[int64]db.OwnerUtteranceRow{}
+	var attached []db.TaskWordsLink
+	defer func() { t.wake(ctx, st, start, read, attached) }()
+	g := liveGround{st: st, host: t.host, attached: &attached}
 	j := judge{model: t.host.PurposeModel(Purpose), lang: t.host.Lang(ctx)}
 	since := time.Now().Add(-backlog)
 	for range roundBatches {
@@ -248,6 +264,9 @@ func (t *Triage) sort(ctx context.Context) (report modapi.OwnerUtteranceTriageRe
 		}
 		if len(lines) == 0 {
 			break
+		}
+		for _, l := range lines {
+			read[l.ID] = l
 		}
 		got, err := sortBatch(ctx, g, j, lines)
 		add(&report, got)

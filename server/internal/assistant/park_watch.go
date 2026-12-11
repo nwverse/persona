@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +36,7 @@ type parkWatchObservation = assistantwire.ParkWatchObservation
 
 var errInvalidWatchResult = parkwatch.ErrInvalidResult
 var errWatchUnavailable = parkwatch.ErrUnavailable
+var errParkWatchApprovalRequired = errors.New("watch requires approval")
 
 type parkWatchStore interface {
 	PutParkWatch(context.Context, db.ParkWatchRow) error
@@ -75,6 +77,7 @@ type parkWatchAsk struct {
 	Machine, Session     string
 	Agent                bool
 	Target, Wake, Reason string
+	recheckOnApproval    bool
 }
 
 // parkWatchAutoApproveOn is assistant.park_watch_auto_approve: off unless explicitly true.
@@ -94,11 +97,8 @@ func (s *Service) parkWatchAllowedBySetting(ctx context.Context, w *parkWatch) b
 	return parkWatchAutoApproveOn(s.settings(ctx))
 }
 
-// approveParkWatch admits w when it needs no approval, the owner's switch allows it, or the exact computer and command
-// were approved before. Otherwise it raises one approval card, never parks, and says so. The card goes to an internal
-// reviewer first (park_watch_route.go): a read-only query is the reviewer's to approve, anything else only the owner
-// approves after the reviewer escalates it or its hold runs out. Only a conversation with no reviewer at all keeps the
-// older owner card.
+// approveParkWatch applies the current watch policy. If approval is needed, it either signals an opted-in recheck
+// or routes an approval card through the review flow in park_watch_route.go.
 func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *parkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
@@ -131,6 +131,9 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	if ask.Session == "" {
 		return errors.New("watch approval has no requester; not parked")
 	}
+	if ask.recheckOnApproval {
+		return errParkWatchApprovalRequired
+	}
 	if ask.Machine == "" {
 		ask.Machine = s.conversationMachine(ctx, ask.Session, "")
 	}
@@ -138,7 +141,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	// Who reviews it may start the background supervisor: known before the lock below, which only covers finding and
 	// raising the card.
 	scope := parkWatchScopeOwner
-	if parkWatchReviewable(w.Command) {
+	if autonomy.ParkWatchReviewable(w.Command) {
 		scope = parkWatchScopeReviewer
 	}
 	reviewer := s.parkWatchReviewer(ctx, ask)
@@ -229,6 +232,33 @@ func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
 	if err := parkwatch.Preflight(w.Trigger, result, err); err != nil {
 		return err
 	}
+	return nil
+}
+
+// approveParkWatchOrRecheck turns a validated watch into a timed external wait only when a new approval is needed.
+func (s *Service) approveParkWatchOrRecheck(ctx context.Context, ask parkWatchAsk, p *Parked, source *string, target, until string) error {
+	e := p.Evidence
+	if e == nil || e.Watch == nil {
+		if source != nil {
+			return errors.New("recheck_url_if_approval_required requires a watch")
+		}
+		return nil
+	}
+	ask.Target, ask.Wake, ask.Reason = e.Target, e.Wake, p.Reason
+	ask.recheckOnApproval = source != nil
+	if err := s.approveParkWatch(ctx, ask, e.Watch); err != errParkWatchApprovalRequired {
+		return err
+	}
+	url := strings.TrimSpace(*source)
+	switch {
+	case !parkSourceURL(url):
+		return errors.New("recheck_url_if_approval_required requires the external job's HTTP(S) source URL")
+	case strings.TrimSpace(target) == "":
+		return errors.New("a scheduled recheck requires an explicit external job target")
+	case strings.TrimSpace(until) == "" || !p.Until.After(time.Now()):
+		return errors.New("a scheduled recheck requires an explicit future until")
+	}
+	e.Kind, e.URL, e.Watch, e.WatchFallback = parkExternalEvent, url, nil, assistantwire.WatchFallbackApprovalRequired
 	return nil
 }
 
