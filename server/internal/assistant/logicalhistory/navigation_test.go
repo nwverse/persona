@@ -36,10 +36,14 @@ func TestNavigationRefusesARequestBeforeItReads(t *testing.T) {
 		_, err := c.Call(t.Context(), unreadStore{}, conv, method, json.RawMessage(raw))
 		return err
 	}
-	// A request the reads serve reaches the store, so the checks below are what refuses the others.
-	valid := `{"session_id":"main-chat","from_seq":1,"through_seq":2}`
-	if err := call(proto.MethodSessionItemsWindow, valid); !errors.Is(err, errStoreRead) {
-		t.Fatalf("a valid window on a conversation with no segments: %v, want the store's read", err)
+	// A request each read serves reaches the store, so the checks below are what refuses the others.
+	for _, tc := range []struct{ method, raw string }{
+		{proto.MethodSessionInputPreviews, `{"session_id":"main-chat","positions":[{"id":"u1","seq":1}]}`},
+		{proto.MethodSessionItemsWindow, `{"session_id":"main-chat","from_seq":1,"through_seq":2}`},
+	} {
+		if err := call(tc.method, tc.raw); !errors.Is(err, errStoreRead) {
+			t.Fatalf("a valid %s on a conversation with no segments: %v, want the store's read", tc.method, err)
+		}
 	}
 	for _, tc := range []struct{ method, raw string }{
 		{proto.MethodSessionInputPreviews, `{`},
