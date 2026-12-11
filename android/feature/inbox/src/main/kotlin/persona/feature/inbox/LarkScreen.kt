@@ -254,6 +254,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     val latestConversation by rememberUpdatedState(conversation)
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val focused = LocalWindowInfo.current.isWindowFocused
+    var more by remember { mutableStateOf(false) }
     val occluded = LocalLarkReadOccluded.current || thread != null || more || editingDraft || drafting || handingOff ||
         profilePerson != null || reactionPickerMessage != null || forwardedDetail != null || videoPlayerUrl != null ||
         showingPins || addingPin != null ||
@@ -467,6 +468,8 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 LarkConversationActions(
                     isDone = record?.item?.isDone == true,
                     markingDone = markingDone,
+                    more = more,
+                    onMore = { more = it },
                     onChangeStatus = changeStatus,
                     onJumpToMention = navigation.mention?.let { mention -> { jumpTo(mention) } },
                     onShowPins = { showingPins = true },
@@ -592,6 +595,8 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
 private fun LarkConversationActions(
     isDone: Boolean,
     markingDone: Boolean,
+    more: Boolean,
+    onMore: (Boolean) -> Unit,
     onChangeStatus: (() -> Unit)?,
     onJumpToMention: (() -> Unit)?,
     onShowPins: () -> Unit,
@@ -600,12 +605,11 @@ private fun LarkConversationActions(
 ) {
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.InboxDetail)
     val statusLabel = stringResource(if (isDone) R.string.inbox_move_back else R.string.inbox_done)
-    var more by remember { mutableStateOf(false) }
     if (onChangeStatus != null && placement.pinned(InboxStatus)) {
         JIconButton(PersonaIcons.success, statusLabel, onChangeStatus, enabled = !markingDone)
     }
-    JIconButton(PersonaIcons.moreMenu, stringResource(R.string.inbox_more), { more = true })
-    if (more) JActionSheet(title = stringResource(R.string.inbox_lark_actions), onDismiss = { more = false }, actions = buildList {
+    JIconButton(PersonaIcons.moreMenu, stringResource(R.string.inbox_more), { onMore(true) })
+    if (more) JActionSheet(title = stringResource(R.string.inbox_lark_actions), onDismiss = { onMore(false) }, actions = buildList {
         if (onChangeStatus != null && placement.more(InboxStatus)) {
             add(JAction(statusLabel, PersonaIcons.success, enabled = !markingDone, onClick = onChangeStatus))
         }
