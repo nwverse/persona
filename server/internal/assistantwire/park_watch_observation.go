@@ -9,13 +9,13 @@ import (
 
 // ParkWatchObservation is the assistant-owned durable observation shape. It is distinct from the client projection.
 type ParkWatchObservation struct {
-	Baseline    string                              `json:"baseline,omitempty"`
-	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult            `json:"result"`
-	Failure     *TodoWaitWatchFailure               `json:"failure,omitempty"`
-	Failures    int                                 `json:"failures,omitempty"`
-	FailureTold bool                                `json:"failure_told,omitempty"`
-	Hit         bool                                `json:"hit,omitempty"`
+	Baseline    string                   `json:"baseline,omitempty"`
+	CheckedAt   time.Time                `json:"checked_at,omitzero"`
+	Result      proto.RoutineCheckResult `json:"result"`
+	Failure     *TodoWaitWatchFailure    `json:"failure,omitempty"`
+	Failures    int                      `json:"failures,omitempty"`
+	FailureTold bool                     `json:"failure_told,omitempty"`
+	Hit         bool                     `json:"hit,omitempty"`
 }
 
 // UnmarshalJSON also reads the old string error shape; only storage reads accept it.
