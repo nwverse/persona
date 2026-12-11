@@ -2205,6 +2205,23 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
   whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
   `platformtest.FakeBase`, are the component's.
+- **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
+  computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
+  of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
+  (`docs/assistant/assistant.md` "Password card"). `secret_run.go` and `secret_store.go` moved with the codemod
+  (`server/scripts/assistant_extract/secrets.map` has the replay command, which runs after the commit that prepared the
+  root's side, and the hand edits). Its one state is the approved writes: the `Service`'s `storeApprovals` keeps its
+  name, its type being the root's alias of the component's `Approvals`, which `New` is handed, so the `Service` gains
+  no field and `service.go` is not edited. The root makes it at each use through `s.secretCards()`
+  (`secrets_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the ask on the manager's
+  own secret or form card (the card's source stays tagged in the root, where `card_layers_test.go` reads it), the
+  device the hub vouched for on a hand-off card's claim (the claim stays in the root), the three card waits the root's
+  tests shorten, the machines, the sessions and the provider values. `secretRunCardWait` stays in the wire file, where
+  `owner_card_expiry.go` reads it. `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged
+  through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
+  (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
+  `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the
+  component's uses are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

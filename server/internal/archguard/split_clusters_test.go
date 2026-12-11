@@ -319,6 +319,12 @@ var movedClusters = []struct {
 	// (the accessor, the Host and the routes' forwarder service.go calls) matches no prefix, and health_layer.go (the
 	// Health module's adapter) stays in the root; the root's integration tests keep their file's name.
 	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
+	// The secret cards (#7891): the password card, whose commands the target computer's node runs with the password the
+	// user typed, and the 1Password store's one approved write of sealed fields. secrets_wire.go (the Host, the alias of
+	// the approved writes the Service keeps, the password card's wait the root's tests shorten, and the forwarders
+	// tools.go, fleet_tools.go, fleet_ix.go and fleet_routes.go call) matches neither prefix; the root's integration
+	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
+	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
