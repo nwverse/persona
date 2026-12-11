@@ -46,6 +46,7 @@ import (
 )
 
 type Node struct {
+	readonlyReports          map[string]readonlyReportGrant
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)

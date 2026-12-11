@@ -10,6 +10,7 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -131,6 +132,8 @@ type Host interface {
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
 	MissingAssistantMachine(ctx context.Context) error
+	// OwnerFindingDropRequest is ownerFindingDropRequest (2 uses).
+	OwnerFindingDropRequest(r *http.Request) bool
 	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
 	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
 	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.

@@ -373,6 +373,15 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 		return reviewDecision{}, fmt.Errorf("needs_user is refused: it is not yet a decision the user can answer. Missing: %s. %s",
 			strings.Join(missing, "; "), decisionElse)
 	}
+	if slices.ContainsFunc(d.Options, func(o DecisionOption) bool { return o.GrantsExecute }) {
+		labels := make(map[string]bool, len(d.Options))
+		for _, option := range d.Options {
+			if labels[option.Label] {
+				return reviewDecision{}, errors.New("options with grants_execute require distinct labels")
+			}
+			labels[option.Label] = true
+		}
+	}
 	return d, nil
 }
 
@@ -694,6 +703,22 @@ func (s *Service) chooseOption(ctx context.Context, id, asked, label string) (ac
 	return s.chooseOptionLocked(ctx, id, asked, label)
 }
 
+type ownerDecisionCardKey struct{}
+
+func ownerDecisionProvenance(ctx context.Context, todo Todo, ask acceptAsk, option DecisionOption, row db.TodoDecisionRow) db.TodoDecisionRow {
+	if ctx.Value(ownerDecisionCardKey{}) != true || ask.ByDefault {
+		return row
+	}
+	agent := lastAgent(todo)
+	row.Source = db.DecisionCard
+	row.SourceMachine = agent.MachineID
+	row.SourceSession = agent.SessionID
+	row.SourceMessage = projection.DecisionAskID(ask.AskedAt)
+	row.GrantsExecute = option.GrantsExecute && decideAsk(&ask) && ask.Check == "" && ask.OutsideID == "" &&
+		ask.MachineID == agent.MachineID && ask.SessionID == agent.SessionID
+	return row
+}
+
 // chooseOptionLocked is chooseOption for a caller that already holds the card's action lock (settleSupervisorChoice,
 // which must keep it from its look at the waiting choice until the choice is recorded).
 func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label string) (acceptResult, error) {
@@ -763,10 +788,11 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	decisionID := projection.DecisionAskID(a.AskedAt)
 	if st := s.todoDB(); st != nil {
 		at, dec := decisionNow(), "dec_"+randomHex(8)
-		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
+		row := db.TodoDecisionRow{ID: dec, TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
 			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
-			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}); err != nil {
+			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
+		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
 			decisionID = dec

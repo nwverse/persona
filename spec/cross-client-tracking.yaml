@@ -1601,14 +1601,14 @@ items:
         status: shipped
         note: "Integrations uses the hub projection when available. Legacy lists group connectors under installed extensions by `extension_id` with a connector-ID fallback, and extension actions open This iPhone or This iPad settings for the exact phone link."
       android:
-        status: gap
-        note: "`IntegrationsState.kt` still matches connectors to extensions by id and `contributes`; routing the link to the phone settings page is not done yet."
+        status: shipped
+        note: "`HubConnector.extensionId` decodes `extension_id`; `IntegrationsState.kt` groups a connector under the extension it names (id and `contributes` fallback); `ExtensionUiScreen.kt` and `NativeExtensionStreamPage.kt` open Settings › Connectors › This Phone for the exact `persona://settings/connectors/phone` (`ExtensionViewText.isPhoneSettings`)."
       harmony:
         status: shipped
         note: "`IntegrationsV2.ts`, `IntegrationsV2Page.ets`, `ExtensionLinks.ts`, `ExtensionUI.ets`, `ExtensionPage.ets`, and `Index.ets` (#25611) group connectors under installed extensions by `extension_id` (with `contributes.connectors` fallback and deduplicated counts), and route exact `persona://settings/connectors/phone` extension `open_url` actions to HarmonyOS phone settings."
     exit_bar: Every client that lists connectors from `GET /api/v1/connectors` groups them by `extension_id`, and the Android app opens its phone settings page for the exact link.
     evidence:
-      issues: [24928, 25439]
+      issues: [24928, 25439, 28917]
       paths:
         - server/internal/extmgr/connectors_list.go
         - server/internal/extmgr/extension_ui.go
@@ -1624,6 +1624,8 @@ items:
         - harmony/entry/src/main/ets/core/IntegrationsV2.ts
         - harmony/entry/src/main/ets/components/IntegrationsV2Page.ets
         - harmony/entry/src/main/ets/core/ExtensionLinks.ts
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt
         - docs/extensions/extensions.md
   - id: model-names-and-reply-model
     title: Friendly model names, the answering model on each reply, and switches that are no message

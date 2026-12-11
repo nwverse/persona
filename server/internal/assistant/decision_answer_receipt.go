@@ -282,6 +282,9 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if acceptAskStale(a, cur) || cur.DoneAt != nil && cur.DoneBy != db.DoneByAuto && cur.DoneBy != db.DoneByReview {
 		return acceptResult{}, "", db.ErrTodoCompleted
 	}
+	if index := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return answer == option.Label }); answer != "" && index >= 0 {
+		row = ownerDecisionProvenance(ctx, cur, *a, a.Options[index], row)
+	}
 	askID := decisionReceiptKey(a.AskedAt)
 	at := decisionNow()
 	if row.ID == "" {

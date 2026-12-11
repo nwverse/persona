@@ -164,10 +164,8 @@ func parseLarkCLIWithOpts(args []string, risk larkRisk, opts larkDownloadOpts) (
 
 func parseLarkCLIArgsWithOpts(args []string, risk larkRisk, opts larkDownloadOpts, actual bool) (c larkCall, deny string, ok bool) {
 	c = larkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
-	for _, f := range args {
-		if f == "--profile" || strings.HasPrefix(f, "--profile=") {
-			return c, "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己传 --profile。", false
-		}
+	if hasLarkCLIProfileFlag(args) {
+		return c, "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己传 --profile。", false
 	}
 	// The command words are collected with Cobra/pflag interspersed semantics: a flag may sit between the domain,
 	// resource and verb (`im --as user +messages-send`), and a bare value flag consumes the next token. Stopping at
@@ -729,7 +727,7 @@ func flagOn(flags []string, names ...string) bool {
 			continue
 		}
 		if !inline && !larkCLIUnambiguousBoolFlag(key) {
-			if i+1 < len(flags) && strings.HasPrefix(flags[i+1], "-") {
+			if !larkCLIUnambiguousValueFlag(key) && i+1 < len(flags) && strings.HasPrefix(flags[i+1], "-") {
 				return false
 			}
 			i++ // a value flag consumes even a dash-prefixed argument
@@ -747,6 +745,44 @@ var larkCLIBoolFlags = map[string]bool{
 // across every lark-cli subcommand (never overlapping larkCLIKnownValueFlags).
 func larkCLIUnambiguousBoolFlag(key string) bool {
 	return larkCLIBoolFlags[key] || (larkCLIKnownBoolFlags[key] && !larkCLIKnownValueFlags[key])
+}
+
+// larkCLIUnambiguousValueFlag reports whether key is known to always take a value argument
+// across every lark-cli subcommand (never overlapping larkCLIKnownBoolFlags or larkCLIBoolFlags).
+func larkCLIUnambiguousValueFlag(key string) bool {
+	return larkCLIKnownValueFlags[key] && !larkCLIKnownBoolFlags[key] && !larkCLIBoolFlags[key]
+}
+
+// hasLarkCLIProfileFlag reports whether args pass --profile as a flag rather than as
+// the value of an unambiguous value flag or as a positional argument after "--" (when
+// no prior unknown/ambiguous flag could have consumed "--" as its own value).
+func hasLarkCLIProfileFlag(args []string) bool {
+	sawUnknown := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if !sawUnknown {
+				break
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		key, _, inline := strings.Cut(a, "=")
+		if key == "--profile" {
+			return true
+		}
+		if inline || larkCLIUnambiguousBoolFlag(key) {
+			continue
+		}
+		if larkCLIUnambiguousValueFlag(key) {
+			i++
+			continue
+		}
+		sawUnknown = true
+	}
+	return false
 }
 
 // larkCLIReadBoolFlags are read-side boolean flags that take no separate value argument.
@@ -836,10 +872,10 @@ func flagValue(flags []string, name string) string {
 					// A trailing flag of unknown arity cannot change a value already parsed; keep it.
 					break
 				}
-				// An unknown flag followed by another dash token may be a value flag consuming that token as its
-				// value (so a later --as is not an option). Neither interpretation may retain an earlier bot
-				// identity as a bypass exemption.
-				if strings.HasPrefix(flags[i+1], "-") {
+				// An unknown or ambiguous flag followed by another dash token may be a value flag consuming that
+				// token as its value (so a later --as is not an option). Neither interpretation may retain an
+				// earlier bot identity as a bypass exemption.
+				if !larkCLIUnambiguousValueFlag(key) && strings.HasPrefix(flags[i+1], "-") {
 					return ""
 				}
 			}

@@ -123,13 +123,16 @@ const (
 	OwnerLineMarkBot          OwnerLineMark = "bot"          // a bot host's trigger or bot message (proto.Item.Botmux)
 	OwnerLineMarkSendRoute    OwnerLineMark = "send_route"   // sent through Persona's message route (proto.Item.ClientMsgID)
 	OwnerLineMarkQueued       OwnerLineMark = "queued"       // typed while a turn ran and queued (proto.Item.Queued)
+	// OwnerLineMarkProgram: a program ran Claude Code's command line once with it (`claude -p`: the line's own
+	// entrypoint is "sdk-cli", transcript.ClaudeOneShot), in a session no runtime, desktop app or Persona runs (#29255).
+	OwnerLineMarkProgram OwnerLineMark = "program"
 )
 
 // Known says whether this build knows the mark.
 func (m OwnerLineMark) Known() bool {
 	switch m {
 	case OwnerLineMarkPeer, OwnerLineMarkEnvelope, OwnerLineMarkInjected, OwnerLineMarkNotification, OwnerLineMarkWake,
-		OwnerLineMarkSupervision, OwnerLineMarkBot, OwnerLineMarkSendRoute, OwnerLineMarkQueued:
+		OwnerLineMarkSupervision, OwnerLineMarkBot, OwnerLineMarkSendRoute, OwnerLineMarkQueued, OwnerLineMarkProgram:
 		return true
 	}
 	return false
