@@ -17,18 +17,25 @@ from typing import Dict, List, Optional, Set, Tuple
 
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 DESCRIBE_HASH_RE = re.compile(r"(?:-g|^)([0-9a-fA-F]{7,40})(-dirty)?-[0-9]{12}$")
-# An official GitHub release prints the bare semver core the release workflow derived from the tag
-# (${tag#v}, e.g. "0.14.0": no leading v and no build suffix). Direct deploys and release builds may
-# instead keep the leading "v", a "-dirty" marker and/or the 12-digit UTC build suffix. Every form's
-# Git tag is "v" + the core (scripts/ci/desktop-release-gate.sh).
+# A development build's describe string carries "-g<hash>-<build>"; the release parser rejects these
+# even though DESCRIBE_HASH_RE takes precedence in resolution.
+DESCRIBE_SHAPE_RE = re.compile(r"-g[0-9a-fA-F]{7,40}(?:-dirty)?-[0-9]{12}$")
+# Strict semver release core with an optional prerelease segment (the leading "v" is optional).
 RELEASE_CORE_RE = re.compile(
     r"^v?(?P<core>\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)$"
 )
+# The original tag rule, retained as a fallback for non-semver "v..." tags a describe can name
+# (v1, v1.2, v0.14.0_rc1, v0.14.0/hotfix), each carrying the 12-digit build suffix.
+LEGACY_TAG_VERSION_RE = re.compile(r"^(v[0-9][^\s]*?)(-dirty)?-[0-9]{12}$")
 BUILD_SUFFIX_RE = re.compile(r"-[0-9]{12}$")
-TAG_NAME_RE = re.compile(r"^v[0-9A-Za-z._-]+$")
-DIRTY_VERSION_RE = re.compile(r"-dirty-[0-9]{12}$")
+# Tag names may contain "/" (git describe can name v1.2/hotfix). The refspec is always prefixed
+# "refs/tags/" and never starts with "-", so there is no option-injection surface; valid_tag_name
+# still refuses ref-traversal sequences.
+TAG_NAME_RE = re.compile(r"^v[0-9A-Za-z][0-9A-Za-z._/-]*$")
+DIRTY_VERSION_RE = re.compile(r"-dirty(?:-[0-9]{12})?$")
 MAX_LOG_COMMITS = 20
 FETCH_TIMEOUT_SECONDS = 20
+UNSHALLOW_TIMEOUT_SECONDS = 120
 GIT_TIMEOUT_SECONDS = 15
 
 PROBE_PREFIX = "PERSONA_LIVE_"
@@ -87,18 +94,59 @@ def resolve_tag_commit(repo_dir: str, tag: str) -> Optional[str]:
     return resolve_commit(repo_dir, f"refs/tags/{tag}")
 
 
+def valid_tag_name(tag: str) -> bool:
+    if not tag or not TAG_NAME_RE.match(tag):
+        return False
+    # Git check-ref-format rejects these; refuse them before building a refspec.
+    return ".." not in tag and "//" not in tag and "/." not in tag and not tag.endswith(("/", "."))
+
+
+def is_shallow_repository(repo_dir: str) -> bool:
+    try:
+        res = git_run(repo_dir, ["rev-parse", "--is-shallow-repository"])
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0 and res.stdout.strip().lower() == "true"
+
+
 def fetch_tag(repo_dir: str, tag: str) -> None:
-    """Fetch one release tag from origin so its commit resolves in a shallow/local-only clone."""
-    if not TAG_NAME_RE.match(tag):
+    """Fetch one release tag from origin so its commit resolves in a local-only clone.
+
+    Never passes --depth: a depth fetch in a FULL clone writes a shallow boundary and permanently
+    hides older history (review blocker). Shallow clones are deepened separately by
+    ensure_history_complete before ancestry is decided.
+    """
+    if not valid_tag_name(tag):
         return
     try:
         git_run(
             repo_dir,
-            ["fetch", "--no-tags", "--depth=1", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
+            ["fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
             timeout=FETCH_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return
+
+
+def ensure_history_complete(repo_dir: str, allow_fetch: bool) -> bool:
+    """Remove shallow boundaries when possible so merge-base ancestry is decisive.
+
+    Returns True when the repository has full history (or was already non-shallow), False when it
+    remains shallow. A false ancestry result in a still-shallow clone is not trustworthy and the
+    caller must report "cannot determine" rather than "not an ancestor".
+    """
+    if not is_shallow_repository(repo_dir):
+        return True
+    if allow_fetch:
+        try:
+            git_run(
+                repo_dir,
+                ["fetch", "--unshallow", "--no-tags", "origin"],
+                timeout=UNSHALLOW_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return not is_shallow_repository(repo_dir)
 
 
 def is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
@@ -113,9 +161,10 @@ def fetch_commit(repo_dir: str, full_sha: str) -> None:
     if len(full_sha) != 40 or not HEX_SHA_RE.match(full_sha):
         return
     try:
+        # No --depth for the same reason as fetch_tag: it must not turn a full clone shallow.
         git_run(
             repo_dir,
-            ["fetch", "--no-tags", "--depth=1", "origin", full_sha],
+            ["fetch", "--no-tags", "origin", full_sha],
             timeout=FETCH_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -144,51 +193,115 @@ def sha_matches_allow(rev: str, allow_tokens: Set[str]) -> Optional[str]:
     return None
 
 
-def parse_release_version(version: str) -> Optional[Tuple[str, bool]]:
-    """Map a personad version string to its release tag (with the leading "v") and dirty flag.
+def _strip_dirty_marker(version: str) -> Tuple[str, bool]:
+    """Remove a standalone "-dirty" marker (before or after the build suffix)."""
+    dirty = bool(DIRTY_VERSION_RE.search(version))
+    cleaned = re.sub(r"-dirty(?=-|$)", "", version)
+    return cleaned, dirty
 
-    Accepts the forms the build actually reports: the bare official release ("0.14.0", the
-    release workflow's ${tag#v}), that same core with the leading "v" ("v0.14.0"), an optional
-    prerelease ("0.14.0-beta.2"), and any of those with a "-dirty" marker and/or the 12-digit UTC
-    build suffix ("v0.14.0-202612100100", "0.14.0-dirty-202612100100"). Returns None for a
-    non-release version such as a describe string (handled separately) or "dev".
+
+def parse_release_version(version: str) -> Optional[Tuple[str, bool]]:
+    """Map a personad release version to its primary tag (with the leading "v") and dirty flag.
+
+    Accepts the forms the build actually reports: the bare official release ("0.14.0", the release
+    workflow's ${tag#v}), that core with the leading "v" ("v0.14.0"), an optional prerelease
+    ("0.14.0-beta.2"), and any of those with a "-dirty" marker and/or the 12-digit UTC build suffix
+    ("v0.14.0-202612100100", "0.14.0-dirty-202612100100"). Returns None for a development
+    describe string (handled separately) or a non-semver/custom tag (see version_tag_candidates)
+    and for "dev".
     """
     s = (version or "").strip()
-    if not s:
+    if not s or DESCRIBE_SHAPE_RE.search(s):
         return None
+    s, dirty = _strip_dirty_marker(s)
     build = BUILD_SUFFIX_RE.search(s)
     if build:
         s = s[: build.start()]
-    dirty = False
-    if s.endswith("-dirty"):
-        dirty = True
-        s = s[: -len("-dirty")]
     m = RELEASE_CORE_RE.match(s)
     if not m:
         return None
     return "v" + m.group("core"), dirty
 
 
+def _tag_from_version_token(token: str) -> Optional[str]:
+    token = (token or "").strip()
+    if not token:
+        return None
+    if not token.startswith("v"):
+        token = "v" + token
+    return token if valid_tag_name(token) else None
+
+
+def version_tag_candidates(version: str) -> List[str]:
+    """Ordered unique tags that could name the commit a version string was built from.
+
+    For a bare official form that ends in "-<12 digits>", that suffix is ambiguous between a build
+    number and a legal numeric prerelease segment, so both the exact whole-string tag
+    ("v0.1.0-202612100100") and the stripped base tag ("v0.1.0") are candidates. A leading "v"
+    keeps the historical build-suffix rule only, plus the legacy non-semver fallback.
+    """
+    ver = (version or "").strip()
+    if not ver or DESCRIBE_SHAPE_RE.search(ver):
+        return []
+    cleaned, _ = _strip_dirty_marker(ver)
+    candidates: List[str] = []
+
+    def add(token: str) -> None:
+        tag = _tag_from_version_token(token)
+        if tag and tag not in candidates:
+            candidates.append(tag)
+
+    if not ver.startswith("v"):
+        # Bare official string: the whole token may itself be a real prerelease tag.
+        add(cleaned)
+    core = cleaned
+    build = BUILD_SUFFIX_RE.search(core)
+    if build:
+        core = core[: build.start()]
+    add(core)
+    legacy = LEGACY_TAG_VERSION_RE.match(ver)
+    if legacy:
+        add(legacy.group(1))
+    return candidates
+
+
 def resolve_from_version(
     version: str, repo_dir: str, allow_fetch: bool = False
-) -> Tuple[str, bool, str]:
+) -> Tuple[str, bool, str, str]:
+    """Resolve a version string to one commit.
+
+    Returns (sha, dirty, source, ambiguity). ambiguity is a non-empty message when the version names
+    multiple existing tags pointing at different commits; the caller must fail closed rather than
+    guess. A describe hash is returned directly as source "binary-version".
+    """
     ver = (version or "").strip()
     if not ver:
-        return "", False, ""
+        return "", False, "", ""
     m = DESCRIBE_HASH_RE.search(ver)
-    if m:
-        return m.group(1).lower(), bool(m.group(2)), "binary-version"
-    parsed = parse_release_version(ver)
-    if parsed is None:
-        return "", bool(DIRTY_VERSION_RE.search(ver)), ""
-    tag, dirty = parsed
-    commit = resolve_tag_commit(repo_dir, tag)
-    if not commit and allow_fetch:
-        fetch_tag(repo_dir, tag)
+    if m and "-g" in ver:
+        return m.group(1).lower(), bool(m.group(2)), "binary-version", ""
+
+    _, dirty = _strip_dirty_marker(ver)
+    resolved = []  # type: List[Tuple[str, str]]
+    for tag in version_tag_candidates(ver):
         commit = resolve_tag_commit(repo_dir, tag)
-    if commit:
-        return commit, dirty, "binary-version-tag"
-    return "", dirty, ""
+        if not commit and allow_fetch:
+            fetch_tag(repo_dir, tag)
+            commit = resolve_tag_commit(repo_dir, tag)
+        if commit:
+            resolved.append((tag, commit))
+
+    if not resolved:
+        return "", dirty, "", ""
+    commits = {commit for _, commit in resolved}
+    if len(commits) > 1:
+        detail = ", ".join(f"{tag}={commit[:12]}" for tag, commit in resolved)
+        ambiguity = (
+            f"version {ver!r} matches multiple release tags pointing at different commits "
+            f"({detail}); cannot determine which build is installed."
+        )
+        return "", dirty, "", ambiguity
+    return resolved[0][1], dirty, "binary-version-tag", ""
 
 
 def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
@@ -267,7 +380,9 @@ def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
                 source = "package-manifest"
 
     if not live_rev and bin_version:
-        sha, d, vsrc = resolve_from_version(bin_version, repo_dir)
+        # Local-only parse here; ambiguity and missing tags are decided again in evaluate, which
+        # may fetch and can fail closed with a specific message.
+        sha, d, vsrc, _ambiguity = resolve_from_version(bin_version, repo_dir)
         dirty_flag = dirty_flag or d
         if sha:
             live_rev = sha
@@ -321,9 +436,16 @@ def evaluate(
 
     raw_rev = (live_rev or "").strip()
     norm_rev, rev_dirty = normalize_sha(raw_rev)
-    ver_dirty = bool(DIRTY_VERSION_RE.search((live_version or "").strip()))
+    live_version = (live_version or "").strip()
+    # Dirty is parsed from the version unconditionally: a bare "-dirty" form must require the
+    # dirty:<target> acknowledgment even when a raw --live-rev is also supplied.
+    ver_dirty = bool(DIRTY_VERSION_RE.search(live_version))
+    release_info = parse_release_version(live_version)
+    if release_info is not None:
+        ver_dirty = ver_dirty or release_info[1]
+    version_ambiguity = ""
     if not norm_rev and not raw_rev and live_version:
-        norm_rev, resolved_dirty, _ = resolve_from_version(
+        norm_rev, resolved_dirty, _, version_ambiguity = resolve_from_version(
             live_version, repo_dir, allow_fetch=not no_fetch
         )
         ver_dirty = ver_dirty or resolved_dirty
@@ -346,7 +468,16 @@ def evaluate(
             )
             needed.append(dirty_token)
 
-    if not norm_rev:
+    if version_ambiguity:
+        unknown_token = f"unknown:{target_key}"
+        if unknown_token in allow_tokens:
+            acks.append(
+                f"deploy: {target}: allowing overwrite despite ambiguous release tags ({unknown_token})."
+            )
+        else:
+            reasons.append(version_ambiguity)
+            needed.append(unknown_token)
+    elif not norm_rev:
         unknown_token = f"unknown:{target_key}"
         if unknown_token in allow_tokens:
             acks.append(
@@ -364,6 +495,15 @@ def evaluate(
             fetch_commit(repo_dir, norm_rev)
             resolved_live = resolve_commit(repo_dir, norm_rev)
 
+        # A shallow clone can hide the merge base and turn a true ancestor into a false
+        # non-ancestor. Deepen best-effort before asserting containment; a still-shallow clone
+        # with a negative answer is "cannot determine", never a definite drop.
+        history_complete = (
+            ensure_history_complete(repo_dir, allow_fetch=not no_fetch)
+            if resolved_live is not None
+            else True
+        )
+
         if resolved_live is not None and is_ancestor(repo_dir, resolved_live, head_sha):
             pass
         else:
@@ -377,7 +517,16 @@ def evaluate(
             else:
                 short_live = match_rev[:12]
                 short_head = head_sha[:12]
-                if resolved_live is not None:
+                if resolved_live is not None and not history_complete:
+                    unknown_token = f"unknown:{target_key}"
+                    reasons.append(
+                        f"installed personad runs commit {short_live}, but this checkout is a shallow "
+                        f"clone whose history may not reach HEAD ({short_head}); ancestry cannot be "
+                        f"determined. Unshallow the deploy checkout ('git fetch --unshallow origin') and "
+                        f"re-run, or acknowledge the unknown revision with {unknown_token}."
+                    )
+                    needed.append(unknown_token)
+                elif resolved_live is not None:
                     lines, truncated = uncontained_commits(repo_dir, head_sha, resolved_live)
                     summary = [
                         f"installed personad runs commit {short_live}, which is not an ancestor of HEAD ({short_head}).",

@@ -397,6 +397,194 @@ class CheckLiveAncestorTests(unittest.TestCase):
         self.assertEqual(fetched.returncode, 2, fetched.stderr)
         self.assertIn("not an ancestor of HEAD", fetched.stderr)
         self.assertIn("release commit on side", fetched.stderr)
+        # Fetching a tag must not turn this full checkout into a shallow one.
+        self.assertFalse(cla.is_shallow_repository(str(self.repo)))
+
+    def _linear_remote(self, name):
+        """A bare remote with c0..c4 linear history, v0.1.0 at c1 (an old ancestor) and a
+        divergent v0.1.0-<build> tag. Returns (bare_path, c0, c1, divergent)."""
+        bare = self.base / f"{name}.git"
+        seed = self.base / f"{name}-seed"
+        self._git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(bare))
+        self._git(self.base, "init", "-q", "--initial-branch=main", str(seed))
+        self._git(seed, "remote", "add", "origin", str(bare))
+        commits = []
+        for i in range(5):
+            commits.append(self._commit(seed, f"l{i}.txt", f"{i}\n", f"linear c{i}"))
+        c0, c1 = commits[0], commits[1]
+        self._git(seed, "tag", "v0.1.0", c1)
+        self._git(seed, "checkout", "-q", "-b", "side", c1)
+        divergent = self._commit(seed, "div.txt", "d\n", "divergent release line")
+        self._git(seed, "tag", "v0.1.0-202612100100", divergent)
+        self._git(seed, "checkout", "-q", "main")
+        self._git(seed, "push", "-q", "origin", "main")
+        self._git(seed, "push", "-q", "origin", "v0.1.0")
+        self._git(seed, "push", "-q", "origin", "v0.1.0-202612100100")
+        return bare, c0, c1, divergent
+
+    def _clone_shallow(self, bare, dest, depth):
+        # A plain local path ignores --depth; file:// honors it and produces a real shallow clone.
+        res = subprocess.run(
+            ["git", "clone", "-q", f"--depth={depth}", bare.as_uri(), str(dest)],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return dest
+
+    def test_full_clone_tag_fetch_keeps_history_and_ancestry(self):
+        # BLOCKER 1 regression: the tag fetch must not write a shallow boundary into a full clone.
+        bare, c0, c1, _ = self._linear_remote("fullhist")
+        clone = self.base / "fullhist-clone"
+        self._git(self.base, "clone", "-q", bare.as_uri(), str(clone))
+        self._git(clone, "tag", "-d", "v0.1.0")
+        self.assertFalse(cla.is_shallow_repository(str(clone)))
+        before = self._git(clone, "rev-list", "--count", "HEAD")
+
+        cla.fetch_tag(str(clone), "v0.1.0")
+
+        self.assertFalse(cla.is_shallow_repository(str(clone)))
+        self.assertEqual(self._git(clone, "rev-list", "--count", "HEAD"), before)
+        self.assertEqual(
+            subprocess.run(
+                ["git", "merge-base", "--is-ancestor", c0, "HEAD"], cwd=clone, env=self.env
+            ).returncode,
+            0,
+        )
+        self.assertEqual(cla.resolve_tag_commit(str(clone), "v0.1.0"), c1)
+
+    def test_shallow_depth1_and_depth2_ancestor_is_accepted_after_deepen(self):
+        # SHOULD-FIX 2: an old ancestor tag outside a shallow window must be connected, not reported
+        # as a dropped commit. Both depth=1 and depth=2 clones are accepted once history is deepened.
+        bare, _c0, c1, _div = self._linear_remote("shallowhist")
+        for depth in (1, 2):
+            clone = self._clone_shallow(bare, self.base / f"shallow-{depth}", depth)
+            self.assertTrue(cla.is_shallow_repository(str(clone)))
+            res = self._run_cli(
+                "--target", "box-a",
+                "--repo-dir", str(clone),
+                "--live-version", "0.1.0",
+            )
+            self.assertEqual(res.returncode, 0, f"depth={depth}: {res.stderr}")
+            self.assertNotIn("would be dropped", res.stderr)
+            self.assertFalse(cla.is_shallow_repository(str(clone)), f"depth={depth} not unshallowed")
+            self.assertEqual(cla.resolve_tag_commit(str(clone), "v0.1.0"), c1)
+
+    def test_shallow_tag_present_second_run_still_deepens(self):
+        # The second run resolves the tag locally inside parse_probe, so evaluate skips the version
+        # fetch; it must still deepen before judging ancestry.
+        bare, _c0, c1, _div = self._linear_remote("secondrun")
+        clone = self._clone_shallow(bare, self.base / "second-run-clone", 1)
+        subprocess.run(
+            ["git", "fetch", "-q", "--no-tags", "--depth=1", "origin",
+             "refs/tags/v0.1.0:refs/tags/v0.1.0"],
+            cwd=clone, env=self.env, check=True,
+        )
+        self.assertTrue(cla.is_shallow_repository(str(clone)))
+        probe = (
+            "PERSONA_LIVE_STATUS=present\n"
+            "PERSONA_LIVE_BIN_VERSION=0.1.0\n"
+            "PERSONA_LIVE_PROBE_OK=1\n"
+        )
+        res = self._run_cli("--target", "box-a", "--repo-dir", str(clone), "--probe-stdin", stdin_text=probe)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(cla.is_shallow_repository(str(clone)))
+
+    def test_shallow_without_fetch_reports_cannot_determine_not_dropped(self):
+        # With --no-fetch a still-shallow clone cannot prove ancestry: fail closed with
+        # "cannot be determined", never assert the true ancestor would be dropped.
+        bare, _c0, c1, _div = self._linear_remote("shallowunknown")
+        clone = self._clone_shallow(bare, self.base / "shallow-unknown-clone", 1)
+        subprocess.run(
+            ["git", "fetch", "-q", "--no-tags", "--depth=1", "origin",
+             "refs/tags/v0.1.0:refs/tags/v0.1.0"],
+            cwd=clone, env=self.env, check=True,
+        )
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-rev", c1,
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("cannot be determined", res.stderr)
+        self.assertNotIn("would be dropped", res.stderr)
+        self.assertIn("unknown:box-a", res.stderr)
+
+    def test_bare_build_suffix_two_tags_different_commits_fails_closed(self):
+        # SHOULD-FIX 3 reviewer repro: bare 0.1.0-<12digits> is both a build-suffixed v0.1.0 and a
+        # literal prerelease tag; when both exist and differ, refuse rather than accept the base.
+        bare, _c0, c1, divergent = self._linear_remote("ambiguoustags")
+        clone = self.base / "ambiguous-clone"
+        self._git(self.base, "clone", "-q", bare.as_uri(), str(clone))
+
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("multiple release tags", res.stderr)
+        self.assertIn("unknown:box-a", res.stderr)
+
+        # Only the exact literal tag exists: it is the divergent commit and must be refused normally.
+        self._git(clone, "tag", "-d", "v0.1.0")
+        exact_only = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+            "--no-fetch",
+        )
+        self.assertEqual(exact_only.returncode, 2)
+        self.assertIn("not an ancestor of HEAD", exact_only.stderr)
+        self.assertIn(divergent[:12], exact_only.stderr)
+
+        # Only the stripped base tag exists: the build-suffix interpretation is the ancestor.
+        self._git(clone, "tag", "-d", "v0.1.0-202612100100")
+        self._git(clone, "tag", "v0.1.0", c1)
+        stripped_only = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+            "--no-fetch",
+        )
+        self.assertEqual(stripped_only.returncode, 0, stripped_only.stderr)
+
+    def test_bare_dirty_version_requires_token_even_with_rev(self):
+        # NIT 4: --live-rev plus a bare --live-version 0.1.0-dirty must require dirty:<target>.
+        self._git(self.repo, "tag", "v0.1.0", self.c_base)
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-rev", self.c_base,
+            "--live-version", "0.1.0-dirty",
+            "--live-modified", "false",
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("dirty:box-a", res.stderr)
+
+    def test_parse_release_version_rejects_describe_and_accepts_forms(self):
+        # NIT 5: the parser honors its None-for-describe contract.
+        self.assertIsNone(cla.parse_release_version("v0.14.0-3-gabcdef1234-202612100100"))
+        self.assertIsNone(cla.parse_release_version("dev"))
+        self.assertEqual(cla.parse_release_version("0.14.0"), ("v0.14.0", False))
+        self.assertEqual(cla.parse_release_version("v0.14.0-beta.2"), ("v0.14.0-beta.2", False))
+        self.assertEqual(cla.parse_release_version("0.1.0-dirty"), ("v0.1.0", True))
+        self.assertEqual(
+            cla.parse_release_version("v0.1.0-dirty-202612100100"), ("v0.1.0", True)
+        )
+
+    def test_legacy_non_semver_v_tags_still_resolve(self):
+        # NIT 6: the old v...<build> rule keeps resolving custom describe tags.
+        for tag in ("v1", "v1.2", "v0.14.0_rc1", "v0.14.0/hotfix"):
+            self._git(self.repo, "tag", tag, self.c_base)
+            sha, dirty, source, ambiguity = cla.resolve_from_version(
+                f"{tag}-202612100100", str(self.repo), allow_fetch=False
+            )
+            self.assertEqual(sha, self.c_base, tag)
+            self.assertEqual(source, "binary-version-tag", tag)
+            self.assertEqual(ambiguity, "", tag)
 
     def test_prerelease_tag_version_and_dirty_live_version_with_rev(self):
         self._git(self.repo, "tag", "v0.7.0-beta.2", self.c_base)
