@@ -4,7 +4,7 @@
 // the layout without user action. On narrow screens while a waiting card or on-screen keyboard needs vertical space,
 // smoothly shrinks to a compact square without hiding or stopping video.
 // Closes `/avatar/ws` and sends `avatar_view{on:false}` whenever collapsed, page-hidden, tab-switched, or with reduced motion.
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useChatStageHost } from "../../../core/ChatSlots";
 import { t } from "../../../i18n";
@@ -65,27 +65,29 @@ function useDocumentKeyboard(): boolean {
   return open;
 }
 
-export function VoiceAvatarStage({ call, phase, statusText, hasCard = false }: {
+export function VoiceAvatarStage({ call, phase, statusText }: {
   call: VoiceConversation;
   phase: OrbPhase;
   statusText: string;
-  /** True while a pending interaction card in this chat needs an answer. */
-  hasCard?: boolean;
 }) {
   const snap = useVoiceSnapshot(call);
-  const { host, visible: chatVisible, compact: hostCompact } = useChatStageHost();
+  const { host, visible: chatVisible, compact: hostCompact, syncScroll } = useChatStageHost();
   const pageVisible = usePageVisible();
   const reducedMotion = useReducedMotion(call);
   const narrow = useMedia(NARROW);
   const kbOpen = useDocumentKeyboard();
   const [collapsed, setCollapsed] = useState(false);
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const lastGeomRef = useRef<{ w: number; pad: number } | null>(null);
+  const animRafRef = useRef<number | null>(null);
 
   // Keep the stage mounted (with the orb inside when not live) while negotiated, enabled and reduced motion is off,
   // including when avatarState goes "off" (lost, no_video, paused on hold/wake) so the transcript never jumps unprompted.
   const stageMounted = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && !reducedMotion);
   const stageVisible = stageMounted && !collapsed && chatVisible && pageVisible;
-  const compact = Boolean(hostCompact) || (narrow && (hasCard || kbOpen));
+  const compact = Boolean(hostCompact) || (narrow && kbOpen);
 
   useEffect(() => {
     const win = typeof window !== "undefined" ? window : null;
@@ -96,10 +98,89 @@ export function VoiceAvatarStage({ call, phase, statusText, hasCard = false }: {
     call.setAvatarSurface("main", false, null, null);
   }, [call]);
 
+  // Keep baseline stage geometry fresh across viewport resizes when no compact transition is running.
+  useEffect(() => {
+    if (!stageMounted || collapsed || typeof ResizeObserver === "undefined") return;
+    const frame = frameRef.current;
+    const wrap = wrapRef.current;
+    if (!frame || !wrap) return;
+    const ro = new ResizeObserver(() => {
+      if (animRafRef.current !== null) return;
+      const w = frame.getBoundingClientRect().width;
+      const pad = parseFloat(getComputedStyle(wrap).paddingTop) || 0;
+      if (w > 0) lastGeomRef.current = { w, pad };
+    });
+    ro.observe(frame);
+    return () => ro.disconnect();
+  }, [stageMounted, collapsed]);
+
+  // Drive compact <-> full size transitions in rAF and synchronously sync the chat scroller every frame so a
+  // bottom-pinned transcript never dips while the stage restores to full size.
+  useLayoutEffect(() => {
+    if (animRafRef.current !== null) {
+      cancelAnimationFrame(animRafRef.current);
+      animRafRef.current = null;
+    }
+    const frame = frameRef.current;
+    const wrap = wrapRef.current;
+    if (!stageMounted || collapsed || !frame || !wrap) {
+      lastGeomRef.current = null;
+      return;
+    }
+    frame.style.width = "";
+    wrap.style.paddingTop = "";
+    wrap.style.paddingBottom = "";
+    const toW = frame.getBoundingClientRect().width;
+    const toPad = parseFloat(getComputedStyle(wrap).paddingTop) || 0;
+    const prev = lastGeomRef.current;
+    if (!prev || prev.w <= 0 || toW <= 0 || reducedMotion || Math.abs(toW - prev.w) < 1 || typeof requestAnimationFrame !== "function") {
+      lastGeomRef.current = toW > 0 ? { w: toW, pad: toPad } : null;
+      syncScroll?.();
+      return;
+    }
+    const fromW = prev.w;
+    const fromPad = prev.pad;
+    frame.style.width = `${fromW}px`;
+    wrap.style.paddingTop = `${fromPad}px`;
+    wrap.style.paddingBottom = `${fromPad}px`;
+    syncScroll?.();
+    const start = performance.now();
+    const duration = 200;
+    const step = (now: number) => {
+      const p = Math.min(1, Math.max(0, (now - start) / duration));
+      const eased = 1 - Math.pow(1 - p, 3);
+      if (p < 1) {
+        const w = fromW + (toW - fromW) * eased;
+        const pad = fromPad + (toPad - fromPad) * eased;
+        frame.style.width = `${w}px`;
+        wrap.style.paddingTop = `${pad}px`;
+        wrap.style.paddingBottom = `${pad}px`;
+        lastGeomRef.current = { w, pad };
+        syncScroll?.();
+        animRafRef.current = requestAnimationFrame(step);
+      } else {
+        animRafRef.current = null;
+        frame.style.width = "";
+        wrap.style.paddingTop = "";
+        wrap.style.paddingBottom = "";
+        lastGeomRef.current = { w: toW, pad: toPad };
+        syncScroll?.();
+      }
+    };
+    animRafRef.current = requestAnimationFrame(step);
+    return () => {
+      if (animRafRef.current !== null) {
+        cancelAnimationFrame(animRafRef.current);
+        animRafRef.current = null;
+      }
+    };
+  }, [compact, stageMounted, collapsed, reducedMotion, syncScroll]);
+
   if (!snap || !stageMounted) return null;
 
   const showing = snap.avatarShowing;
   const speaking = phase === "speaking";
+  const dim = phase === "muted" || phase === "paused" || phase === "ended";
 
   const content = collapsed ? (
     <div
@@ -140,16 +221,18 @@ export function VoiceAvatarStage({ call, phase, statusText, hasCard = false }: {
       className="relative z-10 border-b border-line bg-canvas/60"
     >
       <div
+        ref={wrapRef}
         className={cx(
-          "mx-auto flex w-full max-w-[880px] items-center justify-center px-4 transition-[padding] duration-200 ease-out motion-reduce:transition-none sm:px-7",
+          "mx-auto flex w-full max-w-[880px] items-center justify-center px-4 sm:px-7",
           compact ? "py-2" : "py-3 sm:py-4",
         )}
       >
         <div className="relative flex items-start">
           <div
+            ref={frameRef}
             data-testid="voice-avatar-frame"
             className={cx(
-              "relative aspect-square shrink-0 overflow-clip rounded-card border bg-inset shadow-raised transition-[width,border-color] duration-200 ease-out motion-reduce:transition-none",
+              "relative aspect-square shrink-0 overflow-clip rounded-card border bg-inset shadow-raised transition-colors duration-200 ease-out motion-reduce:transition-none",
               compact ? "w-[min(112px,22dvh)]" : "w-[min(304px,36dvh,72vw)]",
               speaking && showing ? "border-ai/60" : "border-line",
             )}
@@ -159,20 +242,20 @@ export function VoiceAvatarStage({ call, phase, statusText, hasCard = false }: {
               data-testid="voice-avatar-fallback"
               aria-hidden={showing || undefined}
               className={cx(
-                "absolute inset-0 flex flex-col items-center justify-center bg-inset transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                compact ? "gap-1.5 p-2" : "gap-3 p-4",
+                "absolute inset-0 flex flex-col items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
+                compact ? "gap-1 p-2" : "gap-3 p-5",
                 showing ? "pointer-events-none opacity-0" : "opacity-100",
               )}
+              style={{
+                background: dim
+                  ? "radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--ink-3) 8%, var(--inset)) 0%, var(--inset) 74%)"
+                  : "radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--ai) 13%, var(--inset)) 0%, var(--inset) 74%)",
+              }}
             >
-              <div
-                className={cx(
-                  "flex items-center justify-center rounded-full bg-surface shadow-hairline transition-[width,height] duration-200 ease-out motion-reduce:transition-none",
-                  compact ? "size-14" : "size-20",
-                )}
-              >
-                <VoiceOrb call={call} phase={phase} decorative />
+              <div className="w-[56%] max-w-[168px]">
+                <VoiceOrb call={call} phase={phase} variant="stage" decorative />
               </div>
-              <span className={cx("max-w-full truncate font-medium text-ink-2", compact ? "text-submeta" : "text-label")}>
+              <span className={cx("max-w-full truncate px-2 font-medium text-ink-2", compact ? "text-submeta" : "text-meta")}>
                 {statusText}
               </span>
             </div>

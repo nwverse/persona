@@ -302,15 +302,17 @@ export class BrowserVoiceAudio implements VoiceAudio {
       `the capture context's clock moved ${lag.contextSeconds.toFixed(1)} s (${this.capture.state})`);
   }
 
-  private outputLatency(): number {
+  /** Current audio output latency in seconds (0 when unavailable or implausible). */
+  outputLatency(): number {
     const lat = (this.player as AudioContext & { outputLatency?: number }).outputLatency;
-    return typeof lat === "number" && Number.isFinite(lat) && lat > 0 && lat < 1 ? lat : 0;
+    return typeof lat === "number" && Number.isFinite(lat) && lat > 0 && lat < 2 ? lat : 0;
   }
 
   /**
    * Returns the player time for a stamped chunk that follows a DTX pause (30 ms..2 s) in the same reply generation,
-   * provided that anchored time is still safely ahead of `now + LEAD_S`. Otherwise returns null so normal scheduling
-   * or cushion re-buffering takes over without piling up elapsed silence.
+   * provided that anchored time is still safely ahead of `now + LEAD_S`. When an earlier late burst pushed the
+   * anchor well ahead of the reply cushion (`REPLY_CUSHION_S + LEAD_S`), trims the excess at the next silence so
+   * latency recovers instead of ratcheting for the rest of the reply.
    */
   private anchoredStart(stamp: AvatarMediaStamp | undefined, now: number): number | null {
     if (!stamp || !this.lastMark || this.lastMark.gen !== stamp.gen) return null;
@@ -318,6 +320,11 @@ export class BrowserVoiceAudio implements VoiceAudio {
     if (gapUs <= AVATAR_GAP_TOLERANCE_US || gapUs >= AVATAR_LONGEST_GAP_US) return null;
     const target = this.lastMark.endTime + gapUs / 1_000_000;
     if (target < now + LEAD_S) return null;
+    const targetLatency = REPLY_CUSHION_S + LEAD_S;
+    if (target > now + targetLatency + AVATAR_GAP_TOLERANCE_US / 1_000_000) {
+      if (this.next <= now) return null;
+      if (this.next + LEAD_S <= now + targetLatency) return now + targetLatency;
+    }
     return Math.max(target, this.next);
   }
 

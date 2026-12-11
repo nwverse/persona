@@ -209,12 +209,17 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
               data-testid="voice-pip-avatar-fallback"
               aria-hidden={showing || undefined}
               className={cx(
-                "absolute inset-0 flex items-center justify-center bg-inset transition-opacity duration-200 ease-out motion-reduce:transition-none",
+                "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
                 showing ? "pointer-events-none opacity-0" : "opacity-100",
               )}
+              style={{
+                background: status.orb === "muted" || status.orb === "paused" || status.orb === "ended"
+                  ? "radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--ink-3) 8%, var(--inset)) 0%, var(--inset) 74%)"
+                  : "radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--ai) 13%, var(--inset)) 0%, var(--inset) 74%)",
+              }}
             >
-              <div className="flex size-16 items-center justify-center rounded-full bg-surface shadow-hairline">
-                <VoiceOrb call={o.call} phase={status.orb} onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
+              <div className="w-[56%] max-w-[144px]">
+                <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={showing} />
               </div>
             </div>
             <canvas

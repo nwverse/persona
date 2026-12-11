@@ -5,7 +5,7 @@ import type { AvatarMediaStamp, AvatarOpusPacket } from "./avatar-wire";
 
 export const AVATAR_OPUS_SAMPLE_RATE = 48000;
 export const AVATAR_OPUS_CHANNELS = 1;
-const MAX_PENDING_AUDIO = 64;
+const MAX_PENDING_AUDIO = 256;
 
 /** Subset of WebCodecs AudioData needed to copy mono Float32 samples and release resources. */
 export interface DecodedAudioChunk {
@@ -183,7 +183,10 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
   private handleOutput(from: OpusDecoderLike, data: DecodedAudioChunk): void {
     try {
       if (this.closed || from !== this.decoder) return;
-      const meta = this.takePending(data.timestamp);
+      // WebCodecs AudioDecoder for Opus outputs strictly FIFO in arrival order and in Chrome stamps
+      // AudioData.timestamp from firstInput + cumulative decoded frames (with occasional -1 us rounding)
+      // rather than echoing packet.stamp.ptsUs, so match outputs to pending packets in arrival order.
+      const meta = this.takePending();
       if (!meta || meta.epoch !== this.epoch) return;
       const samples = extractMonoFloat32(data);
       const rate = data.sampleRate || AVATAR_OPUS_SAMPLE_RATE;
@@ -199,17 +202,12 @@ export class AvatarOpusDecoder implements AvatarOpusDecoding {
     }
   }
 
-  private takePending(timestamp: number): { stamp: AvatarMediaStamp; epoch: number } | undefined {
-    while (this.pending.length > 0 && this.pending[0]!.epoch !== this.epoch) {
-      this.pending.shift();
+  private takePending(): { stamp: AvatarMediaStamp; epoch: number } | undefined {
+    while (this.pending.length > 0) {
+      const head = this.pending.shift()!;
+      if (head.epoch === this.epoch) return head;
     }
-    if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
-      const idx = this.pending.findIndex((e) => e.stamp.ptsUs === timestamp);
-      if (idx < 0) return undefined;
-      const [match] = this.pending.splice(idx, 1);
-      return match;
-    }
-    return this.pending.shift();
+    return undefined;
   }
 
   private handleError(from: OpusDecoderLike): void {

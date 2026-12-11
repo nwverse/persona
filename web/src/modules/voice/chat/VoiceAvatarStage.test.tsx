@@ -198,45 +198,50 @@ describe("VoiceAvatarStage", () => {
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')).toBeNull();
   });
 
-  it("shrinks smoothly to compact size on narrow screens while a waiting card or keyboard is up without stopping video", async () => {
+  it("shrinks smoothly to compact size only when hostCompact (visible card/keyboard) or narrow data-kb is active, syncing scroll and keeping video running", async () => {
     const call = makeCall();
+    const syncScroll = vi.fn();
     snap.value = { avatarNegotiated: true, avatarState: "live", avatarShowing: true, avatarEnabled: true };
 
-    // Wide screen with a card: stays full size.
+    // Wide or narrow screen with no visible waiting card on screen (`compact: false`): stays full size even if a pending card exists in VoiceBar.
     act(() => {
+      setNarrowScreen(true);
       root.render(
-        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: false }}>
-          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" hasCard />
+        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: false, syncScroll }}>
+          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" />
         </ChatStageContext.Provider>,
       );
     });
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')?.getAttribute("data-avatar-compact")).toBe("false");
     expect(stageHost.querySelector('[data-testid="voice-avatar-frame"]')?.className).toContain("w-[min(304px,36dvh,72vw)]");
 
-    // Narrow screen / compact host with a waiting card: shrinks to compact square, video surface remains visible!
+    // Narrow screen / compact host with an open waiting card: shrinks to compact square, video surface remains visible, and syncScroll fires!
+    syncScroll.mockClear();
     act(() => {
       root.render(
-        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: true }}>
-          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" hasCard />
+        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: true, syncScroll }}>
+          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" />
         </ChatStageContext.Provider>,
       );
     });
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')?.getAttribute("data-avatar-compact")).toBe("true");
     expect(stageHost.querySelector('[data-testid="voice-avatar-frame"]')?.className).toContain("w-[min(112px,22dvh)]");
     expect(call.setAvatarSurface).toHaveBeenLastCalledWith("main", true, expect.any(HTMLCanvasElement), window);
+    expect(syncScroll).toHaveBeenCalled();
 
-    // Card dismissed: restores to full size.
+    // Card dismissed: restores to full size and syncScroll fires.
+    syncScroll.mockClear();
     act(() => {
       root.render(
-        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: false }}>
-          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" hasCard={false} />
+        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: false, syncScroll }}>
+          <VoiceAvatarStage call={call as never} phase="listening" statusText="Listening" />
         </ChatStageContext.Provider>,
       );
     });
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')?.getAttribute("data-avatar-compact")).toBe("false");
+    expect(syncScroll).toHaveBeenCalled();
 
     // On narrow screen, opening the on-screen keyboard (`:root[data-kb]`) also shrinks without hiding video, then restores.
-    act(() => setNarrowScreen(true));
     await act(async () => {
       document.documentElement.setAttribute("data-kb", "");
       await Promise.resolve();
@@ -246,6 +251,43 @@ describe("VoiceAvatarStage", () => {
     await act(async () => {
       document.documentElement.removeAttribute("data-kb");
       await Promise.resolve();
+    });
+    expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')?.getAttribute("data-avatar-compact")).toBe("false");
+  });
+
+  it("does not shrink the stage solely from pending VoiceBar cards when no waiting card is open in ChatStageContext", () => {
+    const call = makeCall();
+    snap.value = {
+      phase: { kind: "live", state: "listening" },
+      link: "live",
+      captions: [],
+      runs: [],
+      askingID: "ix-1",
+      notice: null,
+      tools: [],
+      muted: false,
+      dismissed: [],
+      resendable: [],
+      mustTapToInterrupt: false,
+      avatarNegotiated: true,
+      avatarState: "live",
+      avatarShowing: true,
+      avatarEnabled: true,
+    };
+    act(() => {
+      setNarrowScreen(true);
+      root.render(
+        <ChatStageContext.Provider value={{ host: stageHost, visible: true, compact: false }}>
+          <VoiceBar
+            call={call as never}
+            session={undefined}
+            cards={[{ id: "ix-1", kind: "question" } as never]}
+            label="Persona"
+            persona="Persona"
+            onStopAgent={() => {}}
+          />
+        </ChatStageContext.Provider>,
+      );
     });
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')?.getAttribute("data-avatar-compact")).toBe("false");
   });

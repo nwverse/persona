@@ -34,29 +34,45 @@ function defaultProbeEnv(): AvatarProbeEnv {
 /** Maximum time call startup waits for `isConfigSupported` before defaulting to no avatar offer. */
 export const AVATAR_PROBE_TIMEOUT_MS = 300;
 
-let cachedDefault: Promise<boolean> | null = null;
+let cachedDefault: boolean | null = null;
+let inFlightDefault: Promise<boolean> | null = null;
 
 /** Checks whether the browser supports WebCodecs H.264 Annex-B video and Opus audio decoding, bounded by `timeoutMs`. */
 export function probeAvatarCodecs(env?: AvatarProbeEnv, timeoutMs = AVATAR_PROBE_TIMEOUT_MS): Promise<boolean> {
-  if (env) return runProbeWithTimeout(env, timeoutMs);
-  return (cachedDefault ??= runProbeWithTimeout(defaultProbeEnv(), timeoutMs));
+  if (env) return runProbeWithTimeout(env, timeoutMs).then((r) => r.supported);
+  if (cachedDefault !== null) return Promise.resolve(cachedDefault);
+  if (inFlightDefault) return inFlightDefault;
+  const run = runProbeWithTimeout(defaultProbeEnv(), timeoutMs)
+    .then((r) => {
+      // Cache only settled browser answers; never lock out the avatar for the whole page on a transient timeout.
+      if (!r.timedOut) cachedDefault = r.supported;
+      return r.supported;
+    })
+    .finally(() => {
+      if (inFlightDefault === run) inFlightDefault = null;
+    });
+  inFlightDefault = run;
+  return run;
 }
 
 /** Clears the cached browser probe result (tests only). */
 export function resetAvatarProbeCache(): void {
   cachedDefault = null;
+  inFlightDefault = null;
 }
 
-function runProbeWithTimeout(env: AvatarProbeEnv, timeoutMs: number): Promise<boolean> {
+function runProbeWithTimeout(env: AvatarProbeEnv, timeoutMs: number): Promise<{ supported: boolean; timedOut: boolean }> {
   if (!env.secure || !env.videoDecoder || !env.audioDecoder || env.hasChunks === false) {
-    return Promise.resolve(false);
+    return Promise.resolve({ supported: false, timedOut: false });
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+  const timeout = new Promise<{ supported: boolean; timedOut: boolean }>((resolve) => {
+    timer = setTimeout(() => resolve({ supported: false, timedOut: true }), Math.max(0, timeoutMs));
   });
   return Promise.race([
-    runProbe(env).catch(() => false),
+    runProbe(env)
+      .then((supported) => ({ supported, timedOut: false }))
+      .catch(() => ({ supported: false, timedOut: false })),
     timeout,
   ]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);

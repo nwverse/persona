@@ -119,6 +119,8 @@ export interface VoiceAudio {
   playFloat?(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void;
   /** Optional: current heard position on the avatar's timeline, or null when no avatar audio plays. */
   playhead?(): AvatarMediaStamp | null;
+  /** Optional: current audio output latency in seconds (0 when unavailable). */
+  outputLatency?(): number;
   /** Optional: marks a protocol-2 reply's start or end so playback buffers a small cushion and drains on end. */
   reply?(open: boolean): void;
   /** Drops everything queued and playing. */
@@ -271,6 +273,7 @@ export class VoiceConversation {
         if (this.ready && this.socket && this.socket.readyState === 1) this.socket.send(text);
       },
       playhead: () => this.audio?.playhead?.() ?? null,
+      outputLatency: () => this.audio?.outputLatency?.() ?? 0,
       makeVideoDecoder: this.deps.makeVideoDecoder,
       now: () => (this.deps.avatarNow ? this.deps.avatarNow() : this.deps.now()),
       setTimer: (fn, ms) => this.deps.setTimer(fn, ms),
@@ -322,7 +325,6 @@ export class VoiceConversation {
     this.everReady = false;
     this.set({ phase: { kind: "connecting" }, link: "live", notice: null });
     const uplink = (this.uplink = new Uplink());
-    const avatarProbe = this.deps.probeAvatar ? this.deps.probeAvatar().catch(() => false) : null;
     const audio = this.deps.audio(this.format.outputRate);
     this.audio = audio;
     try {
@@ -348,12 +350,9 @@ export class VoiceConversation {
       this.set({ model: pick.model, ...(this.voiceChosen ? {} : { voice: this.deps.voice() }) });
       this.resolved = true;
     }
-    if (avatarProbe) {
-      this.avatarOffered = await avatarProbe;
-      if (!this.current(epoch)) return;
-    } else {
-      this.avatarOffered = false;
-    }
+    // Run the bounded codec probe after mic permission and model resolution so the timeout never races a prompt.
+    this.avatarOffered = this.deps.probeAvatar ? await this.deps.probeAvatar().catch(() => false) : false;
+    if (!this.current(epoch)) return;
     this.started = true;
     this.watchIdle(epoch);
     this.connect();

@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetSignedURLCache, signSocketURL } from "../../lib/url-sign";
 import type { Session } from "../../lib/types";
 import { AvatarOpusDecoder, type DecodedAudioChunk, type OpusDecoderLike } from "./avatar-opus";
-import { AVATAR_PROBE_TIMEOUT_MS, probeAvatarCodecs } from "./avatar-probe";
-import { AVATAR_LATE_US, AVATAR_QUEUE_MAX, AvatarSchedule } from "./avatar-schedule";
+import { AVATAR_PROBE_TIMEOUT_MS, probeAvatarCodecs, resetAvatarProbeCache } from "./avatar-probe";
+import { AVATAR_LATE_US, AVATAR_QUEUE_MARGIN_US, avatarQueueSpanUs, AvatarSchedule } from "./avatar-schedule";
 import { AvatarVideoDecoder, type AvatarPicture, type VideoDecoderLike } from "./avatar-video";
 import {
   AVATAR_FEATURE, AVATAR_FRAME_OPUS, AVATAR_FRAME_PCM, AVATAR_FRAME_VIDEO,
@@ -309,6 +309,52 @@ describe("WebCodecs avatar codec probe", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not cache a timed-out default probe so a subsequent call can still negotiate avatar", async () => {
+    vi.useFakeTimers();
+    const g = globalThis as Record<string, unknown>;
+    const origSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext");
+    const origVD = g.VideoDecoder;
+    const origAD = g.AudioDecoder;
+    const origEVC = g.EncodedVideoChunk;
+    const origEAC = g.EncodedAudioChunk;
+    let videoCalls = 0;
+    resetAvatarProbeCache();
+    try {
+      Object.defineProperty(globalThis, "isSecureContext", { configurable: true, value: true });
+      g.EncodedVideoChunk = function () {};
+      g.EncodedAudioChunk = function () {};
+      g.VideoDecoder = {
+        isConfigSupported: () => {
+          videoCalls++;
+          // First call hangs past timeout; second call resolves cleanly.
+          return videoCalls === 1 ? new Promise(() => {}) : Promise.resolve({ supported: true });
+        },
+      };
+      g.AudioDecoder = {
+        isConfigSupported: async () => ({ supported: true }),
+      };
+
+      const first = probeAvatarCodecs(undefined, 50);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await first).toBe(false);
+
+      // Because the timeout was not cached, the next call re-probes and caches `true`.
+      expect(await probeAvatarCodecs(undefined, 50)).toBe(true);
+      expect(videoCalls).toBe(2);
+      expect(await probeAvatarCodecs(undefined, 50)).toBe(true);
+      expect(videoCalls).toBe(2);
+    } finally {
+      resetAvatarProbeCache();
+      if (origSecure) Object.defineProperty(globalThis, "isSecureContext", origSecure);
+      else delete g.isSecureContext;
+      g.VideoDecoder = origVD;
+      g.AudioDecoder = origAD;
+      g.EncodedVideoChunk = origEVC;
+      g.EncodedAudioChunk = origEAC;
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ── 3. Audio-clock frame scheduler ──
@@ -358,20 +404,51 @@ describe("audio-clock avatar frame scheduler", () => {
     expect(sched.pendingCount).toBe(0);
   });
 
-  it("caps buffered decoded frames tightly and immediately closes evicted frames", () => {
-    expect(AVATAR_QUEUE_MAX).toBeLessThanOrEqual(16);
+  it("bounds buffered decoded frames by outputLatency + time margin (not a fixed frame count) and closes oldest evicted frames", () => {
+    // High Bluetooth outputLatency (0.45 s): span is 1.45 s, so 26 frames over 1.0 s at 25 fps are all kept without evicting frame 0.
+    expect(avatarQueueSpanUs(0.45)).toBe(AVATAR_QUEUE_MARGIN_US + 450_000);
+    const btSched = new AvatarSchedule<FakePicture>();
+    const btPics: FakePicture[] = [];
+    for (let i = 0; i < 26; i++) {
+      const pic = new FakePicture(`bt${i}`);
+      btPics.push(pic);
+      btSched.add({ gen: 1, ptsUs: i * 40_000 }, pic, 0.45);
+    }
+    expect(btSched.pendingCount).toBe(26);
+    expect(btPics[0]!.closed).toBe(false);
+    // Once heard audio finally reaches pts 0 after outputLatency, frame 0 is still due and shown (not evicted).
+    const firstDue = btSched.next({ gen: 1, ptsUs: 0 }, 600, 0.45);
+    expect(firstDue.show?.picture.id).toBe("bt0");
+    // A DTX pause (voice=null) with outputLatency=0.45 s must not jump the idle clock past queued frames.
+    const duringPause = btSched.next(null, 640, 0.45);
+    expect(duringPause.show?.picture.id).toBe("bt1");
+    expect(duringPause.dropped).toBe(0);
+    btSched.reset();
+    expect(btPics.every((p) => p.closed || p.id === "bt0" || p.id === "bt1")).toBe(true);
+
+    // At 0 s outputLatency (1.0 s span): pushing 2.0 s of video at 25 fps drops and closes the oldest frames first.
     const sched = new AvatarSchedule<FakePicture>();
     const pics: FakePicture[] = [];
-    for (let i = 0; i < AVATAR_QUEUE_MAX + 5; i++) {
+    for (let i = 0; i <= 50; i++) {
       const pic = new FakePicture(`f${i}`);
       pics.push(pic);
-      sched.add({ gen: 1, ptsUs: (i + 1) * 40_000 }, pic);
+      sched.add({ gen: 1, ptsUs: i * 40_000 }, pic, 0);
     }
-    expect(sched.pendingCount).toBe(AVATAR_QUEUE_MAX);
-    for (let i = 0; i < 5; i++) expect(pics[i]!.closed).toBe(true);
-    for (let i = 5; i < pics.length; i++) expect(pics[i]!.closed).toBe(false);
+    // Newest is 2_000_000 us; oldest kept must be >= 1_000_000 us (index 25..50 => 26 frames).
+    expect(sched.pendingCount).toBe(26);
+    for (let i = 0; i < 25; i++) expect(pics[i]!.closed).toBe(true);
+    for (let i = 25; i < pics.length; i++) expect(pics[i]!.closed).toBe(false);
+
+    // Duplicate ptsUs replaces and closes the older frame so queue cannot grow without time advancing.
+    const dup = new FakePicture("dup50");
+    sched.add({ gen: 1, ptsUs: 50 * 40_000 }, dup, 0);
+    expect(pics[50]!.closed).toBe(true);
+    expect(dup.closed).toBe(false);
+    expect(sched.pendingCount).toBe(26);
+
     sched.reset();
     expect(pics.every((p) => p.closed)).toBe(true);
+    expect(dup.closed).toBe(true);
   });
 
   it("flushes non-idle frames on clear with nothing left over, keeps idle frames, and rejects late cut-gen frames", () => {
@@ -409,19 +486,48 @@ describe("audio-clock avatar frame scheduler", () => {
 // ── 4. Opus & H.264 decoder lifecycle ──
 
 describe("Opus and H.264 WebCodecs wrappers", () => {
-  it("decodes Opus matched by timestamp without injecting blind silence, closes every AudioData, and drops stale output after reset", () => {
+  it("matches Opus decoder output in FIFO arrival order when Chrome rewrites AudioData timestamps, closes every AudioData, and drops stale output after reset", () => {
     const emitted: { len: number; rate: number; stamp: AvatarMediaStamp }[] = [];
     const closedChunks: boolean[] = [];
     let emitAudio!: (d: DecodedAudioChunk) => void;
     let decoderClosed = false;
     let resets = 0;
+    // Mirror Chrome's libopus AudioDecoder: counts from first input timestamp + cumulative decoded frames
+    // with occasional -1 us rounding, ignoring DTX pauses and cross-reply jumps.
+    let chromeBaseUs: number | null = null;
+    let chromeFrames = 0;
+    let chromeCount = 0;
 
     const fakeDec: OpusDecoderLike = {
       state: "configured",
       configure() {},
-      decode() {},
+      decode(chunk) {
+        if (chromeBaseUs === null) chromeBaseUs = chunk.timestamp;
+        const idx = closedChunks.length;
+        closedChunks.push(false);
+        const rawTs = chromeBaseUs + Math.floor((chromeFrames * 1_000_000) / 48000);
+        const rewrittenTs = chromeCount % 5 === 2 ? rawTs - 1 : rawTs;
+        chromeFrames += 960;
+        chromeCount++;
+        emitAudio({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 960,
+          numberOfChannels: 1,
+          timestamp: rewrittenTs,
+          copyTo(dest) {
+            new Float32Array((dest as ArrayBufferView).buffer, (dest as ArrayBufferView).byteOffset, 960).fill(0.25);
+          },
+          close() {
+            closedChunks[idx] = true;
+          },
+        });
+      },
       reset() {
         resets++;
+        chromeBaseUs = null;
+        chromeFrames = 0;
+        chromeCount = 0;
       },
       close() {
         decoderClosed = true;
@@ -435,38 +541,24 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
       },
     );
 
-    const emitDecoded = (ptsUs: number, frames: number) => {
-      const idx = closedChunks.length;
-      closedChunks.push(false);
-      emitAudio({
-        format: "f32-planar",
-        sampleRate: 48000,
-        numberOfFrames: frames,
-        numberOfChannels: 1,
-        timestamp: ptsUs,
-        copyTo(dest) {
-          new Float32Array((dest as ArrayBufferView).buffer, (dest as ArrayBufferView).byteOffset, frames).fill(0.25);
-        },
-        close() {
-          closedChunks[idx] = true;
-        },
-      });
-    };
-
-    // Submit 3 chunks; decoder drops the middle one (pts 20_000) and outputs 0 and 120_000 -> matched by timestamp, no blind silence.
-    opus.decode({ stamp: { gen: 1, ptsUs: 0 }, data: new Uint8Array([0xfc, 1, 2]) });
-    opus.decode({ stamp: { gen: 1, ptsUs: 20_000 }, data: new Uint8Array([0xfc, 1, 2]) });
-    opus.decode({ stamp: { gen: 1, ptsUs: 120_000 }, data: new Uint8Array([0xfc, 1, 2]) });
-    emitDecoded(0, 960);
-    emitDecoded(120_000, 960);
-    expect(emitted).toEqual([
-      { len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 0 } },
-      { len: 960, rate: 48000, stamp: { gen: 1, ptsUs: 120_000 } },
-    ]);
+    // 1. Contiguous packets from a non-zero base with -1 us rounding, then a 500 ms DTX pause, then reply gen 2 jump without reset.
+    const inputs: AvatarMediaStamp[] = [
+      { gen: 1, ptsUs: 500_000 },
+      { gen: 1, ptsUs: 520_000 },
+      { gen: 1, ptsUs: 540_000 }, // Chrome emits 539_999 (-1 us rounding)
+      { gen: 1, ptsUs: 560_000 },
+      { gen: 1, ptsUs: 1_080_000 }, // 500 ms DTX pause; Chrome emits 580_000
+      { gen: 1, ptsUs: 1_100_000 }, // Chrome emits 600_000
+      { gen: 2, ptsUs: 9_000_000 }, // Second reply with no clear/reset; Chrome emits 620_000
+      { gen: 2, ptsUs: 9_020_000 }, // Chrome emits 639_999
+    ];
+    for (const stamp of inputs) {
+      opus.decode({ stamp, data: new Uint8Array([0xfc, 1, 2]) });
+    }
+    expect(emitted).toEqual(inputs.map((stamp) => ({ len: 960, rate: 48000, stamp })));
     expect(closedChunks.every(Boolean)).toBe(true);
 
-    // Queue a chunk, then reset before decoder emits: late AudioData must be discarded and still closed.
-    opus.decode({ stamp: { gen: 1, ptsUs: 140_000 }, data: new Uint8Array([0xfc, 1]) });
+    // 2. Late stale AudioData delivered after reset must be discarded and still closed.
     opus.reset();
     expect(resets).toBe(1);
     let lateClosed = false;
@@ -475,14 +567,14 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
       sampleRate: 48000,
       numberOfFrames: 960,
       numberOfChannels: 1,
-      timestamp: 140_000,
+      timestamp: 660_000,
       copyTo() {},
       close() {
         lateClosed = true;
       },
     });
     expect(lateClosed).toBe(true);
-    expect(emitted).toHaveLength(2);
+    expect(emitted).toHaveLength(inputs.length);
 
     opus.close();
     expect(decoderClosed).toBe(true);
@@ -889,6 +981,67 @@ describe("VoiceConversation avatar negotiation, sync, clear, stall fallback, and
     expect(env.decodedPics.at(-1)!.closed).toBe(true);
     expect(env.logs.some((l) => /avatar clear->idle 120ms/.test(l))).toBe(true);
     env.call.end({ kind: "user" });
+  });
+
+  it("runs the codec probe only after microphone permission and model resolution finish", async () => {
+    const order: string[] = [];
+    let releaseMic!: () => void;
+    const micReady = new Promise<void>((resolve) => {
+      releaseMic = resolve;
+    });
+    const audio: VoiceAudio = {
+      async start() {
+        order.push("mic-start");
+        await micReady;
+        order.push("mic-done");
+      },
+      setInputRate() {},
+      setMuted() {},
+      play() {},
+      clear() {},
+      cue() {},
+      levels: () => ({ input: 0, output: 0 }),
+      cancelsEcho: true,
+      stop() {},
+    };
+    const sockets: FakeSocket[] = [];
+    const call = new VoiceConversation({
+      mid: "m1",
+      sid: "s1",
+      extensionID: "voice",
+      deps: {
+        audio: () => audio,
+        resolveModel: async () => {
+          order.push("model");
+          return { ok: true, model: "gpt" };
+        },
+        voice: () => undefined,
+        session: () => undefined,
+        socketURL: () => "ws://127.0.0.1/api/v1/extensions/voice/ws",
+        openSocket: (url) => {
+          const s = new FakeSocket(url);
+          sockets.push(s);
+          return s;
+        },
+        probe: async () => 503,
+        now: () => 0,
+        setTimer: () => 1,
+        clearTimer: () => {},
+        probeAvatar: async () => {
+          order.push("probe");
+          return true;
+        },
+      },
+    });
+
+    const starting = call.begin();
+    // While the mic prompt is open, probeAvatar must not have started yet.
+    await Promise.resolve();
+    expect(order).toEqual(["mic-start"]);
+    releaseMic();
+    await starting;
+    expect(order).toEqual(["mic-start", "mic-done", "model", "probe"]);
+    call.end({ kind: "user" });
   });
 });
 

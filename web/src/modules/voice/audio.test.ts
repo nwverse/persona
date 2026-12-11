@@ -508,8 +508,13 @@ describe("BrowserVoiceAudio reply playback", () => {
   it("keeps reply-cushion latency steady across 500 ms DTX pauses and preserves short in-buffer pauses", async () => {
     const { AvatarOpusDecoder } = await import("./avatar-opus");
     const { audio, player } = await startedAudio();
+    // Emulate Chrome's libopus AudioDecoder timestamp counter (base + decoded frames with occasional -1 us rounding,
+    // ignoring DTX gaps) so FIFO matching is exercised alongside BrowserVoiceAudio's reply-anchored DTX scheduling.
     const dec = new AvatarOpusDecoder((s, r, st) => audio.playFloat(s, r, st), (output) => {
       let st = "unconfigured";
+      let baseTs: number | null = null;
+      let decodedFrames = 0;
+      let count = 0;
       return {
         get state() {
           return st;
@@ -518,12 +523,17 @@ describe("BrowserVoiceAudio reply playback", () => {
           st = "configured";
         },
         decode(c) {
+          if (baseTs === null) baseTs = c.timestamp;
+          const rawTs = baseTs + Math.floor((decodedFrames * 1_000_000) / 48000);
+          const timestamp = count % 25 === 1 ? rawTs - 1 : rawTs;
+          decodedFrames += 960;
+          count++;
           output({
             format: "f32",
             sampleRate: 48000,
             numberOfFrames: 960,
             numberOfChannels: 1,
-            timestamp: c.timestamp,
+            timestamp,
             copyTo(dst) {
               (dst as Float32Array).fill(0.2);
             },
@@ -532,6 +542,9 @@ describe("BrowserVoiceAudio reply playback", () => {
         },
         reset() {
           st = "unconfigured";
+          baseTs = null;
+          decodedFrames = 0;
+          count = 0;
         },
         close() {
           st = "closed";
@@ -576,9 +589,15 @@ describe("BrowserVoiceAudio reply playback", () => {
     expect(Math.abs(playerTimeOf(3_560_000, 3.56) - 3560 - 130)).toBeLessThanOrEqual(1);
     expect(player.sources[100]!.startedAt).toBeCloseTo(3.69, 6);
 
-    // If network jitter pushes a post-pause packet past its anchor (target < now + LEAD_S), it cleanly re-buffers a fresh cushion.
-    for (let i = 0; i < 5; i++) send(4200 + i * 20, 4400 + i * 20);
-    expect(Math.abs(playerTimeOf(4_200_000, 4.4) - 4400 - 130)).toBeLessThanOrEqual(1);
+    // If network jitter pushes a post-pause burst 220 ms late (target < now + LEAD_S), it cleanly re-buffers a fresh
+    // cushion (raising latency from 130 ms to 350 ms for that burst)...
+    for (let i = 0; i < 10; i++) send(4200 + i * 20, 4420 + i * 20);
+    expect(Math.abs(playerTimeOf(4_200_000, 4.42) - 4200 - 350)).toBeLessThanOrEqual(1);
+
+    // ...and the next on-time segment after a 500 ms DTX pause recovers back to the 130 ms reply cushion instead of
+    // staying stuck at 350 ms for the rest of the reply.
+    for (let i = 0; i < 10; i++) send(4900 + i * 20, 4900 + i * 20);
+    expect(Math.abs(playerTimeOf(4_900_000, 4.9) - 4900 - 130)).toBeLessThanOrEqual(1);
 
     dec.close();
   });

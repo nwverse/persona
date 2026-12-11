@@ -4078,6 +4078,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const commandInSlot = stacked.some((request) => request.id === commandReveal?.id);
   const answeredHere = teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered;
   const delegatedHere = teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated;
+  const [pendingCardOpen, setPendingCardOpen] = useState(false);
   const pendingCards = (stacked.length > 0 || answeredHere.length > 0 || delegatedHere.length > 0) && (
     <Suspense fallback={null}><PendingCards
       interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId)}
@@ -4089,6 +4090,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       keyboard={keyboard}
       reveal={commandInSlot && commandReveal?.pending === true}
       onDismissKeyboard={() => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur()}
+      onOpenChange={setPendingCardOpen}
     /></Suspense>
   );
 
@@ -4322,10 +4324,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return sidebarLocateTarget({ mid: targetMid, sid: targetSid, assistant, main: isMain });
   }, [chrome, session?.machine_id, session?.session_id, mid, sid, assistant, isMain]);
 
-  const stageCompact = compactDock && (waitingCardOpen || keyboard || cardField);
+  const stageCardOpen = !picker && !composerLockedByHistory && (
+    (!showDecision && stacked.length > 0 && (!short || cardField || pendingCardOpen)) ||
+    (showDecision && !noCardRoom && Boolean(decisionTodo)) ||
+    (Boolean(assistant) && assistantDecisionCardShown && (turnSplit.turn.length > 0 || taskDecisions.length > 0))
+  );
+  const stageCompact = compactDock && (stageCardOpen || keyboard || cardField);
+  const syncStageScroll = useCallback(() => {
+    const sc = scroller.current;
+    if (!sc || !atEnd.current || gliding.current || scrollMode.current === "jumping_to_end") return;
+    setScrollTop(sc, sc.scrollHeight);
+  }, [setScrollTop]);
   const stageHost = useMemo(
-    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact }),
-    [stageEl, view, stageCompact],
+    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact, syncScroll: syncStageScroll }),
+    [stageEl, view, stageCompact, syncStageScroll],
   );
 
   const page = (

@@ -124,8 +124,10 @@ export function ModuleCard({ module, interaction }: { module: string; interactio
 export interface ChatStageHost {
   host: HTMLDivElement | null;
   visible: boolean;
-  /** True on narrow screens while a waiting card or on-screen keyboard needs vertical room above the dock. */
+  /** True on narrow screens while an open waiting card or on-screen keyboard needs vertical room above the dock. */
   compact?: boolean;
+  /** Keeps a bottom-pinned transcript aligned synchronously during stage height animations. */
+  syncScroll?: () => void;
 }
 
 const DEFAULT_STAGE_HOST: ChatStageHost = { host: null, visible: true, compact: false };

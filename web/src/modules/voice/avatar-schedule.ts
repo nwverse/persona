@@ -11,8 +11,16 @@ export const AVATAR_IDLE_LAG_US = 40_000;
 export const AVATAR_CATCH_UP_US = 250_000;
 /** Longest a reply's arrived audio holds back the idle clock before playback starts (2 s). */
 export const AVATAR_HOLD_AT_MOST_MS = 2_000;
-/** Upper bound on buffered decoded frames so hardware decoder pools never stall (400 ms at 30 fps). */
-export const AVATAR_QUEUE_MAX = 12;
+/** Base time margin ahead of the playhead buffered video may span before oldest frames are evicted (1 s). */
+export const AVATAR_QUEUE_MARGIN_US = 1_000_000;
+/** Hard ceiling on buffered video time span even with extreme reported outputLatency (2.5 s). */
+export const AVATAR_QUEUE_MAX_SPAN_US = 2_500_000;
+
+/** Computes the allowed buffered video time span in microseconds for the current audio `outputLatency` (seconds). */
+export function avatarQueueSpanUs(outputLatencyS = 0): number {
+  const latUs = Number.isFinite(outputLatencyS) && outputLatencyS > 0 ? Math.round(outputLatencyS * 1_000_000) : 0;
+  return Math.min(AVATAR_QUEUE_MAX_SPAN_US, AVATAR_QUEUE_MARGIN_US + latUs);
+}
 
 export interface ClosableFrame {
   close(): void;
@@ -43,6 +51,7 @@ export class AvatarSchedule<P extends ClosableFrame> {
   private heardGen: number | null = null;
   private idle: { ptsUs: number; atMs: number } | null = null;
   private newestPtsUs: number | null = null;
+  private lastPositionUs: number | null = null;
   private _shown: AvatarMediaStamp | null = null;
 
   /** Highest reply generation cut by `clear`: frames with `0 < gen <= cut` are dropped. */
@@ -60,8 +69,12 @@ export class AvatarSchedule<P extends ClosableFrame> {
     return this._shown;
   }
 
-  /** Enqueues a decoded frame; returns false and closes `picture` immediately if its generation was cut. */
-  add(stamp: AvatarMediaStamp, picture: P): boolean {
+  /**
+   * Enqueues a decoded frame; returns false and closes `picture` immediately if its generation was cut.
+   * Bounds the queue by time span (`outputLatency + margin`, not a fixed frame count), dropping and closing
+   * the oldest frames first when buffered video runs further ahead than the allowed window.
+   */
+  add(stamp: AvatarMediaStamp, picture: P, outputLatencyS = 0): boolean {
     if (stamp.gen !== AVATAR_IDLE_GENERATION) {
       if (stamp.gen <= this._cut) {
         safeClose(picture);
@@ -71,14 +84,29 @@ export class AvatarSchedule<P extends ClosableFrame> {
     }
     const frame: ScheduledFrame<P> = { stamp, picture };
     const last = this.queue[this.queue.length - 1];
-    if (last && last.stamp.ptsUs > stamp.ptsUs) {
-      const idx = this.queue.findIndex((f) => f.stamp.ptsUs > stamp.ptsUs);
-      if (idx < 0) this.queue.push(frame);
-      else this.queue.splice(idx, 0, frame);
+    if (last && last.stamp.ptsUs >= stamp.ptsUs) {
+      const idx = this.queue.findIndex((f) => f.stamp.ptsUs >= stamp.ptsUs);
+      if (idx < 0) {
+        this.queue.push(frame);
+      } else if (this.queue[idx]!.stamp.ptsUs === stamp.ptsUs) {
+        safeClose(this.queue[idx]!.picture);
+        this.queue[idx] = frame;
+      } else {
+        this.queue.splice(idx, 0, frame);
+      }
     } else {
       this.queue.push(frame);
     }
-    while (this.queue.length > AVATAR_QUEUE_MAX) {
+    if (this.lastPositionUs !== null) {
+      const tooLate = this.lastPositionUs - AVATAR_LATE_US;
+      while (this.queue.length > 1 && this.queue[0]!.stamp.ptsUs < tooLate) {
+        const dropped = this.queue.shift();
+        if (dropped) safeClose(dropped.picture);
+      }
+    }
+    const spanUs = avatarQueueSpanUs(outputLatencyS);
+    const newest = this.queue[this.queue.length - 1]!.stamp.ptsUs;
+    while (this.queue.length > 1 && newest - this.queue[0]!.stamp.ptsUs > spanUs) {
       const dropped = this.queue.shift();
       if (dropped) safeClose(dropped.picture);
     }
@@ -117,6 +145,7 @@ export class AvatarSchedule<P extends ClosableFrame> {
     }
     this.queue = kept;
     this.newestPtsUs = kept.length > 0 ? kept[kept.length - 1]!.stamp.ptsUs : null;
+    this.lastPositionUs = null;
     this.idle = null;
     this.awaiting = null;
     this.heardGen = null;
@@ -129,6 +158,7 @@ export class AvatarSchedule<P extends ClosableFrame> {
     this.awaiting = null;
     this.idle = null;
     this.newestPtsUs = null;
+    this.lastPositionUs = null;
     this._shown = null;
     this.heardGen = null;
   }
@@ -143,8 +173,10 @@ export class AvatarSchedule<P extends ClosableFrame> {
   /**
    * Picks the frame due at `nowMs` given the current audio playout `voice` position (null when no avatar
    * audio is currently playing). Drops frames more than 100 ms late and holds early frames in the queue.
+   * When `outputLatencyS > 0` (e.g. Bluetooth), keeps the idle clock aligned with that output delay so
+   * DTX pauses do not jump ahead and discard queued frames still waiting for the speaker.
    */
-  next(voice: AvatarMediaStamp | null, nowMs: number): AvatarScheduleDecision<P> {
+  next(voice: AvatarMediaStamp | null, nowMs: number, outputLatencyS = 0): AvatarScheduleDecision<P> {
     let position: number;
     let clock: AvatarClockMode;
 
@@ -155,11 +187,14 @@ export class AvatarSchedule<P extends ClosableFrame> {
       if (this.awaiting?.gen === voice.gen) this.awaiting = null;
       this.idle = { ptsUs: voice.ptsUs, atMs: nowMs };
     } else if (this.newestPtsUs !== null) {
+      const latUs = Number.isFinite(outputLatencyS) && outputLatencyS > 0 ? Math.min(2_000_000, Math.round(outputLatencyS * 1_000_000)) : 0;
+      const idleLagUs = AVATAR_IDLE_LAG_US + latUs;
+      const catchUpUs = AVATAR_CATCH_UP_US + latUs;
       const newest = this.newestPtsUs;
       let at = this.idle
         ? this.idle.ptsUs + Math.round((nowMs - this.idle.atMs) * 1000)
-        : newest - AVATAR_IDLE_LAG_US;
-      if (newest - at > AVATAR_CATCH_UP_US) at = newest - AVATAR_IDLE_LAG_US;
+        : newest - idleLagUs;
+      if (newest - at > catchUpUs) at = newest - idleLagUs;
       if (at - newest > AVATAR_LATE_US) at = newest;
       if (this.awaiting && nowMs - this.awaitingSinceMs > AVATAR_HOLD_AT_MOST_MS) {
         this.heardGen = this.awaiting.gen;
@@ -173,6 +208,7 @@ export class AvatarSchedule<P extends ClosableFrame> {
       return { show: null, dropped: 0, clock: { kind: "none" } };
     }
 
+    this.lastPositionUs = position;
     const tooLate = position - AVATAR_LATE_US;
     let dropped = 0;
     let pick: ScheduledFrame<P> | null = null;

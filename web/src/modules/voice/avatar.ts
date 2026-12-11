@@ -44,6 +44,8 @@ export interface VoiceAvatarDeps {
   openAvatarSocket(url: string): AvatarSocketLike;
   sendControl(text: string): void;
   playhead(): AvatarMediaStamp | null;
+  /** Current audio output latency in seconds (0 when unavailable). */
+  outputLatency?(): number;
   makeVideoDecoder?(onFrame: (stamp: AvatarMediaStamp, picture: AvatarPicture) => void): AvatarVideoDecoding;
   now(): number;
   setTimer(fn: () => void, ms: number): unknown;
@@ -350,7 +352,7 @@ export class VoiceAvatarController {
     }
 
     const voice = this.deps.playhead();
-    const decision = this.schedule.next(voice, now);
+    const decision = this.schedule.next(voice, now, this.deps.outputLatency?.() ?? 0);
     this.lateDrops += decision.dropped;
 
     const avatarHeard = voice !== null && voice.gen > this.schedule.cut;
@@ -511,7 +513,7 @@ export class VoiceAvatarController {
       }
       return;
     }
-    if (!this.schedule.add(stamp, picture)) return;
+    if (!this.schedule.add(stamp, picture, this.deps.outputLatency?.() ?? 0)) return;
     this.pictureAt = this.deps.now();
     this.attempt = 0;
     this.armStallTimer();
