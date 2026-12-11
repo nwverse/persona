@@ -25,7 +25,12 @@ Lines left out:
   send`), which cannot prove who wrote them (#22055);
 - the health space: the search index never reads it, and an app send to a health-space session is skipped;
 - Agent sessions' lines that are not the owner's typing: an Agent's, a relay, the system's, the send route's, and one
-  whose sender the node could not look for everywhere (`unverified`). What Persona's conversations send Agents
+  whose sender the node could not look for everywhere (`unverified`). A program's prompt to Claude Code's command line
+  (`claude -p`: the line's own entrypoint is `sdk-cli`) is another sender's (#29255): the node marks it `program` unless
+  the session is one where that entrypoint is the owner's (a runtime's such as Paseo, the desktop app's, one Persona
+  started), the exceptions the offline list makes. A person typing `claude -p "…"` at a shell is counted as a program
+  too, as the offline list counts it. On one hub, 46 of 686 terminal lines in four days were programs' prompts (45 a
+  replay script's judge calls, one a test's), and no line the owner typed was written through `sdk-cli`. What Persona's conversations send Agents
   themselves carries its source, so the node marks it (#26538): `agent_send` and `agent_interrupt`'s next instruction
   a message-source block (`prompts.SentSource`: another conversation's, or a side conversation's), as do the words a
   task card routes to its Agent (the owner said them in the app, where they are kept once) and what the manager sends

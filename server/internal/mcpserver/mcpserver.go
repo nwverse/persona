@@ -466,6 +466,9 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			return nil, rerr
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if toolSet() == assistantwire.ReadonlyReportsToolSet && !assistantwire.IsReadonlyReportTool(p.Name) {
+			return nil, &rpcError{Code: -32602, Message: "This MCP server exposes only task reporting tools"}
+		}
 		var via assistantwire.MCPCallVia
 		var foldSchema []byte
 		compactSurface := req.compactSurface
@@ -534,6 +537,9 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		}
 		if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 			call["a2a_token"] = token
+		}
+		if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
+			call["readonly_report_token"] = token
 		}
 		if set := toolSet(); set != "" {
 			call["tool_set"] = set // the node runs no tool outside the narrower set here (node/hooks.go)
@@ -709,6 +715,9 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	}
 	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 		req["a2a_token"] = token
+	}
+	if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
+		req["readonly_report_token"] = token
 	}
 	if set := toolSet(); set != "" {
 		req["tool_set"] = set // a supervision round's narrower set (node/assistant_round.go)

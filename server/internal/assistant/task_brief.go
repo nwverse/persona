@@ -176,6 +176,8 @@ type BriefEvent struct {
 	Added         []string      `json:"added,omitempty"`
 	Dropped       []string      `json:"dropped,omitempty"`
 	Approval      *BriefRequest `json:"approval,omitempty"`
+	DecisionID    string        `json:"decision_id,omitempty"`
+	ScopeRevision time.Time     `json:"scope_revision,omitzero"`
 	// Entries are the memory entries a memory event's start carried, SensitiveEntries the sensitive ones among them
 	// (#13532): what the first message took of the user's memory, for the owner to check.
 	Entries          []string `json:"entries,omitempty"`
