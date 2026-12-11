@@ -1705,6 +1705,39 @@ items:
         - schema/wire/model-inheritance.schema.json
         - spec/fixtures/model-inheritance/catalogs.json
         - docs/assistant/model-config.md
+  - id: model-override-reset-restore
+    title: Atomic model override reset and undo
+    priority: P2
+    kind: api-migration
+    client_changes:
+      - Read `override_writes` from the selected Manager's inheritance catalog before opening reset or undo.
+      - Submit the catalog revision with a reset and return the opaque receipt to the same Manager for undo.
+      - Render planned, applied and skipped uses with the counts returned by the Manager.
+    impact: People can review a reset, keep overrides needed for compatibility, and undo a committed reset from Settings.
+    rollout: The selected Manager advertises both write routes only with a supporting Hub. The existing editors work with older peers.
+    clients:
+      server:
+        status: shipped
+        note: Plans parent first and applies or restores the accepted records in one transaction.
+      web:
+        status: gap
+        note: The generated contract is available. Settings interaction follows in #29755.
+      ios:
+        status: shipped
+        note: Generated PersonaWire contract for the new commands.
+      android:
+        status: shipped
+        note: Generated Kotlin contract for the new commands.
+      harmony:
+        status: n/a
+        note: No Harmony reader uses this catalog yet.
+    exit_bar: A real Postgres run covers an interrupted transaction, concurrent revisions, compatibility skips and a Manager-bound undo.
+    evidence:
+      issues: [29747, 29754, 29755]
+      paths:
+        - schema/wire/model-inheritance.schema.json
+        - spec/fixtures/model-inheritance/commands.json
+        - docs/assistant/model-config.md
   - id: share-first-use-and-one-dialog
     title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
     priority: P1

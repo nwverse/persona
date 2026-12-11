@@ -28,9 +28,6 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 }
 
 func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider) (ModelPurpose, modelEvaluation, error) {
-	id := p.ID
-	p.Launch = p.LaunchForm()
-	recordID := ModelRecordID(p)
 	stored, known := c.StoredLaunchersKnown(ctx)
 	if known {
 		ctx = WithManagedSnapshot(ctx, stored)
@@ -40,6 +37,12 @@ func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers 
 	if err != nil {
 		return p, resolution, err
 	}
+	return c.describeModelPurpose(ctx, p, providers, stored, resolution), resolution, nil
+}
+
+func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, resolution modelEvaluation) ModelPurpose {
+	id, recordID := p.ID, ModelRecordID(p)
+	p.Launch = p.LaunchForm()
 	r := resolution.record
 	p.Override, p.Revision = r.Binding, r.Revision
 	if c.poolPort != nil && poolPurpose(id) {
@@ -203,7 +206,7 @@ func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers 
 	}
 	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, providers, stored)
 	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, resolution.permissionBase, providers, stored)
-	return p, resolution, nil
+	return p
 }
 
 func providerOffersAPIEffort(p ModelProvider) bool {
@@ -544,7 +547,14 @@ func (c *Component) ModelConfigRoutes() {
 				return
 			}
 		}
-		if b != (assistantwire.ModelBinding{}) {
+		clearsOverride := len(modelOverrideFields(p.Override)) != 0 && len(modelOverrideFields(b)) == 0
+		switch {
+		case clearsOverride:
+			if err = c.validateClearedOverride(ctx, p, b, effective, providers); err != nil {
+				apierr.Write(w, http.StatusBadRequest, err)
+				return
+			}
+		case b != (assistantwire.ModelBinding{}):
 			if err = c.ValidateModel(ctx, p, effective, providers); err != nil {
 				apierr.Write(w, 400, err)
 				return
@@ -567,4 +577,6 @@ func (c *Component) ModelConfigRoutes() {
 	}
 	c.host.Handle("PATCH /api/v1/model-config/purposes/{id}", update)
 	c.host.Handle("PUT /api/v1/model-config/purposes/{id}", update)
+	c.host.Handle(assistantwire.RouteModelOverrideReset, c.serveOverrideReset)
+	c.host.Handle(assistantwire.RouteModelOverrideRestore, c.serveOverrideRestore)
 }

@@ -1332,6 +1332,9 @@ within the existing permissions. Dispatched tasks and Agent answers use the sour
 The [model inheritance catalog](../assistant/model-config.md#model-inheritance-catalog) (#29753) adds optional
 layout metadata and reset previews to `GET /api/v1/model-config?view=inheritance`. The Hub forwards the requested
 view to the selected Assistant Manager. Purpose details also include the read-only `inheritance` field.
+The Hub announces `model_override_writes` to the Manager and relays reset and restore to Managers that announce
+`model_override_writes_v1`. The selected Manager exposes the negotiated write contract as `override_writes` in
+its inheritance catalog. See [Reset and undo model overrides](../assistant/model-config.md#reset-and-undo-model-overrides).
 
 The original `/api/v1/launchers` stays compatible. Providers gain `kind` (`launcher` / `api`) and `api` (`messages` / `responses`). An API connection using the Messages protocol can also serve as a launcher for the main chat and Agents (the node starts claude with its URL and Key, #2455); Responses ones can't.
 

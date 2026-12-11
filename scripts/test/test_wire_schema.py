@@ -263,6 +263,10 @@ def model_inheritance():
     for row in catalog["purposes"]:
         yield "ModelPurposeInheritance", row["id"], row["inheritance"]
     yield "ModelPurposeInheritance", "purpose detail", fixture["detail"]["purpose"]["inheritance"]
+    commands = json.loads((FIXTURES / "model-inheritance/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"commands.json {definition}[{i}]", sample
 
 
 def plan_starts():
