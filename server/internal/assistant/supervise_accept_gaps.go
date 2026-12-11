@@ -189,3 +189,25 @@ func (s *Service) attributedFinalReport(ctx context.Context, t Todo) string {
 	report, _ := s.attributedTurnReportAndItems(ctx, t)
 	return report
 }
+
+// acceptLandingGuards runs G1-G3 in order. Each is a no-op unless its setting is on.
+func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck) error {
+	if s.landingOn(ctx, "goal") {
+		if err := acceptlanding.G1Refusal(s.landingFacts(t, a, checks, "", nil, false), true); err != nil {
+			return err
+		}
+	}
+	if s.landingOn(ctx, "followup") {
+		report, _ := s.attributedTurnReportAndItems(ctx, t)
+		if err := acceptlanding.G2Refusal(s.landingFacts(t, a, checks, report, nil, s.taskHasCodeContext(t)), true); err != nil {
+			return err
+		}
+	}
+	if s.landingOn(ctx, "handoff") {
+		report, items := s.attributedTurnReportAndItems(ctx, t)
+		if err := acceptlanding.G3Refusal(s.landingFacts(t, a, nil, report, items, false), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}

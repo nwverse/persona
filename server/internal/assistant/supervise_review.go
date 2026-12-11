@@ -452,16 +452,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID); err != nil {
 			return "", err
 		}
-		// Accept-landing guards (settings accept_goal_landing_check /
-		// accept_unlanded_followup_required): deterministic goal-vs-delivery and
-		// follow-up checks, off unless the owner enabled them.
-		if err := s.acceptedGoalLandingError(ctx, t, a, a.Checks); err != nil {
-			return "", err
-		}
-		if err := s.acceptedUnlandedFollowupError(ctx, t, a, a.Checks, s.attributedFinalReport(ctx, t)); err != nil {
-			return "", err
-		}
-		if err := s.acceptedStructuredHandoffError(ctx, t, a); err != nil {
+		if err := s.acceptLandingGuards(ctx, t, a, a.Checks); err != nil { // deterministic landing guards, each off by default
 			return "", err
 		}
 	}
