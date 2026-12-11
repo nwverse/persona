@@ -54,7 +54,7 @@ func TestSecretStorageRequiresExplicitVouchedCardAndConsumesApproval(t *testing.
 			target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Test item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
 			args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
 			done := make(chan proto.ToolResult, 1)
-			go func() { done <- r.s.toolSecretStore(context.Background(), "box", "writer", args) }()
+			go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 			ix := r.card()
 			if ix.AlwaysLabel != "" || !strings.Contains(ix.Summary, "Test item") || !strings.Contains(string(ix.ToolInput), "credential") || !strings.Contains(string(ix.ToolInput), "store_operation") {
 				t.Fatalf("incomplete storage card: %+v", ix)
@@ -84,13 +84,13 @@ func TestSecretStorageRequiresExplicitVouchedCardAndConsumesApproval(t *testing.
 			// Another identity cannot use or invalidate this operation.
 			commit, _ := json.Marshal(storeToolArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
 			r.devs.setSessions("box", []proto.Session{{MachineID: "box", SessionID: "writer", Title: "Write test"}, {MachineID: "box", SessionID: "other", Title: "Other"}})
-			if !r.s.toolSecretStore(context.Background(), "box", "other", commit).IsError {
+			if !r.s.toolSecretStoreFor(context.Background(), "box", "other", commit, false).IsError {
 				t.Fatal("foreign session committed")
 			}
-			if result := r.s.toolSecretStore(context.Background(), "box", "writer", commit); result.IsError || !strings.Contains(result.Content[0].Text, "op://") {
+			if result := r.s.toolSecretStoreFor(context.Background(), "box", "writer", commit, false); result.IsError || !strings.Contains(result.Content[0].Text, "op://") {
 				t.Fatalf("commit %+v", result)
 			}
-			if !r.s.toolSecretStore(context.Background(), "box", "writer", commit).IsError {
+			if !r.s.toolSecretStoreFor(context.Background(), "box", "writer", commit, false).IsError {
 				t.Fatal("replay committed")
 			}
 		})
@@ -113,7 +113,7 @@ func TestSecretStorageEditOTPAndDelete(t *testing.T) {
 	}
 	args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
 	done := make(chan proto.ToolResult, 1)
-	go func() { done <- r.s.toolSecretStore(context.Background(), "box", "writer", args) }()
+	go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 	ix := r.card()
 	if !strings.Contains(string(ix.ToolInput), "totp_secret") || !strings.Contains(string(ix.ToolInput), "dup_field") {
 		t.Fatalf("incomplete edit card: %+v", ix)
@@ -129,7 +129,7 @@ func TestSecretStorageEditOTPAndDelete(t *testing.T) {
 		t.Fatalf("prepare failed: %+v", got)
 	}
 	commit, _ := json.Marshal(storeToolArgs{Phase: "commit", Target: target, KeyID: "single-use", Sealed: "encrypted"})
-	res := r.s.toolSecretStore(context.Background(), "box", "writer", commit)
+	res := r.s.toolSecretStoreFor(context.Background(), "box", "writer", commit, false)
 	if res.IsError {
 		t.Fatalf("commit failed: %+v", res)
 	}
@@ -169,7 +169,7 @@ func TestSecretStorageDescribeSurfacesActionableLockAndOfflineErrors(t *testing.
 			r.s.refs = &storeErrFake{handoffSecretsFake: r.secrets, err: &extmgr.SecretError{Code: tc.code}}
 			target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Test item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
 			args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
-			res := r.s.toolSecretStore(context.Background(), "box", "writer", args)
+			res := r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false)
 			if !res.IsError {
 				t.Fatalf("want error for %s, got %+v", tc.code, res)
 			}
@@ -212,7 +212,7 @@ func TestSecretStorageCardDeclineReturnsDeclinedKind(t *testing.T) {
 	target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Declined item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
 	args, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: target})
 	done := make(chan proto.ToolResult, 1)
-	go func() { done <- r.s.toolSecretStore(context.Background(), "box", "writer", args) }()
+	go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
 	ix := r.card()
 	r.post(ix.ID, `{"allow":false}`, &assistantwire.HandoffApprover{DeviceID: "phone"})
 	select {

@@ -25,9 +25,6 @@ import (
 // The password lives only in this call while it waits on the node: it is never logged, put in an error, kept for
 // another try (askOnPhone) or written to the history (redacted), and the byte slice handed to the node is zeroed.
 
-// secretRunCardWait is how long the card waits to be filled in (a variable so tests shorten it).
-var secretRunCardWait = 10 * time.Minute
-
 // errSecretRunEnv refuses an approval whose client did not prove it rendered the env warning.
 var errSecretRunEnv = i18n.Err("assistant-secret_run.env_elsewhere")
 
@@ -103,7 +100,7 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 		"delivery": a.Delivery})
 	now := time.Now().UTC()
 	expires := now.Add(ownerCardMaxWait)
-	r, err := s.ask(withCard(ctx, cardSecretForm), proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, SessionTitle: "Persona",
+	r, err := s.askSecretForm(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, SessionTitle: "Persona",
 		Kind: proto.IxPermission, ToolName: proto.SecretRunTool, ToolInput: input, Summary: secretRunSummary(l, name, a.Purpose, a.Delivery, a.Commands),
 		Fields: []proto.Field{{Key: secretRunField, Label: i18n.T(l, "assistant-secret_run.password"),
 			Placeholder: i18n.T(l, "assistant-secret_run.password_hint"), Secret: true}},
@@ -120,7 +117,7 @@ func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args 
 	case r.Allow != nil && !*r.Allow:
 		out.Status, out.Message = secretDeclined, "The user declined on the phone: nothing ran."
 	case r.Dismiss:
-		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires)
+		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires, secretRunCardWait)
 	case r.Allow == nil, strings.TrimSpace(password) == "", password == redactedValue: // a replay only ever has the marker
 		out.Status, out.Message = secretRefused, secretRefusedText
 	case strings.ContainsFunc(password, unicode.IsControl): // sudo would read up to a line break, the rest left on stdin
@@ -158,8 +155,8 @@ const secretRunExpirySlack = 2 * time.Second
 // cleared before anyone answered it (r.Reason): nobody answered, which is no decline (status expired, as a card whose
 // time ran out, with what happened in its message). Otherwise before its deadline (expires) the user closed it on the
 // phone ("hand back to computer", or a client that only closes it), and at its deadline it expired. Nothing ran either
-// way.
-func secretRunDismissal(r proto.Resolution, now, expires time.Time) (status, message string) {
+// way. wait is how long the card waits to be filled in once seen.
+func secretRunDismissal(r proto.Resolution, now, expires time.Time, wait time.Duration) (status, message string) {
 	switch r.Outcome() {
 	case proto.OutcomeWithdrawn, proto.OutcomeCleared:
 		return secretExpired, "The password card was withdrawn before anyone answered it: nothing ran. The user did NOT " +
@@ -171,7 +168,7 @@ func secretRunDismissal(r proto.Resolution, now, expires time.Time) (status, mes
 		return secretDeclined, "The user closed the password card on the phone without running it: nothing ran."
 	}
 	return secretExpired, fmt.Sprintf("Nobody filled in the password card within %d minutes: it expired and nothing ran.",
-		int(secretRunCardWait.Minutes()))
+		int(wait.Minutes()))
 }
 
 // runSecret has machine's node run commands with password. The wait is not detached from the tool call: the node is

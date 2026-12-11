@@ -97,10 +97,6 @@ func decodeStore(raw []byte, v any) error {
 	}
 	return nil
 }
-func (s *Service) toolSecretStore(ctx context.Context, machine, session string, raw json.RawMessage) proto.ToolResult {
-	return s.toolSecretStoreFor(ctx, machine, session, raw, false)
-}
-
 func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session string, raw json.RawMessage, asAssistant bool) proto.ToolResult {
 	bad := func(msg string) proto.ToolResult { return proto.TextResult(msg, true) }
 	if len(raw) > wire.SecretStoreSealedMost*2 {
@@ -111,7 +107,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 		return bad("invalid secret storage metadata; use personad tool secret_store --from-file with field files")
 	}
 	hs, ok := s.refs.(secretStorage)
-	if !ok || !s.hello(ctx).SecretHandoffGate || s.devs == nil || !s.devs.Has(machine) {
+	if !ok || !s.hello(ctx).SecretHandoffGate || !s.knowsMachine(machine) {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "secret storage is unavailable on this manager or computer", 0)
 	}
 	row, known := s.listedSession(machine, session)
@@ -124,7 +120,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 	if !known {
 		return bad("secret storage requires a known local Agent session")
 	}
-	if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
+	if guest, err := s.isGuestSession(ctx, machine, session); err != nil || guest {
 		return bad("secret storage is unavailable in this session")
 	}
 	prov, on := hs.SecretProviderOf("op://store/target/field")
@@ -166,8 +162,8 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 		now := time.Now().UTC()
 		ix := proto.Interaction{ID: "ix_" + randomHex(12), MachineID: machine, SessionID: session, SessionTitle: row.Title, Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, ToolTitle: i18n.T(l, "assistant-secret_store.title"), ToolInput: cardRaw,
 			Summary: i18n.T(l, "assistant-secret_store.summary", i18n.Args{"agent": agent, "machine": s.machineName(machine), "operation": operation, "item": itemLabel, "vault": vaultLabel, "count": len(in.Target.Fields)}), CreatedAt: now, ExpiresAt: now.Add(ownerCardMaxWait), SeenTTLSeconds: secondsCeil(handoffCardWait)}
-		r, err := s.ask(withCard(ctx, cardSecretForm), ix)
-		claim, vouched := s.takeHandoffClaim(ix.ID)
+		r, err := s.askSecretForm(ctx, ix)
+		approver, vouched := s.handoffApprover(ix.ID)
 		if err != nil {
 			return proto.ErrorResult(proto.ToolErrorUnanswered, "secret storage approval interrupted; nothing was written", 0)
 		}
@@ -178,7 +174,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 			}
 			return proto.ErrorResult(kind, "secret storage was not explicitly approved on its card; nothing was written", 0)
 		}
-		by = "device:" + claim.approver.DeviceID
+		by = "device:" + approver
 		in.Phase = "prepare"
 		out, err := hs.StoreSecret(ctx, prov, in, by)
 		if err != nil {

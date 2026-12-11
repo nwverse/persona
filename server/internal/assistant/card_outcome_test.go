@@ -220,15 +220,15 @@ func TestAwaitExpiryCarriesReason(t *testing.T) {
 func TestSecretRunWithdrawnIsNotTheUsersClose(t *testing.T) {
 	expires := time.Now().Add(10 * time.Minute)
 	for _, reason := range []string{proto.DismissedWithdrawn, proto.DismissedCleared} {
-		status, message := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: reason}, time.Now(), expires)
+		status, message := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: reason}, time.Now(), expires, secretRunCardWait)
 		if status != secretExpired || strings.Contains(message, "The user closed") || !strings.Contains(message, "did NOT decline") {
 			t.Errorf("%s: %s %q", reason, status, message)
 		}
 	}
-	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, time.Now(), expires); status != secretExpired {
+	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, time.Now(), expires, secretRunCardWait); status != secretExpired {
 		t.Errorf("expired early by another clock: %s", status)
 	}
-	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true}, time.Now(), expires); status != secretDeclined {
+	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true}, time.Now(), expires, secretRunCardWait); status != secretDeclined {
 		t.Errorf("closed by the user: %s", status)
 	}
 }
