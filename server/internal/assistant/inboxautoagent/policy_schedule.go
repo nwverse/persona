@@ -111,10 +111,11 @@ func SelectPolicy[P any, O any](
 	return best
 }
 
-// IsWorkHours reports whether t falls within standard workday hours (Mon–Fri 09:00–19:00) in loc.
+// IsWorkHours reports whether t falls within standard workday hours (Mon–Fri 09:00–19:00) in loc, the user's time zone
+// (callers pass the assistant's location). Without one it reads UTC, the hub's zone, never the machine's.
 func IsWorkHours(t time.Time, loc *time.Location) bool {
 	if loc == nil {
-		loc = time.Local
+		loc = time.UTC
 	}
 	lt := t.In(loc)
 	if wd := lt.Weekday(); wd == time.Saturday || wd == time.Sunday {

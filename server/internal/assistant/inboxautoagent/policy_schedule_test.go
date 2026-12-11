@@ -72,6 +72,9 @@ func TestWorkHoursAndOffHoursDelay(t *testing.T) {
 		// Same instant: Thu 03:00 UTC is Thu 11:00 in Shanghai (work) and Wed 22:00 in New York (off-hours).
 		{"Same UTC instant Shanghai work", time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC), shanghai, true},
 		{"Same UTC instant NY off-hours", time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC), ny, false},
+		// No zone given: UTC, the hub's, whatever the machine's own (Thu 03:00 UTC is 11:00 in Shanghai).
+		{"No zone reads UTC off-hours", time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC), nil, false},
+		{"No zone reads UTC work-hours", time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC), nil, true},
 	}
 	for _, tc := range cases {
 		if got := IsWorkHours(tc.ts, tc.loc); got != tc.work {

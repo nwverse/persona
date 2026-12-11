@@ -2014,6 +2014,18 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
   stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
   only the store and the sessions are the component's, on a `platformtest.FakeBase`.
+- **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
+  the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
+  a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
+  codemod (`server/scripts/assistant_extract/workspace.map` has the replay command, which runs only after the two
+  commits that prepared the root's side, and the hand edits). It uses no `Service` member and holds no state, so it is a
+  package of functions with no `Host`: it reads a listed to-do through `workspace.Row` and `workspace.DirectionRow`,
+  which the root's listed rows answer in `todo_board_rows.go` (the section from `classifyBoardSection`, the owner from
+  the direction tree's `taskOwner`), and the names the rest of the root calls it by stay as one-line root functions, so
+  the files of #19908's lane compile unchanged. The rest of the board's root code stays: the section of a listed to-do,
+  the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
+  view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
+  root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
