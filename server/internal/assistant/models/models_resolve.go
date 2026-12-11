@@ -227,6 +227,11 @@ func LauncherProvider(name string) string {
 
 // ApiConfig is the connection an API binding calls, with its key opened.
 func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding) (ai.Config, error) {
+	return s.apiConfig(ctx, b, true)
+}
+
+// apiConfig also resolves the stored selection without checking node availability or opening credentials.
+func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding, connect bool) (ai.Config, error) {
 	var c ai.Config
 	if err := checkExternalPurpose(b); err != nil {
 		return c, err
@@ -251,33 +256,9 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 					return c, err
 				}
 				c.Model, b.Model = model, ""
-				// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
-				key, _, via, err := s.openRoutedManagedKey(ctx, l, l.ViaMachine)
-				if err != nil {
-					return c, err
-				}
-				c.APIKey, c.ViaMachine = key, via
-				if l.HeadersSealed != "" {
-					headers, err := s.OpenKey(l.HeadersSealed)
-					if err != nil {
-						return c, i18n.Err("assistant-models_probe.err_open_headers")
-					}
-					if err := checkHeaders(headers); err != nil {
+				if connect {
+					if err := s.openAPIConfig(ctx, l, &c); err != nil {
 						return c, err
-					}
-					if l.Kind != "api" && !l.CustomHeadersSupported() {
-						return c, errRuntimeHeaders
-					}
-					for _, header := range parseHeaders(headers) {
-						name := http.CanonicalHeaderKey(header[0])
-						if c.Headers == nil {
-							c.Headers = map[string]string{}
-						}
-						c.Headers[name] = header[1]
-						if strings.EqualFold(header[0], "User-Agent") {
-							value := header[1]
-							c.UserAgent = &value
-						}
 					}
 				}
 				found = true
@@ -289,11 +270,11 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 			// backed by a CLI or the verified built-in Antigravity companion: a deleted or unsupported launcher/runtime
 			// is an error (#12027).
 			viaMachine := s.host.Settings(ctx).machineID
-			if name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
+			if connect && name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
 				return c, i18n.Err("assistant-models.err_not_callable")
 			}
 			c = ai.Config{RunLauncher: name, ViaMachine: viaMachine}
-			if c.ViaMachine == "" {
+			if connect && c.ViaMachine == "" {
 				return c, i18n.Err("assistant-models.err_run_no_machine")
 			}
 		}
@@ -322,6 +303,40 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 	c.ReasoningEffort = apiModelEffort(c.API, providerModels, c.Model, c.ReasoningEffort)
 	c.ReasoningEffort = ai.ConnectionReasoningEffort(c.BaseURL, c.API, c.Model, c.ReasoningEffort)
 	return c, nil
+}
+
+func (s *Component) openAPIConfig(ctx context.Context, launcher StoredLauncher, c *ai.Config) error {
+	// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
+	key, _, via, err := s.openRoutedManagedKey(ctx, launcher, launcher.ViaMachine)
+	if err != nil {
+		return err
+	}
+	c.APIKey, c.ViaMachine = key, via
+	if launcher.HeadersSealed == "" {
+		return nil
+	}
+	headers, err := s.OpenKey(launcher.HeadersSealed)
+	if err != nil {
+		return i18n.Err("assistant-models_probe.err_open_headers")
+	}
+	if err := checkHeaders(headers); err != nil {
+		return err
+	}
+	if launcher.Kind != "api" && !launcher.CustomHeadersSupported() {
+		return errRuntimeHeaders
+	}
+	for _, header := range parseHeaders(headers) {
+		name := http.CanonicalHeaderKey(header[0])
+		if c.Headers == nil {
+			c.Headers = map[string]string{}
+		}
+		c.Headers[name] = header[1]
+		if strings.EqualFold(header[0], "User-Agent") {
+			value := header[1]
+			c.UserAgent = &value
+		}
+	}
+	return nil
 }
 
 func apiModelEffort(api string, models []proto.ProviderModel, model, effort string) string {
