@@ -25,6 +25,13 @@ func FeedItemOfRow(row db.FeedRow) assistantwire.FeedItem {
 	}
 }
 
+// FeedRowOfItem is the inverse for a live item that a review persists before broadcasting.
+func FeedRowOfItem(item assistantwire.FeedItem) db.FeedRow {
+	return db.FeedRow{
+		ID: item.ID, Conversation: item.Conversation, At: item.At, Kind: item.Kind, Ref: item.Ref, Body: item.Body,
+	}
+}
+
 type tailRequest struct {
 	now   time.Time
 	limit int
