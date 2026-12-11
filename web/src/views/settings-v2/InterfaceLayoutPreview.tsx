@@ -145,7 +145,11 @@ function makeMenuItems(
     key: entry.item.id,
     label: t(entry.item.titleKey),
     icon: entry.item.icon,
-    danger: entry.item.id === "core/conversation.archive",
+    danger:
+      entry.item.id === "core/conversation.archive" ||
+      entry.item.id === "core/conversation.delete" ||
+      entry.item.id === "core/message.rewind-code" ||
+      entry.item.id === "core/message.delete",
     onSelect: () => onSelectItem(regionId, entry.item.id, triggerAnchor),
   }));
 }
