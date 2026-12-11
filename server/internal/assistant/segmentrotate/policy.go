@@ -6,11 +6,14 @@
 package segmentrotate
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 const (
@@ -244,23 +247,18 @@ func (c Config) Resolve() Policy {
 }
 
 // WithSettings applies the owner-facing settings to a copy of the file policy.
-// A nil field keeps the file's value, including its built-in default.
-func (c Config) WithSettings(enabled *bool, idleMinutes, minCompactions, maxItems *int, maxTokens *int64) Config {
-	if enabled != nil {
-		c.enabled = *enabled
+// Omitted overrides inherit the file values or built-in defaults.
+func (c Config) WithSettings(patch assistantwire.AutoFreshSegmentPatch) Config {
+	switch patch.Enabled {
+	case assistantwire.AutoFreshSegmentEnabledOff:
+		c.enabled = false
+	case assistantwire.AutoFreshSegmentEnabledOn:
+		c.enabled = true
 	}
-	if idleMinutes != nil {
-		c.idleMinutes = idleMinutes
-	}
-	if minCompactions != nil {
-		c.minCompactions = minCompactions
-	}
-	if maxItems != nil {
-		c.maxItems = maxItems
-	}
-	if maxTokens != nil {
-		c.maxTokens = maxTokens
-	}
+	c.idleMinutes = cmp.Or(patch.IdleMinutes, c.idleMinutes)
+	c.minCompactions = cmp.Or(patch.MinCompactions, c.minCompactions)
+	c.maxItems = cmp.Or(patch.MaxItems, c.maxItems)
+	c.maxTokens = cmp.Or(patch.MaxTokens, c.maxTokens)
 	return c
 }
 

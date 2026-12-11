@@ -1,13 +1,56 @@
 package assistantwire
 
+import (
+	"bytes"
+	"errors"
+	"fmt"
+)
+
+// AutoFreshSegmentEnabled is the optional enabled override. Its zero value inherits the saved or file setting.
+type AutoFreshSegmentEnabled uint8
+
+const (
+	AutoFreshSegmentEnabledUnset AutoFreshSegmentEnabled = iota
+	AutoFreshSegmentEnabledOff
+	AutoFreshSegmentEnabledOn
+)
+
+// MarshalJSON keeps the boolean representation. AutoFreshSegmentPatch omits the unset value.
+func (e AutoFreshSegmentEnabled) MarshalJSON() ([]byte, error) {
+	switch e {
+	case AutoFreshSegmentEnabledUnset:
+		return []byte("null"), nil
+	case AutoFreshSegmentEnabledOff:
+		return []byte("false"), nil
+	case AutoFreshSegmentEnabledOn:
+		return []byte("true"), nil
+	}
+	return nil, fmt.Errorf("invalid automatic chat section enabled state %d", e)
+}
+
+// UnmarshalJSON reads a boolean override or null to inherit.
+func (e *AutoFreshSegmentEnabled) UnmarshalJSON(data []byte) error {
+	switch string(bytes.TrimSpace(data)) {
+	case "null":
+		*e = AutoFreshSegmentEnabledUnset
+	case "false":
+		*e = AutoFreshSegmentEnabledOff
+	case "true":
+		*e = AutoFreshSegmentEnabledOn
+	default:
+		return errors.New("auto_fresh_segment.enabled must be a boolean or null")
+	}
+	return nil
+}
+
 // AutoFreshSegmentPatch carries the named overrides saved by PUT /assistant.
 // An absent field inherits the saved override or the manager's configuration.
 type AutoFreshSegmentPatch struct {
-	Enabled        *bool  `json:"enabled,omitempty"`
-	IdleMinutes    *int   `json:"idle_minutes,omitempty"`
-	MinCompactions *int   `json:"min_compactions,omitempty"`
-	MaxItems       *int   `json:"max_items,omitempty"`
-	MaxTokens      *int64 `json:"max_tokens,omitempty"`
+	Enabled        AutoFreshSegmentEnabled `json:"enabled,omitempty"`
+	IdleMinutes    *int                    `json:"idle_minutes,omitempty"`
+	MinCompactions *int                    `json:"min_compactions,omitempty"`
+	MaxItems       *int                    `json:"max_items,omitempty"`
+	MaxTokens      *int64                  `json:"max_tokens,omitempty"`
 }
 
 // AutoFreshSegmentValues are the effective options the owner can edit.

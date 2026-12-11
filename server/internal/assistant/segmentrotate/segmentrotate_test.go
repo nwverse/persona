@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -75,6 +76,28 @@ func TestConfigDefaultsOverridesAndValidation(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected validation error for %s", s)
 		}
+	}
+}
+
+func TestWithSettingsEnabledOverride(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		file    bool
+		setting assistantwire.AutoFreshSegmentEnabled
+		want    bool
+	}{
+		{"inherit off", false, assistantwire.AutoFreshSegmentEnabledUnset, false},
+		{"inherit on", true, assistantwire.AutoFreshSegmentEnabledUnset, true},
+		{"turn off", true, assistantwire.AutoFreshSegmentEnabledOff, false},
+		{"turn on", false, assistantwire.AutoFreshSegmentEnabledOn, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := Config{enabled: tt.file, maxItems: new(700)}
+			got := file.WithSettings(assistantwire.AutoFreshSegmentPatch{Enabled: tt.setting}).Resolve()
+			if got.Enabled() != tt.want || got.MaxItems() != 700 || file.Resolve().Enabled() != tt.file {
+				t.Fatalf("unexpected effective or file policy: got %+v, file %+v", got, file.Resolve())
+			}
+		})
 	}
 }
 

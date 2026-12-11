@@ -80,7 +80,7 @@ func TestAutoFreshSegmentSettingsAPI(t *testing.T) {
 		t.Errorf("missing or incorrect item/token defaults or bounds: %+v", initial)
 	}
 	for _, body := range []string{
-		`null`, `{}`, `{"enabled":"true"}`, `{"idle_minutes":0}`, `{"idle_minutes":10081}`, `{"min_compactions":1.5}`,
+		`null`, `{}`, `{"enabled":null}`, `{"enabled":"true"}`, `{"idle_minutes":0}`, `{"idle_minutes":10081}`, `{"min_compactions":1.5}`,
 		`{"min_compactions":1001}`, `{"session_ids":["private-chat"]}`,
 		`{"max_items":-1}`, `{"max_items":100001}`, `{"max_items":1.5}`,
 		`{"max_tokens":-1}`, `{"max_tokens":10000000001}`, `{"max_tokens":1.5}`,
@@ -137,5 +137,16 @@ func TestAutoFreshSegmentSettingsAPI(t *testing.T) {
 	reset.Enabled = false
 	if !reflect.DeepEqual(off, reset) {
 		t.Fatalf("switch off lost the restored thresholds: %+v", off)
+	}
+	if err := os.WriteFile(file, []byte(`{"assistant":{"auto_fresh_segment":{"enabled":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = newService(file)
+	if got := get(); !reflect.DeepEqual(got, off) {
+		t.Fatalf("saved off did not survive restart with the feature enabled in the file: %+v", got)
+	}
+	off.IdleMinutes = 60
+	if got := put(`{"auto_fresh_segment":{"enabled":null,"idle_minutes":60}}`, http.StatusOK); !reflect.DeepEqual(got, off) {
+		t.Fatalf("null should inherit saved off while allowing other edits: %+v", got)
 	}
 }

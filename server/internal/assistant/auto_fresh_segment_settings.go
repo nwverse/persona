@@ -42,7 +42,7 @@ func (s *Service) autoFreshSegmentPolicyFor(saved *assistantwire.AutoFreshSegmen
 		return segmentrotate.Policy{}, err
 	}
 	if saved != nil {
-		cfg = cfg.WithSettings(saved.Enabled, saved.IdleMinutes, saved.MinCompactions, saved.MaxItems, saved.MaxTokens)
+		cfg = cfg.WithSettings(*saved)
 	}
 	return cfg.Resolve(), cfg.Validate()
 }
