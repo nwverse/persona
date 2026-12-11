@@ -1,22 +1,26 @@
-package assistant
+package logicalhistory
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// invalidNavigation is the bad-request answer to a navigation read whose request does not parse or is not valid, in
+// the request's language.
 func invalidNavigation(ctx context.Context) error {
-	return &rpc.Error{Code: CodeBadRequest, Message: i18n.T(i18n.From(ctx), "chat-navigation.invalid")}
+	return &rpc.Error{Code: assistantwire.CodeBadRequest, Message: i18n.T(i18n.From(ctx), "chat-navigation.invalid")}
 }
 
-func (s *Service) logicalInputPreviews(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error) {
+// inputPreviews is a logical conversation's user-input previews, read across its segments.
+func (s *Component) inputPreviews(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error) {
 	var p proto.InputPreviewRequest
 	if json.Unmarshal(raw, &p) != nil || p.BeforeSeq != 0 || !p.Valid() {
 		return nil, invalidNavigation(ctx)
@@ -25,7 +29,7 @@ func (s *Service) logicalInputPreviews(ctx context.Context, st logicalConversati
 		return nil, db.ErrConversationHistoryChanged
 	}
 	out := proto.InputPreviews{History: c.History, Inputs: []proto.UserInputPosition{}}
-	for _, seg := range logicalhistory.VisibleSegments(c) {
+	for _, seg := range VisibleSegments(c) {
 		scoped := proto.InputPreviewRequest{SessionID: proto.NavigationSessionID(seg.SessionID), Highlights: p.Highlights}
 		if seg.FrozenEnd != nil {
 			scoped.BeforeSeq = *seg.FrozenEnd + 1
@@ -49,13 +53,13 @@ func (s *Service) logicalInputPreviews(ctx context.Context, st logicalConversati
 			continue
 		}
 		var source proto.InputPreviews
-		if err := s.logicalHistory().PhysicalCall(ctx, seg.MachineID, proto.MethodSessionInputPreviews, scoped, &source); err != nil {
+		if err := s.PhysicalCall(ctx, seg.MachineID, proto.MethodSessionInputPreviews, scoped, &source); err != nil {
 			return nil, err
 		}
 		if !source.Matches(scoped) {
 			return nil, errors.New("invalid source input previews")
 		}
-		if err := s.logicalHistory().ObserveReadSource(ctx, st, seg, source.History); err != nil {
+		if err := s.ObserveReadSource(ctx, st, seg, source.History); err != nil {
 			return nil, err
 		}
 		for _, pos := range source.Inputs {
@@ -67,13 +71,14 @@ func (s *Service) logicalInputPreviews(ctx context.Context, st logicalConversati
 			out.Inputs = append(out.Inputs, pos)
 		}
 	}
-	if err := s.logicalHistory().CheckRead(ctx, st, c); err != nil {
+	if err := s.CheckRead(ctx, st, c); err != nil {
 		return nil, err
 	}
 	return json.Marshal(out)
 }
 
-func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error) {
+// itemsWindow is a logical conversation's window of items around a position, read across its segments.
+func (s *Component) itemsWindow(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error) {
 	var p proto.ItemsWindowRequest
 	if json.Unmarshal(raw, &p) != nil || p.BeforeSeq != 0 || !p.Valid() {
 		return nil, invalidNavigation(ctx)
@@ -84,7 +89,7 @@ func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversation
 	out := proto.ItemsWindow{History: c.History, Items: []proto.Item{}}
 	haveCoverage, hasGap := false, false
 	var knownEnd int
-	for _, seg := range logicalhistory.VisibleSegments(c) {
+	for _, seg := range VisibleSegments(c) {
 		scoped := proto.ItemsWindowRequest{SessionID: proto.NavigationSessionID(seg.SessionID),
 			FromSeq: max(1, p.FromSeq-seg.Offset), ThroughSeq: p.ThroughSeq - seg.Offset}
 		if seg.FrozenEnd != nil {
@@ -105,21 +110,21 @@ func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversation
 			continue
 		}
 		var source proto.ItemsWindow
-		if err := s.logicalHistory().PhysicalCall(ctx, seg.MachineID, proto.MethodSessionItemsWindow, scoped, &source); err != nil {
-			if isMissingTranscriptErr(err) && s.isUnwrittenSegmentReadable(ctx, c, seg) {
+		if err := s.PhysicalCall(ctx, seg.MachineID, proto.MethodSessionItemsWindow, scoped, &source); err != nil {
+			if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
 				knownEnd = max(knownEnd, seg.Offset)
 				continue
 			}
 			return nil, err
 		}
-		if source.History == "" && len(source.Items) == 0 && source.ToSeq == 0 && s.isUnwrittenSegmentReadable(ctx, c, seg) {
+		if source.History == "" && len(source.Items) == 0 && source.ToSeq == 0 && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
 			knownEnd = max(knownEnd, seg.Offset)
 			continue
 		}
 		if !source.Matches(scoped) {
 			return nil, errors.New("invalid source item window")
 		}
-		if err := s.logicalHistory().ObserveReadSource(ctx, st, seg, source.History); err != nil {
+		if err := s.ObserveReadSource(ctx, st, seg, source.History); err != nil {
 			return nil, err
 		}
 		from, to, err := seg.Span(source.FromSeq, source.ToSeq)
@@ -148,7 +153,7 @@ func (s *Service) logicalItemsWindow(ctx context.Context, st logicalConversation
 			}
 		}
 	}
-	if err := s.logicalHistory().CheckRead(ctx, st, c); err != nil {
+	if err := s.CheckRead(ctx, st, c); err != nil {
 		return nil, err
 	}
 	if hasGap {

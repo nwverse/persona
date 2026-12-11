@@ -336,3 +336,216 @@ final class SecondaryLayoutUITests: XCTestCase {
     private func reads(_ state: [String: Any]) -> Int? { (state["reads"] as? [String: Int])?["public"] }
     private func patches(_ state: [String: Any]) -> [[String: Any]] { state["patches"] as? [[String: Any]] ?? [] }
 }
+
+extension SecondaryLayoutUITests {
+    private var messageBlocks: String { "core/message.process-blocks" }
+    private var replyBlock: String { "core/message.answer-body" }
+    private var thinkingBlock: String { "core/message.thinking-block" }
+    private var workBlock: String { "core/message.work-steps" }
+    private var changesBlock: String { "core/message.turn-changes" }
+
+    func testMessageBlocksFirstMoveConflictRestoreAndOffline() async throws {
+        let hub = try endpoint()
+        try await fixture(hub, "reset=unadopted")
+        let app = launch(hub, arguments: layoutStart)
+        let scope = app.windows.firstMatch.frame.width > 700 ? "ios:regular" : "ios:compact"
+        openMessageBlocks(app)
+        let up = element("message-block-up-" + replyBlock, app)
+        let down = element("message-block-down-" + replyBlock, app)
+        let work = element("message-block-visibility-" + workBlock, app)
+        let status = element("message-blocks-status", app)
+        try ready(up, app)
+        XCTAssertFalse(element("message-block-visibility-" + replyBlock, app).exists)
+        XCTAssertTrue(app.staticTexts["Always Shown"].exists)
+        tap(up, app)
+        try ready(up, app)
+        assertAbove(up, work)
+
+        let adopted = try await fixture(hub)
+        let operations = try XCTUnwrap(patches(adopted).last?["operations"] as? [[String: Any]])
+        XCTAssertEqual(operations.compactMap { $0["op"] as? String }, ["adopt_recommendation", "move_before"])
+        XCTAssertEqual(operations.last?["target"] as? [String: String], ["region_id": messageBlocks, "scope": scope, "id": replyBlock])
+        XCTAssertEqual(operations.last?["before_id"] as? String, workBlock)
+
+        let beforeConflict = try await fixture(hub, "mode=conflict")
+        tap(up, app)
+        let conflict = NSPredicate(format: "exists == true AND label CONTAINS[c] %@", "layout changed")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: conflict, object: status)], timeout: 12), .completed)
+        let afterConflict = try await fixture(hub)
+        XCTAssertEqual(reads(afterConflict), try XCTUnwrap(reads(beforeConflict)) + 1)
+        XCTAssertEqual(patches(afterConflict).count, patches(beforeConflict).count + 1)
+
+        try await fixture(hub, "mode=offline")
+        tap(down, app)
+        XCTAssertTrue(up.wait(for: \.isEnabled, toEqual: false, timeout: 10))
+        XCTAssertTrue(work.wait(for: \.isEnabled, toEqual: false, timeout: 10))
+        XCTAssertTrue(status.label.contains("temporarily"), status.label)
+        try await fixture(hub, "capture=message-blocks-unavailable")
+
+        try await fixture(hub, "mode=ready")
+        tap(app.buttons["Try Again"].firstMatch, app)
+        try ready(work, app)
+        try choose("Hide", work, app)
+        let restore = element("restore-layout-region", app)
+        try ready(restore, app)
+        tap(restore, app)
+        XCTAssertTrue(restore.wait(for: \.isEnabled, toEqual: false, timeout: 10))
+        assertAbove(work, up)
+        let restored = try await fixture(hub)
+        let clear = try XCTUnwrap(patches(restored).last?["operations"] as? [[String: Any]])
+        XCTAssertEqual(clear.filter { $0["leaf"] as? String == "order" }.count, 4)
+        XCTAssertEqual(clear.filter { $0["leaf"] as? String == "visibility" }.count, 1)
+        XCTAssertTrue(clear.allSatisfy { ($0["target"] as? [String: String])?["scope"] == scope })
+    }
+
+    func testMessageBlocksOnAdvertisedLegacyHubAreReadOnly() async throws {
+        let hub = try endpoint("PLACEMENT_LEGACY_HUB")
+        let app = launch(hub, arguments: layoutStart)
+        openMessageBlocks(app)
+        let status = element("message-blocks-status", app)
+        XCTAssertTrue(status.waitForExistence(timeout: 12))
+        let update = NSPredicate(format: "label CONTAINS[c] %@", "to edit this layout")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: update, object: status)], timeout: 10), .completed)
+        XCTAssertFalse(element("message-block-up-" + replyBlock, app).isEnabled)
+        XCTAssertFalse(element("message-block-visibility-" + workBlock, app).isEnabled)
+        XCTAssertFalse(element("restore-layout-region", app).isEnabled)
+        try await fixture(hub, "capture=message-blocks-legacy")
+    }
+
+    func testMessageBlocksChangeNativeTranscriptOrderAndVisibility() async throws {
+        let hub = try endpoint()
+        try await fixture(hub, "reset=unadopted")
+        let app = launch(hub, arguments: ["-openSession", "macbook/a1f3c2d4-0000-4000-8000-0000004b3001",
+                                         "-openAllWork", "YES"])
+        let scope = app.windows.firstMatch.frame.width > 700 ? "ios:regular" : "ios:compact"
+        let answer = element("chat.answer.process-answer", app)
+        let work = app.buttons["work-head"].firstMatch
+        let thought = app.staticTexts["Review the sample."].firstMatch
+        let changes = element("turn-changes.card", app)
+        XCTAssertTrue(answer.waitForExistence(timeout: 18), app.debugDescription)
+        XCTAssertTrue(work.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(thought.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(changes.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThan(thought.frame.midY, answer.frame.midY)
+        XCTAssertLessThan(work.frame.midY, answer.frame.midY)
+        XCTAssertLessThan(answer.frame.midY, changes.frame.midY)
+        try await fixture(hub, "capture=chat-native-order")
+
+        try await fixture(hub, "order=global,\(replyBlock),\(thinkingBlock),\(workBlock),\(changesBlock)")
+        assertAbove(answer, thought)
+        assertAbove(thought, work)
+        try await fixture(hub, "capture=chat-answer-first")
+
+        try await fixture(hub, "order=\(scope),\(thinkingBlock),\(workBlock),\(replyBlock),\(changesBlock)")
+        assertAbove(thought, answer)
+        assertAbove(work, answer)
+        try await fixture(hub, "place=\(scope),\(messageBlocks),\(thinkingBlock),hidden")
+        XCTAssertTrue(thought.wait(for: \.exists, toEqual: false, timeout: 10))
+        XCTAssertTrue(work.exists)
+        try await fixture(hub, "place=\(scope),\(messageBlocks),\(workBlock),hidden")
+        XCTAssertTrue(work.wait(for: \.exists, toEqual: false, timeout: 10))
+        try await fixture(hub, "place=\(scope),\(messageBlocks),\(changesBlock),hidden"
+                          + "&place=\(scope),\(messageBlocks),\(replyBlock),hidden")
+        XCTAssertTrue(changes.wait(for: \.exists, toEqual: false, timeout: 10))
+        XCTAssertTrue(answer.exists)
+        try await fixture(hub, "capture=chat-protected-reply")
+    }
+
+    func testMessageBlockSettingsCaptures() async throws {
+        let hub = try endpoint()
+        let largest = ProcessInfo.processInfo.environment["PLACEMENT_CAPTURE_LARGEST_TEXT"] == "1"
+        for language in ["en", "zh-Hans", "ja"] {
+            for appearance in ["light", "dark"] {
+                try await fixture(hub, "reset=accepted")
+                let app = launch(hub, language: language, appearance: appearance, accessibilitySize: largest, arguments: layoutStart)
+                let name = "\(language.lowercased())-\(appearance)" + (largest ? "-ax5" : "")
+                XCTAssertTrue(element("conversation-layout-message-blocks", app).waitForExistence(timeout: 12), app.debugDescription)
+                try await fixture(hub, "capture=interface-layout-\(name)")
+                openMessageBlocks(app)
+                try ready(element("message-block-up-" + replyBlock, app), app)
+                try await fixture(hub, "capture=message-blocks-\(name)")
+                if largest {
+                    if app.collectionViews.firstMatch.exists { app.collectionViews.firstMatch.swipeUp() }
+                    else { app.swipeUp() }
+                    try await fixture(hub, "capture=message-blocks-\(name)-bottom")
+                }
+                app.terminate()
+
+                try await fixture(hub, "order=global,\(replyBlock),\(thinkingBlock),\(workBlock),\(changesBlock)")
+                let chat = launch(hub, language: language, appearance: appearance, accessibilitySize: largest, arguments: [
+                    "-openSession", "macbook/a1f3c2d4-0000-4000-8000-0000004b3001",
+                ])
+                let answer = element("chat.answer.process-answer", chat)
+                XCTAssertTrue(answer.waitForExistence(timeout: 18), chat.debugDescription)
+                let work = chat.buttons["work-head"].firstMatch
+                assertAbove(answer, work)
+                try await fixture(hub, "capture=chat-answer-first-\(name)")
+                chat.terminate()
+            }
+        }
+    }
+
+    func testLocalizedQuickCommandsInTerminalMore() async throws {
+        let hub = try endpoint()
+        try await fixture(hub, "reset=accepted")
+        try await fixture(hub, "terminalShortcuts=more")
+        let labels = [("en", "Quick Commands"), ("zh-Hans", "快捷命令"), ("ja", "クイックコマンド")]
+        let largest = ProcessInfo.processInfo.environment["PLACEMENT_CAPTURE_LARGEST_TEXT"] == "1"
+        for (language, label) in labels {
+            for appearance in ["light", "dark"] {
+                let app = launch(hub, language: language, appearance: appearance, accessibilitySize: largest, arguments: [
+                    "-tab", "dev", "-openSession", "macbook/a1f3c2d4-0000-4000-8000-000000000001", "-openPane", "terminal",
+                ])
+                tap(element("terminal-more", app), app)
+                XCTAssertTrue(app.buttons[label].firstMatch.waitForExistence(timeout: 8), app.debugDescription)
+                let name = "terminal-more-\(language.lowercased())-\(appearance)" + (largest ? "-ax5" : "")
+                try await fixture(hub, "capture=\(name)")
+                app.terminate()
+            }
+        }
+    }
+
+    func testTenWarmMessageLayoutVisits() async throws {
+        let hub = try endpoint()
+        let variant = try XCTUnwrap(ProcessInfo.processInfo.environment["PLACEMENT_BUILD"])
+        try await fixture(hub, "reset=accepted")
+        let app = launch(hub, arguments: layoutStart)
+        func visit() throws {
+            if variant == "head" {
+                openMessageBlocks(app)
+                try ready(element("message-block-up-" + replyBlock, app), app)
+            } else {
+                tap(element("conversation-layout-header", app), app)
+                try ready(row("core/conversation.terminal", app), app)
+            }
+            back(app)
+        }
+        try visit()
+        try await fixture(hub, "leakcheck=\(variant)-start-1")
+        try await fixture(hub, "sample=start")
+        for index in 1...10 {
+            try visit()
+            try await fixture(hub, "sample=\(index)")
+        }
+        let result = try await fixture(hub, "sample=end")
+        try await fixture(hub, "leakcheck=\(variant)-end-1")
+        let samples = try XCTUnwrap(result["footprints"] as? [[String: Int]])
+        XCTAssertEqual(Set(samples.compactMap { $0["pid"] }).count, 1)
+        XCTAssertEqual(samples.count, 12)
+        let sizes = samples.compactMap { $0["bytes"] }
+        let start = try XCTUnwrap(sizes.first)
+        let peak = sizes.map { abs($0 - start) }.max() ?? 0
+        print("P12 \(variant), bytes \(sizes), maximum absolute change \(peak)")
+        XCTAssertLessThanOrEqual(peak, 5_000_000)
+    }
+
+    private func openMessageBlocks(_ app: XCUIApplication) {
+        tap(element("conversation-layout-message-blocks", app), app)
+    }
+
+    private func assertAbove(_ upper: XCUIElement, _ lower: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let ordered = NSPredicate { _, _ in upper.exists && lower.exists && upper.frame.midY < lower.frame.midY }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ordered, object: nil)], timeout: 12),
+                       .completed, "Expected \(upper.identifier) above \(lower.identifier)", file: file, line: line)
+    }
+}

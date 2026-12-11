@@ -2230,3 +2230,13 @@ A reloaded page fetches its lazy chunks again, so on a busy machine a fixed numb
 for the state you expect. Do not wait with `vi.waitFor` around an `act()` call: on timeout it gives up while that
 `act()` is still running, and the next test renders inside it and fails for no reason of its own. Loop instead,
 finishing each round before checking (`until` in `views/chat/Answer.translation-memory.test.tsx`).
+
+## A short linear fade over a picture shows where it starts; a tinted band behind media reads as a bar (2026-12-11, #29853)
+
+The voice call's avatar frame sat on a full-width band one step darker than the page (`bg-canvas/60`), with a rule
+under it and a page-coloured fade below that: three edges in a row, which read as a grey bar under the video. A first
+fix that laid a `from-transparent to-page` overlay over the picture's bottom fifth drew a new line where the gradient
+began: a linear ramp over a short distance has a visible start (a Mach band), worst over a flat backdrop. What looks
+finished is the media on the page itself, and a mask with eased stops over a longer run (`.avatar-tile-fade`: opaque
+to 60%, then 86/58/26/7% to clear), which also meets any background instead of assuming the page colour. Look at it
+over a flat colour in both themes before deciding a fade is invisible.

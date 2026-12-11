@@ -369,6 +369,30 @@ catalog. A detail request with `?view=inheritance` also reads the existing launc
 its other fields. The shared types and compatibility samples live in `schema/wire/model-inheritance.schema.json`
 and `spec/fixtures/model-inheritance/catalogs.json`.
 
+### Reset and undo model overrides
+
+The inheritance catalog includes `override_writes: true` when both the Hub and the selected Manager support reset
+and undo. Settings clients use a full device credential and name the Manager in `X-Persona-Manager` on both writes.
+
+- `POST /api/v1/model-config/overrides/reset` takes `scope`, `expected_revision` from the inheritance catalog, and
+  `dry_run`. A scope of `all` covers visible overrides across the three everyday defaults. Use `root` with a root
+  `id` for one group, `purpose` with a purpose `id` for one use, or `plugins` for independent voice plugins. The
+  everyday default rows and both independent review models stay outside these scopes.
+- The Manager evaluates parents first and keeps any override whose replacement is incompatible or unverified. Bulk
+  resets also keep overrides whose replacement would require a desktop-to-Claude-Code fallback. The response lists
+  `planned`, `applied`, `skipped` and `unchanged` rows. A dry run returns projected counts and an empty `applied`
+  list. A committed change returns its new revision and an `undo_receipt`. A dry run or no-op keeps the current
+  revision and omits the receipt.
+- Reset clears the model override fields, retaining permission mode, configuration directory, execution pool, and
+  extension candidate settings. Supervision also clears its saved speed and fallbacks while retaining the role text.
+  If a parent change would leave a retained use incompatible, or information screening would stop working for an
+  enabled plugin, the Manager returns `422`. An unreadable screening dependency list returns `503`.
+- `POST /api/v1/model-config/overrides/restore` takes the same `undo_receipt` within ten minutes. The Manager
+  authenticates it, resolves the earlier choices against the current configuration, and returns the new revision,
+  restored rows and counts. A changed row, stale catalog revision or reused receipt returns `409`. An expired
+  receipt returns `410`. A choice that cannot be restored returns `422`. Both commands write all accepted
+  rows in one revision-checked transaction.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base

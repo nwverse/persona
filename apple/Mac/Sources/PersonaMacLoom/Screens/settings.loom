@@ -175,6 +175,10 @@ ZStack {
                         }.padding(h: 14, v: 8)
                     }
                 }
+                Card {
+                    Row(title: l10n("Layout.MessageBlocks"))
+                    Row(title: l10n("Layout.AssistantReply"), subtitle: l10n("Layout.AlwaysShown")).id("message-block-answer")
+                }
                 for region in slice(secondaryLayout, 0, 2) key region.id {
                     Card {
                         HStack(spacing: 10) {
