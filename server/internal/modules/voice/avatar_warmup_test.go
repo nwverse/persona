@@ -53,6 +53,8 @@ func readPublishOptions(opts []lksdk.DataPublishOption) (reliable bool, dest []s
 }
 
 // warmupPublisher is a fake dataPublisher that records packets and can block a chosen send until released or closed.
+// When disconnected is nil, it matches the real LiveKit Go SDK's RTCEngine.publishDataPacket, which ignores dc.Send
+// errors and keeps returning nil even after Room.Disconnect.
 type warmupPublisher struct {
 	mu           sync.Mutex
 	pkts         []publishedPacket
@@ -61,6 +63,7 @@ type warmupPublisher struct {
 	entered      chan struct{}
 	enteredOnce  sync.Once
 	release      chan struct{}
+	releaseOnce  sync.Once
 	releaseErr   error
 	disconnected <-chan struct{}
 }
@@ -74,6 +77,10 @@ func newWarmupPublisher(blockAt int, disconnected <-chan struct{}) *warmupPublis
 	}
 }
 
+func (p *warmupPublisher) unblock() {
+	p.releaseOnce.Do(func() { close(p.release) })
+}
+
 func (p *warmupPublisher) PublishDataPacket(pck lksdk.DataPacket, opts ...lksdk.DataPublishOption) error {
 	n := int(p.attempts.Add(1))
 	if p.blockAt > 0 && n == p.blockAt {
@@ -85,6 +92,12 @@ func (p *warmupPublisher) PublishDataPacket(pck lksdk.DataPacket, opts ...lksdk.
 			}
 		case <-p.disconnected:
 			return errors.New("room closed")
+		}
+	} else if p.disconnected != nil {
+		select {
+		case <-p.disconnected:
+			return errors.New("room closed")
+		default:
 		}
 	}
 	reliable, dest, optTopic := readPublishOptions(opts)
@@ -107,11 +120,25 @@ type fakeLKRoom struct {
 	pub          *warmupPublisher
 	rpc          *fakeRPC
 	joinFn       func(ctx context.Context, url, token string) error
-	disconnected chan struct{}
+	disconnected chan struct{} // non-nil only in fail-on-disconnect mode
 	discOnce     sync.Once
+	disconnects  atomic.Int32
 }
 
+// newFakeLKRoom matches the real LiveKit Go SDK: Room.Disconnect neither fires OnDisconnected nor fails
+// PublishDataPacket (the SDK ignores dc.Send errors and returns nil).
 func newFakeLKRoom(l *lkLink, blockAt int, joinFn func(context.Context, string, string) error) *fakeLKRoom {
+	return &fakeLKRoom{
+		link:   l,
+		pub:    newWarmupPublisher(blockAt, nil),
+		rpc:    &fakeRPC{params: make(chan lksdk.PerformRpcParams, 4), answer: make(chan error, 4)},
+		joinFn: joinFn,
+	}
+}
+
+// newFakeLKRoomFailOnDisconnect makes disconnect abort a blocked or subsequent PublishDataPacket with an error, to test
+// silent exit when a publish fails because the room closed.
+func newFakeLKRoomFailOnDisconnect(l *lkLink, blockAt int, joinFn func(context.Context, string, string) error) *fakeLKRoom {
 	disc := make(chan struct{})
 	return &fakeLKRoom{
 		link:         l,
@@ -132,7 +159,69 @@ func (r *fakeLKRoom) join(ctx context.Context, url, token string) error {
 func (r *fakeLKRoom) publisher() dataPublisher            { return r.pub }
 func (r *fakeLKRoom) caller() rpcCaller                   { return r.rpc }
 func (r *fakeLKRoom) requestKeyframe(string, webrtc.SSRC) {}
-func (r *fakeLKRoom) disconnect()                         { r.discOnce.Do(func() { close(r.disconnected) }) }
+
+func (r *fakeLKRoom) disconnect() {
+	r.disconnects.Add(1)
+	if r.disconnected != nil {
+		r.discOnce.Do(func() { close(r.disconnected) })
+	}
+}
+
+// fakeRemoteParticipant constructs an *lksdk.RemoteParticipant whose Identity() returns identity, so tests can invoke
+// RoomCallback.OnParticipantDisconnected directly.
+func fakeRemoteParticipant(t *testing.T, identity string) *lksdk.RemoteParticipant {
+	t.Helper()
+	rp := &lksdk.RemoteParticipant{}
+	v := reflect.ValueOf(rp).Elem().FieldByName("identity")
+	if !v.IsValid() || v.Kind() != reflect.String {
+		t.Fatalf("lksdk.RemoteParticipant has no string field identity")
+	}
+	reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem().SetString(identity)
+	if got := rp.Identity(); got != identity {
+		t.Fatalf("fakeRemoteParticipant identity = %q, want %q", got, identity)
+	}
+	return rp
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// notifyCloseBody signals when genericDialect.start closes its response body right before returning nil.
+type notifyCloseBody struct {
+	*strings.Reader
+	onClose func()
+	once    sync.Once
+}
+
+func (b *notifyCloseBody) Close() error {
+	b.once.Do(b.onClose)
+	return nil
+}
+
+func setDialectHTTPWithCloseHook(t *testing.T, onStartReturned func()) string {
+	t.Helper()
+	setVar(t, &avatarHTTP, &http.Client{
+		Timeout: avatarCreateMost,
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       &notifyCloseBody{Reader: strings.NewReader(`{"session_id":"sess-1"}`), onClose: onStartReturned},
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Header:     http.Header{},
+				Body:       http.NoBody,
+				Request:    req,
+			}, nil
+		}),
+	})
+	return "https://avatar.example.com/launch"
+}
 
 func startFakeDialectServer(t *testing.T, onStart func(w http.ResponseWriter, r *http.Request)) string {
 	t.Helper()
@@ -165,17 +254,67 @@ func testAvatarEndpoint(launchURL string) AvatarEndpoint {
 	}
 }
 
+func waitClosed(t *testing.T, within time.Duration, what string, ch <-chan struct{}) {
+	t.Helper()
+	waitForWithin(t, within, what, func() bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
 func waitWarmupDone(t *testing.T, l *lkLink) {
 	t.Helper()
 	ch := l.warmupFinished()
 	if ch == nil {
 		t.Fatal("warm-up goroutine was not started")
 	}
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatal("warm-up goroutine did not exit")
+	waitClosed(t, 5*time.Second, "warm-up goroutine to exit", ch)
+}
+
+// dialWarmupBounded runs dialLiveKitAvatar on a goroutine and fails within 2 s if the dial blocks (for instance, if
+// warm-up were run inline). If it times out, unblock is invoked so the blocked dial exits cleanly before teardown.
+func dialWarmupBounded(t *testing.T, ctx context.Context, ep AvatarEndpoint, rate int, ev avatarEvents, logf func(string, ...any), unblock func()) (avatarLink, error) {
+	t.Helper()
+	type dialRes struct {
+		link avatarLink
+		err  error
 	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		link, err := dialLiveKitAvatar(ctx, ep, rate, ev, logf)
+		resCh <- dialRes{link: link, err: err}
+	}()
+	var got dialRes
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if unblock != nil {
+			unblock()
+		}
+		select {
+		case r := <-resCh:
+			if r.link != nil {
+				r.link.close()
+			}
+		case <-time.After(2 * time.Second):
+		}
+	}()
+	waitForWithin(t, 2*time.Second, "dialLiveKitAvatar to return without waiting for warm-up", func() bool {
+		select {
+		case got = <-resCh:
+			returned = true
+			return true
+		default:
+			return false
+		}
+	})
+	return got.link, got.err
 }
 
 // Post-join warm-up starts only once both the room join and the dialect's start have returned, survives the dial
@@ -184,20 +323,27 @@ func waitWarmupDone(t *testing.T, l *lkLink) {
 func TestAvatarWarmupPackets(t *testing.T) {
 	startEntered := make(chan struct{})
 	releaseStart := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseStart) }) }
 	joinDone := make(chan struct{})
-	var room *fakeLKRoom
+	var roomPtr atomic.Pointer[fakeLKRoom]
 
 	setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 	setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-		room = newFakeLKRoom(l, 0, func(context.Context, string, string) error {
+		r := newFakeLKRoom(l, 0, func(context.Context, string, string) error {
 			close(joinDone)
 			return nil
 		})
-		return room
+		roomPtr.Store(r)
+		return r
 	})
-	launchURL := startFakeDialectServer(t, func(w http.ResponseWriter, _ *http.Request) {
+	launchURL := startFakeDialectServer(t, func(w http.ResponseWriter, r *http.Request) {
 		close(startEntered)
-		<-releaseStart
+		select {
+		case <-releaseStart:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"session_id": "sess-1"})
 	})
@@ -207,26 +353,50 @@ func TestAvatarWarmupPackets(t *testing.T) {
 		err  error
 	}
 	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
 	resCh := make(chan dialRes, 1)
 	go func() {
 		link, err := dialLiveKitAvatar(dialCtx, testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
 		resCh <- dialRes{link, err}
 	}()
 
-	// Both join and dialect start are running; join has returned while dialect start is still held.
-	<-joinDone
-	<-startEntered
-	if got := room.pub.attempts.Load(); got != 0 {
-		t.Fatalf("%d warm-up packets sent before dialect start returned", got)
-	}
-	close(releaseStart)
-
 	var res dialRes
-	select {
-	case res = <-resCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("dialLiveKitAvatar did not return")
+	dialReturned := false
+	defer func() {
+		release()
+		if !dialReturned {
+			select {
+			case r := <-resCh:
+				if r.link != nil {
+					r.link.close()
+				}
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+
+	// Both join and dialect start are running; join has returned while dialect start is still held.
+	waitClosed(t, 2*time.Second, "room join to finish", joinDone)
+	waitClosed(t, 2*time.Second, "dialect start to begin", startEntered)
+	room := roomPtr.Load()
+	if room == nil {
+		t.Fatal("newLKRoom was not called")
 	}
+	if room.link.warmupFinished() != nil || room.pub.attempts.Load() != 0 {
+		t.Fatalf("warm-up started before dialect start returned (started=%v, attempts=%d)",
+			room.link.warmupFinished() != nil, room.pub.attempts.Load())
+	}
+	release()
+
+	waitForWithin(t, 2*time.Second, "dialLiveKitAvatar to return", func() bool {
+		select {
+		case res = <-resCh:
+			dialReturned = true
+			return true
+		default:
+			return false
+		}
+	})
 	// Cancel the dial context immediately, as avatarBeginLocked and TestAvatarRealSessionE2E do.
 	dialCancel()
 	if res.err != nil {
@@ -299,35 +469,126 @@ func TestAvatarWarmupPackets(t *testing.T) {
 	}
 }
 
+// Warm-up also waits for the room join when the dialect's start returns first.
+func TestAvatarWarmupWaitsForJoin(t *testing.T) {
+	joinEntered := make(chan struct{})
+	releaseJoin := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseJoin) }) }
+	dialectReturned := make(chan struct{})
+	var roomPtr atomic.Pointer[fakeLKRoom]
+
+	setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
+	setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
+		r := newFakeLKRoom(l, 0, func(ctx context.Context, _, _ string) error {
+			close(joinEntered)
+			select {
+			case <-releaseJoin:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		roomPtr.Store(r)
+		return r
+	})
+	launchURL := setDialectHTTPWithCloseHook(t, func() { close(dialectReturned) })
+
+	type dialRes struct {
+		link avatarLink
+		err  error
+	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
+		resCh <- dialRes{link, err}
+	}()
+
+	var res dialRes
+	dialReturned := false
+	defer func() {
+		release()
+		if !dialReturned {
+			select {
+			case r := <-resCh:
+				if r.link != nil {
+					r.link.close()
+				}
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+
+	waitClosed(t, 2*time.Second, "room join to begin", joinEntered)
+	waitClosed(t, 2*time.Second, "dialect start to return", dialectReturned)
+	room := roomPtr.Load()
+	if room == nil {
+		t.Fatal("newLKRoom was not called")
+	}
+	if room.link.warmupFinished() != nil || room.pub.attempts.Load() != 0 {
+		t.Fatalf("warm-up started before room join returned (started=%v, attempts=%d)",
+			room.link.warmupFinished() != nil, room.pub.attempts.Load())
+	}
+	release()
+
+	waitForWithin(t, 2*time.Second, "dialLiveKitAvatar to return", func() bool {
+		select {
+		case res = <-resCh:
+			dialReturned = true
+			return true
+		default:
+			return false
+		}
+	})
+	if res.err != nil {
+		t.Fatalf("dialLiveKitAvatar: %v", res.err)
+	}
+	l := res.link.(*lkLink)
+	defer l.close()
+
+	waitWarmupDone(t, l)
+	total := 0
+	for _, p := range room.pub.packets() {
+		total += len(p.pkt.GetUser().GetPayload())
+	}
+	if total != avatarWarmupBytes {
+		t.Fatalf("sent %d warm-up bytes, want %d", total, avatarWarmupBytes)
+	}
+}
+
 // dialLiveKitAvatar returns without waiting while the first warm-up PublishDataPacket blocks (as the SDK does while
 // connecting its publisher PeerConnection).
 func TestAvatarWarmupDoesNotBlockDial(t *testing.T) {
-	var room *fakeLKRoom
+	var roomPtr atomic.Pointer[fakeLKRoom]
 	setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 	setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-		room = newFakeLKRoom(l, 1, nil)
-		return room
+		r := newFakeLKRoom(l, 1, nil)
+		roomPtr.Store(r)
+		return r
 	})
 	launchURL := startFakeDialectServer(t, nil)
+	unblock := func() {
+		if r := roomPtr.Load(); r != nil {
+			r.pub.unblock()
+		}
+	}
 
-	link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
+	link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf, unblock)
 	if err != nil {
 		t.Fatalf("dialLiveKitAvatar: %v", err)
 	}
 	l := link.(*lkLink)
 	defer l.close()
+	defer unblock()
+	room := roomPtr.Load()
 
 	// dial returned already; confirm the warm-up goroutine is blocked in its first send.
-	select {
-	case <-room.pub.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("warm-up goroutine never began its first send")
-	}
+	waitClosed(t, 2*time.Second, "warm-up goroutine to begin its first send", room.pub.entered)
 	if got := len(room.pub.packets()); got != 0 {
 		t.Fatalf("%d packets finished while the first send was blocked", got)
 	}
 
-	close(room.pub.release)
+	room.pub.unblock()
 	waitWarmupDone(t, l)
 
 	total := 0
@@ -339,17 +600,86 @@ func TestAvatarWarmupDoesNotBlockDial(t *testing.T) {
 	}
 }
 
-// Closing or disconnecting mid-warm-up ends the warm-up goroutine promptly without leaking it and without logging an
-// error when the send fails because the room closed.
+// Closing, room disconnect, or the avatar leaving mid-warm-up ends the warm-up goroutine promptly without leaking it
+// and without logging an error when a send fails because the room closed.
 func TestAvatarWarmupStopsOnCloseWithoutLogging(t *testing.T) {
-	t.Run("close aborts blocked send", func(t *testing.T) {
-		var room *fakeLKRoom
+	t.Run("close stops warm-up when SDK disconnect does not fail sends", func(t *testing.T) {
+		var roomPtr atomic.Pointer[fakeLKRoom]
 		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 3, nil)
-			return room
+			// Real SDK behaviour: Room.Disconnect neither fires OnDisconnected nor makes PublishDataPacket fail.
+			r := newFakeLKRoom(l, 3, nil)
+			roomPtr.Store(r)
+			return r
 		})
 		launchURL := startFakeDialectServer(t, nil)
+		unblock := func() {
+			if r := roomPtr.Load(); r != nil {
+				r.pub.unblock()
+			}
+		}
+
+		var mu sync.Mutex
+		var logs []string
+		logf := func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}
+		var goneCalls atomic.Int32
+
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{
+			gone: func(string) { goneCalls.Add(1) },
+		}, logf, unblock)
+		if err != nil {
+			t.Fatalf("dialLiveKitAvatar: %v", err)
+		}
+		l := link.(*lkLink)
+		defer unblock()
+		room := roomPtr.Load()
+
+		waitClosed(t, 2*time.Second, "warm-up to reach packet 3", room.pub.entered)
+
+		// Close mid-warm-up while packet 3 is in flight: disconnect() neither fires OnDisconnected nor fails sends, so
+		// stopWarmup() in close() is the only thing that stops further sends once packet 3 returns nil.
+		l.close()
+		if got := room.disconnects.Load(); got != 1 {
+			t.Fatalf("disconnect called %d times, want 1", got)
+		}
+		if got := goneCalls.Load(); got != 0 {
+			t.Fatalf("OnDisconnected fired %d times during local close, want 0", got)
+		}
+
+		room.pub.unblock()
+		waitWarmupDone(t, l)
+
+		if got := room.pub.attempts.Load(); got != 3 {
+			t.Fatalf("attempted %d sends, want 3", got)
+		}
+		if got := len(room.pub.packets()); got != 3 {
+			t.Fatalf("delivered %d packets, want 3", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(logs) != 0 {
+			t.Fatalf("unexpected log lines on close during warm-up: %v", logs)
+		}
+	})
+
+	t.Run("close aborts blocked send without logging when publish fails", func(t *testing.T) {
+		var roomPtr atomic.Pointer[fakeLKRoom]
+		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
+		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
+			r := newFakeLKRoomFailOnDisconnect(l, 3, nil)
+			roomPtr.Store(r)
+			return r
+		})
+		launchURL := startFakeDialectServer(t, nil)
+		unblock := func() {
+			if r := roomPtr.Load(); r != nil {
+				r.pub.unblock()
+			}
+		}
 
 		var mu sync.Mutex
 		var logs []string
@@ -359,19 +689,17 @@ func TestAvatarWarmupStopsOnCloseWithoutLogging(t *testing.T) {
 			mu.Unlock()
 		}
 
-		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, logf)
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, logf, unblock)
 		if err != nil {
 			t.Fatalf("dialLiveKitAvatar: %v", err)
 		}
 		l := link.(*lkLink)
+		defer unblock()
+		room := roomPtr.Load()
 
-		select {
-		case <-room.pub.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("warm-up never reached packet 3")
-		}
+		waitClosed(t, 2*time.Second, "warm-up to reach packet 3", room.pub.entered)
 
-		// Closing disconnects the fake room, making the blocked send return an error.
+		// Closing disconnects the fail-on-disconnect fake room, making the blocked send return an error.
 		l.close()
 		waitWarmupDone(t, l)
 
@@ -388,77 +716,123 @@ func TestAvatarWarmupStopsOnCloseWithoutLogging(t *testing.T) {
 		}
 	})
 
-	t.Run("close stops before next packet after in-flight send returns nil", func(t *testing.T) {
-		var room *fakeLKRoom
-		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
-		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 3, nil)
-			return room
-		})
-		launchURL := startFakeDialectServer(t, nil)
-
-		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
-		if err != nil {
-			t.Fatalf("dialLiveKitAvatar: %v", err)
-		}
-		l := link.(*lkLink)
-
-		select {
-		case <-room.pub.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("warm-up never reached packet 3")
-		}
-
-		// Stop the session before releasing packet 3 with nil: packet 4 must never be sent.
-		l.stopWarmup()
-		close(room.pub.release)
-		waitWarmupDone(t, l)
-		l.close()
-
-		if got := room.pub.attempts.Load(); got != 3 {
-			t.Fatalf("attempted %d sends, want 3 (stopped before packet 4)", got)
-		}
-		if got := len(room.pub.packets()); got != 3 {
-			t.Fatalf("delivered %d packets, want 3", got)
-		}
-	})
-
 	t.Run("room disconnect callback stops warm-up", func(t *testing.T) {
-		var room *fakeLKRoom
+		var roomPtr atomic.Pointer[fakeLKRoom]
 		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 2, nil)
-			return room
+			r := newFakeLKRoom(l, 2, nil)
+			roomPtr.Store(r)
+			return r
 		})
 		launchURL := startFakeDialectServer(t, nil)
+		unblock := func() {
+			if r := roomPtr.Load(); r != nil {
+				r.pub.unblock()
+			}
+		}
 
 		gone := make(chan string, 1)
-		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{
 			gone: func(why string) { gone <- why },
-		}, t.Logf)
+		}, t.Logf, unblock)
 		if err != nil {
 			t.Fatalf("dialLiveKitAvatar: %v", err)
 		}
 		l := link.(*lkLink)
 		defer l.close()
+		defer unblock()
+		room := roomPtr.Load()
 
-		select {
-		case <-room.pub.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("warm-up never reached packet 2")
-		}
+		waitClosed(t, 2*time.Second, "warm-up to reach packet 2", room.pub.entered)
 
 		l.callback().OnDisconnected()
-		close(room.pub.release)
+		room.pub.unblock()
 		waitWarmupDone(t, l)
 
 		if got := room.pub.attempts.Load(); got != 2 {
 			t.Fatalf("attempted %d sends after disconnect, want 2", got)
 		}
+		if got := len(room.pub.packets()); got != 2 {
+			t.Fatalf("delivered %d packets after disconnect, want 2", got)
+		}
+		var why string
+		waitForWithin(t, 2*time.Second, "ev.gone after OnDisconnected", func() bool {
+			select {
+			case why = <-gone:
+				return true
+			default:
+				return false
+			}
+		})
+		if why != "the room's connection ended" {
+			t.Fatalf("ev.gone = %q, want %q", why, "the room's connection ended")
+		}
+	})
+
+	t.Run("avatar leaving room stops warm-up", func(t *testing.T) {
+		var roomPtr atomic.Pointer[fakeLKRoom]
+		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
+		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
+			r := newFakeLKRoom(l, 2, nil)
+			roomPtr.Store(r)
+			return r
+		})
+		launchURL := startFakeDialectServer(t, nil)
+		unblock := func() {
+			if r := roomPtr.Load(); r != nil {
+				r.pub.unblock()
+			}
+		}
+
+		gone := make(chan string, 2)
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{
+			gone: func(why string) { gone <- why },
+		}, t.Logf, unblock)
+		if err != nil {
+			t.Fatalf("dialLiveKitAvatar: %v", err)
+		}
+		l := link.(*lkLink)
+		defer l.close()
+		defer unblock()
+		room := roomPtr.Load()
+
+		waitClosed(t, 2*time.Second, "warm-up to reach packet 2", room.pub.entered)
+
+		// Another participant leaving must not stop warm-up or fire gone.
+		l.callback().OnParticipantDisconnected(fakeRemoteParticipant(t, "other-participant"))
 		select {
-		case <-gone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("ev.gone was not called")
+		case why := <-gone:
+			t.Fatalf("unrelated participant leaving fired ev.gone(%q)", why)
+		default:
+		}
+		select {
+		case <-l.done:
+			t.Fatal("unrelated participant leaving stopped warm-up")
+		default:
+		}
+
+		// The avatar itself leaving stops warm-up immediately and fires gone, without calling l.close().
+		l.callback().OnParticipantDisconnected(fakeRemoteParticipant(t, l.avatar))
+		room.pub.unblock()
+		waitWarmupDone(t, l)
+
+		if got := room.pub.attempts.Load(); got != 2 {
+			t.Fatalf("attempted %d sends after avatar left, want 2", got)
+		}
+		if got := len(room.pub.packets()); got != 2 {
+			t.Fatalf("delivered %d packets after avatar left, want 2", got)
+		}
+		var why string
+		waitForWithin(t, 2*time.Second, "ev.gone after avatar left", func() bool {
+			select {
+			case why = <-gone:
+				return true
+			default:
+				return false
+			}
+		})
+		if why != "the avatar left the room" {
+			t.Fatalf("ev.gone = %q, want %q", why, "the avatar left the room")
 		}
 	})
 }
@@ -466,20 +840,22 @@ func TestAvatarWarmupStopsOnCloseWithoutLogging(t *testing.T) {
 // Failed or cancelled dials never start the warm-up goroutine.
 func TestAvatarWarmupNotStartedOnDialFailure(t *testing.T) {
 	t.Run("join fails", func(t *testing.T) {
-		var room *fakeLKRoom
+		var roomPtr atomic.Pointer[fakeLKRoom]
 		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 0, func(context.Context, string, string) error {
+			r := newFakeLKRoom(l, 0, func(context.Context, string, string) error {
 				return errors.New("join refused")
 			})
-			return room
+			roomPtr.Store(r)
+			return r
 		})
 		launchURL := startFakeDialectServer(t, nil)
 
-		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf, nil)
 		if err == nil || link != nil {
 			t.Fatalf("got (%v, %v), want error", link, err)
 		}
+		room := roomPtr.Load()
 		if got := room.pub.attempts.Load(); got != 0 {
 			t.Fatalf("%d warm-up attempts on failed join", got)
 		}
@@ -489,20 +865,22 @@ func TestAvatarWarmupNotStartedOnDialFailure(t *testing.T) {
 	})
 
 	t.Run("dialect start fails", func(t *testing.T) {
-		var room *fakeLKRoom
+		var roomPtr atomic.Pointer[fakeLKRoom]
 		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 0, nil)
-			return room
+			r := newFakeLKRoom(l, 0, nil)
+			roomPtr.Store(r)
+			return r
 		})
 		launchURL := startFakeDialectServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
 
-		link, err := dialLiveKitAvatar(context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
+		link, err := dialWarmupBounded(t, context.Background(), testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf, nil)
 		if err == nil || link != nil {
 			t.Fatalf("got (%v, %v), want error", link, err)
 		}
+		room := roomPtr.Load()
 		if got := room.pub.attempts.Load(); got != 0 {
 			t.Fatalf("%d warm-up attempts on failed dialect start", got)
 		}
@@ -511,22 +889,43 @@ func TestAvatarWarmupNotStartedOnDialFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("dial context cancelled before return", func(t *testing.T) {
-		var room *fakeLKRoom
+	t.Run("dial context cancelled after join and dialect start both return nil", func(t *testing.T) {
+		var roomPtr atomic.Pointer[fakeLKRoom]
+		dialectReturned := make(chan struct{})
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		setVar(t, &newRoomService, func(AvatarEndpoint) roomService { return &fakeRooms{} })
 		setVar(t, &newLKRoom, func(l *lkLink) lkRoom {
-			room = newFakeLKRoom(l, 0, func(context.Context, string, string) error {
-				cancel()
-				return nil
+			r := newFakeLKRoom(l, 0, func(ctx context.Context, _, _ string) error {
+				// Wait until genericDialect.start has already closed its 200 OK body and returned nil, then cancel ctx
+				// and return nil so both jerr and cerr are nil and only the ctx.Err() != nil branch catches it.
+				select {
+				case <-dialectReturned:
+					cancel()
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			})
-			return room
+			roomPtr.Store(r)
+			return r
 		})
-		launchURL := startFakeDialectServer(t, nil)
+		launchURL := setDialectHTTPWithCloseHook(t, func() { close(dialectReturned) })
 
-		link, err := dialLiveKitAvatar(ctx, testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf)
+		link, err := dialWarmupBounded(t, ctx, testAvatarEndpoint(launchURL), 24000, avatarEvents{gone: func(string) {}}, t.Logf, cancel)
 		if err == nil || link != nil {
-			t.Fatalf("got (%v, %v), want error", link, err)
+			if link != nil {
+				link.close()
+			}
+			t.Fatalf("got (%v, %v), want ctx.Err() failure", link, err)
+		}
+		var de *avatarDialError
+		if !errors.As(err, &de) || de.step != avatarStepJoin || !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want avatarDialError{step: %q, err: context.Canceled}", err, avatarStepJoin)
+		}
+		room := roomPtr.Load()
+		if got := room.disconnects.Load(); got != 1 {
+			t.Fatalf("disconnect called %d times, want 1", got)
 		}
 		if got := room.pub.attempts.Load(); got != 0 {
 			t.Fatalf("%d warm-up attempts on cancelled dial", got)
@@ -580,18 +979,18 @@ func TestAvatarWarmupStopsWhenCallClosesOrPauses(t *testing.T) {
 			t.Fatal("no upstream session")
 		}
 		var room *fakeLKRoom
-		select {
-		case room = <-roomCh:
-		case <-time.After(5 * time.Second):
-			t.Fatal("dialLiveKitAvatar never created a room")
-		}
-		select {
-		case <-room.pub.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("warm-up never reached packet 2")
-		}
+		waitForWithin(t, 5*time.Second, "dialLiveKitAvatar to create a room", func() bool {
+			select {
+			case room = <-roomCh:
+				return true
+			default:
+				return false
+			}
+		})
+		t.Cleanup(room.pub.unblock)
+		waitClosed(t, 5*time.Second, "warm-up to reach packet 2", room.pub.entered)
 		c := ac.conv()
-		waitFor(t, "avatar stage finished dialing", func() bool {
+		waitForWithin(t, 2*time.Second, "avatar stage finished dialing", func() bool {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			return c.av != nil && !c.av.dialing
@@ -599,8 +998,19 @@ func TestAvatarWarmupStopsWhenCallClosesOrPauses(t *testing.T) {
 		return ac, room, room.link, logs
 	}
 
-	assertNoWarmupLog := func(t *testing.T, logs *logCapture) {
+	assertStoppedAfterClose := func(t *testing.T, room *fakeLKRoom, link *lkLink, logs *logCapture, what string) {
 		t.Helper()
+		waitFor(t, "room disconnected after "+what, func() bool {
+			return room.disconnects.Load() > 0
+		})
+		room.pub.unblock()
+		waitWarmupDone(t, link)
+		if got := room.pub.attempts.Load(); got != 2 {
+			t.Fatalf("attempted %d warm-up sends after %s, want 2", got, what)
+		}
+		if got := len(room.pub.packets()); got != 2 {
+			t.Fatalf("delivered %d warm-up packets after %s, want 2", got, what)
+		}
 		for _, line := range logs.lines() {
 			if strings.Contains(strings.ToLower(line), "warmup") || strings.Contains(line, "room closed") {
 				t.Fatalf("unexpected warm-up error log: %s", line)
@@ -611,11 +1021,7 @@ func TestAvatarWarmupStopsWhenCallClosesOrPauses(t *testing.T) {
 	t.Run("call hung up", func(t *testing.T) {
 		ac, room, link, logs := setupCall(t)
 		_ = ac.a.c.Close(websocket.StatusNormalClosure, "")
-		waitWarmupDone(t, link)
-		if got := len(room.pub.packets()); got != 1 {
-			t.Fatalf("delivered %d warm-up packets before hang-up, want 1", got)
-		}
-		assertNoWarmupLog(t, logs)
+		assertStoppedAfterClose(t, room, link, logs, "hang-up")
 	})
 
 	t.Run("call paused", func(t *testing.T) {
@@ -629,11 +1035,7 @@ func TestAvatarWarmupStopsWhenCallClosesOrPauses(t *testing.T) {
 				break
 			}
 		}
-		waitWarmupDone(t, link)
-		if got := len(room.pub.packets()); got != 1 {
-			t.Fatalf("delivered %d warm-up packets before pause, want 1", got)
-		}
-		assertNoWarmupLog(t, logs)
+		assertStoppedAfterClose(t, room, link, logs, "pause")
 	})
 
 	t.Run("avatar failed with no video", func(t *testing.T) {
@@ -647,10 +1049,6 @@ func TestAvatarWarmupStopsWhenCallClosesOrPauses(t *testing.T) {
 				break
 			}
 		}
-		waitWarmupDone(t, link)
-		if got := len(room.pub.packets()); got != 1 {
-			t.Fatalf("delivered %d warm-up packets before no_video, want 1", got)
-		}
-		assertNoWarmupLog(t, logs)
+		assertStoppedAfterClose(t, room, link, logs, "no_video")
 	})
 }
