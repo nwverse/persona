@@ -723,6 +723,11 @@ box and building the stage taught:
   everything of the damaged RTP timestamps (the release handler names the dropped packets while the drop handler's
   drop runs). Count that wait from the first packet the builder held, not from its last frame out: after a pause in the
   video a 1 ms reorder would look like a 300 ms stall and drop a whole frame.
+- **An extension's query parameter must not be named `token`.** The avatar's video socket first took its call as
+  `?token=`: the hub reads `token` (and `sig`) as its own query credential, takes it off before relaying, refuses to
+  sign a URL that has it, and the extension manager takes `token` off again, so the extension always saw no call and
+  answered 404. Every test had dialled the extension's handler directly. It is `?call=` now, with a test through the
+  manager's real route and proxy (`modules/all`) and one through the hub's relay.
 - **The SDK logs to stderr by default** (a `stdr` logger at every level), with addresses: give the room and the SDK a
   discard logger and keep the call log's own numbers-only lines.
 - **Reaching a LiveKit server through a TCP port forward.** WebRTC media does not follow a forwarded signalling port:

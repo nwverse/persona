@@ -1377,9 +1377,13 @@ end, decided as it begins: one begun as PCM (the avatar not live yet) stays PCM 
 the next reply goes to the avatar. One the avatar stops speaking half way goes on as PCM inside a reply frame when the
 service marks its replies; PCM from a service that marks none gets no reply frames, as before.
 
-**Video socket**: `GET /api/v1/extensions/<id>/avatar/ws?token=<ready.avatar.token>`, through the hub like `/ws` (same
-headers; the web names its manager with `?manager=`). An unknown or ended token answers 404 `{"code":"avatar_not_found"}`
-before the upgrade.
+**Video socket**: `GET /api/v1/extensions/<id>/avatar/ws?call=<ready.avatar.token>`, through the hub like `/ws`: the
+same route, the same headers and credentials (a browser's `?token=`, or a signed URL's `?sig=`, beside `call`), and the
+web names its manager with `?manager=`. The parameter is `call`, not `token`: `token` and `sig` are the hub's query
+credentials, which the hub and the extension manager take off before the extension sees the request (and a URL with
+`token` in it cannot be signed). An unknown or ended call, or none named, answers 404 `{"code":"avatar_not_found"}`
+before the upgrade. The call's token is a capability for its video: no log carries it (the hub's request log shows
+`?call=…`).
 
 - One per call: a newer socket closes the older one (close 1000, reason `replaced`). The extension closes it (1000)
   when the call ends. Frames from the app on it are ignored; closing it only stops the video.

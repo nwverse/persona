@@ -531,7 +531,7 @@ func openAvatarVideo(t *testing.T, pl *Plugin) *websocket.Conn {
 	c.mu.Lock()
 	token := c.av.token
 	c.mu.Unlock()
-	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/avatar/ws?token="+token, nil)
+	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/avatar/ws?call="+token, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,20 +554,25 @@ func videoHead(t *testing.T, conn *websocket.Conn) (flags byte, gen uint32) {
 	return b[1], binary.BigEndian.Uint32(b[2:6])
 }
 
-// The video socket: an unknown token is 404 before the upgrade; nothing goes before avatar_view on; each run starts at
+// The video socket: an unknown call (or a ?token=, the hub's credential, which never names one) is 404 before the
+// upgrade; nothing goes before avatar_view on; each run starts at
 // a keyframe (a PLI asked, deltas dropped until the IDR, which carries its SPS and PPS); a newer socket replaces the
 // older (closed 1000 "replaced") and starts its own run; avatar_view off stops the video.
 func TestAvatarVideoSocket(t *testing.T) {
 	ac, s := liveAvatarCall(t, 480*10)
 	srv := httptest.NewServer(ac.pl.Handler())
 	t.Cleanup(srv.Close)
-	resp, err := http.Get(srv.URL + "/avatar/ws?token=nope")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("unknown token: %d", resp.StatusCode)
+	for _, q := range []string{"call=nope", "token=" + ac.conv().avatarToken(), ""} { // an unknown call, or none named
+		resp, err := http.Get(srv.URL + "/avatar/ws?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || body["code"] != codeAvatarNotFound {
+			t.Fatalf("?%s: %d %v", q, resp.StatusCode, body)
+		}
 	}
 
 	first := ac.openVideo(t)
@@ -837,4 +842,11 @@ func mustRaw(t *testing.T, f map[string]any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// avatarToken is the call's ready.avatar.token.
+func (c *conversation) avatarToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.av.token
 }

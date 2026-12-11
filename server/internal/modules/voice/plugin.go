@@ -273,17 +273,23 @@ func Run(ctx context.Context) error {
 	return nil
 }
 
-// serveAvatarVideo is GET /avatar/ws?token=…: the video socket of the call whose ready.avatar.token it names
+// avatarCallParam is the video socket's query parameter that names its call (GET /avatar/ws?call=<ready.avatar.token>).
+// Not "token": that one is the hub's credential in a query (a browser's WebSocket cannot send a header), and the hub
+// and the extension manager take it off before a request reaches the extension.
+const avatarCallParam = "call"
+
+// serveAvatarVideo is GET /avatar/ws?call=…: the video socket of the call whose ready.avatar.token it names
 // (docs/assistant/voice.md "Avatar"). The extension writes the avatar's H.264 access units to it; frames from the app
-// are read and dropped. A newer socket of the same call closes it, and so does the call's end.
+// are read and dropped. A newer socket of the same call closes it, and so does the call's end. The call's token is a
+// capability: it is never logged.
 func (pl *Plugin) serveAvatarVideo(w http.ResponseWriter, r *http.Request) {
 	if _, ok := callerRole(r, roleFull, roleExtension); !ok {
 		writeHTTPJSON(w, http.StatusForbidden, map[string]any{"error": "caller role is not allowed for voice sessions", "code": codeForbidden})
 		return
 	}
-	token := r.URL.Query().Get("token")
-	v, ok := pl.avatarCalls.Load(token)
-	if token == "" || !ok {
+	call := r.URL.Query().Get(avatarCallParam)
+	v, ok := pl.avatarCalls.Load(call)
+	if call == "" || !ok {
 		writeHTTPJSON(w, http.StatusNotFound, map[string]any{"error": "no call with that avatar token", "code": codeAvatarNotFound})
 		return
 	}
