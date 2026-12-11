@@ -373,6 +373,9 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
 	}
+	if v.MCPPolicy == nil {
+		v.MCPPolicy = cloneAgentMCPPolicy(previous.MCPPolicy)
+	}
 }
 
 // observationOnly: a record holding nothing but an ultracode observation, as a node of #3782 wrote for a session the

@@ -109,6 +109,17 @@ func TestAgentMCPolicyForStartKeepsSessionPolicy(t *testing.T) {
 	if got := n.agentMCPolicyForStart("fresh", "", "claude", ""); got == nil || got.Mode != agentMCPPersonaOnly {
 		t.Fatalf("fresh start policy = %+v, want persona_only", got)
 	}
+
+	// Later metadata writes and the state.load merge keep the launch policy even when their own record omits it.
+	n.state.put("new", sessionState{StartedAt: time.Now(), Launcher: "claude", Cwd: "/project"})
+	if got, _ := n.state.get("new"); got.MCPPolicy == nil || got.MCPPolicy.Mode != agentMCPAllowlist {
+		t.Fatalf("state.put dropped the MCP policy: %+v", got.MCPPolicy)
+	}
+	merged := &stateFile{Sessions: map[string]sessionState{"new": {StartedAt: time.Now(), Launcher: "claude"}}}
+	merged.merge(map[string]sessionState{"new": {StartedAt: time.Now(), Launcher: "claude", MCPPolicy: &recorded}})
+	if got, _ := merged.get("new"); got.MCPPolicy == nil || got.MCPPolicy.Servers[0] != "recorded" {
+		t.Fatalf("state.merge did not keep the loaded MCP policy: %+v", got.MCPPolicy)
+	}
 }
 
 func TestClaudeAgentMCPAllowConfigFiltersAndProtectsSecrets(t *testing.T) {

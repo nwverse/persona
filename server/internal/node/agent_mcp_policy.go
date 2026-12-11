@@ -397,14 +397,6 @@ func (n *Node) writeClaudeAgentMCPAllowConfig(cwd, configDir string, policy agen
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		return "", err
 	}
-	if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
-		if err := os.Chmod(path, 0o600); err != nil {
-			return "", err
-		}
-		return path, errors.Join(errs...)
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return "", statErr
-	}
 	if err := writeFileAtomic(path, contents); err != nil {
 		return "", err
 	}
