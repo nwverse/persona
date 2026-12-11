@@ -456,7 +456,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
             busy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
             onTitleClick = if (connection == ConnectionState.Online) null else connectionDetails,
             actions = {
-                if (record != null) JIconButton(PhIcons.CheckCircle, stringResource(if (record.item.isDone) R.string.inbox_move_back else R.string.inbox_done),
+                if (record != null) InboxStatusAction(stringResource(if (record.item.isDone) R.string.inbox_move_back else R.string.inbox_done),
                     enabled = !markingDone, onClick = {
                         markingDone = true
                         haptics(doneHaptic(!record.item.isDone, single = true))
