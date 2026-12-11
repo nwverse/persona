@@ -121,13 +121,22 @@ const RUNTIME_HIDDEN_UNTIL_ADOPTED = new Set<string>([
  */
 const BUCKET_SCOPED_FALLBACK_REGIONS = new Set<string>([
   "core/navigation.sidebar-header",
-  "core/navigation.sidebar-conversations",
   "core/navigation.mobile-tab-bar",
   "core/schedules.automation-toolbar",
   "core/devices.actions",
   "core/projects.spaces-actions",
   "core/messages.workspace-toolbar",
   "core/web-and-document-preview.toolbar",
+]);
+
+/**
+ * Legacy sidebar-conversations action buttons that `sidebar-placements.ts` hides once the region
+ * bucket exists without them; Phase 7-0 entries (`conversation-status-counts`,
+ * `conversation-hover-card`, `conversation-view-all`) fall back to `pinned` until adopted.
+ */
+const SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/navigation.conversation-display",
+  "core/navigation.conversation-create",
 ]);
 
 /**
@@ -156,6 +165,12 @@ function adoptableVisibilityOf(
   }
   if (hasProjectedBucket) {
     if (BUCKET_SCOPED_FALLBACK_REGIONS.has(regionId)) return "hidden";
+    if (
+      regionId === "core/navigation.sidebar-conversations" &&
+      SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES.has(item.id)
+    ) {
+      return "hidden";
+    }
     if (regionId === "core/files.preview-toolbar" && FILE_PREVIEW_BUCKET_GATED_ENTRIES.has(item.id)) {
       return "hidden";
     }
