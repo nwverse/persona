@@ -72,6 +72,9 @@ func isolateNodeTestHome() (string, func()) {
 }
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "readonly-reports-mcp-test" {
+		os.Exit(runReadonlyReportsMCP())
+	}
 	_, cleanupHome := isolateNodeTestHome()
 	code, done := nodeTestModes()
 	if !done {

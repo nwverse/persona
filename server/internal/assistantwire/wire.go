@@ -393,12 +393,13 @@ type NotifyRequest struct {
 // manager's own: its outbox kept the push while the hub is away (never on the wire). The assistant's notify_user tool
 // tells the model what happened from it, so the model never assumes the user was alerted when nobody was.
 type NotifyResult struct {
-	OK      bool   `json:"ok"`
-	Held    bool   `json:"held,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Devices *int   `json:"devices,omitempty"`
-	Kept    int    `json:"kept,omitempty"`
-	Queued  bool   `json:"-"`
+	OK           bool   `json:"ok"`
+	Held         bool   `json:"held,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	GradingBasis string `json:"grading_basis,omitempty"`
+	Devices      *int   `json:"devices,omitempty"`
+	Kept         int    `json:"kept,omitempty"`
+	Queued       bool   `json:"-"`
 }
 
 // Notification is one notification intent: a push (kind assistant) to every device whose settings take it, like an
@@ -413,7 +414,8 @@ type Notification struct {
 	SessionID string `json:"session_id,omitempty"`
 	// Asked: the conversation asked for this push itself (notify_user): the conversation's own finished push is left
 	// out. (The assistant sends it to the Feishu bot and the channels with pushes on itself.)
-	Asked bool `json:"asked,omitempty"`
+	Asked             bool `json:"asked,omitempty"`
+	ScheduledBriefing bool `json:"scheduled_briefing,omitempty"`
 	// Interaction is a NotifyInput push's card.
 	Interaction *proto.Interaction `json:"interaction,omitempty"`
 	// TookMS and LongMS are a NotifyDone push's turn: how long it took, and from how long a turn counts as long (the
@@ -457,6 +459,8 @@ type Notification struct {
 	// or an owner attention mode is active.
 	GateClass PushGateClass `json:"gate_class,omitempty"`
 }
+
+const GradingBasisScheduledBriefing = "scheduled_briefing"
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").
 const (

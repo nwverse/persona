@@ -169,7 +169,14 @@ class AppServices @Inject constructor(
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
                         simulator = android.os.Build.FINGERPRINT.contains("generic"), automation = automation)
                 }
-                socket.phoneMessageHandler = phoneTransport?.let { it::accept }
+                // Generic device relay channels (device_relay_call / device_relay_cancel) share the same socket hook; a
+                // channel's owner (for example remote screen control) collects its calls from this transport.
+                val deviceRelayTransport = data.credentials.deviceId?.let { HubDeviceRelayTransport(socket) }
+                socket.phoneMessageHandler = if (phoneTransport != null || deviceRelayTransport != null) {
+                    { raw -> phoneTransport?.accept(raw) == true || deviceRelayTransport?.accept(raw) == true }
+                } else {
+                    null
+                }
                 val boundInteractions = object : InteractionCenter by interactions {
                     override suspend fun resolve(id: String, resolution: Resolution) { resolveOutcome(id, resolution) }
                     override suspend fun resolveOutcome(id: String, resolution: Resolution) =
@@ -233,6 +240,7 @@ class AppServices @Inject constructor(
                     knowledgeState.value = null
                     socket.phoneMessageHandler = null
                     phone?.close()
+                    deviceRelayTransport?.close()
                     phoneTransport?.close()
                     if (mutableSession.value?.identity == data.scope.path) mutableSession.value = null
                 }

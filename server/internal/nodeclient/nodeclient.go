@@ -70,6 +70,8 @@ var ErrNoNode = errors.New("no persona node")
 const MCPScopeDesktop = "desktop"
 
 // Request is one line a client sends on the node socket; the node answers with one line.
+const ReadonlyReportTokenEnv = "PERSONA_READONLY_REPORT_TOKEN"
+
 type Request struct {
 	CompactScheduleOnce bool                            `json:"compact_schedule_once,omitempty"`
 	WithSOTASurface     bool                            `json:"with_sota_surface,omitempty"`
@@ -87,10 +89,11 @@ type Request struct {
 	CodexThreadID string `json:"codex_thread_id,omitempty"`
 	// MCPConversationID is an optional per-call conversation/cascade ID from MCP tools/call _meta;
 	// the node accepts it only when the peer is a direct child of a verified local desktop runtime host PID.
-	MCPConversationID string `json:"mcp_conversation_id,omitempty"`
-	A2AToken          string `json:"a2a_token,omitempty"`
-	Assistant         bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
-	Guest             bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
+	MCPConversationID   string `json:"mcp_conversation_id,omitempty"`
+	A2AToken            string `json:"a2a_token,omitempty"`
+	ReadonlyReportToken string `json:"readonly_report_token,omitempty"`
+	Assistant           bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
+	Guest               bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
 	// ToolSet: mcp.tools of a process started with a narrower tool set (PERSONA_TOOL_SET: "supervise", a background
 	// supervisor's round, node/assistant_round.go); "" the whole list.
 	ToolSet string `json:"tool_set,omitempty"`

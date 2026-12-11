@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -219,6 +220,10 @@ func (h scheduleHost) ManagerOriginDecision(ctx context.Context, machine string,
 
 func (h scheduleHost) MissingAssistantMachine(ctx context.Context) error {
 	return h.s.missingAssistantMachine(ctx)
+}
+
+func (h scheduleHost) OwnerFindingDropRequest(r *http.Request) bool {
+	return ownerFindingDropRequest(r)
 }
 
 func (h scheduleHost) Models() *models.Component { return h.s.models() }
@@ -580,6 +585,9 @@ func (s *Service) scheduleGrantCover(ctx context.Context, t schedule.Task, machi
 func (s *Service) startTaskConversation(ctx context.Context, t schedule.Task, text string, ex schedule.TaskExecution, newSessionID string) (proto.Session, error) {
 	sp := taskStartParams(t, text, ex)
 	sp.NewSessionID = newSessionID
+	if text == "" {
+		sp.Text, sp.Source = "", nil // a native thread is created before its first prompt; no provenance block yet
+	}
 	return s.startConversation(ctx, sp)
 }
 

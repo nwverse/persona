@@ -58,6 +58,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	if json.Unmarshal(line, &req) != nil {
 		return
 	}
+	if req.ReadonlyReportToken != "" || req.ToolSet == assistantwire.ReadonlyReportsToolSet {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			_, _ = r.ReadByte()
+			cancel()
+		}()
+		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
+		return
+	}
 	if req.Kind == "hook" && req.AgentPID > 0 {
 		peer, _ := hookPeerPID(c)
 		req.AgentPID, req.AgentStart = translatePeerPID(peer, req.AgentPID, req.AgentStart)
