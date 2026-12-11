@@ -32,8 +32,9 @@
 #
 # What stays in the root, and why: live_calls_test.go's TestLiveReviewCall, which answers the call through the urgent
 # calls' state route on the whole Service, and TestLiveCallsMessageNamesTheEndedCalls, which holds the root adapter's
-# live_calls message; they reach the registry through hooks.go. The debt: the two forwarders, until service.go and
-# urgentcall_wire.go call s.liveCallsOf() themselves, and the comments that still name live_calls.go: service.go's on
+# live_calls message; they reach the registry through hooks.go. The debt: the root's alias liveCalls of
+# livecalls.Calls, until service.go names livecalls.Calls itself; the two forwarders, until service.go and
+# urgentcall_wire.go call s.liveCallsOf() themselves; and the comments that still name live_calls.go: service.go's on
 # the field and on the routes' call, and hub/bus_broadcast.go's on the live_calls message (both files have open PRs),
 # and urgentcall/urgent_call.go's on the review call (left so this change does not edit the urgent calls).
 
