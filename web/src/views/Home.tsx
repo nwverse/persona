@@ -24,9 +24,12 @@ import { useStore, withTaskRows } from "../lib/store";
 import { userCards } from "../lib/supervisor-held";
 import { makeSessionLookup } from "../lib/todos";
 import type { Machine } from "../lib/types";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { NARROW, useMedia } from "../lib/viewport";
 import { cx, IconButton, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { OverviewArrangeButton } from "./extensions/ExtensionPlaces";
+import { OVERVIEW_FOLLOW_ALL, projectOverviewHeader } from "./overview-header-placements";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 import { Rule } from "./overview/MorningParts";
 import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
@@ -93,6 +96,12 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const scroller = useRef<HTMLDivElement>(null);
   useScrollMemory(scroller, "/overview");
   const [arranging, setArranging] = useState(false);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const overviewHeaderPlacement = useMemo(
+    () => projectOverviewHeader(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
 
   const done = recap.filter((r) => r.ok).length;
   const failed = recap.length - done;
@@ -111,10 +120,12 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   return (
     <div className="flex h-full flex-col" style={{ background: `radial-gradient(1000px 360px at 8% -10%, color-mix(in srgb, ${glow} 12%, transparent), transparent 72%)` }}>
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+        {/* ui-placement-ok: keeps the sidebar reachable on narrow Overview screens */}
         <IconButton icon="sidebar" label={t("home.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <span className="flex-1" />
         <a
           data-overview-notifications-link
+          data-ui-protected="true"
           href={href({ name: "inbox", view: "history" })}
           onClick={(e) => onLinkClick(e, { name: "inbox", view: "history" })}
           className="inline-flex h-8 items-center gap-1.5 rounded-control bg-field px-2.5 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
@@ -131,7 +142,12 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               {decisionTodos.length > 0 && (
                 <section data-overview-needs-you>
-                  <Rule title={t("lib-state-labels.needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+                  <Rule
+                    title={t("lib-state-labels.needs_you")}
+                    count={decisionTodos.length}
+                    tone="text-status-needs-ink"
+                    link={overviewHeaderPlacement.showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
+                  />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
                       <OverviewNeedsYouDecisions todos={decisionTodos} interactions={ownerInteractions} />
@@ -140,7 +156,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 </section>
               )}
               <Yesterday rows={recap} fromBrief={Boolean(brief)} />
-              <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} />
+              <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} showFollowAll={overviewHeaderPlacement.showFollowAll} />
               <Today rows={agenda} now={now} />
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">

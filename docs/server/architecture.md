@@ -2026,6 +2026,25 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
   view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
   root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
+  Its read views joined it in the second part of step 2: a to-do's causal trace (the legacy `/trace` route) and journey
+  with the adaptive visual's route, and the merge train's queue view with its route. `todo_causal_trace.go` and
+  `todo_mergetrain_wiring.go` moved with the codemod (`server/scripts/assistant_extract/taskworkspace.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). They are a `workspace.Component` on a `Host` over `platform.Base` and `platform.Routes`;
+  it holds no state, so the root makes it at each use through `taskWorkspaceOf(s)` (`taskworkspace_wire.go`) and the
+  `Service` gains no field. The views read a to-do as a `workspace.TraceTask` and the merge train's to-dos as
+  `workspace.MergeTrainTask` rows, which the root answers for a `Todo`, and the trace route answers
+  `assistantwire.TodoCausalTraceResponse`, so no root type is in the package's signatures. The root's side keeps what
+  reads the to-do book or its rows: the merge train's observation times on a to-do's stage and its entries from the
+  to-do's PR facts, the open to-dos with a PR and their PR exclusions, a to-do's places in the started plans' queues,
+  whether it waits on the owner and its one-hop neighbours. `todos.go`, `todo_view_routes.go` and
+  `modules_task_workspace_orchestration.go` compile unchanged through one-line forwarders in the wire file. The rest of
+  step 2's second part stays in the root for now: the topology writes and ops hold the to-do book's write lock and edit
+  `Todo` rows, the write conflicts read the plans and carry the supervise signal, the decision batches answer the asks
+  through acceptance's locked paths, the reorganize has an open pull request, and the module's governance and
+  orchestration ports are methods of the root's module port over all of these. The root's trace and merge train tests
+  run the views through a whole `Service` and stay in the root; the package's own run on a `platformtest.FakeBase` with
+  a fake `Host`.
 - **The execution gates' rules** are `assistant/task/gates` (#7891; step 3 of the move plan on #19908): the rules of the
   Core Task's gates that read no to-do, which are the blockers several to-dos wait on together, the normal form of a PR
   a blocker waits for, the `blocked_by_pr` URL list, which resolution of a to-do's blockers came last, and the
@@ -2102,6 +2121,45 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
   one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
   reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
+- **The supervision's routine digest policy** is `assistant/task/supervision` (#7891, #24025; the first part of step 5
+  of the move plan on #19908): the policy the saved settings make, the small model's fail-open verdict on whether a
+  notice can wait, the wake a to-do's P0 priority forces, and when the pending notices are due under the enabled digest.
+  `supervise_digest_policy.go` moved with the codemod (`server/scripts/assistant_extract/supervision.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). It holds no state, so the root makes it at each use through `taskSupervisionOf(s)`
+  (`supervision_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field. It reads a
+  supervision signal only as a `supervision.Notice`, which the root's `digestSignal` answers for a `superviseSignal`
+  (recording the policy's verdict on the signal itself), and its `Host` asks only for a to-do's title and priority and
+  the small model, so no root type is in its signatures. The policy in effect stays the root's record
+  (`supervisionDigestPolicy`), filled from `PolicyOf`'s values, so the component exports no record. The digest, its
+  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest
+  of step 5 stays in the root for now: the gate and the batch hold and release the supervise book's signals under its
+  lock, the signals declare `superviseSignal` and the supervise book that the root's other supervise, task and to-do
+  files use directly, the dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints
+  read the to-do book and the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898.
+  The root's integration tests run the policy through a whole `Service` and stay in the root; the component's own tests
+  run on a `platformtest.FakeBase` with fake notices.
+- **Smart Categories** are `assistant/todo/categories` (#7891, #21001; step 8 of the move plan on #19908, its first
+  PR): the manager's catalog of to-do categories, the rules that file a to-do after each committed change, the opt-in
+  model queue for a to-do no rule matched, and the owner's routes that read and save the catalog, correct a to-do's
+  category and learn a rule from the correction (`docs/assistant/todos.md` "Smart Categories"). `todo_categories.go`,
+  `todo_category_model.go` and `todo_category_routes.go` moved with the codemod
+  (`server/scripts/assistant_extract/todocategories.map` has the replay command, which runs only after the two commits
+  that taught the codemod a target under `assistant/todo`, which holds no Go package, and prepared the root's side; and
+  the hand edits, so an open branch of #19908 can replay the move). The category book is the component's; the root
+  reaches it through `s.todoCategories()` (`todocategories_wire.go`, with its `Host` over `platform.Base` and
+  `platform.Routes`), which makes it on first use in the `Service` field that held the book, so the `Service` gains no
+  field. Its `Host` asks in its own words, so no root type is in its signatures: a to-do as its rules read it
+  (`categories.Todo`, whether it is a concern and its signals) rather than the root's `Todo`, the to-do book loaded, the
+  models, and a change to tell the lists. The to-do's side stays in the wire file: the signals read from the to-do,
+  the Inbox item it came from and its repositories, and the categories the to-do lists and details show. The files of
+  #19908's lane compile unchanged through one-line forwarders in the wire file. The rest of step 8 stays in the root
+  for now: the Personal To-dos port (`modules_personal_todos.go`, `modules_personal_todo_delegate.go`,
+  `modules_personal_todo_handoff.go`) reads and writes the to-do book's rows under its locks, and the Reminders import
+  (`todo_imports.go`) keeps its batch lock and its storeless links in `todos.go`'s book. The root's integration tests
+  (`todo_categories_test.go`) run the categories through the to-do routes and the stores and reach the classifier and
+  the queue through `hooks.go`; the rule precedence test and the component's own tests, on a
+  `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

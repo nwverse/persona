@@ -64,6 +64,7 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 	if assistant {
 		tools = append(tools, s.Tools(ctx)...)
 		tools = append(tools, assistantOnly...)
+		tools = s.borrowArgs(ctx, tools) // conversation_read's borrow_space, while it is on (conversations.go)
 		if s.externalRunSupervisionEnabled(ctx) {
 			tools = withClubAgentTodoArgs(tools) // todo_id / todo_title on club_agent_start and club_agent_send (club_agent_runs.go)
 		}
@@ -400,7 +401,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		if assistant || !s.agentKnowledgeAllowed(ctx, machine, session) {
 			return proto.TextResult("unknown tool "+name, true)
 		}
-		return s.agentKnowledgeCall(ctx, name, args)
+		cfg := s.settings(ctx)
+		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
+		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
 	}
 	callerSpace := s.agentCallerSpace(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against

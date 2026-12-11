@@ -110,7 +110,7 @@ interface FloatBarCoords {
   top: number;
 }
 
-type FeedFilter = "all" | "navigation" | "chat" | "workspace" | "modified" | "hidden";
+type FeedFilter = "all" | "navigation" | "chat" | "workspace" | "agents" | "modified" | "hidden";
 
 const EMBEDDED_DESKTOP_MAX_SCALE = 0.64;
 const EMBEDDED_PHONE_MAX_HEIGHT = 430;
@@ -1107,7 +1107,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
         {/* Scene switcher */}
         <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
-          {(["chat", "files", "inbox", "overview"] as const).map((sc) => (
+          {(["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const).map((sc) => (
             <button
               key={sc}
               type="button"
